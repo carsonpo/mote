@@ -1117,6 +1117,22 @@ impl Gen {
 
     fn el(&mut self, el: &El, parent: &str, out: &mut String) {
         if el.tag.starts_with(char::is_uppercase) {
+            // Where `re`'s engine is a file of the build (lazy.rs): a component whose own code
+            // can run a pattern is drawn once the engine is here (at once, when it is), and one
+            // that draws such a component asks for it now.
+            if !std::mem::take(&mut self.re_open) && self.re_gate.contains(&el.tag) {
+                self.u("I");
+                self.u("REQ");
+                self.re_open = true;
+                let drawn = self.frag(&[Node::El(el.clone())]);
+                self.re_open = false;
+                out.push_str(&format!("I({parent},REQ,{drawn},0);"));
+                return;
+            }
+            if self.re_warm.contains(&el.tag) {
+                self.u("REQ");
+                out.push_str("REP();");
+            }
             return self.instance(el, parent, out);
         }
         if el.tag == "root" {

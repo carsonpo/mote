@@ -67,7 +67,10 @@ mote dev app.mote                serves it and reloads on save
 - **Batteries** (`batteries/`) are the heavy pieces of the standard
   library, written in Rust and compiled to wasm: picture codecs, zip, workbooks,
   argon2, MP4, code scanning, full-text search, syntax trees, fonts. They run in
-  workers, never on the page's own thread.
+  workers, never on the page's own thread. A build writes each one a program
+  can use as a file beside the page (`assets/zip.<hash>.wasm`), which the
+  page fetches when it is first called and the browser keeps; a page built
+  `--single` carries them inside.
 - **The kit** (`kit/`) is about 770 components written in Mote (buttons,
   dialogs, tables, chat, code blocks). A capitalised tag the page does not
   declare is looked for there; a page carries only those it uses.

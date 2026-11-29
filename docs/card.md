@@ -37,6 +37,7 @@ meets `else` or `?` at once · in markup a space ends a value: anything with an 
 mote dev app.mote       serve it, reload on save        mote check app.mote [--json]   what is wrong, and the fix
 mote test app.mote      run its `test` blocks (the back end's rules, hooks, fns, jobs): no browser  docs/testing.md
 mote build app.mote     dist/: installable, offline     mote build app.mote --single   one HTML file (opens from file://)
+                        a battery (zip img pdf syntax re sql charts …) is a file, assets/<name>.<hash>.wasm, fetched at its first call; --single holds them inside
 mote serve dist         serve a built directory         mote card                      this card
 mote editor vscode      set an editor up (cursor neovim helix …; `mote lsp` is its server)          docs/editor-plugin.md
 mote tree app.mote      the syntax tree as written, with where each part starts and ends (--json)

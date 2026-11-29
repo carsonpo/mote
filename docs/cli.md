@@ -73,6 +73,7 @@ Writes an installable app into `dist` (or `--out dir`):
 | `sw.js` | The service worker. It stores the build when installed and answers from that store first, so the app opens offline (a page of a program drawn ahead is asked of the back end first, and taken from the store only offline). A new build is a new store, fetched in the background. |
 | `icon.svg` or `icon.png` | The app's icon, if one sits beside the entry. With both, the SVG is the tab's icon and the PNG the home screen's (a phone takes no SVG there). Otherwise `icon-192.png` and `icon-512.png` are made: the app's first letter on its accent colour. |
 | `assets/<name>.<hash>.<ext>` | The files in `assets/` that the page names. |
+| `assets/<battery>.<hash>.wasm` | Each battery the program can use (`zip`, `img`, `pdf`, `syntax`, `search`, `re`, a chart's `plot`, `sqlite` with its glue as `assets/sqlite.<hash>.js`, …): the wasm as it is, under a name with its contents' hash in it. The page holds none of it and fetches each when something first calls it, once; a page that never calls a battery never downloads it. They are in the service worker's store, so an installed app has them offline. Serve them as `application/wasm`, compressed, and to be kept for good (`cache-control: public, max-age=31536000, immutable`), as the back end and `mote serve` do. |
 | everything under `public/` | As it is, under the names it has. |
 | `agent.json`, `llms.txt` | What agents are told ([agents.md](agents.md)). |
 | `server/main.js` | The back end, if the program has one ([back-end.md](back-end.md)). |
@@ -96,7 +97,7 @@ from the program: nothing is downloaded, nothing is run.
 
 | File | What |
 |---|---|
-| `<file>.gz` | Beside each text file of the page of 1 KB or more (`.html .js .mjs .css .svg .json .webmanifest .txt .xml .map .md .csv`): the same bytes, gzipped by the compiler's own deflate. The back end sends it to a browser that takes gzip ([back-end.md](back-end.md#running-it)). A `.gz` an earlier build left beside a file that no longer gets one is removed. |
+| `<file>.gz` | Beside each text file of the page of 1 KB or more (`.html .js .mjs .css .svg .json .webmanifest .txt .xml .map .md .csv`), and each battery's `.wasm`: the same bytes, gzipped by the compiler's own deflate. The back end sends it to a browser that takes gzip ([back-end.md](back-end.md#running-it)). A `.gz` an earlier build left beside a file that no longer gets one is removed. |
 | `Dockerfile` | The built folder in a container: `FROM` a named version of the Bun image (never `latest`), the folder copied to `/app`, `MOTE_DATA=/data` as a volume, the user `bun` (not root), `HEALTHCHECK` on `/healthz`, `STOPSIGNAL SIGTERM`, `CMD ["bun", "server/main.js"]`. Build it from `dist`: `docker build -t app dist`. Everything in `dist` is copied, so keep secrets out of it and give them with `--env-file`. |
 | `.env.example` | Every `env("KEY")` the program reads with its key written out, each with where it is read (`# app.mote:12`), then the `MOTE_*` settings this program's back end reads (and `PORT`), each with what it is when unset. A key that is worked out (`env(name)`) cannot be listed. |
 
@@ -105,7 +106,10 @@ a dot; `mote serve` does not either. Both files are written again by every
 build.
 
 **`--single`** writes one HTML file and nothing else: no manifest, no
-service worker, no icons. Assets are carried inside the page. It opens from
+service worker, no icons. Assets are carried inside the page, and so is
+every battery the program can use (deflated, as base64: a page with
+`Markdown` on it is some 130 KB larger for `syntax` and `re`, which a build
+that is not `--single` keeps out of the page). It opens from
 `file://`. `public/` files are not copied. (A back end's `server/main.js`
 is still written if the program has one.)
 
@@ -123,7 +127,10 @@ Serves the page and reloads every open tab when a source file is saved
 printed, and shown in the page in place of the app.
 
 - Files with an extension are served from `public/`, then from beside the
-  entry (so `assets/hero.jpg` is served as it lies).
+  entry (so `assets/hero.jpg` is served as it lies). A battery's file
+  (`assets/zip.<hash>.wasm`), which a build would write, is answered from
+  the compiler's own copy: the page fetches its batteries as a built one
+  does, when each is first called.
 - A program with `server fn`s gets its back end too: run with Bun on the
   next port up (4871), started again on every change, with `/rpc/…` passed
   on to it. Its data is in `.data` beside the entry unless `MOTE_DATA` says
@@ -140,6 +147,12 @@ It listens on 127.0.0.1 only.
 
 `mote serve dist --port 4870` serves a built directory as any static host
 would. It does not run a back end: for that, `bun dist/server/main.js`.
+A file whose name has its contents' hash in it (`assets/logo.1a2b3c4d.png`,
+a battery's `assets/zip.1a2b3c4d.wasm`) is sent to be kept for good
+(`immutable`), everything else to be asked for each time; text and wasm go
+gzipped to a browser that takes it (the `.gz` a build wrote beside the
+file, or packed as it is sent); `.wasm` is `application/wasm`, so a battery
+is compiled as it arrives.
 
 ## mote test
 
@@ -619,4 +632,4 @@ with `rustc` alone. No crate is downloaded. The binary is
 | Assets | `compiler/src/assets.rs` |
 | `--perf` | `compiler/src/perf.rs`, `compiler/src/moves.rs` |
 | Embedding the runtime, icons, batteries | `compiler/build.rs` |
-| Recorded behaviour | `tests/all.sh` (`real_pwa`, `real_perf`), `tests/expect/real_pwa.txt` |
+| Recorded behaviour | `tests/all.sh` (`real_pwa`, `real_perf`, `real_batteries`: what a build's page holds and fetches, and when), `tests/expect/real_pwa.txt`, `tests/expect/real_batteries.txt` |

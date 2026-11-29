@@ -33,5 +33,22 @@ await app.send("Input.insertText", { text: "early" });
 const during = await app.eval(`!!document.getElementById("mote-ahead") + ", n " + document.querySelector("#slown").textContent`);
 await app.settled();
 console.log("typed while the first drawing stood (" + stood + "; then: first drawing there " + during + "): after the change the field holds " + JSON.stringify(await app.eval(`document.querySelector("#early").value`)) + ", the page says " + JSON.stringify(await app.eval(`document.querySelector("#typedOut").textContent`)) + " and " + JSON.stringify(await app.eval(`document.querySelector("#slown").textContent`)) + ", the caret is in it: " + (await app.eval(`document.activeElement?.id == "early" && !document.getElementById("mote-ahead")`)));
+// And pressed while the first drawing stands (the script has run, and waits for its call): the
+// press puts the script's drawing there, and is a press on it.
+await app.send("Page.navigate", { url: at + "/slow" });
+let waiting = false;
+for (let i = 0; i < 300 && !waiting; i++) {
+  waiting = await app.eval(`document.documentElement.dataset.ahead == "1" && !!document.querySelector("#mote-ahead #pressEarly")`).catch(() => false);
+  if (!waiting) await new Promise((ok) => setTimeout(ok, 5));
+}
+const [px, py] = await app.eval(`(r => [r.x + r.width / 2, r.y + r.height / 2])(document.querySelector("#mote-ahead #pressEarly").getBoundingClientRect())`);
+await app.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: px, y: py });
+await app.send("Input.dispatchMouseEvent", { type: "mousePressed", x: px, y: py, button: "left", clickCount: 1 });
+const swapped = await app.eval(`!document.getElementById("mote-ahead")`);
+await app.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: px, y: py, button: "left", clickCount: 1 });
+await new Promise((ok) => setTimeout(ok, 100));
+const once = await app.eval(`document.querySelector("#pressedOut").textContent`);
+await app.settled();
+console.log("pressed while the first drawing stood (" + waiting + "; the press put the script's drawing there: " + swapped + "): the page says " + JSON.stringify(once) + ", and when its call is in " + JSON.stringify(await app.eval(`document.querySelector("#pressedOut").textContent + ", " + document.querySelector("#slown").textContent`)));
 console.log("faults: " + JSON.stringify(app.errors ?? []));
 await app.close();

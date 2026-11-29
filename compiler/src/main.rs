@@ -36,6 +36,7 @@ mod icons;
 mod img;
 mod index;
 mod js;
+mod lazy;
 mod lex;
 mod lsp;
 mod model;
@@ -88,6 +89,8 @@ mod tests_admin;
 mod tests_back;
 #[cfg(test)]
 mod tests_back_more;
+#[cfg(test)]
+mod tests_batteries;
 #[cfg(test)]
 mod tests_data;
 #[cfg(test)]

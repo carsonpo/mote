@@ -5,7 +5,7 @@
 // caller, so every file call says "no such thing" and SQLite never asks
 // twice. What is used is the C API as it is exported.
 //
-// SQG(bytes of the wasm) -> {open, load, run, batch, save, close, version,
+// SQG(bytes of the wasm, or the module compiled) -> {open, load, run, batch, save, close, version,
 // dirty}; `dirty` is set by any statement that is not read-only.
 // A database is a number. Values cross as JavaScript's: null, numbers,
 // strings, Uint8Array (blobs); an integer past 2^53 comes back as a string.
@@ -31,7 +31,7 @@ const SQG = async (wasm) => {
     _munmap_js: () => -52,
   }, { get: (t, k) => t[k] ?? no });
   const wasi = new Proxy({ environ_sizes_get: (n, s) => { const v = new DataView(memory.buffer); v.setUint32(n, 0, true); v.setUint32(s, 0, true); return 0; }, environ_get: () => 0 }, { get: (t, k) => t[k] ?? (() => 52) });
-  const x = (await WebAssembly.instantiate(await WebAssembly.compile(wasm), { env, wasi_snapshot_preview1: wasi })).exports;
+  const x = (await WebAssembly.instantiate(wasm.byteLength === undefined ? wasm : await WebAssembly.compile(wasm), { env, wasi_snapshot_preview1: wasi })).exports;
   x.__wasm_call_ctors?.();
   const enc = new TextEncoder, dec = new TextDecoder;
   const u8 = () => new Uint8Array(memory.buffer), dv = () => new DataView(memory.buffer);

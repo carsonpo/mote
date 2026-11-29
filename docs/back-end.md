@@ -3004,9 +3004,20 @@ What to know:
   first drawing stays on the screen until that is in, and the script's
   drawing is laid out behind it, unseen; three seconds at most, or until
   the person presses a key or a pointer. So nothing blinks to a page that
-  is still filling. Until then only the first drawing's links answer;
-  what is typed into one of its fields, and the caret, go over to the
-  script's own field as the drawings change places.
+  is still filling. Before the script has run, only the first drawing's
+  links answer (as links: the page loads whole). Once it has, a press on
+  the first drawing puts the script's drawing in its place at once and is
+  a press on that: the button or the link the script drew there takes it.
+  What is typed into one of the first drawing's fields, and the caret, go
+  over to the script's own field as the drawings change places.
+- **Batteries are drawn with, and asked for early.** A page that draws
+  with a battery (the kit's `Markdown` and `Highlight` with `syntax`, a
+  pattern with `re`) is drawn with it here too: the Markdown is in the HTML
+  that arrives. In the browser the script fetches those batteries' files
+  before its own drawing is whole ([text.md](text.md#mental-model)), so the
+  page sent names them in its head (`<link rel=preload as=fetch>`): the
+  browser asks for them beside the page, and the first drawing stands until
+  they are in. A page drawn without a battery names none.
 - **Its head says what the page is.** The title the page set as it was
   drawn (`root title=`, `title(…)`) and its [`root
   description=`](markup.md#values-of-the-whole-page) are written into the `<title>` and the
@@ -4441,7 +4452,7 @@ then `auth.me()`.
 dist/index.html            the page (and manifest, service worker, icons, assets, public files)
 dist/server/main.js        the back end: one module for Bun
 dist/server/api.json       the back end described (and, with --api, openapi.json and client.ts)
-dist/*.gz                  beside each text file of 1 KB or more: what the back end sends a browser that takes gzip
+dist/*.gz                  beside each text file of 1 KB or more, and each battery's .wasm: what the back end sends a browser that takes gzip
 dist/Dockerfile            the folder in a container: a named version of Bun, not root, data in /data, a health check
 dist/.env.example          every secret("KEY") (required) and env("KEY") the program reads, with where, and the MOTE_* settings it uses
 ```
@@ -4497,10 +4508,10 @@ How the page's files are sent:
 
 | | |
 |---|---|
-| A file whose name carries its hash (`assets/logo.1a2b3c4d.png`: every file named with `asset("…")` or as an `image`'s source) | `cache-control: public, max-age=31536000, immutable`: a browser or a CDN keeps it and never asks again. A changed file is a new name. |
+| A file whose name carries its hash (`assets/logo.1a2b3c4d.png`: every file named with `asset("…")` or as an `image`'s source; and each battery the page can use, `assets/syntax.1a2b3c4d.wasm`, which the page fetches when it first calls it, as `application/wasm`) | `cache-control: public, max-age=31536000, immutable`: a browser or a CDN keeps it and never asks again. A changed file is a new name. |
 | Everything else (`index.html`, `sw.js`, the manifest, icons, what is in `public/`) | `cache-control: no-cache`: kept, and asked about each time. |
 | The page (`/`, `index.html`, any address in the app) | an `etag` of its contents; a request with that `If-None-Match` is answered `304` with no body. |
-| A text file with a `.gz` beside it | the `.gz`, with `content-encoding: gzip` and the file's own `content-type`, to a request whose `accept-encoding` takes gzip; `vary: accept-encoding` either way. A `.gz` older than its file is not used. |
+| A text file, or a battery's `.wasm`, with a `.gz` beside it | the `.gz`, with `content-encoding: gzip` and the file's own `content-type`, to a request whose `accept-encoding` takes gzip; `vary: accept-encoding` either way. A `.gz` older than its file is not used. |
 | `Range: bytes=…` | `206` with that part of the file itself (never of the `.gz`), `416` for a part that is not there. |
 | Every answer the back end gives | `x-content-type-options: nosniff`. |
 | The page | `content-security-policy: frame-ancestors 'self'` ([`MOTE_FRAME`](#the-open-line-origins-and-frames) says otherwise). |

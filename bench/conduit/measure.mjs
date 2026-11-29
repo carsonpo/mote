@@ -2,7 +2,7 @@
 // removes it), printed as one line: RESULT {json}. run.sh calls it for each app, each kind and each run:
 //
 //   SITE=mote|exact|react|next|svelte BASE=http://127.0.0.1:6101 MODE=load|early|interact|memory \
-//   [VIEW=phone] [CPU=4] [NET=slow] [PAGE=article] [PRESS=article] DUMP=<the API's /api/dump, saved> \
+//   [VIEW=phone] [CPU=4] [NET=slow] [PAGE=article] [PRESS=article] [NOSW=1] DUMP=<the API's /api/dump, saved> \
 //   node tests/real.mjs about:blank bench/conduit/measure.mjs
 //
 // load      a cold load of home or of an article (PAGE): first and largest contentful paint, when the list (or
@@ -134,6 +134,11 @@ const measure = async (page) => {
   // A service worker's own requests are not slowed by the protocol's network profile: every request goes to the
   // network as the page makes it (no app's worker is wanted on a first visit anyway).
   await page.send("Network.setBypassServiceWorker", { bypass: true });
+  // (NOSW=1: no service worker at all, for a measurement that says so. A worker that stores files as it is
+  // installed fetches them unslowed, and they reach the page through the browser's cache: a page that fetches a
+  // file when it first needs it, as Mote's does a battery, then finds it there. Without one it fetches it itself.)
+  // (The page is told the browser has none, before any script of it runs: it then registers none.)
+  if (process.env.NOSW) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `Object.defineProperty(Navigator.prototype, "serviceWorker", {get: () => undefined, configurable: true})` });
   await page.send("Performance.enable");
   if (slow) await page.send("Network.emulateNetworkConditions", { offline: false, latency: 150, downloadThroughput: 1600000 / 8, uploadThroughput: 750000 / 8 });
   if (cpu > 1) await page.send("Emulation.setCPUThrottlingRate", { rate: cpu });

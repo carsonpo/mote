@@ -326,6 +326,12 @@ pub struct Gen {
     pub off_used: bool,
     /// The wasm batteries the program calls, by name.
     pub batteries: BTreeSet<&'static str>,
+    /// Where `re`'s engine is a file of the build (`lazy.rs`): the components drawn only once it
+    /// is here, those that ask for it as they are drawn, and (set for the one element about to
+    /// be written) that the component now being written is already under its `if REQ()`.
+    pub re_gate: std::rc::Rc<HashSet<String>>,
+    pub re_warm: std::rc::Rc<HashSet<String>>,
+    pub(crate) re_open: bool,
     /// The program's shapes as written, for what a typed read of a table is told (`emit/sheets.rs`).
     pub shape_tys: HashMap<String, Vec<(String, Ty)>>,
     /// `check(value, Shape)` and `schema(Shape)`: the shape described, by where the fn's name
@@ -447,6 +453,9 @@ impl Gen {
             tok: false,
             off_used: false,
             batteries: BTreeSet::new(),
+            re_gate: Default::default(),
+            re_warm: Default::default(),
+            re_open: false,
             shape_tys: HashMap::new(),
             outside: Default::default(),
             locals: HashSet::new(),

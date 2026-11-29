@@ -269,12 +269,25 @@ pub fn dockerfile() -> String {
     )
 }
 
-/// Whether a file of the built app gets a `.gz` beside it: text, and big enough to be worth it.
+/// Whether a file of the built app gets a `.gz` beside it: text (and a battery's wasm, which
+/// packs as text does), and big enough to be worth it.
 pub fn zips(name: &str, len: usize) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     len >= 1024
         && matches!(
             ext.as_str(),
-            "html" | "js" | "mjs" | "css" | "svg" | "json" | "webmanifest" | "txt" | "xml" | "map" | "md" | "csv"
+            "html"
+                | "js"
+                | "mjs"
+                | "css"
+                | "svg"
+                | "json"
+                | "webmanifest"
+                | "txt"
+                | "xml"
+                | "map"
+                | "md"
+                | "csv"
+                | "wasm"
         )
 }

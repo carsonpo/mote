@@ -22,10 +22,12 @@ const draw = (w, h, type = "image/jpeg") => `(async () => {
   return btoa(s);
 })()`;
 
-// In every worker made after this, a wasm module's memory may grow to so many 64 KiB pages and no further.
+// In every worker made after this, a wasm module's memory may grow to so many 64 KiB pages and no further:
+// where a module is compiled, its bytes are given that most first. (A battery of a build is a file the page
+// fetches and compiles for its workers, runtime/page/lazy.mote: so on the page too, and from the bytes.)
 const hold = (pages) => `(() => {
   const Real = Blob;
-  const front = ${JSON.stringify(`const compile=WebAssembly.compile;WebAssembly.compile=b=>{
+  const front = ${JSON.stringify(`const compile=WebAssembly.compile;WebAssembly.compileStreaming=r=>Promise.resolve(r).then(x=>x.arrayBuffer()).then(b=>WebAssembly.compile(b));WebAssembly.compile=b=>{
     const d=new Uint8Array(b),out=[...d.subarray(0,8)];let at=8;
     const num=()=>{let v=0,s=0,x;do{x=d[at++];v|=(x&127)<<s;s+=7}while(x&128);return v>>>0};
     const leb=v=>{const o=[];do{let x=v&127;v>>>=7;o.push(v?x|128:x)}while(v);return o};
@@ -36,6 +38,7 @@ const hold = (pages) => `(() => {
       at=end}
     return new Response(new Blob(parts)).arrayBuffer().then(compile)};`)}.replace("PAGES", ${pages});
   window.Blob = class extends Real { constructor(parts, how) { super(parts && typeof parts[0] == "string" && parts[0].includes("onmessage") ? [front, ...parts] : parts, how); } };
+  (0, eval)(front);
 })()`;
 
 export default async (page) => {

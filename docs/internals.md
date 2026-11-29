@@ -157,7 +157,8 @@ everyone only after `cargo build`.
 | `page/routes.mote` | `RT` `RTA` `RS` `HR` | Routes; the page's whole address, origin and links. |
 | `page/virtual.mote` | `VR` `VLS` `SEEN` | `for … virtual`: the rows in view drawn, spacers for the rest, sizes in Fenwick trees over the lines, the row at the top held still, keys, aria, a place kept for coming back; a row of one by key or place, `el.inView`, `el.shown`; `seen=`. |
 | `page/screen.mote` | `RO` `SC` `SCI` `SCP` `SCF` | `root` (values of the whole page, less motion); `screen`, `scheme`, in front and focused; `screen.idle`; print; the whole screen. |
-| `page/workers.mote` | `WK` `NWS` `WX` | The worker pool; ending a call in a worker that a `newest` action called off; loading a battery's wasm. |
+| `page/workers.mote` | `WK` `NWS` `WX` | The worker pool; ending a call in a worker that a `newest` action called off; a battery's wasm in a worker, asked of the page or unpacked there. |
+| `page/lazy.mote` | `BL` `WXL` `REQ` | The batteries as files of the build ([Batteries](#batteries)): fetched and compiled by the page when first asked for, and handed to the workers; `re`'s engine fetched before a pattern can run. |
 | `page/batteries.mote` | `A2` `BU` `MP` `AU` | The drivers of argon2, mp4, aud; `b.url()`. |
 | `page/chart.mote` | `CH` | The `chart` element: data into columns, the charts' own worker and the plot battery in it, painting the draw list, the axes' words, the pointer, zoom and brush, the keyboard, groups ([charts.md](charts.md)). |
 | `shared/batteries.mote` | `SY` `SE` `FT` `ZP` `IM` | The drivers of syntax, search, font, zip and img: the back end has them too. |
@@ -184,7 +185,7 @@ everyone only after `cargo build`.
 | `page/editor.mote`, `terminal.mote`, `flow.mote` | `ED` `TM` `FL` | The widgets. |
 | `shared/bytes.mote` | `rmv` `BY` `BYJ` `BYN` `SHA` `HMAC` `CEQ` `CRC` `RND` `CV` | `remove`, bytes (`join`; `read` and `write`), hashing (`crypto.hash`, `hmac`, `equal`, `crc32`), random, a field's number. |
 | `shared/check.mote` | `CHK` | `check(value, Shape)`: a value held to a shape as api.json describes it (the checker writes the description, `types/outside.rs`), the path and what is there when it differs. |
-| `shared/patterns.mote` | `RE` | `re`. |
+| `shared/patterns.mote` | `RE` `REI` `INF` | `re`; its engine made from the wasm carried beside it (the back end, a page that is one file), and the inflate that needs. |
 | `shared/net.mote` | `NET` | `net`. |
 | `shared/js.mote`, `page/js.mote` | `XJ` `XJB` | `extern js`: a file loaded once, its export called and waited for, what it gives checked against the declared type, `mote:gone` for an element handed to it; where the page's files are found from ([js.md](js.md)). |
 | `shared/time.mote` | `TI` | `time`: a moment in a zone and a language, on `Intl`. |
@@ -402,18 +403,50 @@ frees everything. A battery's pure core (`core.rs`) is also compiled into
 the compiler's unit tests (`#[path]` in `main.rs`), where it is tested
 natively.
 
-**Embedded.** `build.rs` holds each wasm with `include_bytes!`. When a
-program uses a battery (`g.batteries` in `emit.rs`), the wasm is deflated,
-written as base64, and handed to the worker pool beside the battery's
-driver (`worker` in `finish`): `WK([…fns],{IM,IMW:"…base64…",WX})`.
+**Carried.** `build.rs` holds each wasm with `include_bytes!`. When a
+program uses a battery (`g.batteries` in `emit.rs`), the page is handed it
+beside the battery's driver (`worker` in `finish`), in one of two ways
+(`Carry` in `build.rs`):
+
+- **As a file of the build** (`mote build`, `mote dev`). The wasm is written
+  once, as it is, at `assets/<battery>.<hash>.wasm` (`batteries()` in
+  `build.rs`: the first eight digits of its contents' hash, as an asset's
+  name has, so the back end and any host that knows the convention send it
+  to be kept for good), and the page carries only that path:
+  `WK([…fns],{IM,IMW:"assets/img.1a2b3c4d.wasm",WX})`. Nothing of a battery
+  is in the page, and none is fetched until something calls it. The files
+  are in the service worker's list, so an installed app has them offline;
+  with a back end a `.gz` is written beside each (`ops::zips`); `mote dev`
+  writes nothing and answers the path from the compiler's own copy
+  (`battery_at`).
+- **Inside the page** (`mote build --single`, which is one file and opens
+  from `file://`, where nothing can be fetched; and `mote test`): deflated,
+  as base64, `IMW:"…"`.
+
+A path has a `.` in it and base64 never has: the runtime tells the two apart
+by that.
 
 **Called.** A call compiles to `await W("IM",[op,…args],moved,token)`
 (`runtime/page/workers.mote`). The pool sends it to a free worker. In the
 worker, the driver (a part such as `IM` in `runtime/page/batteries.mote`)
-calls `WX(driver, IMW)` to inflate, compile and instantiate the wasm on
-first use, copies the arguments into its memory, calls it, and copies the
-answer out. A driver's text is sent to the worker as it is, so it may use
-only its parameters, its locals, itself, `WX` and the host.
+calls `WX(driver, IMW)` for the wasm on first use, copies the arguments into
+its memory, calls it, and copies the answer out. A driver's text is sent to
+the worker as it is, so it may use only its parameters, its locals, itself,
+`WX` and the host.
+
+**Fetched by the page, once.** Where `IMW` is a path, `WX` asks the page for
+it (`postMessage([0, path])`) and waits. The page (part `BL`,
+`runtime/page/lazy.mote`; `WXL` ties it to the pool) fetches the file and
+compiles it as it arrives (`WebAssembly.compileStreaming`, or from the bytes
+where the host does not say `application/wasm`), keeps the promise by path,
+and answers every worker that asks with the module (`[0, path, module]`: a
+module is handed over, not compiled again). So a battery is fetched on its
+first call and compiled once however many workers run it; the address is
+the page's own (`document.baseURI`: a worker made from a text has none);
+and a page drawn ahead counts the fetch among what its first drawing waits
+for. A file that cannot be fetched fails the call (`[0, path, 0, words,
+"offline"]`: a failure of kind `offline`, said as a call the back end could
+not be reached for), is forgotten, and is asked for again by the next call.
 
 **On the back end** there is no pool: `runtime/server/batteries.mote` runs
 the same wasm in place. `search`, `syntax`, `font`, `zip`, `img`, `xlsx` and `pdf` are offered there
@@ -425,13 +458,54 @@ engine (also compiled into the compiler, which reads a written-out pattern
 with it: `types/re.rs`, H300 to H303, and into any battery that wants it:
 `#[path = "../re/core.rs"] mod re;`); `batteries/re/lib.rs` is its wasm
 interface, with an allocator of its own that gives memory back, since the
-compiled patterns and the last text stay between calls. Its wasm, deflated,
-goes beside part `RE` (`runtime/shared/patterns.mote`) as `REW` on a page and
-on the back end alike (`runtime_for` in `build.rs`), and part `INF` inflates
-it at once. Its Unicode tables are `batteries/re/tables.rs`, written by
-`tools/re-tables.mjs` from Node's own RegExp; `tests/re_table.mjs` writes the
-cases the engine is held to (`cargo test re_`), and `tests/re_diff.mjs`
-holds the runtime part to the host's RegExp on random patterns.
+compiled patterns and the last text stay between calls. Part `RE`
+(`runtime/shared/patterns.mote`) drives it. Its Unicode tables are
+`batteries/re/tables.rs`, written by `tools/re-tables.mjs` from Node's own
+RegExp; `tests/re_table.mjs` writes the cases the engine is held to (`cargo
+test re_`), and `tests/re_diff.mjs` holds the runtime part to the host's
+RegExp on random patterns.
+
+Where the engine comes from depends on the build, as for the others:
+
+- On the back end, and in a page that is one file, its wasm, deflated, goes
+  beside `RE` as `REW`, and part `REI` makes it when a pattern is first run
+  (part `INF` inflates it at once).
+- In a page of `mote build` or `mote dev` it is a file like any battery,
+  `assets/re.<hash>.wasm`, and `REW` is its path. A pattern cannot wait for
+  a fetch, so the engine is brought **before any code that can run a pattern
+  runs**, and `compiler/src/lazy.rs` works out where that is, from the
+  program's names alone:
+  - *The page's own lines run one* (a top-level `state`, `derive` or
+    `resource`, a model's `check`, the markup outside every component, a fn
+    that runs one and that nothing is seen to call, a component that does
+    and is always drawn). Then the page waits: its head asks for the file
+    as the page arrives (`<link rel=preload as=fetch crossorigin>`), and
+    its script begins with `await REP();`.
+  - *Only components do.* A component whose own code can run a pattern (its
+    declarations, its markup, its handlers, the fns they call) is drawn
+    under the engine's arrival: where one is written, `view.rs` writes
+    `I(parent,REQ,…)`, an `if` on `REQ()`, which is true at once when the
+    engine is here, and otherwise asks for it and turns true when it
+    arrives. Nothing of the component runs before. A component that only
+    draws such components says `REP();` as it is drawn, so the file is on
+    its way before the inner one needs it. A page that never draws one never
+    fetches the engine. And while the engine is on its way, a worker's
+    answer waits for it (`workers.mote`): what is drawn from the answer (a
+    Markdown document's links) is then drawn whole, not a moment after the
+    words around it.
+
+  This is sound because code runs only by being named: whatever runs a
+  pattern was reached, name by name, from the page's own lines (the page
+  waited) or from a gated component's (it was drawn after), and the engine,
+  once here, stays. Names are read without scopes, so a local that shadows
+  `re` only makes the answer more careful. Part `REQ`
+  (`runtime/page/lazy.mote`) holds `REP` and `REQ`. If the file cannot be
+  fetched, nothing hangs: the page starts, the gates open, and a pattern
+  that is then run fails as a wrong pattern does (kind `offline`) and asks
+  for the engine again. The kit's `Markdown` is the common case: its links
+  and pictures test an address with `re`, so they are gated, and a page
+  with Markdown on one route fetches `syntax` and `re` when that route is
+  first shown.
 
 **Charts keep their data.** `plot` (and `layouts`, the same code built with
 `--cfg rare`: the rarer charts and the tree and flow layouts) is driven not by
@@ -439,12 +513,30 @@ the pool but by a worker of the charts' own (`runtime/page/chart.mote`, part
 `CH`, which makes it from `chartServe`'s text), because a chart's columns stay
 in the battery between calls: a frame is sent once, and then only views are
 asked for. Its allocator gives memory back (`batteries/plot/wasm.rs`). The
-compiler hands both over as `CHI("…","…")`, the second only where the program
-names a rarer chart (`tables::chart_rare`). [charts.md](charts.md).
+compiler hands both over as `CHI("…","…")` (paths or base64, as above), the
+second only where the program names a rarer chart (`tables::chart_rare`); the
+worker asks the page for a file the same way the pool's do, when a chart first
+needs it. [charts.md](charts.md).
 
 SQLite is the exception: it is the SQLite project's own wasm, driven by
 `batteries/sqlite/glue.js` in a worker of its own
-(`runtime/page/storage.mote`, part `SQ`).
+(`runtime/page/storage.mote`, part `SQ`). In a build both are files
+(`assets/sqlite.<hash>.wasm`, and the glue as `assets/sqlite.<hash>.js`),
+fetched when a database is first opened: `SQI("assets/sqlite.….js","assets/sqlite.….wasm")`.
+
+`tests/expect/real_batteries.txt` is the record of all this as a browser
+sees it (what the page holds, what it asks for and when, a file that is
+gone, offline, `--single`, drawn ahead); `compiler/src/tests_batteries.rs`
+holds the compiler's side.
+
+**A page drawn ahead** (`render=ahead`) runs the same script in the back
+end's drawing process, where a battery's file is fetched from the back end
+itself, as any call of the page's is (`runtime/server/aheadwork.mote`), and
+each module is compiled once for the process. The files a page was drawn
+with are written into the head of the page sent, as `preload` links
+(`runtime/server/ahead.mote`), so the browser asks for them beside the page
+and not after its script has run. The back end's own batteries are as they
+were: inside `server/main.js`.
 
 ## Adding a namespace: a worked example
 

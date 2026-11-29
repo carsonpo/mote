@@ -228,6 +228,37 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
+/// A file of a build, as `mote serve` sends it: one whose name has its contents' hash in it
+/// (`assets/logo.1a2b3c4d.png`, a battery's `assets/zip.1a2b3c4d.wasm`) to be kept for good,
+/// as the back end and a static host send it, and anything else never kept; text
+/// and wasm packed, for a browser that takes gzip (the `.gz` a build wrote beside it, if one
+/// did; else packed here).
+fn respond_file(mut s: TcpStream, root: &Path, name: &str, body: &[u8], gzip: bool) {
+    let hashed = name.strip_prefix("assets/").is_some_and(|rest| {
+        let mut parts = rest.rsplit('.');
+        let (last, before) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let hash = |p: &str| p.len() == 8 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        !rest.contains('/') && (hash(before) || (hash(last) && parts.next().is_some()))
+    });
+    // (Only a `.gz` written after the file itself: one left beside a file changed since is not its own.)
+    let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let beside = root.join(format!("{name}.gz"));
+    let packed = (gzip && crate::ops::zips(name, body.len())).then(|| {
+        std::fs::read(&beside)
+            .ok()
+            .filter(|_| written(&beside) >= written(&root.join(name)))
+            .unwrap_or_else(|| crate::flate::gzip(body, 6))
+    });
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nVary: Accept-Encoding\r\n{}Connection: close\r\n\r\n",
+        content_type(name),
+        packed.as_ref().map_or(body.len(), |p| p.len()),
+        if hashed { "public, max-age=31536000, immutable" } else { "no-store" },
+        if packed.is_some() { "Content-Encoding: gzip\r\n" } else { "" }
+    );
+    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(packed.as_deref().unwrap_or(body)));
+}
+
 fn respond(mut s: TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -262,9 +293,26 @@ pub fn serve_dir(root: &Path, port: u16) -> ExitCode {
         let root = root.to_path_buf();
         std::thread::spawn(move || {
             let mut line = String::new();
-            if BufReader::new(&s).read_line(&mut line).is_err() {
+            let mut reader = BufReader::new(&s);
+            if reader.read_line(&mut line).is_err() {
                 return;
             }
+            // (Whether the asker takes gzip: `accept-encoding: gzip`, and not `gzip;q=0`.)
+            let mut gzip = false;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("accept-encoding:") {
+                    gzip = v.split(',').any(|one| {
+                        let mut parts = one.trim().split(';').map(str::trim);
+                        matches!(parts.next(), Some("gzip" | "*"))
+                            && parts.all(|p| p.strip_prefix("q=").is_none_or(|q| q.parse::<f32>().unwrap_or(1.0) > 0.0))
+                    });
+                }
+            }
+            drop(reader);
             let path = line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
             let mut name = path.trim_start_matches('/').to_string();
             if name.is_empty() || name.ends_with('/') {
@@ -274,7 +322,7 @@ pub fn serve_dir(root: &Path, port: u16) -> ExitCode {
             let kept =
                 name == "Dockerfile" || name.split('/').any(|part| part.starts_with('.') && part != ".well-known");
             match std::fs::read(root.join(&name)) {
-                Ok(bytes) if !name.contains("..") && !kept => respond(s, "200 OK", content_type(&name), &bytes),
+                Ok(bytes) if !name.contains("..") && !kept => respond_file(s, &root, &name, &bytes, gzip),
                 _ if kept => respond(s, "404 Not Found", "text/plain", b"not found"),
                 // (As `mote dev` does: a path with no file is an address in the app.)
                 // (Unless its routes are paths, `routes=paths`: then the page answers it, and reads it.)
@@ -389,7 +437,12 @@ fn handle(s: TcpStream, shared: &Shared, root: &Path) {
     if name.contains('.') && !name.contains("..") {
         match std::fs::read(root.join("public").join(name)).or_else(|_| std::fs::read(root.join(name))) {
             Ok(bytes) => respond(s, "200 OK", content_type(name), &bytes),
-            Err(_) => respond(s, "404 Not Found", "text/plain", b"not found"),
+            // (A battery the page asks for, which a build would have written beside it: there
+            // is no build here, so it is answered from the compiler's own copy.)
+            Err(_) => match crate::build::battery_at(name) {
+                Some(bytes) => respond(s, "200 OK", content_type(name), bytes),
+                None => respond(s, "404 Not Found", "text/plain", b"not found"),
+            },
         }
         return;
     }

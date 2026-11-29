@@ -3413,6 +3413,55 @@ real_openapi() {
   echo "lines that hold the key: $(grep -c 'hk_run_secret' "$out/openapi.log")"
 }
 
+# The batteries as files of the build: none in the page, each fetched when first needed (the
+# page asks for nothing at home), a file that is gone fails the call and the next call fetches
+# it, an installed app has them with the server stopped; and `--single` holds them all.
+real_batteries() {
+  out="$here/out"
+  rm -rf "$out/batteries" "$out/batteries-broken" "$out/batteries-single"
+  "$mote" build "$here/batteries/app.mote" --out "$out/batteries" >/dev/null || return
+  "$mote" build "$here/batteries/app.mote" --out "$out/batteries-single" --single >/dev/null || return
+  cp -R "$out/batteries" "$out/batteries-broken"
+  rm "$out/batteries-broken"/assets/zip.*.wasm
+  taken 6164 && return
+  taken 6165 && return
+  "$mote" serve "$out/batteries" --port 6164 >/dev/null 2>&1 &
+  pid=$!
+  "$mote" serve "$out/batteries-broken" --port 6165 >/dev/null 2>&1 &
+  broken=$!
+  sleep 0.4
+  MOTE_SERVER_PID=$pid WHOLE=http://localhost:6164/ BROKEN=http://localhost:6165/ WHOLE_DIR="$out/batteries" BROKEN_DIR="$out/batteries-broken" \
+    node "$here/real.mjs" http://localhost:6164/ "$here/batteries.real.mjs" 2>&1
+  kill $pid $broken 2>/dev/null
+  wait $pid $broken 2>/dev/null
+  SINGLE_DIR="$out/batteries-single" node "$here/real.mjs" "$out/batteries-single/index.html" "$here/batteries.real.mjs" 2>&1
+  # Drawn ahead (`render=ahead`): the Markdown is in the page the back end sends, which names in
+  # its head the batteries it was drawn with, and no other page names any; and a page whose own
+  # line runs a pattern is drawn with it, and waits for `re` as it starts.
+  taken 6166 && return
+  taken 6167 && return
+  rm -rf "$out/batteries-ahead" "$out/batteries-start" "$out/batteries-ahead-data"
+  "$mote" build "$here/batteries_ahead/app.mote" --out "$out/batteries-ahead" >/dev/null || return
+  "$mote" build "$here/batteries_start/app.mote" --out "$out/batteries-start" >/dev/null || return
+  (cd "$out/batteries-ahead" && MOTE_LOG=off MOTE_DATA="$out/batteries-ahead-data" exec bun server/main.js --port 6166 >/dev/null 2>&1) &
+  pid=$!
+  (cd "$out/batteries-start" && MOTE_LOG=off MOTE_DATA="$out/batteries-ahead-data" exec bun server/main.js --port 6167 >/dev/null 2>&1) &
+  start=$!
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do curl -s -o /dev/null http://127.0.0.1:6166/healthz && curl -s -o /dev/null http://127.0.0.1:6167/healthz && break; sleep 0.1; done
+  sent() {
+    page=$(curl -s "$1")
+    echo "$2: drawn $(echo "$page" | grep -c 'id=mote-ahead ') | $(echo "$page" | grep -o '<div id=mote-ahead .*<script type=application/json id=mote-ahead-calls>' | grep -o 'id="drawn-ahead"\|href="https://example.com/a"\|data-lang="js"\|<span id="plain">[^<]*\|<span id="digits">[^<]*' | tr '\n' ' ')| its head asks for: $(echo "$page" | grep -o '<link rel=preload as=fetch crossorigin href="[^"]*">' | sed -E 's/.*href="assets\/([a-z0-9]+)\.[0-9a-f]{8}\.([a-z]+)">/\1.\2/' | tr '\n' ' ')| it holds a battery: $(echo "$page" | grep -c 'const REW="[A-Za-z0-9+/]\{200\}')"
+  }
+  sent http://127.0.0.1:6166/ "the page sent for /"
+  sent http://127.0.0.1:6166/doc "the page sent for /doc"
+  sent http://127.0.0.1:6167/ "the page whose own line runs a pattern"
+  echo "the battery as the back end sends it: $(curl -s -o /dev/null -D - -H 'accept-encoding: gzip' "http://127.0.0.1:6166/$(cd "$out/batteries-ahead" && ls assets/syntax.*.wasm)" | tr -d '\r' | grep -i '^content-type\|^content-encoding\|^cache-control' | sort | tr '\n' ' ')"
+  PHASE=ahead AHEAD=http://127.0.0.1:6166/ node "$here/real.mjs" about:blank "$here/batteries.real.mjs" 2>&1
+  PHASE=start node "$here/real.mjs" http://127.0.0.1:6167/ "$here/batteries.real.mjs" 2>&1
+  kill $pid $start 2>/dev/null
+  wait $pid $start 2>/dev/null
+}
+
 # Which to run: every one, or only those named (`tests/all.sh real_boxes
 # counter`, `tests/all.sh --accept real_kit`). A change to one example needs
 # only that example's runs.

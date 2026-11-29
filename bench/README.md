@@ -113,8 +113,9 @@ call into the module and a record made in JavaScript, and the engine finds a mat
 its VM). A tokeniser's loop, a match's end at a given place, runs on the engine's lazy DFA and is
 about level. On a pattern that makes backtracking blow up, the host's time doubles with each
 character, and an engine that runs in time linear in the text answers at once: that is what a
-pattern from anyone (a search box, a filter rule) needs. The module is 78 KB of base64 in a page
-that uses `re`.
+pattern from anyone (a search box, a filter rule) needs. The module is a file of the build
+(`assets/re.<hash>.wasm`: 156 KB, 60 KB gzipped), fetched once, before the first code that can
+run a pattern, and kept; a page built `--single` carries it instead, as 78 KB of base64.
 
 
 ## Long lists

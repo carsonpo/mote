@@ -46,6 +46,97 @@ const SQLITE: &[u8] = include_bytes!("../../batteries/sqlite/sqlite3.wasm");
 const SQLITE_GLUE: &str = include_str!("../../batteries/sqlite/glue.js");
 include!(concat!(env!("OUT_DIR"), "/runtime_mote.rs"));
 
+/// The glue as a page carries it: without its comment lines.
+fn sqlite_glue() -> String {
+    SQLITE_GLUE.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+}
+
+/// A battery as a file of a build: the name it is asked for by here, the path it is written at
+/// and fetched from (`assets/syntax.1a2b3c4d.wasm`: its contents' hash in the name, as an
+/// asset's is, so the back end and any host that knows the convention serve it to be kept for
+/// good), and its bytes.
+pub struct Battery {
+    pub name: &'static str,
+    pub path: String,
+    pub bytes: std::borrow::Cow<'static, [u8]>,
+}
+
+/// Every battery, as a file. (`sqlite.js` is SQLite's glue: the one that is not wasm.)
+pub fn batteries() -> &'static [Battery] {
+    static ALL: std::sync::OnceLock<Vec<Battery>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let wasm: [(&'static str, &'static [u8]); 16] = [
+            ("argon2", ARGON2),
+            ("zip", ZIP),
+            ("xlsx", XLSX),
+            ("img", IMG),
+            ("mp4", MP4),
+            ("aud", AUD),
+            ("scan", SCAN),
+            ("search", SEARCH),
+            ("font", FONT),
+            ("syntax", SYNTAX),
+            ("grammar", GRAMMAR),
+            ("plot", PLOT),
+            ("layouts", LAYOUTS),
+            ("pdf", PDF),
+            ("re", RE),
+            ("sqlite", SQLITE),
+        ];
+        let mut all: Vec<Battery> = wasm
+            .into_iter()
+            .map(|(name, bytes)| {
+                let hash = pwa::hash(&[bytes]);
+                Battery { name, path: format!("assets/{name}.{}.wasm", &hash[..8]), bytes: bytes.into() }
+            })
+            .collect();
+        let glue = sqlite_glue().into_bytes();
+        let hash = pwa::hash(&[&glue]);
+        all.push(Battery { name: "sqlite.js", path: format!("assets/sqlite.{}.js", &hash[..8]), bytes: glue.into() });
+        all
+    })
+}
+
+/// The battery written at `path` in a build, if it is one: what `mote dev` answers with, having
+/// no build to read it from.
+pub fn battery_at(path: &str) -> Option<&'static [u8]> {
+    batteries().iter().find(|b| b.path == path).map(|b| &*b.bytes)
+}
+
+/// How a page carries its batteries: as files beside it, each fetched when it is first needed
+/// (`mote build`, `mote dev`), or inside itself (`mote build --single`, which is one file and
+/// opens from `file://`, where there is nothing to fetch; and `mote test`).
+struct Carry {
+    files: bool,
+    /// The batteries the page names, in the order it came to them: what the build writes.
+    named: std::cell::RefCell<Vec<&'static str>>,
+}
+
+impl Carry {
+    /// What stands in the page for battery `name`: its path, or its wasm deflated, as base64.
+    /// (A path has a `.` in it and base64 never has: the runtime tells them apart by that.)
+    fn of(&self, name: &'static str) -> String {
+        let b = batteries().iter().find(|b| b.name == name).expect("a battery by that name");
+        if self.files {
+            let mut named = self.named.borrow_mut();
+            if !named.contains(&name) {
+                named.push(name);
+            }
+            return b.path.clone();
+        }
+        if name == "sqlite.js" {
+            return pwa::base64(&b.bytes);
+        }
+        pwa::base64(&crate::flate::deflate(&b.bytes, 9))
+    }
+
+    /// The files to write: each battery the page named.
+    fn written(&self) -> Vec<(String, Vec<u8>)> {
+        let named = self.named.borrow();
+        batteries().iter().filter(|b| named.contains(&b.name)).map(|b| (b.path.clone(), b.bytes.to_vec())).collect()
+    }
+}
+
 /// The runtime's files written in Mote: each one's path under `runtime/` and its text. They are
 /// the ones built into the compiler, or, when `MOTE_RUNTIME` names a folder, the ones there now
 /// (so the runtime can be worked on without building the compiler again).
@@ -269,9 +360,10 @@ fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<Stri
         .filter(|s| want.contains(s.name.as_str()))
         .map(|s| format!("{}{}\n", crate::srcmap::part(&s.name), s.js))
         .collect();
-    // `re` runs its own engine, the wasm, deflated, as base64, beside it (on a page and on the
-    // back end alike: it is called where it is used, not in a worker).
-    if want.contains("RE") {
+    // `re` runs its own engine where it is called, not in a worker. Part REI makes it from the
+    // wasm, deflated, as base64, beside it: on the back end, and in a page that is one file. (A
+    // page of a build fetches it as a file, part REQ: `finish` says where.)
+    if want.contains("REI") {
         static PACKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let packed = PACKED.get_or_init(|| pwa::base64(&crate::flate::deflate(RE, 9)));
         js = format!("const REW=\"{packed}\";\n{js}");
@@ -1860,6 +1952,13 @@ fn finish(
         decls.push_str(&m.loader());
         decls.push_str("WSL();");
     }
+    // The batteries: files of the build, or inside the page.
+    let carry = Carry { files: matches!(mode, Mode::Pwa | Mode::Dev), named: Default::default() };
+    // Where `re`'s engine is a file, what waits for it (lazy.rs): the page's start, or the
+    // components that can run a pattern, each where it is drawn.
+    let re_lazy = if carry.files { crate::lazy::re(&body, &server_only) } else { Default::default() };
+    g.re_gate = std::rc::Rc::new(re_lazy.gate.clone());
+    g.re_warm = std::rc::Rc::new(re_lazy.warm.clone());
     g.items(&body.items, &mut decls);
     let worker = |g: &Gen| {
         // The worker's source is these fns' own text, read back at run time.
@@ -1868,30 +1967,30 @@ fn finish(
         if g.used.contains("rmv") {
             helpers.push("rmv".into());
         }
-        // A battery: the fn that drives it, and its wasm, deflated, as base64.
-        for (name, f, wasm) in [
-            ("argon2", "A2", ARGON2),
-            ("zip", "ZP", ZIP),
-            ("img", "IM", IMG),
-            ("mp4", "MP", MP4),
-            ("aud", "AU", AUD),
-            ("scan", "SN", SCAN),
-            ("search", "SE", SEARCH),
-            ("syntax", "SY", SYNTAX),
-            ("font", "FT", FONT),
-            ("pdf", "PB", PDF),
+        // A battery: the fn that drives it, and its wasm (its file's path, or itself: `Carry`).
+        for (name, f) in [
+            ("argon2", "A2"),
+            ("zip", "ZP"),
+            ("img", "IM"),
+            ("mp4", "MP"),
+            ("aud", "AU"),
+            ("scan", "SN"),
+            ("search", "SE"),
+            ("syntax", "SY"),
+            ("font", "FT"),
+            ("pdf", "PB"),
         ] {
             if g.batteries.contains(name) {
-                helpers.push(format!("{f},{f}W:\"{}\"", pwa::base64(&crate::flate::deflate(wasm, 9))));
+                helpers.push(format!("{f},{f}W:\"{}\"", carry.of(name)));
             }
         }
         // A grammar of the program's own: its battery beside the driver of `syntax`.
         if g.batteries.contains("grammar") || (g.batteries.contains("syntax") && GRAMMARS.get()) {
-            helpers.push(format!("GRW:\"{}\"", pwa::base64(&crate::flate::deflate(GRAMMAR, 9))));
+            helpers.push(format!("GRW:\"{}\"", carry.of("grammar")));
         }
         // Tables: the driver, and the workbook battery's wasm only where a workbook is read or written.
         if g.batteries.contains("xlsx") {
-            helpers.push(format!("SH,XLW:\"{}\"", pwa::base64(&crate::flate::deflate(XLSX, 9))));
+            helpers.push(format!("SH,XLW:\"{}\"", carry.of("xlsx")));
         } else if g.batteries.contains("csv") {
             helpers.push("SH".into());
         }
@@ -1918,6 +2017,8 @@ fn finish(
         format!("WK([{}],{{{}}});", fns.join(","), helpers.join(","))
     };
     let mark = g.errs.len();
+    // Whether the page's start waits for `re`'s engine: its head then asks for the file.
+    let mut re_waits = false;
     let (html, js) = match g.html_nodes(&body.view) {
         // Nothing on the page can change, so no JavaScript ships.
         Some(h) => (h, String::new()),
@@ -1930,6 +2031,14 @@ fn finish(
             // (What a run of a `newest` action waits for may be in a worker: it is stopped there.)
             if g.off_used && g.used.contains("NW") {
                 g.u("NWS");
+            }
+            // (Where the batteries are files, the page answers the workers that ask for one: BL.)
+            let filed = carry.files && g.off_used && g.batteries.iter().any(|b| *b != "csv");
+            if filed {
+                g.u("WXL");
+            }
+            if carry.files && (g.used.contains("CH") || g.used.contains("SQ")) {
+                g.u("BL");
             }
             let mut start = if g.off_used { worker(&g) } else { String::new() };
             // The app's own words, by language (words.rs): the language is chosen before anything is drawn.
@@ -1955,21 +2064,17 @@ fn finish(
                 ));
             }
             if g.used.contains("CH") {
-                // A chart's batteries, deflated, as base64, for the charts' own worker (the
-                // rarer layouts only where a chart names one).
-                let layouts =
-                    if g.chart_layouts { pwa::base64(&crate::flate::deflate(LAYOUTS, 9)) } else { String::new() };
-                start.push_str(&format!("CHI(\"{}\",\"{layouts}\");", pwa::base64(&crate::flate::deflate(PLOT, 9))));
+                // A chart's batteries, for the charts' own worker (the rarer layouts only where
+                // a chart names one).
+                let layouts = if g.chart_layouts { carry.of("layouts") } else { String::new() };
+                start.push_str(&format!("CHI(\"{}\",\"{layouts}\");", carry.of("plot")));
             }
             if g.used.contains("SQ") {
-                // The glue as text and the wasm, deflated, as base64: both go to its worker.
-                let glue: String =
-                    SQLITE_GLUE.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-                start.push_str(&format!(
-                    "SQI(atob(\"{}\"),\"{}\");",
-                    pwa::base64(glue.as_bytes()),
-                    pwa::base64(&crate::flate::deflate(SQLITE, 9))
-                ));
+                // The glue and the wasm, for its worker: each a file's path, or the glue as text
+                // and the wasm deflated, both as base64.
+                let glue = carry.of("sqlite.js");
+                let glue = if carry.files { format!("\"{glue}\"") } else { format!("atob(\"{glue}\")") };
+                start.push_str(&format!("SQI({glue},\"{}\");", carry.of("sqlite")));
             }
             // The local models: the schema the engine reads, and the steps that bring the
             // browser's database to it when the page first uses one.
@@ -2036,7 +2141,24 @@ fn finish(
             } else {
                 "document.body.append(f);"
             };
-            (String::new(), format!("{}{start}{decls}const f=F();{view}{put}", runtime(&g.used)))
+            // `re`'s engine: inside the page (part REI), or a file that is here before any
+            // pattern runs (part REQ): the page's start waits for it where its own lines run
+            // one, and otherwise the components that do are drawn under it (lazy.rs).
+            let mut rew = String::new();
+            if g.used.contains("RE") {
+                if carry.files {
+                    g.u("REQ");
+                    // (Used, and nothing was found to wait for it: then the page does.)
+                    re_waits = re_lazy.start || g.re_gate.is_empty();
+                    rew = format!("const REW=\"{}\";\n", carry.of("re"));
+                    if re_waits {
+                        start.insert_str(0, "await REP();");
+                    }
+                } else {
+                    g.u("REI");
+                }
+            }
+            (String::new(), format!("{rew}{}{start}{decls}const f=F();{view}{put}", runtime(&g.used)))
         }
     };
 
@@ -2585,6 +2707,10 @@ fn finish(
                 code.push_str(&format!("\n{call}"));
             }
         }
+        // (`re` on the back end: its engine is carried, and made when a pattern is first run.)
+        if s.used.contains("RE") {
+            s.u("REI");
+        }
         let (rt, missing) = server_runtime(&s.used);
         doors =
             ["AUTH", "NOTE", "FILE", "LIVE", "RTS", "PEER", "UG"].into_iter().filter(|p| s.used.contains(p)).collect();
@@ -2742,6 +2868,12 @@ fn finish(
     }
     let cover = if edges { ",viewport-fit=cover" } else { "" };
     o.push_str(&format!("<meta name=viewport content=\"width=device-width,initial-scale=1{cover}\">"));
+    // (The page's start waits for `re`'s engine: it is asked for as the page arrives, not after.)
+    if re_waits {
+        let at = batteries().iter().find(|b| b.name == "re").map(|b| b.path.as_str()).unwrap_or("");
+        // (Written as the back end writes the ones a page drawn ahead used, which looks for this one: ahead.mote.)
+        o.push_str(&format!("<link rel=preload as=fetch crossorigin href=\"{at}\">"));
+    }
     // Another site's scripts, by their exact addresses (`extern script`, js.rs).
     o.push_str(&scripts);
     if let Some(t) = &theme {
@@ -2776,6 +2908,9 @@ fn finish(
         files.push(("manifest.webmanifest".into(), pwa::manifest(&title, &accent, &icons).into_bytes()));
         // The files in `assets/` that the page names.
         files.append(&mut g.assets.files);
+        // The batteries the page can use, each a file fetched when it is first needed. (They
+        // are in the service worker's list with the rest, so an installed app has them offline.)
+        files.extend(carry.written());
         // Everything under `public/` beside the entry ships as it is.
         if let Some(d) = dir {
             public_files(&d.join("public"), "", &mut files);

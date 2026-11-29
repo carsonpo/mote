@@ -4,6 +4,15 @@ The RealWorld "Conduit" Medium clone, read side (the home feed with article prev
 and pages; a tag's feed; an article with its body and comments; moving between them without
 loading a page), built five ways and measured in the same Chrome:
 
+> **Since these tables were measured**, `mote build` stopped writing a page's batteries into its
+> HTML: each is a file of the build, fetched when first called. Mote alone was measured again, the
+> old build beside the new: [after-batteries.md](after-batteries.md). Home is 31.2 KB before
+> pictures where the tables below say 151.9 (SvelteKit's is 47.5), and slowed it answers input at
+> 366 ms where they say 1,019; an article costs what it did, in three requests; and the first
+> article opened by a press on a cold, slow connection is slower (932 ms where a reload took 287).
+> The tables, [results.json](results.json) and the words under them are the run of 2026-11-29 as it
+> was, Mote's rows included; the other four are not changed by this.
+
 1. **Mote**: [mote/app.mote](mote/app.mote), one file, `routes=paths render=ahead`.
 2. **Exact** (Expo's framework): its own Conduit, `apps/realworld` of
    [expo/exact](https://github.com/expo/exact), as it is.

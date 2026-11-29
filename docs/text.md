@@ -31,6 +31,21 @@ Four tools, by how they run:
   compiled to wasm, run in a worker. Every call waits and can fail, so they
   go in an action, a task or a resource ([reactivity.md](reactivity.md)).
 
+**What they cost a page.** None of the four is in the page of a build. Each
+is a file beside it (`assets/syntax.<hash>.wasm`: 153 KB, 61 KB gzipped;
+`re` 156 and 60; `search` 45; `font` 73), fetched once, when something first
+needs it, and kept by the browser for good. A battery is fetched by its
+first call, so a page that never calls `syntax.parse` never downloads it. `re`
+cannot wait where it is called, so it is fetched before the code that can
+call it runs: when a component that runs a pattern is first drawn (it is
+drawn the moment the engine arrives), or, where the page's own top-level
+lines run one, as the page loads, which then starts when it is here. A
+route with `Markdown` on it fetches `syntax` and `re` when it is first
+shown; the other routes fetch nothing. If a file cannot be fetched (offline,
+and not installed), the call fails with kind `offline` and the next call
+tries again. `mote build --single` carries them inside the one file
+instead. How: [internals.md](internals.md#batteries).
+
 All four work in a `server fn` too (but `font.use`, which is the page's).
 
 ## Patterns
