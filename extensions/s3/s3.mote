@@ -1,0 +1,248 @@
+// S3: files in a bucket of any S3-compatible store (AWS S3, Cloudflare R2, Backblaze B2,
+// MinIO, …), over its HTTP API, every request signed with SigV4 (the aws extension's
+// sigv4.mote) and its answers read with `xml`. An extension: ordinary Mote,
+// taken with
+//
+//   use "pkg:s3/s3.mote"
+//
+// and the aws extension, which it stands on, said in mote.toml beside it too
+// (aws = "…/extensions/aws").
+//
+// Settings of the back end's surroundings:
+//
+//   S3_BUCKET        the bucket
+//   S3_KEY_ID        the access key's id. Unset: the back end's AWS keys, as the aws
+//                    extension finds them (AWS_ACCESS_KEY_ID, or a role's)
+//   S3_SECRET        its secret. Read with `secret(…, "")`: never written to the log; it may
+//                    be unset only when S3_KEY_ID is too.
+//   S3_REGION        the region signed for: us-east-1 unsaid; "auto" for R2
+//   S3_ENDPOINT      the store's address: https://<account>.r2.cloudflarestorage.com,
+//                    https://s3.us-west-004.backblazeb2.com, http://localhost:9000.
+//                    Unset: AWS's, https://s3.<region>.amazonaws.com
+//   S3_STYLE         "path" (https://endpoint/bucket/key) or "virtual"
+//                    (https://bucket.endpoint/key). Unset: virtual at AWS, path anywhere else
+//   S3_UPLOADS       for `s3UploadUrl`: the folder people's uploads go in ("uploads/")
+//   S3_PART_SIZE     how big each part of a large upload is, in bytes (8 MB; 5 MB at least)
+//
+// Every call can fail, with a sentence and a kind: "missing" (no such key), "auth" (the key
+// or its signature was refused: S3's code, SignatureDoesNotMatch, AccessDenied, …),
+// "invalid", "limited" (SlowDown), "store" (5xx), "offline".
+use "pkg:aws/aws.mote"
+
+fn s3Or(said: string, unset: string): string = said == "" ? unset : said
+
+fn s3Region(): string = s3Or(env("S3_REGION"), "us-east-1")
+
+fn s3Endpoint(): string = s3Or(env("S3_ENDPOINT"), `https://s3.${s3Region()}.amazonaws.com`)
+
+fn s3Virtual(): bool
+  let style = env("S3_STYLE")
+  if style != "" return style == "virtual"
+  return env("S3_ENDPOINT") == ""
+
+// Who signs: the store's own key, or (unset) the back end's AWS keys.
+fn s3Keys(): AwsKeys
+  if env("S3_KEY_ID") != ""
+    let said = secret("S3_SECRET", "")
+    if said == "" fail("S3_KEY_ID is set and S3_SECRET is not: set both, or neither (and the back end's AWS keys are used).", {kind: "auth"})?
+    return {id: env("S3_KEY_ID"), secret: said, token: ""}
+  return awsCredentials()?.keys
+
+// What is kept under a key.
+shape S3Object
+  key: string
+  size: number
+  etag: string
+  type: string
+  // When it was last written, in milliseconds (0 where the store did not say).
+  modified: number
+
+// An address that whoever holds it may use, until `until`: for a browser to send a file
+// straight to the bucket (PUT, with the `headers` given) or fetch one (GET).
+shape S3Presigned
+  url: string
+  method: string
+  headers: AwsPair[]
+  until: number
+
+// Where a key is: the host, and the path (the bucket's name first, in path style).
+fn s3Where(key: string): json
+  let base = s3Endpoint()
+  let scheme = base.slice(0, base.indexOf("://") + 3)
+  let host = base.slice(scheme.length).split("/")[0]
+  let bucket = env("S3_BUCKET")
+  if bucket == "" fail("Say which bucket: set S3_BUCKET.", {kind: "invalid"})?
+  if s3Virtual()
+    return {scheme, host: `${bucket}.${host}`, path: `/${key}`}
+  return {scheme, host, path: `/${bucket}/${key}`}
+
+fn s3Kind(status: number, code: string): string
+  if status == 404 || code == "NoSuchKey" return "missing"
+  if status == 401 || status == 403 return "auth"
+  if status == 429 || status == 503 || code == "SlowDown" return "limited"
+  if status >= 500 return "store"
+  return "invalid"
+
+// An answer's XML, read ("" or not XML: an element with nothing in it).
+fn s3Xml(text: string): json = xml.parse(text) else err => ({name: "Empty", local: "Empty", ns: "", attrs: {}, children: [], text: ""})
+
+// What the store refused, as its `<Code>` and `<Message>` say.
+fn s3Refused(what: string, a: json)
+  // (An answer asked for as bytes has its words there.)
+  let body = a.text != "" ? `${a.text}` : a.bytes.text()
+  let doc = s3Xml(body)
+  let code = xml.text(doc, "Code")
+  let said = xml.text(doc, "Message")
+  log.warn(`s3: ${what} was refused`, {status: a.status, code})
+  let words = a.status == 404 && code != "NoSuchBucket" ? `There is nothing at that key (${what}).` : `The store refused to ${what}: ${code == "" ? a.status : code}${said == "" ? "" : `, ${said}`}`
+  fail(words, {kind: s3Kind(a.status, code), data: {status: a.status, code, said}})?
+
+// One signed request. `query`: names and values; `body`: bytes or text ("" for none);
+// `headers`: more to sign and send.
+fn s3Ask(method: string, key: string, query: AwsPair[], headers: AwsPair[], body: bytes, what: string, asBytes: bool): json
+  let where = s3Where(key)?
+  let payload = crypto.hash(body)?
+  let signed = awsSign(s3Keys()?, {method, host: where.host, path: where.path, query, headers, payload}, awsHeader(s3Region(), "s3"), now())?
+  let sending = {}
+  for h in signed.headers
+    sending[h.name] = h.value
+  let address = `${where.scheme}${where.host}${signed.path}${signed.query == "" ? "" : `?${signed.query}`}`
+  let safe = method == "GET" || method == "HEAD" || method == "PUT" || method == "DELETE"
+  let a = net.send(method, address, {headers: sending, body: body.length > 0 ? body : none, bytes: asBytes, retries: safe ? 2 : 0, timeout: 120000}) else err => fail(`The store did not answer (${what}).`, {kind: "offline"})?
+  return a
+
+fn s3Some(): bytes = bytes("")
+
+// ---- Objects
+
+// Writes `data` at `key`; `type` is what it is served as.
+fn s3Put(key: string, data: bytes, type: string): S3Object
+  let headers: AwsPair[] = type == "" ? [] : [{name: "content-type", value: type}]
+  let a = s3Ask("PUT", key, [], headers, data, "write it", false)?
+  if !a.ok s3Refused("write it", a)?
+  return {key, size: data.length, etag: `${a.headers["etag"] ?? ""}`.replaceAll("\"", ""), type, modified: now()}
+
+// The bytes at `key` (fails with kind "missing" where there are none).
+fn s3Get(key: string): bytes
+  let a = s3Ask("GET", key, [], [], s3Some(), "read it", true)?
+  if !a.ok s3Refused("read it", a)?
+  return a.bytes
+
+// What is kept at `key`, or none.
+fn s3Head(key: string): S3Object?
+  let a = s3Ask("HEAD", key, [], [], s3Some(), "look at it", false)?
+  if a.status == 404 return none
+  if !a.ok s3Refused("look at it", a)?
+  let modified = Date.parse(`${a.headers["last-modified"] ?? ""}`)
+  return {key, size: Number(a.headers["content-length"] ?? 0) || 0, etag: `${a.headers["etag"] ?? ""}`.replaceAll("\"", ""), type: `${a.headers["content-type"] ?? ""}`, modified: modified > 0 ? modified : 0}
+
+// Takes away what is at `key` (S3 answers the same whether there was something or not).
+fn s3Delete(key: string): bool
+  let a = s3Ask("DELETE", key, [], [], s3Some(), "delete it", false)?
+  if !a.ok && a.status != 404 s3Refused("delete it", a)?
+  return true
+
+// The keys under `prefix`, `most` at most, in their order, page by page (ListObjectsV2).
+fn s3List(prefix: string, most: number): S3Object[]
+  let out: S3Object[] = []
+  let token = ""
+  while out.length < most
+    let query: AwsPair[] = [{name: "list-type", value: "2"}, {name: "max-keys", value: `${Math.min(1000, most - out.length)}`}]
+    if prefix != ""
+      query.push({name: "prefix", value: prefix})
+    if token != ""
+      query.push({name: "continuation-token", value: token})
+    let a = s3Ask("GET", "", query, [], s3Some(), "list the bucket", false)?
+    if !a.ok s3Refused("list the bucket", a)?
+    let doc = xml.parse(a.text)?
+    for c in xml.all(doc, "Contents")
+      let modified = Date.parse(xml.text(c, "LastModified"))
+      out.push({key: xml.text(c, "Key"), size: Number(xml.text(c, "Size")) || 0, etag: xml.text(c, "ETag").replaceAll("\"", ""), type: "", modified: modified > 0 ? modified : 0})
+    token = xml.text(doc, "NextContinuationToken")
+    if xml.text(doc, "IsTruncated") != "true" || token == ""
+      break
+  return out
+
+// ---- Large files: in parts
+
+// The size of a part: S3_PART_SIZE bytes, 8 MB unsaid. S3 takes 5 MB at least (but the
+// last), 10,000 parts at most.
+fn s3PartSize(): number = Number(env("S3_PART_SIZE")) || 8388608
+
+fn s3Begin(key: string, type: string): string
+  let headers: AwsPair[] = type == "" ? [] : [{name: "content-type", value: type}]
+  let a = s3Ask("POST", key, [{name: "uploads", value: ""}], headers, s3Some(), "begin an upload in parts", false)?
+  if !a.ok s3Refused("begin an upload in parts", a)?
+  let id = xml.text(xml.parse(a.text)?, "UploadId")
+  if id == "" fail("The store began no upload (no UploadId).", {kind: "store"})?
+  return id
+
+// One part (numbered from 1); its ETag, which finishing needs.
+fn s3Part(key: string, upload: string, n: number, data: bytes): string
+  let a = s3Ask("PUT", key, [{name: "partNumber", value: `${n}`}, {name: "uploadId", value: upload}], [], data, `send part ${n}`, false)?
+  if !a.ok s3Refused(`send part ${n}`, a)?
+  return `${a.headers["etag"] ?? ""}`
+
+fn s3Finish(key: string, upload: string, etags: string[]): S3Object
+  let parts = etags.map((e, i) => ({PartNumber: i + 1, ETag: e}))
+  let body = xml.write(xml.of("CompleteMultipartUpload", {Part: parts}, {xmlns: "http://s3.amazonaws.com/doc/2006-03-01/"})?)
+  let a = s3Ask("POST", key, [{name: "uploadId", value: upload}], [{name: "content-type", value: "application/xml"}], bytes(body), "finish the upload", false)?
+  // (S3 may answer 200 and say in the body that it failed.)
+  let doc = s3Xml(a.text)
+  if !a.ok || doc.local == "Error" s3Refused("finish the upload", a)?
+  return {key, size: 0, etag: xml.text(doc, "ETag").replaceAll("\"", ""), type: "", modified: now()}
+
+fn s3Abort(key: string, upload: string): bool
+  let a = s3Ask("DELETE", key, [{name: "uploadId", value: upload}], [], s3Some(), "abort the upload", false)?
+  return a.ok || a.status == 404
+
+// Writes a file of any size: as one request up to a part's size, else in parts (and the
+// parts are let go of if any fails, so nothing half-sent is kept and paid for).
+fn s3Upload(key: string, data: bytes, type: string): S3Object
+  let size = s3PartSize()
+  if data.length <= size return s3Put(key, data, type)?
+  let upload = s3Begin(key, type)?
+  let etags: string[] = []
+  let n = 0
+  while n * size < data.length
+    let etag = s3Part(key, upload, n + 1, data.slice(n * size, (n + 1) * size)) else err => ""
+    if etag == ""
+      s3Abort(key, upload) else false
+      fail(`Part ${n + 1} of ${key} could not be sent; the upload was let go of.`, {kind: "store"})?
+    etags.push(etag)
+    n += 1
+  let done = s3Finish(key, upload, etags) else err => none
+  if done == none
+    s3Abort(key, upload) else false
+    fail(`The upload of ${key} could not be finished; its parts were let go of.`, {kind: "store"})?
+  return {key, size: data.length, etag: done?.etag ?? "", type, modified: now()}
+
+// ---- Addresses for a browser
+
+// An address to fetch what is at `key`, for `seconds` (a week at most). `download`: a name
+// to save it as ("" to show it in place).
+fn s3PresignGet(key: string, seconds: number, download: string): S3Presigned
+  let where = s3Where(key)?
+  let query: AwsPair[] = download == "" ? [] : [{name: "response-content-disposition", value: `attachment; filename="${download.replaceAll("\"", "")}"`}]
+  let how = awsPresigned(s3Region(), "s3", seconds)
+  let signed = awsSign(s3Keys()?, {method: "GET", host: where.host, path: where.path, query, headers: [], payload: "UNSIGNED-PAYLOAD"}, how, now())?
+  return {url: `${where.scheme}${where.host}${signed.path}?${signed.query}`, method: "GET", headers: [], until: now() + how.expires * 1000}
+
+// An address a browser may PUT a file to, at `key`, for `seconds`, with the content-type
+// `type` (signed: the browser must send that type, and the file is served as it).
+fn s3PresignPut(key: string, seconds: number, type: string): S3Presigned
+  let where = s3Where(key)?
+  let headers: AwsPair[] = type == "" ? [] : [{name: "content-type", value: type}]
+  let how = awsPresigned(s3Region(), "s3", seconds)
+  let signed = awsSign(s3Keys()?, {method: "PUT", host: where.host, path: where.path, query: [], headers, payload: "UNSIGNED-PAYLOAD"}, how, now())?
+  return {url: `${where.scheme}${where.host}${signed.path}?${signed.query}`, method: "PUT", headers, until: now() + how.expires * 1000}
+
+// For a page: an address for whoever is signed in to send one file straight to the bucket,
+// under S3_UPLOADS/<their id>/, good for ten minutes. A presigned PUT cannot cap the size:
+// check `s3Head(key)` once the page says it is sent, and delete what is too big.
+server fn s3UploadUrl(name: string, type: string): S3Presigned requires signedIn limit 60 per hour
+  let me = auth.me()?
+  let parts = name.replaceAll("\\", "/").split("/")
+  let clean = parts[parts.length - 1].slice(0, 120)
+  let key = `${s3Or(env("S3_UPLOADS"), "uploads/")}${me?.id}/${uid()}-${clean == "" ? "file" : clean}`
+  return s3PresignPut(key, 600, type)?

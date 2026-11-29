@@ -1,0 +1,199 @@
+// What stands at a call's door besides its types: the `requires` test of a
+// `server fn` or a route, and its `limit`. Both are data the compiler wrote
+// (compiler/src/guard.rs).
+//
+// A test is a small tree, in the language a model's rules use: ["and", a, b],
+// ["or", a, b], ["not", a], ["==", x, y], ["!=", x, y], ["in", x, [y…]],
+// ["exists", Model, [[field, x]…]], ["call", rule, [x…]] (a `rule` of the
+// program's, by name), ["signedIn"], and a value alone (a bool). A value x is
+// ["a", i] the call's i-th argument (["a", i, field]: a field of it), ["p", name]
+// a part of a route's path, ["me"], ["email"] (`me.email`), ["set", KEY] (a
+// setting), or ["v", value]; after `in`, ["setl", KEY] is a setting's list.
+//
+// A limit is [how many, in how many seconds, by what]: a bucket of that many
+// calls which fills again at that rate, one for each caller. They are kept in
+// this process's memory: two back ends at one database each keep their own.
+
+host process, require
+
+// How often something may be done. `limitTake(key, count, seconds)` takes one
+// from the bucket `key` and gives 0, or, when the bucket is empty, how many
+// seconds until there is one again.
+// (Time is the back end's one clock, `NOW()`: a test that moves its clock fills its buckets.)
+part LIM needs CTX CLK
+  let buckets as limb = new Map()
+  // (Buckets that have filled up again say nothing: they are let go, a sweep every so many takes.)
+  let limitTakes as limn = 0
+  let limitSwept as limw = 0
+
+  fn limitSweep(now) as limsw
+    for [key, bucket] in buckets
+      if (now - bucket.at) / 1000 * bucket.rate + bucket.left >= bucket.most
+        buckets.delete(key)
+
+  fn limitTake(key, count, seconds) as LIM
+    let now = NOW()
+    limitTakes += 1
+    // (Many buckets at once is someone making them: they are swept, no more than once a second;
+    // and if they are all still in use, let go, sooner than kept without end.)
+    if limitTakes % 500 == 0 || (buckets.size > 200000 && now - limitSwept >= 1000)
+      limitSwept = now
+      limitSweep(now)
+      if buckets.size > 400000
+        buckets.clear()
+    let bucket = buckets.get(key)
+    if !bucket || bucket.most != count
+      bucket = {left: count, at: now, most: count, rate: count / seconds}
+      buckets.set(key, bucket)
+    bucket.left = Math.min(count, bucket.left + (now - bucket.at) / 1000 * bucket.rate)
+    bucket.at = now
+    if bucket.left >= 1
+      bucket.left -= 1
+      return 0
+    return Math.max(1, Math.ceil((1 - bucket.left) / bucket.rate))
+
+  // The failure of a call made too often: status 429, kind `limited`, and in its
+  // data how long to wait (`err.data.retryAfter`, seconds; the answer's `retry-after` too).
+  fn limited(seconds) as LIMF = Object.assign(Error("too many tries: wait " + (seconds == 1 ? "a second" : seconds + " seconds") + " and try again"), {said: 1, status: 429, sort: "limited", more: {retryAfter: seconds}})
+
+  // An address as a bucket is kept for it: an IPv4 address written as an IPv6
+  // one is the IPv4 address, and an IPv6 address is its first half (whoever has
+  // one address there has the rest of that half too).
+  fn limitAddress(address) as LIMA
+    let text = String(address ?? "").toLowerCase()
+    if text.startsWith("::ffff:") && text.includes(".")
+      return text.slice(7)
+    if !text.includes(":")
+      return text
+    let [head, tail] = text.split("::")
+    let first = head ? head.split(":") : []
+    let last = tail ? tail.split(":") : []
+    let groups = tail == undefined ? first : [...first, ...Array(Math.max(0, 8 - first.length - last.length)).fill("0"), ...last]
+    return groups.slice(0, 4).join(":") + "::/64"
+
+part GRD needs CTX LIM CLK uses MD
+  // The program's rules: {name: [how many values it takes, its test]}.
+  let ruleTable as grdt = {}
+
+  fn guardRules(table) as GRDR
+    ruleTable = table
+
+  // (`frame`: {args, params}: what the test's ["a", i] and ["p", name] read.)
+  fn guardValue(x, frame) as grdv
+    if x[0] == "a"
+      let given = frame.args[x[1]]
+      return (x.length > 2 ? given?.[x[2]] : given) ?? none
+    if x[0] == "p"
+      return frame.params?.[x[1]] ?? none
+    if x[0] == "me"
+      return context.getStore()?.user?.id ?? none
+    // (`me.email`, in lower case as it is kept; a setting as it was when the back end started.)
+    if x[0] == "email"
+      return context.getStore()?.user?.email ?? none
+    if x[0] == "set"
+      return ruleSetting(x)
+    return x[1] ?? none
+
+  // Whether a row of a model matches: one query, on the connection that only
+  // reads (or in the turn this call holds, if it holds one).
+  fn guardExists(name, pairs) as grde
+    wait modelOpened()
+    let m = modelOf(name)
+    let params = []
+    let tests = pairs.map(([field, value]) =>
+      params.push(toColumn(m.fields[field], value) ?? none)
+      return "mote_e." + quoted(field) + " IS ?"
+    )
+    let statement = "SELECT EXISTS (SELECT 1 FROM " + quoted(name) + " AS mote_e" + (tests.length ? " WHERE " + tests.join(" AND ") : "") + ") AS ok"
+    if modelHolding()
+      return !!(wait modelRun(statement, params))[0].ok
+    let apart = wait modelApart(() => modelRun(statement, params, 1))
+    if apart
+      return !!apart[0][0].ok
+    let token = wait modelTake(false)
+    try
+      return !!(wait modelRun(statement, params))[0].ok
+    finally
+      wait modelGive(token, false)
+
+  // A rule's answer for these values, worked out once in a call: the next test
+  // of the call that names it with the same values is given the same answer.
+  fn guardRule(name, values) as GRDC
+    let rule = ruleTable[name]
+    if !rule
+      throw Error("there is no rule " + name)
+    let store = context.getStore()
+    let key = name + "\n" + JSON.stringify(values) + "\n" + (store?.user?.id ?? "")
+    if store
+      store.rules ??= new Map()
+    let kept = store?.rules
+    if kept?.has(key)
+      return kept.get(key)
+    let answer = guardTest(rule[1], {args: values})
+    kept?.set(key, answer)
+    return answer
+
+  fn guardTest(test, frame) as grdx
+    let kind = test[0]
+    if kind == "and"
+      return (wait guardTest(test[1], frame)) && (wait guardTest(test[2], frame))
+    if kind == "or"
+      return (wait guardTest(test[1], frame)) || (wait guardTest(test[2], frame))
+    if kind == "not"
+      return !(wait guardTest(test[1], frame))
+    if kind == "==" || kind == "!="
+      return (guardValue(test[1], frame) == guardValue(test[2], frame)) == (kind == "==")
+    if kind == "in"
+      let left = guardValue(test[1], frame)
+      return ruleItems(test[2]).some(one => guardValue(one, frame) == left)
+    if kind == "exists"
+      return wait guardExists(test[1], test[2].map(pair => [pair[0], guardValue(pair[1], frame)]))
+    if kind == "call"
+      return wait guardRule(test[1], test[2].map(one => guardValue(one, frame)))
+    if kind == "signedIn"
+      return !!context.getStore()?.user
+    // `secondFactor(minutes)`: a session (never a bearer) that showed its second factor, in
+    // the last so many seconds (0: at all). Refused, it is said as its own kind (`guard`).
+    if kind == "second"
+      let store = context.getStore()
+      let u = store?.user
+      let ok = !!u?.sid && !u.key && (u.second ?? 0) > 0 && (test[1] == 0 || NOW() - u.second <= test[1] * 1000)
+      if !ok && store
+        store.wantsSecond = true
+      return ok
+    // `scope("orders:read")`: a session (its person has every scope of their own), or a bearer that holds it.
+    if kind == "scope"
+      let u = context.getStore()?.user
+      return !!u && (!u.key || u.key.scopes.includes(test[1]) || u.key.scopes.includes("*"))
+    // `apiCall`: the call came with an API key or a token.
+    if kind == "api"
+      return !!context.getStore()?.user?.key
+    return guardValue(test, frame) == true
+
+  // What a limit is counted by: who is signed in, else the caller's address;
+  // or what the program said (`by ip`, `by` an argument).
+  fn guardKey(by, frame) as grdk
+    let store = context.getStore()
+    let address = "ip:" + limitAddress(store?.ip)
+    if by == "ip"
+      return address
+    if by && by != "me"
+      return "by:" + JSON.stringify(guardValue(by, frame))
+    return store?.user?.id ? "me:" + store.user.id : address
+
+  // Stands at the door: nothing when the call may go on; else the failure it
+  // is answered with ({status, words, sort, data}). Called in the call's own
+  // context, after its arguments were checked and before its body.
+  // (`label`: the call's name, which the limit's bucket is kept under.)
+  fn guard(spec, label, args, params) as GRD
+    let frame = {args: args ?? [], params}
+    if spec.t && !(wait guardTest(spec.t, frame))
+      // (A second factor asked for and not shown is said so, for the page to ask for it.)
+      if context.getStore()?.wantsSecond
+        return {status: 403, words: "a second factor is asked for: the code from your app, or your passkey", sort: "second"}
+      return {status: 403, words: "you may not do that", sort: "refused"}
+    if spec.l
+      let seconds = limitTake(label + "|" + guardKey(spec.l[2], frame), spec.l[0], spec.l[1])
+      if seconds
+        let no = limited(seconds)
+        return {status: 429, words: no.message, sort: "limited", data: no.more}

@@ -1,0 +1,160 @@
+// `proc`: other programs, started by the back end.
+//
+// A command is a list: the program, then each argument as it is to arrive.
+// Nothing here goes through a shell, so no text is ever read as a command.
+// A program is started as the head of a group of its own, so that stopping it
+// stops what it started too; every one still running is stopped when the back
+// end is (SIGTERM, SIGINT, or its own end).
+
+host Bun, process, require, TESTM
+
+part PROC needs STOP uses TEST
+  let children as prch = new Set()
+  let watched as prwd = false
+
+  // The program and all it started; the program alone where it has no group.
+  fn stopChild(child) as prst
+    try
+      process.kill(-child.pid, "SIGTERM")
+    catch
+      try
+        child.kill()
+      catch
+        return
+
+  fn watchExit() as prwx
+    if watched
+      return
+    watched = true
+    let stopAll = () =>
+      for child in children
+        stopChild(child)
+    process.on("exit", stopAll)
+    onStop(40, stopAll)
+
+  // Starts the program. What comes back is {child, state, finished}: `finished`
+  // is a promise of {code, out, err, cut}, or of a failure if it ran out of time.
+  // With `lines`, each line of what it prints is also kept in `state.lines` until asked for.
+  fn begin(cmd, options, lines) as prbg
+    if !Array.isArray(cmd) || !cmd.length || cmd.some(part => typeof part != "string")
+      throw Error("proc: a command is a list of texts, the program first")
+    let o = options ?? {}
+    let max = o.max ?? 10485760
+    watchExit()
+    let child = undefined
+    try
+      child = Bun.spawn({
+        cmd
+        cwd: o.cwd ?? undefined
+        env: {...process.env, ...o.env}
+        stdin: o.input instanceof Uint8Array ? o.input : o.input != none ? new TextEncoder().encode(String(o.input)) : "ignore"
+        stdout: "pipe"
+        stderr: "pipe"
+        detached: true
+      })
+    catch e
+      throw Error("proc: `" + cmd[0] + "` could not be started: " + (e?.message ?? e))
+    children.add(child)
+    let state = {out: "", err: "", raw: [], size: 0, cut: false, late: false, stopped: false, ended: false, lines: [], held: 0, wakers: []}
+    let wake = () =>
+      for waker in state.wakers.splice(0)
+        waker()
+    // (A line is kept for whoever asks; past `max` waiting characters they are let go, and `cut` says so.)
+    let keepLine = line =>
+      if !lines
+        return
+      let clean = line.endsWith("\r") ? line.slice(0, -1) : line
+      if state.held + clean.length > max
+        state.cut = true
+        return
+      state.held += clean.length
+      state.lines.push(clean)
+    // Reads one of its two streams to the end: all of it into `out` or `err` (up to `max`), and line by line.
+    fn read(stream, name)
+      let decoder = new TextDecoder()
+      let part = ""
+      for wait piece in stream
+        // (With `bytes: true`, what it prints is kept as bytes, up to `max` of them, and not as text.)
+        if o.bytes && name == "out"
+          if state.size + piece.length > max
+            state.cut = true
+            piece = piece.slice(0, max - state.size)
+          state.raw.push(piece)
+          state.size += piece.length
+          continue
+        let text = decoder.decode(piece, {stream: true})
+        if state[name].length + text.length > max
+          state.cut = true
+          state[name] += text.slice(0, max - state[name].length)
+        else
+          state[name] += text
+        if lines
+          let found = (part + text).split("\n")
+          part = found.pop()
+          found.forEach(keepLine)
+          wake()
+      if part
+        keepLine(part)
+    fn finish()
+      let timer = o.timeout ? setTimeout(() =>
+        state.late = true
+        stopChild(child)
+      , o.timeout) : none
+      let reading = Promise.all([read(child.stdout, "out"), read(child.stderr, "err")]).catch(() => none)
+      wait child.exited
+      clearTimeout(timer)
+      children.delete(child)
+      // (Something it started may still hold its streams open: what is there now is read, and no more is waited for.)
+      wait Promise.race([reading, new Promise(ok => setTimeout(ok, state.late || state.stopped ? 200 : 1000))])
+      state.ended = true
+      wake()
+      if state.late
+        throw Error("proc: `" + cmd[0] + "` took longer than " + o.timeout + " ms, and was stopped")
+      // (One a signal ended has the code a shell gives it: 128 and the signal's number.)
+      let code = child.exitCode ?? 128 + (require("node:os").constants.signals[child.signalCode] ?? 0)
+      let done = {code, out: state.out, err: state.err, cut: state.cut}
+      if o.bytes
+        let all = new Uint8Array(state.size)
+        let at = 0
+        for piece in state.raw
+          all.set(piece, at)
+          at += piece.length
+        done.bytes = all
+      return done
+    let finished = finish()
+    // (A failure nobody has asked for yet is not a fault of the back end's.)
+    finished.catch(() => none)
+    return {child, state, finished}
+
+  // `proc.run(cmd, options)`: runs it to its end.
+  fn run(cmd, options) as PRR
+    // (In a test no program is run: the test says what the command answers.)
+    if typeof TPROC != "undefined"
+      return wait TPROC(cmd, options)
+    return wait begin(cmd, options, false).finished
+
+  // `proc.start(cmd, options)`: starts it and comes back at once with a handle:
+  // `line()` is the next line it printed (none once it has ended and all are read),
+  // `stop()` ends it, `done()` waits for its end.
+  fn start(cmd, options) as PRS
+    if typeof TPROC != "undefined"
+      throw Error("proc.start: a test starts no program, and has no stand-in for one that is watched as it runs (`proc.run` has: `given proc \"…\" answers {code: 0, out: \"\"}`)")
+    let job = begin(cmd, options, true)
+    let state = job.state
+    fn line()
+      while !state.lines.length && !state.ended
+        wait new Promise(ok => state.wakers.push(ok))
+      if !state.lines.length
+        return none
+      let next = state.lines.shift()
+      state.held -= next.length
+      return next
+    return wait {
+      pid: job.child.pid
+      line
+      stop: () =>
+        if !state.ended
+          state.stopped = true
+          stopChild(job.child)
+      done: () => job.finished
+    }

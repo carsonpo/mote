@@ -1,0 +1,140 @@
+// Gemini as a provider of the ai extension on Vertex AI (AI_PROVIDER=vertex: signed in as
+// the back end's service account or the metadata server's, in a project and a region). The
+// Gemini API with an API key (AI_PROVIDER=gemini) is the ai extension's own (gemini.mote).
+// generateContent for a turn, streamGenerateContent (server-sent events) for one streamed;
+// tools as functionDeclarations, their calls (functionCall) and results (functionResponse) mapped to
+// the ai extension's AiCall and tool messages.
+//
+//   use "pkg:ai/ai.mote"
+//   use "pkg:gcloud/vertex.mote"
+//
+// Settings: AI_MODEL (the model: "gemini-2.5-pro", "gemini-2.5-flash", …: there is no
+// default here), VERTEX_LOCATION (Vertex's region: us-central1 unsaid; "global" for the
+// global endpoint), GOOGLE_PROJECT, and the core's.
+use "pkg:ai/ai.mote"
+use "./gcloud.mote"
+
+fn gcloudVertexModel(ask: AiAsk): string
+  let m = ask.model ?? env("AI_MODEL")
+  if m == "" fail("Say which Gemini model: set AI_MODEL (\"gemini-2.5-flash\", …).", {kind: "invalid"})?
+  return m
+
+// Where a model's calls go, and who asks: Vertex's endpoint in its region.
+shape GcloudModelAt
+  address: string
+  auth: GcloudAuth
+
+fn gcloudVertexAt(model: string, stream: bool): GcloudModelAt
+  let verb = stream ? "streamGenerateContent?alt=sse" : "generateContent"
+  let location = gcloudOr(env("VERTEX_LOCATION"), "us-central1")
+  let host = location == "global" ? "https://aiplatform.googleapis.com" : `https://${location}-aiplatform.googleapis.com`
+  return {address: `${gcloudBase("vertex", host)}/v1/projects/${url.encode(gcloudProject()?)}/locations/${url.encode(location)}/publishers/google/models/${url.encode(model)}:${verb}`, auth: gcloudAuth([])}
+
+// The conversation as Gemini takes it: "user" and "model"; a tool's result is the user's
+// functionResponse, named for the call it answers (found by its id among the calls before).
+fn gcloudVertexContents(ms: AiMessage[]): json[]
+  let out: json[] = []
+  let names = {}
+  for m in ms
+    if m.role == "tool"
+      let name = `${names[m.callId ?? ""] ?? m.callId ?? ""}`
+      let part = {functionResponse: {name, response: m.failed == true ? {error: m.text} : {result: m.text}}}
+      let last = out.length > 0 ? out[out.length - 1] : none
+      if last != none && last.role == "user" && last.parts.every(p => p.functionResponse != none)
+        last.parts.push(part)
+      else
+        out.push({role: "user", parts: [part]})
+    else if m.role == "assistant"
+      if (m.raw ?? "") != ""
+        let parts: json[] = JSON.parse(m.raw ?? "[]") else err => []
+        out.push({role: "model", parts})
+      else
+        let parts: json[] = m.text == "" ? [] : [{text: m.text}]
+        for c in m.calls ?? []
+          parts.push({functionCall: {name: c.name, args: c.input}})
+        out.push({role: "model", parts})
+      for c in m.calls ?? []
+        names[c.id] = c.name
+    else
+      out.push({role: "user", parts: [{text: m.text}]})
+  return out
+
+fn gcloudVertexBody(ask: AiAsk): json
+  let tools = ask.tools == none ? none : [{functionDeclarations: (ask.tools ?? []).map(t => ({name: t.name, description: t.description, parameters: t.schema}))}]
+  return gcloudClean({contents: gcloudVertexContents(ask.messages), systemInstruction: (ask.system ?? "") == "" ? none : {parts: [{text: ask.system}]}, tools, generationConfig: {maxOutputTokens: ask.maxTokens ?? 8192}})
+
+fn gcloudVertexStop(said: string, calls: number): string
+  if calls > 0 return "tool"
+  if said == "STOP" return "end"
+  if said == "MAX_TOKENS" return "max"
+  if said == "SAFETY" || said == "RECITATION" || said == "PROHIBITED_CONTENT" || said == "BLOCKLIST" || said == "SPII" return "refusal"
+  return "other"
+
+// The parts of a reply as the ai extension's: its text, its calls (each given an id: the
+// one Gemini gave, else one made of its place), and the parts kept as they came.
+fn gcloudVertexReply(parts: json[], stop: string, model: string, usage: AiUsage): AiReply
+  let text = parts.filter(p => p.text != none && p.thought != true).map(p => `${p.text}`).join("")
+  let calls: AiCall[] = []
+  for p, i in parts
+    if p.functionCall != none
+      calls.push({id: `${p.functionCall.id ?? `call-${i}-${p.functionCall.name}`}`, name: `${p.functionCall.name ?? ""}`, input: p.functionCall.args ?? {}})
+  return {text, calls, stop: gcloudVertexStop(stop, calls.length), model, usage, message: {role: "assistant", text, calls, raw: JSON.stringify(parts)}}
+
+fn gcloudVertexUsage(j: json): AiUsage = {input: Number(j?.promptTokenCount ?? 0) || 0, output: Number(j?.candidatesTokenCount ?? 0) || 0}
+
+fn gcloudVertexRefused(a: GcloudAnswer)
+  if a.status == 429 || a.status == 503
+    fail(`Gemini is busy: ${a.json?.error?.message ?? a.status}`, {kind: a.status == 429 ? "limited" : "overloaded", data: {status: a.status}})?
+  gcloudRefused("answer", a)?
+
+fn aiViaVertex(ask: AiAsk, stream: bool, to: string, event: string): AiReply
+  let model = gcloudVertexModel(ask)?
+  let at = gcloudVertexAt(model, stream)?
+  let body = gcloudVertexBody(ask)
+  if !stream
+    let a = gcloudSend(at.auth, "POST", at.address, {body, tries: 3}, "answer")?
+    if !a.ok gcloudVertexRefused(a)?
+    let j = a.json ?? {}
+    let c = (j.candidates ?? [])[0]
+    let parts: json[] = c?.content?.parts ?? []
+    return gcloudVertexReply(parts, `${c?.finishReason ?? ""}`, `${j.modelVersion ?? model}`, gcloudVertexUsage(j.usageMetadata))
+  let headers = {"content-type": "application/json"}
+  if at.auth.kind == "key"
+    headers["x-goog-api-key"] = at.auth.token ?? ""
+  else
+    headers["authorization"] = `Bearer ${gcloudToken(at.auth)?}`
+  let s = net.stream("POST", at.address, {headers, body: JSON.stringify(body), timeout: 60000}) else err => fail("Gemini did not answer.", {kind: "offline"})?
+  if !s.ok
+    let text = s.rest() else ""
+    gcloudVertexRefused({status: s.status, ok: false, headers: s.headers, text, json: JSON.parse(text) else err => none, bytes: bytes("")})?
+  let parts: json[] = []
+  let stop = ""
+  let version = model
+  let usage: AiUsage = {input: 0, output: 0}
+  while true
+    let e = s.event()?
+    if e == none break
+    let d = JSON.parse(e.data) else err => none
+    if d == none continue
+    if d.error != none fail(`Gemini broke off: ${d.error.message ?? d.error.status}`, {kind: "ai"})?
+    let c = (d.candidates ?? [])[0]
+    let got: json[] = c?.content?.parts ?? []
+    for p in got
+      if p.text != none && p.thought != true
+        let piece = `${p.text}`
+        let last = parts.length > 0 ? parts[parts.length - 1] : none
+        if last != none && last.text != none && last.thought != true
+          last.text = `${last.text}${piece}`
+        else
+          parts.push({text: piece})
+        if to != "" emitTo(to, event, piece)
+      else
+        parts.push(p)
+    if c?.finishReason != none
+      stop = `${c.finishReason}`
+    if d.usageMetadata != none
+      usage = gcloudVertexUsage(d.usageMetadata)
+    if d.modelVersion != none
+      version = `${d.modelVersion}`
+  s.stop()
+  return gcloudVertexReply(parts, stop, version, usage)

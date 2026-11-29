@@ -1,0 +1,119 @@
+// Gmail (API v1): mail sent as a person (the mail extension's `mailSend` with
+// MAIL_PROVIDER=gmail), and a mailbox read: messages found, one read, and what came since
+// the last time (history, from a historyId).
+//
+//   use "pkg:mail/mail.mote"
+//   use "pkg:gcloud/gmail.mote"
+//
+// Who sends, for mailSend: `fn gcloudMailAuth(): GcloudAuth`, the program's; unsaid, the
+// service account acting as GMAIL_SENDER (a Workspace person: domain-wide delegation with
+// the scope gmail.send). A person's own token (gcloudUser) sends as them. MAIL_FROM must be
+// that person or one of their send-as addresses.
+use "pkg:mail/mail.mote"
+use "./gcloud.mote"
+
+fn gcloudGmailSendScope(): string = "https://www.googleapis.com/auth/gmail.send"
+
+fn gcloudGmailReadScope(): string = "https://www.googleapis.com/auth/gmail.readonly"
+
+wants fn gcloudMailAuth(): GcloudAuth = gcloudAs(env("GMAIL_SENDER"), [gcloudGmailSendScope()])
+
+fn gcloudGmailBase(): string = `${gcloudBase("gmail", "https://gmail.googleapis.com")}/gmail/v1/users/me`
+
+// The message as MIME (the mail extension's mailMime), with its Bcc in the head: Gmail sends
+// to it and takes it out.
+fn gcloudMime(m: MailMessage, from: string): string
+  let bcc = m.bcc ?? []
+  let made = mailMime(m, from, uid(), now())
+  return bcc.length == 0 ? made : `Bcc: ${bcc.map(mailNamed).join(", ")}\r\n${made}`
+
+// Sends a message as whoever `auth` is; Gmail's id for it, and its thread.
+shape GcloudGmailSent
+  id: string
+  thread: string
+
+fn gcloudGmailSend(auth: GcloudAuth, m: MailMessage, from: string, thread: string): GcloudGmailSent
+  let raw = gcloudB64(bytes(gcloudMime(m, from)))
+  let j = gcloudCall(auth, "POST", `${gcloudGmailBase()}/messages/send`, gcloudClean({raw, threadId: thread == "" ? none : thread}), 1, "send the message")?
+  return {id: `${j.id ?? ""}`, thread: `${j.threadId ?? ""}`}
+
+fn mailViaGmail(m: MailMessage, suppressed: string[]): MailSent
+  if m.at != none fail("Gmail sends at once: a message with `at` is for Resend.", {kind: "invalid"})?
+  let sent = gcloudGmailSend(gcloudMailAuth(), m, m.from ?? env("MAIL_FROM"), "") else err => fail(`The mail service did not take the message: ${err}`, {kind: err.kind == "google" ? "mail" : err.kind, data: {provider: "gmail"}})?
+  return {id: sent.id, provider: "gmail", to: m.to, suppressed}
+
+// ---- Reading
+
+// A message, read: who, to whom, its subject, when, its labels, Gmail's snippet, and its
+// text (the text/plain part; "" if it has only HTML).
+shape GcloudGmailMessage
+  id: string
+  thread: string
+  from: string
+  to: string
+  subject: string
+  at: number
+  labels: string[]
+  snippet: string
+  text: string
+
+// The text of a part of type `type`, wherever it is in the tree of parts.
+fn gcloudGmailPart(p: json, type: string): string
+  if p == none return ""
+  if `${p.mimeType ?? ""}` == type && p.body?.data != none
+    let b64 = `${p.body.data}`.replaceAll("-", "+").replaceAll("_", "/")
+    return (bytes.base64(b64) else bytes("")).text()
+  let parts: json[] = p.parts ?? []
+  for c in parts
+    let t = gcloudGmailPart(c, type)
+    if t != "" return t
+  return ""
+
+fn gcloudGmailRead(auth: GcloudAuth, id: string): GcloudGmailMessage
+  let j = gcloudCall(auth, "GET", `${gcloudGmailBase()}/messages/${url.encode(id)}?format=full`, none, 3, "read the message")?
+  let headers: json[] = j.payload?.headers ?? []
+  let h = (name: string) => `${headers.find(x => `${x.name}`.toLowerCase() == name)?.value ?? ""}`
+  let labels: json[] = j.labelIds ?? []
+  return {id: `${j.id ?? ""}`, thread: `${j.threadId ?? ""}`, from: h("from"), to: h("to"), subject: h("subject"), at: Number(j.internalDate ?? 0) || 0, labels: labels.map(l => `${l}`), snippet: `${j.snippet ?? ""}`, text: gcloudGmailPart(j.payload, "text/plain")}
+
+// The ids of messages a search finds (Gmail's: "from:ada is:unread"), a page at a time.
+shape GcloudGmailPage
+  ids: string[]
+  next: string
+
+fn gcloudGmailFind(auth: GcloudAuth, q: string, most: number, after: string): GcloudGmailPage
+  let j = gcloudCall(auth, "GET", `${gcloudGmailBase()}/messages${gcloudQuery({q, maxResults: Math.max(1, Math.min(500, most)), pageToken: after})}`, none, 3, "find messages")?
+  let got: json[] = j.messages ?? []
+  return {ids: got.map(m => `${m.id}`), next: `${j.nextPageToken ?? ""}`}
+
+// What came since a historyId (the mailbox's, from a message read, or from `gcloudGmailWatch`):
+// the ids of the messages added, and the historyId to ask from next time. One too old fails
+// with kind "expired": find the messages again, and keep the newest historyId.
+shape GcloudGmailSince
+  added: string[]
+  history: string
+
+fn gcloudGmailHistory(auth: GcloudAuth, history: string): GcloudGmailSince
+  let added: string[] = []
+  let token = ""
+  let last = history
+  while true
+    let a = gcloudSend(auth, "GET", `${gcloudGmailBase()}/history${gcloudQuery({startHistoryId: history, historyTypes: "messageAdded", pageToken: token})}`, {tries: 3}, "read what came")?
+    if a.status == 404 fail("Gmail no longer keeps history that old: find the messages again.", {kind: "expired"})?
+    if !a.ok gcloudRefused("read what came", a)?
+    let j = a.json ?? {}
+    let h: json[] = j.history ?? []
+    for one in h
+      let ms: json[] = one.messagesAdded ?? []
+      for m in ms
+        let id = `${m.message?.id ?? ""}`
+        if id != "" && !added.includes(id)
+          added.push(id)
+    last = `${j.historyId ?? last}`
+    token = `${j.nextPageToken ?? ""}`
+    if token == "" break
+  return {added, history: last}
+
+// Has Gmail tell a Pub/Sub topic ("projects/<p>/topics/<t>", which gmail-api-push@system.gserviceaccount.com
+// may publish to) when the mailbox changes, for a week: the historyId to begin from.
+fn gcloudGmailWatch(auth: GcloudAuth, topic: string): string = `${gcloudCall(auth, "POST", `${gcloudGmailBase()}/watch`, {topicName: topic, labelIds: ["INBOX"]}, 1, "watch the mailbox")?.historyId ?? ""}`

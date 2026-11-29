@@ -1,0 +1,562 @@
+// A write that shows at once.
+//
+// `Message.add(row)`, `T.set(key, changes)` and `T.del(key)`, written in a
+// page for a model the back end keeps, do not wait for the back end before
+// the page shows them. The row the page expects to be kept is worked out here
+// (the key made here, `= now` by this clock, `= me`, the defaults: what the
+// compiler told of the model, `MWS`), put in every `live` value on the page
+// it belongs in by that value's filter and order (part LVR, with the code a
+// row from the back end goes through), and the write is sent. The call gives
+// the expected row back at once, and the action goes on.
+//
+// - The writes of a page are sent one at a time, in the order they were made,
+//   each under the id it was given when it was made: so one that got no
+//   answer is sent again and is still made once (runtime/server/once.mote).
+//   Every other call the page makes waits for the writes made before it.
+// - When the back end answers, its row takes the place of the expected one
+//   (same key: a keyed `for` keeps the node). When it refuses, the row is
+//   taken back (a `set`'s old values and a `del`'s row are put back), the
+//   values that held it are asked for again, and the failure is given to the
+//   `else` that stood beside the write, else kept on the action it stood in
+//   (`failure(action)`), else told to `on failure`.
+// - While nothing answers (the line is down) the writes are kept, and sent
+//   when it is back, for five minutes and two hundred writes at most; past
+//   that they fail as "offline" and are taken back. A page that is closed or
+//   loaded again loses them.
+// - `pending(row)` is true of a row a write of which has not been answered.
+//
+// For each row with a write not yet answered there is one record, by model
+// and key: {model, key, keyName, base, ops, counted, asks, placed, told}.
+// `base` is the row as the back end last said it was (none: there is none),
+// `ops` its writes in order; what the page shows is `base` with `ops` done
+// to it. So an answer, a refusal, a row arriving on the open line and a
+// whole value arriving all do the same thing: change `base` or `ops`, and
+// show again.
+//
+// What cannot be told here is not guessed: the write is then a call that
+// waits, as it always was (below, `writePlan`).
+
+host crypto, structuredClone, self
+
+short value v
+// (A kept value's call and arguments, and a message's rows, as rpc.mote ships them.)
+short call n, args a, keyed k, ops o
+// (Of a write's answer: the row kept is not one its writer may read.)
+short unread u
+
+part MW needs core LV LVR MDM RPC uses AC FH NO ACT
+  // What the compiler told of each model the page writes: {key, fields: {name: {opt, def, fill, always, priv, file, ref: [model, its key]}}}.
+  let writeModels as mwm = {}
+  // Who is signed in, as the open line said when it opened: undefined until it has (none: nobody).
+  let writeMe as mwme = undefined
+  // The rows with a write not yet answered, by model + "\n" + key; and the record a row the page shows came from.
+  let writeRows as mwr = new Map()
+  let writeOf as mwo = new WeakMap()
+  // (Told whenever a write is made or answered: what `pending(row)` follows.)
+  let writeTick as mwt = signal(0)
+  // The writes not yet answered, in the order made; whether one is being sent; whether nothing answers.
+  let writeQueue as mwq = []
+  let writeBusy as mwb = 0
+  let writeStalled as mws = 0
+  // How many writes are kept while nothing answers, and for how long (ms). (A test sets `self.__motewrites`.)
+  let writeLimits as mwl = {most: 200, age: 300000, again: 2500}
+
+  fn setWriteModels(table) as MWS
+    writeModels = table
+
+  fn setWriteMe(id) as MWW
+    writeMe = id
+
+  fn limit(name) as mwlm = self.__motewrites?.[name] ?? writeLimits[name]
+
+  // `base` with the writes of a row done to it, in order: the row the page expects (none: no row).
+  fn folded(P, base) as mwf
+    let row = base
+    for w in P.ops
+      if w.op == "add"
+        row = row ?? w.row
+      else if w.op == "set"
+        row = row == none ? none : applied(row, w.changes)
+      else
+        row = none
+    return row
+
+  // A row with changes made to it: `inc(n)` adds to what the row holds.
+  fn applied(row, changes) as mwap
+    let out = {...row}
+    for key name in changes
+      let v = changes[name]
+      out[name] = v != none && typeof v == "object" && !Array.isArray(v) && Object.hasOwn(v, "$inc") ? (row[name] ?? 0) + v["$inc"] : v
+    return out
+
+  // A row as a value kept with `with` holds it, made plain again: each reference it followed is its key.
+  fn undress(model, withs, row) as mwu
+    if !withs.length || row == none
+      return row
+    let out = {...row}
+    for field in withs
+      let ref = writeModels[model]?.fields[field]?.ref
+      if ref && out[field] != none && typeof out[field] == "object"
+        out[field] = out[field][ref[1]] ?? none
+    return out
+
+  // A row of `model` the page holds in some `live` value, plain; none if it holds none.
+  // (Also where another model's list followed a reference to it.)
+  fn heldRow(model, keyName, key) as mwh
+    for [id, one] in liveKept
+      if !one.given
+        continue
+      let dot = one.call.indexOf(".")
+      let name = one.call.slice(0, dot)
+      let op = one.call.slice(dot + 1)
+      if op != "find" && op != "one" && op != "get"
+        continue
+      let rows = Array.isArray(one.last) ? one.last : [one.last]
+      let withs = (op == "find" && one.args[1]?.with) || []
+      if name == model
+        let got = rows.find(row => row && row[keyName] == key)
+        if got
+          return undress(name, withs, got)
+      let fields = writeModels[name]?.fields
+      for field in (fields ? withs : [])
+        if fields[field]?.ref?.[0] == model
+          for row in rows
+            if row && row[field] && typeof row[field] == "object" && row[field][keyName] == key
+              return row[field]
+    return none
+
+  // A plain row as a value kept with `with` holds its rows: each reference followed, from
+  // `like` (the row it holds now) where that points at the same row, else from wherever the
+  // page holds that row. Undefined where the page does not hold it: the row is then not
+  // shown there until the back end sends it.
+  fn dress(model, withs, row, like) as mwd
+    if !withs.length
+      return row
+    let out = {...row}
+    for field in withs
+      let ref = writeModels[model]?.fields[field]?.ref
+      let key = row[field]
+      if key == none
+        continue
+      if !ref
+        return undefined
+      if like && like[field] && typeof like[field] == "object" && like[field][ref[1]] == key
+        out[field] = like[field]
+      else
+        let got = heldRow(ref[0], ref[1], key)
+        if !got
+          return undefined
+        out[field] = got
+    return out
+
+  // Puts what the page expects of a row (`row`: none for no row) in one kept value.
+  // (Also in a value that has been asked for whole and is not yet answered: what arrives is
+  // given the row again, `writeValueIn`.)
+  fn place(id, one, P, row) as mwpl
+    if !one.given || !one.call.startsWith(P.model + ".")
+      return
+    let op = one.call.slice(P.model.length + 1)
+    // A count goes up or down by this row, where its filter can be asked of the row; a `has`
+    // becomes true. (What the row counted for before is remembered, so nothing is counted twice.)
+    if op == "count" || op == "has"
+      let now = row != none && rowMatches(one.args[0], row) ? 1 : 0
+      let was = P.counted.get(id) ?? (P.base != none && rowMatches(one.args[0], P.base) ? 1 : 0)
+      P.counted.set(id, now)
+      if now || was
+        P.placed.add(id)
+      if now != was
+        if op == "count" && typeof one.last == "number"
+          one.last += now - was
+          one.touched = 1
+          one.show(one.last)
+        else if op == "has" && now && one.last == false
+          one.last = true
+          one.touched = 1
+          one.show(true)
+      return
+    if op == "get" ? one.args[0] != P.key : (op != "find" && op != "one")
+      return
+    let withs = (op == "find" && one.args[1]?.with) || []
+    let held = Array.isArray(one.last) ? one.last : [one.last]
+    let had = held.find(have => have && have[P.keyName] == P.key) ?? none
+    let belongs = row != none && (op == "get" || rowMatches(one.args[0], row))
+    // (A list that goes on from a row, `after:`: whether a row new to it comes after that one is the back end's to say.)
+    if !had && (!belongs || (op == "find" && one.args[1]?.after != none))
+      return
+    let put = belongs ? dress(P.model, withs, row, had) : none
+    if belongs && put == undefined
+      return
+    P.placed.add(id)
+    // (The page holds just that already.)
+    if belongs && had && JSON.stringify(had) == JSON.stringify(put)
+      writeOf.set(had, P)
+      return
+    if put
+      writeOf.set(put, P)
+    if rowsPut(one, P.keyName, [belongs ? [1, put, had ? 0 : 1] : [0, P.key]])
+      return
+    // Where the row and the value do not say what the read now gives (a row out of a list that
+    // was full: which row comes into it is the back end's to say; a row that moves to the open
+    // end of such a list, or among rows equal in the order): the row goes now, or shows its new
+    // values where it stands, and the value is asked for whole when the write has been answered.
+    if !belongs || had
+      P.asks.add(id)
+      if Array.isArray(one.last)
+        let next = belongs ? one.last.map(have => have == had ? put : have) : one.last.filter(have => have != had)
+        next.__s = 1
+        one.last = next
+        one.touched = 1
+        one.show(next)
+      else if belongs
+        one.last = put
+        one.touched = 1
+        one.show(put)
+
+  // Shows a row as the page now expects it, everywhere. Gives that row.
+  fn showWrite(P) as mwsh
+    let row = folded(P, P.base)
+    if row
+      writeOf.set(row, P)
+    for [id, one] in liveKept
+      place(id, one, P, row)
+    writeTick.value += 1
+    return row
+
+  // `pending(row)`.
+  fn rowPending(row) as MWP
+    writeTick.value
+    let P = row && typeof row == "object" ? writeOf.get(row) : none
+    return !!P && P.ops.length > 0
+
+  // Whether a kept value's model has a write not yet answered (what the page holds of it is then not what the back end has).
+  fn writesOpen(one) as MWQ
+    for P in writeRows.values()
+      if P.ops.length && one.call.startsWith(P.model + ".")
+        return true
+    return false
+
+  // Rows that arrive on the open line for a kept value (part LVR): a row with
+  // a write not yet answered is given as the page expects it to become, the
+  // writes done to what the back end said. (So a change waiting behind
+  // another is not lost from the screen when the first one's row arrives.)
+  fn writeRowsIn(one, message) as MWR
+    if !writeRows.size
+      return message.ops
+    let dot = one.call.indexOf(".")
+    let model = one.call.slice(0, dot)
+    let op = one.call.slice(dot + 1)
+    let withs = (op == "find" && one.args[1]?.with) || []
+    return message.ops.map(step =>
+      let key = step[0] ? step[1][message.keyed] : step[1]
+      let P = writeRows.get(model + "\n" + key)
+      if !P || !P.ops.length
+        return step
+      // ("Have no row of this key": of a `get`, the row has gone, or is no longer this reader's;
+      // of a list, it may only have left the list.)
+      if !step[0]
+        if op == "get"
+          P.base = none
+          P.told = 1
+        return step
+      P.base = undress(model, withs, step[1])
+      P.told = 1
+      let row = folded(P, P.base)
+      if row == none || !(op == "get" || rowMatches(one.args[0], row))
+        return [0, key]
+      let put = dress(model, withs, row, step[1])
+      if put == undefined
+        return step
+      writeOf.set(put, P)
+      return [1, put, step[2]]
+    )
+
+  // A kept value that arrives whole: the rows with writes not yet answered are put in it as the page expects them.
+  fn writeValueIn(id, one, v) as MWV
+    if !writeRows.size
+      return v
+    let dot = one.call.indexOf(".")
+    let model = one.call.slice(0, dot)
+    let op = one.call.slice(dot + 1)
+    for P in writeRows.values()
+      if P.model != model || !P.ops.length
+        continue
+      // A number that arrives says nothing of which rows it counted. While no write of the
+      // row has been sent, it did not count them. Else, one the back end sent by itself is
+      // taken to count the row as the page expects it (if it did not, another follows when
+      // the write is kept); one the page asked for may have been counted before the write
+      // arrived: if it was asked for before every write of the row was sent it is taken not
+      // to count them, and either way it is asked for once more when they are answered.
+      if op == "count" || op == "has"
+        let row = folded(P, P.base)
+        let now = row != none && rowMatches(one.args[0], row) ? 1 : 0
+        let was = P.base != none && rowMatches(one.args[0], P.base) ? 1 : 0
+        if now || was
+          P.placed.add(id)
+        P.counted.set(id, now)
+        let unsent = P.ops.every(w => !w.gone)
+        if one.asked && !unsent
+          P.asks.add(id)
+        if now != was && (unsent || (one.asked && P.ops.every(w => !w.gone || w.gone >= one.asked)))
+          if op == "count" && typeof v == "number"
+            v += now - was
+          else if op == "has" && now
+            v = true
+        continue
+      if op == "get" ? one.args[0] != P.key : (op != "find" && op != "one")
+        continue
+      let withs = (op == "find" && one.args[1]?.with) || []
+      let held = Array.isArray(v) ? v : [v]
+      let had = held.find(have => have && have[P.keyName] == P.key) ?? none
+      if had
+        P.base = undress(model, withs, had)
+        P.told = 1
+      let row = folded(P, P.base)
+      let belongs = row != none && (op == "get" || rowMatches(one.args[0], row))
+      if !had && (!belongs || (op == "find" && one.args[1]?.after != none))
+        continue
+      let put = belongs ? dress(model, withs, row, had) : none
+      if belongs && put == undefined
+        continue
+      if put
+        writeOf.set(put, P)
+      let next = rowsApply(one.call, one.args, v, P.keyName, [belongs ? [1, put, had ? 0 : 1] : [0, P.key]])
+      if next != undefined
+        P.placed.add(id)
+        v = next
+    return v
+
+  // What a write would do, where the page can tell: {key, row | changes, base, send}. None
+  // where it cannot, and the write then waits for the back end as it always did:
+  // - who is signed in is needed (`= me`) and not known yet;
+  // - a `file` is given (the back end makes the row's file of it);
+  // - a field the page was not told of, or a value that cannot be kept (the back end says what is wrong);
+  // - a `set` or a `del` of a row the page holds in no `live` value; a `del` by a filter.
+  fn writePlan(model, op, args) as mwpn
+    let info = writeModels[model]
+    if !info
+      return none
+    let keyName = info.key
+    if op == "add"
+      let given = args[0]
+      if given == none || typeof given != "object" || Array.isArray(given)
+        return none
+      for key name in given
+        if !Object.hasOwn(info.fields, name)
+          return none
+      let row = {}
+      for key name in info.fields
+        let f = info.fields[name]
+        let v = Object.hasOwn(given, name) ? given[name] : undefined
+        if v == undefined || (v == none && !f.opt)
+          if f.fill == "uid"
+            v = crypto.randomUUID()
+          else if f.fill == "now"
+            v = Date.now()
+          else if f.def != undefined
+            v = structuredClone(f.def)
+        if f.fill == "me"
+          if writeMe == undefined
+            return none
+          v = writeMe
+        if (v == none && !f.opt) || (f.file && v != none)
+          return none
+        row[name] = v ?? none
+      let key = row[keyName]
+      // (The key made here is sent: the back end keeps the row under it.)
+      let send = info.fields[keyName].fill == "uid" && given[keyName] == none ? {...given, [keyName]: key} : given
+      return {key, row, base: heldRow(model, keyName, key), send: [send]}
+    let key = args[0]
+    if key == none || typeof key == "object"
+      return none
+    let P = writeRows.get(model + "\n" + key)
+    let base = P ? P.base : heldRow(model, keyName, key)
+    if (P ? folded(P, P.base) : base) == none
+      return none
+    if op == "del"
+      return {key, base, send: args}
+    let given = args[1]
+    if given == none || typeof given != "object" || Array.isArray(given)
+      return none
+    let changes = {}
+    for key name in given
+      let f = Object.hasOwn(info.fields, name) ? info.fields[name] : none
+      if !f || name == keyName || f.fill == "me" || (f.file && given[name] != none) || (given[name] == none && !f.opt)
+        return none
+      changes[name] = given[name]
+    for key name in info.fields
+      if info.fields[name].always
+        changes[name] = Date.now()
+    return {key, changes, base, send: args}
+
+  // A write is no longer waited for: out of its row's writes and out of the line, and whatever waited behind it goes on.
+  fn drop(w) as mwx
+    let at = writeQueue.indexOf(w)
+    if at >= 0
+      writeQueue.splice(at, 1)
+    w.of.ops = w.of.ops.filter(other => other != w)
+    for ok in (w.waiters ?? [])
+      ok()
+    w.waiters = none
+
+  // A row's writes have all been answered: it is forgotten here, and what the page holds
+  // of its model is again what the back end has. (MOTE_ROWS_CHECK: a number the back end
+  // sent meanwhile for a value is held against it now.)
+  fn rest(P) as mwrs
+    if P.ops.length
+      return
+    writeRows.delete(P.model + "\n" + P.key)
+    for id in P.asks
+      let one = liveKept.get(id)
+      if one && one.given && !one.stale
+        rowsAsk(id, one)
+    for [id, one] in liveKept
+      if one.check != undefined && !writesOpen(one)
+        let check = one.check
+        one.check = undefined
+        if one.given && !one.stale
+          if textHash(JSON.stringify(one.last ?? none)) == check
+            ROWS.same += 1
+          else
+            ROWS.differ += 1
+            console.error("live: " + one.call + ", after a write shown at once, is not what the back end has: it is asked for again")
+            rowsAsk(id, one)
+
+  // The back end answered a write: what it kept is what the page shows.
+  // (A row told on the open line since the write was sent is newer than the answer.)
+  fn answered(w, answer, own) as mwa
+    let P = w.of
+    drop(w)
+    if own.unread
+      P.base = none
+    else if w.op == "del"
+      P.base = none
+    else if !P.told
+      P.base = answer ?? none
+    showWrite(P)
+    rest(P)
+
+  // A write failed: it is taken back, and whoever is to hear of it is told.
+  // (`quiet`: nothing answers, so nothing can be asked.)
+  fn refused(w, x, quiet) as mwn
+    let P = w.of
+    drop(w)
+    // (Writes to a row that was never kept are not sent.)
+    if w.op == "add"
+      for other in [...P.ops]
+        drop(other)
+    showWrite(P)
+    if !quiet
+      for id in P.placed
+        let one = liveKept.get(id)
+        if one && one.given && !one.stale
+          P.asks.delete(id)
+          rowsAsk(id, one)
+    rest(P)
+    if w.late
+      try
+        let out = w.late(x)
+        if out && out.catch
+          out.catch(again => console.error(again))
+      catch again
+        console.error(again)
+    else if w.action && typeof ACK != "undefined"
+      ACK(w.action, x)
+    else
+      if !x?.said
+        console.error(x)
+      if typeof FHT != "undefined"
+        FHT(x, w.model + "." + w.op)
+
+  // Nothing answers. The writes are kept and tried again in a while (and at once when the
+  // page hears it is online); past how many or how long they may be kept, they fail.
+  fn stall() as mwst
+    writeStalled = 1
+    for w in writeQueue
+      for ok in (w.waiters ?? [])
+        ok()
+      w.waiters = none
+    if writeQueue.length > limit("most") || (writeQueue.length && Date.now() - writeQueue[0].at > limit("age"))
+      while writeQueue.length
+        let w = writeQueue[0]
+        refused(w, Object.assign(Error("could not reach the server: it was not sent"), {said: 1, sort: "offline", ref: w.id, from: w.model + "." + w.op}), 1)
+      writeStalled = 0
+      return
+    setTimeout(pump, limit("again") * (0.75 + Math.random() / 2))
+
+  // Sends the writes, one at a time, in the order made.
+  fn pump() as mwp
+    if writeBusy || !writeQueue.length
+      return
+    writeBusy = 1
+    try
+      while writeQueue.length
+        let w = writeQueue[0]
+        let own = {id: w.id}
+        let answer = undefined
+        // (When it was first sent.)
+        w.gone ||= Date.now()
+        w.of.told = 0
+        try
+          answer = wait RPC(w.model + "." + w.op, w.send, own)
+        catch x
+          // (No answer: it is kept, and sent again under the same id.)
+          if x?.sort == "offline" || x?.sort == "timeout"
+            stall()
+            return
+          refused(w, x)
+          continue
+        writeStalled = 0
+        answered(w, answer, own)
+      writeStalled = 0
+    finally
+      writeBusy = 0
+
+  // What every other call waits for: the writes made before it, answered (or, while nothing answers, not at all).
+  fn writesDrained() as MWD
+    if !writeQueue.length || writeStalled
+      return
+    let last = writeQueue[writeQueue.length - 1]
+    return new Promise(ok =>
+      last.waiters ??= []
+      last.waiters.push(ok)
+    )
+
+  // The page hears it is online again: the writes it kept are sent.
+  if typeof NO != "undefined"
+    effect(() =>
+      if NO() && writeStalled
+        setTimeout(pump, 0)
+    )
+
+  // `T.add(row)`, `T.set(key, changes)`, `T.del(key)` in a page. `action`: the action it is
+  // written in; `late`: the `else` beside it, as a fn of the failure.
+  fn write(model, op, args, action, late) as MW
+    // (Someone who is only looking, acting as another, changes nothing: the back end refuses
+    // every write. So none is shown and taken back: it waits for that word, as a `confirmed` write does.)
+    if typeof ACT != "undefined" && ACT()?.look
+      return RPC(model + "." + op, args)
+    let plan = writePlan(model, op, args)
+    if !plan
+      return RPC(model + "." + op, args)
+    let mark = model + "\n" + plan.key
+    let P = writeRows.get(mark)
+    if !P
+      P = {model, key: plan.key, keyName: writeModels[model].key, base: plan.base ?? none, ops: [], counted: new Map(), asks: new Set(), placed: new Set(), told: 0}
+      writeRows.set(mark, P)
+    // (A row added and removed before its `add` was sent: neither is sent.)
+    if op == "del" && P.ops.length && P.ops[0].op == "add" && !P.ops[0].gone
+      for other in [...P.ops]
+        drop(other)
+      showWrite(P)
+      rest(P)
+      return 1
+    let w = {id: RPI(), model, op, row: plan.row, changes: plan.changes, send: plan.send, of: P, action, late, at: Date.now(), gone: 0}
+    P.ops.push(w)
+    writeQueue.push(w)
+    let row = showWrite(P)
+    // (While nothing answers it waits with the others, unless that makes too many.)
+    if !writeStalled
+      pump()
+    else if writeQueue.length > limit("most")
+      stall()
+    return op == "del" ? 1 : row

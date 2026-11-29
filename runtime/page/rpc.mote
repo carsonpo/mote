@@ -1,0 +1,603 @@
+// The page's lines to its back end: calls, `live` values and events.
+
+host self, WebSocket, location, XMLHttpRequest, navigator, addEventListener, crypto, AbortController
+
+short value v
+// On a run's token (actions.mote).
+short cancelled c, withdraw x
+// What a message on the open line carries, either way.
+short kind t, call n, event n, args a, answer v, problem e, who w
+// A `live` value the page keeps: its call, and where its answers go.
+short deliver f, forget r
+// What the back end sends of a kept value as rows, and for MOTE_ROWS_CHECK (runtime/server/model.mote).
+short keyed k, ops o, rowsHash h
+// (Of a write's answer: the row kept is not one its writer may read. runtime/server/serve.mote.)
+short unread u
+
+// Whether the page came from this machine (localhost, 127.0.0.0/8, [::1]): then its back end
+// is here too, and is reached with no network at all. The browser's word on whether there is
+// one (`navigator.onLine`: false in a container with only a loopback) says nothing about it.
+part LBK
+  let loopback as LBK = new RegExp(r"^(localhost|.*\.localhost|127(\.\d+){3}|\[::1\])$").test(location.hostname)
+
+// A call to a `server fn`: its arguments go to the back end, which answers
+// {v} (what it gave) or {e} (why it failed).
+// (Bytes among the arguments, or in the answer, go as one binary body: part WB,
+// which a page has only when some call of its program can carry bytes.)
+//
+// Every call carries an id the page makes (the `x-mote-call` header: 24 hex digits). The
+// back end's log has the call under it, and a failure carries it (`err.id`), so a person can
+// quote it. It is made once for a call, before anything is sent: sending the same call again
+// is sending the same id.
+//
+// And the back end answers an id once (runtime/server/once.mote), so a call that got no
+// answer is sent again, under the same id: twice, about 0.3 s and 1.2 s later. No answer is:
+// the request failed (no network, the connection dropped, the back end stopping), a proxy
+// in front said it could not reach the back end (502, 503, 504), or, where the program says
+// how long a call may take (`app … timeout=`; unsaid, a call may take as long as it takes:
+// a fn that runs for two minutes is not unanswered), nothing came within that time. Anything the back end itself
+// said is an answer, and is never asked for twice; but for 429 (too many calls), which is
+// tried once more after the wait it names, if that is 2 s or less. A call that is still
+// unanswered fails as "offline" (as "timeout" if what it last did was run out of time).
+// While the page knows it is offline (`net.online` is false) a call is tried once and fails
+// with no wait; where the browser itself says there is no network, it fails untried. But a
+// page this machine serves to itself (part LBK) needs no network: its calls are always tried,
+// once and with no wait while the browser says there is none.
+//
+// The kind is what a program tells by (`err.kind`); the words are for a person, and are one
+// sentence whatever the browser or the proxy called it: "could not reach the server". (A
+// browser's own "Failed to fetch", "Load failed", "NetworkError when attempting to fetch
+// resource." differ by engine, and a proxy's "502 Bad Gateway" by proxy: neither is shown.)
+// A call that ran out of time says "<name> took too long". The words are never a kind's name.
+part RPC needs LBK uses WB NO MW ACT
+  // What kind of failure a status is (shared/failure.mote); 422 is the program's own.
+  let statusKinds as rpk = {400: "invalid", 401: "signin", 403: "refused", 404: "invalid", 413: "toobig", 429: "limited"}
+  // How long a call may take (ms; 0, which it is unless the program says `app … timeout=`:
+  // as long as it takes), and how long after each try the next is made.
+  let callTimeout as rpt = 0
+  let callPauses as rpp = [300, 1200]
+  // What a failure says when nothing answered.
+  let noAnswer as rpna = "could not reach the server"
+
+  fn setCallTimeout(ms) as RPCT
+    callTimeout = ms
+
+  // (For a test to shorten: `self.__motecall = {pauses: [30, 60]}`.)
+  fn callPause(tries) as rpw
+    let pauses = self.__motecall?.pauses ?? callPauses
+    return new Promise(ok => setTimeout(ok, pauses[tries - 1] * (0.75 + Math.random() / 2)))
+
+  // One try: the response, or {lost: why} when nothing answered ("offline", "timeout").
+  // (`token`: the run of a `newest` action the call is for. Called off, it is let go of and not
+  // tried again.)
+  fn callOnce(name, id, packed, args, token) as rpo
+    if token?.cancelled
+      throw Error("cancelled")
+    let limit = self.__motecall?.timeout ?? callTimeout
+    let stop = limit || token ? new AbortController() : none
+    let timer = limit ? setTimeout(() => stop.abort(), limit) : 0
+    if token
+      token.withdraw = () => stop.abort()
+    try
+      let response = wait fetch("/rpc/" + name, {
+        method: "POST"
+        headers: {"content-type": packed ? "application/x-mote-bytes" : "application/json", "x-mote-call": id}
+        body: packed ?? JSON.stringify(args)
+        signal: stop?.signal
+      })
+      // (What stands in front of the back end could not reach it.)
+      if response.status == 502 || response.status == 503 || response.status == 504
+        return {lost: "offline"}
+      // (The answer's body is read within the same time; one that does not arrive whole is no answer.)
+      let binary = typeof WBU != "undefined" && (response.headers.get("content-type") ?? "").startsWith("application/x-mote-bytes")
+      let sent = binary ? new Uint8Array(wait response.arrayBuffer()) : wait response.text()
+      let reply = none
+      try
+        reply = binary ? WBU(sent) : JSON.parse(sent)
+      catch
+        reply = none
+      return {response, reply}
+    catch
+      if token?.cancelled
+        throw Error("cancelled")
+      return stop?.signal.aborted ? {lost: "timeout", words: name + " took too long"} : {lost: "offline"}
+    finally
+      clearTimeout(timer)
+
+  fn callId() as RPI
+    let id = ""
+    for byte in crypto.getRandomValues(new Uint8Array(12))
+      id += byte.toString(16).padStart(2, "0")
+    return id
+
+  // (`own`: a write the page has shown already, sent under the id it was given when it was
+  // made, {id}: part MW, which keeps such writes in order and holds every other call until
+  // those made before it have been answered, so that the back end hears a page's calls in the
+  // order the program made them.)
+  fn remoteCall(name, args, own, token) as RPC
+    if !own && typeof MWD != "undefined"
+      wait MWD()
+    let packed = typeof WBP != "undefined" ? WBP(args) : none
+    let id = own?.id ?? callId()
+    let got = none
+    let tries = 0
+    let limited = 0
+    // (Known to be offline: where the browser itself says so nothing is tried, unless the back end is on this machine; else one try is made, which is also how the page finds out that it is back.)
+    let noNetwork = navigator.onLine == false
+    let known = noNetwork || (typeof NO != "undefined" && !NO())
+    if noNetwork && !LBK
+      got = {lost: "offline"}
+    while !got
+      got = wait callOnce(name, id, packed, args, token)
+      if got.lost
+        tries += 1
+        if known || tries > callPauses.length
+          break
+        wait callPause(tries)
+        got = none
+      else if got.response.status == 429 && !limited
+        // (Too many calls: once more, after the wait it names, if that is short.)
+        let after = +(got.response.headers.get("retry-after") ?? "x") * 1000
+        limited = 1
+        if after >= 0 && after <= 2000
+          wait new Promise(ok => setTimeout(ok, after))
+          got = none
+    if got.lost
+      // Nothing answered: there is no network, or no back end. That is how things are, not a
+      // fault of the program's: the call fails (`else`, `failure(action)`) and nothing is logged.
+      if typeof NOD != "undefined" && got.lost == "offline"
+        NOD(1)
+      throw Object.assign(Error(got.words ?? noAnswer), {said: 1, sort: got.lost, ref: id, from: name})
+    if typeof NOD != "undefined"
+      NOD(0)
+    let response = got.response
+    let reply = got.reply
+    if !response.ok || !reply || reply.problem != undefined
+      // (422: the back end's program said so itself, with `fail` or a model's rule. That is an answer, not a fault.)
+      // What kind it is: the program's own if it gave one, else what the status says.
+      let said = response.status == 422
+      throw Object.assign(Error(reply?.problem ?? response.status + " " + response.statusText), {
+        said: said ? 1 : 0
+        sort: said ? reply?.k ?? "said" : statusKinds[response.status] ?? "fault"
+        more: reply?.d
+        ref: response.headers.get("x-mote-call") ?? id
+        from: name
+      })
+    // Signing in or out changes who the open line speaks for: it is opened again.
+    // (A fn of the program's that did so, with `auth.signInAs` say, answers with {w} too.)
+    if (name.startsWith("auth.sign") || reply.who) && self.__motere
+      self.__motere()
+    // (A write the page showed at once is told, too, when the row it wrote is one this person may not read.)
+    if own
+      own.unread = reply.unread
+    // (And who this browser is acting as, if anyone, is asked again: acting.mote.)
+    if typeof ACTR != "undefined" && name != "auth.acting" && (name.startsWith("auth.") || reply.who)
+      ACTR()
+    return reply.answer
+
+// The open line to the back end: `live` values and events. One WebSocket
+// (/live), opened when first wanted and opened again, a little later each
+// time, when it drops; what the page keeps is asked for again on every
+// opening. LV is a `live` value: its call's name and arguments are sent, and
+// sent again when what they read changes.
+// `net.online`: whether the page can reach out. The browser's own word, and what the page has
+// seen of its back end: the open line when it keeps one (`live`, `on`), and whether the last
+// call got an answer. A page this machine serves to itself (part LBK) goes by the last two alone.
+part NO needs core LBK
+  let browserSays as nob = signal(navigator.onLine != false)
+  let lineDown as nod = signal(false)
+  addEventListener("online", () => browserSays.value = true)
+  addEventListener("offline", () => browserSays.value = false)
+
+  fn setDown(down) as NOD
+    lineDown.value = !!down
+
+  fn online() as NO = (LBK || browserSays.value) && !lineDown.value
+
+part LV needs core uses NO FH LVR MW AHP
+  // The line (0 when there is none), and how many times in a row it dropped.
+  let liveSocket as wsk = 0
+  let liveDrops as wsn = 0
+  let lastLiveId as wsi = 0
+  // The `live` values the page keeps, by id: {call, args, deliver}.
+  let liveKept as wsm = new Map()
+  // The fns that listen for each event, by its name.
+  let liveListeners as wse = new Map()
+  // What hears a message of any other kind (a call's signalling: rtc.mote), if anything does.
+  let liveOther as wsx = 0
+  // The back end said it is going away: how long, at most, to wait before coming back (0: it did not).
+  let liveGoing as wsg = 0
+  // Whether the line is open: `live.online`.
+  let liveOnline as LVO = signal(false)
+
+  // Sends a message, if the line is open.
+  fn liveSend(message) as wsu
+    if liveSocket && liveSocket.readyState == 1
+      liveSocket.send(JSON.stringify(message))
+
+  fn liveOpen() as WSO
+    if liveSocket
+      return
+    liveSocket = new WebSocket(self.__motews || (location.protocol == "https:" ? "wss://" : "ws://") + location.host + "/live")
+    liveSocket.onopen = () =>
+      liveDrops = 0
+      liveOnline.value = true
+      if typeof NOD != "undefined"
+        NOD(0)
+      // (A page that shows its writes at once asks who it is signed in as, for a row's `= me`: part MW.)
+      if typeof MWW != "undefined"
+        liveSend({kind: "who"})
+      for [id, one] in liveKept
+        liveSend({kind: "sub", id, call: one.call, args: one.args, rows: one.rows})
+    liveSocket.onmessage = e =>
+      let message = JSON.parse(e.data)
+      if message.kind == "val"
+        let one = liveKept.get(message.id)
+        if one
+          one.deliver(message.answer)
+      else if message.kind == "ev"
+        (liveListeners.get(message.event) || []).forEach(f => f(message.answer))
+      else if message.kind == "err"
+        // A value that is only for someone signed in, asked for while nobody is: that is
+        // how things are, not something gone wrong. The value is what it was before any
+        // answer; the line is opened again, and the value asked for, when someone signs in.
+        if String(message.problem).endsWith(": sign in first")
+          liveKept.get(message.id)?.forget?.()
+        else
+          console.error("live: " + message.problem)
+          // (A `live` value's failure reaches the page's last resort: `on failure`.)
+          if typeof FHT != "undefined"
+            FHT(Object.assign(Error(String(message.problem)), {said: message.k != "fault" ? 1 : 0, sort: message.k ?? "fault", more: message.d, ref: message.i, from: liveKept.get(message.id)?.call}), "live")
+      // The back end is stopping: when the line closes, this page comes back after a random
+      // part of the time it was given, so that all its pages do not arrive in the same instant.
+      else if message.kind == "bye"
+        liveGoing = message.ms ?? 1000
+      else if message.kind == "who"
+        if typeof MWW != "undefined"
+          MWW(message.answer ?? none)
+      // (A kept list's rows, one at a time: part LVR, which a page that keeps a model's read has.)
+      else if (message.kind == "row" || message.kind == "chk") && typeof ROWM != "undefined"
+        ROWM(message, liveKept.get(message.id))
+      else if liveOther
+        liveOther(message)
+    liveSocket.onclose = () =>
+      liveSocket = 0
+      liveOnline.value = false
+      // (Who is signed in is asked again when the line is open again.)
+      if typeof MWW != "undefined"
+        MWW(undefined)
+      if typeof NOD != "undefined"
+        NOD(1)
+      // 0.4 s after the first drop, twice as long after each next, 8 s at most; each time some
+      // random part less (down to half), so that pages that lost the line together do not all
+      // come back together. After a back end that said it was going: a random part of what it said.
+      let pause = Math.min(8000, 400 * 2 ** Math.min(liveDrops, 5)) * (0.5 + Math.random() / 2)
+      if liveGoing && !liveDrops
+        pause = 100 + Math.random() * liveGoing
+      liveGoing = 0
+      setTimeout(liveOpen, pause)
+      liveDrops += 1
+    liveSocket.onerror = () => undefined
+
+  // Keeps a `live` value: asks for it now and on every opening. The fn it
+  // returns gives it up. (`forget`, if given: what to do when the value is refused
+  // because nobody is signed in.)
+  fn liveSubscribe(call, args, deliver, forget) as WSS
+    lastLiveId += 1
+    let id = lastLiveId
+    // (`last`: the value as it was last given whole, or brought up to date by rows since;
+    // `show`: hands the page a value; `stale`: asked for whole again, and not yet answered.)
+    // (`rows`: this page can be sent a model's read row by row, which the back end is told as it is asked.)
+    let one = {call, args, forget, show: deliver, last: none, given: 0, stale: 0, rows: typeof ROWM != "undefined" ? 1 : undefined}
+    one.deliver = v =>
+      // (Rows of it with a write the page has shown and the back end has not answered are put in it as the page expects them: part MW.)
+      one.check = undefined
+      if typeof MWV != "undefined"
+        one.given = 1
+        v = MWV(id, one, v)
+      // (A value that comes whole after rows did, and is what the rows made of it: the page has it already.)
+      let same = one.touched && JSON.stringify(v) == JSON.stringify(one.last)
+      one.given = 1
+      one.stale = 0
+      one.asked = 0
+      one.touched = 0
+      if !same
+        one.last = v
+        deliver(v)
+    liveKept.set(id, one)
+    // (A page drawn ahead starts from what the back end read for it: ahead.mote.)
+    let had = typeof AHL != "undefined" ? AHL(call, args) : undefined
+    if had
+      one.deliver(had.held)
+    liveOpen()
+    liveSend({kind: "sub", id, call, args, rows: one.rows})
+    return () =>
+      liveKept.delete(id)
+      liveSend({kind: "unsub", id})
+
+  // `on name(…)`: a fn that hears an event from the back end.
+  fn onLiveEvent(event, f) as ON
+    if !liveListeners.has(event)
+      liveListeners.set(event, [])
+    liveListeners.get(event).push(f)
+    // (As for a `live` value, below: after signing in or out the line opens again as who it is now,
+    // so a page that only listens hears what is sent to that person.)
+    self.__motere = () =>
+      if liveSocket
+        liveSocket.close()
+    liveOpen()
+
+  // `nameAndArgs` gives the call's name and then its arguments; `fallback`,
+  // if there is one, gives the value until the first answer.
+  fn liveValue(nameAndArgs, fallback) as LV
+    // (What RPC calls after signing in or out: the line closes, and opens again as who it is now.)
+    self.__motere = () =>
+      if liveSocket
+        liveSocket.close()
+    let s = signal(fallback ? fallback() : none)
+    let giveUp = 0
+    let asked = ""
+    effect(() =>
+      let [call, ...args] = nameAndArgs()
+      let key = JSON.stringify([call, args])
+      if key == asked
+        return
+      asked = key
+      if giveUp
+        giveUp()
+      giveUp = liveSubscribe(call, args, v =>
+        s.value = v
+      , () =>
+        s.value = fallback ? fallback() : none
+      )
+    )
+    return s
+
+// A `live` value over a model's read, kept by its rows. After a write the
+// back end need not send the whole value again: it sends the rows that
+// changed ({t: "row", id, k: the key's name, o: [[1, row, how] or
+// [0, key]…]}: runtime/server/model.mote), each already what this person may have of it, and this puts
+// them in the value held: a `find`'s list at the place its order gives, kept
+// to its `limit` or `last`; a `get`'s or a `one`'s row. Doing so twice is
+// doing so once: a row is known by its key. Where the row and the value held
+// do not say what the read now gives (a row gone from a list that was full,
+// two rows equal in the order), the value is asked for whole again.
+part LVR needs LV MDM uses MW
+  let rowsSpaces as rwsp = new RegExp(r"\s+")
+  // What this page has seen of it, for whoever looks (`self.__moterows`): rows
+  // messages taken, values asked for whole again, and (MOTE_ROWS_CHECK) how
+  // often the value held was, and was not, what the back end had.
+  let rowsSeen as ROWS = {rows: 0, asked: 0, same: 0, differ: 0}
+  self.__moterows = rowsSeen
+
+  // `held`, the value of `call` with `args`, after `ops`; undefined where that cannot be told from them.
+  fn rowsApply(call, args, held, keyName, ops) as ROWA
+    let op = call.slice(call.indexOf(".") + 1)
+    if op == "get"
+      for step in ops
+        held = step[0] ? step[1] : none
+      return held
+    if op != "find" && op != "one"
+      return undefined
+    let o = (op == "find" ? args[1] : {limit: 1}) ?? {}
+    // (`last: n` keeps the end of the list, `limit: n` its beginning; with neither, the page is given so many at most.)
+    let tail = op == "find" && o.last != none
+    let bound = (tail ? o.last : o.limit) ?? modelMostRows
+    let [field, way] = o.order == none ? [] : String(o.order).trim().split(rowsSpaces)
+    let down = way == "desc"
+    let list = op == "one" ? (held == none ? [] : [held]) : held
+    if !Array.isArray(list)
+      return undefined
+    list = [...list]
+    for step in ops
+      let key = step[0] ? step[1][keyName] : step[1]
+      let at = list.findIndex(row => row && row[keyName] == key)
+      let full = list.length >= bound
+      if !step[0]
+        if at < 0
+          continue
+        // (From a list that was full: the row that comes into it is not known here.)
+        if full
+          return undefined
+        list.splice(at, 1)
+        continue
+      let row = step[1]
+      // (Where it was, if what orders the list is as it was: rows equal in the order stay as they were added.)
+      if at >= 0 && (!field || valueOrder(list[at][field], row[field]) == 0)
+        list[at] = row
+        continue
+      // (One the read found before, where it stood, and not held: it is in a part of the list the page was not given.)
+      if at < 0 && step[2] == 2
+        if full
+          continue
+        return undefined
+      let moved = at >= 0
+      if moved
+        list.splice(at, 1)
+      // Where it goes: after the rows that come before it in the order, and,
+      // of those equal to it, last if it was just added (as they come by when
+      // they were added); else among equals its place is not known here.
+      let low = 0
+      let high = 0
+      if list.length
+        if !field
+          if step[2] != 1
+            return undefined
+          low = list.length
+          high = low
+        else
+          let turn = down ? -1 : 1
+          while low < list.length && turn * valueOrder(list[low][field], row[field]) < 0
+            low += 1
+          high = low
+          while high < list.length && valueOrder(list[high][field], row[field]) == 0
+            high += 1
+          if low < high
+            if step[2] != 1
+              return undefined
+            low = down ? low : high
+      // (At the open end of a full list: a row that was in it may now stand
+      // beyond rows the page was never given; one that was not is not in it.)
+      if full && low == (tail ? 0 : list.length)
+        if moved
+          return undefined
+        continue
+      list.splice(low, 0, row)
+      if list.length > bound
+        if tail
+          list.shift()
+        else
+          list.pop()
+    if op == "one"
+      return list[0] ?? none
+    // (For a `for` over it: an item that is the same one as before is unchanged, and its row is left alone.)
+    list.__s = 1
+    return list
+
+  // The value is asked for whole again; rows that come before it does are not for the value it will be.
+  // (`asked`: when; what then arrives was read by the back end after that.)
+  fn rowsAsk(id, one) as rwak
+    one.stale = 1
+    one.asked = Date.now()
+    rowsSeen.asked += 1
+    liveSend({kind: "sub", id, call: one.call, args: one.args, rows: 1})
+
+  // Puts `ops` in a kept value. False where they do not say what it becomes.
+  fn rowsPut(one, keyName, ops) as rwpt
+    let next = rowsApply(one.call, one.args, one.last, keyName, ops)
+    if next == undefined
+      return false
+    one.last = next
+    one.touched = 1
+    one.show(next)
+    return true
+
+  // A message of rows, or of the number the whole value should come to.
+  fn rowsMessage(message, one) as ROWM
+    if !one || !one.given || one.stale
+      return
+    if message.kind == "chk"
+      // (While a write the page has shown is not yet answered, what it holds is by design not
+      // what the back end has: the number is kept, and held against the value when the last
+      // such write is answered, if nothing more has arrived for it by then. Part MW.)
+      if typeof MWQ != "undefined" && MWQ(one)
+        one.check = message.rowsHash
+        return
+      if textHash(JSON.stringify(one.last ?? none)) == message.rowsHash
+        rowsSeen.same += 1
+      else
+        rowsSeen.differ += 1
+        console.error("live: " + one.call + ", kept by its rows, is not what the back end has: it is asked for again")
+        rowsAsk(message.id, one)
+      return
+    rowsSeen.rows += 1
+    one.check = undefined
+    // (A row with a write of the page's own not yet answered is put as the page expects it to become: part MW.)
+    if !rowsPut(one, message.keyed, typeof MWR != "undefined" ? MWR(one, message) : message.ops)
+      rowsAsk(message.id, one)
+
+  // For a write the page is about to make, or has had answered (runtime only:
+  // nothing in a program calls it). `row` is a row of `model` as the page
+  // expects it to be kept, or none for one that is to go, and `key` its key
+  // (`keyName`: the name of the model's key). It is put in every `live` value
+  // on the page it belongs in by that value's filter (a `find`, a `one`, a
+  // `get`), and taken out of those it no longer belongs in. Calling it again
+  // with the row as the back end answered it puts that row where the first
+  // stood. What comes back undoes it: each value gets the row it had of that
+  // key again, or none of it; a value that cannot be put back so is asked for.
+  // (Not `count` or `has`, nor a `find` that follows references with `with`.)
+  fn rowsPredict(model, keyName, key, row) as ROWP
+    let undo = []
+    for [id, one] in liveKept
+      if !one.given || one.stale || !one.call.startsWith(model + ".")
+        continue
+      let op = one.call.slice(model.length + 1)
+      if op == "get" ? one.args[0] != key : ((op != "find" && op != "one") || (op == "find" && one.args[1]?.with?.length))
+        continue
+      let held = Array.isArray(one.last) ? one.last : [one.last]
+      let had = held.find(have => have && have[keyName] == key) ?? none
+      let belongs = row != none && (op == "get" || rowMatches(one.args[0], row))
+      if !belongs && !had
+        continue
+      if rowsPut(one, keyName, [belongs ? [1, row, had ? 0 : 1] : [0, key]])
+        undo.push(() =>
+          if !one.stale && liveKept.get(id) == one && !rowsPut(one, keyName, [had ? [1, had, 0] : [0, key]])
+            rowsAsk(id, one)
+        )
+    return () => undo.forEach(back => back())
+
+  // (Where a test can reach it.)
+  rowsSeen.put = rowsPredict
+
+// `files.upload(data, name)`: bytes sent to the back end to be kept as a file
+// (`POST /file?name=…`, the body as it is). What comes back is the file, {id,
+// name, type, size}, for a row's `file` field to take. `files.progress` is how
+// much of the one being sent has gone, 0 to 1.
+//
+// Several at once each say their own: `let up = files.sending()` is one
+// upload's progress, given as the last argument, `{into: up}`. `up.sent` is
+// how much of it has gone, 0 to 1; `up.state` is "waiting" (not begun),
+// "sending", "done", "failed" or "cancelled"; `up.cancel()` stops it, and the
+// upload then fails as "the upload was cancelled". An upload that was given
+// one leaves `files.progress` alone.
+part FUP needs core
+  let uploadProgress as FUV = signal(0)
+
+  fn sending() as FUS
+    let sent = signal(0)
+    let state = signal("waiting")
+    let it = {
+      get sent() => sent.value
+      get state() => state.value
+      // The request it is sent in, while it is; and what the runtime writes its progress to.
+      request: none
+      told: {sent, state}
+      cancel: () =>
+        if it.request
+          it.request.abort()
+        else if state.value == "waiting"
+          state.value = "cancelled"
+    }
+    return it
+
+  fn upload(given, second, third) as FUP
+    // (A file that was picked, dropped or pasted is its bytes and its name.)
+    // (One picked and not read is sent from where it is: the page never holds it.)
+    let picked = typeof second != "string" && given && (given.data ?? given.file)
+    let data = picked || given
+    let name = picked ? given.name : second
+    let into = (picked ? second : third)?.into
+    let told = into ? into.told : {sent: uploadProgress, state: signal("")}
+    // (Cancelled before it began: nothing is sent.)
+    if into && told.state.value == "cancelled"
+      return Promise.reject(Error("the upload was cancelled"))
+    told.sent.value = 0
+    told.state.value = "sending"
+    return new Promise((ok, no) =>
+      let request = new XMLHttpRequest()
+      fn ended(state, why)
+        if into
+          into.request = none
+        told.state.value = state
+        no(Error(why))
+      request.open("POST", "/file?name=" + encodeURIComponent(name ?? "file"))
+      request.responseType = "json"
+      request.upload.onprogress = e =>
+        if e.lengthComputable && e.total
+          told.sent.value = e.loaded / e.total
+      request.onload = () =>
+        let reply = request.response
+        if request.status == 200 && reply && reply.answer
+          if into
+            into.request = none
+          told.sent.value = 1
+          told.state.value = "done"
+          ok(reply.answer)
+        else
+          ended("failed", reply?.problem ?? request.status + " " + request.statusText)
+      request.onerror = () => ended("failed", "the file could not be sent")
+      request.onabort = () => ended("cancelled", "the upload was cancelled")
+      if into
+        into.request = request
+      request.send(data)
+    )

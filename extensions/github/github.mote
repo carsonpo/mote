@@ -1,0 +1,579 @@
+// GitHub: repositories, their files, issues and pull requests and their comments, checks and
+// statuses, releases, and Actions, over GitHub's REST API and its GraphQL API, from the back
+// end. An extension: ordinary Mote, taken with
+//
+//   use "pkg:github/github.mote"          the calls (REST, page by page; GraphQL)
+//   use "pkg:github/app.mote"             a GitHub App: its JWT, installation tokens kept
+//   use "pkg:github/webhooks.mote"        GitHub's webhooks, checked and done once
+//
+// and pkg:graphql beside it (the program's mote.toml names both: `github = "…/github"`,
+// `graphql = "…/graphql"`).
+//
+// Settings of the back end's surroundings:
+//
+//   GITHUB_TOKEN      a token: a fine-grained personal access token (github_pat_…), a
+//                     classic one (ghp_…), or Actions' own. Read with `secret` by the default
+//                     `fn githubToken()`; a program that only acts as an App, or with the
+//                     tokens of the people who signed in, declares its own and needs no
+//                     GITHUB_TOKEN.
+//   GITHUB_API        another address for the REST API: GitHub Enterprise Server's
+//                     (https://ghe.example/api/v3), or a stand-in. Unset: https://api.github.com.
+//   GITHUB_GRAPHQL    the GraphQL API's address. Unset: <GITHUB_API>/graphql (for Enterprise
+//                     Server, say https://ghe.example/api/graphql).
+//   GITHUB_WAIT       the longest wait for a spent limit, in seconds (60 unsaid): longer, the
+//                     call fails "limited" with `data.reset`.
+//   GITHUB_AGENT      the User-Agent GitHub asks for (the app's name; "mote-github" unsaid).
+//
+// Every call takes a `token` last: "" for `githubToken()`; "installation:<id>" for a GitHub
+// App installation's token (app.mote: made from the App's key and kept until it is near its
+// end); anything else is used as it is (a person's OAuth token, an installation token made
+// elsewhere). It is sent as `Authorization: Bearer …` with `X-GitHub-Api-Version: 2022-11-28`.
+//
+// Every call can fail, with a sentence (GitHub's own message: "Not Found", "Validation
+// Failed: title is missing") and a kind:
+//
+//   "auth"       the token is wrong or ended (401)
+//   "refused"    the token may not do this (403 that is not a limit; a repository it cannot see
+//                is "missing": GitHub says 404 for both)
+//   "missing"    no such repository, file, issue, … (404), or gone (410)
+//   "invalid"    GitHub did not take what was sent (422: `data.errors` says which field)
+//   "conflict"   a file's sha is not its latest, a merge cannot be made (409)
+//   "limited"    the token's limit is spent (primary: until `data.reset`, milliseconds) or a
+//                secondary limit (Retry-After), after the wait the call makes
+//   "github"     GitHub broke (5xx), after the tries the call makes
+//   "offline"    GitHub did not answer
+//
+// with `data: {status, errors, request, reset}` (`request`: X-GitHub-Request-Id, for support).
+use "pkg:graphql/graphql.mote"
+
+wants fn githubToken(): string = secret("GITHUB_TOKEN")
+// An installation's token (app.mote declares it; a program without an App is told so).
+wants fn githubInstallationToken(installation: string): string = fail("A token \"installation:…\" needs the App: take pkg:github/app.mote and set GITHUB_APP_ID and GITHUB_APP_KEY.", {kind: "auth"})?
+
+fn githubOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn githubBase(): string = githubOr(env("GITHUB_API"), "https://api.github.com")
+
+fn githubGraphqlBase(): string = githubOr(env("GITHUB_GRAPHQL"), `${githubBase()}/graphql`)
+
+fn githubMaxWait(): number = Number(env("GITHUB_WAIT")) || 60
+
+fn githubText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn githubNum(v: json): number = Number(v ?? 0) || 0
+
+fn githubArr(v: json): json[]
+  if v == none || !Array.isArray(v) return []
+  return v
+
+// The token a call is made with.
+fn githubAuth(token: string): string
+  if token == "" return githubToken()?
+  if token.startsWith("installation:") return githubInstallationToken(token.slice(13))?
+  return token
+
+// "owner/name" into its two parts, refused when it is not that.
+fn githubSplit(repo: string): string[]
+  let parts = repo.split("/")
+  if parts.length != 2 || parts[0] == "" || parts[1] == ""
+    fail(`"${repo}" is not a repository: write it "owner/name".`, {kind: "invalid", data: {status: 0}})?
+  return parts
+
+// A path's part as an address writes it (a file's path keeps its slashes).
+fn githubPath(path: string): string = path.split("/").map(p => url.encode(p)).join("/")
+
+// A query from a record, its unsaid fields left out.
+fn githubQuery(fields: json): string
+  if fields == none return ""
+  let parts: string[] = []
+  for k in Object.keys(fields)
+    let v = fields[k]
+    if v != none && `${v}` != ""
+      parts.push(`${url.encode(k)}=${url.encode(Array.isArray(v) ? v.join(",") : `${v}`)}`)
+  return parts.length == 0 ? "" : `?${parts.join("&")}`
+
+// The `next` address of a Link header (`<…?page=2>; rel="next", <…>; rel="last"`), or "".
+fn githubNext(link: string): string
+  for part in link.split(",")
+    if part.includes("rel=\"next\"")
+      let a = part.indexOf("<")
+      let b = part.indexOf(">")
+      if a >= 0 && b > a return part.slice(a + 1, b)
+  return ""
+
+fn githubKind(status: number): string
+  if status == 401 return "auth"
+  if status == 403 return "refused"
+  if status == 404 || status == 410 return "missing"
+  if status == 409 return "conflict"
+  if status == 429 return "limited"
+  if status >= 500 return "github"
+  return "invalid"
+
+// Until when GitHub said a token's limit is spent (milliseconds), by a hash of the token: every
+// caller with that token waits, not only the one that was told.
+model GithubHold
+  key: string key
+  until: number
+
+fn githubHoldKey(token: string): string = crypto.hash(token)?.slice(0, 24)
+
+fn githubWaitFor(key: string)
+  let held = GithubHold.get(key)?
+  if held == none return
+  let wait = held.until - now()
+  if wait <= 0 return
+  if wait > githubMaxWait() * 1000
+    fail(`GitHub's limit for this token is spent: it resets in ${Math.ceil(wait / 1000)} s.`, {kind: "limited", data: {status: 403, errors: [], request: "", reset: held.until}})?
+  time.sleep(wait)
+
+fn githubHeld(key: string, until: number)
+  if GithubHold.get(key)? == none
+    GithubHold.add({key, until}) else none
+  else
+    GithubHold.set(key, {until}) else none
+
+// When a refusal is a limit, until when (milliseconds); 0 when it is not one. The primary
+// limit says `x-ratelimit-remaining: 0` and when it resets (seconds since 1970); a secondary
+// one says `retry-after` (seconds), or nothing (then a minute, as GitHub's docs ask).
+fn githubLimitUntil(a: json): number
+  if a.status != 403 && a.status != 429 return 0
+  let after = Number(a.headers["retry-after"] ?? "") || 0
+  if after > 0 return now() + after * 1000
+  if githubText(a.headers["x-ratelimit-remaining"]) == "0"
+    let reset = Number(a.headers["x-ratelimit-reset"] ?? 0) || 0
+    return reset > 0 ? reset * 1000 : now() + 60000
+  let said = githubText(a.json?.message).toLowerCase()
+  if said.includes("rate limit") return now() + 60000
+  return 0
+
+// One request to GitHub: its answer, `{status, json, headers, text}`, when it is 2xx (or 304),
+// else the failure it is. `path` is under GITHUB_API ("/repos/o/r/issues"), or a whole address
+// (a Link header's next page, an upload's). `body`: JSON (none: no body), or bytes for an upload
+// with `type` its content type. A spent limit is waited out, once, when it ends within
+// GITHUB_WAIT; GET, PUT and DELETE are asked again on 5xx and when no answer came.
+fn githubSend(method: string, path: string, body: json, type: string, token: string): json
+  let url = path.startsWith("http") ? path : `${githubBase()}${path}`
+  let tok = githubAuth(token)?
+  let key = githubHoldKey(tok)?
+  let headers = {accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": githubOr(env("GITHUB_AGENT"), "mote-github"), authorization: `Bearer ${tok}`}
+  if type != ""
+    headers["content-type"] = type
+  let what = `${method} ${url.split("?")[0].replace(githubBase(), "")}`
+  let tries = 0
+  while true
+    tries += 1
+    githubWaitFor(key)?
+    let again = method == "GET" || method == "PUT" || method == "DELETE"
+    let options = again ? {headers, body, timeout: 30000, retries: 2} : {headers, body, timeout: 30000, retries: 1, retryOn: [429]}
+    let a = net.send(method, url, options) else err => fail(`GitHub did not answer (${what}).`, {kind: "offline", data: {status: 0, errors: [], request: "", reset: 0}})?
+    if a.ok || a.status == 304 return a
+    let until = githubLimitUntil(a)
+    if until > 0
+      githubHeld(key, until)?
+      if tries < 2 && until - now() <= githubMaxWait() * 1000
+        continue
+    let said = githubText(a.json?.message)
+    let errors = githubArr(a.json?.errors).map(e => githubText(e) != "" ? githubText(e) : githubText(e.message) != "" ? githubText(e.message) : `${githubText(e.field)} is ${githubText(e.code)}`)
+    let words = said == "" ? `GitHub answered ${a.status} (${what})` : errors.length > 0 ? `${said}: ${errors.join("; ")}` : said
+    let data = {status: a.status, errors, request: githubText(a.headers["x-github-request-id"]), reset: until}
+    log.warn(`github: ${what} was refused`, {status: a.status, request: data.request})
+    fail(`GitHub: ${words}`, {kind: until > 0 ? "limited" : githubKind(a.status), data})?
+  return none
+
+// A request whose answer is JSON: what it says (none for 204).
+fn githubCall(method: string, path: string, body: json, token: string): json
+  let a = githubSend(method, path, body, "", token)?
+  return a.json
+
+// One page of a list, and the address of the next ("" at the end). `key`: the field the list is
+// in when the answer is a record (`check_runs`, `workflow_runs`, `repositories`, search's
+// `items`), "" when it is the list itself.
+shape GithubPage
+  items: json[]
+  next: string
+
+fn githubPage(path: string, key: string, token: string): GithubPage
+  let a = githubSend("GET", path, none, "", token)?
+  let items = key == "" ? githubArr(a.json) : a.json == none ? [] : githubArr(a.json[key])
+  return {items, next: githubNext(githubText(a.headers["link"]))}
+
+// Every page of a list (100 a page), up to `most` items.
+fn githubAll(path: string, key: string, most: number, token: string): json[]
+  let out: json[] = []
+  let at = path.includes("?") ? `${path}&per_page=100` : `${path}?per_page=100`
+  while out.length < most && at != ""
+    let page = githubPage(at, key, token)?
+    for i in page.items
+      out.push(i)
+    if page.items.length == 0
+      break
+    at = page.next
+  return out.slice(0, most)
+
+// ---- GraphQL
+
+fn githubSay(token: string): GraphqlSay = {bearer: githubAuth(token)?, headers: {"user-agent": githubOr(env("GITHUB_AGENT"), "mote-github"), "x-github-api-version": "2022-11-28"}}
+
+// A GraphQL query of GitHub's (its `data`): `githubGraphql("query($o: String!) { … }", {o: "acme"}, "")`.
+fn githubGraphql(query: string, variables: json, token: string): json = graphql(githubGraphqlBase(), query, variables, githubSay(token)?)?
+
+// Every node of the connection at `at` ("repository.issues"), the query taking `$after`.
+fn githubGraphqlAll(query: string, variables: json, at: string, most: number, token: string): json[] = graphqlAll(githubGraphqlBase(), query, variables, at, most, githubSay(token)?)?
+
+// ---- What comes back, typed
+
+shape GithubUser
+  login: string
+  id: number
+  // "User", "Bot" or "Organization".
+  type: string
+
+shape GithubRepo
+  // "owner/name".
+  name: string
+  id: number
+  private: bool
+  description: string
+  branch: string
+  url: string
+  archived: bool
+
+shape GithubFile
+  path: string
+  // The blob's sha: what an update or delete of it must say.
+  sha: string
+  size: number
+  // Its content as text (UTF-8), and as bytes.
+  text: string
+  data: bytes
+
+shape GithubIssue
+  number: number
+  title: string
+  body: string
+  // "open" or "closed"; why it was closed: "completed", "not_planned", "".
+  state: string
+  reason: string
+  user: string
+  labels: string[]
+  assignees: string[]
+  comments: number
+  url: string
+  // Whether it is a pull request (GitHub lists those among the issues).
+  pull: bool
+  created: string
+  updated: string
+
+shape GithubPull
+  number: number
+  title: string
+  body: string
+  state: string
+  draft: bool
+  merged: bool
+  // none while GitHub is still working it out.
+  mergeable: bool?
+  head: string
+  headSha: string
+  base: string
+  user: string
+  url: string
+
+shape GithubComment
+  id: number
+  body: string
+  user: string
+  url: string
+  created: string
+
+shape GithubRelease
+  id: number
+  tag: string
+  name: string
+  body: string
+  draft: bool
+  prerelease: bool
+  url: string
+  // The address assets are posted to (its `{?name,label}` left off).
+  uploads: string
+
+shape GithubCheck
+  id: number
+  name: string
+  // "queued", "in_progress", "completed".
+  status: string
+  // "success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "".
+  conclusion: string
+  sha: string
+  url: string
+
+shape GithubRun
+  id: number
+  name: string
+  event: string
+  status: string
+  conclusion: string
+  branch: string
+  sha: string
+  url: string
+
+fn githubUserOf(j: json): GithubUser = {login: githubText(j?.login), id: githubNum(j?.id), type: githubText(j?.type)}
+
+fn githubRepoOf(j: json): GithubRepo = {name: githubText(j.full_name), id: githubNum(j.id), private: j.private == true, description: githubText(j.description), branch: githubText(j.default_branch), url: githubText(j.html_url), archived: j.archived == true}
+
+fn githubIssueOf(j: json): GithubIssue = {number: githubNum(j.number), title: githubText(j.title), body: githubText(j.body), state: githubText(j.state), reason: githubText(j.state_reason), user: githubText(j.user?.login), labels: githubArr(j.labels).map(l => githubText(l) != "" ? githubText(l) : githubText(l.name)), assignees: githubArr(j.assignees).map(a => githubText(a.login)), comments: githubNum(j.comments), url: githubText(j.html_url), pull: j.pull_request != none, created: githubText(j.created_at), updated: githubText(j.updated_at)}
+
+fn githubPullOf(j: json): GithubPull = {number: githubNum(j.number), title: githubText(j.title), body: githubText(j.body), state: githubText(j.state), draft: j.draft == true, merged: j.merged == true || githubText(j.merged_at) != "", mergeable: j.mergeable == none ? none : j.mergeable == true, head: githubText(j.head?.ref), headSha: githubText(j.head?.sha), base: githubText(j.base?.ref), user: githubText(j.user?.login), url: githubText(j.html_url)}
+
+fn githubCommentOf(j: json): GithubComment = {id: githubNum(j.id), body: githubText(j.body), user: githubText(j.user?.login), url: githubText(j.html_url), created: githubText(j.created_at)}
+
+fn githubReleaseOf(j: json): GithubRelease = {id: githubNum(j.id), tag: githubText(j.tag_name), name: githubText(j.name), body: githubText(j.body), draft: j.draft == true, prerelease: j.prerelease == true, url: githubText(j.html_url), uploads: githubText(j.upload_url).split("{")[0]}
+
+fn githubCheckOf(j: json): GithubCheck = {id: githubNum(j.id), name: githubText(j.name), status: githubText(j.status), conclusion: githubText(j.conclusion), sha: githubText(j.head_sha), url: githubText(j.html_url)}
+
+fn githubRunOf(j: json): GithubRun = {id: githubNum(j.id), name: githubText(j.name), event: githubText(j.event), status: githubText(j.status), conclusion: githubText(j.conclusion), branch: githubText(j.head_branch), sha: githubText(j.head_sha), url: githubText(j.html_url)}
+
+// A record with its unsaid (none) fields left out: what a PATCH sends, so that a field not
+// said is not changed.
+fn githubSaid(v: json): json
+  let out = {}
+  for k in Object.keys(v)
+    if v[k] != none
+      out[k] = v[k]
+  return out
+
+// ---- Repositories
+
+fn githubMe(token: string): GithubUser = githubUserOf(githubCall("GET", "/user", none, token)?)
+
+fn githubRepo(repo: string, token: string): GithubRepo
+  let p = githubSplit(repo)?
+  return githubRepoOf(githubCall("GET", `/repos/${p[0]}/${p[1]}`, none, token)?)
+
+// The repositories a token reaches: an installation's ("installation:<id>" or its token), else
+// the signed-in person's own and those they are a member of.
+fn githubRepos(most: number, token: string): GithubRepo[]
+  if token.startsWith("installation:") || token.startsWith("ghs_")
+    return githubAll("/installation/repositories", "repositories", most, token)?.map(githubRepoOf)
+  return githubAll("/user/repos", "", most, token)?.map(githubRepoOf)
+
+// An organisation's (or a person's, `org` false) repositories.
+fn githubReposOf(owner: string, org: bool, most: number, token: string): GithubRepo[] = githubAll(`/${org ? "orgs" : "users"}/${url.encode(owner)}/repos`, "", most, token)?.map(githubRepoOf)
+
+// ---- Contents
+
+// A file of a repository, at a branch, tag or commit (`ref`, "" for the default branch).
+fn githubFile(repo: string, path: string, ref: string, token: string): GithubFile
+  let p = githubSplit(repo)?
+  let j = githubCall("GET", `/repos/${p[0]}/${p[1]}/contents/${githubPath(path)}${githubQuery({ref: ref == "" ? none : ref})}`, none, token)?
+  if Array.isArray(j) || githubText(j.type) != "file"
+    fail(`GitHub: ${path} is a ${Array.isArray(j) ? "folder" : githubText(j.type)}, not a file.`, {kind: "invalid", data: {status: 200, errors: [], request: "", reset: 0}})?
+  // (Over a megabyte, the content is not in the answer: it is read raw.)
+  if githubText(j.content) == "" && githubNum(j.size) > 0
+    let raw = githubSend("GET", `/repos/${p[0]}/${p[1]}/contents/${githubPath(path)}${githubQuery({ref: ref == "" ? none : ref})}`, none, "", token)?
+    return {path: githubText(j.path), sha: githubText(j.sha), size: githubNum(j.size), text: raw.text, data: bytes(raw.text)}
+  let data = bytes.base64(githubText(j.content).split("\n").join(""))?
+  return {path: githubText(j.path), sha: githubText(j.sha), size: githubNum(j.size), text: data.text(), data}
+
+// The names in a folder of a repository: [{name, path, type ("file", "dir", …), sha, size}].
+fn githubFolder(repo: string, path: string, ref: string, token: string): json[]
+  let p = githubSplit(repo)?
+  let j = githubCall("GET", `/repos/${p[0]}/${p[1]}/contents/${githubPath(path)}${githubQuery({ref: ref == "" ? none : ref})}`, none, token)?
+  return githubArr(j).map(e => ({name: githubText(e.name), path: githubText(e.path), type: githubText(e.type), sha: githubText(e.sha), size: githubNum(e.size)}))
+
+shape GithubWrite
+  // The file's message in the commit.
+  message: string
+  // The file's sha now, to change one that is there ("" or unsaid: a new file).
+  sha: string?
+  // The branch ("" or unsaid: the default).
+  branch: string?
+  // {name, email} of the author and committer (unsaid: the token's own).
+  author: json?
+
+// A file written (made, or changed when `w.sha` is its latest), as one commit: the file's new
+// sha and the commit's. A sha that is not the latest is "conflict": read it again.
+fn githubFilePut(repo: string, path: string, data: bytes, w: GithubWrite, token: string): json
+  let p = githubSplit(repo)?
+  let j = githubCall("PUT", `/repos/${p[0]}/${p[1]}/contents/${githubPath(path)}`, githubSaid({message: w.message, content: data.base64(), sha: (w.sha ?? "") == "" ? none : w.sha, branch: (w.branch ?? "") == "" ? none : w.branch, committer: w.author, author: w.author}), token)?
+  return {sha: githubText(j.content?.sha), commit: githubText(j.commit?.sha)}
+
+fn githubFileDelete(repo: string, path: string, w: GithubWrite, token: string): string
+  let p = githubSplit(repo)?
+  let j = githubCall("DELETE", `/repos/${p[0]}/${p[1]}/contents/${githubPath(path)}`, githubSaid({message: w.message, sha: w.sha ?? "", branch: (w.branch ?? "") == "" ? none : w.branch, committer: w.author}), token)?
+  return githubText(j.commit?.sha)
+
+// ---- Issues, pull requests, comments
+
+// The issues of a repository, newest first: `state` "open" (unsaid), "closed" or "all";
+// `labels` with commas; `assignee` a login, "none" or "*". Pull requests are among them
+// (`pull` true): leave them out with `.filter(i => !i.pull)`.
+fn githubIssues(repo: string, filter: json, most: number, token: string): GithubIssue[]
+  let p = githubSplit(repo)?
+  return githubAll(`/repos/${p[0]}/${p[1]}/issues${githubQuery(filter)}`, "", most, token)?.map(githubIssueOf)
+
+fn githubIssue(repo: string, number: number, token: string): GithubIssue
+  let p = githubSplit(repo)?
+  return githubIssueOf(githubCall("GET", `/repos/${p[0]}/${p[1]}/issues/${number}`, none, token)?)
+
+shape GithubIssueNew
+  title: string
+  body: string?
+  labels: string[]?
+  assignees: string[]?
+  milestone: number?
+
+fn githubIssueCreate(repo: string, i: GithubIssueNew, token: string): GithubIssue
+  let p = githubSplit(repo)?
+  return githubIssueOf(githubCall("POST", `/repos/${p[0]}/${p[1]}/issues`, githubSaid({title: i.title, body: i.body, labels: i.labels, assignees: i.assignees, milestone: i.milestone}), token)?)
+
+// An issue (or a pull request's issue side) changed: only the fields given. `state` "closed"
+// with `state_reason` "completed" or "not_planned"; `labels` replaces them all.
+fn githubIssueUpdate(repo: string, number: number, change: json, token: string): GithubIssue
+  let p = githubSplit(repo)?
+  return githubIssueOf(githubCall("PATCH", `/repos/${p[0]}/${p[1]}/issues/${number}`, githubSaid(change), token)?)
+
+fn githubLabelsAdd(repo: string, number: number, labels: string[], token: string): string[]
+  let p = githubSplit(repo)?
+  return githubArr(githubCall("POST", `/repos/${p[0]}/${p[1]}/issues/${number}/labels`, {labels}, token)?).map(l => githubText(l.name))
+
+// A comment on an issue or a pull request (its conversation).
+fn githubComment(repo: string, number: number, body: string, token: string): GithubComment
+  let p = githubSplit(repo)?
+  return githubCommentOf(githubCall("POST", `/repos/${p[0]}/${p[1]}/issues/${number}/comments`, {body}, token)?)
+
+fn githubComments(repo: string, number: number, most: number, token: string): GithubComment[]
+  let p = githubSplit(repo)?
+  return githubAll(`/repos/${p[0]}/${p[1]}/issues/${number}/comments`, "", most, token)?.map(githubCommentOf)
+
+fn githubCommentEdit(repo: string, id: number, body: string, token: string): GithubComment
+  let p = githubSplit(repo)?
+  return githubCommentOf(githubCall("PATCH", `/repos/${p[0]}/${p[1]}/issues/comments/${id}`, {body}, token)?)
+
+fn githubPulls(repo: string, filter: json, most: number, token: string): GithubPull[]
+  let p = githubSplit(repo)?
+  return githubAll(`/repos/${p[0]}/${p[1]}/pulls${githubQuery(filter)}`, "", most, token)?.map(githubPullOf)
+
+fn githubPull(repo: string, number: number, token: string): GithubPull
+  let p = githubSplit(repo)?
+  return githubPullOf(githubCall("GET", `/repos/${p[0]}/${p[1]}/pulls/${number}`, none, token)?)
+
+shape GithubPullNew
+  title: string
+  // The branch with the changes ("feature", or "owner:feature" from a fork), and the one to
+  // merge into.
+  head: string
+  base: string
+  body: string?
+  draft: bool?
+
+fn githubPullCreate(repo: string, n: GithubPullNew, token: string): GithubPull
+  let p = githubSplit(repo)?
+  return githubPullOf(githubCall("POST", `/repos/${p[0]}/${p[1]}/pulls`, githubSaid({title: n.title, head: n.head, base: n.base, body: n.body, draft: n.draft}), token)?)
+
+// A pull request merged: `method` "merge", "squash" or "rebase"; `sha` the head it must still be
+// at ("" for any). The merge commit's sha. One that cannot be merged is "conflict" (409) or
+// "refused" (405, as GitHub says it).
+fn githubMerge(repo: string, number: number, method: string, sha: string, token: string): string
+  let p = githubSplit(repo)?
+  let j = githubCall("PUT", `/repos/${p[0]}/${p[1]}/pulls/${number}/merge`, githubSaid({merge_method: method == "" ? none : method, sha: sha == "" ? none : sha}), token)?
+  return githubText(j.sha)
+
+// The files a pull request changes: [{name, status, additions, deletions, patch}].
+fn githubPullFiles(repo: string, number: number, most: number, token: string): json[]
+  let p = githubSplit(repo)?
+  return githubAll(`/repos/${p[0]}/${p[1]}/pulls/${number}/files`, "", most, token)?.map(f => ({name: githubText(f.filename), status: githubText(f.status), additions: githubNum(f.additions), deletions: githubNum(f.deletions), patch: githubText(f.patch)}))
+
+// A review: `event` "APPROVE", "REQUEST_CHANGES" or "COMMENT".
+fn githubReview(repo: string, number: number, event: string, body: string, token: string): number
+  let p = githubSplit(repo)?
+  return githubNum(githubCall("POST", `/repos/${p[0]}/${p[1]}/pulls/${number}/reviews`, githubSaid({event, body: body == "" ? none : body}), token)?.id)
+
+// ---- Checks and statuses
+
+shape GithubCheckNew
+  name: string
+  sha: string
+  // "queued", "in_progress" or "completed" (with a conclusion).
+  status: string?
+  conclusion: string?
+  // {title, summary, text?, annotations?}: what the check's page shows (Markdown).
+  output: json?
+  url: string?
+  // The program's own id for it (`external_id`).
+  external: string?
+
+// A check run (a GitHub App's token only: GitHub refuses a person's).
+fn githubCheckCreate(repo: string, c: GithubCheckNew, token: string): GithubCheck
+  let p = githubSplit(repo)?
+  return githubCheckOf(githubCall("POST", `/repos/${p[0]}/${p[1]}/check-runs`, githubSaid({name: c.name, head_sha: c.sha, status: c.status, conclusion: c.conclusion, output: c.output, details_url: c.url, external_id: c.external}), token)?)
+
+fn githubCheckUpdate(repo: string, id: number, change: json, token: string): GithubCheck
+  let p = githubSplit(repo)?
+  return githubCheckOf(githubCall("PATCH", `/repos/${p[0]}/${p[1]}/check-runs/${id}`, githubSaid(change), token)?)
+
+// The check runs of a commit (a sha, a branch or a tag).
+fn githubChecks(repo: string, ref: string, most: number, token: string): GithubCheck[]
+  let p = githubSplit(repo)?
+  return githubAll(`/repos/${p[0]}/${p[1]}/commits/${url.encode(ref)}/check-runs`, "check_runs", most, token)?.map(githubCheckOf)
+
+// A commit status: `state` "pending", "success", "failure" or "error"; `context` names it.
+fn githubStatus(repo: string, sha: string, state: string, context: string, description: string, url: string, token: string): number
+  let p = githubSplit(repo)?
+  return githubNum(githubCall("POST", `/repos/${p[0]}/${p[1]}/statuses/${sha}`, githubSaid({state, context, description: description == "" ? none : description.slice(0, 140), target_url: url == "" ? none : url}), token)?.id)
+
+// ---- Releases
+
+shape GithubReleaseNew
+  tag: string
+  name: string?
+  body: string?
+  // The branch or commit a new tag is made from ("" or unsaid: the default branch).
+  target: string?
+  draft: bool?
+  prerelease: bool?
+  // GitHub writes the notes from the pull requests since the last release.
+  notes: bool?
+
+fn githubReleaseCreate(repo: string, r: GithubReleaseNew, token: string): GithubRelease
+  let p = githubSplit(repo)?
+  return githubReleaseOf(githubCall("POST", `/repos/${p[0]}/${p[1]}/releases`, githubSaid({tag_name: r.tag, name: r.name, body: r.body, target_commitish: (r.target ?? "") == "" ? none : r.target, draft: r.draft, prerelease: r.prerelease, generate_release_notes: r.notes}), token)?)
+
+fn githubReleases(repo: string, most: number, token: string): GithubRelease[]
+  let p = githubSplit(repo)?
+  return githubAll(`/repos/${p[0]}/${p[1]}/releases`, "", most, token)?.map(githubReleaseOf)
+
+// The latest release that is neither a draft nor a prerelease ("missing" when there is none).
+fn githubReleaseLatest(repo: string, token: string): GithubRelease
+  let p = githubSplit(repo)?
+  return githubReleaseOf(githubCall("GET", `/repos/${p[0]}/${p[1]}/releases/latest`, none, token)?)
+
+// A file put on a release, to its `uploads` address: the asset's download address.
+fn githubReleaseUpload(r: GithubRelease, name: string, data: bytes, type: string, token: string): string
+  let a = githubSend("POST", `${r.uploads}?name=${url.encode(name)}`, data, type == "" ? "application/octet-stream" : type, token)?
+  return githubText(a.json?.browser_download_url)
+
+// ---- Actions
+
+// A workflow run asked for (`workflow_dispatch`): the workflow's file name ("deploy.yml") or
+// id, the branch or tag, and its inputs (texts). GitHub answers 204 and no run's id.
+fn githubDispatch(repo: string, workflow: string, ref: string, inputs: json, token: string): bool
+  let p = githubSplit(repo)?
+  githubSend("POST", `/repos/${p[0]}/${p[1]}/actions/workflows/${url.encode(workflow)}/dispatches`, githubSaid({ref, inputs}), "", token)?
+  return true
+
+// A `repository_dispatch` event, for workflows that say `on: repository_dispatch`.
+fn githubRepositoryDispatch(repo: string, event: string, payload: json, token: string): bool
+  let p = githubSplit(repo)?
+  githubSend("POST", `/repos/${p[0]}/${p[1]}/dispatches`, githubSaid({event_type: event, client_payload: payload}), "", token)?
+  return true
+
+// The workflow runs of a repository (of one workflow, unless ""), newest first: `filter` as
+// GitHub takes it ({branch, status, event}).
+fn githubRuns(repo: string, workflow: string, filter: json, most: number, token: string): GithubRun[]
+  let p = githubSplit(repo)?
+  let at = workflow == "" ? `/repos/${p[0]}/${p[1]}/actions/runs` : `/repos/${p[0]}/${p[1]}/actions/workflows/${url.encode(workflow)}/runs`
+  return githubAll(`${at}${githubQuery(filter)}`, "workflow_runs", most, token)?.map(githubRunOf)

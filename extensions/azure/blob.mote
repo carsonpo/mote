@@ -1,0 +1,214 @@
+// Azure Blob Storage: files in a container, every request signed with the account's key
+// (SharedKey), and addresses a browser may use for a while (a service SAS). The same calls as
+// the s3 extension's, where they mean the same. An extension: ordinary Mote, taken with
+//
+//   use "pkg:azure/blob.mote"
+//
+// Settings of the back end's surroundings:
+//
+//   AZURE_STORAGE_ACCOUNT    the storage account's name
+//   AZURE_STORAGE_KEY        one of its two keys (base64), read with `secret`: the back end
+//                            does not start without it, and the log never holds it
+//   AZURE_CONTAINER          the container
+//   AZURE_BLOB_URL           another address for the service (Azurite, a stand-in):
+//                            http://127.0.0.1:10000/<account>; unset,
+//                            https://<account>.blob.core.windows.net
+//
+// Every call can fail, with a sentence and a kind: "missing" (BlobNotFound, …), "auth"
+// (AuthenticationFailed, AuthorizationPermissionMismatch, …), "conflict" (a condition, a
+// lease), "limited" (ServerBusy, 503), "invalid", "azure" (5xx), "offline".
+//
+// Unsure: the x-ms-version (2023-11-03 is used) and the SAS's fields for that version, as of
+// 2026; both are written out below to be changed in one place.
+
+fn azureVersion(): string = "2023-11-03"
+
+fn azureOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn azureAccount(): string
+  let a = env("AZURE_STORAGE_ACCOUNT")
+  if a == "" fail("Say which storage account: set AZURE_STORAGE_ACCOUNT.", {kind: "invalid"})?
+  return a
+
+fn azureBase(): string = azureOr(env("AZURE_BLOB_URL"), `https://${azureAccount()?}.blob.core.windows.net`)
+
+fn azureContainer(): string
+  let c = env("AZURE_CONTAINER")
+  if c == "" fail("Say which container: set AZURE_CONTAINER.", {kind: "invalid"})?
+  return c
+
+// The moment as HTTP writes it: Sun, 01 Mar 2026 09:00:00 GMT.
+fn azureDate(at: number): string
+  let p = time.parts(at, "UTC")
+  let two = (n: number) => `${n}`.padStart(2, "0")
+  let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  return `${days[p.weekday]}, ${two(p.day)} ${months[p.month - 1]} ${p.year} ${two(p.hour)}:${two(p.minute)}:${two(p.second)} GMT`
+
+// ISO 8601 to the second, as a SAS writes its times: 2026-03-01T09:00:00Z.
+fn azureIso(at: number): string
+  let p = time.parts(at, "UTC")
+  let two = (n: number) => `${n}`.padStart(2, "0")
+  return `${p.year}-${two(p.month)}-${two(p.day)}T${two(p.hour)}:${two(p.minute)}:${two(p.second)}Z`
+
+shape AzurePair
+  name: string
+  value: string
+
+// What a request signed with SharedKey carries, and what was signed (for a test).
+shape AzureSigned
+  authorization: string
+  toSign: string
+
+// SharedKey (docs: "Authorize with Shared Key"): the verb, eleven standard headers in their
+// order (Content-Length empty when 0), the x-ms- headers (small letters, sorted), and the
+// resource: /<account><path>, then each query name (small letters, sorted) and its value on
+// a line of its own. HMAC-SHA256 under the key's bytes, in base64.
+fn azureSign(account: string, key: string, method: string, path: string, query: AzurePair[], headers: AzurePair[]): AzureSigned
+  let h = (name: string) => headers.find(x => x.name.toLowerCase() == name)?.value ?? ""
+  let length = h("content-length") == "0" ? "" : h("content-length")
+  let ms = headers.filter(x => x.name.toLowerCase().startsWith("x-ms-")).map(x => ({name: x.name.toLowerCase(), value: x.value.trim()})).toSorted((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  let resource = `/${account}${path}`
+  let names = query.map(q => q.name.toLowerCase()).filter((n, i, all) => all.indexOf(n) == i).toSorted()
+  for n in names
+    resource += `\n${n}:${query.filter(q => q.name.toLowerCase() == n).map(q => q.value).toSorted().join(",")}`
+  let toSign = [method, h("content-encoding"), h("content-language"), length, h("content-md5"), h("content-type"), h("date"), h("if-modified-since"), h("if-match"), h("if-none-match"), h("if-unmodified-since"), h("range"), ms.map(x => `${x.name}:${x.value}`).join("\n") + (ms.length > 0 ? "\n" : "") + resource].join("\n")
+  let raw = bytes.base64(key) else err => fail("AZURE_STORAGE_KEY is not base64: it is the key as the portal shows it.", {kind: "auth"})?
+  let signature = crypto.hmac(raw, toSign)?.base64()
+  return {authorization: `SharedKey ${account}:${signature}`, toSign}
+
+// What is kept under a name.
+shape AzureBlob
+  key: string
+  size: number
+  etag: string
+  type: string
+  modified: number
+
+fn azureKind(status: number, code: string): string
+  if status == 404 || code.endsWith("NotFound") return "missing"
+  if status == 401 || status == 403 || code.startsWith("Authentication") || code.startsWith("Authorization") return "auth"
+  if status == 409 || status == 412 || code.includes("Lease") || code == "ConditionNotMet" return "conflict"
+  if status == 503 || code == "ServerBusy" return "limited"
+  if status >= 500 return "azure"
+  return "invalid"
+
+fn azureRefused(what: string, a: json)
+  let text = a.text != "" ? `${a.text}` : a.bytes.text()
+  let doc = xml.parse(text) else err => none
+  let code = `${a.headers["x-ms-error-code"] ?? (doc == none ? "" : xml.text(doc, "Code"))}`
+  let said = doc == none ? "" : xml.text(doc, "Message").split("\n")[0]
+  log.warn(`azure: ${what} was refused`, {status: a.status, code})
+  let words = a.status == 404 && code == "BlobNotFound" ? `There is nothing at that name (${what}).` : `Azure refused to ${what}: ${code == "" ? a.status : code}${said == "" ? "" : `, ${said}`}`
+  fail(words, {kind: azureKind(a.status, code), data: {status: a.status, code, said}})?
+
+// One signed request to the container (`name` "" for the container itself).
+fn azureAsk(method: string, name: string, query: AzurePair[], more: AzurePair[], body: bytes, what: string, asBytes: bool): json
+  let account = azureAccount()?
+  let base = azureBase()?
+  let scheme = base.slice(0, base.indexOf("://") + 3)
+  let rest = base.slice(scheme.length)
+  let slash = rest.indexOf("/")
+  let prefix = slash < 0 ? "" : rest.slice(slash)
+  let path = `/${azureContainer()?}${name == "" ? "" : `/${name}`}`
+  let encoded = path.split("/").map(p => url.encode(p)).join("/")
+  let headers: AzurePair[] = [{name: "x-ms-date", value: azureDate(now())}, {name: "x-ms-version", value: azureVersion()}, {name: "content-length", value: `${body.length}`}, ...more]
+  // (Azurite's address has the account in its path, and signs it there once.)
+  let signed = azureSign(account, secret("AZURE_STORAGE_KEY"), method, prefix == `/${account}` ? `${prefix}${encoded}` : encoded, query, headers)?
+  let sending = {authorization: signed.authorization}
+  for h in headers
+    if h.name != "content-length"
+      sending[h.name] = h.value
+  let q = query.map(p => `${url.encode(p.name)}=${url.encode(p.value)}`).join("&")
+  let address = `${scheme}${rest.slice(0, slash < 0 ? rest.length : slash)}${prefix}${encoded}${q == "" ? "" : `?${q}`}`
+  let safe = method != "POST"
+  return net.send(method, address, {headers: sending, body: body.length > 0 ? body : none, bytes: asBytes, retries: safe ? 2 : 0, timeout: 120000}) else err => fail(`Azure did not answer (${what}).`, {kind: "offline"})?
+
+// Writes `data` at `name`, served as `type` (a block blob, in one request: 5000 MiB at most).
+fn azurePut(name: string, data: bytes, type: string): AzureBlob
+  let more: AzurePair[] = [{name: "x-ms-blob-type", value: "BlockBlob"}]
+  if type != ""
+    more.push({name: "content-type", value: type})
+  let a = azureAsk("PUT", name, [], more, data, "write it", false)?
+  if !a.ok azureRefused("write it", a)?
+  return {key: name, size: data.length, etag: `${a.headers["etag"] ?? ""}`.replaceAll("\"", ""), type, modified: now()}
+
+fn azureGet(name: string): bytes
+  let a = azureAsk("GET", name, [], [], bytes(""), "read it", true)?
+  if !a.ok azureRefused("read it", a)?
+  return a.bytes
+
+fn azureHead(name: string): AzureBlob?
+  let a = azureAsk("HEAD", name, [], [], bytes(""), "look at it", false)?
+  if a.status == 404 return none
+  if !a.ok azureRefused("look at it", a)?
+  let modified = Date.parse(`${a.headers["last-modified"] ?? ""}`)
+  return {key: name, size: Number(a.headers["content-length"] ?? 0) || 0, etag: `${a.headers["etag"] ?? ""}`.replaceAll("\"", ""), type: `${a.headers["content-type"] ?? ""}`, modified: modified > 0 ? modified : 0}
+
+// Takes away what is at `name` (true; true also where there was nothing).
+fn azureDelete(name: string): bool
+  let a = azureAsk("DELETE", name, [], [], bytes(""), "delete it", false)?
+  if !a.ok && a.status != 404 azureRefused("delete it", a)?
+  return true
+
+// The names under `prefix`, `most` at most, page by page (List Blobs, by its NextMarker).
+fn azureList(prefix: string, most: number): AzureBlob[]
+  let out: AzureBlob[] = []
+  let marker = ""
+  while out.length < most
+    let query: AzurePair[] = [{name: "restype", value: "container"}, {name: "comp", value: "list"}, {name: "maxresults", value: `${Math.min(5000, most - out.length)}`}]
+    if prefix != ""
+      query.push({name: "prefix", value: prefix})
+    if marker != ""
+      query.push({name: "marker", value: marker})
+    let a = azureAsk("GET", "", query, [], bytes(""), "list the container", false)?
+    if !a.ok azureRefused("list the container", a)?
+    let doc = xml.parse(a.text)?
+    for b in xml.all(doc, "Blobs/Blob")
+      let modified = Date.parse(xml.text(b, "Properties/Last-Modified"))
+      out.push({key: xml.text(b, "Name"), size: Number(xml.text(b, "Properties/Content-Length")) || 0, etag: xml.text(b, "Properties/Etag").replaceAll("\"", ""), type: xml.text(b, "Properties/Content-Type"), modified: modified > 0 ? modified : 0})
+    marker = xml.text(doc, "NextMarker")
+    if marker == "" break
+  return out
+
+// ---- Addresses for a browser: a service SAS
+
+shape AzurePresigned
+  url: string
+  method: string
+  headers: AzurePair[]
+  until: number
+
+// A service SAS for one blob (sr=b): `permissions` "r" (read), "cw" (create and write), …;
+// good from a little before now (clocks differ) for `seconds`; https only unless the
+// address is plain http (Azurite). `download`: a name to save it as.
+fn azureSas(name: string, permissions: string, seconds: number, download: string): string
+  let account = azureAccount()?
+  let start = azureIso(now() - 300000)
+  let expiry = azureIso(now() + Math.max(1, Math.round(seconds)) * 1000)
+  let resource = `/blob/${account}/${azureContainer()?}/${name}`
+  let protocol = azureBase()?.startsWith("https://") ? "https" : "https,http"
+  let disposition = download == "" ? "" : `attachment; filename="${download.replaceAll("\"", "")}"`
+  // sp, st, se, the resource, si, sip, spr, sv, sr, the snapshot's time, ses, rscc, rscd, rsce, rscl, rsct.
+  let toSign = [permissions, start, expiry, resource, "", "", protocol, azureVersion(), "b", "", "", "", disposition, "", "", ""].join("\n")
+  let raw = bytes.base64(secret("AZURE_STORAGE_KEY")) else err => fail("AZURE_STORAGE_KEY is not base64.", {kind: "auth"})?
+  let sig = crypto.hmac(raw, toSign)?.base64()
+  let pairs: AzurePair[] = [{name: "sv", value: azureVersion()}, {name: "st", value: start}, {name: "se", value: expiry}, {name: "sr", value: "b"}, {name: "sp", value: permissions}, {name: "spr", value: protocol}]
+  if disposition != ""
+    pairs.push({name: "rscd", value: disposition})
+  pairs.push({name: "sig", value: sig})
+  return pairs.map(p => `${p.name}=${url.encode(p.value)}`).join("&")
+
+fn azureBlobUrl(name: string): string = `${azureBase()?}/${azureContainer()?}/${name.split("/").map(p => url.encode(p)).join("/")}`
+
+fn azurePresignGet(name: string, seconds: number, download: string): AzurePresigned
+  return {url: `${azureBlobUrl(name)?}?${azureSas(name, "r", seconds, download)?}`, method: "GET", headers: [], until: now() + Math.round(seconds) * 1000}
+
+// An address a browser may PUT one file to: it must send x-ms-blob-type: BlockBlob (and the
+// type it wants it served as). A SAS cannot hold the browser to a type or a size: check
+// `azureHead(name)` once the page says it is sent.
+fn azurePresignPut(name: string, seconds: number, type: string): AzurePresigned
+  let headers: AzurePair[] = [{name: "x-ms-blob-type", value: "BlockBlob"}]
+  if type != ""
+    headers.push({name: "content-type", value: type})
+  return {url: `${azureBlobUrl(name)?}?${azureSas(name, "cw", seconds, "")?}`, method: "PUT", headers, until: now() + Math.round(seconds) * 1000}

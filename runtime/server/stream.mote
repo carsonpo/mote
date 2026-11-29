@@ -1,0 +1,1559 @@
+// Logs and facts (compiler/src/stream.rs, docs/analytics.md).
+//
+// `log Events`: an append-only, ordered, durable log. Rows are appended in bulk
+// and read by offset (0, 1, 2 …, with no gaps), by consumers that each keep
+// their place. It is kept in a SQLite file of its own, `log.sqlite` in the data
+// folder: a table for each segment of 100 000 rows (`Events__s000001`), a table
+// of the segments (their first and last offsets and times, their size), the
+// consumers' places and leases. Why SQLite and not files of a format of our
+// own: several processes on one machine append to one log under SQLite's write
+// lock (`BEGIN IMMEDIATE`), and an offset is the last one plus one inside that
+// turn, so offsets are in order and without gaps across processes; a turn is
+// whole or not there after a crash; and it was as fast at a batch of 100 or
+// 10 000 (docs/analytics.md has the numbers).
+//
+// - Durable: a write-ahead log, `synchronous = FULL`: an append is answered
+//   after its turn is on the disk (fsync; MOTE_LOG_SYNC=full adds F_FULLFSYNC on
+//   macOS, MOTE_LOG_SYNC=normal leaves the last moment's appends to a power cut).
+// - Appends made in one turn of the event loop are written in one turn of the
+//   database (group commit).
+// - Bounded: at most MOTE_LOG_BUFFER rows (100 000) wait in memory; an append
+//   past that waits for room, five seconds at most, and then fails (kind "busy").
+// - Kept: whole segments go once their newest row is older than `keep … days`,
+//   or while the log is larger than `keep … GB`; never the one being written.
+// - Consumers: `server on Events(batch) as name`. One process at a time reads for
+//   a consumer (a lease in the log's file); it is handed up to MOTE_LOG_BATCH
+//   rows (1000) and its place moves on when the block returns: at least once.
+//   A block that fails is handed the same rows again, after 1 s, then 2, 4 … 30.
+//
+// `fact Event`: an analytics table. In `analytics.sqlite` in the data folder,
+// unless MOTE_ANALYTICS names ClickHouse (`clickhouse://user:key@host:8123/db`,
+// `clickhouses://…` over https), which is asked over its HTTP interface: SQL
+// posted, rows sent as JSONEachRow, answers read as JSON. The same queries are
+// written for either (the builder below), and `sql` is the program's own SQL in
+// the store's dialect.
+//
+// The capture door: a log that says `capture` takes events from outside at
+// `POST /capture` (and PostHog's `/batch/`, `/e/`, `/i/v0/e/`): a project's key
+// (MOTE_CAPTURE_KEYS), any origin, a body sendBeacon can send, bounded.
+
+host process, require, Bun, TESTM, fetch, Response, URL, URLSearchParams, AbortSignal, TextDecoder, atob, Intl, globalThis
+
+part ST needs DBS DATA LOG STOP CLK CTX
+  // What each log and fact is: the build's `STS({…})`.
+  let streamDefs as stdf = {}
+  // The consumers: {log, name, run, label}.
+  let streamReaders as strd = []
+  // ---- The log's file
+  let logDb as stlg = none
+  let logMade as stlm = {}
+  // Appends waiting for their turn, by log: [{rows, done, failed}], and how many rows wait in all.
+  let logWaiting as stlw = {}
+  let logHeld as stlh = 0
+  let logFlushing as stlf = false
+  let logRoom as stlr = []
+  let logMost as stlx = +(process.env.MOTE_LOG_BUFFER || 0) || 100000
+  let logSegment as stls = +(process.env.MOTE_LOG_SEGMENT || 0) || 100000
+  let logBatch as stlb = +(process.env.MOTE_LOG_BATCH || 0) || 1000
+  // Wakes the consumers of a log when this process has appended to it.
+  let logWake as stwk = {}
+  let logStopped as stlo = false
+  let logMe as stme = Math.random().toString(16).slice(2) + Date.now().toString(16)
+  let logTimers as sttm = []
+  // ---- The store
+  let factDb as stfd = none
+  let factCh as stfc = none
+  let factMade as stfm = false
+  let factOpening as stfo = none
+  // ---- The door
+  let captureRates as stcr = new Map()
+  let captureMinute as stcm = 0
+  let captureKeys as stck = none
+  // (An event's name: a word, PostHog's "$pageview", or a screen's route, "/cart/:id".)
+  let streamName as stnm = new RegExp(r"^[A-Za-z$/][A-Za-z0-9_.: $/-]{0,199}$")
+  let streamProp as stpp = new RegExp(r"^[A-Za-z_$][A-Za-z0-9_.$:-]{0,63}$")
+  let streamHexId as sthx = new RegExp(r"^[A-Za-z0-9_-]{8,64}$")
+
+  // A failure the program may settle: `fail(words, {kind})`'s shape.
+  fn streamFail(words, kind) as stfl = Object.assign(Error(words), {said: 1, sort: kind ?? "said"})
+
+  // A random id, 32 hex digits.
+  fn streamId() as stid
+    let bytes = new Uint8Array(16)
+    globalThis.crypto.getRandomValues(bytes)
+    return Array.from(bytes, b => (b + 256).toString(16).slice(1)).join("")
+
+  // A row as a log or a fact keeps it: each field of its own type, a default where it was
+  // left out, the id and the time made where they were not given. Fields it has not are let go.
+  // (`soft`: a row from outside, which is dropped rather than refused when it does not fit.)
+  fn streamClean(def, given, soft) as stcl
+    if given == none || typeof given != "object" || Array.isArray(given)
+      throw streamFail(`${def.name}: a row is a record of its fields`)
+    let out = {}
+    for key field in def.fields
+      let f = def.fields[field]
+      let v = given[field]
+      if v == none
+        if f.fill == "uid"
+          v = streamId()
+        else if f.fill == "now"
+          v = NOW()
+        else if "def" in f
+          v = typeof f.def == "object" && f.def != none ? JSON.parse(JSON.stringify(f.def)) : f.def
+        else if f.opt
+          v = none
+        else
+          throw streamFail(`${def.name}: a row has no \`${field}\``)
+      else
+        let k = f.kind
+        let ok = k == "s" ? typeof v == "string" : k == "n" ? typeof v == "number" && Number.isFinite(v) : k == "i" ? typeof v == "number" && Number.isFinite(v) : k == "b" ? typeof v == "boolean" : true
+        if !ok
+          let kinds = {s: "a text", n: "a number", i: "a whole number", b: "a yes-or-no"}
+          throw streamFail(`${def.name}.${field} is ${kinds[k]}, and this row says ${String(JSON.stringify(v)).slice(0, 40)}`)
+        if k == "i"
+          v = Math.round(v)
+        if k == "s" && field == "id" && !v
+          v = streamId()
+      out[field] = v
+    return out
+
+  // `STS({Events: {…}, Event: {…}})`: what the program declares. Consumers start once the
+  // back end does; the door is opened where a log says `capture`.
+  fn streamSet(defs) as STS
+    for key name in defs
+      defs[name].name = name
+    streamDefs = defs
+    if typeof TESTM != "undefined"
+      return
+    for key name in defs
+      if defs[name].capture
+        captureOpen(name)
+    onStop(29, logFlushAll)
+    onStop(33, logStopAll)
+    // (The log's own work: retention every minute; the store's every hour.)
+    let t1 = setInterval(() => streamQuiet("log keep", logPrune), 60000)
+    let t2 = setInterval(() => streamQuiet("fact keep", factPrune), 3600000)
+    t1.unref?.()
+    t2.unref?.()
+    logTimers.push(t1, t2)
+    setTimeout(() =>
+      for reader in streamReaders
+        logRead(reader)
+    , 0)
+
+  // Work of the runtime's own on a timer: a failure is a line of the log, and nothing more.
+  fn streamQuiet(label, run) as stqt2
+    try
+      wait run()
+    catch e
+      logFailure("log", label, e)
+
+  // `server on Events(batch) as name`.
+  fn streamReader(log, name, run) as STC
+    streamReaders.push({log, name, run, label: `server on ${log}` + (name == "main" ? "" : ` as ${name}`), wait: 0})
+
+  // `Events.append(row)` and every other operation of a log or a fact.
+  fn streamCall(name, op, args) as ST
+    let def = streamDefs[name]
+    if !def
+      throw Error(`no log or fact ${name}`)
+    if !def.fact
+      if op == "append"
+        return (wait logAppend(def, [streamClean(def, args[0])]))
+      if op == "appendAll"
+        let rows = (args[0] ?? []).map(r => streamClean(def, r))
+        return rows.length ? (wait logAppend(def, rows)) : -1
+      if op == "read"
+        return logReadRows(def, Math.max(0, Math.floor(+args[0] || 0)), logMax(args[1]))
+      if op == "since"
+        return logReadRows(def, logOffsetAt(def, +args[0] || 0), logMax(args[1]))
+      if op == "last"
+        return logLast(def)
+      if op == "rewind"
+        return logRewind(def, String(args[0]), Math.max(0, Math.floor(+args[1] || 0)))
+      if op == "stats"
+        return logStats(def)
+    wait factOpen()
+    if op == "add"
+      return (wait factAdd(def, [streamClean(def, args[0])], none))
+    if op == "addAll"
+      return (wait factAdd(def, (args[0] ?? []).map(r => streamClean(def, r)), none))
+    if op == "dialect"
+      return factCh ? "clickhouse" : "sqlite"
+    if op == "sql"
+      return (wait factSql(String(args[0]), args[1] ?? []))
+    if op == "forget"
+      return (wait factForget(def, String(args[0])))
+    if op == "alias"
+      return (wait factAlias(def, String(args[0]), String(args[1])))
+    if op == "rollup"
+      return (wait factRollup(def, String(args[0]), args[1] ?? {}))
+    return (wait factQuery(def, op, args[0] ?? {}))
+
+  fn logMax(given) as stmx = Math.max(1, Math.min(100000, Math.floor(+(given ?? 1000)) || 1000))
+
+  // ---- The log on disk
+
+  // The log's file, opened once; its tables made once a log.
+  fn logOpen(def) as stlop
+    if !logDb
+      let file = (process.env.MOTE_LOG_FILE ?? "") || dataFolder() + "/log.sqlite"
+      let sync = (process.env.MOTE_LOG_SYNC ?? "").toLowerCase()
+      logDb = DBO(file, sync != "normal")
+      if sync == "full"
+        logDb.run("PRAGMA fullfsync = 1")
+        logDb.run("PRAGMA checkpoint_fullfsync = 1")
+      logDb.run("CREATE TABLE IF NOT EXISTS mote_log_segments (log TEXT, seg INTEGER, first INTEGER, last INTEGER, firstAt INTEGER, lastAt INTEGER, rows INTEGER, bytes INTEGER, PRIMARY KEY (log, seg))")
+      logDb.run("CREATE TABLE IF NOT EXISTS mote_log_readers (log TEXT, name TEXT, next INTEGER, holder TEXT, until INTEGER, PRIMARY KEY (log, name))")
+    return logDb
+
+  fn logTable(def, seg) as stltb = `"${def.name}__s${String(seg).padStart(6, "0")}"`
+
+  // The segment being written, made where there is none or it is full. Inside the append's turn.
+  fn logHead(db, def) as stlhd
+    let head = db.query("SELECT seg, first, last, rows FROM mote_log_segments WHERE log = ? ORDER BY seg DESC LIMIT 1").get(def.name)
+    if head && head.rows < logSegment
+      return head
+    let seg = head ? head.seg + 1 : 1
+    let first = head ? head.last + 1 : 0
+    db.run(`CREATE TABLE IF NOT EXISTS ${logTable(def, seg)} (offset INTEGER PRIMARY KEY, at INTEGER NOT NULL, row TEXT NOT NULL)`)
+    db.run(`CREATE INDEX IF NOT EXISTS "${def.name}__s${String(seg).padStart(6, "0")}_at" ON ${logTable(def, seg)} (at)`)
+    db.query("INSERT INTO mote_log_segments (log, seg, first, last, firstAt, lastAt, rows, bytes) VALUES (?, ?, ?, ?, 0, 0, 0, 0)").run(def.name, seg, first, first - 1)
+    return {seg, first, last: first - 1, rows: 0}
+
+  // Rows in, as one turn with whatever else was appended in this turn of the event loop. What
+  // comes back is the last one's offset, once it is on the disk.
+  fn logAppend(def, rows) as stlap
+    if logStopped
+      throw streamFail(`${def.name}: the back end is stopping`, "busy")
+    let until = Date.now() + 5000
+    while logHeld + rows.length > logMost && logHeld > 0
+      if Date.now() > until
+        throw streamFail(`${def.name}: ${logHeld} rows wait to be written, which is all the log holds in memory (MOTE_LOG_BUFFER)`, "busy")
+      wait new Promise(done => logRoom.push(done))
+    logHeld += rows.length
+    if !logWaiting[def.name]
+      logWaiting[def.name] = []
+    let line = logWaiting[def.name]
+    return (wait new Promise((done, failed) =>
+      line.push({rows, done, failed})
+      if !logFlushing
+        logFlushing = true
+        setTimeout(logFlush, 0)
+    ))
+
+  // Everything that waits, written: a turn of the database for each log.
+  fn logFlush() as stlfl
+    logFlushing = false
+    for key name in logWaiting
+      let waiting = logWaiting[name]
+      delete logWaiting[name]
+      let def = streamDefs[name]
+      let count = waiting.reduce((n, w) => n + w.rows.length, 0)
+      try
+        let lasts = logWrite(def, waiting.map(w => w.rows))
+        waiting.forEach((w, i) => w.done(lasts[i]))
+        logWake[name]?.()
+      catch e
+        for w in waiting
+          w.failed(e)
+      logHeld -= count
+    let room = logRoom
+    logRoom = []
+    for done in room
+      done()
+
+  // The rows of several appends, in order, in one turn; the last offset of each.
+  fn logWrite(def, groups) as stlwr
+    let db = logOpen(def)
+    let lasts = []
+    let write = db.transaction(() =>
+      let head = logHead(db, def)
+      let insert = db.query(`INSERT INTO ${logTable(def, head.seg)} (offset, at, row) VALUES (?, ?, ?)`)
+      let offset = head.last
+      let bytes = 0
+      let rows = 0
+      let firstAt = none
+      let lastAt = 0
+      for group in groups
+        for row in group
+          // (A segment that fills up is followed by the next, inside the same turn.)
+          if head.rows + rows >= logSegment
+            db.query("UPDATE mote_log_segments SET last = ?, rows = rows + ?, bytes = bytes + ?, lastAt = max(lastAt, ?), firstAt = CASE WHEN firstAt = 0 THEN ? ELSE firstAt END WHERE log = ? AND seg = ?").run(offset, rows, bytes, lastAt, firstAt ?? lastAt, def.name, head.seg)
+            head = logHead(db, def)
+            insert = db.query(`INSERT INTO ${logTable(def, head.seg)} (offset, at, row) VALUES (?, ?, ?)`)
+            rows = 0
+            bytes = 0
+            firstAt = none
+          offset += 1
+          let text = JSON.stringify(row)
+          let at = typeof row.at == "number" ? row.at : NOW()
+          insert.run(offset, at, text)
+          bytes += text.length + 16
+          rows += 1
+          firstAt ??= at
+          lastAt = Math.max(lastAt, at)
+        lasts.push(offset)
+      db.query("UPDATE mote_log_segments SET last = ?, rows = rows + ?, bytes = bytes + ?, lastAt = max(lastAt, ?), firstAt = CASE WHEN firstAt = 0 THEN ? ELSE firstAt END WHERE log = ? AND seg = ?").run(offset, rows, bytes, lastAt, firstAt ?? lastAt, def.name, head.seg)
+    )
+    write.immediate()
+    return lasts
+
+  // Rows from `offset` on, at most `max`, each with its offset.
+  fn logReadRows(def, offset, max) as stlrr
+    let db = logOpen(def)
+    let out = []
+    for seg in db.query("SELECT seg FROM mote_log_segments WHERE log = ? AND last >= ? ORDER BY seg").all(def.name, offset)
+      if out.length >= max
+        break
+      let rows = []
+      try
+        rows = db.query(`SELECT offset, row FROM ${logTable(def, seg.seg)} WHERE offset >= ? ORDER BY offset LIMIT ?`).all(offset, max - out.length)
+      catch
+        rows = []
+      for r in rows
+        out.push({...JSON.parse(r.row), offset: r.offset})
+    return out
+
+  // The first offset whose row is at or after a moment (the log's order is the order rows came).
+  fn logOffsetAt(def, at) as stloa
+    let db = logOpen(def)
+    let seg = db.query("SELECT seg, last FROM mote_log_segments WHERE log = ? AND lastAt >= ? ORDER BY seg LIMIT 1").get(def.name, at)
+    if !seg
+      return logLast(def) + 1
+    let found = db.query(`SELECT min(offset) AS o FROM ${logTable(def, seg.seg)} WHERE at >= ?`).get(at)
+    return found?.o ?? seg.last + 1
+
+  fn logLast(def) as stlla
+    let found = logOpen(def).query("SELECT max(last) AS last FROM mote_log_segments WHERE log = ?").get(def.name)
+    return found?.last ?? -1
+
+  // The oldest offset still kept.
+  fn logFirst(def) as stlfi
+    let found = logOpen(def).query("SELECT min(first) AS first FROM mote_log_segments WHERE log = ? AND rows > 0").get(def.name)
+    return found?.first ?? 0
+
+  // A consumer reads from `offset` next.
+  fn logRewind(def, name, offset) as stlrw
+    logOpen(def).query("INSERT INTO mote_log_readers (log, name, next, holder, until) VALUES (?, ?, ?, '', 0) ON CONFLICT(log, name) DO UPDATE SET next = ?3").run(def.name, name, offset)
+    logWake[def.name]?.()
+
+  fn logStats(def) as stlst
+    let db = logOpen(def)
+    let s = db.query("SELECT count(*) AS segments, coalesce(sum(rows), 0) AS rows, coalesce(sum(bytes), 0) AS bytes FROM mote_log_segments WHERE log = ?").get(def.name)
+    let last = logLast(def)
+    let readers = db.query("SELECT name, next FROM mote_log_readers WHERE log = ? ORDER BY name").all(def.name)
+    return {first: logFirst(def), last, rows: s.rows, segments: s.segments, bytes: s.bytes, waiting: (logWaiting[def.name] ?? []).reduce((n, w) => n + w.rows.length, 0), consumers: readers.map(r => ({name: r.name, offset: r.next, lag: Math.max(0, last + 1 - r.next)}))}
+
+  // Retention: whole segments, oldest first, never the one being written.
+  fn logPrune() as stlpr
+    for key name in streamDefs
+      let def = streamDefs[name]
+      if def.fact || !logDb
+        continue
+      let segs = logDb.query("SELECT seg, lastAt, bytes FROM mote_log_segments WHERE log = ? ORDER BY seg").all(name)
+      let total = segs.reduce((n, s) => n + s.bytes, 0)
+      let cut = NOW() - def.keep[0] * 86400000
+      for s in segs.slice(0, -1)
+        let old = s.lastAt < cut
+        let big = def.keep[1] > 0 && total > def.keep[1]
+        if !old && !big
+          break
+        logDb.run(`DROP TABLE IF EXISTS ${logTable(def, s.seg)}`)
+        logDb.query("DELETE FROM mote_log_segments WHERE log = ? AND seg = ?").run(name, s.seg)
+        total -= s.bytes
+        logLine("info", "log: a segment went", none, {log: name, seg: s.seg, why: old ? "age" : "size"})
+
+  // ---- Consumers
+
+  // Whether this process reads for the consumer now (a lease of 15 seconds, taken again each round).
+  fn logLease(reader) as stlle
+    let db = logOpen(streamDefs[reader.log])
+    let now = Date.now()
+    let start = logFirst(streamDefs[reader.log])
+    let got = db.query("INSERT INTO mote_log_readers (log, name, next, holder, until) VALUES (?1, ?2, ?5, ?3, ?4) ON CONFLICT(log, name) DO UPDATE SET holder = ?3, until = ?4 WHERE mote_log_readers.holder = ?3 OR mote_log_readers.until < ?6 RETURNING next").get(reader.log, reader.name, logMe, now + 15000, start, now)
+    return got ? Math.max(got.next, start) : none
+
+  // One round of a consumer: the rows after its place, handed over, its place moved on.
+  // What comes back: how many it was handed (0: it is caught up), or -1 where it failed.
+  fn logRound(reader, holder) as stlro
+    let def = streamDefs[reader.log]
+    let next = holder ? logLease(reader) : Math.max(logFirst(def), logOpen(def).query("SELECT next FROM mote_log_readers WHERE log = ? AND name = ?").get(reader.log, reader.name)?.next ?? 0)
+    if next == none
+      return 0
+    let rows = logReadRows(def, next, logBatch)
+    if !rows.length
+      return 0
+    try
+      wait context.run({user: none, cookie: none, block: reader.label}, () => reader.run(rows))
+    catch e
+      if typeof TESTM != "undefined"
+        throw e
+      logFailure("log", reader.label, e)
+      return -1
+    let after = rows[rows.length - 1].offset + 1
+    let db = logOpen(def)
+    if holder
+      db.query("UPDATE mote_log_readers SET next = ? WHERE log = ? AND name = ? AND holder = ?").run(after, reader.log, reader.name, logMe)
+    else
+      db.query("INSERT INTO mote_log_readers (log, name, next, holder, until) VALUES (?, ?, ?, '', 0) ON CONFLICT(log, name) DO UPDATE SET next = ?3").run(reader.log, reader.name, after)
+    return rows.length
+
+  // A consumer's loop: as long as the back end runs.
+  fn logRead(reader) as stlrd
+    let pause = 0
+    while !logStopped
+      let handed = 0
+      try
+        handed = wait logRound(reader, true)
+      catch e
+        logFailure("log", reader.label, e)
+        handed = -1
+      if handed == -1
+        pause = Math.min(30000, pause ? pause * 2 : 1000)
+      else
+        pause = 0
+      if handed > 0 && handed == logBatch
+        continue
+      // (Woken by an append of this process; another's is seen within a fifth of a second.)
+      wait logNap(reader.log, pause || (handed == 0 ? 200 : 0), !pause)
+
+  // A wait of `ms`, cut short by an append to the log where `wakes`.
+  fn logNap(log, ms, wakes) as stlnp
+    let done = none
+    let timer = none
+    let woken = new Promise(d => done = d)
+    timer = setTimeout(() => done(), ms)
+    if wakes
+      let before = logWake[log]
+      fn wake()
+        clearTimeout(timer)
+        done()
+        if before
+          before()
+      logWake[log] = wake
+    wait woken
+    if wakes
+      logWake[log] = none
+
+  // In a test: each consumer is handed what it has not seen, until each is caught up.
+  fn logDrain() as STF
+    for i in 0..1000
+      let any = 0
+      for reader in streamReaders
+        let n = wait logRound(reader, false)
+        any += Math.max(0, n)
+      if !any
+        return
+
+  fn logFlushAll() as stlfa
+    if logFlushing || Object.keys(logWaiting).length
+      logFlush()
+
+  fn logStopAll() as stlsa
+    logStopped = true
+    for t in logTimers
+      clearInterval(t)
+    for key name in logWake
+      logWake[name]?.()
+    if logDb
+      try
+        logDb.query("UPDATE mote_log_readers SET until = 0 WHERE holder = ?").run(logMe)
+      catch
+        logStopped = true
+
+  // ---- The capture door
+
+  // The keys of the projects that may send: MOTE_CAPTURE_KEYS="site:pk_abc,planner:pk_def"
+  // (a key alone is the program's own app, ""). Read once.
+  fn captureKeyring() as stckr
+    if captureKeys
+      return captureKeys
+    captureKeys = new Map()
+    for one in (process.env.MOTE_CAPTURE_KEYS ?? "").split(",")
+      let said = one.trim()
+      if !said
+        continue
+      let at = said.lastIndexOf(":")
+      let app = at > 0 ? said.slice(0, at) : ""
+      let key = at > 0 ? said.slice(at + 1) : said
+      if key.length < 8
+        badSetting(`MOTE_CAPTURE_KEYS: a key is 8 letters at least, and "${key.slice(0, 20)}" is not`)
+      captureKeys.set(key, app)
+    return captureKeys
+
+  // The door is a step before the server's own: the server is made after this (Bun.serve, wrapped).
+  fn captureOpen(name) as stcop
+    if !captureKeyring().size
+      logLine("warn", "capture: MOTE_CAPTURE_KEYS is not set, so the door takes nothing", none, {log: name})
+    let made = Bun.serve
+    Bun.serve = options =>
+      let handle = options.fetch
+      fn answer(req, server)
+        let path = new URL(req.url).pathname
+        if capturePaths.includes(path)
+          return captureTake(streamDefs[name], req, server)
+        return handle(req, server)
+      return made.call(Bun, {...options, fetch: answer})
+
+  let capturePaths as stcpa = ["/capture", "/capture/", "/capture/batch", "/batch", "/batch/", "/e", "/e/", "/i/v0/e", "/i/v0/e/"]
+
+  fn captureAnswer(status, body, more) as stcan
+    let headers = {"content-type": "application/json", "access-control-allow-origin": "*", "access-control-allow-methods": "POST, OPTIONS", "access-control-allow-headers": "content-type", "access-control-max-age": "86400", "cache-control": "no-store", ...more}
+    return new Response(JSON.stringify(body), {status, headers})
+
+  // Whether one more event is taken from this sender in the minute that is running.
+  fn captureRoom(sender, most, n) as stcrm
+    let minute = Math.floor(NOW() / 60000)
+    if minute != captureMinute
+      captureMinute = minute
+      captureRates.clear()
+    let count = (captureRates.get(sender) ?? 0) + n
+    captureRates.set(sender, count)
+    return count <= most
+
+  // A property as it is kept: texts (500 letters), numbers, yes-or-nos; anything else as its JSON, cut.
+  fn captureProps(given) as stcpp
+    let out = {}
+    let n = 0
+    if given == none || typeof given != "object" || Array.isArray(given)
+      return out
+    for key k in given
+      let v = given[k]
+      // (An address is never kept, whatever a client sends.)
+      if n >= 60 || !streamProp.test(k) || k == "$ip" || k == "ip" || v == none
+        continue
+      if typeof v == "string"
+        out[k] = v.slice(0, 500)
+      else if typeof v == "boolean" || (typeof v == "number" && Number.isFinite(v))
+        out[k] = v
+      else if (k == "$set" || k == "$set_once") && typeof v == "object" && !Array.isArray(v)
+        // (What a client says of its person, PostHog's way: a record, one level, its values plain.)
+        out[k] = captureProps(v)
+      else
+        out[k] = (JSON.stringify(v) ?? "").slice(0, 500)
+      n += 1
+    return out
+
+  // One event as the door was sent it, Mote's shape or PostHog's, as a row of the log; or none.
+  fn captureRow(def, e, app) as stcrw
+    if e == none || typeof e != "object"
+      return none
+    let posthog = typeof e.event == "string"
+    let name = posthog ? e.event : e.name
+    if typeof name != "string" || !streamName.test(name)
+      return none
+    let p = posthog ? (e.properties ?? {}) : (e.props ?? {})
+    let row = {}
+    // (A field of the log's own, said beside the event or among its properties.)
+    for key field in def.fields
+      if !["id", "at", "name", "who", "session", "app", "props"].includes(field)
+        let v = e[field] ?? p?.[field]
+        if v != none
+          row[field] = v
+    let stamp = e.timestamp ?? e.at
+    let at = typeof stamp == "number" ? stamp : typeof stamp == "string" ? Date.parse(stamp) : NaN
+    let now = NOW()
+    row.at = Number.isFinite(at) ? Math.min(now, Math.max(now - 7 * 86400000, at)) : now
+    row.name = name
+    let who = posthog ? (e.distinct_id ?? p?.distinct_id) : e.who
+    row.who = typeof who == "string" || typeof who == "number" ? String(who).slice(0, 200) : ""
+    let session = posthog ? p?.["$session_id"] : e.session
+    row.session = typeof session == "string" ? session.slice(0, 100) : ""
+    let id = posthog ? e.uuid : e.id
+    if typeof id == "string" && streamHexId.test(id.replaceAll("-", ""))
+      row.id = id.replaceAll("-", "").toLowerCase()
+    row.app = app
+    row.props = captureProps(p)
+    if posthog
+      delete row.props.distinct_id
+      delete row.props["$session_id"]
+    try
+      return streamClean(def, row, true)
+    catch
+      return none
+
+  // The body as text: JSON, gzipped JSON (`?compression=gzip-js`, PostHog's), or a form's `data=` of base64.
+  fn captureBody(req, bytes, url) as stcbd
+    let raw = new Uint8Array(bytes)
+    if url.searchParams.get("compression") == "gzip-js" || (req.headers.get("content-encoding") ?? "").includes("gzip") || (raw[0] == 31 && raw[1] == 139)
+      raw = Bun.gunzipSync(raw)
+    let text = new TextDecoder().decode(raw)
+    if (req.headers.get("content-type") ?? "").includes("form-urlencoded") && !text.startsWith("{") && !text.startsWith("[")
+      let data = new URLSearchParams(text).get("data") ?? ""
+      text = data.startsWith("{") || data.startsWith("[") ? data : new TextDecoder().decode(Uint8Array.from(atob(data), c => c.charCodeAt(0)))
+    return text
+
+  fn captureTake(def, req, server) as stctk
+    if req.method == "OPTIONS"
+      return captureAnswer(204, {})
+    if req.method != "POST"
+      return captureAnswer(405, {why: "events are posted"})
+    let most = +(process.env.MOTE_CAPTURE_BYTES || 0) || 1048576
+    let length = +(req.headers.get("content-length") ?? 0)
+    if length > most
+      return captureAnswer(413, {why: `a request carries ${most} bytes at most`})
+    let url = new URL(req.url)
+    let said = none
+    try
+      let bytes = wait req.arrayBuffer()
+      if bytes.byteLength > most
+        return captureAnswer(413, {why: `a request carries ${most} bytes at most`})
+      said = JSON.parse(captureBody(req, bytes, url))
+    catch
+      return captureAnswer(400, {why: "the body is JSON: {key, events: [...]} or {api_key, batch: [...]}"})
+    let list = Array.isArray(said) ? said : Array.isArray(said?.batch) ? said.batch : Array.isArray(said?.events) ? said.events : said?.event || said?.name ? [said] : none
+    let key = said?.api_key ?? said?.key ?? said?.token ?? (Array.isArray(said) ? said[0]?.api_key ?? said[0]?.properties?.token : none) ?? url.searchParams.get("key") ?? said?.properties?.token
+    let app = typeof key == "string" ? captureKeyring().get(key) : undefined
+    if app == undefined
+      return captureAnswer(401, {why: "no project has that key (MOTE_CAPTURE_KEYS)"})
+    if !list
+      return captureAnswer(400, {why: "no events: {key, events: [...]}"})
+    if list.length > 1000
+      return captureAnswer(413, {why: "a request carries 1000 events at most"})
+    // (The address bounds how much one sender may send, in memory, for the minute; it is in no row.)
+    let proxied = process.env.MOTE_PROXY == "true" || +(process.env.MOTE_PROXY ?? 0) > 0
+    let address = proxied ? (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() : server?.requestIP?.(req)?.address ?? ""
+    let keyMost = +(process.env.MOTE_CAPTURE_RATE || 0) || 6000
+    let addressMost = +(process.env.MOTE_CAPTURE_ADDRESS || 0) || 1200
+    if !captureRoom("k:" + key, keyMost, list.length) || !captureRoom("a:" + limitOf(address), addressMost, list.length)
+      return captureAnswer(429, {why: "too many events this minute"}, {"retry-after": "60"})
+    // (A browser that asks not to be tracked, Sec-GPC: 1 or DNT: 1, is counted for nobody: what it
+    // did is kept, with no person, no visit and nothing it said of itself.)
+    let asked = req.headers.get("sec-gpc") == "1" || req.headers.get("dnt") == "1"
+    let rows = []
+    for e in list
+      let row = captureRow(def, e, app)
+      if row && asked
+        row.who = ""
+        row.session = ""
+        delete row.props["$set"]
+        delete row.props["$set_once"]
+        delete row.props["$anon_distinct_id"]
+      if row
+        rows.push(row)
+    if rows.length
+      try
+        wait logAppend(def, rows)
+      catch e
+        return captureAnswer(503, {why: String(e?.message ?? e)}, {"retry-after": "5"})
+    return captureAnswer(200, {status: 1, ok: rows.length, dropped: list.length - rows.length})
+
+  // An address as a limit counts it (IPv6: its first half).
+  fn limitOf(address) as stlof
+    let text = String(address ?? "").toLowerCase()
+    return text.includes(":") && !text.startsWith("::ffff:") ? text.split(":").slice(0, 4).join(":") : text.replace("::ffff:", "")
+
+  // ---- The store: SQLite, or ClickHouse
+
+  // MOTE_ANALYTICS: unset (`analytics.sqlite` in the data folder), `sqlite:/path`, or ClickHouse.
+  fn factOpen() as stfop
+    if factMade
+      return
+    factOpening ??= factMake()
+    wait factOpening
+
+  fn factMake() as stfmk
+    let said = (process.env.MOTE_ANALYTICS ?? "").trim()
+    if said.startsWith("clickhouse://") || said.startsWith("clickhouses://")
+      let u = new URL(said.replace(new RegExp("^clickhouses?://"), m => m == "clickhouses://" ? "https://" : "http://"))
+      factCh = {base: `${u.protocol}//${u.host}`, db: decodeURIComponent(u.pathname.slice(1)) || "default", user: decodeURIComponent(u.username || "default"), key: decodeURIComponent(u.password || ""), timeout: +(process.env.MOTE_ANALYTICS_TIMEOUT || 0) || 30000}
+      for key name in streamDefs
+        if streamDefs[name].fact
+          for line in chTables(streamDefs[name])
+            wait chAsk(line, {}, none)
+      factMade = true
+      logLine("info", "analytics: ClickHouse", none, {host: u.host, database: factCh.db})
+      return
+    let file = said.startsWith("sqlite:") ? said.slice(7) : dataFolder() + "/analytics.sqlite"
+    factDb = DBO(file, false)
+    for key name in streamDefs
+      if streamDefs[name].fact
+        liteTables(streamDefs[name])
+    factMade = true
+
+  // ---- SQLite's side
+
+  fn liteType(f) as stlty = {s: "TEXT", n: "REAL", i: "INTEGER", b: "INTEGER", j: "TEXT"}[f.kind] ?? "TEXT"
+
+  fn liteTables(def) as stltt
+    let db = factDb
+    let cols = []
+    for key field in def.fields
+      cols.push(`"${field}" ${liteType(def.fields[field])}` + (field == "id" ? " PRIMARY KEY" : ""))
+    db.run(`CREATE TABLE IF NOT EXISTS "${def.name}" (${cols.join(", ")})`)
+    // (A field added since: a column more. One taken away stays, with its data.)
+    let have = db.query(`PRAGMA table_info("${def.name}")`).all().map(c => c.name)
+    for key field in def.fields
+      if !have.includes(field)
+        db.run(`ALTER TABLE "${def.name}" ADD COLUMN "${field}" ${liteType(def.fields[field])}`)
+    db.run(`CREATE INDEX IF NOT EXISTS "${def.name}__order" ON "${def.name}" (${def.order.map(c => `"${c}"`).join(", ")})`)
+    db.run(`CREATE INDEX IF NOT EXISTS "${def.name}__who" ON "${def.name}" ("who", "at")`)
+    db.run(`CREATE INDEX IF NOT EXISTS "${def.name}__at" ON "${def.name}" ("at")`)
+    for i in 0..def.indexes.length
+      let index = def.indexes[i]
+      db.run(`CREATE INDEX IF NOT EXISTS "${def.name}__i${i}" ON "${def.name}" (${index.map(c => `"${c}"`).join(", ")})`)
+    db.run(`CREATE TABLE IF NOT EXISTS "${def.name}__alias" (anon TEXT PRIMARY KEY, who TEXT NOT NULL)`)
+    for r in def.rollups
+      let rc = r.by.map(b => `"${b}" ${streamBuckets.includes(b) ? "TEXT" : liteType(def.fields[b])}`)
+      for [m, f, n] in r.m
+        rc.push(`"${n}" ${m == "count" || m == "uniq" ? "INTEGER" : "REAL"}` + (m == "avg" ? `, "${n}__n" INTEGER` : ""))
+      db.run(`CREATE TABLE IF NOT EXISTS "${def.name}__r_${r.name}" (k TEXT PRIMARY KEY, ${rc.join(", ")})`)
+      db.run(`CREATE TABLE IF NOT EXISTS "${def.name}__r_${r.name}__u" (k TEXT PRIMARY KEY, b TEXT)`)
+
+  let streamBuckets as stbk = ["hour", "day", "week", "month"]
+
+  // ---- ClickHouse's side
+
+  fn chType(field, f) as stcty
+    let t = field == "at" ? "DateTime64(3, 'UTC')" : ({s: field == "name" || field == "app" ? "LowCardinality(String)" : "String", n: "Float64", i: "Int64", b: "Bool", j: "String"}[f.kind] ?? "String")
+    return f.opt ? `Nullable(${t})` : t
+
+  // What ClickHouse is told to make, in order: the table, each field added since, the
+  // aliases, each rollup's table and the view that fills it.
+  fn chTables(def) as STCT
+    let cols = []
+    for key field in def.fields
+      cols.push(`\`${field}\` ${chType(field, def.fields[field])}`)
+    let part = def.part == "day" ? "PARTITION BY toYYYYMMDD(at) " : def.part == "none" ? "" : "PARTITION BY toYYYYMM(at) "
+    let ttl = `TTL toDateTime(at) + INTERVAL ${Math.round(def.keep[0])} DAY `
+    let out = [`CREATE TABLE IF NOT EXISTS \`${def.name}\` (${cols.join(", ")}) ENGINE = MergeTree ${part}ORDER BY (${def.order.map(c => `\`${c}\``).join(", ")}) ${ttl}SETTINGS non_replicated_deduplication_window = 1000`]
+    for key field in def.fields
+      out.push(`ALTER TABLE \`${def.name}\` ADD COLUMN IF NOT EXISTS \`${field}\` ${chType(field, def.fields[field])}`)
+    out.push(`CREATE TABLE IF NOT EXISTS \`${def.name}__alias\` (anon String, who String, v DateTime64(3, 'UTC')) ENGINE = ReplacingMergeTree(v) ORDER BY anon`)
+    for r in def.rollups
+      let cols = []
+      let pick = []
+      for b in r.by
+        let raw = streamBuckets.includes(b) ? chBucketRaw(b, "UTC") : `\`${b}\``
+        cols.push(`\`${b}\` ${b == "hour" ? "DateTime('UTC')" : streamBuckets.includes(b) ? "Date" : chType(b, def.fields[b])}`)
+        pick.push(`${raw} AS \`${b}\``)
+      for [m, f, n] in r.m
+        if m == "count"
+          cols.push(`\`${n}\` AggregateFunction(count)`)
+          pick.push(`countState() AS \`${n}\``)
+        else if m == "uniq"
+          cols.push(`\`${n}\` AggregateFunction(uniq, ${chType(f, def.fields[f])})`)
+          pick.push(`uniqState(\`${f}\`) AS \`${n}\``)
+        else
+          cols.push(`\`${n}\` AggregateFunction(${m}, Float64)`)
+          pick.push(`${m}State(toFloat64(\`${f}\`)) AS \`${n}\``)
+      let first = r.by.find(b => streamBuckets.includes(b))
+      let order = r.by.map(b => `\`${b}\``).join(", ") || "tuple()"
+      let rpart = first ? `PARTITION BY toYYYYMM(\`${first}\`) ` : ""
+      let rttl = first ? `TTL toDate(\`${first}\`) + INTERVAL ${Math.round(def.keep[0])} DAY ` : ""
+      out.push(`CREATE TABLE IF NOT EXISTS \`${def.name}__r_${r.name}\` (${cols.join(", ")}) ENGINE = AggregatingMergeTree ${rpart}ORDER BY (${order}) ${rttl}`.trim())
+      out.push(`CREATE MATERIALIZED VIEW IF NOT EXISTS \`${def.name}__r_${r.name}__mv\` TO \`${def.name}__r_${r.name}\` AS SELECT ${pick.join(", ")} FROM \`${def.name}\` GROUP BY ${r.by.map(b => `\`${b}\``).join(", ") || "tuple()"}`)
+    return out
+
+  // One request to ClickHouse: SQL with its values apart (`{p0:String}`, as `param_p0`), and rows
+  // to insert where there are some. What comes back is the answer's rows (`FORMAT JSON`), or none.
+  fn chAsk(sql, params, rows, settings) as stcha
+    let q = new URLSearchParams({database: factCh.db, output_format_json_quote_64bit_integers: "0", ...settings})
+    for key k in params
+      q.set("param_" + k, String(params[k]))
+    let body = sql
+    let reading = new RegExp(r"^\s*(SELECT|WITH)\b", "i").test(sql)
+    if rows
+      q.set("query", sql)
+      body = rows.map(r => JSON.stringify(r)).join("\n")
+    else if reading
+      body = sql + " FORMAT JSON"
+    let answer = none
+    try
+      answer = wait fetch(`${factCh.base}/?${q}`, {method: "POST", body, headers: {"X-ClickHouse-User": factCh.user, "X-ClickHouse-Key": factCh.key, "content-type": "text/plain; charset=utf-8"}, signal: AbortSignal.timeout(factCh.timeout)})
+    catch e
+      throw streamFail(`analytics: ClickHouse at ${factCh.base} did not answer (${String(e?.message ?? e).slice(0, 120)})`, "analytics")
+    let text = wait answer.text()
+    if !answer.ok
+      throw streamFail(`analytics: ClickHouse said ${answer.status}: ${text.slice(0, 300)}`, "analytics")
+    if !reading || rows
+      return none
+    return JSON.parse(text).data
+
+  // ---- Rows in
+
+  // A row as ClickHouse's JSONEachRow takes it: the time as text, json as its text.
+  fn chRow(def, row) as stchr
+    let out = {}
+    for key field in def.fields
+      let v = row[field]
+      if field == "at"
+        v = new Date(v).toISOString().replace("T", " ").replace("Z", "")
+      else if def.fields[field].kind == "j"
+        v = JSON.stringify(v ?? none)
+      out[field] = v
+    return out
+
+  // Rows in: what is new is kept and counted in each rollup; a row whose id is kept already is
+  // let go (so a consumer handed a batch twice keeps it once). What comes back is how many were new.
+  fn factAdd(def, rows, token) as stfad
+    if !rows.length
+      return 0
+    if factCh
+      // (A batch sent again is kept once: its token is the hash of its ids.)
+      let hash = new Bun.CryptoHasher("sha1")
+      for r in rows
+        hash.update(r.id)
+      wait chAsk(`INSERT INTO \`${def.name}\` FORMAT JSONEachRow`, {}, rows.map(r => chRow(def, r)), {insert_deduplicate: "1", insert_deduplication_token: token ?? hash.digest("hex")})
+      return rows.length
+    let db = factDb
+    let names = Object.keys(def.fields)
+    let insert = db.query(`INSERT OR IGNORE INTO "${def.name}" (${names.map(n => `"${n}"`).join(", ")}) VALUES (${names.map(n => "?").join(", ")})`)
+    let fresh = 0
+    let write = db.transaction(() =>
+      let kept = []
+      for r in rows
+        let values = names.map(n => liteValue(def.fields[n], r[n]))
+        if insert.run(...values).changes
+          fresh += 1
+          kept.push(r)
+      for roll in def.rollups
+        liteRoll(def, roll, kept)
+    )
+    write.immediate()
+    return fresh
+
+  fn liteValue(f, v) as stlva = v == none ? none : f.kind == "j" ? JSON.stringify(v) : f.kind == "b" ? (v ? 1 : 0) : v
+
+  // The rollup's rows for rows just kept: each bucket's counts, `uniq` by a table of what it has seen.
+  fn liteRoll(def, roll, rows) as stlrl
+    let db = factDb
+    let zone = streamZone()
+    let sums = new Map()
+    for r in rows
+      let key = []
+      let dims = {}
+      for b in roll.by
+        let v = streamBuckets.includes(b) ? bucketLabel(r.at, b, zone) : r[b]
+        dims[b] = v
+        key.push(String(v))
+      let k = key.join("\u0001")
+      let one = sums.get(k) ?? {dims, m: roll.m.map(x => ({v: x[0] == "min" ? Infinity : x[0] == "max" ? -Infinity : 0, n: 0})), first: roll.by.find(b => streamBuckets.includes(b))}
+      for i in 0..roll.m.length
+        let [m, f, n] = roll.m[i]
+        let x = one.m[i]
+        let v = f ? r[f] : 1
+        if m == "count"
+          x.v += 1
+        else if m == "uniq"
+          if db.query(`INSERT OR IGNORE INTO "${def.name}__r_${roll.name}__u" (k, b) VALUES (?, ?)`).run(k + "\u0002" + n + "\u0002" + String(v), one.first ? dims[one.first] : "").changes
+            x.v += 1
+        else if typeof v == "number"
+          x.v = m == "min" ? Math.min(x.v, v) : m == "max" ? Math.max(x.v, v) : x.v + v
+          x.n += 1
+      sums.set(k, one)
+    for [k, one] in sums
+      let cols = ["k", ...roll.by.map(b => `"${b}"`)]
+      let values = [k, ...roll.by.map(b => one.dims[b])]
+      let sets = []
+      for i in 0..roll.m.length
+        let [m, f, n] = roll.m[i]
+        let x = one.m[i]
+        cols.push(`"${n}"`)
+        values.push(Number.isFinite(x.v) ? x.v : none)
+        sets.push(m == "min" ? `"${n}" = min(coalesce("${n}", excluded."${n}"), coalesce(excluded."${n}", "${n}"))` : m == "max" ? `"${n}" = max(coalesce("${n}", excluded."${n}"), coalesce(excluded."${n}", "${n}"))` : `"${n}" = coalesce("${n}", 0) + coalesce(excluded."${n}", 0)`)
+        if m == "avg"
+          cols.push(`"${n}__n"`)
+          values.push(x.n)
+          sets.push(`"${n}__n" = coalesce("${n}__n", 0) + excluded."${n}__n"`)
+      db.query(`INSERT INTO "${def.name}__r_${roll.name}" (${cols.join(", ")}) VALUES (${cols.map(c => "?").join(", ")}) ON CONFLICT(k) DO UPDATE SET ${sets.join(", ")}`).run(...values)
+
+  // A visitor's id is the person's they signed in as: every question goes by the person.
+  fn factAlias(def, anon, who) as stfal
+    if !anon || !who || anon == who
+      return
+    if factCh
+      wait chAsk(`INSERT INTO \`${def.name}__alias\` FORMAT JSONEachRow`, {}, [{anon, who, v: new Date(NOW()).toISOString().replace("T", " ").replace("Z", "")}])
+      return
+    factDb.query(`INSERT INTO "${def.name}__alias" (anon, who) VALUES (?, ?) ON CONFLICT(anon) DO UPDATE SET who = excluded.who`).run(anon, who)
+
+  // A person's rows go, and their visitors' ids with them. (The rollups hold no one.)
+  fn factForget(def, who) as stffg
+    if factCh
+      let p = {w: who}
+      wait chAsk(`DELETE FROM \`${def.name}\` WHERE who = {w:String} OR who IN (SELECT anon FROM \`${def.name}__alias\` WHERE who = {w:String})`, p, none)
+      wait chAsk(`DELETE FROM \`${def.name}__alias\` WHERE who = {w:String} OR anon = {w:String}`, p, none)
+      return 0
+    let gone = factDb.query(`DELETE FROM "${def.name}" WHERE who = ?1 OR who IN (SELECT anon FROM "${def.name}__alias" WHERE who = ?1)`).run(who).changes
+    factDb.query(`DELETE FROM "${def.name}__alias" WHERE who = ?1 OR anon = ?1`).run(who)
+    return gone
+
+  // Rows older than each fact keeps, every hour (ClickHouse's own TTL does it there).
+  fn factPrune() as stfpr
+    if !factDb
+      return
+    for key name in streamDefs
+      let def = streamDefs[name]
+      if !def.fact
+        continue
+      let cut = NOW() - def.keep[0] * 86400000
+      factDb.query(`DELETE FROM "${name}" WHERE at < ?`).run(cut)
+      for r in def.rollups
+        let first = r.by.find(b => streamBuckets.includes(b))
+        if first
+          let label = bucketLabel(cut, first, streamZone())
+          factDb.query(`DELETE FROM "${name}__r_${r.name}" WHERE "${first}" < ?`).run(label)
+          factDb.query(`DELETE FROM "${name}__r_${r.name}__u" WHERE b < ?`).run(label)
+
+  // The program's own SQL, in the store's dialect: `?` for each value given apart.
+  fn factSql(sql, values) as stfsq
+    if factCh
+      let params = {}
+      let i = 0
+      let out = ""
+      let quote = ""
+      for c in sql
+        if quote
+          out += c
+          if c == quote
+            quote = ""
+        else if c == "'" || c == "`" || c == "\""
+          quote = c
+          out += c
+        else if c == "?"
+          let v = values[i]
+          params["p" + i] = typeof v == "boolean" ? (v ? 1 : 0) : v
+          out += `{p${i}:${typeof v == "number" ? "Float64" : typeof v == "boolean" ? "UInt8" : "String"}}`
+          i += 1
+        else
+          out += c
+      return (wait chAsk(out, params, none)) ?? []
+    let q = factDb.query(sql)
+    if new RegExp(r"^\s*(SELECT|WITH|PRAGMA)\b", "i").test(sql)
+      return q.all(...values)
+    q.run(...values)
+    return []
+
+  // ---- Time: buckets in USAGE_ZONE (unset: UTC)
+
+  fn streamZone() as stzn = process.env.ANALYTICS_ZONE || process.env.USAGE_ZONE || "UTC"
+
+  // A moment's parts in a zone.
+  let zoneParts as stzp = new Map()
+  fn zoneOf(at, zone) as stzo
+    let f = zoneParts.get(zone)
+    if !f
+      f = new Intl.DateTimeFormat("en-CA", {timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23", weekday: "short"})
+      zoneParts.set(zone, f)
+    let out = {}
+    for p in f.formatToParts(new Date(at))
+      out[p.type] = p.value
+    return out
+
+  // A moment's bucket as text: "2026-11-20 14:00", "2026-11-20", the Monday "2026-11-16", "2026-11".
+  // (Kept by the quarter hour: every zone's offset is whole quarter hours, so all of one has one label.)
+  let bucketSeen as stbs = new Map()
+  fn bucketLabel(at, every, zone) as STBL
+    let key = every + zone + Math.floor(at / 900000)
+    let known = bucketSeen.get(key)
+    if known != none
+      return known
+    if bucketSeen.size > 20000
+      bucketSeen.clear()
+    let label = bucketMake(at, every, zone)
+    bucketSeen.set(key, label)
+    return label
+
+  fn bucketMake(at, every, zone) as stbmk
+    let p = zoneOf(at, zone)
+    let day = `${p.year}-${p.month}-${p.day}`
+    if every == "hour"
+      return `${day} ${p.hour}:00`
+    if every == "month"
+      return day.slice(0, 7)
+    if every == "week"
+      let back = {Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6}[p.weekday] ?? 0
+      let d = new Date(Date.UTC(+p.year, +p.month - 1, +p.day - back))
+      return d.toISOString().slice(0, 10)
+    if every == "all"
+      return ""
+    return day
+
+  // The zone's offset from UTC at a moment, in milliseconds (what SQLite's buckets are shifted by).
+  fn zoneOffset(at, zone) as stzf
+    let p = zoneOf(at, zone)
+    let asUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour)
+    return asUtc - Math.floor(at / 3600000) * 3600000
+
+  // The span a query asks of: [from, to] in milliseconds. `last: "30 days"` is today and the 29 days before.
+  fn querySpan(q) as stqs
+    let now = NOW()
+    let to = typeof q.to == "number" ? q.to : now
+    if typeof q.from == "number"
+      return [q.from, to]
+    let said = typeof q.last == "number" ? `${q.last} days` : String(q.last ?? "30 days")
+    if said == "today"
+      said = "1 days"
+    let [n, unit] = said.split(" ")
+    let count = Math.max(1, +n || 30)
+    let zone = streamZone()
+    if unit.startsWith("hour")
+      return [to - count * 3600000, to]
+    let days = unit.startsWith("week") ? count * 7 : unit.startsWith("month") ? count * 30 : unit.startsWith("year") ? count * 365 : count
+    // (From the start of the first day there.)
+    let start = to - (days - 1) * 86400000
+    let label = bucketLabel(start, "day", zone)
+    let midnight = Date.UTC(+label.slice(0, 4), +label.slice(5, 7) - 1, +label.slice(8, 10)) - zoneOffset(start, zone)
+    return [midnight, to]
+
+  // Every bucket of a span, in order.
+  fn spanBuckets(from, to, every) as stsb
+    let zone = streamZone()
+    let out = []
+    if every == "all"
+      return [""]
+    let step = every == "hour" ? 3600000 : 3600000 * 6
+    let at = from
+    while at <= to + step
+      let label = bucketLabel(Math.min(at, to), every, zone)
+      if !out.includes(label)
+        out.push(label)
+      if at >= to
+        break
+      at += step
+    return out
+
+  // ---- The query builder: one query, written for SQLite or for ClickHouse.
+
+  // The SQL of each piece, and the values beside it, for the dialect in use.
+  fn sqlOf(def) as stsq
+    let ch = !!factCh
+    let values = []
+    let params = {}
+    let zone = streamZone()
+    // A value given apart.
+    fn val(v, type)
+      if ch
+        let n = "p" + Object.keys(params).length
+        let t = type ?? (typeof v == "number" ? (Number.isInteger(v) ? "Int64" : "Float64") : typeof v == "boolean" ? "Bool" : "String")
+        params[n] = typeof v == "boolean" ? (v ? "true" : "false") : v
+        return `{${n}:${t}}`
+      // (Numbered, so that a piece may be written anywhere in the text, and twice.)
+      values.push(typeof v == "boolean" ? (v ? 1 : 0) : v)
+      return "?" + values.length
+    fn col(name) = ch ? `e.\`${name}\`` : `e."${name}"`
+    fn atCmp(op, ms) = ch ? `e.\`at\` ${op} fromUnixTimestamp64Milli(${val(Math.round(ms), "Int64")})` : `e."at" ${op} ${val(Math.round(ms))}`
+    // A bucket of time, as text.
+    fn bucket(every)
+      if every == "all"
+        return "''"
+      if ch
+        let raw = chBucketRaw(every, zone)
+        return every == "hour" ? `formatDateTime(${raw}, '%Y-%m-%d %H:00', '${zone}')` : every == "month" ? `formatDateTime(${raw}, '%Y-%m')` : `formatDateTime(${raw}, '%Y-%m-%d')`
+      let shifted = `(e."at" + ${zoneOffset(NOW(), zone)}) / 1000`
+      if every == "hour"
+        return `strftime('%Y-%m-%d %H:00', ${shifted}, 'unixepoch')`
+      if every == "month"
+        return `strftime('%Y-%m', ${shifted}, 'unixepoch')`
+      if every == "week"
+        return `date(${shifted}, 'unixepoch', 'weekday 0', '-6 days')`
+      return `date(${shifted}, 'unixepoch')`
+    // How many buckets one label is after another.
+    fn diff(every, a, b)
+      if ch
+        let unit = every == "all" ? "day" : every
+        fn parse(x) = every == "month" ? `toDate(concat(${x}, '-01'))` : every == "hour" ? `parseDateTimeBestEffort(${x})` : `toDate(${x})`
+        return `dateDiff('${unit}', ${parse(a)}, ${parse(b)})`
+      if every == "month"
+        return `((CAST(substr(${b}, 1, 4) AS INTEGER) - CAST(substr(${a}, 1, 4) AS INTEGER)) * 12 + CAST(substr(${b}, 6, 2) AS INTEGER) - CAST(substr(${a}, 6, 2) AS INTEGER))`
+      if every == "hour"
+        return `CAST(round((julianday(${b}) - julianday(${a})) * 24) AS INTEGER)`
+      if every == "week"
+        return `CAST(round((julianday(${b}) - julianday(${a})) / 7) AS INTEGER)`
+      return `CAST(round(julianday(${b}) - julianday(${a})) AS INTEGER)`
+    // A property's value as text ("pro", "3", "true"), or as a number.
+    fn prop(key)
+      if ch
+        return `trim(BOTH '"' FROM JSONExtractRaw(e.\`props\`, ${val(key)}))`
+      let path = val("$." + key)
+      let again = val("$." + key)
+      return `CASE json_type(e."props", ${path}) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(json_extract(e."props", ${again}) AS TEXT) END`
+    fn propNum(key) = ch ? `JSONExtractFloat(e.\`props\`, ${val(key)})` : `CAST(json_extract(e."props", ${val("$." + key)}) AS REAL)`
+    let person = ch ? "if(al.who = '', e.`who`, al.who)" : "coalesce(al.who, e.\"who\")"
+    let atMs = ch ? "toUnixTimestamp64Milli(e.`at`)" : "e.\"at\""
+    // A field or a property, as `by` and `of` name it.
+    fn field(name, number)
+      if name.startsWith("props.")
+        return number ? propNum(name.slice(6)) : prop(name.slice(6))
+      if name == "who"
+        return person
+      if name == "at"
+        return atMs
+      let f = def.fields[name]
+      if !f
+        throw streamFail(`${def.name} has no field ${name}`)
+      if !number && f.kind == "b"
+        return ch ? `if(${col(name)}, 'true', 'false')` : `CASE ${col(name)} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END`
+      return col(name)
+    fn text(x) = ch ? `toString(${x})` : `CAST(${x} AS TEXT)`
+    // (Nobody, "", is not a person: a browser that asked not to be tracked is counted for nobody.)
+    fn uniq(x) = ch ? `uniqIf(${x}, ${x} != '')` : `count(DISTINCT nullif(${x}, ''))`
+    fn limit(n) = ` LIMIT ${Math.max(1, Math.min(1000000, Math.floor(n) || 1000))}`
+    // (The person a row is: the account a visitor's id was joined to, else the id.)
+    let from = ch ? `\`${def.name}\` AS e LEFT JOIN (SELECT anon, argMax(who, v) AS who FROM \`${def.name}__alias\` GROUP BY anon) AS al ON al.anon = e.\`who\`` : `"${def.name}" AS e LEFT JOIN "${def.name}__alias" AS al ON al.anon = e."who"`
+    return {ch, values, params, def, val, col, atCmp, bucket, diff, prop, propNum, person, atMs, field, text, uniq, limit, from}
+
+  fn chBucketRaw(every, zone) as stcbr
+    if every == "hour"
+      return `toStartOfHour(at, '${zone}')`
+    if every == "week"
+      return `toMonday(at, '${zone}')`
+    if every == "month"
+      return `toStartOfMonth(at, '${zone}')`
+    return `toDate(at, '${zone}')`
+
+  // The conditions of a filter (a model's: `{name: "signup", at: after(t), any: […]}`, and
+  // `props: {plan: "pro"}`), joined with AND.
+  fn sqlWhere(q, filter) as stsw
+    let parts = []
+    if filter == none || typeof filter != "object"
+      return parts
+    for key k in filter
+      let v = filter[k]
+      if k == "any" && Array.isArray(v) && !q.def.fields.any
+        let alts = v.map(f => sqlWhere(q, f)).filter(p => p.length).map(p => "(" + p.join(" AND ") + ")")
+        if alts.length
+          parts.push("(" + alts.join(" OR ") + ")")
+        continue
+      if k == "props" && v != none && typeof v == "object"
+        for key p in v
+          if !streamProp.test(p)
+            throw streamFail(`a property is a name: ${p.slice(0, 40)}`)
+          let x = q.prop(p)
+          let given = v[p]
+          if Array.isArray(given)
+            parts.push(`${x} IN (${given.length ? given.map(g => q.val(String(g))).join(", ") : "NULL"})`)
+          else if given == none
+            parts.push(`${x} IS NULL`)
+          else
+            parts.push(`${x} = ${q.val(String(given))}`)
+        continue
+      let f = q.def.fields[k]
+      if !f
+        throw streamFail(`${q.def.name} has no field ${k}`)
+      let x = k == "who" ? q.person : q.col(k)
+      let at = k == "at"
+      let cmp = (op, value) => at ? q.atCmp(op, value) : `${x} ${op} ${q.val(value)}`
+      if v == none
+        parts.push(`${x} IS NULL`)
+      else if Array.isArray(v)
+        parts.push(v.length ? `${at ? q.atMs : x} IN (${v.map(g => q.val(g)).join(", ")})` : "1 = 0")
+      else if typeof v == "object" && "after" in v
+        parts.push(cmp(">", v.after))
+      else if typeof v == "object" && "before" in v
+        parts.push(cmp("<", v.before))
+      else if typeof v == "object" && "between" in v
+        parts.push(cmp(">=", v.between[0]))
+        parts.push(cmp("<=", v.between[1]))
+      else if typeof v == "object" && "startsWith" in v
+        parts.push(q.ch ? `startsWith(${x}, ${q.val(String(v.startsWith))})` : `substr(${x}, 1, ${String(v.startsWith).length}) = ${q.val(String(v.startsWith))}`)
+      else
+        parts.push(at ? q.atCmp("=", v) : `${x} = ${q.val(f.kind == "b" && !q.ch ? (v ? 1 : 0) : v)}`)
+    return parts
+
+  // The WHERE of a query: its span, its `name`, its `where`.
+  fn sqlSpan(q, given, from, to, names) as stssp
+    let parts = [q.atCmp(">=", from), q.atCmp("<=", to)]
+    let name = names ?? given.name
+    if typeof name == "string"
+      parts.push(`${q.col("name")} = ${q.val(name)}`)
+    else if Array.isArray(name)
+      parts.push(name.length ? `${q.col("name")} IN (${name.map(n => q.val(n)).join(", ")})` : "1 = 0")
+    return parts.concat(sqlWhere(q, given.where))
+
+  // Rows of a query, from whichever store.
+  fn sqlRun(q, sql) as stsrn
+    if q.ch
+      return (wait chAsk(sql, q.params, none)) ?? []
+    return factDb.query(sql).all(...q.values)
+
+  // The SQL a query would be, and its values: for a test, or for looking (`STPL`).
+  fn factPlan(def, op, given) as STPL
+    let q = sqlOf(def)
+    let [from, to] = querySpan(given)
+    let sql = queryText(def, op, given, q, from, to)
+    return {sql, values: q.ch ? q.params : q.values}
+
+  fn queryText(def, op, given, q, from, to) as stqt
+    let every = given.every ?? "day"
+    let where = sqlSpan(q, given, from, to, none)
+    // (A question of people asks of somebody: rows counted for nobody are not a person.)
+    if ["paths", "stickiness", "frequency", "people"].includes(op)
+      where.push(`${q.col("who")} != ''`)
+    let w = " WHERE " + where.join(" AND ")
+    if op == "trend"
+      let measure = given.measure ?? "count"
+      let of = given.of
+      let by = given.by ? q.text(q.field(given.by, false)) : "''"
+      let b = q.bucket(every)
+      if measure.startsWith("p") && measure != "people"
+        let part = +measure.slice(1) / 100
+        let x = q.field(of, true)
+        if q.ch
+          return `SELECT ${b} AS bucket, ${by} AS by, quantile(${part})(${x}) AS value FROM ${q.from}${w} AND ${x} IS NOT NULL GROUP BY bucket, by ORDER BY bucket` + q.limit(100000)
+        return `SELECT bucket, by, min(x) AS value FROM (SELECT ${b} AS bucket, ${by} AS by, ${x} AS x, cume_dist() OVER (PARTITION BY ${b}, ${by} ORDER BY ${x}) AS cd FROM ${q.from}${w} AND ${x} IS NOT NULL) WHERE cd >= ${part} GROUP BY bucket, by ORDER BY bucket` + q.limit(100000)
+      let m = measure == "uniq" ? q.uniq(q.person) : measure == "count" ? "count(*)" : `${measure}(${q.field(of, true)})`
+      return `SELECT ${b} AS bucket, ${by} AS by, ${m} AS value FROM ${q.from}${w} GROUP BY bucket, by ORDER BY bucket` + q.limit(100000)
+    if op == "funnel"
+      let steps = given.steps ?? []
+      let by = given.by ? q.text(q.field(given.by, false)) : "''"
+      let names = sqlSpan(q, given, from, to, steps).concat([`${q.col("who")} != ''`])
+      if q.ch
+        let within = Math.max(1, Math.round((+given.within || 24) * 3600))
+        let conds = steps.map(s => `e.\`name\` = ${q.val(s)}`).join(", ")
+        return `SELECT by, level, count() AS people FROM (SELECT ${q.person} AS person, argMin(${by}, e.\`at\`) AS by, windowFunnel(${within})(toDateTime(e.\`at\`), ${conds}) AS level FROM ${q.from} WHERE ${names.join(" AND ")} GROUP BY person) WHERE level > 0 GROUP BY by, level ORDER BY by, level`
+      return `SELECT ${q.person} AS person, e."name" AS name, ${q.atMs} AS at, ${by} AS by FROM ${q.from} WHERE ${names.join(" AND ")} ORDER BY person, at` + q.limit(1000000)
+    if op == "retention"
+      let start = given.start
+      let again = given.again
+      let b = q.bucket(every)
+      let startWhere = [start ? `${q.col("name")} = ${q.val(start)}` : "1 = 1", q.atCmp("<=", to), `${q.col("who")} != ''`].concat(sqlWhere(q, given.where))
+      let firsts = `SELECT ${q.person} AS person, min(${b}) AS cohort FROM ${q.from} WHERE ${startWhere.join(" AND ")} GROUP BY person`
+      let fromLabel = q.val(bucketLabel(from, every, streamZone()))
+      let actWhere = [q.atCmp(">=", from), q.atCmp("<=", to), again ? `${q.col("name")} = ${q.val(again)}` : "1 = 1", `${q.col("who")} != ''`].concat(sqlWhere(q, given.where))
+      let acts = `SELECT DISTINCT ${q.person} AS person, ${b} AS b FROM ${q.from} WHERE ${actWhere.join(" AND ")}`
+      let d = q.diff(every, "f.cohort", "a.b")
+      return `SELECT f.cohort AS cohort, ${d} AS period, count(DISTINCT f.person) AS people FROM (${firsts}) AS f INNER JOIN (${acts}) AS a ON a.person = f.person WHERE f.cohort >= ${fromLabel} AND a.b >= f.cohort GROUP BY cohort, period UNION ALL SELECT f.cohort AS cohort, -1 AS period, count(*) AS people FROM (${firsts}) AS f WHERE f.cohort >= ${q.val(bucketLabel(from, every, streamZone()))} GROUP BY cohort ORDER BY cohort, period`
+    if op == "paths"
+      let session = q.ch ? "if(e.`session` = '', " + q.person + ", e.`session`)" : `coalesce(nullif(e."session", ''), ${q.person})`
+      return `SELECT ${q.person} AS person, ${session} AS visit, e.${q.ch ? "`name`" : "\"name\""} AS name, ${q.atMs} AS at FROM ${q.from}${w} ORDER BY visit, at` + q.limit(500000)
+    if op == "stickiness"
+      return `SELECT periods, count(*) AS people FROM (SELECT ${q.person} AS person, count(DISTINCT ${q.bucket(every)}) AS periods FROM ${q.from}${w} GROUP BY person) AS s GROUP BY periods ORDER BY periods`
+    if op == "lifecycle"
+      // (From one bucket before the span, and each person's first bucket ever.)
+      let b = q.bucket(every)
+      let before = from - ({hour: 3600000, day: 86400000, week: 7 * 86400000, month: 31 * 86400000}[every] ?? 86400000)
+      let act = [q.atCmp(">=", before), q.atCmp("<=", to), `${q.col("who")} != ''`].concat(given.name ? sqlSpan(q, {name: given.name}, before, to, none).slice(2) : []).concat(sqlWhere(q, given.where))
+      let firstWhere = [q.atCmp("<=", to), `${q.col("who")} != ''`].concat(given.name ? sqlSpan(q, {name: given.name}, 0, to, none).slice(2) : []).concat(sqlWhere(q, given.where))
+      return `SELECT a.person AS person, a.b AS b, f.first AS first FROM (SELECT DISTINCT ${q.person} AS person, ${b} AS b FROM ${q.from} WHERE ${act.join(" AND ")}) AS a INNER JOIN (SELECT ${q.person} AS person, min(${b}) AS first FROM ${q.from} WHERE ${firstWhere.join(" AND ")} GROUP BY person) AS f ON f.person = a.person ORDER BY person, b` + q.limit(1000000)
+    if op == "frequency"
+      let count = given.count ?? "days"
+      let m = count == "sessions" ? q.uniq(q.col("session")) : count == "events" ? "count(*)" : count == "recency" ? `max(${q.atMs})` : q.uniq(q.bucket("day"))
+      return `SELECT ${q.person} AS person, ${m} AS n FROM ${q.from}${w} GROUP BY person` + q.limit(1000000)
+    if op == "people"
+      let order = {first: "first DESC", events: "events DESC"}[given.order] ?? "last DESC"
+      return `SELECT ${q.person} AS person, min(${q.atMs}) AS first, max(${q.atMs}) AS last, count(*) AS events FROM ${q.from}${w} GROUP BY person ORDER BY ${order}` + q.limit(given.limit ?? 100)
+    if op == "rows"
+      let cols = Object.keys(def.fields).map(f => f == "at" ? `${q.atMs} AS at` : f == "who" ? `${q.person} AS who` : `${q.col(f)} AS ${q.ch ? "`" + f + "`" : "\"" + f + "\""}`)
+      let order = given.order == "at" ? "at" : "at DESC"
+      return `SELECT ${cols.join(", ")} FROM ${q.from}${w} ORDER BY ${order}` + q.limit(given.limit ?? 100)
+    throw streamFail(`${def.name} has no ${op}`)
+
+  // A retention's rows in SQLite: each person's first bucket and the buckets they came in, asked
+  // apart and joined by person here; the same rows (cohort, period, people) the ClickHouse query gives.
+  fn retentionLite(def, given, q, from, to) as strl
+    let every = given.every ?? "day"
+    let b = q.bucket(every)
+    let startWhere = [given.start ? `${q.col("name")} = ${q.val(given.start)}` : "1 = 1", q.atCmp("<=", to), `${q.col("who")} != ''`].concat(sqlWhere(q, given.where))
+    let firsts = factDb.query(`SELECT ${q.person} AS person, min(${b}) AS cohort FROM ${q.from} WHERE ${startWhere.join(" AND ")} GROUP BY person`).all(...q.values)
+    let q2 = sqlOf(def)
+    let actWhere = [q2.atCmp(">=", from), q2.atCmp("<=", to), given.again ? `${q2.col("name")} = ${q2.val(given.again)}` : "1 = 1", `${q2.col("who")} != ''`].concat(sqlWhere(q2, given.where))
+    let acts = factDb.query(`SELECT DISTINCT ${q2.person} AS person, ${q2.bucket(every)} AS b FROM ${q2.from} WHERE ${actWhere.join(" AND ")}`).all(...q2.values)
+    let least = bucketLabel(from, every, streamZone())
+    let cohortOf = new Map()
+    let sizes = new Map()
+    for f in firsts
+      if f.cohort >= least
+        cohortOf.set(f.person, f.cohort)
+        sizes.set(f.cohort, (sizes.get(f.cohort) ?? 0) + 1)
+    let kept = new Map()
+    for a in acts
+      let c = cohortOf.get(a.person)
+      if c != none && a.b >= c
+        let k = c + "\u0001" + bucketsBetween(every, c, a.b)
+        kept.set(k, (kept.get(k) ?? 0) + 1)
+    let out = []
+    for [c, n] in sizes
+      out.push({cohort: c, period: -1, people: n})
+    for [k, n] in kept
+      let [c, p] = k.split("\u0001")
+      out.push({cohort: c, period: +p, people: n})
+    return out
+
+  // How many buckets one label is after another ("2026-11-02" to "2026-11-16" by week: 2).
+  fn bucketsBetween(every, a, b) as stbb
+    if every == "month"
+      return (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + +b.slice(5, 7) - +a.slice(5, 7)
+    let at = x => Date.UTC(+x.slice(0, 4), +x.slice(5, 7) - 1, +x.slice(8, 10), x.length > 10 ? +x.slice(11, 13) : 0)
+    let ms = at(b) - at(a)
+    return Math.round(ms / (every == "hour" ? 3600000 : every == "week" ? 7 * 86400000 : 86400000))
+
+  // A query, run, and its rows made into what the program was told it gives.
+  fn factQuery(def, op, given) as stfq
+    let q = sqlOf(def)
+    let [from, to] = querySpan(given)
+    let every = given.every ?? "day"
+    // (SQLite joins two grouped answers row by row: a retention's are joined here instead, by person.)
+    let rows = op == "retention" && !q.ch ? retentionLite(def, given, q, from, to) : wait sqlRun(q, queryText(def, op, given, q, from, to))
+    if op == "trend"
+      let buckets = spanBuckets(from, to, every)
+      let totals = new Map()
+      for r in rows
+        totals.set(String(r.by ?? ""), (totals.get(String(r.by ?? "")) ?? 0) + (+r.value || 0))
+      let keep = [...totals.keys()].sort((a, b) => totals.get(b) - totals.get(a) || (a < b ? -1 : 1)).slice(0, Math.max(1, Math.floor(+given.limit || 10)))
+      let cells = new Map()
+      let additive = ["count", "sum", undefined].includes(given.measure)
+      for r in rows
+        let by = String(r.by ?? "")
+        let shown = keep.includes(by) ? by : "(other)"
+        let k = r.bucket + "\u0001" + shown
+        // (What falls into "(other)" is added where adding means something: counts and sums.)
+        cells.set(k, shown == "(other)" && cells.has(k) && additive ? cells.get(k) + (+r.value || 0) : shown == "(other)" && cells.has(k) ? cells.get(k) : +r.value || 0)
+      let bys = totals.size > keep.length ? keep.concat(["(other)"]) : keep
+      if !bys.length
+        bys = [""]
+      let out = []
+      for bucket in buckets
+        for by in bys
+          out.push({bucket, by, value: cells.get(bucket + "\u0001" + by) ?? 0})
+      return out
+    if op == "funnel"
+      return funnelOf(given, rows)
+    if op == "retention"
+      let periods = Math.max(1, Math.min(60, Math.floor(+given.periods || 8)))
+      let buckets = spanBuckets(from, to, every)
+      let by = new Map()
+      for r in rows
+        let c = String(r.cohort)
+        let one = by.get(c) ?? {cohort: c, people: 0, kept: Array(periods).fill(0)}
+        let p = +r.period
+        if p == -1
+          one.people = +r.people
+        else if p >= 0 && p < periods
+          one.kept[p] = +r.people
+        by.set(c, one)
+      let out = []
+      for bucket in buckets
+        let one = by.get(bucket) ?? {cohort: bucket, people: 0, kept: Array(periods).fill(0)}
+        one.kept[0] = one.people
+        // (Periods not yet come are not zeros: they are left off.)
+        let room = buckets.length - buckets.indexOf(bucket)
+        one.kept = one.kept.slice(0, Math.min(periods, room))
+        one.after = one.kept.map(n => one.people ? n / one.people : 0)
+        out.push(one)
+      return out
+    if op == "paths"
+      return pathsOf(given, rows)
+    if op == "stickiness"
+      return rows.map(r => ({periods: +r.periods, people: +r.people}))
+    if op == "lifecycle"
+      return lifecycleOf(rows, spanBuckets(from, to, every), every)
+    if op == "frequency"
+      return frequencyOf(given.count ?? "days", rows)
+    if op == "people"
+      return rows.map(r => ({who: String(r.person), first: +r.first, last: +r.last, events: +r.events}))
+    if op == "rows"
+      return rows.map(r => factRowOut(def, r))
+    return rows
+
+  // A row as the program has it: json read, yes-or-nos as they were.
+  fn factRowOut(def, r) as stfro
+    let out = {}
+    for key field in def.fields
+      let v = r[field]
+      let f = def.fields[field]
+      if f.kind == "j" && typeof v == "string"
+        try
+          v = JSON.parse(v)
+        catch
+          v = v
+      else if f.kind == "b" && v != none
+        v = v == true || v == 1 || v == "true"
+      else if (f.kind == "n" || f.kind == "i") && v != none
+        v = +v
+      out[field] = v
+    return out
+
+  // Each person's events in order, walked: how far through the steps each got within the
+  // window (starting again at the first step once it has passed), in each breakdown.
+  // ClickHouse's answer (windowFunnel's levels) is read the same way.
+  fn funnelOf(given, rows) as stfun
+    let steps = given.steps ?? []
+    let within = Math.max(1, +given.within || 24) * 3600000
+    let levels = new Map()
+    let times = new Map()
+    if rows.length && "level" in rows[0]
+      for r in rows
+        let by = String(r.by ?? "")
+        let one = levels.get(by) ?? Array(steps.length).fill(0)
+        for i in 0..Math.min(+r.level, steps.length)
+          one[i] += +r.people
+        levels.set(by, one)
+    else
+      let i = 0
+      while i < rows.length
+        let person = rows[i].person
+        let best = 0
+        let bestBy = ""
+        let bestTimes = []
+        let at = 0
+        let began = 0
+        let by = ""
+        let marks = []
+        while i < rows.length && rows[i].person == person
+          let r = rows[i]
+          i += 1
+          if at > 0 && r.at - began > within
+            at = 0
+          if at < steps.length && r.name == steps[at]
+            if at == 0
+              began = r.at
+              by = String(r.by ?? "")
+              marks = []
+            marks[at] = r.at - began
+            at += 1
+            if at > best
+              best = at
+              bestBy = by
+              bestTimes = marks.slice()
+          else if at > 0 && r.name == steps[0] && at < steps.length
+            // (Begun again: a later first step may yet go further within its own window.)
+            if best <= 1
+              began = r.at
+              by = String(r.by ?? "")
+        let one = levels.get(bestBy) ?? Array(steps.length).fill(0)
+        let t = times.get(bestBy) ?? steps.map(s => [])
+        for j in 0..best
+          one[j] += 1
+          t[j].push(bestTimes[j] ?? 0)
+        if best > 0
+          levels.set(bestBy, one)
+          times.set(bestBy, t)
+    let bys = [...levels.keys()].sort((a, b) => levels.get(b)[0] - levels.get(a)[0] || (a < b ? -1 : 1)).slice(0, 10)
+    if !bys.length
+      bys = [""]
+      levels.set("", Array(steps.length).fill(0))
+    let out = []
+    for by in bys
+      let counts = levels.get(by)
+      for j in 0..steps.length
+        let step = steps[j]
+        let t = (times.get(by)?.[j] ?? []).slice().sort((a, b) => a - b)
+        out.push({step, index: j, by, people: counts[j], rate: counts[0] ? counts[j] / counts[0] : 0, dropped: j == 0 ? 0 : counts[j - 1] - counts[j], ms: t.length ? t[Math.floor((t.length - 1) / 2)] : (rows.length && "level" in rows[0] ? -1 : 0)})
+    return out
+
+  // Paths: in each visit, the events one after another (a name said twice in a row is once),
+  // from `start` where it is said; each step's moves, by how many people made them.
+  fn pathsOf(given, rows) as stpth
+    let depth = Math.max(1, Math.min(10, Math.floor(+given.steps || 5)))
+    let edges = new Map()
+    let i = 0
+    while i < rows.length
+      let visit = rows[i].visit
+      let person = rows[i].person
+      let seq = []
+      while i < rows.length && rows[i].visit == visit
+        if seq[seq.length - 1] != rows[i].name
+          seq.push(rows[i].name)
+        i += 1
+      let at = given.start ? seq.indexOf(given.start) : 0
+      if at < 0
+        continue
+      seq = seq.slice(at, at + depth + 1)
+      for j in 0..seq.length - 1
+        let k = `${j + 1}\u0001${seq[j]}\u0001${seq[j + 1]}`
+        let set = edges.get(k) ?? new Set()
+        set.add(person)
+        edges.set(k, set)
+    let out = []
+    for [k, set] in edges
+      let [step, from, to] = k.split("\u0001")
+      out.push({step: +step, from, to, people: set.size})
+    out.sort((a, b) => a.step - b.step || b.people - a.people || (a.from + a.to < b.from + b.to ? -1 : 1))
+    let most = Math.max(1, Math.floor(+given.limit || 20))
+    let kept = []
+    let per = new Map()
+    for e in out
+      let n = per.get(e.step) ?? 0
+      if n < most
+        kept.push(e)
+        per.set(e.step, n + 1)
+    return kept
+
+  // New, returning, resurrecting, dormant: each bucket's people by how they stand to the one before.
+  fn lifecycleOf(rows, buckets, every) as stlif
+    let seen = new Map()
+    let firsts = new Map()
+    for r in rows
+      let set = seen.get(r.person) ?? new Set()
+      set.add(String(r.b))
+      seen.set(r.person, set)
+      firsts.set(r.person, String(r.first))
+    let out = []
+    let zone = streamZone()
+    fn prevOf(b)
+      if every == "month"
+        let y = +b.slice(0, 4)
+        let m = +b.slice(5, 7) - 1
+        return m == 0 ? `${y - 1}-12` : `${y}-${String(m).padStart(2, "0")}`
+      let step = {hour: 3600000, day: 86400000, week: 7 * 86400000}[every] ?? 86400000
+      let at = every == "hour" ? Date.UTC(+b.slice(0, 4), +b.slice(5, 7) - 1, +b.slice(8, 10), +b.slice(11, 13)) : Date.UTC(+b.slice(0, 4), +b.slice(5, 7) - 1, +b.slice(8, 10), 12)
+      return bucketLabel(at - step, every, "UTC")
+    for b in buckets
+      let one = {bucket: b, fresh: 0, returning: 0, resurrecting: 0, dormant: 0}
+      let prev = prevOf(b)
+      for [person, set] in seen
+        let now = set.has(b)
+        let before = set.has(prev)
+        if now && firsts.get(person) == b
+          one.fresh += 1
+        else if now && before
+          one.returning += 1
+        else if now
+          one.resurrecting += 1
+        else if before
+          one.dormant += 1
+      out.push(one)
+    return out
+
+  // How often people came: 1, 2, 3–5, 6 or more (days, visits or events); or how long since each was last seen.
+  fn frequencyOf(count, rows) as stfrq
+    if count == "recency"
+      let now = NOW()
+      let names = ["today", "1 day", "2–7 days", "8–30 days", "31 days or more"]
+      let out = names.map(times => ({times, people: 0}))
+      for r in rows
+        let days = Math.floor((now - +r.n) / 86400000)
+        out[days < 1 ? 0 : days < 2 ? 1 : days < 8 ? 2 : days < 31 ? 3 : 4].people += 1
+      return out
+    let names = ["1", "2", "3–5", "6 or more"]
+    let out = names.map(times => ({times, people: 0}))
+    for r in rows
+      let n = +r.n
+      out[n <= 1 ? 0 : n == 2 ? 1 : n <= 5 ? 2 : 3].people += 1
+    return out
+
+  // A rollup's rows: its buckets in the span, filtered by its fields.
+  fn factRollup(def, name, given) as stfrl
+    let roll = def.rollups.find(r => r.name == name)
+    if !roll
+      throw streamFail(`${def.name} has no rollup ${name}`)
+    let q = sqlOf(def)
+    let [from, to] = querySpan(given)
+    let first = roll.by.find(b => streamBuckets.includes(b))
+    let parts = []
+    let col = b => q.ch ? `\`${b}\`` : `"${b}"`
+    if first
+      if q.ch
+        parts.push(`${col(first)} >= ${first == "hour" ? `toStartOfHour(fromUnixTimestamp64Milli(${q.val(from, "Int64")}))` : `toDate(fromUnixTimestamp64Milli(${q.val(from, "Int64")}))`}`)
+      else
+        parts.push(`${col(first)} >= ${q.val(bucketLabel(from, first, streamZone()))}`)
+        parts.push(`${col(first)} <= ${q.val(bucketLabel(to, first, streamZone()))}`)
+    for key k in given.where ?? {}
+      let v = given.where[k]
+      if !roll.by.includes(k)
+        throw streamFail(`rollup ${name} is by ${roll.by.join(", ")}, not ${k}`)
+      parts.push(Array.isArray(v) ? `${col(k)} IN (${v.map(x => q.val(x)).join(", ") || "NULL"})` : `${col(k)} = ${q.val(v)}`)
+    let w = parts.length ? " WHERE " + parts.join(" AND ") : ""
+    let table = q.ch ? `\`${def.name}__r_${name}\`` : `"${def.name}__r_${name}"`
+    let dims = roll.by.map(b => q.ch && b == "hour" ? `formatDateTime(${col(b)}, '%Y-%m-%d %H:00') AS ${col(b)}` : q.ch && b == "month" ? `formatDateTime(${col(b)}, '%Y-%m') AS ${col(b)}` : q.ch && streamBuckets.includes(b) ? `toString(${col(b)}) AS ${col(b)}` : col(b))
+    if q.ch
+      let ms = roll.m.map(([m, f, n]) => `${m}Merge(${col(n)}) AS ${col(n)}`)
+      let rows = wait chAsk(`SELECT ${dims.concat(ms).join(", ")} FROM ${table}${w}${roll.by.length ? " GROUP BY " + roll.by.map(col).join(", ") + " ORDER BY " + roll.by.map(col).join(", ") : ""}`, q.params, none)
+      for r in rows ?? []
+        for [m, f, n] in roll.m
+          r[n] = +r[n]
+      return rows ?? []
+    let ms = roll.m.map(([m, f, n]) => m == "avg" ? `CASE WHEN "${n}__n" > 0 THEN "${n}" / "${n}__n" ELSE 0 END AS "${n}"` : `coalesce("${n}", 0) AS "${n}"`)
+    return factDb.query(`SELECT ${dims.concat(ms).join(", ")} FROM ${table}${w}${roll.by.length ? " ORDER BY " + roll.by.map(col).join(", ") : ""}`).all(...q.values)

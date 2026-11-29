@@ -1,0 +1,301 @@
+// Retrieval: a program's own texts found by what they mean, for a model to answer from. Taken
+// with
+//
+//   use "pkg:ai/retrieval.mote"        (it takes ai.mote itself)
+//
+//   aiChunks(text, size, overlap)      a text in pieces of about `size` tokens, at paragraphs
+//   aiChunksMarkdown(text, size)       a Markdown text in pieces by its headings, each piece
+//                                      knowing the headings it is under
+//   aiIndex(store, docs)               texts embedded (aiEmbed) and kept in AiVector, in the
+//                                      program's own database
+//   aiSearch(store, query, k)          the k nearest: exact cosine over every vector of the store
+//   aiVectorPut / aiVectorTop / aiVectorDel   the same with vectors of your own
+//   aiPineconeUpsert / aiPineconeQuery / aiPineconeDelete   an index at Pinecone
+//   aiQdrantMake / aiQdrantUpsert / aiQdrantSearch / aiQdrantDelete   a collection at Qdrant
+//   aiRerank(query, texts, top)        texts put in order by Cohere's or Voyage's reranker
+//
+// The store in the database is exact: every vector of the store is read and compared, which is
+// right to some tens of thousands of vectors (docs/ai.md says how long it takes). Past that, use
+// Pinecone or Qdrant, which keep an index.
+//
+// Settings: PINECONE_HOST (the index's own address, from Pinecone's console), QDRANT_URL,
+// AI_RERANK ("cohere" or "voyage"), AI_RERANK_MODEL; keys by `fn aiKey(provider)` with
+// "pinecone", "qdrant", "cohere", "voyage".
+use "./ai.mote"
+
+// ---- Chunks
+
+shape AiChunk
+  text: string
+  // Where it is in the text it was cut from (characters).
+  from: number
+  to: number
+  // The headings it is under, "Setup > Linux" (aiChunksMarkdown); "" otherwise.
+  heading: string
+  // About how many tokens (aiTokensAbout).
+  tokens: number
+
+// A text in pieces of about `size` tokens (a token taken as four characters), each beginning
+// at a paragraph where it can, the last `overlap` tokens of each again at the start of the
+// next. A paragraph longer than `size` is cut at sentences, and a sentence longer at words.
+fn aiChunks(text: string, size: number, overlap: number): AiChunk[]
+  let most = Math.max(1, size) * 4
+  let pieces: AiChunk[] = []
+  // (The text's spans to pack: paragraphs, cut smaller where they are too long.)
+  let spans: number[][] = []
+  let at = 0
+  for para in text.split("\n\n")
+    let from = at
+    at += para.length + 2
+    if para.trim() == "" continue
+    if para.length <= most
+      spans.push([from, from + para.length])
+      continue
+    let start = from
+    let cut = from
+    for sentence in para.split(". ")
+      let end = cut + sentence.length + 2
+      if end - start > most && cut > start
+        spans.push([start, cut])
+        start = cut
+      // (A sentence longer than a piece, by words.)
+      while end - start > most
+        let room = text.slice(start, start + most).lastIndexOf(" ")
+        let stop = room > 0 ? start + room + 1 : start + most
+        spans.push([start, stop])
+        start = stop
+      cut = Math.min(end, from + para.length)
+    if start < from + para.length
+      spans.push([start, from + para.length])
+  let i = 0
+  while i < spans.length
+    let from = spans[i][0]
+    let to = spans[i][1]
+    i += 1
+    while i < spans.length && spans[i][1] - from <= most
+      to = spans[i][1]
+      i += 1
+    pieces.push({text: text.slice(from, to).trim(), from, to, heading: "", tokens: aiTokensAbout(text.slice(from, to))})
+  if overlap <= 0 return pieces
+  let out: AiChunk[] = []
+  for p, n in pieces
+    if n == 0
+      out.push(p)
+      continue
+    let before = pieces[n - 1].text
+    let carry = before.slice(Math.max(0, before.length - overlap * 4))
+    let word = carry.indexOf(" ")
+    let kept = word >= 0 ? carry.slice(word + 1) : carry
+    out.push({...p, text: `${kept} ${p.text}`, tokens: aiTokensAbout(`${kept} ${p.text}`)})
+  return out
+
+// A Markdown text in pieces by its headings (read with the syntax battery): a heading begins a
+// piece, the blocks under it are packed to about `size` tokens, and each piece begins with the
+// headings it is under, so that it is understood without the rest.
+fn aiChunksMarkdown(text: string, size: number): AiChunk[]
+  let doc = syntax.parse(text, "markdown")?
+  let blocks: json[] = doc.children ?? []
+  let most = Math.max(1, size) * 4
+  let path: string[] = []
+  let out: AiChunk[] = []
+  let from = -1
+  let to = -1
+  let under = ""
+  for b in blocks
+    let bFrom = aiNum(b.from)
+    let bTo = aiNum(b.to)
+    let heading = b.kind == "heading"
+    if from >= 0 && (heading || bTo - from > most)
+      out.push(aiMarkdownChunk(text, from, to, under))
+      from = -1
+    if heading
+      let level = aiNum(b.level)
+      while path.length >= level
+        path.pop()
+      while path.length < level - 1
+        path.push("")
+      path.push(text.slice(bFrom, bTo).trim().split("#").join("").trim())
+      under = path.filter(h => h != "").join(" > ")
+    if from < 0
+      from = bFrom
+    to = bTo
+  if from >= 0
+    out.push(aiMarkdownChunk(text, from, to, under))
+  return out
+
+fn aiMarkdownChunk(text: string, from: number, to: number, under: string): AiChunk
+  let body = text.slice(from, to).trim()
+  // (The headings above it, unless it begins with the last of them.)
+  let lead = under == "" || body.startsWith("#") && under.split(" > ").length <= 1 ? "" : `${under}\n\n`
+  return {text: `${lead}${body}`, from, to, heading: under, tokens: aiTokensAbout(`${lead}${body}`)}
+
+// ---- A vector store in the program's own database
+
+// One vector of a store: `doc` the program's own id for what it is of, `text` what was embedded,
+// `meta` anything to give back with it, `vec` the vector itself, of length 1, as 32-bit floats.
+model AiVector
+  id: string key
+  store: string
+  doc: string
+  text: string
+  meta: json
+  vec: bytes
+  dims: number
+  at: time = now
+  index store
+
+shape AiDoc
+  id: string
+  text: string
+  meta: json
+
+shape AiHit
+  id: string
+  text: string
+  // The cosine of the two vectors: 1 the same way, 0 unrelated.
+  score: number
+  meta: json
+
+// A vector of length 1, as 32-bit floats end to end (little-endian).
+fn aiVectorBytes(v: number[]): bytes
+  let size = Math.sqrt(v.reduce((s, x) => s + x * x, 0))
+  let b = bytes.new(v.length * 4)
+  for x, i in v
+    b.write(i * 4, "f32", size == 0 ? 0 : x / size)
+  return b
+
+fn aiVectorOf(b: bytes): number[]
+  let out: number[] = []
+  let i = 0
+  while i * 4 < b.length
+    out.push(b.read(i * 4, "f32"))
+    i += 1
+  return out
+
+// Keep (or replace) the vector of `doc` in `store`.
+fn aiVectorPut(store: string, doc: string, text: string, vec: number[], meta: json)
+  AiVector.put({id: `${store}:${doc}`, store, doc, text, meta, vec: aiVectorBytes(vec), dims: vec.length, at: now()})?
+
+fn aiVectorDel(store: string, doc: string)
+  AiVector.del({id: `${store}:${doc}`})?
+
+// The `k` vectors of `store` nearest `query`, nearest first: every one is read and compared
+// (exact; see the top of this file for how far that goes).
+fn aiVectorTop(store: string, query: number[], k: number): AiHit[]
+  let rows = AiVector.find({store})?
+  let q = aiVectorBytes(query)
+  let hits: AiHit[] = []
+  for r in rows
+    if r.dims != query.length continue
+    let dot = q.dot(r.vec)
+    // (Only the best `k` are kept as it goes: the list stays short however many there are.)
+    if hits.length < k || dot > hits[hits.length - 1].score
+      hits.push({id: r.doc, text: r.text, score: dot, meta: r.meta})
+      hits.sort((a, b) => b.score - a.score)
+      if hits.length > k
+        hits.pop()
+  return hits
+
+// Texts embedded (aiEmbed, as documents, 64 at a time) and kept in `store`.
+fn aiIndex(store: string, docs: AiDoc[]): number
+  let i = 0
+  while i < docs.length
+    let part = docs.slice(i, i + 64)
+    let vecs = aiEmbed(part.map(d => d.text), "document")?
+    for d, j in part
+      aiVectorPut(store, d.id, d.text, vecs[j] ?? [], d.meta)?
+    i += 64
+  return docs.length
+
+// The `k` texts of `store` nearest what `query` means.
+fn aiSearch(store: string, query: string, k: number): AiHit[]
+  let q = aiEmbed([query], "query")?
+  return aiVectorTop(store, q[0] ?? [], k)?
+
+// The hits as words for a model to answer from: each with its id, to cite.
+fn aiContext(hits: AiHit[]): string = hits.map(h => `<doc id="${h.id}">\n${h.text}\n</doc>`).join("\n")
+
+// ---- Pinecone (an index's own address: PINECONE_HOST; API version 2025-04)
+
+fn aiPineconeCall(path: string, body: json): json
+  let host = env("PINECONE_HOST")
+  if host == "" fail("Set PINECONE_HOST: the index's address, from Pinecone's console (https://<index>-<project>.svc.<region>.pinecone.io).", {kind: "invalid"})?
+  let a = net.send("POST", `${host}${path}`, {headers: {"api-key": aiKey("pinecone"), "x-pinecone-api-version": "2025-04"}, body, timeout: 60000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("Pinecone did not answer.", {kind: "offline"})?
+  if !a.ok aiRefused(a)?
+  return a.json
+
+fn aiPineconeUpsert(namespace: string, docs: AiDoc[], vecs: number[][]): number
+  let vectors = docs.map((d, i) => ({id: d.id, values: vecs[i] ?? [], metadata: {...(d.meta ?? {}), text: d.text}}))
+  let j = aiPineconeCall("/vectors/upsert", {vectors, namespace})?
+  return aiNum(j?.upsertedCount)
+
+// The `k` nearest, with what was kept of each; `filter` Pinecone's own ({genre: {"$eq": "x"}}), or none.
+fn aiPineconeQuery(namespace: string, vec: number[], k: number, filter: json): AiHit[]
+  let j = aiPineconeCall("/query", aiClean({vector: vec, topK: k, includeMetadata: true, namespace, filter}))?
+  let ms: json[] = j?.matches ?? []
+  return ms.map(m => ({id: aiText(m.id), text: aiText(m.metadata?.text), score: aiNum(m.score), meta: m.metadata ?? {}}))
+
+fn aiPineconeDelete(namespace: string, ids: string[])
+  aiPineconeCall("/vectors/delete", {ids, namespace})?
+
+// ---- Qdrant (QDRANT_URL; Qdrant Cloud's key, or none for one of your own)
+
+fn aiQdrantCall(method: string, path: string, body: json): json
+  let base = env("QDRANT_URL")
+  if base == "" fail("Set QDRANT_URL: the address of Qdrant (http://localhost:6333, or the cluster's at Qdrant Cloud).", {kind: "invalid"})?
+  let key = aiKey("qdrant")
+  // (A PUT of the same points is the same points: it may be sent again.)
+  let a = net.send(method, `${base}${path}`, {headers: key == "" ? {} : {"api-key": key}, body, timeout: 60000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("Qdrant did not answer.", {kind: "offline"})?
+  if !a.ok
+    let words = aiText(a.json?.status?.error)
+    fail(`Qdrant refused: ${words == "" ? `${a.status}` : words}`, {kind: aiKind(a.status), data: {status: a.status}})?
+  return a.json?.result
+
+// A point's id at Qdrant is a number or a UUID: one made from the program's id (its hash), the
+// id itself kept in the point's payload.
+fn aiQdrantId(id: string): string
+  let h = crypto.hash(id)?
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
+
+fn aiQdrantMake(collection: string, dims: number)
+  aiQdrantCall("PUT", `/collections/${collection}`, {vectors: {size: dims, distance: "Cosine"}})?
+
+fn aiQdrantUpsert(collection: string, docs: AiDoc[], vecs: number[][]): number
+  let points: json[] = []
+  for d, i in docs
+    points.push({id: aiQdrantId(d.id)?, vector: vecs[i] ?? [], payload: {...(d.meta ?? {}), id: d.id, text: d.text}})
+  aiQdrantCall("PUT", `/collections/${collection}/points?wait=true`, {points})?
+  return points.length
+
+// The `k` nearest; `filter` Qdrant's own ({must: [{key: "genre", match: {value: "x"}}]}), or none.
+fn aiQdrantSearch(collection: string, vec: number[], k: number, filter: json): AiHit[]
+  let found = aiQdrantCall("POST", `/collections/${collection}/points/search`, aiClean({vector: vec, limit: k, with_payload: true, filter}))?
+  let ps: json[] = found ?? []
+  return ps.map(p => ({id: aiText(p.payload?.id), text: aiText(p.payload?.text), score: aiNum(p.score), meta: p.payload ?? {}}))
+
+fn aiQdrantDelete(collection: string, ids: string[])
+  let points: string[] = []
+  for id in ids
+    points.push(aiQdrantId(id)?)
+  aiQdrantCall("POST", `/collections/${collection}/points/delete?wait=true`, {points})?
+
+// ---- Reranking
+
+shape AiRanked
+  // Which of the texts given (from 0).
+  index: number
+  score: number
+
+// The texts in order of how well each answers `query`, the best `top`: Cohere's reranker or
+// Voyage's (AI_RERANK; models as of 2026: rerank-v3.5, rerank-2.5).
+fn aiRerank(query: string, texts: string[], top: number): AiRanked[]
+  if texts.length == 0 return []
+  let who = aiOr(env("AI_RERANK"), "cohere")
+  let voyage = who == "voyage"
+  let model = aiOr(env("AI_RERANK_MODEL"), voyage ? "rerank-2.5" : "rerank-v3.5")
+  let url = voyage ? `${aiBase("voyage")}/v1/rerank` : `${aiBase("cohere")}/v2/rerank`
+  let body = voyage ? {model, query, documents: texts, top_k: top} : {model, query, documents: texts, top_n: top}
+  let a = aiSend("POST", url, {authorization: `Bearer ${aiKey(who)}`}, body, 60000)?
+  if !a.ok aiRefused(a)?
+  let rows: json[] = voyage ? a.json?.data ?? [] : a.json?.results ?? []
+  return rows.map(r => ({index: aiNum(r.index), score: aiNum(r.relevance_score)}))

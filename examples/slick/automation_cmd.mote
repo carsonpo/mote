@@ -1,0 +1,568 @@
+// Slick: slash commands of the workspace's own, and Rook.
+//
+// A command is a Command row (models.mote): a name, a hint (what it takes,
+// shown beside its name), a description, and either the words it answers
+// with ({args} and {user} filled in) or, for kind "url", an ADDRESS: such a
+// command POSTs what was typed to it (signed as an event subscription's
+// body is, automation_out.mote) and says the answer in the conversation, as
+// an app. Admins write the rows themselves (the model's rules); the hooks
+// here check every write, whoever makes it, and keep the address where only
+// admins read it (CommandAddress). extras_slash.mote lists and runs them
+// all (`wsCommands`, `slashAsk`).
+//
+// (Nothing that runs on the back end, a `server fn`, a fn
+// one uses or a hook's body, can name the model `Command`, because the kit
+// has a component of that name: H090. So the hooks here are given the row
+// and never ask the model; `cmdCall` finds a command by its CommandAddress;
+// and two statements are still SQL on the model's table: `cmdNames`, which
+// only reads, and the demo's own command in automation_flow.mote.)
+//
+// Rook is the workspace's own helper (made by `rookOf`, extras_later.mote).
+// Here it learns to: say what it can do (`/rook`, or any message written to
+// it), welcome whoever joins with first steps (when the workspace has that
+// switched on), send a daily digest of who named you (at an hour of one's
+// choosing, in one's own time zone, by the back end's clock), and announce
+// joins and leaves in a channel the workspace picks.
+
+// ================================================================ commands: the back end
+
+fn cmdReserved(): string[] = ["remind", "status", "away", "invite", "topic", "leave", "mute", "me", "shrug", "poll", "collapse", "expand", "rook"]
+
+// A command's name as it is kept: lower case, no "/", and not one of Slick's own.
+fn cmdName(said: string): string
+  let name = said.trim().toLowerCase()
+  if name.startsWith("/") name = name.slice(1)
+  if !re.test(name, r"^[a-z][a-z0-9_-]{0,31}$") fail("a command's name is a letter, then letters, digits, - or _ (32 at most)")?
+  if cmdReserved().includes(name) fail(`/${name} is one of Slick's own commands`)?
+  return name
+
+// The names of a workspace's commands. (Read from the model's own table, as said above.)
+fn cmdNames(ws: string): string[]
+  let rows: {name: string}[] = sql.run(sql.open("app")?, "select name from Command where workspace = ? order by name", [ws])?
+  return rows.map(r => r.name)
+
+// A workspace's commands, for its export. (As `cmdNames`.)
+shape CmdKept
+  name: string
+  hint: string
+  about: string
+  kind: string
+  reply: string
+  by: string
+
+fn cmdRowsOf(ws: string): CmdKept[]
+  let rows: CmdKept[] = sql.run(sql.open("app")?, "select name, hint, about, kind, reply, \"by\" from Command where workspace = ? order by name", [ws])?
+  return rows
+
+// A name a workflow already starts by is not a command's too.
+fn cmdNotFlow(ws: string, name: string): number
+  for w in Workflow.find({workspace: ws})?
+    if flowRead(w.fields).trigger.kind == "slash" && flowRead(w.fields).trigger.command == name fail(`/${name} already starts the workflow “${w.name}”`)?
+  return 1
+
+// Where a command of kind "url" asks: the address given with this write, or
+// (none given) the one it has, under its name as it is now.
+fn cmdAddressKeep(ws: string, was: string, name: string, said: string): number
+  let old = CommandAddress.one({workspace: ws, name: was})?
+  let url = said.trim()
+  if url == ""
+    if old == none fail("give the address the command asks")?
+    if old && was != name CommandAddress.set(old.id, {name})?
+    return 0
+  if url.length > 500 fail("that address is too long")?
+  let why = outSafe(url)
+  if why != "" fail(why)?
+  if old
+    CommandAddress.set(old.id, {name, url})?
+  else
+    CommandAddress.add({workspace: ws, name, url, secret: crypto.random(24)})?
+  return 1
+
+server before Command.add(c)
+  c.name = cmdName(c.name)?
+  c.hint = c.hint.trim()
+  c.about = c.about.trim()
+  let names = cmdNames(c.workspace)?
+  if names.includes(c.name) fail(`there is already a command /${c.name}`)?
+  if names.length >= 100 fail("a hundred commands a workspace is the most")?
+  cmdNotFlow(c.workspace, c.name)?
+  if c.kind == "url"
+    c.reply = ""
+    cmdAddressKeep(c.workspace, c.name, c.name, c.address)?
+  else
+    c.kind = "reply"
+    c.reply = c.reply.trim()
+    if c.reply == "" fail("say what the command answers with")?
+  c.address = ""
+  audit(c.workspace, c.by, "command.create", c.name, {kind: c.kind})?
+
+server before Command.change(was, to)
+  if to.name != was.name
+    to.name = cmdName(to.name)?
+    if (cmdNames(was.workspace)?).includes(to.name) fail(`there is already a command /${to.name}`)?
+    cmdNotFlow(was.workspace, to.name)?
+  to.hint = to.hint.trim()
+  to.about = to.about.trim()
+  if to.kind == "url"
+    to.reply = ""
+    cmdAddressKeep(was.workspace, was.name, to.name, to.address)?
+  else
+    to.reply = to.reply.trim()
+    if to.reply == "" fail("say what the command answers with")?
+    CommandAddress.del({workspace: was.workspace, name: was.name})?
+  to.address = ""
+  let uid = callerId()?
+  audit(was.workspace, uid == "" ? was.by : uid, "command.change", to.name, {kind: to.kind})?
+
+server before Command.remove(was)
+  CommandAddress.del({workspace: was.workspace, name: was.name})?
+  let uid = callerId()?
+  // (A workspace that goes takes its commands along: nobody's act, no line.)
+  if uid != "" && (Workspace.has({id: was.workspace})?) audit(was.workspace, uid, "command.remove", was.name, {})?
+
+// The secret a command's bodies are signed with: told once, to an admin.
+server fn cmdSecret(ws: string, name: string): string requires signedIn
+  adminRoleOf(ws)?
+  let told = ""
+  atomic
+    let a = CommandAddress.one({workspace: ws, name})?
+    if a && a.shown != true
+      CommandAddress.set(a.id, {shown: true})?
+      told = a.secret ?? ""
+  return told
+
+fn cmdUrlOf(ws: string, name: string): CommandAddress
+  let x = CommandAddress.one({workspace: ws, name})?
+  if x return x
+  fail(`there is no command /${name}`)?
+
+// What the command's address says, as words to post. (Asked as an outgoing
+// webhook is: `outPost`, which refuses the back end's own network at every step.)
+fn cmdFetch(name: string, x: CommandAddress, at: number, body: string): string
+  let got = outPost(x.url, {"content-type": "application/json", "user-agent": "Slick-Hooks/1", "x-slick-event": "command", "x-slick-signature": outSigned(x.secret ?? "", at, body)?}, body, 6000) else err => ({status: err.includes("not a public address") ? -1 : 0, text: ""})
+  if got.status == -1 fail(`/${name} cannot be reached: it leads to an address on the back end's own machine or network`)?
+  if got.status == 0 fail(`/${name} did not answer`)?
+  if got.status < 200 || got.status > 299 fail(`/${name} answered ${got.status}`)?
+  let j = autoParse(got.text) else none
+  let text = (j != none && autoIsText(j.text) ? `${j.text}` : (j == none ? got.text : "")).trim()
+  if text == "" fail(`/${name} answered with nothing to say`)?
+  return text
+
+// Runs a command that asks an address: what was typed is POSTed there, and
+// what comes back is said in the conversation as the command's own words.
+server fn cmdCall(ws: string, name: string, args: string, channel: string, thread: string): string requires signedIn
+  let uid = callerId()?
+  let c = autoChannel(channel)?
+  let m = autoMember(ws, uid)?
+  if c.workspace != ws || c.archived || !(ChannelMember.has({channel, user: uid, active: true})?) fail("you cannot run a command in that conversation")?
+  if c.posting == "admins" && !isAdmin(m) fail("only admins post in this channel")?
+  if args.length > 4000 fail("that is too much to send")?
+  let x = cmdUrlOf(ws, name)?
+  let why = outSafe(x.url)
+  if why != "" fail(`/${name} cannot be reached: ${why}`)?
+  let w = Workspace.get(ws)?
+  let at = now()
+  let body = JSON.stringify({type: "command", command: `/${name}`, args, at, user: outUserOf(ws, uid)?, channel: {id: c.id, name: c.kind == "channel" ? c.name : "", kind: c.kind}, workspace: {id: ws, slug: w?.slug ?? "", name: w?.name ?? ""}})
+  let text = cmdFetch(name, x, at, body)?
+  if thread != "" && !(Message.has({id: thread, channel})?) fail("that thread is not in this conversation")?
+  let said = Message.add({workspace: ws, channel, who: rookOf(ws)?, text: hookLinks(text).slice(0, 8000), kind: "bot", as: `/${name}`, data: {command: name, by: uid}, parent: thread == "" ? none : thread, inChannel: thread == "", sys: true})?
+  return said.id
+
+// ================================================================ commands: the page
+
+// (The commands themselves are extras_slash.mote's `wsCommands`: the model, kept current.)
+live cmdAddresses: CommandAddress[] = CommandAddress.find({workspace: wsId}) else []
+fn cmdUrlFor(c: Command): string = cmdAddresses.find(a => a.name == c.name)?.url ?? ""
+
+state cmdAsk = false
+state cmdWas = ""
+state cmdNameIn = ""
+state cmdHintIn = ""
+state cmdAboutIn = ""
+state cmdKindIn = "reply"
+state cmdReplyIn = ""
+state cmdUrlIn = ""
+state cmdWhy = ""
+state cmdShown = ""
+state cmdShownFor = ""
+state cmdGone = ""
+
+action cmdNew
+  cmdWas = ""
+  cmdNameIn = ""
+  cmdHintIn = ""
+  cmdAboutIn = ""
+  cmdKindIn = "reply"
+  cmdReplyIn = ""
+  cmdUrlIn = ""
+  cmdWhy = ""
+  cmdAsk = true
+
+action cmdOpen(c: Command)
+  cmdWas = c.name
+  cmdNameIn = c.name
+  cmdHintIn = c.hint
+  cmdAboutIn = c.about
+  cmdKindIn = c.kind
+  cmdReplyIn = c.reply
+  cmdUrlIn = cmdUrlFor(c)
+  cmdWhy = ""
+  cmdAsk = true
+
+action cmdKeep
+  cmdWhy = ""
+  if cmdNameIn.trim() == ""
+    cmdWhy = "Give the command a name: it is what people type after the /."
+    return
+  let url = cmdKindIn == "url"
+  let had = cmdWas == "" ? none : wsCommands.find(c => c.name == cmdWas)
+  let name = ""
+  if had
+    name = Command.set(had.id, {name: cmdNameIn, hint: cmdHintIn, about: cmdAboutIn, kind: cmdKindIn, reply: url ? "" : cmdReplyIn, address: url ? cmdUrlIn : ""})?.name
+  else
+    name = Command.add({workspace: wsId, name: cmdNameIn, hint: cmdHintIn, about: cmdAboutIn, kind: cmdKindIn, reply: url ? "" : cmdReplyIn, address: url ? cmdUrlIn : ""})?.name
+  // (A command given an address for the first time: its secret, this once.)
+  let secret = ""
+  if url secret = cmdSecret(wsId, name)?
+  cmdAsk = false
+  if secret != ""
+    cmdShown = secret
+    cmdShownFor = name
+  else
+    toast("Saved", `/${name} is ready in every conversation.`)
+
+action cmdDrop
+  let name = cmdGone
+  cmdGone = ""
+  Command.del({workspace: wsId, name})?
+  toast("Command removed", `/${name}`)
+
+watch failure(cmdDrop)
+  let f = failure(cmdDrop)
+  if f toast("Could not remove it", f, "error")
+
+component AutoCommands
+  column gap=16 id="auto-commands"
+    AutoHead title="Slash commands" note="Commands of this workspace's own, beside Slick's (/remind, /poll, /status …). One answers with words you write, or asks an address of yours and says what comes back."
+      Button press=cmdNew id="cmd-new"
+        icon "plus" size=15
+        text "New command"
+    if wsCommands.length == 0
+      AutoEmpty mark="square-slash" title="No commands of your own yet" note="Try one that answers with the office's address, the wifi's name, or the link everyone keeps asking for."
+        Button variant="outline" press=cmdNew
+          text "Make a command"
+    for c in wsCommands key=c.name
+      row gap=12 align-items=center padding="12px 14px" border="1px solid" border-color=line border-radius=14 flex-wrap=wrap class="cmd-card" data-name=c.name data-kind=c.kind
+        column gap=3 min-width=0 flex=1 flex-basis=240
+          row gap=8 align-items=baseline flex-wrap=wrap
+            text `/${c.name}` font-weight=700 font-size=15 font-family="ui-monospace, 'SF Mono', Menlo, monospace" class="cmd-name"
+            text c.hint font-size=13 color=dim font-family="ui-monospace, 'SF Mono', Menlo, monospace" class="cmd-hint"
+            Badge variant="outline" font-size=10
+              text (c.kind == "url" ? "asks an address" : "answers with words")
+          if c.about != ""
+            text c.about font-size=13 color=dim
+          text (c.kind == "url" ? `→ ${subHost(cmdUrlFor(c))}` : c.reply) font-size=13 overflow=hidden text-overflow=ellipsis white-space=nowrap max-width=560 class="cmd-does"
+        row gap=6 flex-shrink=0
+          Button size="sm" variant="outline" press=cmdOpen(c) class="cmd-edit"
+            icon "pencil" size=14
+            text "Edit"
+          Button size="sm" variant="ghost" press={cmdGone = c.name} class="cmd-remove"
+            icon "trash-2" size=14
+            text "Remove"
+  Dialog open=cmdAsk title=(cmdWas == "" ? "New command" : `Edit /${cmdWas}`) width=520
+    column gap=12 id="cmd-form"
+      row gap=12
+        column gap=6 flex=1 min-width=0
+          Label "Name" for="cmd-name-in"
+          Input value=cmdNameIn placeholder="wifi" id="cmd-name-in"
+        column gap=6 flex=1 min-width=0
+          Label "Hint (what it takes)" for="cmd-hint-in"
+          Input value=cmdHintIn placeholder="[which office]" id="cmd-hint-in"
+      column gap=6
+        Label "Description" for="cmd-about-in"
+        Input value=cmdAboutIn placeholder="The guest wifi, by office" id="cmd-about-in"
+      column gap=6
+        Label "What it does"
+        row gap=6 role=radiogroup aria-label="What it does" id="cmd-kind"
+          for k in [["reply", "Answers with words"], ["url", "Asks an address"]] key=k[0]
+            button k[1] type=button role=radio aria-checked=(cmdKindIn == k[0] ? "true" : "false") press={cmdKindIn = k[0]} height=32 padding="0 12px" border="1px solid" border-radius=9 font-size=13 font-weight=600 cursor=pointer border-color=(cmdKindIn == k[0] ? "accent" : "line") background=(cmdKindIn == k[0] ? "color-mix(in srgb, var(--accent) 12%, transparent)" : "transparent") color=(cmdKindIn == k[0] ? "accent" : "fg") class="cmd-kind" data-kind=k[0]
+      if cmdKindIn == "reply"
+        column gap=6
+          Label "The answer" for="cmd-reply-in"
+          Textarea value=cmdReplyIn rows=3 placeholder="Guest wifi {args}: Tidewater-Guest, password “low sun”. Asked by {user}." id="cmd-reply-in"
+          text "{args} is what was typed after the command, {user} whoever ran it. It is posted as their message." font-size=12 color=dim
+      else
+        column gap=6
+          Label "The address" for="cmd-url-in"
+          Input value=cmdUrlIn type="url" placeholder="https://example.com/commands/ticket" id="cmd-url-in"
+          text "It is POSTed {command, args, user, channel}, signed like an event subscription; answer {\"text\": \"…\"} within six seconds, and that is posted as the command's own words." font-size=12 color=dim line-height=1.4
+      text (cmdWhy != "" ? cmdWhy : (failure(cmdKeep) ?? "")) color=danger font-size=13 min-height=18 id="cmd-why"
+      row gap=8 justify-content=flex-end
+        Button "Cancel" variant="outline" press={cmdAsk = false}
+        Button "Save command" press=cmdKeep disabled=pending(cmdKeep) id="cmd-save"
+  Dialog open=(cmdShown != "") title=`The secret of /${cmdShownFor}` description="Copy it now: it is shown this once. Your address uses it to check that a request came from here (x-slick-signature)." width=520
+    column gap=12 id="cmd-shown"
+      AutoCopy value=cmdShown label="The command's signing secret"
+      row justify-content=flex-end
+        Button "I have copied it" press={cmdShown = ""} id="cmd-shown-done"
+  AlertDialog open=(cmdGone != "")
+    AlertDialogContent size="sm"
+      AlertDialogHeader
+        AlertDialogTitle `Remove /${cmdGone}?`
+        AlertDialogDescription "Nobody can run it after that. What it already said stays."
+      AlertDialogFooter
+        AlertDialogCancel "Keep it" press={cmdGone = ""}
+        AlertDialogAction "Remove" variant="destructive" press=cmdDrop id="cmd-remove-yes"
+
+// ================================================================ Rook: the back end
+
+fn rookHelpText(): string = "Hello, I am **Rook**, this workspace's own helper. What I can do for you:\n- **Reminders.** `/remind me call Kofi in 20 minutes`, or “Remind me about this…” in any message's menu. I write to you here when it is time.\n- **Messages sent later.** The clock beside Send. One that cannot be sent comes back to you through me.\n- **A daily digest.** Who named you while you were away, once a day. Write `digest at 9` to me (or `digest off`, or just `digest` to have one now).\n- **Forms.** Workflows turn a few answers into a message: a stand-up, a request, an incident report. They are under **Apps and automation**, in the workspace's menu.\n- **Commands.** Type `/` in any conversation to see them all, the workspace's own included.\n- **Calls.** The headphones at the top of a conversation.\nWrite `help` to me any time."
+
+// (No notification: these are answers in a conversation the person is in.)
+fn rookWrite(ws: string, user: string, text: string): string
+  let ch = rookDm(ws, user)?
+  Message.add({workspace: ws, channel: ch, who: `${ws}:rook`, text, sys: true})?
+  return ch
+
+// Rook writes to one person and tells them so; the notification is given
+// its own plain words (a message's marks are not drawn there).
+fn rookTell(ws: string, user: string, title: string, plain: string, text: string): number
+  let ch = rookWrite(ws, user, text)?
+  return tellFromRook(ws, user, title, plain, ch)?
+
+// `/rook`: the help, in one's conversation with Rook (whose id is given back).
+server fn rookAsk(ws: string): string requires signedIn
+  let uid = callerId()?
+  if memberIn(ws, uid)? == none fail("you are not in that workspace")?
+  return rookWrite(ws, uid, rookHelpText())?
+
+// The digest's hour is a Digest row (models.mote), a person's own to make,
+// change and remove: 0 to 23 in their own time zone (Profile.zone, else the
+// workspace's, else UTC).
+// Who named this person in what they have not read, a conversation each.
+fn rookDigest(ws: string, user: string, always: bool): number
+  let lines: string[] = []
+  let total = 0
+  let seen: string[] = []
+  for x in Mention.find({workspace: ws, user, at: after(now() - 7 * 86400000)}, {order: "at desc", limit: 300})?
+    if seen.includes(x.channel) continue
+    seen.push(x.channel)
+    let c = Channel.get(x.channel)?
+    let cm = ChannelMember.one({channel: x.channel, user, active: true})?
+    if c == none || cm == none || c.archived continue
+    let p = Place.one({channel: x.channel, user})?
+    if p && p.muted continue
+    let since = p?.seen ?? cm.at
+    let fresh = Mention.find({workspace: ws, user, channel: x.channel, at: after(since)}, {order: "at desc", limit: 50})?
+    if fresh.length == 0 continue
+    total += fresh.length
+    let said: string[] = []
+    for f in fresh.slice(0, 2)
+      let m = Message.get(f.message)?
+      if m && !m.deleted said.push(`${callName(ws, f.who)?}: “${clip(m.text.split("\n").join(" "))}”`)
+    lines.push(`- **${c.kind == "channel" ? `#${c.name}` : "A direct message"}** (${fresh.length}): ${said.join(" · ")}`)
+  if total == 0
+    if always rookTell(ws, user, "Your digest", "Nobody has named you in anything you have not read.", "☀️ **Your digest.** Nobody has named you in anything you have not read. A quiet day.")?
+    return 0
+  rookTell(ws, user, "Your digest", `You were named ${total == 1 ? "once" : `${total} times`} in what you have not read yet.`, `☀️ **Your digest.** You were named ${total == 1 ? "once" : `${total} times`} in what you have not read yet:\n${lines.join("\n")}`)?
+  return total
+
+server fn rookDigestNow(ws: string): string requires signedIn
+  let uid = callerId()?
+  if memberIn(ws, uid)? == none fail("you are not in that workspace")?
+  rookDigest(ws, uid, true)?
+  return rookDm(ws, uid)?
+
+// Each minute: whoever's hour it is where they are, and who has not had
+// that day's. Each is claimed by one write, so none is sent twice.
+server every 60000
+  let t = now()
+  for d in Digest.find({}, {limit: 100000})?
+    if hourFor(d.workspace, d.user, t)? != d.hour continue
+    if d.last > 0 && dayFor(d.workspace, d.user, d.last)? == dayFor(d.workspace, d.user, t)? continue
+    let claimed = 0
+    atomic
+      claimed = Digest.setAll({id: d.id, last: d.last}, {last: t})?
+    if claimed != 1 continue
+    if memberIn(d.workspace, d.user)? == none
+      Digest.del(d.id)?
+      continue
+    rookDigest(d.workspace, d.user, false) else 0
+
+// ---- What the workspace wants of Rook: Workspace.rookWelcome (off unless
+// an admin switches it on under Automation → Rook; a new workspace starts as
+// whoever runs the back end set SLICK_WELCOME, which is off when unsaid,
+// so that a workspace nobody configured gets no conversation it did not
+// expect) and Workspace.rookNotices (a channel's id, or "").
+server before Workspace.add(w)
+  if env("SLICK_WELCOME") == "on" && !w.demo w.rookWelcome = true
+
+server fn rookWant(ws: string, welcome: bool, notices: string): number requires signedIn
+  adminRoleOf(ws)?
+  if notices != ""
+    let c = Channel.get(notices)?
+    if c == none || c.workspace != ws || c.kind != "channel" || c.archived fail("pick a channel of this workspace")?
+  Workspace.set(ws, {rookWelcome: welcome, rookNotices: notices})?
+  audit(ws, callerId()?, "rook.settings", ws, {welcome, notices})?
+  return 1
+
+// ---- A welcome for whoever joins (not for whoever makes the workspace:
+// they are shown around by the page; not in a demo, which is lived in already).
+fn rookWelcome(ws: string, user: string): number
+  let w = Workspace.get(ws)?
+  let p = Profile.one({workspace: ws, user})?
+  if w == none || p == none return 0
+  let general = Channel.one({workspace: ws, general: true})?
+  rookTell(ws, user, `Welcome to ${w.name}`, "Rook, the workspace's helper, wrote you a few first steps.", `👋 Welcome to **${w.name}**, ${firstName(p.name)}. I am Rook, the workspace's own helper. A few first steps:\n1. **Say hello** in #${general?.name ?? "general"}: everyone is there.\n2. **Fill in your profile**: a picture, what you do, your time zone. Press your own face, bottom left.\n3. **Browse the channels** (the + beside Channels) and join what concerns you.\n4. **⌘K** jumps to any conversation or person.\n5. Write \`help\` to me here to see what else I do: reminders, a daily digest, forms.`)?
+  return 1
+
+server after Member.add(m)
+  if m.bot || m.user.includes(":") || m.role == "owner" return
+  let w = Workspace.get(m.workspace)?
+  if w == none || w.demo || w.archived || !w.rookWelcome return
+  detach rookWelcome(m.workspace, m.user)
+
+// ---- Joins and leaves, said in the channel the workspace picked.
+fn rookNotice(cm: ChannelMember, joined: bool): number
+  let to = (Workspace.get(cm.workspace)?)?.rookNotices ?? ""
+  if to == "" || to == cm.channel && !joined return 0
+  let c = Channel.get(cm.channel)?
+  let dest = Channel.get(to)?
+  if c == none || dest == none || dest.archived || c.kind != "channel" || c.private return 0
+  let name = callName(cm.workspace, cm.user)?
+  let text = c.general ? (joined ? `**${name}** joined the workspace.` : `**${name}** left the workspace.`) : (joined ? `**${name}** joined #${c.name}.` : `**${name}** left #${c.name}.`)
+  if to == cm.channel && !c.general return 0
+  Message.add({workspace: cm.workspace, channel: to, who: rookOf(cm.workspace)?, text, kind: "bot", data: {notice: joined ? "join" : "leave", channel: cm.channel, user: cm.user}, sys: true})?
+  return 1
+
+server after ChannelMember.add(cm)
+  if cm.quiet || cm.user.includes(":") return
+  rookNotice(cm, true)?
+
+server after ChannelMember.remove(cm)
+  if cm.user.includes(":") || !(Channel.has({id: cm.channel})?) return
+  rookNotice(cm, false)?
+
+// ---- Anything written to Rook is answered.
+fn rookReply(ws: string, user: string, said: string): number
+  let t = said.trim().toLowerCase()
+  let at = re.find(t, r"^digest\s+(?:at\s+)?(\d{1,2})(?::00)?\s*(am|pm)?$")
+  if t == "digest off" || t == "digest stop" || t == "no digest"
+    Digest.del({workspace: ws, user})?
+    rookWrite(ws, user, "Done: no daily digest. Write `digest at 9` if you want it back.")?
+  else if at
+    let h = Number(at.groups[0])
+    if at.groups[1] == "pm" && h < 12 h += 12
+    if at.groups[1] == "am" && h == 12 h = 0
+    if h > 23
+      rookWrite(ws, user, "An hour is 0 to 23: `digest at 9`, `digest at 4pm`.")?
+      return 0
+    let had = Digest.one({workspace: ws, user})?
+    if had
+      Digest.set(had.id, {hour: h})?
+    else
+      Digest.add({workspace: ws, user, hour: h})?
+    let zone = zoneOf(ws, user)?
+    rookWrite(ws, user, `Done: your digest comes at ${h}:00 each day (${zone == "UTC" ? "by UTC: say your time zone in your profile and it follows your own clock" : `in your time zone, ${zone}`}). I send one only when someone has named you.`)?
+  else if t == "digest" || t == "digest now"
+    rookDigest(ws, user, true)?
+  else
+    rookWrite(ws, user, rookHelpText())?
+  return 1
+
+server after Message.add(m)
+  if m.sys || m.who.includes(":") || m.parent != none return
+  let c = Channel.get(m.channel)?
+  if c == none || c.kind != "dm" || !c.people.split(",").includes(`${m.workspace}:rook`) return
+  detach rookReply(m.workspace, m.who, m.text)
+
+// ================================================================ Rook: the page
+
+// (The model's rule gives a person only their own row.)
+live rookDigests: Digest[] = Digest.find({workspace: wsId}) else []
+derive rookMine = rookDigests.at(0)
+
+action rookSlash(args: string, thread: string)
+  let ch = rookAsk(wsId)?
+  go(`/${wsSlug}/c/${ch}`)
+
+watch failure(rookSlash)
+  let f = failure(rookSlash)
+  if f slashFail(slashThread, f)
+
+task rookRegister
+  registerSlash({name: "rook", hint: "", about: "What Rook, the workspace's helper, can do for you", kind: "run", reply: "", run: rookSlash})
+
+action rookHelpOpen
+  let ch = rookAsk(wsId)?
+  go(`/${wsSlug}/c/${ch}`)
+
+action rookDigestPick(hour: number)
+  let had = rookMine
+  if hour < 0
+    if had Digest.del(had.id)?
+  else if had
+    Digest.set(had.id, {hour})?
+  else
+    Digest.add({workspace: wsId, hour})?
+  toast(hour < 0 ? "No daily digest" : "Digest set", hour < 0 ? "" : `Rook writes to you at ${rookHour(hour)}, on days when someone has named you.`)
+
+action rookDigestTry
+  let ch = rookDigestNow(wsId)?
+  go(`/${wsSlug}/c/${ch}`)
+
+action rookSetWelcome(on: bool)
+  rookWant(wsId, on, space?.rookNotices ?? "")?
+
+action rookSetNotices(channel: string)
+  rookWant(wsId, space?.rookWelcome ?? false, channel)?
+  toast(channel == "" ? "Joins and leaves are not announced" : "Saved", channel == "" ? "" : `Rook says who joins and leaves in ${autoChanName(channel)}.`)
+
+watch failure(rookDigestPick)
+  let f = failure(rookDigestPick)
+  if f toast("Could not set the digest", f, "error")
+
+watch failure(rookSetWelcome)
+  let f = failure(rookSetWelcome)
+  if f toast("Could not change that", f, "error")
+
+watch failure(rookSetNotices)
+  let f = failure(rookSetNotices)
+  if f toast("Could not change that", f, "error")
+
+fn rookHour(h: number): string = clockOf(time.of({year: 2026, month: 1, day: 1, hour: h}))
+
+component AutoRook
+  let rook = who(`${wsId}:rook`)
+  column gap=16 id="auto-rook"
+    AutoHead title="Rook" note="The workspace's own helper: an app that reminds, sends what was scheduled, welcomes, and answers when you write to it."
+      Button variant="outline" press=rookHelpOpen disabled=pending(rookHelpOpen) id="rook-help"
+        icon "message-circle" size=15
+        text "Ask Rook what it can do"
+    row gap=14 align-items=center padding=14 border="1px solid" border-color=line border-radius=14
+      view width=44 height=44 border-radius=12 background=brandInk() color=#5ee0c0 display=flex align-items=center justify-content=center flex-shrink=0
+        icon "bot" size=24
+      column gap=2 min-width=0
+        row gap=8 align-items=center
+          text "Rook" font-weight=800 font-size=16
+          Badge "app" variant="secondary" font-size=10
+        text "Type /rook in any conversation, or write to it directly: it answers with what it can do." font-size=13 color=dim
+    SetHead title="For you"
+    SetRow title="A daily digest" note="Once a day, who named you in what you have not read yet, as a message from Rook. Nothing is sent on a day when nobody did."
+      NativeSelect value=`${rookMine?.hour ?? -1}` size="sm" change={rookDigestPick(Number(it))} id="rook-digest-hour"
+        NativeSelectOption "Off" value="-1"
+        for h in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21] key=h
+          NativeSelectOption `At ${rookHour(h)}` value=`${h}`
+      Button size="sm" variant="outline" press=rookDigestTry disabled=pending(rookDigestTry) id="rook-digest-now"
+        text "Send me one now"
+    if rookMine
+      text `${rookMine.last == 0 ? "None sent yet." : `The last one was sent ${ago(rookMine.last, tick)}.`} ${myself.zone == "" ? "The hour is by UTC until your profile says your time zone." : `The hour is in your time zone, ${myself.zone}.`}` font-size=12 color=dim id="rook-digest-last"
+    if amAdmin
+      SetHead title="For the workspace" note="Only admins see these."
+      SetRow title="Welcome new members" note="Whoever joins gets a message from Rook with first steps: where to say hello, their profile, the channels."
+        Switch value=(space?.rookWelcome ?? false) change=rookSetWelcome aria-label="Welcome new members" id="rook-welcome"
+      SetRow title="Announce joins and leaves" note="Rook says in one channel who joined or left a public channel (and the workspace)."
+        NativeSelect value=(space?.rookNotices ?? "") size="sm" change={rookSetNotices(it)} id="rook-notices"
+          NativeSelectOption "Nowhere" value=""
+          for c in channels.filter(c => c.kind == "channel" && !c.archived && !c.private) key=c.id
+            NativeSelectOption `# ${c.name}` value=c.id

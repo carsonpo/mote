@@ -1,0 +1,435 @@
+// The drawing of a page ahead (ahead.mote), in a process of its own. The back end hands it the
+// page and the address asked; it runs the page's script against the stand-in (dom.mote) and
+// hands back what was drawn. A call the page makes, and its open line, go back to the back end
+// to be answered there, as the asker's: nothing of the asker (a cookie) and nothing of the back
+// end (its settings, its secrets, its database) is in this process. A script that never comes
+// back, or throws long after, is this process's trouble alone, and so is whatever a page's
+// script leaves behind: the back end ends it and begins another.
+//
+// To it: {id, url, agent, line, stamp, text?} (draw; `text` when it has not this stamp's),
+// {id, n, status, headers, body} or {id, n, failed} (a call answered), {id, k, heard} (the line said).
+// From it: {id, n, call}, {id, k, open | send | shut}, {id, done: {html, calls} | {fault}, rss}.
+
+host process, require, URL, URLSearchParams, TextEncoder, TextDecoder, Request, Response, Headers, Proxy, AbortController, AbortSignal, FormData, Blob, crypto, performance, Intl, Event, EventTarget, structuredClone, queueMicrotask, atob, btoa, WebAssembly, TransformStream, Buffer, ArrayBuffer, Uint8Array
+
+// (The names a message on the open line ships under: runtime/server/live.mote.)
+short kind t, fnName n, args a, result v
+
+part AHW needs DOM
+  let aheadLimit as ahwl = +(process.env.MOTE_AHEAD_MS || 0) || 300
+  let moduleTag as ahwm = "<script type=module>"
+  let headStart as ahwh = new RegExp(r"<!doctype html>|<html[^>]*>", "gi")
+  let htmlTag as ahwg = new RegExp(r"<html([^>]*)>", "i")
+
+  // A worker's script, compiled: by its text (a page's workers are the same ones each time).
+  let workerScripts as ahwk = new Map()
+
+  fn nothing() as ahwn = none
+
+  // What `new` may be said of, and gives what `make` makes.
+  fn made(make) as ahwc = new Proxy(Object, {construct: (target, given) => make(...given)})
+
+  // `DecompressionStream` and `CompressionStream`, which a page's batteries unpack themselves
+  // with: the whole of what passes is packed or unpacked as it ends.
+  fn packer(unpack) as ahwz = made(kind =>
+    let zlib = require("node:zlib")
+    let parts = []
+    let run = unpack ? (kind == "gzip" ? zlib.gunzipSync : kind == "deflate" ? zlib.inflateSync : zlib.inflateRawSync) : (kind == "gzip" ? zlib.gzipSync : kind == "deflate" ? zlib.deflateSync : zlib.deflateRawSync)
+    return new TransformStream({
+      transform: chunk => nothing(parts.push(chunk))
+      flush: controller => controller.enqueue(new Uint8Array(run(Buffer.concat(parts))))
+    })
+  )
+
+  // `WebAssembly` for a page's script and its workers: a module is compiled once for the process
+  // (by what its bytes are), however many pages are drawn with it. Compiled anew for each page,
+  // a battery's module was never given back, and the back end grew with every page drawn.
+  let wasmModules as ahwb = new Map()
+  fn wasmModule(given) as ahwe
+    if given instanceof WebAssembly.Module
+      return given
+    let bytes = given instanceof ArrayBuffer || !ArrayBuffer.isView(given) ? new Uint8Array(given) : new Uint8Array(given.buffer, given.byteOffset, given.byteLength)
+    let key = bytes.length + ":" + require("node:crypto").createHash("sha256").update(bytes).digest("hex")
+    if !wasmModules.has(key)
+      if wasmModules.size >= 32
+        wasmModules.clear()
+      wasmModules.set(key, new WebAssembly.Module(bytes))
+    return wasmModules.get(key)
+  let wasm as ahwa = {
+    Module: made(bytes => wasmModule(bytes))
+    Instance: WebAssembly.Instance
+    Memory: WebAssembly.Memory
+    Table: WebAssembly.Table
+    Global: WebAssembly.Global
+    CompileError: WebAssembly.CompileError
+    LinkError: WebAssembly.LinkError
+    RuntimeError: WebAssembly.RuntimeError
+    validate: bytes => WebAssembly.validate(bytes)
+    compile: bytes => new Promise(done => done(wasmModule(bytes)))
+    instantiate: (given, imports) => new Promise(done =>
+      let module = wasmModule(given)
+      let instance = new WebAssembly.Instance(module, imports)
+      done(given instanceof WebAssembly.Module ? instance : {module, instance})
+    )
+  }
+
+  fn storage() as ahws
+    let held = new Map()
+    return {
+      getItem: name => held.get(name) ?? none
+      setItem: (name, value) => nothing(held.set(name, String(value)))
+      removeItem: name => nothing(held.delete(name))
+      clear: () => held.clear()
+      key: i => [...held.keys()][i] ?? none
+      get length() => held.size
+    }
+
+  // The page's script against a stand-in, for the address asked: {html, calls} or {fault}.
+  fn draw(text, at, script, asker, answer, openLine) as ahwd
+    let {document, parse, kinds} = DOMK()
+    let url = new URL(asker.url)
+    // The page's own head and body, as a browser has read them before the script runs.
+    let scratch = document.createElement("div")
+    parse(`<i${htmlTag.exec(text)?.[1] ?? ""}></i>`, scratch)
+    for one in scratch.firstChild?.attributes ?? []
+      document.documentElement.setAttribute(one.name, one.value)
+    let bodyAt = text.indexOf("<body>")
+    if bodyAt < 0
+      return {fault: "the page has no <body>"}
+    parse(text.slice(0, bodyAt).replace(headStart, ""), document.head)
+    parse(text.slice(bodyAt + 6, at), document.body)
+    let before = document.body.childNodes.length
+    let told = document.head.querySelector("meta[name=description]")?.getAttribute("content") ?? ""
+    document.baseURI = new URL(document.querySelector("base")?.getAttribute("href") ?? "", url).href
+    let out = 0
+    let calls = []
+    let faults = []
+    let idle = []
+    let timers = new Set()
+    fn settle()
+      if !out && !timers.size
+        for one in idle.splice(0)
+          one()
+    let observer = made(() => ({observe: nothing, unobserve: nothing, disconnect: nothing, takeRecords: () => []}))
+    // A line or a worker that never answers.
+    let silent = made(() => ({readyState: 0, send: nothing, close: nothing, postMessage: nothing, terminate: nothing, addEventListener: nothing, removeEventListener: nothing}))
+    // A call to this back end is answered here, as the asker's; no other address is reached.
+    fn call(input, init)
+      let to = new URL(typeof input == "string" ? input : input.url, document.baseURI)
+      if to.origin != url.origin
+        return new Promise(nothing)
+      // (What went wrong on a page that is being drawn here is said by the back end, once, as
+      // the reason it was not drawn: it is not a fault of anyone's browser.)
+      if to.pathname.endsWith("/rpc/mote.fault")
+        faults.push(String(init?.body ?? "the page said it failed"))
+        return new Promise(nothing)
+      // (Only words are sent from here: a call with a file in it waits for the browser.)
+      if init?.body != none && typeof init.body != "string"
+        return new Promise(nothing)
+      out += 1
+      let asked = {url: to.href, method: init?.method ?? "GET", headers: [...new Headers(init?.headers ?? {})], body: init?.body ?? none}
+      return answer(asked).then(async response =>
+        let kind = response.headers.get("content-type") ?? ""
+        if typeof input == "string" && typeof (init?.body ?? "") == "string" && kind.startsWith("application/json")
+          let body = wait response.clone().text()
+          if body.length <= 400000
+            calls.push([input, init?.body ?? none, response.status, body])
+        return response
+      ).finally(() =>
+        out -= 1
+        // (After what waited for it has gone on.)
+        setTimeout(settle, 0)
+      )
+    // Only what is due at once is run: a page drawn ahead waits for no clock.
+    fn later(run, ms, ...given)
+      if (ms ?? 0) > 0
+        return 0
+      let id = setTimeout(() =>
+        timers.delete(id)
+        try
+          run(...given)
+        catch e
+          faults.push(String(e?.stack ?? e))
+        setTimeout(settle, 0)
+      , 0)
+      timers.add(id)
+      return id
+    fn unlater(id)
+      clearTimeout(id)
+      timers.delete(id)
+    // The open line, where the program has one: a `live` value asked for is read here, once, as
+    // the asker's, and what it gave goes with the page. (A list kept a window at a time is not.)
+    let lives = []
+    let lines = []
+    let wanted = new Map()
+    fn heard(socket, raw)
+      let message = none
+      try
+        message = JSON.parse(raw)
+      catch
+        return
+      if wanted.has(message.id) && (message.kind == "val" || message.kind == "err")
+        let [name, given] = wanted.get(message.id)
+        wanted.delete(message.id)
+        if message.kind == "val"
+          lives.push([0, name, JSON.stringify(given), message.result])
+        out -= 1
+        setTimeout(settle, 0)
+      try
+        socket.onmessage?.({data: raw})
+      catch e
+        faults.push(String(e?.stack ?? e))
+    // A worker of the page's: its script is run here, in a context of its own
+    // with what a worker may name. What the page posts to it is heard there in a turn of its
+    // own, and what it posts back by the page; the page is not at rest while it owes an answer.
+    let blobs = new Map()
+    let address = new Proxy(URL, {get: (target, name) =>
+      if name == "createObjectURL"
+        return blob =>
+          let at = "blob:ahead/" + blobs.size
+          blobs.set(at, blob)
+          return at
+      return name == "revokeObjectURL" ? nothing : target[name]
+    })
+    fn workerScript(at)
+      let blob = blobs.get(String(at))
+      if !blob
+        throw Error("a worker's script is made by the page: " + at)
+      let text = wait blob.text()
+      if !workerScripts.has(text)
+        if workerScripts.size >= 16
+          workerScripts.clear()
+        workerScripts.set(text, new (require("node:vm").Script)(text, {filename: "worker.js"}))
+      return workerScripts.get(text)
+    let workerMade = made(at =>
+      let scope = {performance, URL, Blob, Response, Headers, TextEncoder, TextDecoder, atob, btoa, crypto, Intl, structuredClone, queueMicrotask, WebAssembly: wasm, DecompressionStream: packer(true), CompressionStream: packer(false), AbortController, setTimeout: later, clearTimeout: unlater, setInterval: () => 0, clearInterval: nothing, MOTEAHEAD: 1}
+      scope.self = scope
+      scope.globalThis = scope
+      scope.console = {log: nothing, info: nothing, debug: nothing, warn: nothing, error: (...given) => nothing(faults.push(given.map(one => String(one?.stack ?? one)).join(" ")))}
+      let worker = {onmessage: none, onerror: none, addEventListener: nothing, removeEventListener: nothing}
+      let state = {stopped: false, owed: 0, ready: false, inbox: []}
+      fn give(data)
+        if !state.stopped
+          scope.onmessage?.({data})
+      scope.postMessage = data =>
+        later(() =>
+          if state.owed > 0
+            state.owed -= 1
+            out -= 1
+          if !state.stopped
+            worker.onmessage?.({data})
+        , 0)
+      worker.postMessage = data =>
+        if state.stopped
+          return
+        state.owed += 1
+        out += 1
+        if state.ready
+          later(() => give(data), 0)
+        else
+          state.inbox.push(data)
+      worker.terminate = () =>
+        state.stopped = true
+        out -= state.owed
+        state.owed = 0
+        setTimeout(settle, 0)
+      out += 1
+      workerScript(at).then(script =>
+        script.runInContext(require("node:vm").createContext(scope), {timeout: 2000})
+        state.ready = true
+        for data in state.inbox.splice(0)
+          later(() => give(data), 0)
+      ).catch(e => nothing(faults.push(String(e?.stack ?? e)))).finally(() =>
+        out -= 1
+        setTimeout(settle, 0)
+      )
+      return worker
+    )
+    let lineMade = made(() =>
+      let socket = {readyState: 0, onopen: none, onmessage: none, onclose: none, onerror: none, addEventListener: nothing, removeEventListener: nothing, close: nothing}
+      let under = openLine(raw => heard(socket, raw))
+      lines.push(under)
+      socket.send = raw =>
+        let message = JSON.parse(raw)
+        // (A list kept a window at a time is the browser's to ask for: its places are the screen's.)
+        if message.kind == "sub" && (message.args ?? []).some(one => one && typeof one == "object" && Object.hasOwn(one, "window"))
+          return
+        if message.kind == "sub"
+          wanted.set(message.id, [message.fnName, message.args])
+          out += 1
+        Promise.resolve().then(() => under.send(raw)).catch(e => nothing(faults.push(String(e?.stack ?? e))))
+      later(() =>
+        socket.readyState = 1
+        socket.onopen?.()
+      , 0)
+      return socket
+    )
+    let page = {
+      document
+      ...kinds
+      location: {href: url.href, origin: url.origin, protocol: url.protocol, host: url.host, hostname: url.hostname, port: url.port, pathname: url.pathname, search: url.search, hash: "", assign: nothing, replace: nothing, reload: nothing, toString: () => url.href}
+      history: {state: none, length: 1, scrollRestoration: "auto", pushState: nothing, replaceState: nothing, back: nothing, forward: nothing, go: nothing}
+      navigator: {userAgent: asker.agent, language: "en", languages: ["en"], onLine: true, platform: "", maxTouchPoints: 0, hardwareConcurrency: 1, clipboard: {}, storage: {getDirectory: () => new Promise(nothing), estimate: () => new Promise(nothing), persist: () => new Promise(nothing), persisted: () => new Promise(nothing)}}
+      localStorage: storage()
+      sessionStorage: storage()
+      matchMedia: () => ({matches: false, addEventListener: nothing, removeEventListener: nothing, addListener: nothing, removeListener: nothing})
+      requestAnimationFrame: () => 0
+      cancelAnimationFrame: nothing
+      requestIdleCallback: () => 0
+      cancelIdleCallback: nothing
+      MutationObserver: observer
+      ResizeObserver: observer
+      IntersectionObserver: observer
+      PerformanceObserver: observer
+      getComputedStyle: () => new Proxy({}, {get: (target, name) => name == "getPropertyValue" ? () => "" : ""})
+      addEventListener: nothing
+      removeEventListener: nothing
+      dispatchEvent: () => true
+      innerWidth: 1280
+      innerHeight: 800
+      scrollX: 0
+      scrollY: 0
+      pageXOffset: 0
+      pageYOffset: 0
+      devicePixelRatio: 1
+      scrollTo: nothing
+      scrollBy: nothing
+      screen: {width: 1280, height: 800}
+      fetch: call
+      setTimeout: later
+      clearTimeout: unlater
+      setInterval: () => 0
+      clearInterval: nothing
+      queueMicrotask
+      structuredClone
+      console: {
+        log: nothing
+        info: nothing
+        debug: nothing
+        warn: nothing
+        error: (...given) => nothing(faults.push(given.map(one => String(one?.stack ?? one)).join(" ")))
+      }
+      URL: address
+      URLSearchParams
+      TextEncoder
+      TextDecoder
+      AbortController
+      AbortSignal
+      Headers
+      Request
+      Response
+      FormData
+      Blob
+      crypto
+      performance
+      Intl
+      Event
+      EventTarget
+      CustomEvent: Event
+      atob
+      btoa
+      WebSocket: openLine ? lineMade : silent
+      Worker: workerMade
+      WebAssembly: wasm
+      DecompressionStream: packer(true)
+      CompressionStream: packer(false)
+      BroadcastChannel: silent
+      CSS: {supports: () => false, escape: one => one}
+      // (What the device keeps is never opened here: what waits for it is drawn waiting.)
+      indexedDB: {open: () => ({}), deleteDatabase: () => ({})}
+      MOTEAHEAD: 1
+    }
+    page.window = page
+    page.self = page
+    page.globalThis = page
+    page.top = page
+    page.parent = page
+    let vm = require("node:vm")
+    try
+      // (A script that never comes back is stopped: what it draws at once has two seconds.)
+      wait script.runInContext(vm.createContext(page), {timeout: 2000})
+    catch e
+      return {fault: String(e?.stack ?? e)}
+    // At rest: no call out and nothing due; or the limit.
+    wait new Promise(done =>
+      let stop = setTimeout(done, aheadLimit)
+      fn check()
+        if out || timers.size
+          idle.push(() => setTimeout(check, 0))
+          return
+        clearTimeout(stop)
+        done()
+      setTimeout(check, 0)
+    )
+    for id in timers
+      clearTimeout(id)
+    for one in lines
+      one.close()
+    if faults.length
+      return {fault: faults[0]}
+    // (And what the page calls itself and says of itself there, for the page's head.)
+    let said = document.head.querySelector("meta[name=description]")?.getAttribute("content") ?? ""
+    return {html: document.body.childNodes.slice(before).map(one => one.outerHTML).join(""), calls: calls.concat(lives), title: String(document.title ?? ""), description: said != told ? said : ""}
+
+  // The process's own turn: `AHW()` is all it runs.
+  fn aheadWork() as AHW
+    let kept = {stamp: none, text: "", code: none, script: none}
+    let answers = new Map()
+    let hearers = new Map()
+    // (What a page's script throws long after it was drawn is nobody's: the process goes on.)
+    process.on("uncaughtException", nothing)
+    process.on("unhandledRejection", nothing)
+    fn one(d)
+      let text = d.text ?? kept.text
+      let at = text.indexOf(moduleTag)
+      let end = at < 0 ? -1 : text.indexOf("</script>", at)
+      if end < 0
+        return {fault: "the page has no script"}
+      let code = text.slice(at + moduleTag.length, end)
+      if kept.code != code
+        kept.code = code
+        kept.script = new (require("node:vm").Script)(`(async()=>{${code}\n})()`, {filename: "page.js"})
+      if d.text != none && d.stamp
+        kept.stamp = d.stamp
+        kept.text = d.text
+      let calls = 0
+      let answer = asked => new Promise((ok, no) =>
+        calls += 1
+        answers.set(d.id + ":" + calls, [ok, no])
+        process.send({id: d.id, n: calls, call: asked})
+      )
+      let lines = 0
+      let openLine = !d.line ? none : hear =>
+        lines += 1
+        let k = lines
+        hearers.set(d.id + ":" + k, hear)
+        process.send({id: d.id, k, open: 1})
+        return {send: raw => process.send({id: d.id, k, send: raw}), close: () => process.send({id: d.id, k, shut: 1})}
+      try
+        return wait draw(text, at, kept.script, {url: d.url, agent: d.agent}, answer, openLine)
+      catch e
+        return {fault: String(e?.stack ?? e)}
+      finally
+        for key in [...answers.keys(), ...hearers.keys()]
+          if key.startsWith(d.id + ":")
+            answers.delete(key)
+            hearers.delete(key)
+    // (The back end is gone: so is this.)
+    process.on("disconnect", () => process.exit(0))
+    process.on("message", d =>
+      if d.n != none
+        let waiting = answers.get(d.id + ":" + d.n)
+        answers.delete(d.id + ":" + d.n)
+        if waiting && d.failed != none
+          waiting[1](Error(d.failed))
+        else if waiting
+          waiting[0](new Response(d.status == 204 || d.status == 304 ? none : d.body, {status: d.status, headers: d.headers}))
+        return
+      if d.k != none
+        hearers.get(d.id + ":" + d.k)?.(d.heard)
+        return
+      one(d).then(done =>
+        // (With how much memory the process now holds: the back end begins another past a bound.)
+        process.send({id: d.id, done, rss: process.memoryUsage().rss})
+      )
+    )

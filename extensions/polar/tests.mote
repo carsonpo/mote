@@ -1,0 +1,133 @@
+// The Polar extension's own tests: what is sent to Polar (as `sent(net)` shows it) and what is
+// made of what Polar answers. Run them from a program that takes the extension:
+//
+//   use "pkg:polar/polar.mote"
+//   use "pkg:polar/webhooks.mote"
+//   use "pkg:polar/tests.mote"
+//
+// and `mote test app.mote` (tests/svc_polar/unit.mote in Mote's repository is that program,
+// with a `polarPaid` that keeps a `Given` row). The route, against a stand-in Polar that signs
+// its own events, is the run: tests/all.sh real_svc_polar.
+
+// Standard Webhooks' headers for a body, as Polar signs them under its secret's UTF-8 bytes.
+fn polarTestSign(id: string, body: string, at: number, secret: string): string
+  let ts = Math.floor(at / 1000)
+  return `v1,${crypto.hmac(bytes(secret), `${id}.${ts}.${body}`)?.base64()}`
+
+test "polar: a checkout is JSON with the token as a bearer and the account as external id, made once"
+  given secret "POLAR_TOKEN" is "polar_oat_test"
+  given net "https://sandbox-api.polar.sh/v1/checkouts/" answers {status: 201, json: {id: "ck_1", status: "open", url: "https://sandbox.polar.sh/checkout/polar_c_1", product_id: "prod_1", customer_external_id: "u1", total_amount: 1200, currency: "usd", metadata: {order: "17"}}}
+  trusted
+    let c = polarCheckout({products: ["prod_1", "prod_2"], user: "u1", email: "ada@shop.test", success: "https://shop.test/ok?c={CHECKOUT_ID}", metadata: {order: "17"}})?
+    expect [c.id, c.url, c.status, c.user, c.total, c.currency] == ["ck_1", "https://sandbox.polar.sh/checkout/polar_c_1", "open", "u1", 1200, "usd"]
+    let s = sent(net)[0]
+    expect [s.method, s.headers["authorization"], s.headers["content-type"]] == ["POST", "Bearer polar_oat_test", "application/json"]
+    expect [s.body.products, s.body.customer_external_id, s.body.customer_email, s.body.success_url, s.body.metadata.order] == [["prod_1", "prod_2"], "u1", "ada@shop.test", "https://shop.test/ok?c={CHECKOUT_ID}", "17"]
+    expect s.headers["idempotency-key"] == none
+    expect polarCheckout({products: [], success: "x", metadata: {}}) fails "a checkout sells something: give it products"
+
+test "polar: a refusal is Polar's detail with a kind and the field; a write is not tried again, a read is"
+  given secret "POLAR_TOKEN" is "polar_oat_test"
+  given net "https://sandbox-api.polar.sh/v1/checkouts/" answers {status: 422, json: {detail: [{loc: ["body", "products", 0], msg: "Product does not exist.", type: "value_error"}]}}
+  given net "https://sandbox-api.polar.sh/v1/refunds/" answers {status: 503, json: {detail: "Service unavailable"}}
+  given net "https://sandbox-api.polar.sh/v1/orders/o-busy" answers {status: 503, json: {detail: "Service unavailable"}}
+  given net "https://sandbox-api.polar.sh/v1/subscriptions/s-x" answers {status: 404, json: {error: "ResourceNotFound", detail: "Not found"}}
+  given net "https://sandbox-api.polar.sh/v1/products/*" answers {status: 401, json: {error: "Unauthorized", detail: "Unauthorized"}}
+  trusted
+    expect polarCheckout({products: ["prod_gone"], success: "x", metadata: {}}) fails "products.0: Product does not exist."
+    let why = polarCheckout({products: ["prod_gone"], success: "x", metadata: {}}) else err => `${err.kind} ${err.data?.field}`
+    expect why == "invalid products.0"
+    let before = sent(net).length
+    expect polarRefund("o-1", 500, "", false) fails kind "polar"
+    expect sent(net).length == before + 1
+    expect polarOrderGet("o-busy") fails kind "polar"
+    expect sent(net).length == before + 4
+    expect polarSubscriptionGet("s-x") fails kind "missing"
+    expect polarProductGet("p") fails kind "auth"
+
+test "polar: an account's customer is found by its external id, else made with it"
+  given secret "POLAR_TOKEN" is "polar_oat_test"
+  given net "https://sandbox-api.polar.sh/v1/customers/external/u1" answers {status: 404, json: {error: "ResourceNotFound", detail: "Not found"}}
+  given net "https://sandbox-api.polar.sh/v1/customers/" answers {status: 201, json: {id: "cus_1", email: "ada@shop.test", external_id: "u1"}}
+  given net "https://sandbox-api.polar.sh/v1/customers/external/u2" answers {status: 200, json: {id: "cus_2", email: "bo@shop.test", external_id: "u2"}}
+  trusted
+    let c = polarCustomerFor("u1", "ada@shop.test")?
+    expect [c.id, c.user] == ["cus_1", "u1"]
+    expect [sent(net)[1].body.email, sent(net)[1].body.external_id] == ["ada@shop.test", "u1"]
+    expect polarCustomerFor("u2", "bo@shop.test")?.id == "cus_2"
+    expect sent(net).filter(x => x.method == "POST").length == 1
+
+test "polar: a subscription is changed with a proration, cancelled at its end and kept, revoked; a refund is of what is left"
+  given secret "POLAR_TOKEN" is "polar_oat_test"
+  given net "https://sandbox-api.polar.sh/v1/subscriptions/s1" answers {status: 200, json: {id: "s1", status: "active", customer_id: "cus_1", product_id: "prod_year", amount: 12000, currency: "usd", recurring_interval: "year", current_period_end: "2026-12-27T10:00:00.000000Z", cancel_at_period_end: true, customer: {external_id: "u1"}}}
+  given net "https://sandbox-api.polar.sh/v1/orders/o1" answers {status: 200, json: {id: "o1", status: "partially_refunded", total_amount: 1440, refunded_amount: 500, currency: "usd"}}
+  given net "https://sandbox-api.polar.sh/v1/refunds/" answers {status: 201, json: {id: "r1", status: "pending", order_id: "o1", amount: 940, currency: "usd"}}
+  trusted
+    let s = polarChange("s1", "prod_year", "invoice")?
+    expect [s.product, s.user, s.periodEnd, s.cancelAtPeriodEnd] == ["prod_year", "u1", time.of({year: 2026, month: 12, day: 27, hour: 10}, "UTC"), true]
+    expect [sent(net)[0].method, sent(net)[0].body.product_id, sent(net)[0].body.proration_behavior] == ["PATCH", "prod_year", "invoice"]
+    expect polarChange("s1", "prod_year", "now") fails kind "invalid"
+    polarCancel("s1")?
+    polarKeep("s1")?
+    expect [sent(net)[1].body.cancel_at_period_end, sent(net)[2].body.cancel_at_period_end] == [true, false]
+    polarRevoke("s1")?
+    expect sent(net)[3].method == "DELETE"
+    let r = polarRefund("o1", 0, "", true)?
+    expect [r.status, r.amount] == ["pending", 940]
+    let asked = sent(net).find(x => x.url.endsWith("/v1/refunds/"))?.body
+    expect [asked?.order_id, asked?.amount, asked?.reason, asked?.revoke_benefits] == ["o1", 940, "customer_request", true]
+
+test "polar: a signature is Standard Webhooks', under the secret's own bytes, checked by webhook.check"
+  clock "2026-11-27T10:00"
+  let secret = "polar_whs_test_secret"
+  let body = "{\"type\":\"order.paid\",\"data\":{\"id\":\"o1\"}}"
+  let sig = polarTestSign("msg_1", body, now(), secret)?
+  let ts = `${Math.floor(now() / 1000)}`
+  let sent = (id: string, said: string) => ({body, headers: {"webhook-id": id, "webhook-timestamp": ts, "webhook-signature": said}})
+  expect webhook.check(sent("msg_1", sig), "polar", polarKey(secret))?.type == "order.paid"
+  expect webhook.check(sent("msg_1", `v1,bm90IGl0 ${sig}`), "polar", polarKey(secret))?.type == "order.paid"
+  expect webhook.check(sent("msg_2", sig), "polar", polarKey(secret)) fails kind "refused"
+  expect webhook.check(sent("msg_1", sig), "polar", polarKey("polar_whs_other")) fails kind "refused"
+  // (Said as whsec_ itself, the secret would be read as base64, which it is not: the program's mistake.)
+  expect webhook.check(sent("msg_1", sig), "polar", `whsec_${secret}`) fails kind "invalid"
+
+test "polar: an event is kept once and done by a job; a subscription and the grants are read again"
+  clock "2026-11-27T10:00"
+  given secret "POLAR_WEBHOOK_SECRET" is "polar_whs_test"
+  given secret "POLAR_TOKEN" is "polar_oat_test"
+  given net "https://sandbox-api.polar.sh/v1/subscriptions/s1" answers {status: 200, json: {id: "s1", status: "active", customer_id: "cus_1", product_id: "prod_pro", customer: {external_id: "u1"}}}
+  given net "https://sandbox-api.polar.sh/v1/customers/external/u1/state" answers {status: 200, json: {id: "cus_1", external_id: "u1", granted_benefits: [{benefit_id: "ben-export", benefit_type: "custom", benefit_metadata: {}}]}}
+  trusted
+    let ts = `${Math.floor(now() / 1000)}`
+    let paid = "{\"type\":\"order.paid\",\"timestamp\":\"2026-11-27T09:59:59Z\",\"data\":{\"id\":\"o1\",\"status\":\"paid\",\"total_amount\":1440,\"currency\":\"usd\",\"customer\":{\"external_id\":\"u1\"}}}"
+    expect polarReceive("msg_1", ts, polarTestSign("msg_1", paid, now(), "polar_whs_test")?, paid)?.json.again == false
+    expect polarReceive("msg_1", ts, polarTestSign("msg_1", paid, now(), "polar_whs_test")?, paid)?.json.again == true
+    expect polarReceive("msg_1", ts, polarTestSign("msg_1", paid, now(), "polar_whs_other")?, paid)?.status == 400
+    expect polarReceive("", ts, "", paid)?.json.error == "the webhook-id, webhook-timestamp and webhook-signature headers are all needed"
+    // (The event's copy says canceled, as one sent before the last change would: Polar is asked.)
+    let sub = "{\"type\":\"subscription.updated\",\"data\":{\"id\":\"s1\",\"status\":\"canceled\"}}"
+    polarReceive("msg_2", ts, polarTestSign("msg_2", sub, now(), "polar_whs_test")?, sub)?
+    let grant = "{\"type\":\"benefit_grant.created\",\"data\":{\"id\":\"g1\",\"benefit_id\":\"ben-export\",\"customer\":{\"external_id\":\"u1\"}}}"
+    polarReceive("msg_3", ts, polarTestSign("msg_3", grant, now(), "polar_whs_test")?, grant)?
+  run jobs
+  trusted
+    expect Given.get("o1")?.total == 1440
+    expect [PolarSubscriptionKept.get("s1")?.status, PolarSubscriptionKept.get("s1")?.user] == ["active", "u1"]
+    expect polarActive("u1", "prod_pro")
+    expect polarCan("u1", "ben-export")
+    expect polarCan("u1", "ben-key") == false
+    expect PolarEvent.find({}, {order: "at"})?.map(e => e.state) == ["done", "done", "done"]
+
+test "polar: only a product the program sells is bought, by someone signed in"
+  given env "POLAR_PRODUCTS" is "prod_pro"
+  given secret "POLAR_TOKEN" is "polar_oat_test"
+  given net "https://sandbox-api.polar.sh/v1/checkouts/" answers {status: 201, json: {id: "ck_9", url: "https://sandbox.polar.sh/checkout/polar_c_9"}}
+  given net "https://sandbox-api.polar.sh/v1/customers/external/*" answers {status: 404, json: {detail: "Not found"}}
+  expect polarBuy("prod_pro", "/") fails kind "signin"
+  as "ada@shop.test"
+  expect polarBuy("prod_free", "/") fails "That is not for sale here."
+  expect polarBuy("prod_pro", "https://evil.test/") == "https://sandbox.polar.sh/checkout/polar_c_9"
+  let b = sent(net).find(x => x.url.endsWith("/v1/checkouts/"))?.body
+  expect `${b?.success_url}`.startsWith("https://evil.test") == false
+  // (Someone Polar has no customer for has no portal to go to.)
+  expect polarManage() == ""

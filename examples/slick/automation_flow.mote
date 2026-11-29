@@ -1,0 +1,852 @@
+// Slick: workflows. A form that becomes a message.
+//
+// A workflow is a Workflow row (models.mote). Its `fields` (json) holds the
+// whole of it: {v: 1, trigger, fields, steps}; `template` is its first
+// "post" step's words, and `channel` where it posts.
+//   trigger   how it is started: a slash command of its own; a button on
+//             the channel's bar (`FlowBar`, under the header); or a schedule
+//             (Rook asks in the channel at that hour, with the button)
+//   fields    what the form asks: text, long text, a choice, a person, a date
+//   steps     what happens with the answers, in order: post a message in the
+//             channel (the answers put in: {field}, {user}, {date}), write to
+//             someone directly, add a reaction to what was posted, POST the
+//             answers to an address
+// It runs on the back end (`flowRun`), which reads the row as something a
+// page wrote (it is: the model's rule lets a member add one), checks the
+// answers against the form, and keeps a line of history a run.
+//
+// Seams: `AutoFlows` (the tab), `FlowBar` (under a conversation's header),
+// `AutoMount` (once in the frame: the form itself), `AutoExtras m=m` (for
+// extras.mote `MessageExtras`: the button on a scheduled prompt).
+
+shape FlowField
+  // What a template calls it: {name}.
+  name: string
+  label: string
+  // text | long | choice | person | date
+  kind: string
+  options: string[]
+  required: bool
+
+shape FlowStep
+  // post | dm | react | webhook
+  kind: string
+  // post, dm: the words, with {field}s.
+  text: string
+  // dm: "runner", "field:<name>" (a person field), or a member's id.
+  to: string
+  emoji: string
+  url: string
+
+shape FlowTrigger
+  // slash | button | schedule
+  kind: string
+  command: string
+  // daily | weekdays | weekly
+  days: string
+  // For weekly: 0 (Sunday) to 6.
+  day: number
+  hour: number
+  // The time zone of whoever set it (an IANA name, as their page said it);
+  // "" in a row older than schema 5: then its maker's own zone (Profile.zone).
+  zone: string
+
+shape FlowSpec
+  trigger: FlowTrigger
+  fields: FlowField[]
+  steps: FlowStep[]
+
+fn flowKinds(): string[][] = [["text", "A line of text"], ["long", "A paragraph"], ["choice", "One of several"], ["person", "A person"], ["date", "A date"]]
+fn flowStepKinds(): string[][] = [["post", "Post a message in the channel"], ["dm", "Write to someone directly"], ["react", "Add a reaction to what was posted"], ["webhook", "POST the answers to an address"]]
+
+fn flowNum(v: json, d: number): number = v == none || isNaN(Number(v)) ? d : Number(v)
+
+// The row's json, read as something a page wrote: every part checked, the rest dropped.
+fn flowRead(j: json): FlowSpec
+  let trigger: FlowTrigger = {kind: "slash", command: "", days: "weekdays", day: 1, hour: 9, zone: ""}
+  let fields: FlowField[] = []
+  let steps: FlowStep[] = []
+  if j == none || Array.isArray(j) || autoIsText(j) return {trigger, fields, steps}
+  let t = j.trigger
+  if t != none && !autoIsText(t)
+    let kind = autoText(t.kind)
+    trigger = {kind: ["slash", "button", "schedule"].includes(kind) ? kind : "button", command: autoText(t.command).toLowerCase(), days: ["daily", "weekdays", "weekly"].includes(autoText(t.days)) ? autoText(t.days) : "weekdays", day: Math.max(0, Math.min(6, Math.floor(flowNum(t.day, 1)))), hour: Math.max(0, Math.min(23, Math.floor(flowNum(t.hour, 9)))), zone: autoText(t.zone)}
+  if j.fields != none && Array.isArray(j.fields)
+    let list: json[] = j.fields
+    for f in list.slice(0, 12)
+      if f == none || autoIsText(f) continue
+      let name = autoText(f.name)
+      let kind = autoText(f.kind)
+      if !re.test(name, r"^[a-z][a-z0-9_]{0,30}$") || fields.some(x => x.name == name) continue
+      let options: string[] = []
+      if f.options != none && Array.isArray(f.options)
+        let opts: json[] = f.options
+        for o in opts.slice(0, 20)
+          if autoIsText(o) && `${o}`.trim() != "" options.push(`${o}`.trim().slice(0, 80))
+      fields.push({name, label: autoText(f.label).slice(0, 80) == "" ? name : autoText(f.label).slice(0, 80), kind: ["text", "long", "choice", "person", "date"].includes(kind) ? kind : "text", options, required: f.required == true})
+  if j.steps != none && Array.isArray(j.steps)
+    let list: json[] = j.steps
+    for s in list.slice(0, 8)
+      if s == none || autoIsText(s) continue
+      let kind = autoText(s.kind)
+      if !["post", "dm", "react", "webhook"].includes(kind) continue
+      steps.push({kind, text: autoText(s.text).slice(0, 4000), to: autoText(s.to), emoji: autoText(s.emoji).slice(0, 64), url: autoText(s.url).slice(0, 500)})
+  return {trigger, fields, steps}
+
+fn flowNameOf(label: string): string
+  let s = re.replace(re.replace(label.trim().toLowerCase(), r"[^a-z0-9]+", "_"), r"^_+|_+$", "")
+  return re.test(s, r"^[a-z]") ? s.slice(0, 30) : `f_${s}`.slice(0, 30)
+
+// "Weekdays at 9:00", by the clock of whoever set it.
+fn flowHourWords(h: number): string = `${h == 0 ? 12 : (h > 12 ? h - 12 : h)}:00 ${h < 12 ? "am" : "pm"}`
+fn flowDayNames(): string[] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+fn flowWhenWords(t: FlowTrigger): string = `${t.days == "daily" ? "Every day" : (t.days == "weekly" ? `Every ${flowDayNames()[t.day]}` : "Weekdays")} at ${flowHourWords(t.hour)}`
+
+// ================================================================ the back end
+
+shape FlowIn
+  name: string
+  about: string
+  channel: string
+  active: bool
+  spec: FlowSpec
+
+fn flowClean(ws: string, uid: string, id: string, f: FlowIn): FlowIn
+  let name = f.name.trim()
+  if name == "" || name.length > 60 fail("a workflow needs a name (60 letters at most)")?
+  if f.about.length > 200 fail("say what it is for in 200 letters at most")?
+  let c = autoChannel(f.channel)?
+  if c.workspace != ws || c.kind != "channel" fail("pick the channel it posts in")?
+  if c.archived fail("that channel is archived")?
+  if !(ChannelMember.has({channel: f.channel, user: uid, active: true})?) fail("you are not in that channel: join it first")?
+  let spec = flowRead(JSON.parse(JSON.stringify(f.spec)))
+  if spec.fields.length != f.spec.fields.length fail("each question needs a name of its own (letters and digits)")?
+  for q in spec.fields
+    if q.kind == "choice" && q.options.length < 2 fail(`“${q.label}” needs at least two choices`)?
+  if spec.steps.length == 0 fail("a workflow needs at least one step")?
+  if spec.steps.length != f.spec.steps.length fail("one of the steps is not one this can run")?
+  let posted = false
+  for s in spec.steps
+    if s.kind == "post"
+      if s.text.trim() == "" fail("say what the message is to say")?
+      posted = true
+    if s.kind == "dm"
+      if s.text.trim() == "" fail("say what the direct message is to say")?
+      if s.to.startsWith("field:")
+        if !spec.fields.some(q => q.kind == "person" && `field:${q.name}` == s.to) fail("a direct message goes to whoever ran it, to a person the form asks for, or to someone chosen")?
+      else if s.to != "runner" && memberIn(ws, s.to)? == none
+        fail("choose who the direct message goes to")?
+    if s.kind == "react"
+      if !posted fail("a reaction goes on a message: put a “post a message” step before it")?
+      if s.emoji.trim() == "" || s.emoji.length > 64 fail("pick the reaction's emoji")?
+    if s.kind == "webhook"
+      let why = outSafe(s.url)
+      if why != "" fail(why)?
+  let t = spec.trigger
+  if t.kind == "slash"
+    if !re.test(t.command, r"^[a-z][a-z0-9_-]{0,31}$") fail("the command's name is a letter, then letters, digits, - or _")?
+    if cmdReserved().includes(t.command) fail(`/${t.command} is one of Slick's own commands`)?
+    if (cmdNames(ws)?).includes(t.command) fail(`/${t.command} is already a command of this workspace`)?
+    for w in Workflow.find({workspace: ws})?
+      if w.id != id && flowRead(w.fields).trigger.kind == "slash" && flowRead(w.fields).trigger.command == t.command fail(`/${t.command} already starts “${w.name}”`)?
+  return {name, about: f.about.trim(), channel: f.channel, active: f.active, spec}
+
+server fn flowSave(ws: string, id: string, f: FlowIn): string requires signedIn
+  let uid = callerId()?
+  let m = memberIn(ws, uid)?
+  if m == none || m.guest fail("guests do not make workflows")?
+  let had = id == "" ? none : Workflow.get(id)?
+  if id != "" && (had == none || had.workspace != ws) fail("there is no such workflow")?
+  if had && had.by != uid && !isAdmin(m) fail("only whoever made a workflow, or an admin, changes it")?
+  let c = flowClean(ws, uid, id, f)?
+  if had == none && Workflow.count({workspace: ws})? >= 100 fail("a hundred workflows a workspace is the most")?
+  let template = c.spec.steps.find(s => s.kind == "post")?.text ?? ""
+  let fields = {v: 1, trigger: c.spec.trigger, fields: c.spec.fields, steps: c.spec.steps}
+  if had
+    Workflow.set(had.id, {name: c.name, about: c.about, channel: c.channel, active: c.active, fields, template})?
+    return had.id
+  let made = Workflow.add({workspace: ws, channel: c.channel, name: c.name, about: c.about, active: c.active, fields, template, by: uid})?
+  return made.id
+
+fn flowMust(id: string): Workflow
+  let w = Workflow.get(id)?
+  if w return w
+  fail("there is no such workflow")?
+
+server fn flowSwitch(id: string, active: bool): number requires signedIn
+  let uid = callerId()?
+  let w = flowMust(id)?
+  if w.by != uid && !isAdmin(memberIn(w.workspace, uid)?) fail("only whoever made a workflow, or an admin, changes it")?
+  Workflow.set(id, {active})?
+  return 1
+
+server fn flowRemove(id: string): number requires signedIn
+  let uid = callerId()?
+  let w = Workflow.get(id)?
+  if w == none return 0
+  if w.by != uid && !isAdmin(memberIn(w.workspace, uid)?) fail("only whoever made a workflow, or an admin, removes it")?
+  // (Its runs go with it: the model's cascade.)
+  Workflow.del(id)?
+  return 1
+
+// A template with the answers put in. A person is written as "@handle".
+fn flowFill(ws: string, text: string, spec: FlowSpec, answers: json, by: string): string
+  let out = text
+  for q in spec.fields
+    let v = autoText(answers[q.name]).trim()
+    let shown = v
+    if q.kind == "person" && v != ""
+      let p = Profile.one({workspace: ws, user: v})?
+      shown = p ? `@${p.handle}` : "someone"
+    out = out.split(`{${q.name}}`).join(shown == "" ? "—" : shown)
+  let me = Profile.one({workspace: ws, user: by})?
+  return out.split("{user}").join(me ? `@${me.handle}` : "someone").split("{date}").join(dayFor(ws, by, now())?)
+
+// One line of a workflow's history (the newest hundred are kept).
+fn flowNote(id: string, ws: string, by: string, ok: bool, note: string, via: string): number
+  FlowRun.add({workspace: ws, flow: id, by, ok, note: note.slice(0, 400), via})?
+  let kept = FlowRun.find({flow: id}, {order: "at desc", limit: 101})?
+  if kept.length > 100 FlowRun.del({flow: id, at: before(kept[99].at)})?
+  return 1
+
+// (As an outgoing webhook is sent: `outPost` keeps it off the back end's own network.)
+fn flowPost(url: string, body: string): number
+  let sent = outPost(url, {"content-type": "application/json", "user-agent": "Slick-Hooks/1", "x-slick-event": "workflow"}, body, 8000) else none
+  if sent == none || sent.status < 200 || sent.status > 299 log(`[slick workflow] ${url} ${sent == none ? "did not answer" : `answered ${sent.status}`}`)
+  return sent?.status ?? 0
+
+// Runs a workflow with a form's answers. Gives the id of what it posted ("" if nothing).
+server fn flowRun(id: string, answers: json, via: string): string requires signedIn
+  let uid = callerId()?
+  let w = flowMust(id)?
+  let m = autoMember(w.workspace, uid)?
+  let c = autoChannel(w.channel)?
+  if c.private || m.guest
+    if !(ChannelMember.has({channel: w.channel, user: uid, active: true})?) fail("you cannot run that workflow")?
+  if !w.active fail("this workflow is switched off")?
+  if c.archived fail("the channel this workflow posts in is archived")?
+  if answers == none || Array.isArray(answers) || autoIsText(answers) fail("the answers are not a form's")?
+  let spec = flowRead(w.fields)
+  for q in spec.fields
+    let raw = answers[q.name]
+    if raw != none && !autoIsText(raw) fail(`“${q.label}” is to be text`)?
+    let v = autoText(raw).trim()
+    if v == ""
+      if q.required fail(`“${q.label}” is needed`)?
+      continue
+    if v.length > (q.kind == "long" ? 4000 : 300) fail(`“${q.label}” is too long`)?
+    if q.kind == "choice" && !q.options.includes(v) fail(`“${q.label}” is one of: ${q.options.join(", ")}`)?
+    if q.kind == "person" && memberIn(w.workspace, v)? == none fail(`“${q.label}” is someone of this workspace`)?
+    if q.kind == "date" && !re.test(v, r"^\d{4}-\d{2}-\d{2}$") fail(`“${q.label}” is a date`)?
+  let rook = rookOf(w.workspace)?
+  let posted = ""
+  let did: string[] = []
+  for s in spec.steps
+    if s.kind == "post"
+      let said = Message.add({workspace: w.workspace, channel: w.channel, who: rook, text: flowFill(w.workspace, s.text, spec, answers, uid)?, kind: "workflow", as: w.name, data: {flow: w.id, by: uid}, sys: true})?
+      if posted == "" posted = said.id
+      did.push(`posted in #${c.name}`)
+    else if s.kind == "dm"
+      let to = s.to == "runner" ? uid : (s.to.startsWith("field:") ? autoText(answers[s.to.slice(6)]) : s.to)
+      if to != "" && memberIn(w.workspace, to)? != none && !to.includes(":")
+        rookSays(w.workspace, to, w.name, flowFill(w.workspace, s.text, spec, answers, uid)?)?
+        did.push(`wrote to ${callName(w.workspace, to)?}`)
+      else
+        did.push("wrote to nobody (no one was named)")
+    else if s.kind == "react" && posted != ""
+      if (!Reaction.has({message: posted, who: rook, emoji: s.emoji})?) Reaction.add({workspace: w.workspace, channel: w.channel, message: posted, who: rook, emoji: s.emoji})?
+      did.push(`reacted ${s.emoji}`)
+    else if s.kind == "webhook"
+      let why = outSafe(s.url)
+      if why != ""
+        did.push(`did not POST (${why})`)
+      else
+        let by = Profile.one({workspace: w.workspace, user: uid})?
+        detach flowPost(s.url, JSON.stringify({type: "workflow", workflow: {id: w.id, name: w.name}, at: now(), by: {id: uid, name: by?.name ?? "", handle: by?.handle ?? ""}, answers, message: posted}))
+        did.push(`POSTed to ${autoHost(s.url)}`)
+  flowNote(w.id, w.workspace, uid, true, did.join(", "), via)?
+  return posted
+
+// ---- Schedules: at its hour, Rook asks in the channel.
+fn flowAsk(w: Workflow, spec: FlowSpec): number
+  let ws = Workspace.get(w.workspace)?
+  let c = Channel.get(w.channel)?
+  if ws == none || c == none || c.archived || ws.archived return 0
+  let site = env("SLICK_URL")
+  let how = site != "" ? ` [Fill it in](${site}/#/${ws.slug}/automation/run/${w.id})` : " Press its button at the top of this channel to fill it in."
+  Message.add({workspace: w.workspace, channel: w.channel, who: rookOf(w.workspace)?, text: `⏰ Time for **${w.name}**.${how}`, kind: "workflow", as: w.name, data: {flow: w.id, prompt: true}, sys: true})?
+  flowNote(w.id, w.workspace, `${w.workspace}:rook`, true, `asked in #${c.name}`, "schedule")?
+  return 1
+
+// Whether a schedule is due at a moment: its hour and its day, read in a
+// time zone (so it holds across a change of the clocks), once a day there.
+fn flowDue(t: FlowTrigger, last: number, at: number, zone: string): bool
+  let p = time.parts(at, zone)
+  if p.hour != t.hour return false
+  if t.days == "weekdays" && (p.weekday == 0 || p.weekday == 6) return false
+  if t.days == "weekly" && p.weekday != t.day return false
+  return last == 0 || time.stamp(last, zone).slice(0, 10) != time.stamp(at, zone).slice(0, 10)
+
+// (Claimed by one write, `lastDue`: a schedule asks once however many timers there are.)
+server every 30000
+  let t = now()
+  for w in Workflow.find({active: true}, {limit: 2000})?
+    let spec = flowRead(w.fields)
+    if spec.trigger.kind != "schedule" continue
+    let zone = time.zones().includes(spec.trigger.zone) ? spec.trigger.zone : zoneOf(w.workspace, w.by)?
+    if !flowDue(spec.trigger, w.lastDue, t, zone) continue
+    let claimed = 0
+    atomic
+      claimed = Workflow.setAll({id: w.id, lastDue: w.lastDue}, {lastDue: t})?
+    if claimed == 1
+      flowAsk(w, spec) else 0
+
+// From the page, by whoever made it: ask now (to see a schedule's prompt without waiting for its hour).
+server fn flowAskNow(id: string): number requires signedIn
+  let uid = callerId()?
+  let w = flowMust(id)?
+  if w.by != uid && !isAdmin(memberIn(w.workspace, uid)?) fail("only whoever made a workflow, or an admin, does that")?
+  return flowAsk(w, flowRead(w.fields))?
+
+// ================================================================ the page
+
+live flowRows: Workflow[] = Workflow.find({workspace: wsId}, {order: "name"}) else []
+state flowMine: string[] = []
+
+fn flowTrigWords(w: Workflow): string
+  let t = flowRead(w.fields).trigger
+  if t.kind == "slash" return `/${t.command}`
+  if t.kind == "schedule" return flowWhenWords(t)
+  return "A button"
+
+// ---- Running one: the form.
+state flowOpenId = ""
+state flowAnswers: json = {}
+// (A new form each time one is opened: its fields are made anew.)
+state flowN = 0
+state flowWhy = ""
+state flowVia = "button"
+
+action flowStart(id: string, via: string)
+  let w = flowRows.find(x => x.id == id)
+  if w == none
+    toast("That workflow is not here", "It was removed, or it is another workspace's.")
+    return
+  if !w.active
+    toast(`${w.name} is switched off`)
+    return
+  flowAnswers = {}
+  flowWhy = ""
+  flowVia = via
+  flowN += 1
+  flowOpenId = id
+
+action flowAnswer(name: string, v: string)
+  if v != "" flowWhy = ""
+  flowAnswers = Object.fromEntries([...Object.entries(flowAnswers).filter(e => e[0] != name), [name, v]])
+
+action flowSubmit
+  let w = flowRows.find(x => x.id == flowOpenId)
+  if w == none return
+  flowWhy = ""
+  for q in flowRead(w.fields).fields
+    if q.required && autoText(flowAnswers[q.name]).trim() == ""
+      flowWhy = `“${q.label}” is needed.`
+      return
+  let posted = flowRun(w.id, flowAnswers, flowVia)?
+  flowOpenId = ""
+  if area == "automation" && seg == "run" go(`/${wsSlug}/automation/workflows`)
+  toast(`${w.name}: done`, posted == "" ? "" : `Posted in ${autoChanName(w.channel)}.`)
+  if posted != "" && chanId == w.channel atEnd = true
+
+action flowSlash(args: string, thread: string)
+  let m = re.find(slashText, r"^/([A-Za-z0-9_-]+)")
+  let name = (m ? m.groups[0] : "").toLowerCase()
+  let w = flowRows.find(x => x.active && flowRead(x.fields).trigger.kind == "slash" && flowRead(x.fields).trigger.command == name)
+  if w == none
+    slashFail(thread, `There is no command /${name}.`)
+    return
+  flowStart(w.id, "command")
+
+watch flowRows
+  let wanted = flowRows.filter(w => w.active && flowRead(w.fields).trigger.kind == "slash" && flowRead(w.fields).trigger.command != "")
+  let names = wanted.map(w => flowRead(w.fields).trigger.command)
+  slashAdded = slashAdded.filter(x => !flowMine.includes(x.name) || names.includes(x.name))
+  flowMine = names
+  for w in wanted
+    registerSlash({name: flowRead(w.fields).trigger.command, hint: "", about: w.about == "" ? `Opens the “${w.name}” form` : w.about, kind: "run", reply: "", run: flowSlash})
+
+// One question of the form.
+component FlowAsk(q: FlowField)
+  state v = ""
+  watch v
+    flowAnswer(q.name, v)
+  column gap=6 class="flow-q" data-name=q.name data-kind=q.kind
+    row gap=6 align-items=baseline
+      Label q.label
+      if !q.required
+        text "optional" font-size=12 color=dim
+    match q.kind
+      "long"
+        Textarea value=v rows=3 class="flow-in"
+      "choice"
+        NativeSelect value=v change={v = it} class="flow-in"
+          NativeSelectOption "Choose…" value=""
+          for o in q.options key=o
+            NativeSelectOption o value=o
+      "person"
+        NativeSelect value=v change={v = it} class="flow-in"
+          NativeSelectOption "Choose someone…" value=""
+          for p in people.filter(p => p.active && !p.bot) key=p.id
+            NativeSelectOption p.name value=p.id
+      "date"
+        input type="date" value=v aria-label=q.label height=36 padding="0 10px" border-radius=8 border="1px solid" border-color=line background=bg color=fg font=inherit font-size=14 class="flow-in"
+      else
+        Input value=v class="flow-in"
+
+// The form, and whatever else of automation must be mounted once: in the frame.
+component AutoMount
+  let w = flowRows.find(x => x.id == flowOpenId)
+  action fromAddress
+    if area == "automation" && seg == "run" && sub != "" && flowOpenId != sub && flowRows.length > 0 flowStart(sub, "link")
+  task
+    fromAddress()
+  watch route.path
+    fromAddress()
+  watch flowRows.length
+    fromAddress()
+  Dialog open=(flowOpenId != "") title=(w?.name ?? "Workflow") description=(w?.about ?? "") width=500
+    if w
+      column gap=14 id="flow-form" data-flow=w.id
+        for q in flowRead(w.fields).fields key=`${flowN}:${q.name}`
+          FlowAsk q=q
+        if flowRead(w.fields).fields.length == 0
+          text "This workflow asks nothing: running it does its steps." font-size=14 color=dim
+        row gap=6 align-items=center font-size=12 color=dim
+          icon "workflow" size=13
+          text `Posts in ${autoChanName(w.channel)} as “${w.name}”, with your name on it.`
+        text (flowWhy != "" ? flowWhy : (failure(flowSubmit) ?? "")) color=danger font-size=13 min-height=18 id="flow-why"
+        row gap=8 justify-content=flex-end
+          Button "Cancel" variant="outline" press={flowOpenId = ""}
+          Button "Send" press=flowSubmit disabled=pending(flowSubmit) id="flow-send"
+
+// Under a conversation's header: this channel's workflows that are started by a button.
+component FlowBar
+  let mine = flowRows.filter(w => w.active && w.channel == chanId && flowRead(w.fields).trigger.kind != "slash")
+  if mine.length > 0 && amIn
+    row gap=6 align-items=center padding="6px 20px" border-bottom="1px solid" border-color=line flex-shrink=0 overflow-x=auto id="flow-bar"
+      phone padding="6px 12px"
+      for w in mine key=w.id
+        button type=button press=flowStart(w.id, "button") display=flex align-items=center gap=6 height=28 padding="0 10px" border="1px solid" border-color=line border-radius=8 background=transparent color=fg font-size=13 font-weight=600 cursor=pointer white-space=nowrap flex-shrink=0 class="flow-button" data-flow=w.id data-name=w.name
+          hover background=card
+          icon "zap" size=13 color=#e0a019
+          text w.name
+          tip (w.about == "" ? "Fill in this form" : w.about)
+
+// Under a message an app or a workflow wrote (for extras.mote `MessageExtras`):
+// a scheduled prompt's button.
+component AutoExtras(m: Message)
+  if m.kind == "workflow" && m.data.prompt == true
+    let w = flowRows.find(x => x.id == `${m.data.flow ?? ""}`)
+    if w && w.active
+      row margin-top=4
+        Button size="sm" variant="outline" press=flowStart(w.id, "prompt") class="flow-prompt"
+          icon "zap" size=14
+          text `Fill in: ${w.name}`
+
+// ---- Making one.
+state flowEditing = false
+state flowId = ""
+state flowNameIn = ""
+state flowAboutIn = ""
+state flowChanIn = ""
+state flowTrigIn = "slash"
+state flowCmdIn = ""
+state flowDaysIn = "weekdays"
+state flowDayIn = 1
+state flowHourIn = 9
+state flowFieldsIn: FlowField[] = []
+state flowStepsIn: FlowStep[] = []
+state flowSaveWhy = ""
+state flowHistory = ""
+state flowGone = ""
+// (Read by the model's own rule: anyone in the workspace.)
+live flowRunRows: FlowRun[] = FlowRun.find({flow: flowHistory}, {order: "at desc", limit: 50}) else []
+
+shape FlowTemplate
+  key: string
+  name: string
+  about: string
+  mark: string
+  trigger: string
+  command: string
+  fields: FlowField[]
+  steps: FlowStep[]
+
+fn flowQ(label: string, kind: string, required: bool, options: string[]): FlowField = {name: flowNameOf(label), label, kind, options, required}
+fn flowS(kind: string, text: string, to: string, emoji: string): FlowStep = {kind, text, to, emoji, url: ""}
+
+fn flowTemplates(): FlowTemplate[] = [
+  {key: "standup", name: "Stand-up", about: "Three questions each morning, posted where the team reads them", mark: "list-checks", trigger: "schedule", command: "standup", fields: [flowQ("Yesterday", "long", true, []), flowQ("Today", "long", true, []), flowQ("Anything in the way", "text", false, [])], steps: [flowS("post", "**Stand-up** from {user} · {date}\n- **Yesterday:** {yesterday}\n- **Today:** {today}\n- **In the way:** {anything_in_the_way}", "", "")]},
+  {key: "request", name: "Request", about: "Ask for something, and whoever decides is told directly", mark: "clipboard-list", trigger: "slash", command: "request", fields: [flowQ("What do you need", "text", true, []), flowQ("Why", "long", false, []), flowQ("Needed by", "date", false, []), flowQ("Who decides", "person", true, [])], steps: [flowS("post", "**Request** from {user}: {what_do_you_need}\n- **Why:** {why}\n- **Needed by:** {needed_by}\n- **Decides:** {who_decides}", "", ""), flowS("dm", "{user} asked for **{what_do_you_need}** and named you to decide. Needed by {needed_by}.", "field:who_decides", ""), flowS("react", "", "", "👀")]},
+  {key: "incident", name: "Incident report", about: "What broke, how badly, who has it: in one place, at once", mark: "siren", trigger: "button", command: "incident", fields: [flowQ("What happened", "long", true, []), flowQ("How bad", "choice", true, ["Low: a nuisance", "Medium: some people are stuck", "High: customers are affected"]), flowQ("Who is on it", "person", false, []), flowQ("Since", "date", false, [])], steps: [flowS("post", "🚨 **Incident** reported by {user}\n> {what_happened}\n- **How bad:** {how_bad}\n- **On it:** {who_is_on_it}\n- **Since:** {since}", "", ""), flowS("react", "", "", "🚨"), flowS("dm", "You were named on an incident: {what_happened}", "field:who_is_on_it", "")]}
+]
+
+action flowBlank
+  flowId = ""
+  flowNameIn = ""
+  flowAboutIn = ""
+  flowChanIn = chanId != "" && channels.some(c => c.id == chanId && c.kind == "channel") ? chanId : (channels.find(c => c.general)?.id ?? "")
+  flowTrigIn = "button"
+  flowCmdIn = ""
+  flowDaysIn = "weekdays"
+  flowDayIn = 1
+  flowHourIn = 9
+  flowFieldsIn = [flowQ("What is it about", "text", true, [])]
+  flowStepsIn = [flowS("post", "From {user}: {what_is_it_about}", "", "")]
+  flowSaveWhy = ""
+  flowEditing = true
+
+action flowFrom(t: FlowTemplate)
+  flowBlank()
+  flowNameIn = t.name
+  flowAboutIn = t.about
+  flowTrigIn = t.trigger
+  flowCmdIn = t.command
+  flowFieldsIn = t.fields.map(f => ({...f}))
+  flowStepsIn = t.steps.map(s => ({...s}))
+
+action flowEdit(w: Workflow)
+  let spec = flowRead(w.fields)
+  flowId = w.id
+  flowNameIn = w.name
+  flowAboutIn = w.about
+  flowChanIn = w.channel
+  flowTrigIn = spec.trigger.kind
+  flowCmdIn = spec.trigger.command
+  flowDaysIn = spec.trigger.days
+  flowDayIn = spec.trigger.day
+  flowHourIn = spec.trigger.hour
+  flowFieldsIn = spec.fields
+  flowStepsIn = spec.steps
+  flowSaveWhy = ""
+  flowEditing = true
+
+action flowAddField
+  if flowFieldsIn.length >= 12 return
+  let n = flowFieldsIn.length + 1
+  flowFieldsIn = [...flowFieldsIn, {name: `question_${n}`, label: "", kind: "text", options: [], required: false}]
+
+action flowFieldSet(i: number, what: string, v: string)
+  let f = flowFieldsIn[i]
+  if what == "label"
+    f.label = v
+    // (The name a template uses follows the label until the workflow is kept.)
+    if flowId == "" || !flowStepsIn.some(s => s.text.includes(`{${f.name}}`)) f.name = flowNameOf(v) == "" ? f.name : flowNameOf(v)
+  if what == "kind" f.kind = v
+  if what == "options" f.options = v.split(",").map(x => x.trim()).filter(x => x != "")
+  if what == "required" f.required = v == "yes"
+  flowFieldsIn = [...flowFieldsIn]
+
+action flowDropField(i: number)
+  flowFieldsIn = flowFieldsIn.filter((f, n) => n != i)
+
+action flowMoveField(i: number, by: number)
+  let to = i + by
+  if to < 0 || to >= flowFieldsIn.length return
+  let list = [...flowFieldsIn]
+  let f = list[i]
+  list[i] = list[to]
+  list[to] = f
+  flowFieldsIn = list
+
+action flowAddStep(kind: string)
+  if flowStepsIn.length >= 8 return
+  flowStepsIn = [...flowStepsIn, {kind, text: kind == "dm" ? "{user} filled in a form." : "", to: "runner", emoji: kind == "react" ? "✅" : "", url: ""}]
+
+action flowStepSet(i: number, what: string, v: string)
+  let s = flowStepsIn[i]
+  if what == "text" s.text = v
+  if what == "to" s.to = v
+  if what == "emoji" s.emoji = v
+  if what == "url" s.url = v
+  flowStepsIn = [...flowStepsIn]
+
+action flowDropStep(i: number)
+  flowStepsIn = flowStepsIn.filter((s, n) => n != i)
+
+action flowKeep
+  flowSaveWhy = ""
+  if flowNameIn.trim() == ""
+    flowSaveWhy = "Give the workflow a name."
+    return
+  if flowFieldsIn.some(f => f.label.trim() == "")
+    flowSaveWhy = "Each question needs its words."
+    return
+  let names = flowFieldsIn.map(f => f.name)
+  if names.some((n, i) => names.indexOf(n) != i)
+    flowSaveWhy = "Two questions are worded alike: change one."
+    return
+  if flowTrigIn == "slash" && flowCmdIn.trim() == ""
+    flowSaveWhy = "Name the command that starts it."
+    return
+  let cmd = flowCmdIn.trim().toLowerCase()
+  let spec = {trigger: {kind: flowTrigIn, command: flowTrigIn == "slash" ? (cmd.startsWith("/") ? cmd.slice(1) : cmd) : "", days: flowDaysIn, day: flowDayIn, hour: flowHourIn, zone: time.zone()}, fields: flowFieldsIn, steps: flowStepsIn}
+  flowSave(wsId, flowId, {name: flowNameIn, about: flowAboutIn, channel: flowChanIn, active: flowId == "" ? true : (flowRows.find(w => w.id == flowId)?.active ?? true), spec})?
+  flowEditing = false
+  toast("Workflow saved", flowTrigIn == "slash" ? `/${spec.trigger.command} starts it, in any conversation.` : (flowTrigIn == "schedule" ? `Rook asks in ${autoChanName(flowChanIn)}: ${flowWhenWords(spec.trigger).toLowerCase()}.` : `Its button is at the top of ${autoChanName(flowChanIn)}.`))
+
+action flowFlip(w: Workflow, on: bool)
+  flowSwitch(w.id, on)?
+
+action flowDrop
+  let id = flowGone
+  flowGone = ""
+  flowRemove(id)?
+  toast("Workflow removed")
+
+action flowPrompt(w: Workflow)
+  flowAskNow(w.id)?
+  toast("Asked", `Rook asked in ${autoChanName(w.channel)}.`)
+
+watch failure(flowFlip)
+  let f = failure(flowFlip)
+  if f toast("Could not change that", f, "error")
+
+watch failure(flowDrop)
+  let f = failure(flowDrop)
+  if f toast("Could not remove it", f, "error")
+
+watch failure(flowPrompt)
+  let f = failure(flowPrompt)
+  if f toast("Could not ask", f, "error")
+
+fn flowStepWords(s: FlowStep): string
+  if s.kind == "post" return "Post a message in the channel"
+  if s.kind == "dm" return `Write to ${s.to == "runner" ? "whoever ran it" : (s.to.startsWith("field:") ? `the person answered in “${flowFieldsIn.find(f => `field:${f.name}` == s.to)?.label ?? "?"}”` : who(s.to).name)}`
+  if s.kind == "react" return `React with ${s.emoji}`
+  return "POST the answers to an address"
+
+component FlowSection(title: string, note: string)
+  column gap=10 padding=14 border="1px solid" border-color=line border-radius=14 class="flow-section"
+    column gap=2
+      text title font-weight=700 font-size=15
+      text note font-size=13 color=dim line-height=1.4
+    slot
+
+component FlowEditor
+  let canWrite = channels.filter(c => c.kind == "channel" && !c.archived && inChannel(c.id))
+  column gap=14 id="flow-editor"
+    row gap=10 align-items=center
+      button type=button aria-label="Back to the workflows" press={flowEditing = false} display=flex border=none background=transparent color=dim cursor=pointer padding=6 border-radius=8 id="flow-back"
+        hover background=card
+        icon "arrow-left" size=18
+      text (flowId == "" ? "New workflow" : `Edit “${flowNameIn}”`) font-size=20 font-weight=800 flex=1
+      Button "Cancel" variant="outline" press={flowEditing = false}
+      Button "Save workflow" press=flowKeep disabled=pending(flowKeep) id="flow-save"
+    text (flowSaveWhy != "" ? flowSaveWhy : (failure(flowKeep) ?? "")) color=danger font-size=13 min-height=18 id="flow-save-why"
+    FlowSection title="What it is" note="Its name is what its messages are signed with."
+      row gap=12 flex-wrap=wrap
+        column gap=6 flex=1 min-width=200
+          Label "Name" for="flow-name-in"
+          Input value=flowNameIn placeholder="Stand-up" id="flow-name-in"
+        column gap=6 flex=1 min-width=200
+          Label "Posts in"
+          NativeSelect value=flowChanIn change={flowChanIn = it} id="flow-chan-in"
+            for c in canWrite key=c.id
+              NativeSelectOption `${c.private ? "🔒 " : "# "}${c.name}` value=c.id
+      column gap=6
+        Label "What it is for" for="flow-about-in"
+        Input value=flowAboutIn placeholder="Three questions each morning" id="flow-about-in"
+    FlowSection title="How it starts" note="A command anyone can type, a button at the top of the channel, or Rook asking at an hour."
+      row gap=6 flex-wrap=wrap role=radiogroup aria-label="How it starts" id="flow-trig"
+        for k in [["slash", "A slash command"], ["button", "A button in the channel"], ["schedule", "On a schedule"]] key=k[0]
+          button k[1] type=button role=radio aria-checked=(flowTrigIn == k[0] ? "true" : "false") press={flowTrigIn = k[0]} height=32 padding="0 12px" border="1px solid" border-radius=9 font-size=13 font-weight=600 cursor=pointer border-color=(flowTrigIn == k[0] ? "accent" : "line") background=(flowTrigIn == k[0] ? "color-mix(in srgb, var(--accent) 12%, transparent)" : "transparent") color=(flowTrigIn == k[0] ? "accent" : "fg") class="flow-trig" data-kind=k[0]
+      if flowTrigIn == "slash"
+        row gap=8 align-items=center
+          text "/" font-family="ui-monospace, monospace" font-size=16 color=dim
+          Input value=flowCmdIn placeholder="standup" id="flow-cmd-in"
+      else if flowTrigIn == "schedule"
+        row gap=8 align-items=center flex-wrap=wrap
+          NativeSelect value=flowDaysIn size="sm" change={flowDaysIn = it} id="flow-days-in"
+            NativeSelectOption "Weekdays" value="weekdays"
+            NativeSelectOption "Every day" value="daily"
+            NativeSelectOption "Once a week" value="weekly"
+          if flowDaysIn == "weekly"
+            NativeSelect value=`${flowDayIn}` size="sm" change={flowDayIn = Number(it)} id="flow-day-in"
+              for d, n in flowDayNames() key=d
+                NativeSelectOption `on ${d}` value=`${n}`
+          NativeSelect value=`${flowHourIn}` size="sm" change={flowHourIn = Number(it)} id="flow-hour-in"
+            for h in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] key=h
+              NativeSelectOption `at ${flowHourWords(h)}` value=`${h}`
+          text `in your time zone (${time.zone()}). Rook asks in the channel, with the form's button.` font-size=12 color=dim
+      else
+        text "The button stands at the top of the channel, for everyone in it." font-size=13 color=dim
+    FlowSection title="The form" note="What it asks. In a step's words, {name} stands for an answer."
+      for f, i in flowFieldsIn key=i
+        column gap=8 padding=10 border-radius=10 background=card class="flow-field" data-n=`${i}`
+          row gap=8 align-items=center flex-wrap=wrap
+            Input value=f.label placeholder="The question" input={flowFieldSet(i, "label", it)} flex=1 min-width=160 class="flow-field-label"
+            NativeSelect value=f.kind size="sm" change={flowFieldSet(i, "kind", it)} class="flow-field-kind"
+              for k in flowKinds() key=k[0]
+                NativeSelectOption k[1] value=k[0]
+            Checkbox value=f.required change={flowFieldSet(i, "required", it ? "yes" : "no")} class="flow-field-required"
+              text "Needed" font-size=13
+            row gap=0
+              button type=button aria-label="Move up" press=flowMoveField(i, -1) disabled=(i == 0) display=flex border=none background=transparent color=dim cursor=pointer padding=5 border-radius=6
+                disabled opacity=0.3
+                icon "arrow-up" size=14
+              button type=button aria-label="Move down" press=flowMoveField(i, 1) disabled=(i == flowFieldsIn.length - 1) display=flex border=none background=transparent color=dim cursor=pointer padding=5 border-radius=6
+                disabled opacity=0.3
+                icon "arrow-down" size=14
+              button type=button aria-label="Remove this question" press=flowDropField(i) display=flex border=none background=transparent color=dim cursor=pointer padding=5 border-radius=6 class="flow-field-drop"
+                hover color=danger
+                icon "trash-2" size=14
+          if f.kind == "choice"
+            Input value=f.options.join(", ") placeholder="The choices, with commas between" change={flowFieldSet(i, "options", it)} class="flow-field-options"
+          text `{${f.name}}` font-family="ui-monospace, monospace" font-size=12 color=dim class="flow-field-name"
+      Button variant="outline" size="sm" press=flowAddField disabled=(flowFieldsIn.length >= 12) id="flow-add-field"
+        icon "plus" size=14
+        text "Add a question"
+    FlowSection title="What happens" note="In order. {user} is whoever filled the form in, {date} today."
+      for s, i in flowStepsIn key=i
+        column gap=8 padding=10 border-radius=10 background=card class="flow-step" data-kind=s.kind
+          row gap=8 align-items=center
+            text `${i + 1}` width=22 height=22 border-radius=50% background="color-mix(in srgb, var(--accent) 16%, transparent)" color=accent font-size=12 font-weight=700 display=flex align-items=center justify-content=center flex-shrink=0
+            text flowStepWords(s) font-weight=600 font-size=14 flex=1
+            button type=button aria-label="Remove this step" press=flowDropStep(i) display=flex border=none background=transparent color=dim cursor=pointer padding=5 border-radius=6 class="flow-step-drop"
+              hover color=danger
+              icon "trash-2" size=14
+          if s.kind == "post" || s.kind == "dm"
+            textarea value=s.text input={flowStepSet(i, "text", it)} rows=4 aria-label="The words" placeholder="**From {user}:** …" width=100% box-sizing=border-box padding="8px 10px" border-radius=8 border="1px solid" border-color=line background=bg color=fg font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size=13 line-height=1.45 resize=vertical class="flow-step-text"
+          if s.kind == "dm"
+            NativeSelect value=s.to size="sm" change={flowStepSet(i, "to", it)} class="flow-step-to"
+              NativeSelectOption "To whoever filled it in" value="runner"
+              for f in flowFieldsIn.filter(f => f.kind == "person") key=f.name
+                NativeSelectOption `To the person answered in “${f.label}”` value=`field:${f.name}`
+              for p in people.filter(p => p.active && !p.bot) key=p.id
+                NativeSelectOption `To ${p.name}` value=p.id
+          if s.kind == "react"
+            row gap=4 flex-wrap=wrap
+              for e in ["✅", "👀", "🚨", "🙏", "🎉", "📌"] key=e
+                button e type=button press=flowStepSet(i, "emoji", e) aria-pressed=(s.emoji == e ? "true" : "false") width=34 height=32 border="1px solid" border-radius=8 font-size=16 cursor=pointer border-color=(s.emoji == e ? "accent" : "line") background=(s.emoji == e ? "color-mix(in srgb, var(--accent) 12%, transparent)" : "transparent")
+          if s.kind == "webhook"
+            Input value=s.url type="url" placeholder="https://example.com/forms" input={flowStepSet(i, "url", it)} class="flow-step-url"
+      row gap=6 flex-wrap=wrap
+        for k in flowStepKinds() key=k[0]
+          Button variant="outline" size="sm" press=flowAddStep(k[0]) disabled=(flowStepsIn.length >= 8) class="flow-add-step" data-kind=k[0]
+            icon "plus" size=14
+            text k[1]
+
+component AutoFlows
+  if flowEditing
+    FlowEditor
+  else
+    column gap=16 id="auto-flows"
+      AutoHead title="Workflows" note="A form that becomes a message: a few questions, and what is done with the answers. Started by a command, a button in a channel, or at an hour."
+        if !amGuest
+          Button press=flowBlank id="flow-new"
+            icon "plus" size=15
+            text "New workflow"
+      if flowRows.length == 0
+        AutoEmpty mark="workflow" title="No workflows yet" note="Start from one of the three below, or from nothing."
+          view
+      for w in flowRows key=w.id
+        column gap=10 padding=14 border="1px solid" border-color=line border-radius=14 class="flow-card" data-id=w.id data-name=w.name data-active=(w.active ? "yes" : "no")
+          row gap=12 align-items=center flex-wrap=wrap
+            view width=36 height=36 border-radius=10 background="color-mix(in srgb, #e0a019 18%, transparent)" color=#b7791f display=flex align-items=center justify-content=center flex-shrink=0
+              icon "zap" size=18
+            column gap=1 min-width=0 flex=1 flex-basis=200
+              row gap=8 align-items=center flex-wrap=wrap
+                text w.name font-weight=700 font-size=15 class="flow-name"
+                Badge variant="outline" font-size=10
+                  text flowTrigWords(w) class="flow-trigger"
+                if !w.active
+                  Badge "off" variant="outline" font-size=10
+              text `${w.about == "" ? "" : `${w.about} · `}posts in ${autoChanName(w.channel)} · by ${who(w.by).name}` font-size=13 color=dim class="flow-about"
+            if w.by == meId || amAdmin
+              Switch value=w.active change={flowFlip(w, it)} aria-label=(w.active ? "Switch this workflow off" : "Switch this workflow on") class="flow-active"
+          row gap=6 flex-wrap=wrap
+            Button size="sm" variant="outline" press=flowStart(w.id, "page") disabled=!w.active class="flow-run"
+              icon "play" size=14
+              text "Fill it in"
+            Button size="sm" variant="outline" press={flowHistory = w.id} class="flow-history-open"
+              icon "history" size=14
+              text "History"
+            if w.by == meId || amAdmin
+              if flowRead(w.fields).trigger.kind == "schedule"
+                Button size="sm" variant="outline" press=flowPrompt(w) disabled=(pending(flowPrompt) || !w.active) class="flow-ask-now"
+                  icon "clock" size=14
+                  text "Ask now"
+              Button size="sm" variant="outline" press=flowEdit(w) class="flow-edit"
+                icon "pencil" size=14
+                text "Edit"
+              Button size="sm" variant="ghost" press={flowGone = w.id} class="flow-remove"
+                icon "trash-2" size=14
+                text "Remove"
+      if !amGuest
+        SetHead title="Start from a template"
+        grid gap=10 grid-template-columns="repeat(auto-fill, minmax(220px, 1fr))" id="flow-templates"
+          for t in flowTemplates() key=t.key
+            button type=button press=flowFrom(t) display=flex flex-direction=column align-items=flex-start gap=6 padding=14 border="1px solid" border-color=line border-radius=14 background=transparent color=fg text-align=left cursor=pointer class="flow-template" data-key=t.key
+              hover border-color=accent
+              hover background=card
+              view color=accent display=flex
+                AutoIcon name=t.mark size=20
+              text t.name font-weight=700 font-size=15
+              text t.about font-size=13 color=dim line-height=1.4
+              text `${plural(t.fields.length, "question", "questions")} · ${plural(t.steps.length, "step", "steps")}` font-size=12 color=dim
+    Dialog open=(flowHistory != "") title="History" description="The last fifty times it ran, newest first." width=560
+      column gap=8 max-height=60vh overflow-y=auto id="flow-history"
+        if flowRunRows.length == 0
+          text "It has not run yet." color=dim font-size=14 padding="12px 0"
+        for r in flowRunRows key=r.id
+          row gap=10 align-items=center padding="6px 0" border-bottom="1px solid" border-color=line class="flow-run-row"
+            if r.ok
+              icon "circle-check" size=16 color=#2bb673
+            else
+              icon "circle-alert" size=16 color=#e5484d
+            column gap=0 min-width=0 flex=1
+              text `${who(r.by).name} · ${r.via == "command" ? "by its command" : (r.via == "schedule" ? "on schedule" : (r.via == "prompt" || r.via == "link" ? "from Rook's prompt" : "by its button"))}` font-size=13 font-weight=600
+              text `${dayLabel(r.at, tick)} ${clockOf(r.at)} · ${r.note}` font-size=12 color=dim overflow=hidden text-overflow=ellipsis white-space=nowrap
+        row justify-content=flex-end padding-top=4
+          Button "Close" variant="outline" press={flowHistory = ""}
+    AlertDialog open=(flowGone != "")
+      AlertDialogContent size="sm"
+        AlertDialogHeader
+          AlertDialogTitle "Remove this workflow?"
+          AlertDialogDescription "Its command, button or schedule stops. What it already posted stays."
+        AlertDialogFooter
+          AlertDialogCancel "Keep it" press={flowGone = ""}
+          AlertDialogAction "Remove" variant="destructive" press=flowDrop id="flow-remove-yes"
+
+// ================================================================ the demo
+
+// What the demo shows of this area: an app's messages (an "Orders" webhook),
+// two workflows (a stand-up by its command, an incident report by its
+// button) with something each has posted, a command of the workspace's own,
+// and the line a call leaves behind. All of it is dated before what the
+// visitor has read, and nothing is added to their sidebar.
+// seed.mote's one line: `seedAutomation(w.id, uid, t)?`.
+fn seedAutomation(ws: string, owner: string, t: number): number
+  if (Webhook.has({workspace: ws})?) return 0
+  let rook = `${ws}:rook`
+  let maren = `${ws}:maren`
+  let workshop = Channel.one({workspace: ws, name: "workshop"})?
+  if workshop == none return 0
+  // An incoming webhook, and what it has said. (Its address is made anew by whoever wants to use it.)
+  let hook = Webhook.add({workspace: ws, channel: workshop.id, name: "Orders", token: crypto.hash(crypto.random(24))?, by: maren, at: t - 30 * 86400000, lastUsed: t - 400 * 60000})?
+  let orders = [[2500, "**New order** from Fjordsport, Bergen: 2 × Low Sun 4.9 m, 1 × Kelp 4.3 m.\n- **Wanted by:** 22 April\n- **Paid:** deposit"], [1700, "**New order** from a paddler in Tromsø: 1 × Heron 5.2 m, with the winter deck."], [400, "**Order changed**: Fjordsport now wants 3 × Low Sun 4.9 m. [See the order](https://example.com/orders/1184)"]]
+  for o in orders
+    Message.add({workspace: ws, channel: workshop.id, who: rook, text: `${o[1]}`, kind: "bot", as: "Orders", data: {hook: hook.id, icon: "📦"}, at: t - Number(o[0]) * 60000, sys: true})?
+  // Two workflows, and something each has posted.
+  let standup = Workflow.add({workspace: ws, channel: workshop.id, name: "Stand-up", about: "Three questions, posted where the workshop reads them", by: maren, template: "**Stand-up** from {user} · {date}\n- **Yesterday:** {yesterday}\n- **Today:** {today}\n- **In the way:** {anything_in_the_way}", fields: {v: 1, trigger: {kind: "slash", command: "standup", days: "weekdays", day: 1, hour: 9, zone: 0}, fields: [flowQ("Yesterday", "long", true, []), flowQ("Today", "long", true, []), flowQ("Anything in the way", "text", false, [])], steps: [flowS("post", "**Stand-up** from {user} · {date}\n- **Yesterday:** {yesterday}\n- **Today:** {today}\n- **In the way:** {anything_in_the_way}", "", "")]}})?
+  Workflow.add({workspace: ws, channel: workshop.id, name: "Incident report", about: "What broke, how badly, who has it", by: maren, template: "🚨 **Incident** reported by {user}\n> {what_happened}\n- **How bad:** {how_bad}\n- **On it:** {who_is_on_it}", fields: {v: 1, trigger: {kind: "button", command: "", days: "weekdays", day: 1, hour: 9, zone: 0}, fields: [flowQ("What happened", "long", true, []), flowQ("How bad", "choice", true, ["Low: a nuisance", "Medium: some people are stuck", "High: customers are affected"]), flowQ("Who is on it", "person", false, [])], steps: [flowS("post", "🚨 **Incident** reported by {user}\n> {what_happened}\n- **How bad:** {how_bad}\n- **On it:** {who_is_on_it}", "", ""), flowS("react", "", "", "🚨")]}})?
+  Message.add({workspace: ws, channel: workshop.id, who: rook, text: "**Stand-up** from @tobias · yesterday\n- **Yesterday:** Cut back the soft spot on hull 31 and laid new cloth.\n- **Today:** Sand 31, fit the rudder cable guide on 28.\n- **In the way:** Deck line is low until the order lands.", kind: "workflow", as: "Stand-up", data: {flow: standup.id, by: `${ws}:tobias`}, at: t - 1320 * 60000, sys: true})?
+  // A call that happened, as it is left in the conversation.
+  Message.add({workspace: ws, channel: workshop.id, who: `${ws}:tobias`, text: "was in a call with Noor Haddad and Kofi Mensah for 12 min", kind: "system", data: {event: "call", lasted: 720000, people: [`${ws}:tobias`, `${ws}:noor`, `${ws}:kofi`]}, at: t - 1270 * 60000, sys: true})?
+  // A command of the workspace's own. (By SQL on the model's table: a fn of
+  // the back end cannot name the model `Command`, H090. Nobody reads this
+  // workspace yet, so no page has to be told.)
+  sql.run(sql.open("app")?, "insert or ignore into Command(id, workspace, name, about, reply, \"by\", hint, kind, address) values (?, ?, 'tides', 'The tide table for the week', ?, ?, '', 'reply', '')", [uid(), ws, "🌊 Tide table {args}: [this week at the slipway](https://example.com/tides). Asked by {user}.", maren])?
+  return 1

@@ -1,0 +1,521 @@
+// Slick: event subscriptions (outgoing webhooks). When something chosen
+// happens in a chosen channel (a message is posted, a reaction is added,
+// someone joins), a JSON body is POSTed to an address elsewhere.
+//
+//   - Signed. Every subscription has a secret of its own (shown once). The
+//     header `x-slick-signature: t=<ms>,v1=<hex>` is HMAC-SHA256 of
+//     "<t>.<body>" under that secret; `x-slick-event` and
+//     `x-slick-delivery` say what and which. (`outHmac` is the one seam:
+//     it is written out here from `crypto.hash` until `crypto.hmac` is in.)
+//   - Queued. An event becomes a Delivery row (models.mote) in the hook that
+//     sees it, and is sent after: at once (`detach`), and by a timer for what
+//     is due again. A row is claimed by one write, so nothing is sent twice
+//     at a time, and a back end that stops loses nothing: what was "sending"
+//     is "waiting" again when it starts.
+//   - Retried. Anything but a 2xx (or no answer in 8 s) is tried again after
+//     15 s, 1 min, 4 min, 16 min, 64 min (SLICK_HOOK_RETRY_MS is the first
+//     wait), six times in all, then marked failed. The log keeps each
+//     delivery's status code; an admin can send one again.
+//   - Kept off the back end's own network. An address must be https and name
+//     no user; it is sent to with `net.send(…, {public: true})`, which looks
+//     the host up once, refuses a loopback, private or link-local address,
+//     and connects to the very address it checked. A redirect is never
+//     followed blindly: a 307 or 308 is a step of its own, checked the same
+//     (three at most); any other 3xx is the answer, and the delivery failed.
+//     `SLICK_HOOK_ALLOW=host:port,…` names addresses sent to regardless
+//     (a service of one's own; the tests' receiver), for that port only.
+//
+// What is never sent: anything of a DM, of a private channel unless that
+// channel was chosen by an admin who is in it, a system line, or what an app
+// itself said (a webhook that answered its own event would never stop).
+
+// ================================================================ the address
+
+fn outIsV4(h: string): bool = re.test(h, r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$")
+
+// Why an address may not be kept as one to send to; "" when it may. (Said
+// when it is saved, so that whoever types it learns at once; what keeps the
+// back end off its own network is `outPost`, at every send.)
+fn outSafe(url: string): string
+  let m = re.find(url.trim(), r"^(https?)://([^/?#\s]*)([^\s]*)$", "i")
+  if m == none return "an address starts with https://"
+  let scheme = m.groups[0].toLowerCase()
+  let authority = m.groups[1].toLowerCase()
+  if authority.includes("@") return "an address may not carry a name or a password"
+  if authority == "" return "that address has no host"
+  if allowedHere(url.trim(), env("SLICK_HOOK_ALLOW")).length > 0 return ""
+  if scheme != "https" return "an address starts with https://"
+  if authority.startsWith("[") return "write the address as a name, not as numbers in brackets"
+  let host = re.replace(authority.split(":")[0], r"\.$", "")
+  if !re.test(host, r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") return "that is not a host's name"
+  if host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".lan") || host.endsWith(".home.arpa") || !host.includes(".") return "that address is on the back end's own machine or network"
+  if re.test(host, r"^[0-9x.a-f]+$") && !outIsV4(host) return "write the address as a name, or as four numbers"
+  let found = net.lookup(host) else []
+  if found.length == 0 return "that host's name could not be looked up"
+  for a in found
+    if !net.public(a) return "that address is on the back end's own machine or network"
+  return ""
+
+shape OutAnswer
+  status: number
+  text: string
+
+// One POST to an address a person gave. Fails when nothing answers, or when
+// a step is refused (`net`'s words say why).
+fn outPost(url: string, headers: json, body: string, timeout: number): OutAnswer
+  let at = url.trim()
+  let hop = 0
+  while hop < 4
+    let r = net.send("POST", at, {public: true, allow: allowedHere(at, env("SLICK_HOOK_ALLOW")), redirect: "manual", headers, body, timeout, max: 1000000})?
+    if (r.status == 307 || r.status == 308) && r.location != "" && hop < 3
+      at = r.location
+      hop += 1
+      continue
+    return {status: r.status, text: r.text}
+  fail("it leads on and on")?
+
+// ================================================================ the signature
+
+fn outXor(a: number, b: number): number
+  let r = 0
+  let bit = 1
+  while bit < 256
+    if Math.floor(a / bit) % 2 != Math.floor(b / bit) % 2 r += bit
+    bit *= 2
+  return r
+
+// HMAC-SHA256, as hex (RFC 2104), from SHA-256 alone. (The seam: when
+// `crypto.hmac(key, message)` is there, this fn is that one call, and
+// `outXor` goes.)
+fn outHmac(key: string, message: string): string
+  let k = bytes(key)
+  if k.length > 64 k = bytes.hex(crypto.hash(k)?)?
+  let inner = bytes.new(64)
+  let outer = bytes.new(64)
+  let i = 0
+  while i < 64
+    let b = i < k.length ? k[i] : 0
+    inner[i] = outXor(b, 54)
+    outer[i] = outXor(b, 92)
+    i += 1
+  let first = crypto.hash(bytes.join([inner, bytes(message)]))?
+  return crypto.hash(bytes.join([outer, bytes.hex(first)?]))?
+
+fn outSigned(secret: string, at: number, body: string): string
+  return `t=${at},v1=${outHmac(secret, `${at}.${body}`)?}`
+
+// ================================================================ the queue
+
+fn outEvents(): string[][] = [["message.posted", "A message is posted", "message-square-text"], ["reaction.added", "A reaction is added", "smile-plus"], ["member.joined", "Someone joins a channel", "users"]]
+
+fn outFirstWait(): number = env("SLICK_HOOK_RETRY_MS") == "" ? 15000 : Number(env("SLICK_HOOK_RETRY_MS"))
+fn outTries(): number = 6
+
+fn outUserOf(ws: string, id: string): json
+  let p = Profile.one({workspace: ws, user: id})?
+  return {id, name: p?.name ?? "Someone", handle: p?.handle ?? "", app: p?.bot ?? false}
+
+// A subscription's own account of its deliveries (the page shows it): the
+// newest one, and how many wait.
+fn outCount(sub: string): number
+  let last = Delivery.find({sub}, {order: "at desc", limit: 1})?
+  let waiting = Delivery.count({sub, state: ["waiting", "sending"]})?
+  if (Subscription.has({id: sub})?) Subscription.set(sub, {lastAt: last.at(0)?.at ?? 0, lastStatus: last.at(0)?.status ?? 0, lastState: last.at(0)?.state ?? "", waiting})?
+  return waiting
+
+// One more delivery in the queue, sent at once.
+fn outQueue(ws: string, sub: string, event: string, body: string): string
+  let at = now()
+  let d = Delivery.add({workspace: ws, sub, event, body, next: at, at})?
+  outCount(sub)?
+  detach outDeliver(d.id)
+  return d.id
+
+// An event of a channel, for every subscription that asked for it there.
+fn outEmit(ws: string, channel: string, event: string, detail: json): number
+  let subs = Subscription.find({workspace: ws, active: true})?
+  if subs.length == 0 return 0
+  let c = Channel.get(channel)?
+  let w = Workspace.get(ws)?
+  if c == none || w == none || c.kind != "channel" return 0
+  let n = 0
+  for s in subs
+    if !s.events.includes(event) continue
+    if s.channels.includes("*") ? c.private : !s.channels.includes(channel) continue
+    outQueue(ws, s.id, event, JSON.stringify({...detail, type: event, at: now(), workspace: {id: w.id, slug: w.slug, name: w.name}, channel: {id: c.id, name: c.name, private: c.private}}))?
+    n += 1
+  return n
+
+fn outDone(id: string, sub: string, state: string, status: number, tries: number, note: string, next: number): number
+  Delivery.set(id, {state, status, tries, note, next, done: state == "waiting" ? 0 : now()})?
+  outCount(sub)?
+  return 1
+
+// One delivery: claimed, sent, and marked done, to try again, or failed.
+fn outDeliver(id: string): number
+  let claimed = 0
+  atomic
+    claimed = Delivery.setAll({id, state: "waiting"}, {state: "sending"})?
+  if claimed != 1 return 0
+  let job = Delivery.get(id)?
+  if job == none return 0
+  let s = Subscription.get(job.sub)?
+  if s == none || !s.active return outDone(id, job.sub, "failed", 0, job.tries, "the subscription was paused or removed", 0)?
+  let why = outSafe(s.url)
+  if why != "" return outDone(id, job.sub, "failed", 0, job.tries + 1, `not sent: ${why}`, 0)?
+  let at = now()
+  let body = job.body ?? ""
+  let sent = outPost(s.url, {"content-type": "application/json", "user-agent": "Slick-Hooks/1", "x-slick-event": job.event, "x-slick-delivery": job.id, "x-slick-signature": outSigned(s.secret ?? "", at, body)?}, body, 8000) else err => ({status: err.includes("not a public address") ? -1 : 0, text: ""})
+  let tries = job.tries + 1
+  // (An address that leads into the back end's own network is not tried again.)
+  if sent.status == -1 return outDone(id, job.sub, "failed", 0, tries, "not sent: it leads to an address on the back end's own machine or network", 0)?
+  if sent.status >= 200 && sent.status < 300 return outDone(id, job.sub, "done", sent.status, tries, "", 0)?
+  let note = sent.status == 0 ? "no answer" : `answered ${sent.status}`
+  if tries >= outTries()
+    outDone(id, job.sub, "failed", sent.status, tries, `${note}; given up after ${tries} tries`, 0)?
+  else
+    outDone(id, job.sub, "waiting", sent.status, tries, `${note}; trying again`, now() + outFirstWait() * Math.pow(4, tries - 1))?
+  return 0
+
+// What a stop left half sent is waiting again.
+server start
+  Delivery.setAll({state: "sending"}, {state: "waiting"})?
+
+// What is due (again): in the order it was queued.
+server every 3000
+  for j in Delivery.find({state: "waiting", next: before(now() + 1)}, {order: "at", limit: 25})?
+    outDeliver(j.id) else 0
+  Delivery.del({state: ["done", "failed"], done: before(now() - 14 * 86400000)})?
+
+// ---- The events themselves.
+server after Message.add(m)
+  if ["system", "bot", "workflow", "call"].includes(m.kind) || m.deleted return
+  outEmit(m.workspace, m.channel, "message.posted", {message: {id: m.id, text: m.text, kind: m.kind, at: m.at, thread: m.parent ?? "", user: outUserOf(m.workspace, m.who)?}})?
+
+server after Reaction.add(r)
+  if r.who.includes(":") return
+  outEmit(r.workspace, r.channel, "reaction.added", {reaction: {emoji: r.emoji, message: r.message, user: outUserOf(r.workspace, r.who)?}})?
+
+server after ChannelMember.add(cm)
+  if cm.quiet return
+  outEmit(cm.workspace, cm.channel, "member.joined", {user: outUserOf(cm.workspace, cm.user)?, by: cm.by})?
+
+// ================================================================ managing them
+
+shape SubIn
+  name: string
+  url: string
+  events: string[]
+  // "*" alone is every public channel.
+  channels: string[]
+
+shape SubMade
+  id: string
+  secret: string
+
+fn subClean(ws: string, uid: string, s: SubIn): SubIn
+  let name = s.name.trim()
+  if name == "" || name.length > 60 fail("give it a name (60 letters at most)")?
+  let url = s.url.trim()
+  if url.length > 500 fail("that address is too long")?
+  let why = outSafe(url)
+  if why != "" fail(why)?
+  let events = outEvents().map(e => e[0]).filter(e => s.events.includes(e))
+  if events.length == 0 fail("choose at least one event")?
+  if s.channels.includes("*") return {name, url, events, channels: ["*"]}
+  let chans: string[] = []
+  for id in s.channels.slice(0, 100)
+    hookChannel(ws, id, uid)?
+    if !chans.includes(id) chans.push(id)
+  if chans.length == 0 fail("choose at least one channel, or every public one")?
+  return {name, url, events, channels: chans}
+
+server fn subCreate(ws: string, s: SubIn): SubMade requires signedIn
+  adminRoleOf(ws)?
+  let caller = callerId()?
+  let c = subClean(ws, caller, s)?
+  if Subscription.count({workspace: ws})? >= 25 fail("twenty-five subscriptions a workspace is the most")?
+  let secret = crypto.random(24)
+  let made = Subscription.add({workspace: ws, name: c.name, url: c.url, secret, events: c.events, channels: c.channels, by: caller})?
+  audit(ws, caller, "subscription.create", made.id, {name: c.name, url: c.url, events: c.events})?
+  return {id: made.id, secret}
+
+// A subscription an admin of its workspace asks about.
+fn subOf(id: string): Subscription
+  let s = Subscription.get(id)?
+  if s
+    adminRoleOf(s.workspace)?
+    return s
+  fail("there is no such subscription")?
+
+server fn subSave(id: string, s: SubIn, active: bool): number requires signedIn
+  let had = subOf(id)?
+  let uid = callerId()?
+  let c = subClean(had.workspace, uid, s)?
+  Subscription.set(id, {name: c.name, url: c.url, events: c.events, channels: c.channels, active})?
+  audit(had.workspace, uid, "subscription.change", id, {name: c.name, url: c.url, active})?
+  return 1
+
+server fn subActive(id: string, active: bool): number requires signedIn
+  let had = subOf(id)?
+  Subscription.set(id, {active})?
+  audit(had.workspace, callerId()?, "subscription.change", id, {name: had.name, active})?
+  return 1
+
+server fn subSecret(id: string): string requires signedIn
+  let had = subOf(id)?
+  let secret = crypto.random(24)
+  Subscription.set(id, {secret})?
+  audit(had.workspace, callerId()?, "subscription.secret", id, {name: had.name})?
+  return secret
+
+// (Its deliveries go with it: the model's cascade.)
+server fn subRemove(id: string): number requires signedIn
+  let had = subOf(id)?
+  Subscription.del(id)?
+  audit(had.workspace, callerId()?, "subscription.remove", id, {name: had.name})?
+  return 1
+
+// A "ping": an event of its own, to see the other end answer.
+server fn subPing(id: string): number requires signedIn
+  let had = subOf(id)?
+  let w = Workspace.get(had.workspace)?
+  outQueue(had.workspace, id, "ping", JSON.stringify({type: "ping", at: now(), workspace: {id: had.workspace, slug: w?.slug ?? "", name: w?.name ?? ""}, subscription: {id, name: had.name}}))?
+  return 1
+
+// A delivery sent again, as a new one (the body is the same; the signature is of now).
+server fn subAgain(delivery: string): number requires signedIn
+  let d = Delivery.get(delivery)?
+  if d == none fail("there is no such delivery")?
+  if d
+    subOf(d.sub)?
+    outQueue(d.workspace, d.sub, d.event, d.body ?? "")?
+  return 1
+
+// ================================================================ the page
+
+// (Read by the model's own rule: admins. Kept current by the model.)
+live autoSubs: Subscription[] = Subscription.find({workspace: wsId}, {order: "at"}) else []
+state subAsk = false
+state subEdit = ""
+state subNameIn = ""
+state subUrlIn = ""
+state subEventsIn: string[] = []
+state subAllIn = true
+state subChansIn: string[] = []
+state subWhy = ""
+state subShown = ""
+state subShownFor = ""
+state subLogOf = ""
+state subGone = ""
+live subLogRows: Delivery[] = Delivery.find({sub: subLogOf}, {order: "at desc", limit: 60}) else []
+
+fn subChanWords(ids: string[]): string
+  if ids.includes("*") return "every public channel"
+  return ids.length > 3 ? `${ids.slice(0, 3).map(id => autoChanName(id)).join(", ")} and ${ids.length - 3} more` : ids.map(id => autoChanName(id)).join(", ")
+
+fn subEventWords(e: string): string = outEvents().find(x => x[0] == e)?.at(1) ?? (e == "ping" ? "A ping from this page" : e)
+
+fn subHost(url: string): string = autoHost(url)
+
+action subNew
+  subEdit = ""
+  subNameIn = ""
+  subUrlIn = ""
+  subEventsIn = ["message.posted"]
+  subAllIn = true
+  subChansIn = []
+  subWhy = ""
+  subAsk = true
+
+action subOpen(s: Subscription)
+  subEdit = s.id
+  subNameIn = s.name
+  subUrlIn = s.url
+  subEventsIn = [...s.events]
+  subAllIn = s.channels.includes("*")
+  subChansIn = s.channels.includes("*") ? [] : [...s.channels]
+  subWhy = ""
+  subAsk = true
+
+action subToggleEvent(e: string, on: bool)
+  subEventsIn = on ? [...subEventsIn.filter(x => x != e), e] : subEventsIn.filter(x => x != e)
+
+action subToggleChan(id: string, on: bool)
+  subChansIn = on ? [...subChansIn.filter(x => x != id), id] : subChansIn.filter(x => x != id)
+
+action subKeep
+  subWhy = ""
+  if subNameIn.trim() == ""
+    subWhy = "Give it a name."
+    return
+  if subEventsIn.length == 0
+    subWhy = "Choose at least one event."
+    return
+  if !subAllIn && subChansIn.length == 0
+    subWhy = "Choose at least one channel, or every public one."
+    return
+  let body = {name: subNameIn, url: subUrlIn, events: subEventsIn, channels: subAllIn ? ["*"] : subChansIn}
+  if subEdit == ""
+    let made = subCreate(wsId, body)?
+    subShown = made.secret
+    subShownFor = subNameIn.trim()
+  else
+    subSave(subEdit, body, autoSubs.find(s => s.id == subEdit)?.active ?? true)?
+    toast("Saved")
+  subAsk = false
+
+action subFlip(s: Subscription, on: bool)
+  subActive(s.id, on)?
+
+action subNewSecret(s: Subscription)
+  subShown = subSecret(s.id)?
+  subShownFor = s.name
+
+action subSendPing(s: Subscription)
+  subPing(s.id)?
+  subLogOf = s.id
+
+action subSendAgain(id: string)
+  subAgain(id)?
+
+action subDrop
+  let id = subGone
+  subGone = ""
+  subRemove(id)?
+  toast("Subscription removed")
+
+watch failure(subFlip)
+  let f = failure(subFlip)
+  if f toast("Could not change that", f, "error")
+
+watch failure(subNewSecret)
+  let f = failure(subNewSecret)
+  if f toast("Could not make a new secret", f, "error")
+
+watch failure(subSendPing)
+  let f = failure(subSendPing)
+  if f toast("The ping was not queued", f, "error")
+
+watch failure(subSendAgain)
+  let f = failure(subSendAgain)
+  if f toast("Could not send it again", f, "error")
+
+watch failure(subDrop)
+  let f = failure(subDrop)
+  if f toast("Could not remove it", f, "error")
+
+component AutoEvents
+  column gap=16 id="auto-events"
+    AutoHead title="Event subscriptions" note="Tell another service what happens here. Each event is a signed JSON body POSTed to your address; one that does not arrive is tried again, and every delivery is in the log."
+      Button press=subNew id="sub-new"
+        icon "plus" size=15
+        text "New subscription"
+    if autoSubs.length == 0
+      AutoEmpty mark="radio" title="Nothing is subscribed" note="Choose events, channels and an https address: messages, reactions and joins are sent there as they happen."
+        Button variant="outline" press=subNew
+          text "Subscribe an address"
+    for s in autoSubs key=s.id
+      column gap=10 padding=14 border="1px solid" border-color=line border-radius=14 class="sub-card" data-id=s.id data-name=s.name
+        row gap=12 align-items=center flex-wrap=wrap
+          view width=36 height=36 border-radius=10 background="color-mix(in srgb, var(--accent) 14%, transparent)" color=accent display=flex align-items=center justify-content=center flex-shrink=0
+            icon "radio" size=18
+          column gap=1 min-width=0 flex=1 flex-basis=200
+            row gap=8 align-items=center flex-wrap=wrap
+              text s.name font-weight=700 font-size=15 class="sub-name"
+              if !s.active
+                Badge "paused" variant="outline" font-size=10
+              if s.waiting > 0
+                Badge variant="secondary" font-size=10
+                  text `${s.waiting} waiting`
+            text `→ ${subHost(s.url)} · ${subChanWords(s.channels)}` font-size=13 color=dim overflow=hidden text-overflow=ellipsis class="sub-about"
+          row gap=6 align-items=center
+            if s.lastAt > 0
+              AutoStatus status=s.lastStatus
+              text autoAgo(s.lastAt) font-size=12 color=dim
+            Switch value=s.active change={subFlip(s, it)} aria-label=(s.active ? "Pause this subscription" : "Resume this subscription") class="sub-active"
+        row gap=6 flex-wrap=wrap
+          for e in s.events key=e
+            Badge variant="outline"
+              text subEventWords(e) font-size=12
+        row gap=6 flex-wrap=wrap
+          Button size="sm" variant="outline" press=subSendPing(s) disabled=(pending(subSendPing) || !s.active) class="sub-ping"
+            icon "send" size=14
+            text "Send a ping"
+          Button size="sm" variant="outline" press={subLogOf = s.id} class="sub-log-open"
+            icon "history" size=14
+            text "Deliveries"
+          Button size="sm" variant="outline" press=subOpen(s) class="sub-edit"
+            icon "pencil" size=14
+            text "Edit"
+          Button size="sm" variant="outline" press=subNewSecret(s) disabled=pending(subNewSecret) class="sub-secret"
+            icon "key-round" size=14
+            text "New secret"
+          Button size="sm" variant="ghost" press={subGone = s.id} class="sub-remove"
+            icon "trash-2" size=14
+            text "Remove"
+    column gap=6 padding=14 border-radius=14 background=card font-size=13 color=dim line-height=1.5
+      text "Checking that a body is ours" font-weight=700 color=fg
+      text "Each POST carries x-slick-signature: t=<milliseconds>,v1=<hex>. v1 is HMAC-SHA256 of “<t>.<the body as sent>” under the subscription's secret. Answer with any 2xx within eight seconds; anything else is tried again, six times in all, further apart each time."
+  Dialog open=subAsk title=(subEdit == "" ? "New event subscription" : "Edit subscription") width=520
+    column gap=14 id="sub-form"
+      column gap=6
+        Label "Name" for="sub-name-in"
+        Input value=subNameIn placeholder="Order desk, Status page…" id="sub-name-in"
+      column gap=6
+        Label "Send to" for="sub-url-in"
+        Input value=subUrlIn placeholder="https://example.com/slick" type="url" id="sub-url-in"
+        text "An https address on the public internet." font-size=12 color=dim
+      column gap=6
+        Label "When"
+        for e in outEvents() key=e[0]
+          Checkbox value=subEventsIn.includes(e[0]) change={subToggleEvent(e[0], it)} class="sub-event" data-event=e[0]
+            text e[1] font-size=14
+      column gap=6
+        Label "Where"
+        Checkbox value=subAllIn change={subAllIn = it} id="sub-all"
+          text "Every public channel, also those made later" font-size=14
+        if !subAllIn
+          column gap=4 max-height=160 overflow-y=auto padding="8px 10px" border="1px solid" border-color=line border-radius=10 id="sub-chans"
+            for c in channels.filter(c => c.kind == "channel" && !c.archived && (!c.private || inChannel(c.id))) key=c.id
+              Checkbox value=subChansIn.includes(c.id) change={subToggleChan(c.id, it)} class="sub-chan" data-name=c.name
+                text `${c.private ? "🔒 " : "# "}${c.name}` font-size=14
+      text (subWhy != "" ? subWhy : (failure(subKeep) ?? "")) color=danger font-size=13 min-height=18 id="sub-why"
+      row gap=8 justify-content=flex-end
+        Button "Cancel" variant="outline" press={subAsk = false}
+        Button (subEdit == "" ? "Subscribe" : "Save") press=subKeep disabled=pending(subKeep) id="sub-save"
+  Dialog open=(subShown != "") title=`The secret of “${subShownFor}”` description="Copy it now: it is shown this once. Your service uses it to check that a body came from here." width=520
+    column gap=12 id="sub-shown"
+      AutoCopy value=subShown label="The signing secret"
+      row justify-content=flex-end
+        Button "I have copied it" press={subShown = ""} id="sub-shown-done"
+  Dialog open=(subLogOf != "") title="Deliveries" description="The last sixty, newest first, with what the other end answered." width=640
+    column gap=8 max-height=60vh overflow-y=auto id="sub-log"
+      if subLogRows.length == 0
+        text "Nothing has been sent yet." color=dim font-size=14 padding="12px 0"
+      for r in subLogRows key=r.id
+        row gap=10 align-items=center padding="6px 0" border-bottom="1px solid" border-color=line class="sub-log-row" data-state=r.state data-status=`${r.status}` data-event=r.event
+          AutoStatus status=r.status
+          column gap=0 min-width=0 flex=1
+            row gap=6 align-items=center
+              text subEventWords(r.event) font-size=13 font-weight=600
+              if r.state == "waiting" || r.state == "sending"
+                Badge variant="secondary" font-size=10
+                  text (r.tries == 0 ? "on its way" : `try ${r.tries + 1} ${r.next > tick ? "soon" : "now"}`)
+              else if r.state == "failed"
+                Badge "failed" variant="destructive" font-size=10
+            text `${dayLabel(r.at, tick)} ${clockOf(r.at)} · ${plural(r.tries, "try", "tries")}${r.note == "" ? "" : ` · ${r.note}`}` font-size=12 color=dim overflow=hidden text-overflow=ellipsis white-space=nowrap
+          if r.state == "done" || r.state == "failed"
+            Button size="sm" variant="ghost" press=subSendAgain(r.id) disabled=pending(subSendAgain) class="sub-again"
+              icon "rotate-cw" size=14
+              text "Send again"
+      row justify-content=flex-end padding-top=4
+        Button "Close" variant="outline" press={subLogOf = ""}
+  AlertDialog open=(subGone != "")
+    AlertDialogContent size="sm"
+      AlertDialogHeader
+        AlertDialogTitle "Remove this subscription?"
+        AlertDialogDescription "Nothing more is sent to its address, and its log goes with it."
+      AlertDialogFooter
+        AlertDialogCancel "Keep it" press={subGone = ""}
+        AlertDialogAction "Remove" variant="destructive" press=subDrop id="sub-remove-yes"

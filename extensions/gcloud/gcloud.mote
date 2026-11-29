@@ -1,0 +1,274 @@
+// Google Cloud and Google's APIs: the core every service of this extension is over. Who
+// asks (a service account's key, the metadata server of a back end on GCP, a person's own
+// OAuth token, or an API key), the access token each gives, kept until a little before it
+// ends, and one call with Google's error shape as kinds. Each service is a file of its own:
+//
+//   use "pkg:gcloud/storage.mote"        (each takes this file itself)
+//
+// Every call takes the one who asks, a GcloudAuth, so that the same fn works for the back
+// end's own account and for a signed-in person's Drive or Calendar:
+//
+//   gcloudAuth(scopes)            the back end: its service account, else the metadata server
+//   gcloudAs(person, scopes)      the service account acting as a Workspace person
+//                                 (domain-wide delegation: Gmail, Calendar of the domain)
+//   gcloudUser(accessToken)       a person's own token, from an OAuth sign-in
+//                                 (`oauthToken(provider, user)` of the oauth extension)
+//   gcloudKey(key)                an API key (Maps; the Gemini API)
+//
+// Settings of the back end's surroundings:
+//
+//   GOOGLE_SERVICE_ACCOUNT          a service account's key file, its JSON whole. Read with
+//                                   `secret(…, "")`: it may be unset (on GCP the metadata
+//                                   server is asked), and it is never logged
+//   GOOGLE_APPLICATION_CREDENTIALS  or the path of that file
+//   GOOGLE_PROJECT                  the project (unsaid: the key file's project_id)
+//   GCE_METADATA_HOST               another address for the metadata server
+//   GOOGLE_API_URL                  another address for every API (a stand-in, an emulator);
+//   GOOGLE_API_URL_<SERVICE>        for one: _STORAGE, _SHEETS, _DRIVE, _CALENDAR, _GMAIL, _FCM,
+//                                   _PUBSUB, _BIGQUERY, _VERTEX, _GEMINI, _MAPS
+//
+// Every call can fail, with a sentence and a kind: "auth" (no token, or refused: 401, 403),
+// "missing" (404), "conflict" (409, 412: a precondition did not hold), "limited" (429, or a
+// rate limit's 403, after the tries), "invalid", "google" (5xx), "offline". `data` has
+// {status, code, said, reason}: Google's own status ("NOT_FOUND") and words.
+
+// Who asks. `kind`: "service" (the service account's key), "metadata" (the metadata server),
+// "user" (`token` is a person's access token), "key" (`token` is an API key). `subject`: the
+// person a service account acts as. `scopes`: what is asked for.
+shape GcloudAuth
+  kind: string
+  token: string?
+  subject: string?
+  scopes: string[]?
+
+fn gcloudOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn gcloudScope(scopes: string[]): string[] = scopes.length == 0 ? ["https://www.googleapis.com/auth/cloud-platform"] : scopes
+
+// The back end itself: by its service account's key where it has one, else the metadata server.
+fn gcloudAuth(scopes: string[]): GcloudAuth
+  let has = secret("GOOGLE_SERVICE_ACCOUNT", "") != "" || env("GOOGLE_APPLICATION_CREDENTIALS") != ""
+  return {kind: has ? "service" : "metadata", scopes: gcloudScope(scopes)}
+
+fn gcloudAs(subject: string, scopes: string[]): GcloudAuth = {kind: "service", subject, scopes: gcloudScope(scopes)}
+
+fn gcloudUser(token: string): GcloudAuth = {kind: "user", token}
+
+fn gcloudKey(key: string): GcloudAuth = {kind: "key", token: key}
+
+// ---- The service account
+
+// What the key file says (the fields that are used).
+shape GcloudAccount
+  email: string
+  key: string
+  keyId: string
+  project: string
+  tokenUri: string
+
+fn gcloudReadFile(path: string): string
+  let slash = path.lastIndexOf("/")
+  let folder = fs.folder(slash <= 0 ? "/" : path.slice(0, slash)) else err => fail(`The file ${path} is not there.`, {kind: "auth"})?
+  return folder.text(path.slice(slash + 1)) else err => fail(`The file ${path} cannot be read.`, {kind: "auth"})?
+
+fn gcloudAccount(): GcloudAccount
+  let said = secret("GOOGLE_SERVICE_ACCOUNT", "")
+  let path = env("GOOGLE_APPLICATION_CREDENTIALS")
+  if said == "" && path == "" fail("There is no service account: set GOOGLE_SERVICE_ACCOUNT to its key file's JSON (or GOOGLE_APPLICATION_CREDENTIALS to its path), or run on GCP.", {kind: "auth"})?
+  let text = said != "" ? said : gcloudReadFile(path)?
+  let j = JSON.parse(text) else err => fail("GOOGLE_SERVICE_ACCOUNT is not a key file's JSON.", {kind: "auth"})?
+  if `${j.type ?? ""}` != "service_account" || j.private_key == none || j.client_email == none fail("That key file is not a service account's (its type is not service_account, or it has no private_key).", {kind: "auth"})?
+  return {email: `${j.client_email}`, key: `${j.private_key}`, keyId: `${j.private_key_id ?? ""}`, project: `${j.project_id ?? ""}`, tokenUri: `${j.token_uri ?? "https://oauth2.googleapis.com/token"}`}
+
+// The project calls are for: GOOGLE_PROJECT, else the key file's.
+fn gcloudProject(): string
+  let said = env("GOOGLE_PROJECT")
+  if said != "" return said
+  let a = gcloudAccount() else err => none
+  if a == none || a.project == "" fail("Say which project: set GOOGLE_PROJECT.", {kind: "invalid"})?
+  return a?.project ?? ""
+
+// base64url, with no padding (what a JWT is written in).
+fn gcloudB64(b: bytes): string = b.base64().replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
+
+// The assertion a service account trades for an access token (RFC 7523): signed by its key,
+// for its token address, good for an hour.
+fn gcloudAssertion(a: GcloudAccount, scopes: string[], subject: string, at: number): string
+  let iat = Math.floor(at / 1000)
+  let claims = {iss: a.email, scope: scopes.join(" "), aud: a.tokenUri, iat, exp: iat + 3600, sub: subject == "" ? none : subject}
+  return crypto.jwt.sign(a.key, claims, {alg: "RS256", kid: a.keyId == "" ? none : a.keyId})?
+
+// ---- Tokens, kept
+
+// Access tokens, by who and what for, until a little before they end. (Hidden: not on the admin page.)
+model GcloudKept
+  name: string key
+  token: string hidden
+  until: number
+
+shape GcloudToken
+  token: string
+  until: number
+
+fn gcloudFromAccount(scopes: string[], subject: string): GcloudToken
+  let a = gcloudAccount()?
+  let assertion = gcloudAssertion(a, scopes, subject, now())?
+  let r = net.send("POST", a.tokenUri, {form: {grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion}, retries: 2, idempotency: uid(), timeout: 15000}) else err => fail("Google's token address did not answer.", {kind: "offline"})?
+  if !r.ok fail(`Google gave no token for the service account: ${r.json?.error ?? r.status}${r.json?.error_description == none ? "" : `, ${r.json?.error_description}`}`, {kind: r.status >= 500 ? "google" : "auth", data: {status: r.status, code: `${r.json?.error ?? ""}`}})?
+  return {token: `${r.json?.access_token ?? ""}`, until: now() + (Number(r.json?.expires_in ?? 3600) || 3600) * 1000}
+
+fn gcloudFromMetadata(scopes: string[]): GcloudToken
+  let host = gcloudOr(env("GCE_METADATA_HOST"), "metadata.google.internal")
+  let scheme = host.includes("://") ? "" : "http://"
+  let r = net.send("GET", `${scheme}${host}/computeMetadata/v1/instance/service-accounts/default/token?scopes=${url.encode(scopes.join(","))}`, {headers: {"metadata-flavor": "Google"}, retries: 2, timeout: 3000}) else err => fail("This is not on GCP (its metadata server did not answer), and no service account was given: set GOOGLE_SERVICE_ACCOUNT.", {kind: "auth"})?
+  if !r.ok fail(`The metadata server gave no token: ${r.status} ${r.text.slice(0, 200)}`, {kind: "auth", data: {status: r.status}})?
+  return {token: `${r.json?.access_token ?? ""}`, until: now() + (Number(r.json?.expires_in ?? 3600) || 3600) * 1000}
+
+fn gcloudKeptName(auth: GcloudAuth): string = `${auth.kind}|${auth.subject ?? ""}|${(auth.scopes ?? []).join(" ")}`
+
+// The access token to ask with: a person's as given; the back end's kept, or fetched again
+// when less than five minutes are left of it.
+fn gcloudToken(auth: GcloudAuth): string
+  if auth.kind == "user" || auth.kind == "key"
+    if (auth.token ?? "") == "" fail("There is no token to ask with.", {kind: "auth"})?
+    return auth.token ?? ""
+  let scopes = gcloudScope(auth.scopes ?? [])
+  let name = gcloudKeptName(auth)
+  let kept = GcloudKept.get(name)?
+  if kept != none && kept.until - now() > 300000 && (kept.token ?? "") != ""
+    return kept.token ?? ""
+  let fresh = auth.kind == "service" ? gcloudFromAccount(scopes, auth.subject ?? "")? : gcloudFromMetadata(scopes)?
+  if fresh.token == "" fail("Google's answer held no access token.", {kind: "auth"})?
+  if kept == none
+    GcloudKept.add({name, token: fresh.token, until: fresh.until}) else none
+  else
+    GcloudKept.set(name, {token: fresh.token, until: fresh.until}) else none
+  return fresh.token
+
+fn gcloudForget(auth: GcloudAuth)
+  let name = gcloudKeptName(auth)
+  if GcloudKept.get(name)? != none
+    GcloudKept.del(name) else false
+
+// ---- Where each API is
+
+// An API's address: GOOGLE_API_URL_<SERVICE>, else GOOGLE_API_URL, else Google's own.
+fn gcloudBase(service: string, own: string): string
+  let one = env(`GOOGLE_API_URL_${service.toUpperCase()}`)
+  let all = env("GOOGLE_API_URL")
+  let said = one != "" ? one : all != "" ? all : own
+  let out = said
+  while out.endsWith("/")
+    out = out.slice(0, -1)
+  return out
+
+// ---- A call
+
+shape GcloudAnswer
+  status: number
+  ok: bool
+  headers: json
+  text: string
+  json: json
+  bytes: bytes
+
+// How a call is sent. `body`: JSON (anything but bytes and text) or `raw` bytes of `type`;
+// `tries`: in all, for a call that may be asked again; `bytes`: read the answer as bytes;
+// `headers`: more to send.
+shape GcloudAsk
+  body: json
+  raw: bytes?
+  type: string?
+  tries: number?
+  bytes: bool?
+  headers: json
+
+fn gcloudKind(status: number, reason: string): string
+  if status == 429 || reason.toLowerCase().includes("ratelimit") || reason == "quotaExceeded" || reason == "RESOURCE_EXHAUSTED" return "limited"
+  if status == 401 || status == 403 return "auth"
+  if status == 404 return "missing"
+  if status == 409 || status == 412 return "conflict"
+  if status >= 500 return "google"
+  return "invalid"
+
+fn gcloudRefused(what: string, a: GcloudAnswer)
+  let e = a.json?.error
+  // (OAuth's own answers say `error` as a word; Google's APIs as a record.)
+  let record = e != none && JSON.stringify(e).startsWith("{")
+  let errors: json[] = record ? e.errors ?? [] : []
+  let reason = `${errors[0]?.reason ?? (record ? e.status ?? "" : e ?? "")}`
+  let said = `${record ? e.message ?? "" : a.json?.error_description ?? ""}`
+  let code = `${record ? e.status ?? "" : e ?? ""}`
+  log.warn(`gcloud: ${what} was refused`, {status: a.status, code, reason})
+  fail(`Google refused to ${what}: ${code == "" ? a.status : code}${said == "" ? "" : `, ${said}`}`, {kind: gcloudKind(a.status, reason), data: {status: a.status, code, said, reason}})?
+
+fn gcloudAgain(status: number): bool = status == 429 || status >= 500
+
+// One request: the token (or key) said, tried again on 429 and 5xx up to its tries (after
+// Retry-After, else half a second, a second, …), once more with a new token on a 401 when
+// the token was a kept one.
+fn gcloudSend(auth: GcloudAuth, method: string, address: string, ask: GcloudAsk, what: string): GcloudAnswer
+  let tries = ask.tries ?? 1
+  let n = 0
+  let renewed = false
+  while true
+    n += 1
+    let headers = {}
+    for k in Object.keys(ask.headers ?? {})
+      headers[k] = ask.headers[k]
+    let at = address
+    if auth.kind == "key"
+      headers["x-goog-api-key"] = auth.token ?? ""
+    else
+      headers["authorization"] = `Bearer ${gcloudToken(auth)?}`
+    let body: json = none
+    if ask.raw != none
+      body = ask.raw
+      headers["content-type"] = ask.type ?? "application/octet-stream"
+    else if ask.body != none
+      body = JSON.stringify(ask.body)
+      headers["content-type"] = "application/json"
+    let a = net.send(method, at, {headers, body, bytes: ask.bytes == true, timeout: 60000}) else err => none
+    if a == none
+      if n < tries
+        time.sleep(500 * Math.pow(2, n - 1))
+        continue
+      fail(`Google did not answer (${what}).`, {kind: "offline"})?
+    let answer: GcloudAnswer = {status: a.status, ok: a.ok, headers: a.headers, text: a.text, json: a.json, bytes: a.bytes}
+    if a.ok || a.status == 308 return answer
+    if a.status == 401 && !renewed && (auth.kind == "service" || auth.kind == "metadata")
+      renewed = true
+      gcloudForget(auth)?
+      continue
+    if n < tries && gcloudAgain(a.status)
+      let after = Number(a.headers["retry-after"] ?? 0) || 0
+      time.sleep(after > 0 ? Math.min(after * 1000, 20000) : Math.min(500 * Math.pow(2, n - 1), 8000))
+      continue
+    return answer
+  return {status: 0, ok: false, headers: {}, text: "", json: none, bytes: bytes("")}
+
+// A request whose body and answer are JSON; a refusal is a failure.
+fn gcloudCall(auth: GcloudAuth, method: string, address: string, body: json, tries: number, what: string): json
+  let a = gcloudSend(auth, method, address, {body, tries}, what)?
+  if !a.ok gcloudRefused(what, a)?
+  return a.json ?? {}
+
+// A query's text: names and values encoded, those that are "" left out.
+fn gcloudQuery(fields: json): string
+  let out: string[] = []
+  for k in Object.keys(fields)
+    let v = fields[k]
+    if v != none && `${v}` != ""
+      out.push(`${url.encode(k)}=${url.encode(`${v}`)}`)
+  return out.length == 0 ? "" : `?${out.join("&")}`
+
+// A JSON body with what was not said left out.
+fn gcloudClean(v: json): json
+  if v == none return none
+  if Array.isArray(v) return v.map(gcloudClean)
+  if !JSON.stringify(v).startsWith("{") return v
+  let out = {}
+  for k in Object.keys(v)
+    if v[k] != none
+      out[k] = gcloudClean(v[k])
+  return out

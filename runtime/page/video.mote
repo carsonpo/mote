@@ -1,0 +1,1488 @@
+// `vid`: video on the page. The browser's codecs (WebCodecs) decode and
+// encode; the files are read and written by the MP4 battery (`MP`, in a
+// worker). A `video` value is {id, width, height, …}: `videos` keeps what
+// stands behind each id: the file's bytes, its video track and audio track
+// (per sample: offset, size, show time and duration in microseconds, key),
+// and the decoder's configuration.
+//
+// The part is one (the compiler asks for it as `VD`), in this order:
+//   what is kept · opening a file · decoding frames · drawing a frame ·
+//   clips and layers · colour · one frame of a film · pictures of a video ·
+//   sound · a sound of its own · the voices of a film · exporting a film
+
+host self, VideoDecoder, EncodedVideoChunk, VideoEncoder, VideoFrame
+host AudioContext, AudioEncoder, AudioData
+host OffscreenCanvas, ImageData, createImageBitmap
+host W // from parts not in this file
+
+// A signal's value (core.mote calls it `value`; here that name is also the
+// host's, on an iterator's step, so the signal's is written `signalValue`).
+short signalValue v
+// What stands behind a video: {fileBytes, videoTrack, audioTrack,
+// decoderSetup, shownWidth, shownHeight (after the file's turn), seconds,
+// soundStart, soundPromise}.
+short fileBytes d, videoTrack V, audioTrack A, decoderSetup cfg
+short shownWidth w, shownHeight h, seconds dur, soundStart as, soundPromise ab
+// A track: {kind (1 video, 2 sound), timescale, trackWidth, trackHeight, turn
+// (degrees), startTime, codec, codecSetup, count} and, per sample in the
+// file's (decoding) order: offsets, sizes, showTimes, lengths, key. A video
+// track also has showOrder (the samples' numbers, sorted by show time) and
+// sortedTimes (their show times in that order).
+short kind k, timescale ts, trackWidth w, trackHeight h, turn rot, startTime st
+short codecSetup cfg, count n, offsets off, sizes sz, showTimes ps, lengths du
+short showOrder ord, sortedTimes pt
+// A frame session's `idx`.
+short indexAt idx
+// A clip on show: {clip, index (among the clips), into (seconds into the
+// clip), strength (0 to 1: how far in it has come, by its dissolve or wipe),
+// leaving (0 to 1: how far the clip after it has pushed it out)} and then
+// {video, frame}.
+short clip x, index i, into u, strength a, video s, frame f
+// A voice: {samples (an AudioBuffer), offset (the second in it to start
+// from), at, len, envelope (how loud, `into` seconds in), pan (where, -1 to
+// 1), bus}. A clip's sound and a sound of its own are {samples, offset} and
+// {samples}.
+short samples b, offset o, envelope env
+// What colour is worked with (a WebGL canvas, made once): {canvas, context,
+// places (its program's uniforms), picture, curveTexture, lutTexture,
+// curveFrom, lutFrom (the lists those two were last made from)}.
+short context gl, places u, picture t, curveTexture ct, lutTexture lt, curveFrom cf, lutFrom lf
+// An image on its way to being a bitmap: {bitmap, waiting}.
+short bitmap v, waiting w
+
+part VD needs WK MP AU core
+  // ---- What is kept ----
+
+  // What stands behind each video's id; how far an export has got (0 to 1);
+  // the bitmap made of each `image`; the last few clips' stretched sound, by
+  // what was asked; the samples behind each sound's id.
+  let videos as vs = new Map()
+  let exportProgress as VP = signal(0)
+  let bitmaps as vbm = new WeakMap()
+  let clipSounds as vsc = new Map()
+  let sounds as vso = new Map()
+  // The last id given (videos and sounds count together), the one audio
+  // context, and the silence the browser's AAC encoder puts first (in
+  // samples; not known until an export has measured it).
+  let lastId as vn = 0
+  let audioContext as vac
+  let encoderPriming as vpr
+  // How loud the second of an export just mixed was: {peak, rms}, each
+  // [left, right] and then the same pair for every bus.
+  let exportLevels as VLV = signal({peak: [0, 0], rms: [0, 0]})
+  // What colour is worked with: not made until a grade is asked for; false
+  // when the browser cannot.
+  let gradeKit as vgk
+
+  fn videoState(video) as VS
+    let state = videos.get(video?.id)
+    if !state
+      throw Error("vid: this video is not open")
+    return state
+
+  fn videoClose(video) as VC
+    videos.delete(video?.id)
+
+  fn audioOut() as VAC
+    audioContext ||= new AudioContext({sampleRate: 48000})
+    return audioContext
+
+  // ---- Opening a file ----
+
+  fn videoOpen(bytes) as VO
+    if !(bytes instanceof Uint8Array)
+      throw Error("vid: this takes the bytes of a file")
+    if !self.VideoDecoder
+      throw Error("vid: this browser has no video decoder (WebCodecs)")
+    let view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+    let fragmented = "this file is fragmented, which is not read yet"
+    let at = 0
+    let moov
+    let hasFragments = 0
+    let hasKnownBox = 0
+    // The file's top boxes: each is a size (four bytes, big-endian), a name
+    // of four letters, and its content. Size 1 means the real size is in the
+    // eight bytes after the name; size 0 means the box goes to the file's end.
+    while at + 8 <= bytes.length
+      let size = view.getUint32(at)
+      let header = 8
+      let name = String.fromCharCode(bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7])
+      if size == 1 && at + 16 <= bytes.length
+        size = Number(view.getBigUint64(at + 8))
+        header = 16
+      else if !size
+        size = bytes.length - at
+      if size < header
+        break
+      if name == "moov"
+        moov = bytes.slice(at + header, at + size)
+      if name == "moof"
+        hasFragments = 1
+      if ["ftyp", "mdat", "moov", "free", "wide"].includes(name)
+        hasKnownBox = 1
+      at += size
+    if !moov
+      throw Error("vid: " + (hasFragments ? fragmented : hasKnownBox ? "the file has no index: it may be cut short" : "this is not an MP4 or MOV file"))
+    // The battery reads the index (`moov`) and gives back a table: a count of
+    // tracks, then each track's header, codec name, codec configuration and
+    // samples. Every number in it is little-endian (the `1`s below).
+    let table
+    try
+      table = wait W("MP", [0, moov], [1])
+    catch e
+      throw hasFragments ? Error("vid: " + fragmented) : e
+    let read = new DataView(table.buffer)
+    let decoder = new TextDecoder()
+    let tracks = []
+    let p = 4
+    let trackCount = read.getUint32(0, 1)
+    for trackNumber in 0..trackCount
+      let track = {
+        kind: read.getUint32(p, 1)
+        timescale: read.getUint32(p + 4, 1)
+        trackWidth: read.getUint32(p + 8, 1)
+        trackHeight: read.getUint32(p + 12, 1)
+        turn: read.getUint32(p + 16, 1)
+        startTime: read.getFloat64(p + 20, 1)
+      }
+      p += 28
+      let length = read.getUint32(p, 1)
+      track.codec = decoder.decode(table.subarray(p + 4, p + 4 + length))
+      p += 4 + length
+      length = read.getUint32(p, 1)
+      track.codecSetup = table.slice(p + 4, p + 4 + length)
+      p += 4 + length
+      let count = read.getUint32(p, 1)
+      track.count = count
+      // One tick of the track's clock, in microseconds.
+      let tick = 1e6 / track.timescale
+      p += 4
+      track.offsets = new Float64Array(count)
+      track.sizes = new Uint32Array(count)
+      track.showTimes = new Float64Array(count)
+      track.lengths = new Float64Array(count)
+      track.key = new Uint8Array(count)
+      // A sample is 32 bytes: offset (f64), decode time (f64), size (u32),
+      // duration (u32), how much later than its decode time it shows (i32),
+      // key (u32). Its show time is counted from where the track starts.
+      for j in 0..count
+        track.offsets[j] = read.getFloat64(p, 1)
+        track.sizes[j] = read.getUint32(p + 16, 1)
+        track.showTimes[j] = Math.round((read.getFloat64(p + 8, 1) + read.getInt32(p + 24, 1) - track.startTime) * tick)
+        track.lengths[j] = Math.round(read.getUint32(p + 20, 1) * tick)
+        track.key[j] = read.getUint32(p + 28, 1)
+        if track.offsets[j] + track.sizes[j] > bytes.length
+          throw Error("vid: the file is cut short")
+        p += 32
+      tracks.push(track)
+    let videoTrack = tracks.find(t => t.kind == 1 && t.count)
+    let audioTrack = tracks.find(t => t.kind == 2)
+    if !videoTrack
+      throw Error("vid: " + (hasFragments ? fragmented : "the file has no video track"))
+    // Samples are stored in the order they are decoded, which is not always
+    // the order they are shown.
+    videoTrack.showOrder = Uint32Array.from(videoTrack.showTimes.keys()).sort((a, b) => videoTrack.showTimes[a] - videoTrack.showTimes[b])
+    videoTrack.sortedTimes = Float64Array.from(videoTrack.showOrder, i => videoTrack.showTimes[i])
+    let setup = {
+      codec: videoTrack.codec
+      codedWidth: videoTrack.trackWidth
+      codedHeight: videoTrack.trackHeight
+      ...(videoTrack.codecSetup.length && {description: videoTrack.codecSetup})
+    }
+    if !(wait VideoDecoder.isConfigSupported(setup).catch(() => 0))?.supported
+      throw Error("vid: this browser cannot decode " + videoTrack.codec)
+    // The video lasts until its last frame shown has had its time.
+    let seconds = (videoTrack.sortedTimes[videoTrack.count - 1] + videoTrack.lengths[videoTrack.showOrder[videoTrack.count - 1]]) / 1e6
+    // A file turned a quarter (90 or 270 degrees) is shown with its sides swapped.
+    let sideways = videoTrack.turn % 180
+    lastId += 1
+    let id = lastId
+    let state = {
+      fileBytes: bytes
+      videoTrack
+      audioTrack
+      decoderSetup: setup
+      shownWidth: sideways ? videoTrack.trackHeight : videoTrack.trackWidth
+      shownHeight: sideways ? videoTrack.trackWidth : videoTrack.trackHeight
+      seconds
+      soundStart: 0
+    }
+    videos.set(id, state)
+    return {
+      id
+      width: state.shownWidth
+      height: state.shownHeight
+      duration: seconds
+      fps: Math.round(videoTrack.count / seconds * 100) / 100
+      frames: videoTrack.count
+      audio: !!audioTrack
+    }
+
+  // ---- Decoding frames ----
+
+  // The frame of `track` showing at `second`, numbered in show order: the
+  // last whose show time is not after it (a microsecond is allowed for
+  // rounding).
+  fn frameIndexAt(track, second) as VIX
+    let time = second * 1e6 + 1
+    let low = 0
+    let high = track.count - 1
+    while low < high
+      let middle = low + high + 1 >> 1
+      if track.sortedTimes[middle] <= time
+        low = middle
+      else
+        high = middle - 1
+    return low
+
+  // A decoder walking one video. Frames are numbered in the order they are
+  // shown. `go(i, ahead)` asks for frame `i` and up to `ahead` after it,
+  // starting from the key frame before it unless the decoder is already on
+  // its way there; `get(i)` is the frame once decoded; `at(i)` waits for it.
+  // A frame the decoder passes over without giving (`missed`) is tried once
+  // more from its key frame, and after that its neighbour stands in.
+  // `near(i)` is the newest decoded frame at or before `i`.
+  // A clip played backwards asks with `ahead` below 0: the decoder still
+  // runs forwards, from the key frame to the frame wanted, and the last
+  // twelve frames it gives on the way are kept, so the frames asked for next
+  // (each the one before) are already there.
+  fn frameSession(state) as VSN
+    let track = state.videoTrack
+    let decoder
+    // The next sample to feed, in the file's order.
+    let fed = 0
+    // Decoded frames not yet let go, oldest first.
+    let queue = []
+    // Counts the decoders opened: what an old one still says is not heard.
+    let generation = 0
+    // 0: not flushed, 1: flushing (every sample is fed), 2: flushed.
+    let flushed = 0
+    // The show time of the newest frame the decoder gave.
+    let newest = -1 / 0
+    let error
+    // Whoever waits for the decoder to move: called once, then forgotten.
+    let wake
+    // The show time of a frame the decoder went past without giving.
+    let missed
+    // Going backwards: how many frames are kept (0 going forwards), and the
+    // show time of the frame wanted (what comes after it is not kept).
+    let behind = 0
+    let wanted = 0
+
+    fn kick()
+      let waiting = wake
+      wake = 0
+      if waiting
+        waiting()
+
+    fn open()
+      generation += 1
+      let mine = generation
+      if decoder && decoder.state != "closed"
+        decoder.close()
+      queue.forEach(f => f.close())
+      queue = []
+      flushed = 0
+      newest = -1 / 0
+      decoder = new VideoDecoder({
+        output: f =>
+          if mine != generation
+            return f.close()
+          newest = f.timestamp
+          if behind && f.timestamp > wanted
+            f.close()
+          else
+            queue.push(f)
+            if behind && queue.length > behind
+              queue.shift().close()
+          kick()
+        error: e =>
+          if mine == generation
+            error = e
+            kick()
+      })
+      decoder.ondequeue = () =>
+        if mine == generation
+          kick()
+      decoder.configure(state.decoderSetup)
+
+    fn go(i, ahead = 1)
+      if error
+        throw error
+      let time = track.sortedTimes[i]
+      let sample = track.showOrder[i]
+      behind = ahead < 0 ? 12 : 0
+      wanted = time
+      if queue.some(f => f.timestamp == time)
+        missed = undefined
+      else
+        // The key frame to start from: the one before the sample in the
+        // file. A frame shown before that key frame (it leads it) needs the
+        // key frame before that one.
+        let key = sample
+        while key > 0 && !track.key[key]
+          key -= 1
+        if track.showTimes[sample] < track.showTimes[key] && key > 0
+          key -= 1
+          while key > 0 && !track.key[key]
+            key -= 1
+        // The decoder is past this frame and did not give it: go back for it
+        // once; asked again, leave it (`get` gives its neighbour).
+        if time <= newest && decoder && decoder.state == "configured"
+          if missed == time
+            return
+          missed = time
+        // Start again from the key frame unless the decoder is working, has
+        // not passed the frame, and has been fed the key frame or the sample.
+        if !decoder || decoder.state != "configured" || time <= newest || fed <= sample && fed < key
+          open()
+          fed = key
+      // Frames before the one showing at `time` are let go (going backwards
+      // they are the ones wanted next, and stay).
+      let keep = -1
+      for j in 0..queue.length
+        if queue[j].timestamp <= time
+          keep = j
+      if keep > 0 && !behind
+        queue.splice(0, keep).forEach(f => f.close())
+      // Feed samples until the decoder has given the last frame wanted, and
+      // never so many that it or the queue holds more than a few.
+      let limit = track.sortedTimes[Math.min(track.count - 1, i + Math.max(0, ahead))]
+      while fed < track.count && decoder.decodeQueueSize < 6 && (behind || queue.length < ahead + 4) && newest < limit
+        let j = fed
+        fed += 1
+        decoder.decode(new EncodedVideoChunk({
+          type: track.key[j] ? "key" : "delta"
+          timestamp: track.showTimes[j]
+          duration: track.lengths[j]
+          data: state.fileBytes.subarray(track.offsets[j], track.offsets[j] + track.sizes[j])
+        }))
+      // With every sample fed, the decoder is asked for the frames it still holds.
+      if fed == track.count && !flushed && newest < limit
+        flushed = 1
+        let mine = generation
+        decoder.flush().then(() =>
+          if mine == generation
+            flushed = 2
+            kick()
+        , () => undefined)
+
+    fn at(i, ahead)
+      while true
+        session.go(i, ahead)
+        let frame = session.get(i)
+        if frame
+          return frame
+        // The decoder has given all it has: the last frame stands in.
+        if flushed == 2
+          if queue.length
+            return queue[queue.length - 1]
+          throw Error("vid: a frame could not be decoded")
+        wait new Promise(resolve => wake = resolve)
+
+    fn close()
+      generation += 1
+      wake = 0
+      if decoder && decoder.state != "closed"
+        decoder.close()
+      queue.forEach(f => f.close())
+      queue = []
+
+    let session = {
+      indexAt: second => frameIndexAt(track, second)
+      go
+      near: i => !behind && queue[0] && queue[0].timestamp <= track.sortedTimes[i] ? queue[0] : undefined
+      get: i => queue.find(f => f.timestamp == track.sortedTimes[i]) || (missed == track.sortedTimes[i] && newest >= missed ? queue[behind ? queue.length - 1 : 0] : undefined)
+      on: f => wake = f
+      at
+      close
+    }
+    return session
+
+  // ---- Drawing a frame ----
+
+  // `frame` of the video behind `state` drawn to fill `w` × `h`: turned as
+  // the file says, black bars where the shapes differ, through the CSS
+  // filter `filter`.
+  fn drawFrame(g, frame, state, w, h, filter) as VDR
+    let turn = state.videoTrack.turn
+    let frameW = frame.displayWidth
+    let frameH = frame.displayHeight
+    let fit = turn % 180 ? Math.min(w / frameH, h / frameW) : Math.min(w / frameW, h / frameH)
+    g.fillStyle = "#000"
+    g.fillRect(0, 0, w, h)
+    g.save()
+    g.filter = filter || "none"
+    g.translate(w / 2, h / 2)
+    g.rotate(turn * Math.PI / 180)
+    g.drawImage(frame, -frameW * fit / 2, -frameH * fit / 2, frameW * fit, frameH * fit)
+    g.restore()
+
+  // What a canvas holds, as an `image`: {width, height, data}.
+  fn canvasImage(g, w, h) as VPX = {width: w, height: h, data: new Uint8Array(g.getImageData(0, 0, w, h).data.buffer)}
+
+  // ---- Clips and layers ----
+
+  // A film is clips and layers over them. A clip is {src, from, to} with, if
+  // wanted: speed, pitch (semitones), volume, pan, reverse, hold, filter
+  // (CSS), grade (colour), fadeIn and fadeOut (seconds), crop, blend, mirror,
+  // flip, and where it sits: x and y (parts of the frame, from its middle),
+  // scale, rotate (degrees), opacity. Those are its values as it starts;
+  // `end` is the same to move towards over the clip's length, and `keys` are
+  // points between: each {at (seconds into the clip), ease} and the values
+  // there. Clips follow one another, each track (`track`, 0 if unsaid) a row
+  // of its own with the higher over the lower; one that says `at` starts
+  // there instead. `dissolve` is how long a clip takes to come in over what
+  // is before it, by fading or by its `wipe`. A layer is {at, len} on the
+  // film's clock, an `image` or a `text` (with size as a part of the frame's
+  // height, color, weight, font, italic, align, spacing, stroke and
+  // strokeWidth, background, shadow), and the same fades, filter and
+  // placing; with a `track` it is drawn with that track, else over them all.
+
+  // A clip's speed, and how long it lasts in the film.
+  fn clipSpeed(c) as VSP = Math.max(0.05, Math.min(20, +c.speed || 1))
+  fn clipLength(c) as VLN = Math.max(0, c.to - c.from) / clipSpeed(c)
+
+  // How far a move has got when `p` (0 to 1) of its time has gone, by the
+  // name of its easing: smooth if unsaid; "hold" stays until it is over.
+  fn easing(name, p) as VEA = name == "linear" ? p : name == "in" ? p * p : name == "out" ? p * (2 - p) : name == "hold" ? 0 : p * p * (3 - 2 * p)
+
+  // Between `a` and `b`, `p` of the way: numbers, lists of the same length
+  // and records are moved part by part; anything else is `a` until the end.
+  fn mixed(a, b, p) as VMI
+    if !(p > 0)
+      return a
+    if typeof a == "number" && typeof b == "number"
+      return a + (b - a) * p
+    if Array.isArray(a) && Array.isArray(b)
+      return a.length == b.length ? a.map((v, i) => mixed(v, b[i], p)) : p < 1 ? a : b
+    if a && b && typeof a == "object" && typeof b == "object" && !Array.isArray(a) && !Array.isArray(b)
+      let out = {}
+      for key name in {...a, ...b}
+        out[name] = mixed(a[name], b[name], p)
+      return out
+    return p < 1 ? a : b
+
+  // Setting `name` of `item` (in its `group`, if one is given: a crop's
+  // side) `into` seconds into its `length`: its own value (or `otherwise`)
+  // at the start, each of its `keys` that names it at that key's time, and
+  // `end`'s at the end, eased between.
+  fn valueAt(item, name, otherwise, into, length, group) as VL
+    fn read(o) = group ? o[group]?.[name] : o[name]
+    let value = read(item) ?? otherwise
+    let from = 0
+    for point in item.keys || []
+      let next = read(point)
+      if next == none
+        continue
+      if into < point.at
+        return mixed(value, next, easing(point.ease, Math.max(0, (into - from) / (point.at - from))))
+      from = +point.at || 0
+      value = next
+    let last = item.end && read(item.end)
+    if last == none || !(length > from)
+      return value
+    return mixed(value, last, easing(item.end.ease, Math.max(0, Math.min(1, (into - from) / (length - from)))))
+
+  // Whether `item` says `name` anywhere: itself, a key, its end.
+  fn says(item, name) as VSY = item[name] != none || item.end?.[name] != none || (item.keys || []).some(point => point[name] != none)
+
+  // How much of `item` shows `into` seconds into its `length`: its fades.
+  fn fadeLevel(item, into, length) as VE = Math.max(0, Math.min(1, item.fadeIn > 0 ? into / item.fadeIn : 1, item.fadeOut > 0 ? (length - into) / item.fadeOut : 1))
+
+  // Puts the canvas where `item` goes: what is drawn next around (0, 0) lands there.
+  fn place(g, item, w, h, into, length) as VM
+    let scale = valueAt(item, "scale", 1, into, length)
+    g.globalAlpha = fadeLevel(item, into, length) * Math.max(0, Math.min(1, valueAt(item, "opacity", 1, into, length)))
+    g.filter = item.filter || "none"
+    // (A blend the canvas does not know leaves it as it was.)
+    g.globalCompositeOperation = "source-over"
+    if item.blend && item.blend != "normal"
+      g.globalCompositeOperation = item.blend
+    g.translate(w / 2 + valueAt(item, "x", 0, into, length) * w, h / 2 + valueAt(item, "y", 0, into, length) * h)
+    g.rotate(valueAt(item, "rotate", 0, into, length) * Math.PI / 180)
+    g.scale(item.mirror ? -scale : scale, item.flip ? -scale : scale)
+
+  // (The canvas's own `clip` is called by its name in quotes below: `.clip`
+  // in this file is a field that ships short.)
+
+  // Keeps what is drawn next inside what `item`'s crop leaves of a picture
+  // `w` × `h` around (0, 0): each side a part of the picture cut away, and
+  // `round` its corners, a part of the shorter side left.
+  fn cropTo(g, item, w, h, into, length) as VCR
+    if !says(item, "crop")
+      return
+    fn side(name) = Math.max(0, Math.min(1, valueAt(item, name, 0, into, length, "crop")))
+    let left = side("left") * w
+    let top = side("top") * h
+    let wide = Math.max(0, w - left - side("right") * w)
+    let tall = Math.max(0, h - top - side("bottom") * h)
+    let round = Math.min(0.5, side("round")) * Math.min(wide, tall)
+    g.beginPath()
+    if round > 0 && g.roundRect
+      g.roundRect(left - w / 2, top - h / 2, wide, tall, round)
+    else
+      g.rect(left - w / 2, top - h / 2, wide, tall)
+    g["clip"]()
+
+  // The ways in that are not a fade: what a clip `strength` of the way in
+  // shows of its picture `w` × `h` around (0, 0). "right" and the like say
+  // which way the edge travels; "iris" opens from the middle. ("push" and
+  // "slide" move the whole picture instead: `drawPart`.)
+  let wipes as vwp = ["right", "left", "down", "up", "iris", "push", "slide"]
+  fn wipeTo(g, name, strength, w, h) as VWI
+    g.beginPath()
+    if name == "right"
+      g.rect(-w / 2, -h / 2, w * strength, h)
+    else if name == "left"
+      g.rect(w / 2 - w * strength, -h / 2, w * strength, h)
+    else if name == "down"
+      g.rect(-w / 2, -h / 2, w, h * strength)
+    else if name == "up"
+      g.rect(-w / 2, h / 2 - h * strength, w, h * strength)
+    else if name == "iris"
+      g.arc(0, 0, Math.hypot(w, h) / 2 * strength, 0, 7)
+    else
+      return
+    g["clip"]()
+
+  // An `image` as something a canvas draws, once it is ready (`then` is told).
+  fn imageBitmap(image, then) as VBM
+    let holder = bitmaps.get(image)
+    if !holder
+      holder = {}
+      bitmaps.set(image, holder)
+      createImageBitmap(new ImageData(new Uint8ClampedArray(image.data.buffer, image.data.byteOffset, image.width * image.height * 4), image.width, image.height)).then(made =>
+        holder.bitmap = made
+        if holder.waiting
+          holder.waiting.forEach(f => f())
+        holder.waiting = 0
+      , () => undefined)
+    if !holder.bitmap && then
+      holder.waiting ||= new Set()
+      holder.waiting.add(then)
+    return holder.bitmap
+
+  // Where everything is in time. For each clip: where it `starts` in the
+  // film, the clip `before` it on its track and the one `after` (their
+  // numbers, or nothing), and how long it takes to come in (`joins`: its
+  // dissolve, no longer than half of itself or of the clip before; the
+  // first of a track has none unless it says `at`). A clip starts where
+  // the one before it on its track ends, less that overlap, or at its
+  // `at`. `order` is the clips' numbers as they are drawn, the lowest track
+  // first; `total` is where the last one ends.
+  fn filmPlan(clips) as VST
+    let plan = {starts: [], before: [], after: [], joins: [], order: [], total: 0}
+    let lastOn = new Map()
+    clips.forEach((c, i) =>
+      let track = +c.track || 0
+      let previous = lastOn.get(track)
+      let length = clipLength(c)
+      let join = 0
+      if previous != none || c.at != none
+        join = Math.max(0, Math.min(+c.dissolve || 0, length / 2, previous != none ? clipLength(clips[previous]) / 2 : length))
+      let start = c.at != none ? Math.max(0, +c.at || 0) : (previous != none ? plan.starts[previous] + clipLength(clips[previous]) : 0) - join
+      plan.starts.push(start)
+      plan.before.push(previous)
+      plan.after.push(undefined)
+      plan.joins.push(join)
+      if previous != none
+        plan.after[previous] = i
+      lastOn.set(track, i)
+      plan.total = Math.max(plan.total, start + length)
+    )
+    plan.order = clips.map((c, i) => i).sort((a, b) => (+clips[a].track || 0) - (+clips[b].track || 0))
+    return plan
+
+  // The clips on show at film time `t`, in the order they are drawn: each
+  // with how far into it the film is, how far in it has come (`strength`)
+  // and how far the next has pushed it out (`leaving`).
+  fn clipsAt(clips, plan, t) as VAT
+    let showing = []
+    for i in plan.order
+      let into = t - plan.starts[i]
+      if into < 0 || into >= clipLength(clips[i]) - 1e-7
+        continue
+      let join = plan.joins[i]
+      let next = plan.after[i]
+      let leaving = 0
+      if next != none && clips[next].wipe == "push" && plan.joins[next] > 0 && t >= plan.starts[next]
+        leaving = Math.min(1, (t - plan.starts[next]) / plan.joins[next])
+      showing.push({clip: clips[i], index: i, into, strength: join > 0 && into < join ? into / join : 1, leaving})
+    return showing
+
+  // The second of clip `c`'s source that shows `into` seconds into the clip
+  // (never quite its `to`: the frame there belongs to what comes after). A
+  // clip that holds shows its first frame throughout; one reversed starts
+  // from its end, and shows at each moment the frame that ends there.
+  fn sourceSecond(c, into) as VSS = c.hold ? c.from : Math.max(c.from, c.reverse ? c.to - into * clipSpeed(c) - 1e-3 : Math.min(c.from + into * clipSpeed(c), c.to - 1e-3))
+
+  // ---- Colour ----
+
+  // A grade is {lift, gamma, gain (each [r, g, b]), matrix (twenty numbers:
+  // a row for each of red, green, blue and alpha out, across red, green,
+  // blue, alpha in and a constant), curve ({all, r, g, b}: each a list of
+  // outputs at evenly spaced inputs), lut ({size, data}: size³ colours, red
+  // changing fastest)}, applied in that order, every part optional. The
+  // graphics card does it: the picture is drawn through one shader onto a
+  // canvas kept for this, and that canvas is what the film's frame draws.
+
+  let gradeVertex as vgv = r#"#version 300 es
+out vec2 uv;
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  gl_Position = vec4(p, 0.0, 1.0);
+}"#
+  let gradeFragment as vgf = r#"#version 300 es
+precision highp float;
+precision highp sampler3D;
+in vec2 uv;
+out vec4 o;
+uniform sampler2D src;
+uniform sampler2D curve;
+uniform sampler3D lut;
+uniform vec3 lift;
+uniform vec3 gamma;
+uniform vec3 gain;
+uniform mat4 matrix;
+uniform vec4 plus;
+uniform float curved;
+uniform float lutSize;
+void main() {
+  vec4 c = texture(src, uv);
+  vec3 rgb = c.a > 0.0 ? c.rgb / c.a : c.rgb;
+  rgb = pow(max(gain * (rgb + lift * (1.0 - rgb)), 0.0), 1.0 / max(gamma, 0.001));
+  vec4 q = matrix * vec4(rgb, c.a) + plus;
+  rgb = clamp(q.rgb, 0.0, 1.0);
+  float a = clamp(q.a, 0.0, 1.0);
+  if (curved > 0.5) {
+    vec3 at = (rgb * 255.0 + 0.5) / 256.0;
+    rgb = vec3(texture(curve, vec2(at.r, 0.5)).r, texture(curve, vec2(at.g, 0.5)).g, texture(curve, vec2(at.b, 0.5)).b);
+  }
+  if (lutSize > 1.5) {
+    rgb = texture(lut, (rgb * (lutSize - 1.0) + 0.5) / lutSize).rgb;
+  }
+  o = vec4(rgb * a, a);
+}"#
+
+  // The canvas, its program and its three textures, made once (or false).
+  fn gradeTools() as VGT
+    if gradeKit != none
+      return gradeKit
+    gradeKit = false
+    let canvas = new OffscreenCanvas(2, 2)
+    let gl = canvas.getContext("webgl2", {antialias: false})
+    if !gl
+      return false
+    let program = gl.createProgram()
+    for [kind, source] in [[gl.VERTEX_SHADER, gradeVertex], [gl.FRAGMENT_SHADER, gradeFragment]]
+      let shader = gl.createShader(kind)
+      gl.shaderSource(shader, source)
+      gl.compileShader(shader)
+      gl.attachShader(program, shader)
+    gl.linkProgram(program)
+    if !gl.getProgramParameter(program, gl.LINK_STATUS)
+      return false
+    gl.useProgram(program)
+    let places = {}
+    for name in ["src", "curve", "lut", "lift", "gamma", "gain", "matrix", "plus", "curved", "lutSize"]
+      places[name] = gl.getUniformLocation(program, name)
+    gl.uniform1i(places.src, 0)
+    gl.uniform1i(places.curve, 1)
+    gl.uniform1i(places.lut, 2)
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+    // A texture on unit `unit`, smooth, held at its edges.
+    fn texture(unit, target)
+      let made = gl.createTexture()
+      gl.activeTexture(gl.TEXTURE0 + unit)
+      gl.bindTexture(target, made)
+      for [name, value] in [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]
+        gl.texParameteri(target, name, value)
+      return made
+    let kit = {canvas, context: gl, places, picture: texture(0, gl.TEXTURE_2D), curveTexture: texture(1, gl.TEXTURE_2D), lutTexture: texture(2, gl.TEXTURE_3D)}
+    // (Something for the curve and the table to be until one is asked for.)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4))
+    gl.activeTexture(gl.TEXTURE2)
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4))
+    gradeKit = kit
+    return kit
+
+  // A curve's output at `x`: between the two of its points `x` falls
+  // between (a curve of fewer than two points changes nothing).
+  fn curveAt(points, x) as VCU
+    if !points || !(points.length > 1)
+      return x
+    let place = Math.max(0, Math.min(1, x)) * (points.length - 1)
+    let i = Math.min(points.length - 2, Math.floor(place))
+    return points[i] + (points[i + 1] - points[i]) * (place - i)
+
+  // `source` (a frame, a bitmap, a canvas) `w` × `h`, through `grade`: the
+  // canvas it was drawn on, to be drawn from at once (the next grade draws
+  // over it). Nothing if the browser cannot, and the picture goes ungraded.
+  fn graded(source, w, h, grade) as VG
+    let kit = gradeTools()
+    if !kit
+      return
+    try
+      let gl = kit.context
+      let places = kit.places
+      w = Math.max(1, Math.round(w))
+      h = Math.max(1, Math.round(h))
+      if kit.canvas.width != w || kit.canvas.height != h
+        kit.canvas.width = w
+        kit.canvas.height = h
+      gl.viewport(0, 0, w, h)
+      // The picture, with its colours times its alpha as a canvas keeps them.
+      gl.activeTexture(gl.TEXTURE0)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+      gl.uniform3fv(places.lift, grade.lift?.length == 3 ? grade.lift : [0, 0, 0])
+      gl.uniform3fv(places.gamma, grade.gamma?.length == 3 ? grade.gamma : [1, 1, 1])
+      gl.uniform3fv(places.gain, grade.gain?.length == 3 ? grade.gain : [1, 1, 1])
+      // The matrix's four rows of five, as the four columns a shader wants
+      // and the constants apart.
+      let m = grade.matrix?.length == 20 ? grade.matrix : [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]
+      gl.uniformMatrix4fv(places.matrix, false, [m[0], m[5], m[10], m[15], m[1], m[6], m[11], m[16], m[2], m[7], m[12], m[17], m[3], m[8], m[13], m[18]])
+      gl.uniform4fv(places.plus, [m[4], m[9], m[14], m[19]])
+      // The curves, as 256 colours in a row: `all` and then each channel's own.
+      let curve = grade.curve
+      if curve && kit.curveFrom != curve
+        let row = new Uint8Array(1024)
+        for i in 0..256
+          let x = curveAt(curve.all, i / 255)
+          row[i * 4] = Math.round(255 * Math.max(0, Math.min(1, curveAt(curve.r, x))))
+          row[i * 4 + 1] = Math.round(255 * Math.max(0, Math.min(1, curveAt(curve.g, x))))
+          row[i * 4 + 2] = Math.round(255 * Math.max(0, Math.min(1, curveAt(curve.b, x))))
+          row[i * 4 + 3] = 255
+        gl.activeTexture(gl.TEXTURE1)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, row)
+        kit.curveFrom = curve
+      gl.uniform1f(places.curved, curve ? 1 : 0)
+      // The table, as a cube of colours.
+      let lut = grade.lut
+      let size = lut ? Math.round(lut.size) : 0
+      if size > 1 && lut.data?.length >= size * size * size * 3
+        if kit.lutFrom != lut.data
+          let cube = new Uint8Array(size * size * size * 3)
+          for i in 0..cube.length
+            cube[i] = Math.round(255 * Math.max(0, Math.min(1, lut.data[i])))
+          gl.activeTexture(gl.TEXTURE2)
+          gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, size, size, size, 0, gl.RGB, gl.UNSIGNED_BYTE, cube)
+          kit.lutFrom = lut.data
+      else
+        size = 0
+      gl.uniform1f(places.lutSize, size)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      return kit.canvas
+    catch
+
+  // ---- One frame of a film ----
+
+  // A clip's frame, where the clip puts it at this moment of a film `w` × `h`.
+  fn drawPart(g, w, h, part) as VDP
+    let frame = part.frame
+    let c = part.clip
+    let turn = part.video.videoTrack.turn
+    let frameW = frame.displayWidth
+    let frameH = frame.displayHeight
+    let fit = turn % 180 ? Math.min(w / frameH, h / frameW) : Math.min(w / frameW, h / frameH)
+    // The picture's size in the film, as it is shown (a file turned a
+    // quarter has its sides swapped).
+    let shownW = (turn % 180 ? frameH : frameW) * fit
+    let shownH = (turn % 180 ? frameW : frameH) * fit
+    let length = clipLength(c)
+    let way = part.strength < 1 && wipes.includes(c.wipe) ? c.wipe : 0
+    g.save()
+    // Coming in by a push or a slide, it arrives from the right; pushed, it leaves by the left.
+    g.translate(((way == "push" || way == "slide" ? 1 - part.strength : 0) - (part.leaving || 0)) * w, 0)
+    place(g, c, w, h, part.into, length)
+    if way
+      wipeTo(g, way, part.strength, shownW, shownH)
+    else
+      g.globalAlpha *= part.strength
+    cropTo(g, c, shownW, shownH, part.into, length)
+    g.rotate(turn * Math.PI / 180)
+    let grade = says(c, "grade") && valueAt(c, "grade", none, part.into, length)
+    g.drawImage(grade && graded(frame, frameW, frameH, grade) || frame, -frameW * fit / 2, -frameH * fit / 2, frameW * fit, frameH * fit)
+    g.restore()
+
+  // A layer, if it shows at `t`. `again` is told when its image, not ready
+  // now, is.
+  fn drawLayer(g, w, h, layer, t, again) as VDL
+    let into = t - layer.at
+    if !(into >= 0 && into < layer.len)
+      return
+    let grade = says(layer, "grade") && valueAt(layer, "grade", none, into, layer.len)
+    g.save()
+    // Neither a picture nor words: it changes what is under it, by its
+    // filter and its grade, as far as its opacity and inside its crop.
+    if !layer.image && !layer.text
+      // (With a background as well, it is first a sheet of that colour, placed as any layer is.)
+      if layer.background
+        g.save()
+        place(g, layer, w, h, into, layer.len)
+        cropTo(g, layer, w, h, into, layer.len)
+        g.fillStyle = layer.background
+        g.fillRect(-w / 2, -h / 2, w, h)
+        g.restore()
+      else if layer.filter || grade
+        g.globalAlpha = fadeLevel(layer, into, layer.len) * Math.max(0, Math.min(1, valueAt(layer, "opacity", 1, into, layer.len)))
+        g.filter = layer.filter || "none"
+        g.translate(w / 2, h / 2)
+        cropTo(g, layer, w, h, into, layer.len)
+        g.drawImage(grade && graded(g.canvas, w, h, grade) || g.canvas, -w / 2, -h / 2, w, h)
+      g.restore()
+      return
+    place(g, layer, w, h, into, layer.len)
+    if layer.image
+      let picture = imageBitmap(layer.image, again)
+      if picture
+        let fit = Math.min(w / picture.width, h / picture.height)
+        cropTo(g, layer, picture.width * fit, picture.height * fit, into, layer.len)
+        g.drawImage(grade && graded(picture, picture.width, picture.height, grade) || picture, -picture.width * fit / 2, -picture.height * fit / 2, picture.width * fit, picture.height * fit)
+    if layer.text
+      let fontSize = (layer.size || 0.08) * h
+      let lines = ("" + layer.text).split("\n")
+      let lineHeight = fontSize * 1.2
+      g.font = (layer.italic ? "italic " : "") + (layer.weight || 700) + " " + fontSize + "px " + (layer.font || "system-ui,sans-serif")
+      if layer.spacing
+        g.letterSpacing = layer.spacing * fontSize + "px"
+      // The lines share a middle, or (aligned) a side of the widest.
+      let widest = Math.max(...lines.map(line => g.measureText(line).width))
+      let side = layer.align == "left" ? -1 : layer.align == "right" ? 1 : 0
+      g.textAlign = side < 0 ? "left" : side > 0 ? "right" : "center"
+      g.textBaseline = "middle"
+      // Behind the words: the background asked for, or else a soft shadow
+      // (unless it is told there is to be none).
+      if layer.background
+        let boxWidth = widest + fontSize * 0.7
+        g.fillStyle = layer.background
+        g.fillRect(-boxWidth / 2, -lineHeight * lines.length / 2 - fontSize * 0.12, boxWidth, lineHeight * lines.length + fontSize * 0.24)
+      else if layer.shadow != false
+        g.shadowColor = "#000c"
+        g.shadowBlur = fontSize * 0.12
+        g.shadowOffsetY = fontSize * 0.04
+      g.fillStyle = layer.color || "#fff"
+      lines.forEach((line, i) =>
+        let y = (i - (lines.length - 1) / 2) * lineHeight
+        // An outline is a stroke twice its width, with the letter laid over it.
+        if layer.stroke && layer.strokeWidth > 0
+          g.lineWidth = 2 * layer.strokeWidth * h
+          g.lineJoin = "round"
+          g.strokeStyle = layer.stroke
+          g.strokeText(line, side * widest / 2, y)
+        g.fillText(line, side * widest / 2, y)
+      )
+    g.restore()
+
+  // One frame of a film `w` × `h`: each part's frame (of its video, `into`
+  // seconds into its clip), lowest track first, a layer that names a track
+  // over that track's clips, and then the layers that name none.
+  // `again` is told when a layer's image, not ready now, is.
+  fn composeFrame(g, w, h, parts, layers, t, again) as VCP
+    g.setTransform(1, 0, 0, 1, 0, 0)
+    g.globalAlpha = 1
+    g.globalCompositeOperation = "source-over"
+    g.filter = "none"
+    g.fillStyle = "#000"
+    g.fillRect(0, 0, w, h)
+    // What is drawn by its track: [track, part, layer], the parts first.
+    let stack = parts.filter(part => part.frame).map(part => [+part.clip.track || 0, part])
+    let over = []
+    for layer in layers
+      if layer.track == none
+        over.push(layer)
+      else
+        stack.push([+layer.track || 0, 0, layer])
+    stack.sort((a, b) => a[0] - b[0])
+    for [track, part, layer] in stack
+      if part
+        drawPart(g, w, h, part)
+      else
+        drawLayer(g, w, h, layer, t, again)
+    for layer in over
+      drawLayer(g, w, h, layer, t, again)
+
+  // ---- Pictures of a video ----
+
+  // `vid.frame(v, seconds, width?)`: the picture then, as an `image`.
+  fn frameImage(video, second, w) as VF
+    let state = videoState(video)
+    let session = frameSession(state)
+    try
+      let frame = wait session.at(session.indexAt(second))
+      w = Math.max(1, Math.round(w || state.shownWidth))
+      let h = Math.max(1, Math.round(w * state.shownHeight / state.shownWidth))
+      let g = new OffscreenCanvas(w, h).getContext("2d", {willReadFrequently: true})
+      drawFrame(g, frame, state, w, h)
+      return canvasImage(g, w, h)
+    finally
+      session.close()
+
+  // `vid.strip(v, count, height)`: that many pictures side by side, each the
+  // key frame before its even step. A key frame needs no other, so each is
+  // one decode and a flush; a step with the same key frame as the one before
+  // draws that frame again.
+  fn frameStrip(video, count, h) as VT
+    let state = videoState(video)
+    let track = state.videoTrack
+    count = Math.max(1, Math.round(count))
+    h = Math.max(1, Math.round(h))
+    let w = Math.max(1, Math.round(h * state.shownWidth / state.shownHeight))
+    let g = new OffscreenCanvas(w * count, h).getContext("2d", {willReadFrequently: true})
+    let tile = new OffscreenCanvas(w, h)
+    let tileG = tile.getContext("2d")
+    let frame
+    let error
+    let lastKey = -1
+    let decoder = new VideoDecoder({
+      output: f =>
+        if frame
+          frame.close()
+        frame = f
+      error: e => error = e
+    })
+    decoder.configure(state.decoderSetup)
+    try
+      for i in 0..count
+        let key = track.showOrder[frameIndexAt(track, (i + 0.5) * state.seconds / count)]
+        while key > 0 && !track.key[key]
+          key -= 1
+        if key != lastKey
+          lastKey = key
+          decoder.decode(new EncodedVideoChunk({
+            type: "key"
+            timestamp: track.showTimes[key]
+            duration: track.lengths[key]
+            data: state.fileBytes.subarray(track.offsets[key], track.offsets[key] + track.sizes[key])
+          }))
+          wait decoder.flush()
+          if error
+            throw error
+        if frame
+          drawFrame(tileG, frame, state, w, h)
+          g.drawImage(tile, i * w, 0)
+      return canvasImage(g, w * count, h)
+    finally
+      if frame
+        frame.close()
+      if decoder.state != "closed"
+        decoder.close()
+
+  // ---- Sound ----
+
+  // AAC frames as an ADTS stream, which is what a browser will decode: each
+  // gets a seven-byte header made from the AudioSpecificConfig `setup` (its
+  // sampling-frequency index and its channel configuration), saying AAC-LC
+  // and the frame's length with the header.
+  fn adtsStream(setup, frames) as VAD
+    let frequencyIndex = (setup[0] & 7) << 1 | setup[1] >> 7
+    let channels = setup[1] >> 3 & 15
+    let stream = new Uint8Array(frames.reduce((total, f) => total + f.length + 7, 0))
+    let p = 0
+    for f in frames
+      let length = f.length + 7
+      stream.set([255, 241, 64 | frequencyIndex << 2 | channels >> 2, (channels & 3) << 6 | length >> 11, length >> 3 & 255, (length & 7) << 5 | 31, 252], p)
+      stream.set(f, p + 7)
+      p += length
+    return stream.buffer
+
+  // A video's sound, decoded whole (or none when it has none that can be
+  // read): a promise, made once. AAC goes to the browser as an ADTS stream
+  // made from its samples; anything else, the browser reads from a copy of
+  // the file. `soundStart` is where the presentation starts in what came
+  // back, in seconds.
+  fn videoSound(state) as VA
+    fn decode()
+      let track = state.audioTrack
+      if !track
+        return none
+      try
+        let setup = track.codecSetup
+        let channels = setup.length > 1 ? setup[1] >> 3 & 15 : 0
+        let encoded
+        if track.codec == "mp4a.40.2" && track.count && channels
+          encoded = adtsStream(setup, Array.from({length: track.count}, (unused, i) => state.fileBytes.subarray(track.offsets[i], track.offsets[i] + track.sizes[i])))
+          state.soundStart = Math.max(0, track.startTime / track.timescale)
+        else
+          encoded = state.fileBytes.slice().buffer
+        return wait audioOut().decodeAudioData(encoded)
+      catch
+        return none
+    state.soundPromise ||= decode()
+    return state.soundPromise
+
+  // Seconds `start` to `end` of `source` (an AudioBuffer) as they will be
+  // heard at `speed` and `pitchRatio`, backwards if asked: a promise of a
+  // buffer, kept under `name` with the last few. The stretch goes through
+  // the sound battery (`AU`, in a worker), which keeps the pitch when the
+  // speed changes and the length when the pitch does.
+  fn stretchSound(source, start, end, speed, pitchRatio, backwards, name) as VSR
+    let stretched = clipSounds.get(name)
+    if !stretched
+      let first = Math.max(0, Math.round(start * source.sampleRate))
+      let count = Math.max(0, Math.min(source.length, Math.round(end * source.sampleRate)) - first)
+      let channels = Math.min(2, source.numberOfChannels)
+      // The channels one after another, `count` samples each.
+      let planes = new Float32Array(count * channels)
+      for channel in 0..channels
+        planes.set(source.getChannelData(channel).subarray(first, first + count), channel * count)
+        if backwards
+          planes.subarray(channel * count, (channel + 1) * count).reverse()
+      // Stretched by pitch over speed, then played `pitchRatio` times as fast.
+      stretched = (speed == 1 && pitchRatio == 1 ? Promise.resolve(planes) : W("AU", [planes, count, channels, pitchRatio / speed, pitchRatio], [0])).then(out =>
+        let length = out.length / channels
+        let result = audioOut().createBuffer(channels, Math.max(1, length), source.sampleRate)
+        for channel in 0..channels
+          result.copyToChannel(out.subarray(channel * length, (channel + 1) * length), channel)
+        return result
+      )
+      clipSounds.set(name, stretched)
+      // More than 24 kept: the oldest goes.
+      if clipSounds.size > 24
+        clipSounds.delete(clipSounds.keys().next().value)
+    return stretched
+
+  // A clip's sound as it will be heard: {samples, offset}, a buffer and where
+  // in it the clip starts (seconds). At speed 1 and pitch 0, forwards, that
+  // is the source's own sound; otherwise the clip's stretch of it, made over.
+  fn clipSound(c) as VCS
+    let state = videoState(c.src)
+    let source = wait videoSound(state)
+    let speed = clipSpeed(c)
+    let pitchRatio = 2 ** ((+c.pitch || 0) / 12)
+    if !source || speed == 1 && pitchRatio == 1 && !c.reverse
+      return {samples: source, offset: c.from + state.soundStart}
+    return {samples: wait stretchSound(source, c.from + state.soundStart, c.to + state.soundStart, speed, pitchRatio, c.reverse, [c.src.id, c.from, c.to, speed, pitchRatio, !!c.reverse].join()), offset: 0}
+
+  // Sound drawn white on clear, `w` × `h`: `buffer` from second `start` for
+  // `seconds`. Each column is as tall as the loudest sample in its stretch
+  // (no more than 256 or so are looked at), raised to 0.6 so that quiet
+  // sound still shows.
+  fn drawWave(buffer, start, seconds, w, h) as VWD
+    w = Math.max(1, Math.round(w))
+    h = Math.max(1, Math.round(h))
+    let g = new OffscreenCanvas(w, h).getContext("2d", {willReadFrequently: true})
+    g.fillStyle = "#fff"
+    if buffer
+      let samples = buffer.getChannelData(0)
+      let firstSample = Math.round(start * buffer.sampleRate)
+      let perColumn = seconds * buffer.sampleRate / w
+      for i in 0..w
+        let peak = 0
+        let from = Math.max(0, firstSample + Math.floor(i * perColumn))
+        let to = Math.min(samples.length, firstSample + Math.floor((i + 1) * perColumn))
+        let step = Math.max(1, to - from >> 8)
+        let j = from
+        while j < to
+          let level = Math.abs(samples[j])
+          if level > peak
+            peak = level
+          j += step
+        let bar = Math.max(1, Math.min(1, peak) ** 0.6 * h)
+        g.fillRect(i, (h - bar) / 2, 1, bar)
+    return canvasImage(g, w, h)
+
+  // `vid.wave(v, width, height)`: a video's sound, drawn.
+  fn videoWave(video, w, h) as VW
+    let state = videoState(video)
+    let buffer = wait videoSound(state)
+    return drawWave(buffer, state.soundStart, state.seconds, w, h)
+
+  // ---- A sound of its own ----
+
+  // `aud.open(bytes)`: a sound of its own (music, a voice), decoded whole.
+  // A `sound` is {id, duration}; `sounds` keeps the samples behind each id.
+  fn soundOpen(bytes) as AO
+    if !(bytes instanceof Uint8Array)
+      throw Error("aud: this takes the bytes of a file")
+    let buffer
+    try
+      buffer = wait audioOut().decodeAudioData(bytes.slice().buffer)
+    catch
+      throw Error("aud: this is not sound the browser can read")
+    lastId += 1
+    let id = lastId
+    sounds.set(id, {samples: buffer})
+    return {id, duration: buffer.duration}
+
+  // `aud.wave(s, w, h)`: a sound, drawn. It answers with a promise, like
+  // `vid.wave`, though it waits for nothing: a sound that is not open is the
+  // promise's failure, not a throw. (The work is done at once, inside the
+  // promise's own fn, which is what an async fn with no `wait` in it does.)
+  fn soundWave(sound, w, h) as AW = new Promise(resolve =>
+    let kept = sounds.get(sound?.id)
+    if !kept
+      throw Error("aud: this sound is not open")
+    resolve(drawWave(kept.samples, 0, kept.samples.duration, w, h))
+  )
+
+  // ---- The voices of a film ----
+
+  // A sound under the film is {src, at} with, if wanted: from, to, speed,
+  // pitch, reverse, volume, pan, fadeIn, fadeOut, bus, and `keys` and `end`
+  // for its volume and pan, as a clip has.
+
+  // When the last of some sounds ends, in the film's time.
+  fn soundsEnd(placed) as VSE = Math.max(0, ...(placed || []).map(item =>
+    let kept = sounds.get(item?.src?.id)
+    return kept ? Math.max(0, +item.at || 0) + Math.max(0, Math.min(item.to ?? kept.samples.duration, kept.samples.duration) - Math.max(0, +item.from || 0)) / clipSpeed(item) : 0
+  ))
+
+  // Whether `item` (a clip, a sound) is never heard: its volume is 0 and
+  // nothing moves it.
+  fn silent(item) as VSI = item.volume == 0 && !item.end?.volume && !(item.keys || []).some(point => point.volume)
+
+  // Everything that sounds in a film, as voices: a buffer (`samples`), the
+  // second in it to start from (`offset`), when in the film (`at`) and for
+  // how long (`len`), how loud `into` seconds in (`envelope`: the volume,
+  // the fades, and for a clip coming in or going out, how far), where
+  // between left and right (`pan`), and its `bus`.
+  // The sounds are waited for one at a time, in order.
+  fn filmVoices(clips, plan, placed) as VVO
+    let voices = []
+    for i in 0..clips.length
+      let c = clips[i]
+      // A held frame has no sound.
+      if c.hold || silent(c)
+        continue
+      let heard = wait clipSound(c).catch(() => 0)
+      let length = clipLength(c)
+      let joinIn = plan.joins[i]
+      // The clip after it on its track, coming in, takes its sound out.
+      let next = plan.after[i]
+      let joinOut = next != none ? plan.joins[next] : 0
+      let outFrom = next != none ? plan.starts[next] - plan.starts[i] : 0
+      if heard && heard.samples
+        voices.push({
+          samples: heard.samples
+          offset: heard.offset
+          at: plan.starts[i]
+          len: length
+          bus: busOf(c)
+          envelope: into => Math.max(0, valueAt(c, "volume", 1, into, length)) * Math.max(0, Math.min(fadeLevel(c, into, length), joinIn > 0 ? into / joinIn : 1, joinOut > 0 ? 1 - (into - outFrom) / joinOut : 1))
+          pan: into => valueAt(c, "pan", 0, into, length)
+        })
+    for item in placed || []
+      let kept = sounds.get(item?.src?.id)
+      if !kept
+        continue
+      let from = Math.max(0, +item.from || 0)
+      let to = Math.min(item.to ?? kept.samples.duration, kept.samples.duration)
+      let speed = clipSpeed(item)
+      let pitchRatio = 2 ** ((+item.pitch || 0) / 12)
+      let length = Math.max(0, to - from) / speed
+      if !(length > 0) || silent(item)
+        continue
+      let plain = speed == 1 && pitchRatio == 1 && !item.reverse
+      let samples = plain ? kept.samples : wait stretchSound(kept.samples, from, to, speed, pitchRatio, item.reverse, [item.src.id, from, to, speed, pitchRatio, !!item.reverse].join()).catch(() => 0)
+      if samples
+        voices.push({
+          samples
+          offset: plain ? from : 0
+          at: Math.max(0, +item.at || 0)
+          len: length
+          bus: busOf(item)
+          envelope: into => Math.max(0, valueAt(item, "volume", 1, into, length)) * fadeLevel(item, into, length)
+          pan: into => valueAt(item, "pan", 0, into, length)
+        })
+    return voices
+
+  // The bus a clip or a sound is on: 0 (none) to 32.
+  fn busOf(item) as VBU = Math.max(0, Math.min(32, Math.round(+item.bus || 0)))
+
+  // `length` samples of the film's sound from its sample `done`, at `rate`
+  // a second: a list of mixes, each the left channel and then the right.
+  // The first is everything; the one at n is what is on bus n. A voice with
+  // one channel is heard on both; its pan takes it away from one side.
+  fn mixVoices(voices, done, length, rate) as VMX
+    let mixes = [new Float32Array(2 * length)]
+    let all = mixes[0]
+    for voice in voices
+      // The voice's first sample in the film, and the one after its last.
+      let first = Math.round(voice.at * rate)
+      let last = first + Math.round(voice.len * rate)
+      if last <= done || first >= done + length
+        continue
+      // Its own samples per sample of the film, and its first sample wanted.
+      let ratio = voice.samples.sampleRate / rate
+      let offset = voice.offset * voice.samples.sampleRate
+      let left = voice.samples.getChannelData(0)
+      let right = voice.samples.getChannelData(Math.min(1, voice.samples.numberOfChannels - 1))
+      while mixes.length <= voice.bus
+        mixes.push(new Float32Array(2 * length))
+      let own = voice.bus ? mixes[voice.bus] : 0
+      let to = Math.min(length, last - done)
+      for j in Math.max(0, first - done)..to
+        let into = (done + j - first) / rate
+        let level = voice.envelope(into)
+        let pan = voice.pan(into)
+        let at = Math.round(offset + (done + j - first) * ratio)
+        let l = (left[at] || 0) * level * Math.min(1, 1 - pan)
+        let r = (right[at] || 0) * level * Math.min(1, 1 + pan)
+        all[j] += l
+        all[length + j] += r
+        if own
+          own[j] += l
+          own[length + j] += r
+    return mixes
+
+  // How loud such mixes are: {peak, rms}, each the left and the right of
+  // the first mix and then of every other (1 is as loud as a file holds).
+  fn levelsOf(mixes, length) as VLO
+    let peak = []
+    let rms = []
+    for mix in mixes
+      for channel in 0..2
+        let top = 0
+        let sum = 0
+        for j in channel * length..(channel + 1) * length
+          let v = Math.abs(mix[j])
+          sum += v * v
+          if v > top
+            top = v
+        peak.push(top)
+        rms.push(Math.sqrt(sum / Math.max(1, length)))
+    return {peak, rms}
+
+  // ---- Exporting a film ----
+
+  // A film as an MP4: H.264 and AAC. `options.layers` go over the clips and
+  // `options.sounds` play under them; the sound is mixed a second at a time,
+  // and how loud each second was is told (`exportLevels`).
+  // Each frame is decoded, drawn and encoded in turn, and never more than a
+  // few are held. An AAC encoder puts some silence first and browsers do not
+  // say how much, so once per page a burst is encoded and decoded to find
+  // out (`encoderPriming`); the file's edit list then tells players to skip it.
+  fn filmExport(clips, options = {}) as VX
+    clips = (clips || []).filter(c => c.to > c.from)
+    let layers = (options.layers || []).filter(l => l && l.len > 0)
+    let plan = filmPlan(clips)
+    let clipsEnd = plan.total
+    let total = Math.max(clipsEnd, soundsEnd(options.sounds), ...layers.map(l => l.at + l.len))
+    if !(total > 0)
+      throw Error("vid: there is nothing to export")
+    if !self.VideoEncoder
+      throw Error("vid: this browser has no video encoder (WebCodecs)")
+    // The film's size and rate, where not given, are the first clip's. H.264
+    // wants even sides.
+    let firstState = clips[0] && videoState(clips[0].src)
+    let outW = Math.round(options.width || (firstState ? firstState.shownWidth : 1280)) & ~1
+    let outH = Math.round(options.height || (firstState ? firstState.shownHeight : 720)) & ~1
+    let fps = options.fps || (firstState ? Math.min(60, Math.round(firstState.videoTrack.count / firstState.seconds) || 30) : 30)
+    let frameCount = Math.max(1, Math.round(total * fps))
+    // The H.264 level: the lowest whose limits (macroblocks a frame,
+    // macroblocks a second) hold this film: 3.1, 4.0, 4.2, 5.1, or else 5.2.
+    let macroblocks = Math.ceil(outW / 16) * Math.ceil(outH / 16)
+    let level = [[3600, 108000, "1f"], [8192, 245760, "28"], [8704, 522240, "2a"], [36864, 983040, "33"]].find(l => macroblocks <= l[0] && macroblocks * fps <= l[1])?.[2] || "34"
+
+    // An encoded chunk's bytes.
+    fn copy(chunk)
+      let bytes = new Uint8Array(chunk.byteLength)
+      chunk.copyTo(bytes)
+      return bytes
+    // A codec's configuration, which comes as a buffer or a view, as bytes.
+    fn asBytes(b) = b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
+    // Something to wait for while an encoder has more than a few queued.
+    fn room(encoder) = encoder.encodeQueueSize > 3 && new Promise(resolve => encoder.addEventListener("dequeue", resolve, {once: true}))
+
+    let videoSetup
+    let videoDescription
+    let audioDescription
+    let error
+    let priming = 0
+    // The best H.264 profile the browser encodes: high, main, baseline.
+    for profile in ["6400", "4d00", "42e0"]
+      let candidate = {
+        codec: "avc1." + profile + level
+        width: outW
+        height: outH
+        framerate: fps
+        bitrate: options.bitrate || Math.round(outW * outH * fps * 0.1)
+        avc: {format: "avc"}
+      }
+      if (wait VideoEncoder.isConfigSupported(candidate).catch(() => 0))?.supported
+        videoSetup = candidate
+        break
+    if !videoSetup
+      throw Error("vid: this browser cannot encode H.264 at " + outW + " × " + outH)
+    // Every layer's image is a bitmap before the first frame is drawn.
+    wait Promise.all(layers.filter(l => l.image).map(l => new Promise(resolve =>
+      if imageBitmap(l.image, resolve)
+        resolve()
+    )))
+    let g = new OffscreenCanvas(outW, outH).getContext("2d", {alpha: false})
+    // The encoded video as [bytes, key] and the encoded sound as bytes, in order.
+    let videoOut = []
+    let soundOut = []
+    // A frame session per clip, by the clip's place among the clips.
+    let pool = new Map()
+    let encoder = new VideoEncoder({
+      output: (chunk, meta) =>
+        videoDescription ||= meta?.decoderConfig?.description
+        videoOut.push([copy(chunk), chunk.type == "key"])
+      error: e => error = e
+    })
+    encoder.configure(videoSetup)
+    exportProgress.signalValue = 0
+    exportLevels.signalValue = {peak: [0, 0], rms: [0, 0]}
+    try
+      // The pictures: nine tenths of the work.
+      for n in 0..frameCount
+        let t = n / fps
+        let parts = []
+        // Past the clips' end (a layer or a sound goes on), nothing of them shows.
+        if clips.length && t < clipsEnd + 0.5 / fps
+          for part in clipsAt(clips, plan, Math.min(t, Math.max(0, clipsEnd - 1e-4)))
+            let state = videoState(part.clip.src)
+            let session = pool.get(part.index)
+            if !session
+              session = frameSession(state)
+              pool.set(part.index, session)
+            // (A clip going backwards asks behind itself; one that holds, for its one frame.)
+            let ahead = part.clip.hold ? 1 : part.clip.reverse ? -1 : Math.ceil(3 * clipSpeed(part.clip))
+            parts.push({...part, video: state, frame: wait session.at(session.indexAt(sourceSecond(part.clip, part.into)), ahead)})
+        // A clip that is over gives up its decoder.
+        for [index, session] in pool
+          if !parts.some(part => part.index == index)
+            session.close()
+            pool.delete(index)
+        composeFrame(g, outW, outH, parts, layers, t)
+        // Times are in microseconds; a key frame every two seconds.
+        let picture = new VideoFrame(g.canvas, {timestamp: Math.round(n * 1e6 / fps), duration: Math.round(1e6 / fps)})
+        encoder.encode(picture, {keyFrame: n % Math.round(2 * fps) == 0})
+        picture.close()
+        wait room(encoder)
+        if error
+          throw error
+        exportProgress.signalValue = n / frameCount * 0.9
+      wait encoder.flush()
+
+      // The sound: 48 kHz, two channels, AAC.
+      let voices = wait filmVoices(clips, plan, options.sounds)
+      let rate = 48000
+      let audioSetup = {codec: "mp4a.40.2", sampleRate: rate, numberOfChannels: 2, bitrate: 128000}
+      if self.AudioEncoder && voices.length && (wait AudioEncoder.isConfigSupported(audioSetup).catch(() => 0))?.supported
+        if encoderPriming == none
+          // The burst: 4096 samples of silence, 4096 of a tone, on both
+          // channels (the second channel's plane starts at 8192). Encoded,
+          // then decoded as the browser would: where the tone starts in
+          // what comes back, less where it was put (and the decoder's own
+          // two samples), is the silence the encoder added, taken to the
+          // nearest 32 samples.
+          let burstOut = []
+          let burst = new Float32Array(16384)
+          let burstDescription
+          let burstEncoder = new AudioEncoder({
+            output: (chunk, meta) =>
+              burstDescription ||= meta?.decoderConfig?.description
+              burstOut.push(copy(chunk))
+            error: () => undefined
+          })
+          for j in 4096..8192
+            let sample = Math.sin(j * 0.13) * 0.5
+            burst[j + 8192] = sample
+            burst[j] = sample
+          burstEncoder.configure(audioSetup)
+          let burstData = new AudioData({format: "f32-planar", sampleRate: rate, numberOfFrames: 8192, numberOfChannels: 2, timestamp: 0, data: burst})
+          burstEncoder.encode(burstData)
+          burstData.close()
+          wait burstEncoder.flush()
+          burstEncoder.close()
+          encoderPriming = 0
+          try
+            let decoded = wait audioOut().decodeAudioData(adtsStream(asBytes(burstDescription), burstOut))
+            let heard = decoded.getChannelData(0)
+            let j = 0
+            while j < heard.length && Math.abs(heard[j]) < 0.2
+              j += 1
+            if j < heard.length
+              encoderPriming = Math.max(0, Math.round((j * rate / decoded.sampleRate - 4098) / 32) * 32)
+          catch
+        priming = encoderPriming
+        let audioEncoder = new AudioEncoder({
+          output: (chunk, meta) =>
+            audioDescription ||= meta?.decoderConfig?.description
+            soundOut.push(copy(chunk))
+          error: e => error = e
+        })
+        audioEncoder.configure(audioSetup)
+        // The mix, a second at a time: `done` samples are mixed, `end` is all.
+        let end = Math.round(total * rate)
+        let done = 0
+        while done < end
+          let length = Math.min(rate, end - done)
+          // Left channel, then right; and how loud that was.
+          let mixes = mixVoices(voices, done, length, rate)
+          exportLevels.signalValue = levelsOf(mixes, length)
+          let data = new AudioData({format: "f32-planar", sampleRate: rate, numberOfFrames: length, numberOfChannels: 2, timestamp: Math.round(done * 1e6 / rate), data: mixes[0]})
+          audioEncoder.encode(data)
+          data.close()
+          done += length
+          wait room(audioEncoder)
+          if error
+            throw error
+        wait audioEncoder.flush()
+        audioEncoder.close()
+      if error
+        throw error
+      if !videoDescription || !videoOut.length
+        throw Error("vid: the encoder gave nothing back")
+      exportProgress.signalValue = 0.95
+
+      // The file. The battery is told each track: [kind, timescale, then for
+      // video width and height and 0, for sound the rate, the channels and
+      // the priming; the codec's configuration; and per sample its size, its
+      // duration in the timescale, and whether it is a key]. A video frame
+      // lasts 1000 in a timescale of fps × 1000; an AAC frame is 1024 samples.
+      let trackList = [[1, Math.round(fps * 1e3), outW, outH, 0, asBytes(videoDescription), videoOut.map(sample => [sample[0].length, 1e3, sample[1]])]]
+      if audioDescription && soundOut.length
+        trackList.push([2, rate, rate, 2, priming, asBytes(audioDescription), soundOut.map(sample => [sample.length, 1024, 1])])
+      let spec = new Uint8Array(4 + trackList.reduce((size, t) => size + 28 + t[5].length + 12 * t[6].length, 0))
+      let specView = new DataView(spec.buffer)
+      let p = 4
+      specView.setUint32(0, trackList.length, 1)
+      for t in trackList
+        for i in 0..5
+          specView.setUint32(p + 4 * i, t[i], 1)
+        specView.setUint32(p + 20, t[5].length, 1)
+        spec.set(t[5], p + 24)
+        p += 24 + t[5].length
+        specView.setUint32(p, t[6].length, 1)
+        p += 4
+        for sample in t[6]
+          specView.setUint32(p, sample[0], 1)
+          specView.setUint32(p + 4, sample[1], 1)
+          specView.setUint32(p + 8, +sample[2], 1)
+          p += 12
+      // It gives back the file's head (its length, then its bytes) and the
+      // order to put the samples in after it: a count of runs, then each run
+      // as a track (0 video, 1 sound) and how many of its samples come next.
+      let made = wait W("MP", [1, spec], [1])
+      let madeView = new DataView(made.buffer)
+      let headLength = madeView.getUint32(0, 1)
+      let samples = [videoOut.map(sample => sample[0]), soundOut]
+      let next = [0, 0]
+      let file = new Uint8Array(headLength + samples.flat().reduce((size, b) => size + b.length, 0))
+      file.set(made.subarray(4, 4 + headLength))
+      let at = headLength
+      let runs = madeView.getUint32(4 + headLength, 1)
+      let r = 8 + headLength
+      for run in 0..runs
+        let t = madeView.getUint32(r, 1)
+        let count = madeView.getUint32(r + 4, 1)
+        for unused in 0..count
+          let bytes = samples[t][next[t]]
+          next[t] += 1
+          file.set(bytes, at)
+          at += bytes.length
+        r += 8
+      exportProgress.signalValue = 1
+      return file
+    finally
+      pool.forEach(session => session.close())
+      if encoder.state != "closed"
+        encoder.close()

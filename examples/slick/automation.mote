@@ -1,0 +1,700 @@
+// Slick: apps and automation (/<slug>/automation). This file is the view
+// and its first tab; each of the others is a file of its own:
+//   automation.mote        the view, and INCOMING WEBHOOKS: an address
+//                          another service posts to, which says it in a channel
+//   automation_out.mote    event subscriptions: what happens here, POSTed
+//                          (signed, queued, retried) to an address elsewhere
+//   automation_cmd.mote    slash commands of the workspace's own, and Rook
+//                          (help, a welcome, the daily digest, notices)
+//   automation_flow.mote   workflows: a form that becomes a message
+//
+// What these features keep is models (models.mote): a webhook's delivery
+// log (HookLog), a subscription and its queue (Subscription, Delivery), a
+// command's address (CommandAddress), a workflow's runs (FlowRun), a digest's
+// hour (Digest). They go with their workspace, and are in its export. Until
+// schema 5 they were tables of a database of the back end's own,
+// `slick_auto`: `autoMove` (below) brings those rows over, once.
+//
+// An incoming webhook:
+//   POST <origin>/hooks/<token>     JSON {text, username?, icon?, blocks?}
+//                                   or a form (text=…, or payload=<JSON>)
+//   - the token is 24 random bytes, shown ONCE, kept only as its SHA-256
+//     (Webhook.token, a hidden field); the address can be made anew
+//     (the old one stops at once), paused, or removed;
+//   - no cookie is looked at: the token is the whole check;
+//   - 64 KB a body, thirty messages a minute a webhook (SLICK_HOOK_RATE),
+//     and every refusal says why, in JSON, with the right status;
+//   - what it says is posted as an app's (kind "bot": its own name and face,
+//     marked "app"), never as a person.
+
+// ================================================================ shared
+
+// ---- Rows kept before schema 5 in `slick_auto` (and `slick_calls`,
+// `slick_reset`, whose rows were of the moment and are let go): moved into
+// the models when the back end starts, then the old tables are dropped, so
+// this runs once. A row whose workspace, webhook or workflow is gone is skipped.
+shape AutoOld
+  name: string
+
+fn autoHas(d: database, table: string): bool
+  let rows: AutoOld[] = sql.run(d, "select name from sqlite_master where type = 'table' and name = ?", [table])?
+  return rows.length > 0
+
+fn autoMove(): number
+  if (!(fs.exists("slick_auto.sqlite")?)) return 0
+  let d = sql.open("slick_auto")?
+  let n = 0
+  if (autoHas(d, "hooklog")?)
+    let rows: {hook: string, at: number, status: number, note: string, bytes: number, via: string}[] = sql.run(d, "select hook, at, status, note, bytes, via from hooklog order by id")?
+    for r in rows
+      let h = Webhook.get(r.hook)?
+      if h
+        HookLog.add({workspace: h.workspace, hook: h.id, at: r.at, status: r.status, note: r.note, bytes: r.bytes, via: r.via})?
+        n += 1
+    sql.run(d, "drop table hooklog")?
+  if (autoHas(d, "sub")?)
+    let subs: {id: string, workspace: string, name: string, url: string, secret: string, events: string, channels: string, active: number, by: string, at: number}[] = sql.run(d, "select id, workspace, name, url, secret, events, channels, active, \"by\", at from sub")?
+    for r in subs
+      if (Workspace.has({id: r.workspace})?) && !(Subscription.has({id: r.id})?)
+        Subscription.add({id: r.id, workspace: r.workspace, name: r.name, url: r.url, secret: r.secret, events: r.events.split(",").filter(x => x != ""), channels: r.channels.split(",").filter(x => x != ""), active: r.active == 1, by: r.by, at: r.at})?
+        n += 1
+    if (autoHas(d, "queue")?)
+      let jobs: {sub: string, workspace: string, event: string, body: string, tries: number, next: number, state: string, status: number, note: string, at: number, done: number}[] = sql.run(d, "select sub, workspace, event, body, tries, next, state, status, note, at, done from queue order by id")?
+      for r in jobs
+        if (Subscription.has({id: r.sub})?)
+          Delivery.add({workspace: r.workspace, sub: r.sub, event: r.event, body: r.body, tries: r.tries, next: r.next, state: r.state == "sending" ? "waiting" : r.state, status: r.status, note: r.note, at: r.at, done: r.done})?
+          n += 1
+      sql.run(d, "drop table queue")?
+    for s in Subscription.find({}, {limit: 100000})?
+      outCount(s.id)?
+    sql.run(d, "drop table sub")?
+  if (autoHas(d, "cmdx")?)
+    let xs: {workspace: string, name: string, hint: string, url: string, secret: string}[] = sql.run(d, "select workspace, name, hint, url, secret from cmdx")?
+    for r in xs
+      if (!(Workspace.has({id: r.workspace})?)) || !(cmdNames(r.workspace)?).includes(r.name) continue
+      // (The command's own row, by SQL as `cmdNames` reads it: see automation_cmd.mote.)
+      sql.run(sql.open("app")?, "update Command set hint = ?, kind = ? where workspace = ? and name = ?", [r.hint, r.url == "" ? "reply" : "url", r.workspace, r.name])?
+      if r.url != "" && !(CommandAddress.has({workspace: r.workspace, name: r.name})?) CommandAddress.add({workspace: r.workspace, name: r.name, url: r.url, secret: r.secret, shown: true})?
+      n += 1
+    sql.run(d, "drop table cmdx")?
+  if (autoHas(d, "pref")?)
+    let ps: {workspace: string, k: string, v: string}[] = sql.run(d, "select workspace, k, v from pref")?
+    for r in ps
+      if (!(Workspace.has({id: r.workspace})?)) continue
+      if r.k == "welcome" Workspace.set(r.workspace, {rookWelcome: r.v == "on"})?
+      if r.k == "notices" && (r.v == "" || (Channel.has({id: r.v})?)) Workspace.set(r.workspace, {rookNotices: r.v})?
+      n += 1
+    sql.run(d, "drop table pref")?
+  if (autoHas(d, "digest")?)
+    let ds: {workspace: string, user: string, hour: number, last: number}[] = sql.run(d, "select workspace, user, hour, last from digest where hour >= 0 and hour <= 23")?
+    for r in ds
+      if (Workspace.has({id: r.workspace})?) && !(Digest.has({workspace: r.workspace, user: r.user})?)
+        Digest.add({workspace: r.workspace, user: r.user, hour: r.hour, last: r.last})?
+        n += 1
+    sql.run(d, "drop table digest")?
+  if (autoHas(d, "flowrun")?)
+    let rs: {flow: string, workspace: string, by: string, at: number, ok: number, note: string, via: string}[] = sql.run(d, "select flow, workspace, \"by\", at, ok, note, via from flowrun order by id")?
+    for r in rs
+      if (Workflow.has({id: r.flow})?)
+        FlowRun.add({workspace: r.workspace, flow: r.flow, by: r.by, at: r.at, ok: r.ok == 1, note: r.note, via: r.via})?
+        n += 1
+    sql.run(d, "drop table flowrun")?
+  if (autoHas(d, "flowdue")?)
+    let fs: {flow: string, last: number}[] = sql.run(d, "select flow, last from flowdue")?
+    for r in fs
+      if (Workflow.has({id: r.flow})?) Workflow.set(r.flow, {lastDue: r.last})?
+    sql.run(d, "drop table flowdue")?
+  // (What an outbox had sent: the message itself says it since schema 5, `Message.cid`.)
+  if (autoHas(d, "sent")?)
+    let sent: {cid: string, user: string, message: string}[] = sql.run(d, "select cid, user, message from sent where message != ''")?
+    for r in sent
+      let m = Message.get(r.message)?
+      if m && m.who == r.user && m.cid == ""
+        Message.set(m.id, {cid: r.cid})?
+        n += 1
+    sql.run(d, "drop table sent")?
+  return n
+
+server start
+  let n = autoMove()?
+  if n > 0 log(`schema 5: ${n} rows of slick_auto were moved into the models`)
+
+// A row that must be there: the failure says what was not.
+fn autoChannel(id: string): Channel
+  let c = Channel.get(id)?
+  if c return c
+  fail("there is no such conversation")?
+
+fn autoMember(ws: string, user: string): Member
+  let m = memberIn(ws, user)?
+  if m return m
+  fail("you are not in that workspace")?
+
+fn autoHost(url: string): string
+  let m = re.find(url, r"^https?://([^/?#]+)")
+  return m ? m.groups[0] : url
+
+// JSON from somewhere else, read without trusting it.
+fn autoParse(text: string): json
+  return JSON.parse(text)
+
+fn autoIsText(v: json): bool = v != none && JSON.stringify(v).startsWith("\"")
+fn autoText(v: json): string = autoIsText(v) ? `${v}` : ""
+
+// An emoji as a small picture: an app's face.
+fn autoGlyph(emoji: string, tint: string): string = `data:image/svg+xml;utf8,${`<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' fill='${tint}'/><text x='32' y='44' font-size='34' text-anchor='middle'>${emoji}</text></svg>`.split("#").join("%23").split("<").join("%3C").split(">").join("%3E")}`
+
+// A message an app wrote may bring a face of its own (`data.icon`, an
+// emoji): for messages.mote, `Face p=autoFace(m, p)` shows it.
+fn autoFace(m: Message, p: Person): Person
+  let icon = autoText(m.data.icon)
+  if icon == "" || icon.length > 16 return p
+  return {...p, avatar: autoGlyph(icon, p.tint)}
+
+// "#name" for a channel's id, as far as this page knows it.
+fn autoChanName(id: string): string
+  let c = channels.find(x => x.id == id)
+  return c == none ? "a channel you are not in" : `#${c.name}`
+
+fn autoAgo(at: number): string = at == 0 ? "never" : ago(at, tick)
+
+// ================================================================ incoming webhooks: the back end
+
+fn hookCap(): number = 65536
+fn hookRate(): number = env("SLICK_HOOK_RATE") == "" ? 30 : Number(env("SLICK_HOOK_RATE"))
+fn hookUser(ws: string, id: string): string = `${ws}:hook:${id}`
+
+// One line of a webhook's log (the newest two hundred are kept).
+fn hookNote(h: Webhook, status: number, note: string, size: number, via: string): number
+  HookLog.add({workspace: h.workspace, hook: h.id, status, note: note.slice(0, 300), bytes: size, via})?
+  let kept = HookLog.find({hook: h.id}, {order: "at desc", limit: 201})?
+  if kept.length > 200 HookLog.del({hook: h.id, at: before(kept[199].at)})?
+  return status
+
+// The app a webhook speaks as: a member that is not an account.
+fn hookBot(ws: string, id: string, name: string, icon: string): string
+  let user = hookUser(ws, id)
+  if (!Member.has({workspace: ws, user})?) Member.add({workspace: ws, user, role: "member", bot: true})?
+  let p = Profile.one({workspace: ws, user})?
+  let face = autoGlyph(icon == "" ? "📮" : icon, tintOf(user))
+  if p
+    Profile.set(p.id, {name, avatar: face})?
+  else
+    Profile.add({workspace: ws, user, handle: freeHandle(ws, name)?, name, title: "Incoming webhook", avatar: face, bot: true})?
+  return user
+
+shape HookMade
+  id: string
+  token: string
+
+fn hookName(name: string): string
+  let n = name.trim()
+  if n == "" || n.length > 60 fail("give it a name (60 letters at most)")?
+  return n
+
+fn hookIcon(icon: string): string
+  let i = icon.trim()
+  if i.length > 16 || re.test(i, r"[<>&'\x22\s]") fail("the icon is one emoji")?
+  return i
+
+// A channel of the workspace an admin may point an app at: one they can see.
+fn hookChannel(ws: string, channel: string, uid: string): Channel
+  let c = Channel.get(channel)?
+  if c && c.workspace == ws && c.kind == "channel"
+    if c.archived fail("that channel is archived")?
+    if c.private && !(ChannelMember.has({channel, user: uid, active: true})?) fail("that channel is private and you are not in it")?
+    return c
+  fail("pick a channel of this workspace")?
+
+fn hookMust(id: string): Webhook
+  let h = Webhook.get(id)?
+  if h return h
+  fail("there is no such webhook")?
+
+server fn hookCreate(ws: string, channel: string, name: string, icon: string): HookMade requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let n = hookName(name)?
+  let i = hookIcon(icon)?
+  hookChannel(ws, channel, uid)?
+  if Webhook.count({workspace: ws})? >= 50 fail("fifty webhooks a workspace is the most")?
+  let token = crypto.random(24)
+  let h = Webhook.add({workspace: ws, channel, name: n, token: crypto.hash(token)?, by: uid})?
+  hookBot(ws, h.id, n, i)?
+  audit(ws, uid, "webhook.create", h.id, {name: n, channel})?
+  return {id: h.id, token}
+
+// A new address; the old one stops answering at once.
+server fn hookRotate(id: string): string requires signedIn
+  let h = hookMust(id)?
+  adminRoleOf(h.workspace)?
+  let token = crypto.random(24)
+  Webhook.set(id, {token: crypto.hash(token)?})?
+  hookNote(h, 0, "the address was made anew", 0, "admin")?
+  audit(h.workspace, callerId()?, "webhook.rotate", id, {name: h.name})?
+  return token
+
+server fn hookSet(id: string, name: string, icon: string, channel: string, active: bool): number requires signedIn
+  let h = hookMust(id)?
+  adminRoleOf(h.workspace)?
+  let uid = callerId()?
+  let n = hookName(name)?
+  let i = hookIcon(icon)?
+  if channel != h.channel hookChannel(h.workspace, channel, uid)?
+  Webhook.set(id, {name: n, channel, active})?
+  hookBot(h.workspace, id, n, i)?
+  if active != h.active hookNote(h, 0, active ? "resumed" : "paused", 0, "admin")?
+  audit(h.workspace, uid, "webhook.change", id, {name: n, channel, active})?
+  return 1
+
+server fn hookRemove(id: string): number requires signedIn
+  let h = Webhook.get(id)?
+  if h == none return 0
+  adminRoleOf(h.workspace)?
+  let user = hookUser(h.workspace, id)
+  Webhook.del(id)?
+  Profile.del({workspace: h.workspace, user})?
+  Member.del({workspace: h.workspace, user})?
+  audit(h.workspace, callerId()?, "webhook.remove", id, {name: h.name})?
+  return 1
+
+// ---- What arrives.
+shape HookIn
+  ok: bool
+  why: string
+  text: string
+  username: string
+  icon: string
+
+fn hookBad(why: string): HookIn = {ok: false, why, text: "", username: "", icon: ""}
+
+fn hookHex(b: number): number = b >= 48 && b <= 57 ? b - 48 : (b >= 65 && b <= 70 ? b - 55 : (b >= 97 && b <= 102 ? b - 87 : -1))
+
+// A form's "a%20b+c", as the text it stands for.
+fn hookDecode(s: string): string
+  let raw = bytes(s.split("+").join(" "))
+  let out: number[] = []
+  let i = 0
+  while i < raw.length
+    if raw[i] == 37 && i + 2 < raw.length && hookHex(raw[i + 1]) >= 0 && hookHex(raw[i + 2]) >= 0
+      out.push(hookHex(raw[i + 1]) * 16 + hookHex(raw[i + 2]))
+      i += 3
+    else
+      out.push(raw[i])
+      i += 1
+  return bytes.of(out).text()
+
+fn hookBlockText(b: json): string = autoIsText(b.text) ? `${b.text}` : (b.text != none && autoIsText(b.text.text) ? `${b.text.text}` : "")
+
+// Blocks, folded into the marks a message is written in: a header is
+// bold, a context line is italic, fields are a list, a divider a rule.
+fn hookBlocks(blocks: json): string
+  if blocks == none || !Array.isArray(blocks) return ""
+  let lines: string[] = []
+  let list: json[] = blocks
+  for b in list.slice(0, 20)
+    if b == none continue
+    let kind = autoText(b.type)
+    let words = hookBlockText(b).trim()
+    if kind == "header" && words != ""
+      lines.push(`**${words.split("*").join("")}**`)
+    else if kind == "divider"
+      lines.push("———")
+    else if kind == "context" && words != ""
+      lines.push(`_${words.split("_").join(" ")}_`)
+    else if words != ""
+      lines.push(words)
+    if b.fields != none && Array.isArray(b.fields)
+      let fields: json[] = b.fields
+      for f in fields.slice(0, 12)
+        if f == none continue
+        let title = autoText(f.title).trim()
+        let value = (autoIsText(f.value) ? `${f.value}` : (f.value == none ? "" : JSON.stringify(f.value))).trim()
+        if title != "" || value != "" lines.push(title == "" ? `- ${value}` : `- **${title.split("*").join("")}:** ${value}`)
+  return lines.join("\n")
+
+// "<https://example.com|words>" as other services write a link.
+fn hookLinks(text: string): string = re.replace(re.replace(text, r"<(https?://[^|>\s]+)\|([^>]+)>", "[$2]($1)"), r"<(https?://[^|>\s]+)>", "$1")
+
+fn hookFrom(j: json): HookIn
+  if j == none return hookBad("the body is not JSON: send {\"text\": \"…\"}")
+  if autoIsText(j) return {ok: true, why: "", text: `${j}`, username: "", icon: ""}
+  if Array.isArray(j) return hookBad("send one object: {\"text\": \"…\"}")
+  if j.text != none && !autoIsText(j.text) return hookBad("\"text\" is to be text")
+  if j.username != none && !autoIsText(j.username) return hookBad("\"username\" is to be text")
+  if j.icon != none && !autoIsText(j.icon) return hookBad("\"icon\" is to be an emoji")
+  if j.blocks != none && !Array.isArray(j.blocks) return hookBad("\"blocks\" is to be a list")
+  let folded = hookBlocks(j.blocks)
+  let text = [autoText(j.text).trim(), folded].filter(x => x != "").join("\n")
+  return {ok: true, why: "", text, username: autoText(j.username).trim(), icon: autoText(j.icon ?? j.icon_emoji).trim()}
+
+fn hookRead(ct: string, body: string): HookIn
+  let kind = ct.toLowerCase()
+  if kind.includes("x-www-form-urlencoded")
+    let fields: {k: string, v: string}[] = []
+    for pair in body.split("&")
+      let at = pair.indexOf("=")
+      if at < 1 continue
+      fields.push({k: hookDecode(pair.slice(0, at)), v: hookDecode(pair.slice(at + 1))})
+    let payload = fields.find(f => f.k == "payload")
+    if payload
+      let j = autoParse(payload.v) else none
+      return hookFrom(j)
+    let text = fields.find(f => f.k == "text")?.v ?? ""
+    if text.trim() == "" return hookBad("a form needs a text field (or payload=<JSON>)")
+    return {ok: true, why: "", text: text.trim(), username: (fields.find(f => f.k == "username")?.v ?? "").trim(), icon: (fields.find(f => f.k == "icon")?.v ?? "").trim()}
+  let j = autoParse(body) else none
+  if j == none && kind.startsWith("text/plain") && body.trim() != "" return {ok: true, why: "", text: body.trim(), username: "", icon: ""}
+  return hookFrom(j)
+
+shape HookAnswer
+  status: number
+  why: string
+  message: string
+
+// One message through a webhook: checked, counted, said, logged.
+fn hookTake(h: Webhook, ct: string, body: string, via: string): HookAnswer
+  if !h.active return {status: hookNote(h, 403, "paused: nothing was posted", body.length, via)?, why: "this webhook is paused", message: ""}
+  if body.length > hookCap() return {status: hookNote(h, 413, "too large", body.length, via)?, why: `a body is ${hookCap()} bytes at most`, message: ""}
+  if HookLog.count({hook: h.id, at: after(now() - 60000), status: 200})? >= hookRate()
+    // (One line a spell of refusals, not one a request: the log stays readable.)
+    if HookLog.count({hook: h.id, at: after(now() - 60000), status: 429})? == 0 hookNote(h, 429, `more than ${hookRate()} messages in a minute: refused until it slows`, body.length, via)?
+    return {status: 429, why: `too many messages: ${hookRate()} a minute at most`, message: ""}
+  let got = hookRead(ct, body)
+  if !got.ok return {status: hookNote(h, 400, got.why, body.length, via)?, why: got.why, message: ""}
+  let text = hookLinks(got.text).trim()
+  if text == "" return {status: hookNote(h, 400, "nothing to say", body.length, via)?, why: "say something: \"text\", or \"blocks\"", message: ""}
+  if text.length > 8000 return {status: hookNote(h, 400, "the text is too long", body.length, via)?, why: "a message is 8000 letters at most", message: ""}
+  if got.username.length > 60 return {status: hookNote(h, 400, "the username is too long", body.length, via)?, why: "a username is 60 letters at most", message: ""}
+  if got.icon.length > 16 || re.test(got.icon, r"[<>&'\x22\s]") return {status: hookNote(h, 400, "the icon is not an emoji", body.length, via)?, why: "\"icon\" is one emoji", message: ""}
+  let c = Channel.get(h.channel)?
+  let w = Workspace.get(h.workspace)?
+  if c == none || w == none || c.archived || w.archived return {status: hookNote(h, 410, "the channel is archived", body.length, via)?, why: "the channel this webhook posts in is archived", message: ""}
+  let m = Message.add({workspace: h.workspace, channel: h.channel, who: hookUser(h.workspace, h.id), text, kind: "bot", as: got.username == "" ? h.name : got.username, data: got.icon == "" ? {hook: h.id} : {hook: h.id, icon: got.icon}, sys: true})?
+  Webhook.set(h.id, {lastUsed: now()})?
+  hookNote(h, 200, text.length > 80 ? `${text.slice(0, 80)}…` : text, body.length, via)?
+  return {status: 200, why: "", message: m.id}
+
+fn hookFind(token: string): Webhook?
+  if !re.test(token, r"^[a-f0-9]{48}$") return none
+  return Webhook.one({token: crypto.hash(token)?})?
+
+// The address itself. No session is looked at: the token is the check.
+fn hookArrive(req: request): HookAnswer
+  let h = hookFind(req.params.token)?
+  if h == none return {status: 404, why: "no such webhook", message: ""}
+  let said = Number(req.header("content-length") ?? "0")
+  if said > hookCap() return {status: hookNote(h, 413, "too large", said, "post")?, why: `a body is ${hookCap()} bytes at most`, message: ""}
+  let body = req.text() else ""
+  return hookTake(h, req.header("content-type") ?? "", body, "post")?
+
+server route POST "/hooks/:token"(req)
+  let a = hookArrive(req)?
+  if a.status == 429 return {status: 429, json: {ok: false, error: a.why}, headers: {"retry-after": "60"}}
+  if a.status != 200 return {status: a.status, json: {ok: false, error: a.why}}
+  return {status: 200, json: {ok: true, id: a.message}}
+
+// Opened in a browser, it says what it is (and nothing about any webhook).
+server route GET "/hooks/:token"(req)
+  return {status: 200, text: "This is the address of a Slick incoming webhook. It takes a POST, and says what it is sent in a channel:\n\n  curl -X POST -H 'content-type: application/json' \\\n    -d '{\"text\": \"The build passed.\", \"username\": \"Builds\", \"icon\": \"🔧\"}' <this address>\n\nA body is JSON ({\"text\", \"username\"?, \"icon\"?, \"blocks\"?}) or a form (text=…, or payload=<JSON>),\n64 KB at most. The answer is JSON: {\"ok\": true} or {\"ok\": false, \"error\": \"why\"}.\nA GET changes nothing.\n"}
+
+// From the page: one message through the same door, so that whoever set a
+// webhook up sees it work without leaving for a terminal.
+server fn hookTest(id: string): string requires signedIn
+  let h = hookMust(id)?
+  adminRoleOf(h.workspace)?
+  let by = Profile.one({workspace: h.workspace, user: callerId()?})?
+  let a = hookTake(h, "application/json", JSON.stringify({text: `**It works.** This is a test of the “${h.name}” webhook, sent by ${by?.name ?? "an admin"} from the automation page.`}), "test")?
+  if a.status != 200 fail(a.why)?
+  return a.message
+
+// ================================================================ the page
+
+live autoHooks: Webhook[] = Webhook.find({workspace: wsId}, {order: "at"}) else []
+
+derive autoTab = seg == "" || seg == "run" ? (amAdmin ? "hooks" : "workflows") : seg
+
+fn autoTabs(admin: bool): string[][] = admin ? [["hooks", "Incoming webhooks", "webhook"], ["events", "Event subscriptions", "radio"], ["commands", "Slash commands", "square-slash"], ["workflows", "Workflows", "workflow"], ["rook", "Rook", "bot"]] : [["workflows", "Workflows", "workflow"], ["rook", "Rook", "bot"]]
+
+// What an admin is making or changing.
+state hookAsk = false
+state hookEdit = ""
+state hookNameIn = ""
+state hookIconIn = ""
+state hookChanIn = ""
+state hookWhy = ""
+// The address, shown once.
+state hookShown = ""
+state hookShownFor = ""
+state hookLogOf = ""
+state hookGone = ""
+// (Read by the model's own rule: admins.)
+live hookLogRows: HookLog[] = HookLog.find({hook: hookLogOf}, {order: "at desc", limit: 60}) else []
+
+fn hookAddress(token: string): string = `${route.origin}/hooks/${token}`
+
+action hookNew
+  hookEdit = ""
+  hookNameIn = ""
+  hookIconIn = "📮"
+  hookChanIn = chanId != "" ? chanId : (channels.find(c => c.general)?.id ?? "")
+  hookWhy = ""
+  hookAsk = true
+
+action hookOpen(h: Webhook)
+  hookEdit = h.id
+  hookNameIn = h.name
+  hookIconIn = ""
+  hookChanIn = h.channel
+  hookWhy = ""
+  hookAsk = true
+
+action hookSave
+  hookWhy = ""
+  if hookNameIn.trim() == ""
+    hookWhy = "Give it a name: it is what its messages are signed with."
+    return
+  if hookChanIn == ""
+    hookWhy = "Pick the channel it posts in."
+    return
+  if hookEdit == ""
+    let made = hookCreate(wsId, hookChanIn, hookNameIn, hookIconIn)?
+    hookShown = made.token
+    hookShownFor = hookNameIn.trim()
+  else
+    let h = autoHooks.find(x => x.id == hookEdit)
+    hookSet(hookEdit, hookNameIn, hookIconIn == "" ? "📮" : hookIconIn, hookChanIn, h?.active ?? true)?
+    toast("Saved")
+  hookAsk = false
+
+action hookPause(h: Webhook, on: bool)
+  hookSet(h.id, h.name, "📮", h.channel, on)?
+
+action hookAnew(h: Webhook)
+  hookShown = hookRotate(h.id)?
+  hookShownFor = h.name
+
+action hookTry(h: Webhook)
+  hookTest(h.id)?
+  toast("Sent", `Look in ${autoChanName(h.channel)}.`)
+
+action hookDrop
+  let id = hookGone
+  hookGone = ""
+  hookRemove(id)?
+  toast("Webhook removed", "Its address answers nothing now.")
+
+watch failure(hookPause)
+  let f = failure(hookPause)
+  if f toast("Could not change that", f, "error")
+
+watch failure(hookAnew)
+  let f = failure(hookAnew)
+  if f toast("Could not make a new address", f, "error")
+
+watch failure(hookTry)
+  let f = failure(hookTry)
+  if f toast("The test was not posted", f, "error")
+
+watch failure(hookDrop)
+  let f = failure(hookDrop)
+  if f toast("Could not remove it", f, "error")
+
+// ---- Pieces every tab uses.
+component AutoHead(title: string, note: string)
+  row gap=16 align-items=flex-start justify-content=space-between flex-wrap=wrap padding-bottom=6 class="auto-head"
+    column gap=4 min-width=0 flex=1 flex-basis=280
+      text title font-size=20 font-weight=800
+      text note font-size=14 color=dim line-height=1.5 max-width=640
+    row gap=8 align-items=center flex-shrink=0
+      slot
+
+// (An icon's name is written out where it is drawn: this is the few this area uses, by name.)
+component AutoIcon(name: string, size: number)
+  match name
+    "webhook"
+      icon "webhook" size=size
+    "radio"
+      icon "radio" size=size
+    "square-slash"
+      icon "square-slash" size=size
+    "bot"
+      icon "bot" size=size
+    "list-checks"
+      icon "list-checks" size=size
+    "clipboard-list"
+      icon "clipboard-list" size=size
+    "siren"
+      icon "siren" size=size
+    else
+      icon "workflow" size=size
+
+component AutoEmpty(mark: string, title: string, note: string)
+  column align-items=center padding="36px 16px" border="1px dashed" border-color=line border-radius=14 class="auto-empty"
+    Empty
+      EmptyHeader
+        EmptyMedia variant="icon"
+          AutoIcon name=mark size=22
+        EmptyTitle
+          text title
+        EmptyDescription
+          text note
+      EmptyContent
+        slot
+
+// Something to copy, in a box of its own.
+component AutoCopy(value: string, label: string)
+  row gap=8 align-items=center padding="8px 8px 8px 12px" border-radius=10 border="1px solid" border-color=line background=card min-width=0 class="auto-copy"
+    text value flex=1 min-width=0 font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size=12 overflow-wrap=anywhere user-select=all class="auto-copy-value"
+    Button size="sm" variant="outline" press={copy(value); toast("Copied", label)} class="auto-copy-go"
+      icon "copy" size=14
+      text "Copy"
+
+component AutoStatus(status: number)
+  let good = status >= 200 && status < 300
+  text (status == 0 ? "—" : `${status}`) display=inline-flex align-items=center justify-content=center min-width=38 height=22 padding="0 6px" border-radius=6 font-size=12 font-weight=700 font-variant-numeric=tabular-nums background=(status == 0 ? "var(--card)" : (good ? "color-mix(in srgb, #2bb673 18%, transparent)" : "color-mix(in srgb, #e5484d 16%, transparent)")) color=(status == 0 ? "var(--dim)" : (good ? "#1f8a55" : "#d13438")) class="auto-status" data-status=`${status}`
+
+// ---- Incoming webhooks.
+component AutoHooks
+  column gap=16 id="auto-hooks"
+    AutoHead title="Incoming webhooks" note="An address another service posts to: a build that finished, an order that came in, an alarm. What it sends is said in the channel you choose, by an app, never as a person."
+      Button press=hookNew id="hook-new"
+        icon "plus" size=15
+        text "New webhook"
+    if autoHooks.length == 0
+      AutoEmpty mark="webhook" title="No webhooks yet" note="Make one, give its address to the service that should speak here, and its messages arrive in the channel."
+        Button variant="outline" press=hookNew
+          text "Make the first one"
+    for h in autoHooks key=h.id
+      column gap=10 padding=14 border="1px solid" border-color=line border-radius=14 class="hook-card" data-id=h.id data-name=h.name data-active=(h.active ? "yes" : "no")
+        row gap=12 align-items=center flex-wrap=wrap
+          Face p=who(`${h.workspace}:hook:${h.id}`) size=36 card=false
+          column gap=1 min-width=0 flex=1 flex-basis=180
+            row gap=8 align-items=center
+              text h.name font-weight=700 font-size=15 overflow=hidden text-overflow=ellipsis white-space=nowrap class="hook-name"
+              Badge "app" variant="secondary" font-size=10
+              if !h.active
+                Badge "paused" variant="outline" font-size=10
+            text `Posts in ${autoChanName(h.channel)} · made by ${who(h.by).name} · last used ${autoAgo(h.lastUsed)}` font-size=13 color=dim class="hook-about"
+          row gap=6 align-items=center
+            text (h.active ? "On" : "Paused") font-size=12 color=dim
+            Switch value=h.active change={hookPause(h, it)} aria-label=(h.active ? "Pause this webhook" : "Resume this webhook") class="hook-active"
+        row gap=6 flex-wrap=wrap
+          Button size="sm" variant="outline" press=hookTry(h) disabled=(pending(hookTry) || !h.active) class="hook-test"
+            icon "send" size=14
+            text "Send a test"
+          Button size="sm" variant="outline" press={hookLogOf = h.id} class="hook-log-open"
+            icon "history" size=14
+            text "Deliveries"
+          Button size="sm" variant="outline" press=hookOpen(h) class="hook-edit"
+            icon "pencil" size=14
+            text "Edit"
+          Button size="sm" variant="outline" press=hookAnew(h) disabled=pending(hookAnew) class="hook-rotate"
+            icon "refresh-cw" size=14
+            text "New address"
+          Button size="sm" variant="ghost" press={hookGone = h.id} class="hook-remove"
+            icon "trash-2" size=14
+            text "Remove"
+    column gap=6 padding=14 border-radius=14 background=card font-size=13 color=dim line-height=1.5
+      text "How a service speaks here" font-weight=700 color=fg
+      text "POST JSON to the address: text (with **bold**, _italic_, `code`, lists and links), and if it likes a username, an icon (one emoji) and blocks. A form works too (text=…, or payload=<JSON>). 64 KB a body, thirty messages a minute; the answer says what was wrong."
+  Dialog open=hookAsk title=(hookEdit == "" ? "New incoming webhook" : "Edit webhook") description="Its messages are signed with this name and marked as an app's." width=460
+    column gap=12 id="hook-form"
+      column gap=6
+        Label "Name" for="hook-name-in"
+        Input value=hookNameIn placeholder="Builds, Orders, Alarms…" submit=hookSave id="hook-name-in"
+      row gap=12
+        column gap=6 width=96 flex-shrink=0
+          Label "Icon" for="hook-icon-in"
+          Input value=hookIconIn placeholder="📮" id="hook-icon-in"
+        column gap=6 flex=1 min-width=0
+          Label "Posts in"
+          NativeSelect value=hookChanIn change={hookChanIn = it} id="hook-chan-in"
+            for c in channels.filter(c => c.kind == "channel" && !c.archived && (!c.private || inChannel(c.id))) key=c.id
+              NativeSelectOption `${c.private ? "🔒 " : "# "}${c.name}` value=c.id
+      text (hookWhy != "" ? hookWhy : (failure(hookSave) ?? "")) color=danger font-size=13 min-height=18 id="hook-why"
+      row gap=8 justify-content=flex-end
+        Button "Cancel" variant="outline" press={hookAsk = false}
+        Button (hookEdit == "" ? "Create webhook" : "Save") press=hookSave disabled=pending(hookSave) id="hook-save"
+  Dialog open=(hookShown != "") title=`The address of “${hookShownFor}”` description="Copy it now: it is shown this once. Whoever has it can post in the channel, so keep it as you would a password." width=560
+    column gap=12 id="hook-shown"
+      AutoCopy value=hookAddress(hookShown) label="The webhook's address"
+      column gap=6
+        text "Try it from a terminal" font-size=13 font-weight=600
+        AutoCopy value=`curl -X POST -H 'content-type: application/json' -d '{"text": "Hello from a webhook"}' ${hookAddress(hookShown)}` label="A command to try it with"
+      if !route.origin.startsWith("https://")
+        text "This page is not on https: use that address on a network you trust only." font-size=12 color=dim
+      row justify-content=flex-end
+        Button "I have copied it" press={hookShown = ""} id="hook-shown-done"
+  Dialog open=(hookLogOf != "") title="Deliveries" description="The last sixty things this webhook was sent, newest first." width=620
+    column gap=8 max-height=60vh overflow-y=auto id="hook-log"
+      if hookLogRows.length == 0
+        text "Nothing has arrived yet." color=dim font-size=14 padding="12px 0"
+      for r in hookLogRows key=r.id
+        row gap=10 align-items=center padding="6px 0" border-bottom="1px solid" border-color=line class="hook-log-row" data-status=`${r.status}`
+          AutoStatus status=r.status
+          column gap=0 min-width=0 flex=1
+            text r.note font-size=13 overflow=hidden text-overflow=ellipsis white-space=nowrap
+            text `${dayLabel(r.at, tick)} ${clockOf(r.at)} · ${r.via == "test" ? "a test from this page" : (r.via == "admin" ? "an admin" : `${r.bytes} bytes`)}` font-size=12 color=dim
+      row justify-content=flex-end padding-top=4
+        Button "Close" variant="outline" press={hookLogOf = ""}
+  AlertDialog open=(hookGone != "")
+    AlertDialogContent size="sm"
+      AlertDialogHeader
+        AlertDialogTitle "Remove this webhook?"
+        AlertDialogDescription "Its address stops answering at once. What it already said stays in the channel."
+      AlertDialogFooter
+        AlertDialogCancel "Keep it" press={hookGone = ""}
+        AlertDialogAction "Remove" variant="destructive" press=hookDrop id="hook-remove-yes"
+
+// ================================================================ the view
+
+component AutomationView
+  column flex=1 min-height=0 id="automation"
+    row align-items=center gap=10 height=52 padding="0 20px" border-bottom="1px solid" border-color=line flex-shrink=0
+      MobileBack
+      icon "workflow" size=18 color=dim
+      text "Apps and automation" font-weight=800 font-size=17 flex=1
+      if amAdmin
+        Badge myself.role variant="secondary"
+    if members.length == 0
+      column flex=1 align-items=center justify-content=center
+        Spinner
+    else
+      row gap=20 flex=1 min-height=0 padding=20 align-items=stretch
+        phone flex-direction=column
+        phone gap=12
+        phone padding=14
+        column gap=2 width=200 flex-shrink=0 role=tablist aria-label="Apps and automation" id="auto-tabs"
+          phone flex-direction=row
+          phone width=auto
+          phone overflow-x=auto
+          for t in autoTabs(amAdmin) key=t[0]
+            button type=button role=tab aria-selected=(autoTab == t[0] ? "true" : "false") press={go(`/${wsSlug}/automation/${t[0]}`)} data-tab=t[0] display=flex align-items=center gap=8 height=34 padding="0 12px" border=none border-radius=9 font-size=14 font-weight=600 text-align=left cursor=pointer white-space=nowrap flex-shrink=0 background=(autoTab == t[0] ? "var(--card)" : "transparent") color=(autoTab == t[0] ? "var(--fg)" : "var(--dim)") class="auto-tab"
+              hover background=card
+              AutoIcon name=t[2] size=15
+              text t[1]
+          if !amAdmin
+            text "Webhooks, event subscriptions and commands are set up by the workspace's admins." font-size=12 color=dim line-height=1.4 padding="10px 12px"
+              phone display=none
+        column flex=1 min-width=0 min-height=0 overflow-y=auto padding-right=4 role=tabpanel id="auto-panel" data-tab=autoTab
+          match autoTab
+            "hooks"
+              if amAdmin
+                AutoHooks
+              else
+                AutoFlows
+            "events"
+              if amAdmin
+                AutoEvents
+              else
+                AutoFlows
+            "commands"
+              if amAdmin
+                AutoCommands
+              else
+                AutoFlows
+            "rook"
+              AutoRook
+            else
+              AutoFlows

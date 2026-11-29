@@ -1,0 +1,308 @@
+// Airtable: a base's tables read and written over Airtable's Web API, from the back end. An
+// extension: ordinary Mote, taken with
+//
+//   use "pkg:airtable/airtable.mote"      records listed (a formula, a view, sorts, fields)
+//                                         page by page, made, changed, upserted and deleted
+//                                         ten a request, the base's limit kept
+//   use "pkg:airtable/webhooks.mote"      a base's changes, told to the program: webhooks
+//                                         made, their pings checked, their payloads read once
+//
+// Settings of the back end's surroundings:
+//
+//   AIRTABLE_TOKEN    a personal access token (pat…) with the scopes the calls need
+//                     (data.records:read, data.records:write; webhook:manage for webhooks), and
+//                     the bases it may reach. Read with `secret`: the back end does not start
+//                     without it, and it is never written to the log. Every call takes a
+//                     `token`: "" for this one, or another (a person's, from Airtable's OAuth).
+//   AIRTABLE_API      another address for the API (a stand-in, in tests). Unset:
+//                     https://api.airtable.com.
+//   AIRTABLE_RATE     requests a second to one base at most, from this back end (5 unsaid,
+//                     Airtable's limit).
+//   AIRTABLE_WAIT     the longest wait after a 429, in seconds (35 unsaid): Airtable asks for
+//                     30 s; asked to wait longer, the call fails "limited".
+//
+// A base is its id (app…); a table its id (tbl…) or its name. Fields are by name unless
+// `byId` asks for their ids (which do not change when a field is renamed).
+//
+// Every call can fail, with a sentence (Airtable's message in it) and a kind:
+//
+//   "auth"       the token is wrong, lacks a scope, or may not reach this base; or the base or
+//                table does not exist (Airtable does not say which of those it is)
+//   "missing"    no such record
+//   "invalid"    Airtable did not take what was asked (`data.type`: INVALID_VALUE_FOR_COLUMN, …)
+//   "limited"    Airtable is limiting this base, after the waits the call makes
+//   "airtable"   Airtable broke (5xx)
+//   "offline"    Airtable did not answer
+//
+// with `data: {status, type, done}`: `done`, for a write of more than ten, the records the
+// batches before the failed one wrote.
+//
+// Rate limits: five requests a second for each base (and fifty for each token across bases).
+// Past that, 429, and nothing more is taken from that base for thirty seconds. Every request
+// here is spaced to AIRTABLE_RATE for its base; a 429 holds the base for every caller (the
+// AirtableHold row) and is waited out, twice at most.
+
+fn airtableOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn airtableBase(): string = airtableOr(env("AIRTABLE_API"), "https://api.airtable.com")
+
+fn airtableToken(token: string): string = token == "" ? secret("AIRTABLE_TOKEN") : token
+
+fn airtableMaxWait(): number = Number(env("AIRTABLE_WAIT")) || 35
+
+// A value of Airtable's as text: itself when it is a text, "" for none and anything else.
+fn airtableText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn airtableKind(status: number, type: string): string
+  if status == 401 || status == 403 return "auth"
+  if status == 404 return type == "NOT_FOUND" || type == "MODEL_ID_NOT_FOUND" || type == "ROW_DOES_NOT_EXIST" ? "missing" : "auth"
+  if status == 429 return "limited"
+  if status >= 500 return "airtable"
+  return "invalid"
+
+// What Airtable answered, or the failure it is. (Its error is `{error: {type, message}}`, or
+// `{error: "NOT_FOUND"}` alone.)
+fn airtableAnswer(what: string, a: json, done: number): json
+  if a.ok return a.json
+  let e = a.json?.error
+  let type = airtableText(e) != "" ? airtableText(e) : airtableText(e?.type)
+  let said = airtableText(e?.message)
+  let data = {status: a.status, type, done}
+  log.warn(`airtable: ${what} was refused`, data)
+  let more = a.status == 403 && said == "" ? " (the token may not reach this base, lacks the scope, or the base or table does not exist)" : ""
+  fail(`Airtable: ${said == "" ? `${what} answered ${a.status}${type == "" ? "" : ` ${type}`}` : said}${more}`, {kind: airtableKind(a.status, type), data})?
+  return none
+
+// Until it is said for every host (net.send's own pacing, which is not on main yet): each
+// request to a base is given a moment of its own, AIRTABLE_RATE a second for that base, and
+// waits for it; and while Airtable holds a base after a 429, every request to it waits.
+model AirtablePace
+  base: string key
+  next: number
+  // Until when Airtable said to stop (milliseconds).
+  held: number = 0
+
+fn airtablePace(base: string)
+  let gap = 1000 / (Number(env("AIRTABLE_RATE")) || 5)
+  let wait = 0
+  atomic
+    let p = AirtablePace.get(base)?
+    let at = now()
+    let slot = p == none ? at : Math.max(at, p.next, p.held)
+    if p == none
+      AirtablePace.add({base, next: slot + gap})?
+    else
+      AirtablePace.set(base, {next: slot + gap})?
+    wait = slot - at
+  if wait > airtableMaxWait() * 1000
+    fail(`Airtable is limiting base ${base}: try again in ${Math.ceil(wait / 1000)} s.`, {kind: "limited", data: {status: 429, type: "", done: 0, retryAfter: Math.ceil(wait / 1000)}})?
+  if wait > 0
+    time.sleep(wait)
+
+fn airtableHold(base: string, seconds: number)
+  let until = now() + seconds * 1000
+  if AirtablePace.get(base)? == none
+    AirtablePace.add({base, next: until, held: until}) else none
+  else
+    AirtablePace.set(base, {held: until}) else none
+
+// One request about a base: the token as a bearer, JSON in and out. A GET or a DELETE is asked
+// again on 5xx (a POST or a PATCH is not: Airtable keeps no idempotency keys); any on 429, after the base's hold (Retry-After, else thirty seconds), twice at most.
+fn airtableCall(method: string, base: string, path: string, body: json, token: string, done: number): json
+  let url = `${airtableBase()}${path}`
+  let what = `${method} ${path.split("?")[0]}`
+  let read = method == "GET" || method == "DELETE"
+  let tries = 0
+  while true
+    tries += 1
+    airtablePace(base)?
+    let auth = {bearer: airtableToken(token)}
+    let a = read ? (net.send(method, url, {auth, retries: 2, retryOn: [500, 502, 503, 504], timeout: 30000}) else err => fail(`Airtable did not answer (${what}).`, {kind: "offline", data: {status: 0, type: "", done}})?) : (net.send(method, url, {auth, body, timeout: 30000}) else err => fail(`Airtable did not answer (${what}).`, {kind: "offline", data: {status: 0, type: "", done}})?)
+    if a.status != 429
+      return airtableAnswer(what, a, done)?
+    let wait = Number(a.headers["retry-after"] ?? 30) || 30
+    airtableHold(base, wait)?
+    if tries >= 3 || wait > airtableMaxWait()
+      fail(`Airtable is limiting base ${base}: try again in ${wait} s.`, {kind: "limited", data: {status: 429, type: "", done, retryAfter: wait}})?
+  return none
+
+fn airtablePath(base: string, table: string): string = `/v0/${url.encode(base)}/${url.encode(table)}`
+
+// ---- Records
+
+shape AirtableRecord
+  id: string
+  created: string
+  // Each field's value by its name (or its id, with `byId`). A field that is empty is not
+  // there at all: Airtable leaves it out.
+  fields: json
+
+shape AirtableRecords
+  records: AirtableRecord[]
+  // The offset of the next page ("" at the end): a page's offset is good for some minutes.
+  offset: string
+
+shape AirtableSort
+  field: string
+  // "asc" or "desc".
+  direction: string
+
+// What to list. Each part is optional.
+shape AirtableQuery
+  // A formula a record must make true: `airtableEq("Status", "Open")`, `AND({Done}, {Points} > 2)`.
+  formula: string?
+  // A view's name or id: its filters and order, and only its records.
+  view: string?
+  sort: AirtableSort[]?
+  // Only these fields.
+  fields: string[]?
+  // Records a page, 100 at most (100 unsaid).
+  size: number?
+  // The fields by their ids.
+  byId: bool?
+  // "UTC" unsaid; with `cellFormat: "string"`, the zone dates are written in.
+  zone: string?
+  // "json" (unsaid) or "string" (each value as Airtable shows it).
+  cellFormat: string?
+
+fn airtableRecordOf(j: json): AirtableRecord = {id: airtableText(j.id), created: airtableText(j.createdTime), fields: j.fields ?? {}}
+
+fn airtableArr(v: json): json[]
+  if v == none return []
+  return v
+
+// One page of a table's records. (Asked as listRecords with the query in a body, so that a
+// long formula is never too long for an address.)
+fn airtableList(base: string, table: string, q: AirtableQuery, offset: string, token: string): AirtableRecords
+  let body = {filterByFormula: q.formula, view: q.view, sort: q.sort, fields: q.fields, pageSize: Math.min(100, q.size ?? 100), offset: offset == "" ? none : offset, returnFieldsByFieldId: q.byId == true ? true : none, timeZone: q.zone, cellFormat: q.cellFormat, userLocale: q.cellFormat == "string" ? "en-us" : none}
+  let clean = {}
+  for k in Object.keys(body)
+    if body[k] != none
+      clean[k] = body[k]
+  let j = airtableCall("POST", base, `${airtablePath(base, table)}/listRecords`, clean, token, 0)?
+  return {records: airtableArr(j.records).map(airtableRecordOf), offset: airtableText(j.offset)}
+
+// Every page of them, up to `most` records.
+fn airtableAll(base: string, table: string, q: AirtableQuery, most: number, token: string): AirtableRecord[]
+  let out: AirtableRecord[] = []
+  let offset = ""
+  while out.length < most
+    let page = airtableList(base, table, {...q, size: Math.min(q.size ?? 100, most - out.length)}, offset, token)?
+    for r in page.records
+      out.push(r)
+    if page.offset == "" || page.records.length == 0
+      break
+    offset = page.offset
+  return out.slice(0, most)
+
+fn airtableGet(base: string, table: string, id: string, token: string): AirtableRecord = airtableRecordOf(airtableCall("GET", base, `${airtablePath(base, table)}/${url.encode(id)}`, none, token, 0)?)
+
+// Groups of ten, the most one request of Airtable's takes.
+fn airtableTens(xs: json[]): json[][]
+  let out: json[][] = []
+  let i = 0
+  while i < xs.length
+    out.push(xs.slice(i, i + 10))
+    i += 10
+  return out
+
+// Records made, each from its fields (`{Name: "Lamp", Price: 45}`), ten a request. `typecast`:
+// Airtable makes a text into the field's kind (a new select option, a linked record by name).
+fn airtableCreate(base: string, table: string, rows: json[], typecast: bool, token: string): AirtableRecord[]
+  let out: AirtableRecord[] = []
+  for group in airtableTens(rows)
+    let j = airtableCall("POST", base, airtablePath(base, table), {records: group.map(f => ({fields: f})), typecast: typecast ? true : none}, token, out.length)?
+    for r in airtableArr(j.records)
+      out.push(airtableRecordOf(r))
+  return out
+
+shape AirtableChange
+  id: string
+  fields: json
+
+// Some fields of records set, the others left as they are; ten a request.
+fn airtableUpdate(base: string, table: string, changes: AirtableChange[], typecast: bool, token: string): AirtableRecord[]
+  let out: AirtableRecord[] = []
+  for group in airtableTens(changes)
+    let j = airtableCall("PATCH", base, airtablePath(base, table), {records: group, typecast: typecast ? true : none}, token, out.length)?
+    for r in airtableArr(j.records)
+      out.push(airtableRecordOf(r))
+  return out
+
+shape AirtableUpserted
+  records: AirtableRecord[]
+  // The ids of those that were made, and of those that were there and were changed.
+  created: string[]
+  updated: string[]
+
+// Records made or changed by the fields that name them (`["Email"]`: a record with that email
+// is changed, else one is made), ten a request.
+fn airtableUpsert(base: string, table: string, rows: json[], mergeOn: string[], typecast: bool, token: string): AirtableUpserted
+  let out: AirtableUpserted = {records: [], created: [], updated: []}
+  for group in airtableTens(rows)
+    let j = airtableCall("PATCH", base, airtablePath(base, table), {performUpsert: {fieldsToMergeOn: mergeOn}, records: group.map(f => ({fields: f})), typecast: typecast ? true : none}, token, out.records.length)?
+    for r in airtableArr(j.records)
+      out.records.push(airtableRecordOf(r))
+    for id in airtableArr(j.createdRecords)
+      out.created.push(airtableText(id))
+    for id in airtableArr(j.updatedRecords)
+      out.updated.push(airtableText(id))
+  return out
+
+// Records deleted, ten a request: the ids Airtable says it deleted.
+fn airtableDelete(base: string, table: string, ids: string[], token: string): string[]
+  let out: string[] = []
+  for group in airtableTens(ids)
+    let query = group.map(id => `records[]=${url.encode(`${id}`)}`).join("&")
+    let j = airtableCall("DELETE", base, `${airtablePath(base, table)}?${query}`, none, token, out.length)?
+    for r in airtableArr(j.records)
+      if r.deleted == true
+        out.push(airtableText(r.id))
+  return out
+
+// ---- Reading a record's fields
+
+fn airtableTextOf(r: AirtableRecord, field: string): string
+  let v = r.fields[field]
+  if v == none return ""
+  if Array.isArray(v) return v.map(x => airtableText(x) != "" ? airtableText(x) : airtableText(x?.name)).join(", ")
+  if airtableText(v?.name) != "" return airtableText(v.name)
+  return `${v}`
+
+fn airtableNumberOf(r: AirtableRecord, field: string): number = Number(r.fields[field] ?? 0) || 0
+
+// A checkbox: an empty one is not there at all.
+fn airtableBoolOf(r: AirtableRecord, field: string): bool = r.fields[field] == true
+
+// A list (multiple select, linked records' ids, a lookup): one value is a list of one.
+fn airtableListOf(r: AirtableRecord, field: string): string[]
+  let v = r.fields[field]
+  if v == none return []
+  if Array.isArray(v) return v.map(x => airtableText(x) != "" ? airtableText(x) : airtableText(x?.id))
+  return [`${v}`]
+
+shape AirtableFile
+  id: string
+  url: string
+  name: string
+  type: string
+  size: number
+
+// An attachment field's files. (Their addresses last a couple of hours.)
+fn airtableFilesOf(r: AirtableRecord, field: string): AirtableFile[] = airtableArr(r.fields[field]).map(f => ({id: airtableText(f.id), url: airtableText(f.url), name: airtableText(f.filename), type: airtableText(f.type), size: Number(f.size ?? 0) || 0}))
+
+// ---- Formulas
+
+// A text as a formula's literal: `airtableQuote("Ada's \"lamp\"")`.
+fn airtableQuote(s: string): string = `"${s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`
+
+// A field by its name, in a formula: `{Due date}`.
+fn airtableField(name: string): string
+  let close = "}"
+  let escaped = name.replaceAll("\\", "\\\\").replaceAll(close, "\\" + close)
+  return "{" + escaped + close
+
+// The field is this text: `{Status} = "Open"`.
+fn airtableEq(field: string, value: string): string = `${airtableField(field)} = ${airtableQuote(value)}`

@@ -1,0 +1,126 @@
+// AWS's event stream (application/vnd.amazon.eventstream): the binary framing in which
+// Bedrock's ConverseStream, Transcribe's streams, Kinesis' SubscribeToShard and S3's
+// SelectObjectContent answer, read. Each message is
+//
+//   total length (4 bytes, big-endian) · headers' length (4) · CRC-32 of those eight (4)
+//   headers · payload · CRC-32 of everything before it (4)
+//
+// and each header is: its name's length (1 byte), the name, a type (1 byte), the value:
+// 0 true, 1 false, 2 a byte, 3 int16, 4 int32, 5 int64, 6 bytes (2-byte length first),
+// 7 a string (2-byte length first), 8 a timestamp (int64, milliseconds), 9 a UUID (16).
+// Both CRCs are checked: a message that does not hold together is refused, not guessed at.
+//
+//   use "pkg:aws/eventstream.mote"
+
+shape AwsStreamHeader
+  name: string
+  value: string
+
+// One message: its headers (each value as text: a number in digits, bytes in base64, a
+// UUID in hex), its payload, and AWS's three that say what it is.
+shape AwsStreamMessage
+  headers: AwsStreamHeader[]
+  payload: bytes
+  // ":message-type": "event", "exception" or "error"
+  kind: string
+  // ":event-type", or ":exception-type", or ":error-code"
+  type: string
+
+// What was read of the bytes so far: the whole messages, and what is left of the next.
+shape AwsStreamRead
+  messages: AwsStreamMessage[]
+  rest: bytes
+
+fn awsStreamHeader(m: AwsStreamMessage, name: string): string = m.headers.find(h => h.name == name)?.value ?? ""
+
+// A signed 64-bit number of 8 bytes, as near as a number holds it.
+fn awsStreamInt64(b: bytes, at: number): number
+  let high = b.read(at, "i32be")
+  let low = b.read(at + 4, "u32be")
+  return high * 4294967296 + low
+
+fn awsStreamHeaders(b: bytes): AwsStreamHeader[]
+  let out: AwsStreamHeader[] = []
+  let at = 0
+  while at < b.length
+    let size = b[at]
+    let name = b.slice(at + 1, at + 1 + size).text()
+    at += 1 + size
+    let type = b[at]
+    at += 1
+    let value = ""
+    if type == 0
+      value = "true"
+    else if type == 1
+      value = "false"
+    else if type == 2
+      value = `${b.read(at, "i8")}`
+      at += 1
+    else if type == 3
+      value = `${b.read(at, "i16be")}`
+      at += 2
+    else if type == 4
+      value = `${b.read(at, "i32be")}`
+      at += 4
+    else if type == 5 || type == 8
+      value = `${awsStreamInt64(b, at)}`
+      at += 8
+    else if type == 6 || type == 7
+      let n = b.read(at, "u16be")
+      let raw = b.slice(at + 2, at + 2 + n)
+      value = type == 7 ? raw.text() : raw.base64()
+      at += 2 + n
+    else if type == 9
+      value = b.slice(at, at + 16).hex()
+      at += 16
+    else
+      fail(`An event stream's header ${name} is of type ${type}, which is none AWS has.`, {kind: "invalid"})?
+    if at > b.length fail("An event stream's headers run past their length.", {kind: "invalid"})?
+    out.push({name, value})
+  return out
+
+// The whole messages in `data` (what was left last time first, then what came), and what is
+// left of the next. Fails on a message whose CRC is not its own.
+fn awsStreamRead(data: bytes): AwsStreamRead
+  let messages: AwsStreamMessage[] = []
+  let at = 0
+  while data.length - at >= 16
+    let total = data.read(at, "u32be")
+    let headersLength = data.read(at + 4, "u32be")
+    if total < 16 || headersLength > total - 16 || total > 16777216 fail(`An event stream's message says it is ${total} bytes with ${headersLength} of headers: that is not a message.`, {kind: "invalid"})?
+    if data.length - at < total break
+    let prelude = data.read(at + 8, "u32be")
+    if crypto.crc32(data.slice(at, at + 8)) != prelude fail("An event stream's message is broken: its prelude's CRC is not its own.", {kind: "invalid"})?
+    let whole = data.read(at + total - 4, "u32be")
+    if crypto.crc32(data.slice(at, at + total - 4)) != whole fail("An event stream's message is broken: its CRC is not its own.", {kind: "invalid"})?
+    let headers = awsStreamHeaders(data.slice(at + 12, at + 12 + headersLength))?
+    let m: AwsStreamMessage = {headers, payload: data.slice(at + 12 + headersLength, at + total - 4), kind: "", type: ""}
+    m.kind = awsStreamHeader(m, ":message-type")
+    m.type = m.kind == "exception" ? awsStreamHeader(m, ":exception-type") : m.kind == "error" ? awsStreamHeader(m, ":error-code") : awsStreamHeader(m, ":event-type")
+    messages.push(m)
+    at += total
+  return {messages, rest: data.slice(at)}
+
+// A message made (for a stand-in, and a test): headers of strings, and a payload.
+fn awsStreamMake(headers: AwsStreamHeader[], payload: bytes): bytes
+  let parts: bytes[] = []
+  for h in headers
+    let name = bytes(h.name)
+    let value = bytes(h.value)
+    parts.push(bytes.of([name.length]))
+    parts.push(name)
+    let tl = bytes.new(3)
+    tl[0] = 7
+    tl.write(1, "u16be", value.length)
+    parts.push(tl)
+    parts.push(value)
+  let hs = bytes.join(parts)
+  let total = 16 + hs.length + payload.length
+  let prelude = bytes.new(12)
+  prelude.write(0, "u32be", total)
+  prelude.write(4, "u32be", hs.length)
+  prelude.write(8, "u32be", crypto.crc32(prelude.slice(0, 8)))
+  let body = bytes.join([prelude, hs, payload])
+  let end = bytes.new(4)
+  end.write(0, "u32be", crypto.crc32(body))
+  return bytes.join([body, end])

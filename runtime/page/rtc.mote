@@ -1,0 +1,779 @@
+// Calls: sound, pictures and small messages between the browsers in a room,
+// over the browser's own WebRTC. Each pair of members is connected directly
+// (a mesh); the back end only lets people in and passes the messages they
+// need to find each other (runtime/server/rtc.mote has the wire).
+//
+//   let call = rtc.join(room, {audio: true, video: false, name: "Ada"})?
+//   call.peers  call.me  call.state  call.error
+//   call.mute(on)  call.camera(on)  call.share(on)  call.use({mic, camera, speaker})
+//   call.send(data)  call.stats()  call.leave()        rtc.devices()
+//   video of=peer          the peer's camera (`screen`: what they share)
+//
+// Each pair settles who offers by "perfect negotiation": both may offer at
+// once, and the polite one (the lesser id) gives way. A connection has a
+// generation: when one side builds it anew (the other was lost and is back)
+// its messages carry the next number, and the other side builds anew too.
+//
+// What is on (`m`) is {a, v, s, c, x, n}: microphone, camera, screen; the ids
+// of the stream the first two travel in and of the screen's; and a count, so
+// that an older word arriving late is not believed.
+
+host navigator, RTCPeerConnection, MediaStream, Audio, AudioContext, self, document
+
+short value v
+
+part RTC needs core LV
+  // The calls this page is in, by room.
+  let calls as rtcc = new Map()
+  // Everyone a `video of=` may show, by id: a call's peers, and the page itself.
+  let shown as rtcs = new Map()
+  // What hears a message a peer sent (`on rtc.message`).
+  let listeners as rtcl = []
+  // The one context the speaking levels are measured in.
+  let audioContext as rtca = 0
+
+  // Why a device could not be had, in words.
+  fn refused(e, what)
+    let why = (e?.name == "NotAllowedError" || e?.name == "SecurityError" ? `the ${what} was not allowed`
+      : e?.name == "NotFoundError" || e?.name == "OverconstrainedError" ? `there is no ${what}`
+      : e?.name == "NotReadableError" || e?.name == "AbortError" ? `the ${what} could not be started (is something else using it?)`
+      : "" + (e?.message || e))
+    return Error("rtc: " + why)
+
+  fn devicesOrFail()
+    if !navigator.mediaDevices
+      throw Error("rtc: this page cannot use a microphone, a camera or a screen (it needs https, or localhost)")
+    return navigator.mediaDevices
+
+  // One track from a microphone ("audio") or a camera ("video"); `device` is one's id, if one was chosen.
+  fn capture(kind, device)
+    let media = devicesOrFail()
+    let what = kind == "audio" ? "microphone" : "camera"
+    try
+      let wanted = device ? {deviceId: {exact: device}} : true
+      let stream = wait media.getUserMedia(kind == "audio" ? {audio: wanted} : {video: wanted})
+      return stream.getTracks()[0]
+    catch e
+      throw refused(e, what)
+
+  // `rtc.devices()`: what there is to choose from. (Their names are blank
+  // until the page has been let use one.)
+  fn devices() as RTCD
+    let all = wait devicesOrFail().enumerateDevices()
+    let of = (kind, word) => all.filter(device => device.kind == kind && device.deviceId).map((device, i) => ({id: device.deviceId, label: device.label || word + " " + (i + 1)}))
+    return {mics: of("audioinput", "Microphone"), cameras: of("videoinput", "Camera"), speakers: of("audiooutput", "Speaker")}
+
+  fn flags(call) = {a: !!call.tracks.audio && call.tracks.audio.enabled, v: !!call.tracks.video, s: !!call.tracks.screen, c: call.main.id, x: call.screened.id, n: call.count}
+
+  // A word of what is on, from a peer: kept unless it is older than what is known.
+  fn believe(peer, m)
+    if m && typeof m == "object" && (+m.n || 0) >= peer.media.value.n
+      peer.media.value = {a: !!m.a, v: !!m.v, s: !!m.s, c: "" + (m.c ?? ""), x: "" + (m.x ?? ""), n: +m.n || 0}
+
+  fn toRoom(call, message)
+    liveSend({t: "rtc", r: call.room, ...message})
+
+  fn toPeer(peer, message)
+    if peer.channel && peer.channel.readyState == "open"
+      try
+        peer.channel.send(JSON.stringify(message))
+      catch
+        // (A channel that closed this instant.)
+
+  // Says what is on now: over the line (for whoever comes later) and straight to each peer.
+  fn announce(call)
+    call.count += 1
+    call.media.value = flags(call)
+    toRoom(call, {o: "st", m: call.media.value})
+    for peer in call.peers.values()
+      toPeer(peer, {m: call.media.value})
+
+  fn publish(call)
+    call.list.value = [...call.peers.values()].map(peer => peer.pub)
+
+  // ---- speaking levels
+
+  // Listens to a stream for `target` (a peer, or the call for the page's own microphone).
+  fn meter(call, target, stream)
+    unmeter(target)
+    if !call.options.levels || !stream || !stream.getAudioTracks().length
+      return
+    try
+      audioContext ||= new AudioContext()
+      if audioContext.state == "suspended"
+        audioContext.resume().catch(() => undefined)
+      let source = audioContext.createMediaStreamSource(stream)
+      let analyser = audioContext.createAnalyser()
+      analyser.fftSize = 2048
+      source.connect(analyser)
+      target.meter = {source, analyser, samples: new Float32Array(2048), loud: 0}
+    catch
+      // (No levels in this browser: everything else goes on.)
+
+  fn unmeter(target)
+    if target.meter
+      target.meter.source.disconnect()
+      target.meter = 0
+      target.level.value = 0
+      target.speaking.value = false
+
+  // Five times a second: how loud each is (0 to 1, in fiftieths), and whether
+  // they are speaking (loud within the last 600 ms).
+  fn measure(call)
+    let now = Date.now()
+    for target in [call, ...call.peers.values()]
+      let m = target.meter
+      if m
+        m.analyser.getFloatTimeDomainData(m.samples)
+        let sum = 0
+        for sample in m.samples
+          sum += sample * sample
+        let level = Math.round(Math.min(1, Math.sqrt(sum / m.samples.length) * 4) * 50) / 50
+        if level > 0.06
+          m.loud = now
+        target.level.value = level
+        target.speaking.value = now - m.loud < 600
+
+  // ---- one peer
+
+  // Plays a peer's sound. (No element of the page's: the app wires nothing.)
+  fn play(call, peer, stream)
+    if !peer.sound
+      peer.sound = new Audio()
+      peer.sound.autoplay = true
+      if call.speaker && peer.sound.setSinkId
+        peer.sound.setSinkId(call.speaker).catch(() => undefined)
+    peer.sound.srcObject = stream
+    // (A browser that will not play before a press plays at the next one.)
+    peer.sound.play().catch(() => document.addEventListener("pointerdown", () => peer.sound && peer.sound.play().catch(() => undefined), {once: true}))
+    meter(call, peer, stream)
+
+  fn closeConnection(peer)
+    let pc = peer.pc
+    if !pc
+      return
+    peer.pc = 0
+    pc.onnegotiationneeded = none
+    pc.onicecandidate = none
+    pc.ontrack = none
+    pc.onconnectionstatechange = none
+    pc.oniceconnectionstatechange = none
+    if peer.channel
+      peer.channel.onmessage = none
+    pc.close()
+    peer.channel = 0
+    peer.senders = {}
+    peer.byId.clear()
+    unmeter(peer)
+    if peer.sound
+      peer.sound.srcObject = none
+    peer.streams.value += 1
+
+  // A peer is gone for good: no longer in the list.
+  fn forget(call, peer)
+    clearTimeout(peer.away)
+    closeConnection(peer)
+    peer.sound = 0
+    if call.peers.get(peer.id) == peer
+      call.peers.delete(peer.id)
+      shown.delete(peer.id)
+      publish(call)
+
+  // Where a peer's connection stands, as the page is told it.
+  fn settle(call, peer)
+    let s = peer.pc.connectionState
+    if s == "connected"
+      peer.since = 0
+      peer.restarted = 0
+      peer.tried = 0
+      peer.was = 1
+      peer.state.value = "connected"
+    else
+      peer.since ||= Date.now()
+      if s == "failed" || s == "disconnected"
+        // (Its line dropped too: it is not coming back to this connection.)
+        if peer.away
+          return forget(call, peer)
+        peer.state.value = "reconnecting"
+      else if peer.state.value == "connected"
+        peer.state.value = "reconnecting"
+
+  // The connection to one peer, built (or built anew, as generation `gen`;
+  // `answering`: because the peer built theirs anew, and their offer is on its way).
+  fn connect(call, peer, gen, answering)
+    closeConnection(peer)
+    let pc = new RTCPeerConnection({iceServers: call.ice})
+    peer.pc = pc
+    peer.gen = gen ?? (call.gens.get(peer.id) ?? 0) + 1
+    call.gens.set(peer.id, peer.gen)
+    peer.making = false
+    peer.ignoring = false
+    peer.answering = false
+    peer.since = Date.now()
+    peer.restarted = 0
+    peer.was = 0
+    peer.state.value = "connecting"
+    peer.chain = Promise.resolve()
+    peer.tell = d => toRoom(call, {o: "sig", to: peer.id, d: {...d, g: peer.gen}})
+    pc.onnegotiationneeded = async () =>
+      try
+        peer.making = true
+        wait pc.setLocalDescription()
+        if peer.pc == pc
+          peer.tell({sdp: pc.localDescription})
+      catch
+        // (Closed meanwhile.)
+      finally
+        peer.making = false
+    pc.onicecandidate = e =>
+      if e.candidate
+        peer.tell({ice: e.candidate})
+    pc.ontrack = e =>
+      let stream = e.streams[0]
+      if !stream
+        return
+      peer.byId.set(stream.id, stream)
+      if e.track.kind == "audio"
+        play(call, peer, stream)
+      peer.streams.value += 1
+    pc.onconnectionstatechange = () => settle(call, peer)
+    // (No way through any more: the candidates are gathered again.)
+    pc.oniceconnectionstatechange = () =>
+      if pc.iceConnectionState == "failed"
+        pc.restartIce()
+    // The first offer is the impolite one's: the polite one brings what it has
+    // when that offer comes (or after three seconds without one). Later, either may offer.
+    peer.armed = 0
+    if !peer.polite && !answering
+      arm(call, peer)
+    else
+      setTimeout(() => peer.pc == pc && arm(call, peer), 3000)
+
+  // Brings to a peer's connection what this page has: the room's channel, and its tracks.
+  fn arm(call, peer)
+    if peer.armed
+      return
+    peer.armed = 1
+    let pc = peer.pc
+    // The room's channel: the same one on both sides, so neither has to open it.
+    let channel = pc.createDataChannel("mote", {negotiated: true, id: 0})
+    peer.channel = channel
+    channel.onopen = () => toPeer(peer, {m: call.media.value})
+    channel.onmessage = e =>
+      let message = none
+      try
+        message = JSON.parse(e.data)
+      catch
+        return
+      if !message || typeof message != "object"
+        return
+      if message.m
+        believe(peer, message.m)
+      if message.bye
+        call.roster.delete(peer.id)
+        return forget(call, peer)
+      if "d" in message
+        for hear in listeners
+          hear({room: call.room, from: peer.id, data: message.d})
+    for kind in ["audio", "video"]
+      if call.tracks[kind]
+        peer.senders[kind] = pc.addTrack(call.tracks[kind], call.main)
+    if call.tracks.screen
+      peer.senders.screen = pc.addTrack(call.tracks.screen, call.screened)
+
+  // Someone is in the room: known already (their line came back), or new.
+  fn addPeer(call, info, gen, answering)
+    call.roster.set(info.id, info)
+    let known = call.peers.get(info.id)
+    if known
+      clearTimeout(known.away)
+      known.away = 0
+      believe(known, info.m)
+      return known
+    let peer = {
+      id: info.id
+      media: signal({a: false, v: false, s: false, c: "", x: "", n: -1})
+      state: signal("connecting")
+      level: signal(0)
+      speaking: signal(false)
+      // The streams it sends, by id; `streams` is told when they change.
+      byId: new Map()
+      streams: signal(0)
+      senders: {}
+      polite: call.id < info.id
+      call
+      away: 0
+      pc: 0
+    }
+    believe(peer, info.m)
+    peer.pub = {
+      id: info.id
+      user: info.u ?? none
+      name: "" + (info.n ?? "")
+      me: false
+      get audio() => peer.media.value.a
+      get video() => peer.media.value.v
+      get screen() => peer.media.value.s
+      get level() => peer.level.value
+      get speaking() => peer.speaking.value
+      get state() => peer.state.value
+    }
+    call.peers.set(peer.id, peer)
+    shown.set(peer.id, peer)
+    connect(call, peer, gen, answering)
+    publish(call)
+    return peer
+
+  // An offer, an answer or a candidate from a peer, one at a time.
+  fn take(peer, pc, d)
+    if peer.pc != pc
+      return
+    if d.sdp
+      let offer = d.sdp.type == "offer"
+      let ready = !peer.making && (pc.signalingState == "stable" || peer.answering)
+      // Both offered at once: the polite one takes the other's; the other ignores it.
+      peer.ignoring = !peer.polite && offer && !ready
+      if peer.ignoring
+        return
+      peer.answering = !offer
+      if offer
+        arm(peer.call, peer)
+      wait pc.setRemoteDescription(d.sdp)
+      peer.answering = false
+      if offer
+        wait pc.setLocalDescription()
+        if peer.pc == pc
+          peer.tell({sdp: pc.localDescription})
+    else if d.ice
+      try
+        wait pc.addIceCandidate(d.ice)
+      catch e
+        if !peer.ignoring
+          throw e
+
+  fn signalled(call, from, d)
+    if !d || typeof d != "object"
+      return
+    let gen = +d.g || 0
+    let peer = call.peers.get(from)
+    if !peer
+      // (One this page gave up on, that is there after all.)
+      let info = call.roster.get(from)
+      if !info || gen < (call.gens.get(from) ?? 0)
+        return
+      peer = addPeer(call, info, Math.max(gen, (call.gens.get(from) ?? 0) + 1), true)
+    if gen < peer.gen
+      return
+    if gen > peer.gen
+      connect(call, peer, gen, true)
+    let pc = peer.pc
+    peer.chain = peer.chain.then(() => take(peer, pc, d)).catch(e => console.error("rtc:", e))
+
+  // ---- the page's own tracks
+
+  // Puts a track of the page's into the call ("audio", "video" or "screen"), in place of the one there.
+  fn attach(call, kind, track)
+    let stream = kind == "screen" ? call.screened : call.main
+    let old = call.tracks[kind]
+    if old
+      stream.removeTrack(old)
+      old.onended = none
+      old.stop()
+    call.tracks[kind] = track
+    stream.addTrack(track)
+    for peer in call.peers.values()
+      if peer.pc && peer.armed
+        // (A sender that is there carries the new track with nothing said between the two.)
+        if peer.senders[kind]
+          peer.senders[kind].replaceTrack(track).catch(() => undefined)
+        else
+          peer.senders[kind] = peer.pc.addTrack(track, stream)
+    call.streams.value += 1
+    if kind == "audio"
+      meter(call, call, stream)
+
+  fn detach(call, kind)
+    let track = call.tracks[kind]
+    if !track
+      return
+    let stream = kind == "screen" ? call.screened : call.main
+    stream.removeTrack(track)
+    track.onended = none
+    track.stop()
+    call.tracks[kind] = none
+    for peer in call.peers.values()
+      if peer.pc && peer.senders[kind]
+        // (A screen that is no longer shared is taken out of what is sent, which the
+        // two settle again; a camera's place is kept for when it comes back on.)
+        if kind == "screen"
+          peer.pc.removeTrack(peer.senders[kind])
+          delete peer.senders[kind]
+        else
+          peer.senders[kind].replaceTrack(none).catch(() => undefined)
+    call.streams.value += 1
+    if kind == "audio"
+      unmeter(call)
+
+  fn live(call)
+    if call.left
+      throw Error("rtc: this call is over")
+
+  // `call.mute(on)`: the microphone stops (or goes on) being heard. One that
+  // was never asked for is asked for when it is first unmuted.
+  fn mute(call, on = true)
+    live(call)
+    if call.tracks.audio
+      call.tracks.audio.enabled = !on
+    else if !on
+      let track = wait capture("audio", call.mic)
+      if call.left
+        return track.stop()
+      attach(call, "audio", track)
+    announce(call)
+
+  // `call.camera(on)`.
+  fn camera(call, on = true)
+    live(call)
+    if !on
+      detach(call, "video")
+    else if !call.tracks.video
+      let track = wait capture("video", call.cam)
+      if call.left
+        return track.stop()
+      attach(call, "video", track)
+    announce(call)
+
+  // `call.share(on)`: the screen (a window, a tab: the browser asks which).
+  fn share(call, on = true)
+    live(call)
+    if !on
+      detach(call, "screen")
+    else if !call.tracks.screen
+      let media = devicesOrFail()
+      if !media.getDisplayMedia
+        throw Error("rtc: this browser cannot share a screen")
+      let stream
+      try
+        stream = wait media.getDisplayMedia({video: true})
+      catch e
+        throw refused(e, "screen")
+      let track = stream.getVideoTracks()[0]
+      if call.left
+        return track.stop()
+      attach(call, "screen", track)
+      // (Stopped from the browser's own bar.)
+      track.onended = () =>
+        if call.tracks.screen == track
+          detach(call, "screen")
+          announce(call)
+    announce(call)
+
+  // `call.use({mic, camera, speaker})`: other devices, by their ids.
+  fn use(call, chosen)
+    live(call)
+    if chosen?.mic
+      call.mic = chosen.mic
+      if call.tracks.audio
+        let track = wait capture("audio", call.mic)
+        track.enabled = call.tracks.audio.enabled
+        attach(call, "audio", track)
+    if chosen?.camera
+      call.cam = chosen.camera
+      if call.tracks.video
+        attach(call, "video", wait capture("video", call.cam))
+    if chosen?.speaker
+      for peer in call.peers.values()
+        if peer.sound
+          if !peer.sound.setSinkId
+            throw Error("rtc: this browser cannot choose a speaker")
+          wait peer.sound.setSinkId(chosen.speaker)
+      call.speaker = chosen.speaker
+
+  // `call.send(data)`: to everyone in the room, or to the one peer named.
+  fn send(call, data, to)
+    live(call)
+    let text = JSON.stringify({d: data ?? none})
+    if text.length > 16000
+      throw Error("rtc: a message is at most 16 KB")
+    for peer in call.peers.values()
+      if to == none || to == peer.id
+        if peer.channel && peer.channel.readyState == "open"
+          peer.channel.send(text)
+
+  // `call.stats()`: what has crossed to and from each peer.
+  fn stats(call)
+    let all = []
+    for peer in [...call.peers.values()]
+      if peer.pc
+        let one = {id: peer.id, audio: 0, video: 0, sent: 0, rtt: 0, relay: false}
+        let reports = wait peer.pc.getStats()
+        reports.forEach(report =>
+          if report.type == "inbound-rtp"
+            one[report.kind == "audio" ? "audio" : "video"] += report.bytesReceived || 0
+          else if report.type == "outbound-rtp"
+            one.sent += report.bytesSent || 0
+          else if report.type == "candidate-pair" && report.nominated && report.state == "succeeded"
+            one.rtt = Math.round((report.currentRoundTripTime || 0) * 1000)
+            one.relay = reports.get(report.localCandidateId)?.candidateType == "relay"
+        )
+        all.push(one)
+    return all
+
+  // ---- a call
+
+  // The call ends here: everything it held is let go. (`why`: it was not the page's doing.)
+  fn end(call, why)
+    if call.left
+      return
+    call.left = 1
+    clearInterval(call.ticking)
+    clearInterval(call.measuring)
+    clearTimeout(call.refreshing)
+    clearTimeout(call.waiting)
+    for peer in [...call.peers.values()]
+      toPeer(peer, {bye: 1})
+      forget(call, peer)
+    for kind in ["audio", "video", "screen"]
+      if call.tracks[kind]
+        call.tracks[kind].onended = none
+        call.tracks[kind].stop()
+        call.tracks[kind] = none
+    unmeter(call)
+    if calls.get(call.room) == call
+      calls.delete(call.room)
+    shown.delete(call.id)
+    call.media.value = {a: false, v: false, s: false, c: "", x: "", n: call.count + 1}
+    call.error.value = why ?? none
+    call.state.value = "left"
+    if call.asked
+      call.asked.no(Error("rtc: " + (why ?? "the call was left")))
+      call.asked = 0
+
+  // `call.leave()`.
+  fn leave(call)
+    if !call.left
+      toRoom(call, {o: "leave"})
+      end(call)
+
+  // Asks to be let in (again, each time the line opens).
+  fn ask(call)
+    toRoom(call, {o: "join", id: call.id, n: call.name, m: call.media.value})
+
+  // Once a second: a peer not reached for 4 s is looked for another way; after
+  // 12 s the connection is built anew, once; 12 s on it shows as "lost", and
+  // 30 s on it is given up (until it joins again).
+  fn tick(call)
+    let now = Date.now()
+    for peer in [...call.peers.values()]
+      if peer.pc && peer.since
+        let waited = now - peer.since
+        if waited > 12000 && !peer.tried
+          let was = peer.was
+          connect(call, peer)
+          peer.tried = 1
+          if was
+            peer.state.value = "reconnecting"
+        else if waited > 30000
+          forget(call, peer)
+        else if waited > 12000
+          peer.state.value = "lost"
+        else if waited > 4000 && !peer.restarted && peer.was
+          peer.restarted = 1
+          peer.pc.restartIce()
+
+  // What the line said of a call.
+  fn heard(message)
+    let call = message.t == "rtc" && calls.get(message.r)
+    if !call
+      return
+    let o = message.o
+    if o == "in"
+      call.ice = message.ice ?? []
+      call.user.value = message.u ?? none
+      // (A password that runs out is asked for again when half its time has gone.)
+      clearTimeout(call.refreshing)
+      if message.ttl
+        call.refreshing = setTimeout(() => toRoom(call, {o: "ice"}), message.ttl * 500)
+      let there = new Set()
+      call.roster.clear()
+      for info in message.peers ?? []
+        there.add(info.id)
+        addPeer(call, info)
+      // (Whoever is not listed any more has twelve seconds to come back.)
+      for peer in call.peers.values()
+        if !there.has(peer.id) && !peer.away
+          peer.away = setTimeout(() => forget(call, peer), 12000)
+      // (What changed while the line was down.)
+      toRoom(call, {o: "st", m: call.media.value})
+      call.state.value = "joined"
+      if call.asked
+        clearTimeout(call.waiting)
+        call.asked.ok()
+        call.asked = 0
+    else if o == "no"
+      let why = message.e == "full" ? "the call is full" : "the call was refused"
+      end(call, why)
+    else if o == "out"
+      end(call, "you are no longer in this call")
+    else if o == "peer"
+      addPeer(call, message.p)
+    else if o == "gone"
+      call.roster.delete(message.id)
+      let peer = call.peers.get(message.id)
+      if peer
+        if message.hard || !peer.pc || peer.pc.connectionState != "connected"
+          forget(call, peer)
+        else if !peer.away
+          peer.away = setTimeout(() => forget(call, peer), 12000)
+    else if o == "st"
+      let peer = call.peers.get(message.id)
+      if peer
+        believe(peer, message.m)
+      if call.roster.has(message.id)
+        call.roster.get(message.id).m = message.m
+    else if o == "sig"
+      signalled(call, message.from, message.d)
+    else if o == "ice"
+      call.ice = message.ice ?? []
+      if message.ttl
+        call.refreshing = setTimeout(() => toRoom(call, {o: "ice"}), message.ttl * 500)
+      for peer in call.peers.values()
+        if peer.pc
+          try
+            peer.pc.setConfiguration({iceServers: call.ice})
+          catch
+            // (A browser that will not take new servers keeps the old.)
+
+  // `rtc.join(room, {audio, video, name, levels, mic, camera, speaker})`.
+  fn join(room, options) as RTCJ
+    room = "" + room
+    if calls.has(room)
+      throw Error("rtc: this page is in that call already")
+    if !self.RTCPeerConnection
+      throw Error("rtc: this browser has no calls (WebRTC)")
+    let call = {
+      room
+      // (Twelve random bytes: the id this page is known by in the room.)
+      id: [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, "0")).join("")
+      name: "" + (options?.name ?? "")
+      options: options ?? {}
+      mic: options?.mic
+      cam: options?.camera
+      speaker: options?.speaker
+      peers: new Map()
+      // Who the back end says is in the room ({id, u, n, m}), and the last generation of each connection.
+      roster: new Map()
+      gens: new Map()
+      list: signal([])
+      tracks: {}
+      main: new MediaStream()
+      screened: new MediaStream()
+      count: 0
+      ice: []
+      user: signal(none)
+      state: signal("joining")
+      error: signal(none)
+      level: signal(0)
+      speaking: signal(false)
+      streams: signal(0)
+      byId: new Map()
+      left: 0
+    }
+    call.media = signal(flags(call))
+    call.byId.set(call.main.id, call.main)
+    call.byId.set(call.screened.id, call.screened)
+    let me = {
+      id: call.id
+      name: call.name
+      me: true
+      get user() => call.user.value
+      get audio() => call.media.value.a
+      get video() => call.media.value.v
+      get screen() => call.media.value.s
+      get level() => call.level.value
+      get speaking() => call.speaking.value
+      get state() => call.state.value == "joined" ? "connected" : "connecting"
+    }
+    call.pub = {
+      room
+      me
+      get peers() => call.list.value
+      get state() => call.state.value
+      get error() => call.error.value
+      mute: on => mute(call, on)
+      camera: on => camera(call, on)
+      share: on => share(call, on)
+      use: chosen => use(call, chosen)
+      send: (data, to) => send(call, data, to)
+      stats: () => stats(call)
+      leave: () => leave(call)
+    }
+    calls.set(room, call)
+    shown.set(call.id, call)
+    try
+      // The devices first: someone who refuses them was never in the room.
+      if call.options.audio
+        attach(call, "audio", wait capture("audio", call.mic))
+      if call.options.video
+        attach(call, "video", wait capture("video", call.cam))
+      call.media.value = flags(call)
+      wait new Promise((ok, no) =>
+        call.asked = {ok, no}
+        call.waiting = setTimeout(() => end(call, "the back end did not answer"), 10000)
+        liveOpen()
+        ask(call)
+      )
+    catch e
+      end(call)
+      throw e
+    call.ticking = setInterval(() => tick(call), 1000)
+    if call.options.levels
+      call.measuring = setInterval(() => measure(call), 200)
+    return call.pub
+
+  // `video of=peer`: the peer's camera (or, with `screen`, what they share),
+  // while they send one. Silent: a peer's sound is played once, by the call.
+  fn show(video, of, screen) as RTCV
+    video.muted = true
+    video.autoplay = true
+    video.playsInline = true
+    effect(() =>
+      let who = of()
+      let peer = who && shown.get(who.id)
+      let track = none
+      if peer
+        peer.streams.value
+        let m = peer.media.value
+        if screen ? m.s : m.v
+          track = peer.byId.get(screen ? m.x : m.c)?.getVideoTracks()[0] ?? none
+      // (The picture alone, in a stream of the element's own: the sound that travels with a camera is not this element's to play.)
+      if (video.srcObject?.getVideoTracks()[0] ?? none) != track
+        video.srcObject = track ? new MediaStream([track]) : none
+        if track
+          video.play().catch(() => undefined)
+    )
+
+  // `on rtc.message(m)`.
+  fn onMessage(f) as RTCH
+    listeners.push(f)
+
+  liveOther = heard
+  // (Signing in or out closes the line, which opens again as who the page is now: every call asks again.)
+  self.__motere ||= () =>
+    if liveSocket
+      liveSocket.close()
+  // The line opened (again): every call asks to be let in, as who the page is now.
+  effect(() =>
+    if liveOnline.value
+      for call in calls.values()
+        ask(call)
+  )
+  // The page is going: the others are told now, not when a timer runs out.
+  self.addEventListener("pagehide", () => [...calls.values()].forEach(leave))
+  // The network changed: every way through is looked for again.
+  self.addEventListener("online", () =>
+    for call in calls.values()
+      for peer in call.peers.values()
+        if peer.pc && peer.pc.connectionState != "connected"
+          peer.pc.restartIce()
+  )

@@ -1,0 +1,226 @@
+// Calls: who is in which room, and the messages their browsers exchange to
+// reach each other (offers, answers, candidates). The pictures and the sound
+// never come here: they go from browser to browser.
+//
+// It all rides the open line (/live), as messages of kind "rtc":
+//
+//   page → here   {t: "rtc", o: "join", r: room, id, n: name, m: what is on}
+//                 {t: "rtc", o: "sig", r, to: id, d}     for one other member
+//                 {t: "rtc", o: "st", r, m}              what is on now (muted, camera, screen)
+//                 {t: "rtc", o: "ice", r}                the servers again (a TURN password runs out)
+//                 {t: "rtc", o: "leave", r}
+//   here → page   {t: "rtc", o: "in", r, u, peers, ice, ttl}   let in: who is there, and the servers
+//                 {t: "rtc", o: "no", r}                 not let in (and nothing else, whatever the room holds)
+//                 {t: "rtc", o: "peer", r, p}            someone came (or came back)
+//                 {t: "rtc", o: "gone", r, id, hard}     someone left (hard), or their line dropped
+//                 {t: "rtc", o: "sig", r, from, d} · {o: "st", r, id, m} · {o: "ice", r, ice, ttl}
+//                 {t: "rtc", o: "out", r}                no longer admitted
+//
+// Who may be in a room is the program's to say: `server call(room: string): bool`,
+// asked as the person on the line when they join, and again every half minute
+// (MOTE_CALL_RECHECK, in seconds) while they are in. With no such fn every room is refused. Someone refused is
+// told "no" and nothing more: the same answer for a room that is empty, full
+// of people or not there, and nothing of a room is ever sent to a line that is
+// not in it.
+
+host process
+
+part RTS needs CTX LIVE LOG
+  // The rooms that have someone in them: room → (id → member). A member is
+  // {socket, id, user, name, m}: the line, the id its page chose for this call,
+  // who is signed in on it (their id, or none), the name the page gave, what is on.
+  let rooms as rtsr = new Map()
+  let guard as rtsq = none
+  let watching as rtsw = 0
+  let idPattern as rtsi = new RegExp("^[a-z0-9]{8,64}$")
+
+  fn setGuard(f) as RTSG
+    guard = f
+
+  fn send(socket, message)
+    if socket.readyState == 1
+      socket.send(JSON.stringify({t: "rtc", ...message}))
+
+  // What a page says is on, as that and nothing else.
+  fn flags(m) = {a: !!m?.a, v: !!m?.v, s: !!m?.s, c: String(m?.c ?? "").slice(0, 80), x: String(m?.x ?? "").slice(0, 80), n: +m?.n || 0}
+
+  fn info(member) = {id: member.id, u: member.user, n: member.name, m: member.m}
+
+  // SHA-1 of bytes, as 20 bytes. (Only for the password a TURN server expects, below.)
+  fn sha1(bytes) as RTSH
+    let h = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    let length = bytes.length
+    let padded = new Uint8Array((((length + 8) >> 6) + 1) << 6)
+    padded.set(bytes)
+    padded[length] = 0x80
+    let view = new DataView(padded.buffer)
+    view.setUint32(padded.length - 8, Math.floor(length / 0x20000000))
+    view.setUint32(padded.length - 4, (length * 8) >>> 0)
+    let w = new Uint32Array(80)
+    for block in 0..padded.length / 64
+      for i in 0..16
+        w[i] = view.getUint32(block * 64 + i * 4)
+      for i in 16..80
+        let x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+        w[i] = (x << 1) | (x >>> 31)
+      let [a, b, c, d, e] = h
+      for i in 0..80
+        let f = i < 20 ? (b & c) | (~b & d) : i < 40 ? b ^ c ^ d : i < 60 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d
+        let k = i < 20 ? 0x5A827999 : i < 40 ? 0x6ED9EBA1 : i < 60 ? 0x8F1BBCDC : 0xCA62C1D6
+        let t = (((a << 5) | (a >>> 27)) + f + e + k + w[i]) | 0
+        e = d
+        d = c
+        c = (b << 30) | (b >>> 2)
+        b = a
+        a = t
+      h = [(h[0] + a) | 0, (h[1] + b) | 0, (h[2] + c) | 0, (h[3] + d) | 0, (h[4] + e) | 0]
+    let out = new Uint8Array(20)
+    let outView = new DataView(out.buffer)
+    h.forEach((word, i) => outView.setUint32(i * 4, word >>> 0))
+    return out
+
+  // HMAC-SHA1 of a text under a key (a text), in base64.
+  fn sign(key, text) as RTSS
+    let encoder = new TextEncoder()
+    let keyBytes = encoder.encode(key)
+    if keyBytes.length > 64
+      keyBytes = sha1(keyBytes)
+    let inner = new Uint8Array(64).fill(0x36)
+    let outer = new Uint8Array(64).fill(0x5c)
+    keyBytes.forEach((byte, i) =>
+      inner[i] ^= byte
+      outer[i] ^= byte
+    )
+    let digest = sha1(new Uint8Array([...outer, ...sha1(new Uint8Array([...inner, ...encoder.encode(text)]))]))
+    return btoa(String.fromCharCode(...digest))
+
+  // How long a TURN password made here lasts, in seconds (0: none is made).
+  fn lasts() = process.env.MOTE_TURN && process.env.MOTE_TURN_SECRET ? Math.max(60, +process.env.MOTE_TURN_TTL || 3600) : 0
+
+  // The servers a browser asks for its own address (STUN) and sends through
+  // when it can reach nobody directly (TURN), from the settings:
+  //   MOTE_STUN, MOTE_TURN       addresses, with commas between
+  //   MOTE_TURN_SECRET           the secret the TURN server shares: each member gets a name
+  //                              "<when it ends>:<who>" and, as its password, that name
+  //                              signed with the secret (HMAC-SHA1, base64), good for
+  //                              MOTE_TURN_TTL seconds (an hour)
+  //   MOTE_TURN_USER, MOTE_TURN_PASSWORD   or one name and password for everybody
+  // With none set there are no servers: browsers on one network find each other.
+  fn iceServers(member) as RTSV
+    let listed = text => (text ?? "").split(",").map(x => x.trim()).filter(x => x)
+    let servers = []
+    let stun = listed(process.env.MOTE_STUN)
+    if stun.length
+      servers.push({urls: stun})
+    let turn = listed(process.env.MOTE_TURN)
+    if turn.length
+      if process.env.MOTE_TURN_SECRET
+        let username = (Math.floor(Date.now() / 1000) + lasts()) + ":" + (member.user ?? member.id)
+        servers.push({urls: turn, username, credential: sign(process.env.MOTE_TURN_SECRET, username)})
+      else
+        servers.push({urls: turn, username: process.env.MOTE_TURN_USER ?? "", credential: process.env.MOTE_TURN_PASSWORD ?? ""})
+    return servers
+
+  // Whether the program lets the person on this line into the room.
+  fn admitted(socket, room)
+    if !guard
+      return false
+    try
+      return (wait context.run({user: lvwho(socket), cookie: none, origin: socket.data.origin}, () => guard(room))) == true
+    catch e
+      if !e?.said
+        fault("server call", e)
+      return false
+
+  // Takes a line out of a room and tells the others (`hard`: it left; else its line dropped).
+  fn remove(socket, name, hard)
+    let id = socket.data.rtc?.get(name)
+    let room = rooms.get(name)
+    if id == none || !room
+      return
+    socket.data.rtc.delete(name)
+    if room.get(id)?.socket != socket
+      return
+    room.delete(id)
+    if !room.size
+      rooms.delete(name)
+    for other in room.values()
+      send(other.socket, {o: "gone", r: name, id, hard: hard ? 1 : 0})
+
+  // Every half minute, while anyone is in a call: is each still admitted?
+  fn watch()
+    if watching
+      return
+    watching = setInterval(() =>
+      if !rooms.size
+        clearInterval(watching)
+        watching = 0
+        return
+      for [name, room] in rooms
+        for member in [...room.values()]
+          admitted(member.socket, name).then(still =>
+            if !still && room.get(member.id) == member
+              send(member.socket, {o: "out", r: name})
+              remove(member.socket, name, true)
+          )
+    , Math.max(1, +process.env.MOTE_CALL_RECHECK || 30) * 1000)
+
+  // A line closed: it is out of every room it was in.
+  fn closed(socket) as RTSX
+    for name in [...(socket.data.rtc?.keys() ?? [])]
+      remove(socket, name, false)
+
+  // A message of kind "rtc" from a page.
+  fn message(socket, m) as RTSM
+    let name = m.r
+    if typeof name != "string" || name.length > 200
+      return
+    socket.data.rtc ??= new Map()
+    if m.o == "join"
+      let refuse = why => send(socket, {o: "no", r: name, e: why})
+      if typeof m.id != "string" || !idPattern.test(m.id)
+        return refuse()
+      if !(wait admitted(socket, name))
+        return refuse()
+      if socket.readyState != 1
+        return
+      // (A page that joins again under another id has left as the first.)
+      if socket.data.rtc.has(name) && socket.data.rtc.get(name) != m.id
+        remove(socket, name, true)
+      let room = rooms.get(name)
+      let held = room?.get(m.id)
+      // (An id someone else's open line holds is theirs.)
+      if held && held.socket != socket && held.socket.readyState == 1
+        return refuse()
+      if !held && (room?.size ?? 0) >= Math.max(2, +process.env.MOTE_CALL_MAX || 8)
+        return refuse("full")
+      if !room
+        room = new Map()
+        rooms.set(name, room)
+      let member = {socket, id: m.id, user: lvwho(socket)?.id ?? none, name: String(m.n ?? "").slice(0, 100), m: flags(m.m)}
+      room.set(m.id, member)
+      socket.data.rtc.set(name, m.id)
+      watch()
+      let others = [...room.values()].filter(other => other != member)
+      send(socket, {o: "in", r: name, u: member.user, peers: others.map(info), ice: iceServers(member), ttl: lasts()})
+      for other in others
+        send(other.socket, {o: "peer", r: name, p: info(member)})
+      return
+    // Everything else is a member's to say, and anyone else's is dropped unanswered.
+    let room = rooms.get(name)
+    let member = room?.get(socket.data.rtc.get(name))
+    if !member || member.socket != socket
+      return
+    if m.o == "sig"
+      let target = room.get(m.to)
+      if target && target != member && JSON.stringify(m.d ?? none).length <= 65536
+        send(target.socket, {o: "sig", r: name, from: member.id, d: m.d})
+    else if m.o == "st"
+      member.m = flags(m.m)
+      for other in room.values()
+        if other != member
+          send(other.socket, {o: "st", r: name, id: member.id, m: member.m})
+    else if m.o == "ice"
+      send(socket, {o: "ice", r: name, ice: iceServers(member), ttl: lasts()})
+    else if m.o == "leave"
+      remove(socket, name, true)

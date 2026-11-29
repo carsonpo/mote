@@ -1,0 +1,119 @@
+// A program that takes the Postgres extension, for tests/all.sh real_svc_postgres and
+// real_pg_live. `POST /t/portable` is the run that means the same against any Postgres: it
+// works only inside a schema of its own (mote_test_<random>), which it makes and drops; the
+// other routes are for the stand-in (tests/pg_standin.mjs), which can be made to misbehave.
+app "Pg"
+use "pkg:postgres/postgres.mote"
+use "pkg:postgres/scram.mote"
+use "pkg:postgres/types.mote"
+
+shape Item
+  id: number
+  name: string
+  n: number
+  data: json
+
+fn said(kind: string, words: string): string = `failed (${kind}): ${words}`
+
+fn shown(v: json): string
+  if pgIsBytes(v) return `bytes ${v.hex()}`
+  if v == Infinity return "Infinity"
+  if pgIsNumber(v) && Number.isNaN(v) return "NaN"
+  return JSON.stringify(v)
+
+fn rowText(row: json): string = Object.keys(row).map(k => `${k}=${shown(row[k])}`).join(" ")
+
+fn errText(kind: string, words: string, data: json): string
+  let d: json = data ?? {}
+  return `${kind} ${d.code ?? ""} ${d.constraint ?? ""} | ${words}`
+
+fn portable(): string[]
+  let out: string[] = []
+  let s = `mote_test_${crypto.random(4)}`
+  let q = pgName(s)
+  pgExec(`create schema ${q}`, [])?
+  out.push("-- a schema of its own, made")
+  // Types, as each column's OID says.
+  let t = pgOne("select 1::int2 as a, 2::int4 as b, 9007199254740993::int8 as c, 42::int8 as d, 1.5::float8 as e, 'NaN'::float8 as f, 12.50::numeric as g, true as h, 'x y'::text as i, '\\x0102ff'::bytea as j, '{\"b\":[1,\"x\"],\"a\":null}'::jsonb as k, '2026-01-02 03:04:05.678+05:30'::timestamptz as l, '2026-01-02'::date as m, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid as n, array[1,2,null]::int4[] as o, array['a','b c','d\"e',null]::text[] as p, null::text as q, '2026-01-02 03:04:05'::timestamp as r, 'infinity'::timestamptz as s", [])?
+  out.push(`types: ${rowText(t ?? {})}`)
+  // Parameters, never in the statement's text.
+  let at = Date.parse("2026-03-04T05:06:07.089Z")
+  let p = pgOne("select $1::int4 + 1 as n, $2::text as t, $3::bool as b, $4::jsonb as j, $5::bytea as y, $6::text[] as arr, $7::timestamptz as at, $8::text as nul", [41, "it's \"q\" $1 '; drop table x; --", true, {z: [1, 2], a: "é"}, bytes.of([0, 255, 16]), ["x", "y z", "q\"uote", "back\\slash"], pgTime(at), none])?
+  out.push(`params: ${rowText(p ?? {})}`)
+  out.push(`  the moment is the one sent: ${p?.at == at}`)
+  // A table, its rows, typed.
+  pgExec(`create table ${q}.items (id serial primary key, name text not null unique, n int4 not null default 0, data jsonb)`, [])?
+  let add = `insert into ${q}.items (name, n, data) values ($1, $2, $3) returning id`
+  let first = pgOne(add, ["oak", 3, {grain: "open"}])?
+  pgOne(add, ["ash", 5, none])?
+  out.push(`insert returning: ${rowText(first ?? {})}`)
+  let rows: Item[] = pgRows(`select id, name, n, data from ${q}.items where n >= $1 order by id`, [0])?
+  out.push(`rows: ${rows.map(r => `${r.id}:${r.name}:${r.n}:${JSON.stringify(r.data)}`).join(" ")}`)
+  out.push(`update: ${pgExec(`update ${q}.items set n = n + $1 where name = $2`, [10, "oak"])?} row`)
+  let dup = pgOne(add, ["oak", 1, none]) else err => {failed: errText(err.kind, err.words, err.data), detail: err.data.detail}
+  out.push(`a second oak: ${dup?.failed} | ${dup?.detail}`)
+  let missing = pgOne(add, [none, 1, none]) else err => {failed: errText(err.kind, err.words, err.data)}
+  out.push(`no name: ${missing?.failed}`)
+  let wrong = pgRows("selec 1", []) else err => [{failed: `${errText(err.kind, err.words, err.data)} at ${err.data.position}`}]
+  out.push(`a typo: ${wrong[0]?.failed}`)
+  // Transactions.
+  let count = `select count(*)::int4 as n from ${q}.items`
+  let tx = pgBegin()?
+  pgOne(add, ["elm", 1, none], {tx})?
+  out.push(`inside, before the rollback: ${pgOne(count, [], {tx})?.n}`)
+  pgRollback(tx)
+  out.push(`after the rollback: ${pgOne(count, [])?.n}`)
+  let tx1 = pgBegin()?
+  pgOne(add, ["elm", 1, none], {tx: tx1})?
+  let refused = pgOne(add, ["oak", 1, none], {tx: tx1}) else err => {failed: err.kind}
+  let over = pgOne(count, [], {tx: tx1}) else err => {failed: `${err.kind}: ${err.words}`}
+  out.push(`a refusal inside ends it: ${refused?.failed}; then ${over?.failed}; ${pgOne(count, [])?.n} rows`)
+  let tx2 = pgBegin()?
+  pgOne(add, ["elm", 1, none], {tx: tx2})?
+  pgSavepoint(tx2, "before_fir")?
+  pgOne(add, ["fir", 1, none], {tx: tx2})?
+  pgRollbackTo(tx2, "before_fir")?
+  pgRelease(tx2, "before_fir")?
+  pgCommit(tx2)?
+  out.push(`committed elm, fir rolled back to its savepoint: ${pgOne(count, [])?.n}`)
+  let undone = pgAtomic([{sql: add, params: ["yew", 1, none]}, {sql: add, params: ["oak", 1, none]}]) else err => []
+  out.push(`pgAtomic with a second oak: ${undone.length} results, ${pgOne(count, [])?.n} rows`)
+  let done = pgAtomic([{sql: add, params: ["yew", 1, none]}, {sql: `update ${q}.items set n = n + $1 where name = $2`, params: [1, "yew"]}])?
+  out.push(`pgAtomic: ${done.map(r => r.command).join(", ")}, ${pgOne(count, [])?.n} rows`)
+  // COPY.
+  let copied = pgCopyIn(`${s}.items`, ["name", "n"], [["c1", 1], ["c,2", 2], ["c\"3", 3]])?
+  let after: Item[] = pgRows(`select id, name, n, data from ${q}.items where n >= $1 order by id`, [0])?
+  out.push(`copy: ${copied}, names ${after.map(r => r.name).join(" | ")}`)
+  out.push(`delete: ${pgExec(`delete from ${q}.items where name = $1`, ["c1"])?}`)
+  // LISTEN and NOTIFY.
+  let l = pgListen([s])?
+  pgNotify(s, "hello, listener")?
+  let heard = pgNotified(l, 5000)?
+  out.push(`heard: ${heard?.channel == s} ${heard?.payload}`)
+  let quiet = pgNotified(l, 300)?
+  out.push(`then nothing: ${quiet == none}`)
+  pgUnlisten(l)
+  // A statement past its time is cancelled.
+  let slow = pgOne("select pg_sleep($1)", [3], {timeout: 300}) else err => {failed: errText(err.kind, err.words, err.data)}
+  out.push(`slow: ${slow?.failed}`)
+  out.push(`after it, the pool still answers: ${pgOne("select $1::text as said", ["yes"])?.said}`)
+  pgExec(`drop schema ${q} cascade`, [])?
+  out.push("-- the schema, dropped")
+  return out
+
+server route POST "/t/portable"(req) requires anyone
+  return {json: portable() else err => [said(err.kind, err.words)]}
+
+// A statement at a given connection string: what it gave, or how it failed.
+server route POST "/t/at"(req) requires anyone
+  let b = req.json()?
+  let r = pgQuery(`${b.sql}`, b.params ?? [], {url: `${b.url}`}) else err => none
+  if r == none
+    let again = pgQuery(`${b.sql}`, b.params ?? [], {url: `${b.url}`}) else err => {failed: said(err.kind, err.words), data: err.data}
+    return {json: again}
+  return {json: {rows: r.rows.map(rowText), command: r.command}}
+
+server route POST "/t/pools"(req) requires anyone
+  return {json: pgPools()}
+
+text "Pg"

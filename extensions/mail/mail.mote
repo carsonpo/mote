@@ -1,0 +1,288 @@
+// Mail: one `mailSend` for the program, over a mail service's HTTP API, chosen by a
+// setting, so that a program is not tied to one. An extension: ordinary Mote, taken with
+//
+//   use "pkg:mail/mail.mote"              sending, batches, the suppression list, Markdown
+//   use "pkg:mail/webhooks.mote"          Resend's events (delivered, bounced, complained),
+//                                         checked, into the suppression list
+//
+// Settings of the back end's surroundings:
+//
+//   MAIL_PROVIDER     "resend" (unsaid), "cloudflare" (Cloudflare Email Service), or "smtp"
+//                     (any mail server: MAIL_SMTP, smtp.mote); "ses" with pkg:aws/ses.mote,
+//                     "gmail" with pkg:gcloud/gmail.mote, "azure" with pkg:azure/email.mote
+//   MAIL_KEY          the provider's key: Resend's API key (re_…), or a Cloudflare API token
+//                     that may send email, or the SMTP password. Read with `secret(…, "")`:
+//                     never written to the log; SES and Gmail need none.
+//   MAIL_FROM         who a message is from when it does not say: "Shop <hello@shop.example>"
+//   MAIL_ACCOUNT      for Cloudflare: the account's id
+//   MAIL_API          another address for the API (a stand-in, in tests)
+//
+// Every send can fail, with a sentence and a kind:
+//
+//   "suppressed"   every address it was for is on the suppression list (it bounced, or the
+//                  person said it was spam): nothing was sent
+//   "invalid"      the service did not take the message (`data.said` is its words)
+//   "auth"         the key is wrong, or may not send from that address
+//   "limited"      too many, after the tries the call makes (or a day's quota)
+//   "mail"         the service broke (5xx), after the tries
+//   "offline"      the service did not answer
+use "./markdown.mote"
+use "./mime.mote"
+use "./smtp.mote"
+
+fn mailOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn mailProvider(): string = mailOr(env("MAIL_PROVIDER"), "resend")
+
+// The provider's key. (A secret that may be unset: SES and Gmail sign in their own way.)
+fn mailKey(): string
+  let key = secret("MAIL_KEY", "")
+  if key == "" fail(`Set MAIL_KEY: ${mailProvider()} is asked with a key.`, {kind: "auth"})?
+  return key
+
+// Providers of other extensions: Amazon SES (pkg:aws/ses.mote) and Gmail
+// (pkg:gcloud/gmail.mote) declare these, each sending a message to the addresses it has.
+wants fn mailViaSes(m: MailMessage, suppressed: string[]): MailSent = fail("MAIL_PROVIDER is \"ses\": take the aws extension's pkg:aws/ses.mote too.", {kind: "invalid"})?
+wants fn mailViaGmail(m: MailMessage, suppressed: string[]): MailSent = fail("MAIL_PROVIDER is \"gmail\": take the gcloud extension's pkg:gcloud/gmail.mote too.", {kind: "invalid"})?
+wants fn mailViaAzure(m: MailMessage, suppressed: string[]): MailSent = fail("MAIL_PROVIDER is \"azure\": take the azure extension's pkg:azure/email.mote too.", {kind: "invalid"})?
+
+// A file sent with a message: its bytes, its name, and its type (from the name when "").
+shape MailFile
+  name: string
+  data: bytes
+  type: string?
+  // For a picture in the HTML: `<img src="cid:logo">` (Resend).
+  inline: string?
+
+// A tag the service keeps with a message, to find it by (Resend's `tags`): letters, digits,
+// `_` and `-` in each.
+// A tag (or, in `headers`, a header's name and value).
+shape MailTag
+  name: string
+  value: string
+
+// A message. `to`, `cc`, `bcc`: addresses ("Ada <ada@shop.example>" or "ada@shop.example").
+// `html` and `text`: one of them at least (`mailMarkdown` makes both from Markdown).
+// `at`: a moment to send it at, in milliseconds (Resend only). `key`: an idempotency key
+// that names this message, so that sending it twice sends it once ("": a fresh one).
+shape MailMessage
+  to: string[]
+  subject: string
+  html: string?
+  text: string?
+  from: string?
+  cc: string[]?
+  bcc: string[]?
+  replyTo: string?
+  attachments: MailFile[]?
+  tags: MailTag[]?
+  // Headers of the message's own: List-Unsubscribe, In-Reply-To, …
+  headers: MailTag[]?
+  at: number?
+  key: string?
+
+// What was sent: the service's id for it, which service, to whom, and who was left out
+// because the suppression list has them (or, at Cloudflare, its own list had).
+shape MailSent
+  id: string
+  provider: string
+  to: string[]
+  suppressed: string[]
+
+// An event of a message's (webhooks.mote's, Resend's; pkg:aws/ses.mote's, SES's): `type` is Resend's ("email.delivered", "email.bounced",
+// "email.complained", "email.delivery_delayed", "email.opened", "email.clicked", …).
+shape MailEvent
+  type: string
+  // Resend's id of the message (what `mailSend` gave as `id`).
+  email: string
+  to: string[]
+  subject: string
+  // For a bounce: "Permanent", "Transient" or "Undetermined", and what the server said.
+  bounce: string
+  detail: string
+  data: json
+
+// The address in "Ada <ada@shop.example>", in small letters.
+fn mailAddress(who: string): string
+  let open = who.lastIndexOf("<")
+  let close = who.lastIndexOf(">")
+  let bare = open >= 0 && close > open ? who.slice(open + 1, close) : who
+  return bare.trim().toLowerCase()
+
+// An address that is plainly not one is refused before anything is sent: one `@`, something
+// each side, no space, no line end (a header cannot be added through it).
+fn mailOne(who: string): bool = re.test(mailAddress(who), r"^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$") && !re.test(who, r"[\r\n]")
+
+// ---- The suppression list
+
+// Addresses no message goes to: they bounced for good, or the person said a message was
+// spam. `mailSend` leaves them out. Kept until taken off (`mailUnsuppress`).
+model MailSuppressed
+  address: string key
+  // "bounced", "complained", or the program's own word.
+  why: string
+  // What the service said.
+  detail: string = ""
+  at: time = now
+
+fn mailSuppress(who: string, why: string, detail: string)
+  let address = mailAddress(who)
+  if MailSuppressed.get(address)? == none
+    MailSuppressed.add({address, why, detail}) else none
+
+fn mailUnsuppress(who: string): bool
+  let address = mailAddress(who)
+  if MailSuppressed.get(address)? == none return false
+  MailSuppressed.del(address)?
+  return true
+
+fn mailIsSuppressed(who: string): bool = MailSuppressed.get(mailAddress(who))? != none
+
+// ---- Sending
+
+// What a failure of the service's is: a kind from the status, and its words.
+fn mailKind(status: number): string
+  if status == 401 || status == 403 return "auth"
+  if status == 429 return "limited"
+  if status >= 500 return "mail"
+  return "invalid"
+
+fn mailRefused(provider: string, status: number, said: string)
+  log.warn(`mail: ${provider} refused a message`, {status, said})
+  fail(`The mail service did not take the message: ${said == "" ? `${status}` : said}`, {kind: mailKind(status), data: {status, said, provider}})?
+
+fn mailFile(f: MailFile): json = {filename: f.name, content: f.data.base64(), content_type: f.type == none || f.type == "" ? none : f.type, content_id: f.inline}
+
+// A moment as Resend reads one: ISO 8601, in UTC.
+fn mailIso(at: number): string
+  let p = time.parts(at, "UTC")
+  let two = (n: number) => `${n}`.padStart(2, "0")
+  return `${p.year}-${two(p.month)}-${two(p.day)}T${two(p.hour)}:${two(p.minute)}:${two(p.second)}Z`
+
+// The message as Resend's `POST /emails` takes it.
+fn mailResendBody(m: MailMessage, to: string[]): json
+  return {from: m.from ?? env("MAIL_FROM"), to, cc: m.cc, bcc: m.bcc, reply_to: m.replyTo, subject: m.subject, html: m.html, text: m.text, attachments: m.attachments?.map(mailFile), tags: m.tags, headers: mailHeaders(m.headers), scheduled_at: m.at == none ? none : mailIso(m.at ?? 0)}
+
+// The message as Cloudflare's `POST /accounts/{id}/email/sending/send` takes it.
+fn mailCloudflareBody(m: MailMessage, to: string[]): json
+  let files = m.attachments?.map(f => ({content: f.data.base64(), filename: f.name, type: f.type == none || f.type == "" ? "application/octet-stream" : f.type, disposition: f.inline == none ? "attachment" : "inline"}))
+  return {from: m.from ?? env("MAIL_FROM"), to, cc: m.cc, bcc: m.bcc, reply_to: m.replyTo, subject: m.subject, html: m.html, text: m.text, headers: mailHeaders(m.headers), attachments: files}
+
+// Headers as a record, as both services take them.
+fn mailHeaders(hs: MailTag[]?): json
+  if hs == none return none
+  let out = {}
+  for h in hs
+    out[h.name] = h.value
+  return out
+
+// The JSON of a body with none left out: a field unsaid is not sent at all.
+fn mailClean(body: json): json
+  let out = {}
+  for k in Object.keys(body)
+    if body[k] != none
+      out[k] = body[k]
+  return out
+
+// Sends one message, by the provider the settings name, to those of its addresses that are
+// not suppressed. Tried again on 429 and 5xx with the same idempotency key (Resend keeps it
+// a day), so a retry is one message.
+fn mailSend(m: MailMessage): MailSent
+  let all = [...m.to, ...(m.cc ?? []), ...(m.bcc ?? [])]
+  if m.to.length == 0 fail("A message is to someone: `to` is empty.", {kind: "invalid"})?
+  for who in all
+    if !mailOne(who) fail(`That is not an address: ${who}`, {kind: "invalid"})?
+  if (m.html ?? "") == "" && (m.text ?? "") == "" fail("A message says something: give it html or text.", {kind: "invalid"})?
+  if (m.from ?? env("MAIL_FROM")) == "" fail("A message is from someone: give it `from`, or set MAIL_FROM.", {kind: "invalid"})?
+  let suppressed: string[] = []
+  for who in all
+    if mailIsSuppressed(who)?
+      suppressed.push(who)
+  let to = m.to.filter(who => !suppressed.includes(who))
+  let keep = (xs: string[]?) => xs == none ? none : xs.filter(who => !suppressed.includes(who))
+  if to.length == 0
+    fail(`Not sent: ${m.to.map(mailAddress).join(", ")} ${m.to.length == 1 ? "is" : "are"} on the suppression list.`, {kind: "suppressed", data: {suppressed}})?
+  let kept = {...m, to, cc: keep(m.cc), bcc: keep(m.bcc)}
+  if mailProvider() == "cloudflare"
+    return mailCloudflare(kept, suppressed)?
+  if mailProvider() == "smtp"
+    return mailSmtp(kept, suppressed)?
+  if mailProvider() == "ses"
+    return mailViaSes(kept, suppressed)?
+  if mailProvider() == "gmail"
+    return mailViaGmail(kept, suppressed)?
+  if mailProvider() == "azure"
+    return mailViaAzure(kept, suppressed)?
+  if mailProvider() != "resend" fail(`MAIL_PROVIDER is "resend", "cloudflare", "smtp", "ses", "gmail" or "azure", not "${mailProvider()}"`, {kind: "invalid"})?
+  return mailResend(kept, suppressed)?
+
+fn mailResend(m: MailMessage, suppressed: string[]): MailSent
+  let base = mailOr(env("MAIL_API"), "https://api.resend.com")
+  let key = mailKey()?
+  let a = net.send("POST", `${base}/emails`, {auth: {bearer: key}, body: mailClean(mailResendBody(m, m.to)), idempotency: (m.key ?? "") == "" ? uid() : m.key, retries: 2, timeout: 30000}) else err => fail("The mail service did not answer.", {kind: "offline", data: {status: 0, provider: "resend"}})?
+  if !a.ok
+    mailRefused("resend", a.status, `${a.json?.message ?? a.text.slice(0, 300)}`)?
+  return {id: `${a.json?.id ?? ""}`, provider: "resend", to: m.to, suppressed}
+
+fn mailCloudflare(m: MailMessage, suppressed: string[]): MailSent
+  if m.at != none fail("Cloudflare Email Service sends at once: a message with `at` is for Resend.", {kind: "invalid"})?
+  let account = env("MAIL_ACCOUNT")
+  if account == "" fail("Cloudflare needs its account's id: set MAIL_ACCOUNT.", {kind: "invalid"})?
+  let base = mailOr(env("MAIL_API"), "https://api.cloudflare.com/client/v4")
+  let key = mailKey()?
+  let a = net.send("POST", `${base}/accounts/${url.encode(account)}/email/sending/send`, {auth: {bearer: key}, body: mailClean(mailCloudflareBody(m, m.to)), idempotency: (m.key ?? "") == "" ? uid() : m.key, retries: 2, timeout: 30000}) else err => fail("The mail service did not answer.", {kind: "offline", data: {status: 0, provider: "cloudflare"}})?
+  if !a.ok || a.json?.success == false
+    let errors: json[] = a.json?.errors ?? []
+    mailRefused("cloudflare", a.status, errors.map(e => `${e.message} (${e.code})`).join("; "))?
+  let r = a.json?.result ?? {}
+  let theirs: string[] = [...(r.suppressed_recipients ?? []), ...(r.permanent_bounces ?? [])]
+  for who in r.permanent_bounces ?? []
+    mailSuppress(`${who}`, "bounced", "Cloudflare: a permanent bounce, when it was sent")?
+  return {id: `${r.message_id ?? ""}`, provider: "cloudflare", to: m.to.filter(who => !theirs.map(mailAddress).includes(mailAddress(who))), suppressed: [...suppressed, ...theirs]}
+
+// Several messages at once: one request at Resend (100 at most, and none with attachments
+// or a time, which Resend's batch does not take), one each at Cloudflare. A message whose
+// every address is suppressed is left out, and its place says so (`id` "").
+fn mailBatch(ms: MailMessage[]): MailSent[]
+  if mailProvider() != "resend" || ms.some(m => m.attachments != none || m.at != none)
+    let out: MailSent[] = []
+    for m in ms
+      out.push(mailSend(m) else err => ({id: "", provider: mailProvider(), to: [], suppressed: m.to}))
+    return out
+  if ms.length > 100 fail("Resend takes a hundred messages in a batch at most.", {kind: "invalid"})?
+  let bodies: json[] = []
+  let places: MailSent[] = []
+  for m in ms
+    for who in [...m.to, ...(m.cc ?? []), ...(m.bcc ?? [])]
+      if !mailOne(who) fail(`That is not an address: ${who}`, {kind: "invalid"})?
+    let suppressed: string[] = []
+    for who in m.to
+      if mailIsSuppressed(who)?
+        suppressed.push(who)
+    let to = m.to.filter(who => !suppressed.includes(who))
+    places.push({id: "", provider: "resend", to, suppressed})
+    if to.length > 0
+      bodies.push(mailClean(mailResendBody(m, to)))
+  if bodies.length == 0 return places
+  let base = mailOr(env("MAIL_API"), "https://api.resend.com")
+  let key = mailKey()?
+  let a = net.send("POST", `${base}/emails/batch`, {auth: {bearer: key}, body: bodies, idempotency: uid(), retries: 2, timeout: 30000}) else err => fail("The mail service did not answer.", {kind: "offline", data: {status: 0, provider: "resend"}})?
+  if !a.ok
+    mailRefused("resend", a.status, `${a.json?.message ?? a.text.slice(0, 300)}`)?
+  let ids: json[] = a.json?.data ?? []
+  let i = 0
+  for p in places
+    if p.to.length > 0
+      p.id = `${ids[i]?.id ?? ""}`
+      i += 1
+  return places
+
+// Takes back a message sent with `at`, before its time (Resend).
+fn mailCancel(id: string): bool
+  if mailProvider() != "resend" fail("Only Resend keeps a message to send later.", {kind: "invalid"})?
+  let base = mailOr(env("MAIL_API"), "https://api.resend.com")
+  let key = mailKey()?
+  let a = net.send("POST", `${base}/emails/${url.encode(id)}/cancel`, {auth: {bearer: key}, idempotency: `cancel-${id}`, retries: 2, timeout: 30000}) else err => fail("The mail service did not answer.", {kind: "offline"})?
+  if !a.ok
+    mailRefused("resend", a.status, `${a.json?.message ?? ""}`)?
+  return true

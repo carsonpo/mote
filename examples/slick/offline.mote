@@ -1,0 +1,409 @@
+// Slick: with no line. Three things, all kept in this browser's own
+// models (models.mote: Cached, Outbox, Draft), so they are there after a
+// reload with the back end unreachable:
+//
+//   reading   the last window of each conversation that was opened is kept
+//             (`Cached`: its newest sixty messages as they were drawn, with
+//             names already worked out, since nobody can be asked who anyone
+//             is offline). A reload with no back end shows them, read-only,
+//             under an "offline" bar: `OfflineReader`, drawn by app.mote in
+//             the door's place.
+//   writing   a message written with no line, or whose sending failed, is
+//             kept in `Outbox` and shown where it will stand: at the end of
+//             its conversation or thread (composer.mote `Unsent`), with
+//             "Send now" / "Try again", "Edit" and "Discard". This is the
+//             one outbox there is: composer.mote's `send` puts into it
+//             (`outboxQueue` with no line, `outboxFailed` when a send did
+//             not go), and everything in it is sent from here. When the
+//             line is back they are sent in the
+//             order written, and EXACTLY ONCE: each carries the id it was
+//             given in this browser, and the back end (`outboxDeliver`)
+//             takes an id a single time (a table of its own: Message has no
+//             field for a sender's own id), so a second tab, or a
+//             retry after an answer that was lost on the way, sends nothing
+//             twice.
+//   drafts    are a `local model` already (composer.mote); the reader's own
+//             composer keeps them in the same rows, so a draft begun offline
+//             is in the real composer when the line is back.
+//
+// Whether the back end is there is asked, not assumed (`offPing`, every
+// twenty seconds; every four while it is not).
+//
+// Seams: `OfflineReader` (app.mote, where the door would be), `OfflineMount`
+// (shell.mote, once: the strip under the frame that says there is no line);
+// and for composer.mote: `outboxQueue(channel, thread, inChannel, text)` in
+// `send` when `offDown`, `outboxFailed(…)` when a send fails, and
+// `outboxRows`, `outboxRetry`, `outboxDrop` for the rows it draws.
+
+// ================================================================ the back end
+
+server fn offPing(): number
+  return now()
+
+shape OutboxAnswer
+  ok: bool
+  // The Message's id.
+  id: string
+  why: string
+
+fn outboxNo(why: string): OutboxAnswer = {ok: false, id: "", why}
+
+fn outboxSay(cid: string, ws: string, channel: string, parent: string, inChannel: bool, text: string): OutboxAnswer
+  // (As the page itself would: the model's rules decide, and its hooks run.)
+  let m = Message.as(me).add({workspace: ws, channel, text, parent: parent == "" ? none : parent, inChannel: parent == "" || inChannel, cid})?
+  return {ok: true, id: m.id, why: ""}
+
+// One message of an outbox. `cid` is the id its page gave it (Message.cid):
+// the back end keeps one message a sender and such an id (server.mote,
+// `before Message.add`: the one place that is decided), so the first call
+// with it says the message, and every later one, or one that follows a send
+// whose answer was lost, is told of the message there is.
+server fn outboxDeliver(cid: string, ws: string, channel: string, parent: string, inChannel: bool, text: string): OutboxAnswer requires signedIn
+  let uid = callerId()?
+  if !re.test(cid, r"^[A-Za-z0-9_-]{8,64}$") return outboxNo("that is not an outbox's id")
+  let said = outboxSay(cid, ws, channel, parent, inChannel, text) else err => outboxNo(err)
+  if said.ok return said
+  if said.why.includes(sentAlready())
+    let had = Message.one({who: uid, cid})?
+    if had return {ok: true, id: had.id, why: ""}
+  return outboxNo(said.why.includes("may not add") ? "you cannot write in that conversation (any more)" : said.why)
+
+// ================================================================ is there a line
+
+// The back end did not answer when last asked.
+state offDown = false
+state offAsked = 0
+state offSince = 0
+state offFlushing = false
+
+action offCheck
+  offAsked = now()
+  let t = offPing() else 0
+  let was = offDown
+  offDown = t == 0
+  if offDown && !was offSince = now()
+  if was && !offDown
+    // Back: whoever was reading offline is signed in again, and what waited is sent.
+    if account == none hello()
+    outboxFlush()
+
+task offStart
+  offCheck()
+
+every 4000
+  if offDown || now() - offAsked > 20000 offCheck()
+  // (What was "sending" when its page went away waits again here.)
+  if !offDown && !offFlushing && outboxRows.some(o => o.state != "failed") && account != none outboxFlush()
+
+// ================================================================ the outbox
+
+resource outboxRows: Outbox[] = Outbox.find({}, {order: "at"}) else []
+fn outboxOf(channel: string): Outbox[] = outboxRows.filter(o => o.channel == channel)
+
+// A message to send when there is a line: kept, shown as pending, sent in turn.
+action outboxQueue(channel: string, thread: string, inChannel: bool, text: string)
+  let words = text.trim()
+  if words == "" || channel == "" return
+  Outbox.add({workspace: wsId, channel, parent: thread, inChannel, text: words, cid: uid()})?
+  if !offDown outboxFlush()
+
+// Everything that waits, oldest first, one at a time. A message the back end
+// refuses is marked failed and the next is tried; with no line, all wait.
+action outboxFlush
+  if offFlushing return
+  offFlushing = true
+  let list = Outbox.find({state: ["waiting", "sending"]}, {order: "at"}) else []
+  for o in list
+    Outbox.set(o.id, {state: "sending", why: ""}) else o
+    let got = outboxDeliver(o.cid == "" ? o.id : o.cid, o.workspace, o.channel, o.parent, o.inChannel, o.text) else none
+    if got == none
+      // No answer: is it the line, or this message?
+      let t = offPing() else 0
+      if t == 0
+        offDown = true
+        if offSince == 0 offSince = now()
+        Outbox.set(o.id, {state: "waiting"}) else o
+        break
+      Outbox.set(o.id, {state: "failed", why: "The back end could not take it."}) else o
+    else if got.ok
+      Outbox.del(o.id) else 0
+      if o.channel == chanId && o.parent == "" atEnd = true
+    else
+      Outbox.set(o.id, {state: "failed", why: got.why}) else o
+  offFlushing = false
+
+// A send that did not go (composer.mote `send`, which says a message as the
+// page itself first). For want of the line it waits, and goes by itself when
+// the line is back; refused by the back end, it stays as failed, with why.
+// `cid` is the id the page gave that message (Message.cid) when it tried: the
+// outbox sends it under the same one, so a send that did land, and only its
+// answer was lost, is not said twice. (`outboxFailed` is the same with no
+// id, for a caller that gave the message none.)
+action outboxKeep(ws: string, channel: string, thread: string, inChannel: bool, text: string, why: string, cid: string)
+  // (Said already: the page's own send landed, and was asked for again.)
+  if why.includes(sentAlready()) return
+  let t = offPing() else 0
+  if t == 0
+    offDown = true
+    if offSince == 0 offSince = now()
+    Outbox.add({workspace: ws, channel, parent: thread, inChannel, text, cid})?
+  else
+    Outbox.add({workspace: ws, channel, parent: thread, inChannel, text, state: "failed", why, cid})?
+
+action outboxFailed(ws: string, channel: string, thread: string, inChannel: bool, text: string, why: string)
+  outboxKeep(ws, channel, thread, inChannel, text, why, "")
+
+action outboxRetry(o: Outbox)
+  Outbox.set(o.id, {state: "waiting", why: ""})?
+  if !offDown outboxFlush()
+
+action outboxDrop(o: Outbox)
+  Outbox.del(o.id)?
+
+// ================================================================ what is kept for reading
+
+shape OffMsg
+  id: string
+  name: string
+  tint: string
+  text: string
+  at: number
+  kind: string
+  app: bool
+  replies: number
+
+shape OffBody
+  title: string
+  kind: string
+  private: bool
+  msgs: OffMsg[]
+
+shape OffChan
+  id: string
+  title: string
+  kind: string
+  private: bool
+
+shape OffSession
+  account: string
+  // The Workspace's id.
+  ws: string
+  name: string
+  slug: string
+  space: string
+  list: OffChan[]
+
+resource offRows: Cached[] = Cached.find({}, {order: "at desc"}) else []
+fn offSessionOf(rows: Cached[]): OffSession?
+  let r = rows.find(x => x.channel == "~session")
+  if r == none return none
+  let s: OffSession = r.rows
+  return s
+derive offSession = offSessionOf(offRows)
+// Reading offline: the back end is not there, nobody could be signed in, and this browser has kept something.
+derive offAway = offDown && asked && account == none && offSession != none
+
+state offDirty = false
+watch msgs
+  offDirty = true
+watch loadedFor
+  offDirty = true
+watch channels.length
+  offDirty = true
+
+// A message's words as they are kept. A file is not kept with them (it is
+// fetched by its reader's rights, which needs the line): it is said to be there.
+fn offWords(m: Message): string
+  if m.kind != "file" return m.text
+  let note = m.files.length == 0 ? "📎 A file passed on (it shows when the line is back)" : `📎 ${plural(m.files.length, "file", "files")} (they show when the line is back)`
+  return m.text == "" ? note : `${m.text}\n\n${note}`
+
+action offKeep
+  offDirty = false
+  let c = chan
+  let w = space
+  if c == none || w == none || meId == "" return
+  let rows = msgs.filter(m => !(m.deleted && m.replies == 0)).slice(-60).map(m => ({id: m.id, name: m.kind == "system" ? "" : (m.as != "" ? m.as : who(m.who).name), tint: who(m.who).tint, text: m.deleted ? "This message was deleted." : (m.kind == "system" ? systemText(m) : offWords(m)), at: m.at, kind: m.kind, app: who(m.who).bot || m.as != "", replies: m.replies}))
+  let body = {title: titleOf(c), kind: c.kind, private: c.private, msgs: rows}
+  let had = Cached.one({channel: c.id})?
+  if had
+    Cached.set(had.id, {rows: body, workspace: w.slug})?
+  else
+    Cached.add({channel: c.id, workspace: w.slug, rows: body})?
+  let session = {account: meId, ws: w.id, name: myself.name, slug: w.slug, space: w.name, list: items.map(i => ({id: i.id, title: i.name, kind: i.kind, private: i.private}))}
+  let s = Cached.one({channel: "~session"})?
+  if s
+    Cached.set(s.id, {rows: session, workspace: w.slug})?
+  else
+    Cached.add({channel: "~session", workspace: w.slug, rows: session})?
+  // (The forty conversations read most lately are kept.)
+  let all = Cached.find({}, {order: "at desc"})?
+  for old in all.slice(41)
+    Cached.del(old.id)?
+
+every 1500
+  if offDirty && !offDown && account != none && chanId != "" && loadedFor == chanId && !hasNewer
+    offKeep()
+
+// Someone else signs in on this browser, or this person signs out: what was kept for reading goes.
+watch account?.id
+  let s = offSession
+  if asked && !offDown && s && (account == none || account.id != s.account)
+    Cached.del({}) else 0
+    Outbox.del({}) else 0
+
+// ================================================================ drawn
+
+// Under the frame (shell.mote), while the line is down: say so. (A strip in
+// the page's own flow: it lies over nothing and under nothing. What is
+// written meanwhile is kept by the composer's own send.)
+component OfflineMount
+  if offDown && account != none
+    row flex-shrink=0 align-items=center justify-content=center gap=10 min-height=30 padding="5px 14px" box-sizing=border-box background=#3a2a12 color=#ffe2b0 font-size=13 role=status id="offline-bar"
+      icon "wifi-off" size=15
+      text "No line to Slick. What you see is what was loaded; new messages are kept and sent when it is back." line-height=1.35
+        phone display=none
+      text "Offline: what you send is kept, and goes when the line is back" font-weight=700 display=none line-height=1.35
+        phone display=inline
+      Spinner size=14
+
+fn offBodyOf(rows: Cached[], key: string): OffBody?
+  let r = rows.find(x => x.channel == key) ?? rows.find(x => x.channel != "~session" && x.rows.kind == "channel" && x.rows.title == key)
+  if r == none return none
+  let b: OffBody = r.rows
+  return b
+
+fn offIdOf(rows: Cached[], key: string): string = (rows.find(x => x.channel == key) ?? rows.find(x => x.channel != "~session" && x.rows.kind == "channel" && x.rows.title == key))?.channel ?? ""
+
+// The reader's own composer: what is written is a draft at once, and a message in the outbox when sent.
+component OfflineComposer(place: string, ws: string, slug: string, title: string)
+  state words = ""
+  state dirty = false
+  task
+    let d = Draft.one({place}) else none
+    words = d?.text ?? ""
+  action keep
+    let d = Draft.one({place})?
+    if d
+      if words.trim() == ""
+        Draft.del(d.id)?
+      else
+        Draft.set(d.id, {text: words})?
+    else if words.trim() != ""
+      Draft.add({place, workspace: slug, text: words})?
+  every 700
+    if dirty
+      dirty = false
+      keep()
+  action send
+    let text = words.trim()
+    if text == "" return
+    Outbox.add({workspace: ws, channel: place, parent: "", inChannel: true, text})?
+    words = ""
+    Draft.del({place}) else 0
+  action keyed(k: string)
+    if k == "Enter" && !keys.shift send()
+  column gap=4 padding="0 20px 12px" flex-shrink=0
+    phone padding="0 10px 8px"
+    row gap=8 align-items=flex-end padding=8 border-radius=14 border="1px solid" border-color=line background=bg
+      textarea value=words input={dirty = true} key=keyed keys="enter" rows=2 placeholder=`Write to ${title}: it is sent when the line is back` aria-label=`Message ${title}` flex=1 min-width=0 padding="6px 8px" border=none outline=none resize=none background=transparent color=fg font=inherit font-size=15 line-height=1.45 id="offline-draft"
+      button type=button press=send aria-label="Keep it to send" disabled=(words.trim() == "") display=flex align-items=center gap=6 height=32 padding="0 12px" border=none border-radius=9 cursor=pointer font-weight=700 font-size=13 background=(words.trim() == "" ? "transparent" : "var(--accent)") color=(words.trim() == "" ? "var(--dim)" : "#ffffff") id="offline-send"
+        icon "clock" size=15
+        text "Send when back"
+
+// What a reload shows when the back end cannot be reached: the
+// conversations this browser kept, to read; and a place to write.
+component OfflineReader
+  let s = offSession
+  let key = area == "c" ? seg : ""
+  let body = offBodyOf(offRows, key)
+  let open = offIdOf(offRows, key)
+  let kept = (s?.list ?? []).filter(c => offRows.some(r => r.channel == c.id))
+  let phone = screen.phone
+  if s
+    row height=100dvh min-height=0 overflow=hidden background=`linear-gradient(170deg, ${skin.top}, ${skin.bottom})` color=fg font-family="'Avenir Next', 'Segoe UI', system-ui, -apple-system, sans-serif" id="offline"
+      if !phone || body == none
+        column width=(phone ? "100%" : "280px") flex-shrink=0 min-height=0 color=skin.fg padding="14px 0" gap=2 id="offline-side"
+          row align-items=center gap=10 padding="0 16px 10px"
+            Mark size=28
+            column gap=0 min-width=0
+              text s.space font-weight=800 font-size=16 overflow=hidden text-overflow=ellipsis white-space=nowrap
+              text `${s.name} · offline` font-size=12 color=skin.dim
+          text "Kept on this device" font-size=11 font-weight=700 text-transform=uppercase letter-spacing="0.06em" color=skin.dim padding="8px 18px 4px"
+          column gap=1 overflow-y=auto min-height=0 flex=1
+            for c in kept key=c.id
+              button type=button press={go(`/${s.slug}/c/${c.id}`)} display=flex align-items=center gap=8 margin="0 8px" height=32 padding="0 10px" border=none border-radius=8 text-align=left cursor=pointer font-size=15 background=(open == c.id ? skin.on : "transparent") color=(open == c.id ? skin.onFg : skin.fg) class="offline-chan" data-id=c.id data-title=c.title
+                if c.kind == "channel"
+                  if c.private
+                    icon "lock" size=14
+                  else
+                    icon "hash" size=15
+                else
+                  icon "message-circle" size=14
+                text c.title flex=1 min-width=0 overflow=hidden text-overflow=ellipsis white-space=nowrap
+                if outboxOf(c.id).length > 0
+                  Count n=outboxOf(c.id).length
+            if kept.length == 0
+              text "Nothing was kept yet: conversations are kept as you open them." font-size=13 color=skin.dim padding="8px 18px" line-height=1.4
+      if !phone || body != none
+        column flex=1 min-width=0 min-height=0 margin=(phone ? "0" : "8px 8px 8px 0") background=bg border-radius=(phone ? 0 : 14) overflow=hidden id="offline-main"
+          row align-items=center gap=10 padding="8px 16px" background=#3a2a12 color=#ffe2b0 font-size=13 flex-shrink=0 role=status id="offline-bar"
+            icon "wifi-off" size=15
+            text "You are offline. This is what this device kept; it can be read, and what you write is sent when the line is back." flex=1 line-height=1.35
+            Spinner size=14
+          if body
+            row align-items=center gap=8 height=52 padding="0 20px" border-bottom="1px solid" border-color=line flex-shrink=0
+              if phone
+                button type=button aria-label="Back to the list" press={go(`/${s.slug}`)} display=flex border=none background=transparent color=dim cursor=pointer padding=6 margin-left=-8
+                  icon "arrow-left" size=18
+              if body.kind == "channel"
+                if body.private
+                  icon "lock" size=16
+                else
+                  icon "hash" size=17
+              text body.title font-weight=800 font-size=17 overflow=hidden text-overflow=ellipsis white-space=nowrap id="offline-room"
+              view flex=1
+              text `kept ${ago(offRows.find(r => r.channel == open)?.at ?? 0, tick)}` font-size=12 color=dim id="offline-kept"
+            column flex=1 min-height=0 overflow-y=auto padding="10px 0" id="offline-stream"
+              for m in body.msgs key=m.id
+                if m.kind == "system"
+                  row gap=8 padding="3px 20px 3px 66px" font-size=13 color=dim class="offline-system"
+                    text m.text
+                    text clockOf(m.at) font-size=11 opacity=0.7
+                else
+                  row gap=10 align-items=flex-start padding="6px 20px" class="offline-msg" data-id=m.id
+                    view width=36 height=36 border-radius=10 background=m.tint color=#ffffff font-weight=700 font-size=14 display=flex align-items=center justify-content=center flex-shrink=0
+                      text initials(m.name)
+                    column gap=1 min-width=0 flex=1
+                      row gap=8 align-items=baseline
+                        text m.name font-weight=800 font-size=15 class="offline-name"
+                        if m.app
+                          Badge "app" variant="secondary" font-size=10
+                        text `${dayLabel(m.at, tick)} ${clockOf(m.at)}` font-size=12 color=dim
+                      view class="offline-text"
+                        Rich text=m.text
+                      if m.replies > 0
+                        text plural(m.replies, "reply", "replies") font-size=12 color=dim
+              if body.msgs.length == 0
+                text "Nothing was said here when it was kept." color=dim padding="8px 20px"
+              for o in outboxOf(open) key=o.id
+                row gap=10 align-items=flex-start padding="6px 20px" opacity=0.75 class="offline-pending" data-state=o.state
+                  view width=36 height=36 border-radius=10 border="1px dashed" border-color=line color=dim display=flex align-items=center justify-content=center flex-shrink=0
+                    icon "clock" size=16
+                  column gap=1 min-width=0 flex=1
+                    row gap=8 align-items=baseline
+                      text s.name font-weight=800 font-size=15
+                      text "waiting for the line" font-size=12 color=dim
+                    text o.text font-size=15 line-height=1.5 white-space=pre-wrap overflow-wrap=anywhere
+                  Button size="sm" variant="ghost" press=outboxDrop(o) class="offline-discard"
+                    text "Discard"
+            for id in [open] key=id
+              OfflineComposer place=id ws=s.ws slug=s.slug title=(body.kind == "channel" ? `#${body.title}` : body.title)
+          else
+            column flex=1 align-items=center justify-content=center padding=32 id="offline-pick"
+              Empty
+                EmptyHeader
+                  EmptyMedia variant="icon"
+                    icon "wifi-off" size=22
+                  EmptyTitle "Offline"
+                  EmptyDescription (kept.length == 0 ? "Slick cannot be reached, and this device kept no conversation to read." : "Slick cannot be reached. Pick a conversation this device kept: it is as you last saw it.")

@@ -1,0 +1,1004 @@
+// The back end's half of the runtime: what a built `server/main.js` is made
+// of. It runs on Bun and uses nothing but Bun (bun:sqlite, Bun.serve,
+// Bun.file). Parts are taken only when used, as in the page's runtime.
+//
+// A page calls a `server fn` by POSTing its arguments, as a JSON array, to
+// /rpc/<name>. The answer is {"v": value}, or {"e": "why"} with a status
+// that is not 200. The page's own files are served from the folder above
+// this one; nothing under server/ is ever served.
+
+// (`import` is here for `import.meta.dir`, the folder of the built module.)
+host Bun, process, require, import, TESTM, ReadableStream
+
+// The two fields of an answer, as the page reads them.
+short result v, why e, who w, unread u
+
+// What a `server fn` is given is checked against the types it declares before
+// it runs: the page is not trusted. A type is "s" string, "n" number, "b"
+// bool, "j" anything; ["a", t] a list; ["o", t] t or none; ["r", {k: t}] a
+// record; ["$", name] a shape, looked up in `shapes`. `at` says where the
+// value stands (`order[2].qty`), for the message.
+part VAL
+  fn check(type, value, at, shapes) as VAL
+    if type == "j"
+      return
+    // Bytes: they arrive only in a binary body (part WB), never as JSON.
+    if type == "y"
+      if !(value instanceof Uint8Array)
+        throw Error(`${at} is to be bytes`)
+      return
+    if type == "s" || type == "n" || type == "b"
+      let want = type == "s" ? "string" : type == "n" ? "number" : "boolean"
+      if typeof value != want || (type == "n" && !Number.isFinite(value))
+        throw Error(`${at} is to be a ${type == "s" ? "text" : type == "n" ? "number" : "yes or no"}`)
+      return
+    // An optional value: none is fine, anything else is checked.
+    if type[0] == "o"
+      if value != none
+        check(type[1], value, at, shapes)
+      return
+    if type[0] == "a"
+      if !Array.isArray(value)
+        throw Error(`${at} is to be a list`)
+      value.forEach((item, i) => check(type[1], item, `${at}[${i}]`, shapes))
+      return
+    // (A shape the table does not have is not checked.)
+    if type[0] == "$"
+      let shape = shapes[type[1]]
+      if shape
+        check(shape, value, at, shapes)
+      return
+    if type[0] == "r"
+      if value == none || typeof value != "object" || Array.isArray(value)
+        throw Error(`${at} is to be a record`)
+      for key field in type[1]
+        check(type[1][field], value[field], `${at}.${field}`, shapes)
+      return
+    // What a model's operations take. ["x", {k: t}]: a record of these fields and no
+    // others (a row, a filter, the options of a find).
+    if type[0] == "x"
+      if value == none || typeof value != "object" || Array.isArray(value)
+        throw Error(`${at} is to be a record`)
+      for key field in value
+        if !Object.hasOwn(type[1], field)
+          throw Error(`${at}.${field} is not a field there (there are: ${Object.keys(type[1]).join(", ")})`)
+      for key field in type[1]
+        check(type[1][field], value[field], `${at}.${field}`, shapes)
+      return
+    // ["f", t]: one value of a filter: none, a t, a list of them (any of), or a word
+    // that compares numbers and texts ({after: t}, {before: t}, {between: [t, t]}, {startsWith: text}).
+    if type[0] == "f"
+      if value == none
+        return
+      if Array.isArray(value)
+        value.forEach((item, i) => check(type[1], item, `${at}[${i}]`, shapes))
+        return
+      if typeof value != "object"
+        check(type[1], value, at, shapes)
+        return
+      let words = Object.keys(value)
+      let word = words[0]
+      let orders = type[1] == "n" || type[1] == "s"
+      if words.length == 1 && orders && (word == "after" || word == "before")
+        check(type[1], value[word], `${at}.${word}`, shapes)
+      else if words.length == 1 && orders && word == "between" && Array.isArray(value.between) && value.between.length == 2
+        value.between.forEach((item, i) => check(type[1], item, `${at}.between[${i}]`, shapes))
+      else if words.length == 1 && type[1] == "s" && word == "startsWith"
+        check("s", value.startsWith, `${at}.startsWith`, shapes)
+      else
+        throw Error(`${at} is to be a value, a list of values, none, or one of after, before, between, startsWith`)
+      return
+    // ["e", a, b]: either of two (a key, or a filter).
+    if type[0] == "e"
+      try
+        check(type[1], value, at, shapes)
+      catch
+        check(type[2], value, at, shapes)
+
+  // What a `server fn` returns, without what a model hides from the page. `plan` says
+  // where rows stand in it (the compiler wrote it from the fn's return type): ["a", plan]
+  // each item of a list, ["m", [hidden…], {field: plan}] a record, ["$", shape] a
+  // shape, whose plan is in `plans`. What it is given is left as it was.
+  // (`me`: the id of who is asking, for a private field: it is theirs to see where it names them.)
+  fn shown(plan, value, plans, me) as SHW
+    if !plan || value == none || typeof value != "object"
+      return value
+    if plan[0] == "$"
+      return shown(plans[plan[1]], value, plans, me)
+    if plan[0] == "a"
+      return Array.isArray(value) ? value.map(item => shown(plan[1], item, plans, me)) : value
+    if Array.isArray(value)
+      return value
+    let out = {...value}
+    for name in plan[1]
+      // (`?name`: a private field, left in for the person it names: whoever is asking, if it is them.)
+      if name[0] == "?"
+        if out[name.slice(1)] != (me ?? none)
+          out[name.slice(1)] = none
+      else
+        delete out[name]
+    for key name in plan[2]
+      if name in out
+        out[name] = shown(plan[2][name], out[name], plans, me)
+    return out
+
+// What a call knows of who made it: set by the server for each call, read by `auth`.
+// It is {user, cookie, secure, origin, name, id}: who is signed in, the cookie the answer
+// is to set (a list, if there are two), whether the call came over https, the origin the
+// caller reached the back end at, the call's name and the call's id (runtime/server/log.mote).
+// Work of the back end's own has {block}, its label, in place of a name.
+part CTX uses LOG
+  let {AsyncLocalStorage} = require("node:async_hooks")
+  let context as CTX = new AsyncLocalStorage()
+
+  // The origin a request was sent to ("https://example.com"): what a proxy in front says
+  // it was (`Forwarded`, or `X-Forwarded-Proto` and `X-Forwarded-Host`), else the
+  // request's own `Host` and scheme. It is what the request said, no more.
+  fn originOf(req) as CTXF
+    let said = {}
+    for pair in (req.headers.get("forwarded") ?? "").split(",")[0].split(";")
+      let [key, value] = pair.split("=")
+      if value
+        said[key.trim().toLowerCase()] = value.trim().replace(new RegExp("^\"|\"$", "g"), "")
+    let first = name => (req.headers.get(name) ?? "").split(",")[0].trim()
+    let url = new URL(req.url)
+    let proto = (said.proto || first("x-forwarded-proto") || url.protocol.slice(0, -1)).toLowerCase()
+    let host = said.host || first("x-forwarded-host") || first("host") || url.host
+    return (proto == "https" ? "https" : "http") + "://" + host
+
+  // The caller's address. It is the socket's own unless MOTE_PROXY says how many
+  // proxies stand in front (`1`, or a number): then it is what the nearest of them
+  // wrote, the entry that many from the end of `X-Forwarded-For`. What a caller
+  // writes into that header itself stands before those, and is never read.
+  let proxies as ctxp = process.env.MOTE_PROXY == "true" ? 1 : Math.max(0, Math.floor(+(process.env.MOTE_PROXY ?? 0)) || 0)
+  let proxyTold as ctxpt = false
+
+  fn addressOf(req, server) as CTXA
+    let own = server?.requestIP?.(req)?.address ?? ""
+    let said = (req.headers.get("x-forwarded-for") ?? "").split(",").map(one => one.trim()).filter(one => one)
+    if !proxies
+      // (A header no proxy was said to write: the back end may stand behind one it was not told
+      // of, and then every visitor has the proxy's address, and shares its limits. Said once.)
+      if said.length && !proxyTold && !process.env.MOTE_DEV && typeof LOG != "undefined"
+        proxyTold = true
+        LOG("warn", "a request came with x-forwarded-for, and MOTE_PROXY is not set: the header is not read, so if a proxy stands in front, every visitor is counted (limits, sockets) as the proxy's one address. Set MOTE_PROXY=1 (or how many proxies there are)", none, {address: own})
+      return own
+    return said.length >= proxies ? said[said.length - proxies] : own
+
+  // Whether a request that carries an `Origin` came from this site's own pages:
+  // the origin it was sent to, or one MOTE_ORIGINS lists (with commas between).
+  // A request with none (another program, not a browser's page) passes: this is
+  // a second lock on the cookie, not a gate. (Under `mote dev` the page and the
+  // back end are on two ports of one host: there the host's name is compared.)
+  // What is compared is the host, with its port, and not `http` against `https`: a proxy
+  // that ends TLS and does not say so (`X-Forwarded-Proto`) leaves the back end believing
+  // it was reached over http, and a page of the same host is this site's own page either
+  // way. The first request refused is said in the log at `warn`, once, with what to set:
+  // a back end behind a proxy that changes the host would otherwise refuse its own pages
+  // and say so only at `debug`.
+  let ownOrigins as ctxoo = (process.env.MOTE_ORIGINS ?? "").split(",").map(one => one.trim().replace(new RegExp("/+$"), "").toLowerCase()).filter(one => one)
+  let originTold as ctxot = false
+
+  fn originOk(req) as CTXK
+    let from = req.headers.get("origin")
+    if from == none
+      return true
+    from = from.toLowerCase()
+    let here = originOf(req).toLowerCase()
+    if from == here || ownOrigins.includes(from)
+      return true
+    try
+      let theirs = new URL(from)
+      let ours = new URL(here)
+      if theirs.host == ours.host || (process.env.MOTE_DEV && theirs.hostname == ours.hostname)
+        return true
+    catch
+      from = from
+    if !originTold && typeof LOG != "undefined"
+      originTold = true
+      LOG("warn", "a request with the session's cookie came from another origin, and was refused", none, {from, here, words: "if `from` is this app's own address (a proxy in front that changes the host, a second domain), list it in MOTE_ORIGINS; requests like it are refused from here on, and said only at debug"})
+    return false
+
+  // `route.origin` in a `server fn`: "" where no request is being answered
+  // (`server start`, `server every`).
+  fn origin() as CTXO = context.getStore()?.origin ?? ""
+
+  // The most a call or a route may be sent, in bytes: MOTE_MAX_BODY, 16 MB if unset.
+  fn maxBody() as MAXB = +(process.env.MOTE_MAX_BODY || 0) || 16777216
+
+  // What was sent, whole, as bytes: refused (status 413) when it is more than `most`.
+  fn bodyBytes(req, most) as BODY
+    let over = () => Object.assign(Error(`what was sent is more than ${most} bytes`), {said: 1, status: 413})
+    if +(req.headers.get("content-length") ?? 0) > most
+      throw over()
+    let data = new Uint8Array(wait req.arrayBuffer())
+    if data.length > most
+      throw over()
+    return data
+
+// `server route POST "/hooks/:token"(req)`: the addresses the program answers itself.
+// `table` is [[method, path, fn, who may call]…], in the order written: the first whose
+// method and path match answers. A path's `:name` parts are given decoded, as `req.params`.
+part RTE needs CTX LOG FS DATA uses GRD AUTH
+  let routeTable as rtt = none
+
+  fn routeParts(table) as rtp
+    if !routeTable
+      routeTable = table.map(([method, path, run, rule, guard]) => ({method, path, run, rule, guard, parts: path.split("/")}))
+    return routeTable
+
+  // What a route returned, as an answer: {status, headers, text | json | bytes | stream | file}.
+  // (`req`: the request, whose `range` and `if-…` headers a file's answer reads.)
+  fn routeAnswer(out, ctx, req) as rta
+    let answer = out ?? {}
+    let headers = new Headers({"cache-control": "no-store", "x-content-type-options": "nosniff", "x-mote-call": ctx.id})
+    if answer.file != none
+      return wait routeFile(answer, ctx, req, headers)
+    let body = none
+    let passed = none
+    if answer.json != none
+      body = JSON.stringify(answer.json)
+      headers.set("content-type", "application/json")
+    else if answer.text != none
+      body = String(answer.text)
+      headers.set("content-type", "text/plain; charset=utf-8")
+    else if answer.bytes != none
+      body = answer.bytes
+      headers.set("content-type", "application/octet-stream")
+    else if answer.stream != none
+      // (`net.stream`'s answer passed on as it arrives: its status, and the headers that say
+      // what the body is. Its length and encoding are not passed: fetch has undone a gzip, and
+      // the body goes in pieces.)
+      passed = answer.stream
+      body = passed.pass()
+      for name in ["content-type", "content-disposition", "content-language", "etag", "last-modified"]
+        if passed.headers[name] != none
+          headers.set(name, String(passed.headers[name]))
+      if String(passed.headers["content-type"] ?? "").startsWith("text/event-stream")
+        headers.set("x-accel-buffering", "no")
+    for key name in (answer.headers ?? {})
+      headers.set(name, String(answer.headers[name]))
+    for cookie in [].concat(ctx.cookie ?? [])
+      headers.append("set-cookie", cookie)
+    let status = answer.status ?? (passed ? passed.status : body == none ? 204 : 200)
+    if !Number.isInteger(status) || status < 200 || status > 599
+      throw Error(`a route's status is a whole number from 200 to 599, and this is ${status}`)
+    return new Response(status == 204 || status == 304 ? none : body, {status, headers})
+
+  // Whether a text is only digits (and not empty unless `empty`).
+  fn routeDigits(text, empty) as rtd
+    return (empty || text.length > 0) && text.split("").every(ch => ch >= "0" && ch <= "9")
+
+  // A file of the data folder (`{file: "videos/a.mp4"}`) or of a `folder` (`{file, folder}`) as
+  // the answer, read as it is sent: the whole of it (200), or the one range of bytes a `range:
+  // bytes=…` header asks for (206, with `content-range`), or 416 for a range past its end.
+  // Several ranges in one header are answered with the whole. `etag` and `last-modified` let a
+  // client ask again cheaply (`if-none-match`: 304) and resume only the same file (`if-range`).
+  fn routeFile(answer, ctx, req, headers) as rtf
+    let fs = require("node:fs")
+    let named = String(answer.file)
+    let whole = undefined
+    try
+      whole = answer.folder ? insideOf(answer.folder.path, named) : dataPath(named)
+    catch e
+      throw Object.assign(Error(e?.message ?? "a path stays inside its folder"), {said: 1, status: 403})
+    let found = undefined
+    try
+      found = fs.statSync(whole)
+    catch
+      found = undefined
+    if !found || !found.isFile()
+      throw Object.assign(Error(`there is no file ${named}`), {said: 1, status: 404})
+    let size = found.size
+    let tag = `"${size.toString(36)}-${Math.round(found.mtimeMs).toString(36)}"`
+    let changed = new Date(found.mtimeMs).toUTCString()
+    let blob = Bun.file(whole)
+    headers.set("content-type", blob.type || "application/octet-stream")
+    headers.set("accept-ranges", "bytes")
+    headers.set("etag", tag)
+    headers.set("last-modified", changed)
+    for key name in (answer.headers ?? {})
+      headers.set(name, String(answer.headers[name]))
+    for cookie in [].concat(ctx.cookie ?? [])
+      headers.append("set-cookie", cookie)
+    if (req.headers.get("if-none-match") ?? "").split(",").map(t => t.trim()).includes(tag)
+      return wait new Response(none, {status: 304, headers})
+    let range = (req.headers.get("range") ?? "").trim()
+    let ifRange = req.headers.get("if-range")
+    if ifRange && ifRange != tag && ifRange != changed
+      range = ""
+    if range.startsWith("bytes=") && !range.includes(",")
+      let [from, to] = range.slice(6).split("-").map(t => t.trim())
+      // (A range whose last byte is before its first is no range, and is not heeded.)
+      if to != none && routeDigits(from, true) && routeDigits(to, true) && (from + to).length > 0 && (from == "" || to == "" || Number(to) >= Number(from))
+        let start = from == "" ? Math.max(0, size - Number(to)) : Number(from)
+        let end = from == "" || to == "" ? size - 1 : Math.min(Number(to), size - 1)
+        if start >= size || (from == "" && Number(to) == 0)
+          headers.set("content-range", `bytes */${size}`)
+          return new Response(none, {status: 416, headers})
+        headers.set("content-range", `bytes ${start}-${end}/${size}`)
+        headers.set("content-length", String(end - start + 1))
+        return new Response(blob.slice(start, end + 1), {status: 206, headers})
+    headers.set("content-length", String(size))
+    return new Response(blob, {status: 200, headers})
+
+  // The answer of a route that sends it in pieces: server-sent events (`req.event`, `kind`
+  // "events") or a body written piece by piece (`req.write`, "pieces"). The Response is handed
+  // to `begun` at the first piece, with the status and headers `req.head` said (else 200, and
+  // the type of the first piece); then `send(name, data, id)` or `write(piece)` (each false once
+  // the one asking has gone) and `end()`. For
+  // events, a comment line every 8 seconds keeps the line open through proxies and Bun's own
+  // idle limit.
+  fn routeEvents(ctx, begun, kind, head, first) as rtv
+    let enc = new TextEncoder()
+    let out = none
+    let closed = false
+    let beat = none
+    fn stop()
+      closed = true
+      if beat
+        clearInterval(beat)
+    let body = new ReadableStream({
+      start: c =>
+        out = c
+      cancel: () => stop()
+    })
+    fn put(piece)
+      if closed
+        return false
+      try
+        out.enqueue(typeof piece == "string" ? enc.encode(piece) : piece)
+        return true
+      catch
+        stop()
+        return false
+    let headers = new Headers({"cache-control": "no-store", "x-content-type-options": "nosniff", "x-mote-call": ctx.id})
+    if kind == "events"
+      headers.set("content-type", "text/event-stream; charset=utf-8")
+      headers.set("x-accel-buffering", "no")
+      beat = setInterval(() => put(": still here\n\n"), 8000)
+    else
+      headers.set("content-type", typeof first == "string" ? "text/plain; charset=utf-8" : "application/octet-stream")
+    for key name in (head?.headers ?? {})
+      headers.set(name, String(head.headers[name]))
+    for cookie in [].concat(ctx.cookie ?? [])
+      headers.append("set-cookie", cookie)
+    let status = head?.status ?? 200
+    if !Number.isInteger(status) || status < 200 || status > 599 || status == 204 || status == 304
+      throw Error(`a streamed answer's status is a whole number from 200 to 599 that has a body, and this is ${status}`)
+    begun({opened: new Response(body, {status, headers})})
+    // (One line of an event: its returns are no part of it.)
+    let line = t => String(t).split("\r").join(" ").split("\n").join(" ")
+    return {
+      kind
+      closed: () => closed
+      send: (name, data, id) =>
+        let text = typeof data == "string" ? data : JSON.stringify(data ?? none)
+        let lines = String(text).split("\r\n").join("\n").split("\r").join("\n").split("\n").map(l => `data: ${l}\n`).join("")
+        let named = name == "message" ? "" : `event: ${line(name)}\n`
+        let ided = id == none ? "" : `id: ${line(id)}\n`
+        return put(`${named}${ided}${lines}\n`)
+      write: piece => put(typeof piece == "string" ? piece : new Uint8Array(piece))
+      end: () =>
+        if closed
+          return
+        stop()
+        try
+          out.close()
+        catch
+          none
+    }
+
+  // `req.form({file, files})`: a form's body, `multipart/form-data` or
+  // `application/x-www-form-urlencoded`, as {fields, files}. `fields` holds each text field
+  // (a name sent twice is a list); `files` each file, in the order sent, as {field, name, type,
+  // data}. The whole body is held to MOTE_MAX_BODY before it is read; `file` is the most bytes
+  // one file may be (the whole cap unsaid), `files` how many there may be (100 unsaid).
+  fn routeForm(type, data, options) as rtfm
+    let no = (words, status) => Object.assign(Error(words), {said: 1, status, sort: status == 413 ? "toobig" : "invalid"})
+    let fields = {}
+    let files = []
+    let put = (name, value) =>
+      fields[name] = Object.hasOwn(fields, name) ? [].concat(fields[name], value) : value
+    let kind = type.toLowerCase()
+    if kind.startsWith("application/x-www-form-urlencoded")
+      for [name, value] in new URLSearchParams(new TextDecoder().decode(data))
+        put(name, value)
+      return {fields, files}
+    if !kind.startsWith("multipart/form-data")
+      throw no("what was sent is not a form (multipart/form-data or application/x-www-form-urlencoded)", 400)
+    let most = +(options?.file ?? 0) || maxBody()
+    let many = options?.files == none ? 100 : Math.max(0, Math.floor(+options.files))
+    let parsed = undefined
+    try
+      parsed = wait new Response(data, {headers: {"content-type": type}}).formData()
+    catch
+      throw no("what was sent is not a form: its parts cannot be read", 400)
+    for [name, value] in parsed
+      if typeof value == "string"
+        put(name, value)
+        continue
+      if files.length >= many
+        throw no(`a form here takes ${many} file${many == 1 ? "" : "s"} at most`, 413)
+      if value.size > most
+        throw no(`${value.name || name} is more than ${most} bytes`, 413)
+      files.push({field: name, name: value.name ?? "", type: value.type ?? "", data: new Uint8Array(wait value.arrayBuffer())})
+    return {fields, files}
+
+  // The answer of the route that `req` is for, or nothing when it is for none.
+  // (`given`: the path's parts, each decoded.)
+  fn route(table, req, url, given, ctx, who) as RTE
+    let allowed = []
+    for entry in routeParts(table)
+      let parts = entry.parts
+      if parts.length != given.length
+        continue
+      let params = {}
+      let fits = true
+      for i in 1..parts.length
+        if parts[i][0] == ":"
+          params[parts[i].slice(1)] = given[i]
+          // (A part that is there: `/hooks/` is not `/hooks/:token`.)
+          fits = fits && given[i] != ""
+        else
+          fits = fits && parts[i] == given[i]
+      if !fits
+        continue
+      if entry.method != req.method
+        allowed.push(entry.method)
+        continue
+      let label = `${entry.method} ${entry.path}`
+      let began = Date.now()
+      ctx.name = label
+      ctx.route = true
+      ctx.user = who(req, ctx)
+      // (A bearer, an API key or a token, is someone only at a route whose `requires` names a scope.)
+      if !ctx.user && entry.guard?.b && typeof AUB != "undefined"
+        ctx.user = wait AUB(req, ctx)
+      // (Each hit is a line of the log: which route, how it ended, how long it took.)
+      let told = (status, code) => context.run(ctx, () => logLine("info", "route", none, {status, code, ms: Date.now() - began}))
+      fn refuse(why, code, status, data)
+        told(status, code)
+        let headers = {"content-type": "application/json", "cache-control": "no-store", "x-mote-call": ctx.id}
+        if data?.retryAfter
+          headers["retry-after"] = String(data.retryAfter)
+        return new Response(JSON.stringify(data ? {why, d: data} : {why}), {status: code, headers})
+      if entry.rule == "signedIn" && !ctx.user
+        return refuse("sign in first", 401, "refused")
+      // (What else stands at its door: a `requires` test over the path's parts, a `limit`.)
+      if entry.guard
+        let no = wait context.run(ctx, () => GRD(entry.guard, label, [], params))
+        if no
+          return refuse(no.words, no.status, no.sort, no.data)
+      let sent = undefined
+      fn body()
+        sent ??= bodyBytes(req, maxBody())
+        return sent
+      let request = {
+        method: req.method
+        path: given.join("/")
+        // (The address as the caller wrote it: the origin a proxy in front says, then the path and the query.)
+        url: ctx.origin + url.pathname + url.search
+        params
+        query: name => url.searchParams.get(String(name))
+        header: name => req.headers.get(String(name))
+        bytes: () => body()
+        text: async () => new TextDecoder().decode(wait body())
+        json: async () =>
+          let words = new TextDecoder().decode(wait body())
+          try
+            return JSON.parse(words)
+          catch
+            throw Object.assign(Error("what was sent is not JSON"), {said: 1, status: 400})
+        form: async options => routeForm(req.headers.get("content-type") ?? "", wait body(), options)
+      }
+      // `req.event(name?, data, id?)`, `req.write(piece)`: the answer is server-sent events, or a
+      // body in pieces, begun by the first (with what `req.head` said, else status 200) and
+      // ended when the route's body returns. Each gives whether the one asking is still there;
+      // `req.closed()` says it without sending.
+      let events = none
+      let head = none
+      let begun = none
+      let opened = new Promise(ok => begun = ok)
+      fn streaming(kind, first)
+        if events && events.kind != kind
+          throw Error(events.kind == "events" ? "a route that has begun sending events cannot write pieces as well: send each as an event" : "a route that has begun writing its body in pieces cannot send events as well")
+        events ??= routeEvents(ctx, begun, kind, head, first)
+        return events
+      request.lastEventId = req.headers.get("last-event-id") ?? ""
+      request.event = (...said) =>
+        if said.length < 2
+          return streaming("events").send("message", said[0])
+        return streaming("events").send(String(said[0]), said[1], said[2] == none ? none : String(said[2]))
+      request.write = piece => streaming("pieces", piece).write(piece)
+      request.closed = () => (events ? events.closed() : false) || req.signal?.aborted == true
+      request.head = said =>
+        if events
+          throw Error("req.head comes before the first event or piece: the head has gone already")
+        head = said ?? {}
+      try
+        let running = Promise.resolve().then(() => context.run(ctx, () => entry.run(request)))
+        let first = wait Promise.race([running.then(v => ({v})), opened])
+        if first.opened
+          told("ok", first.opened.status)
+          // (A route that fails once its answer has begun can no longer say so with a status:
+          // events end with one more, `error`; a body in pieces ends where it was (Bun ends the
+          // answer cleanly even then, so its reader cannot tell). A fault is logged as any other.)
+          running.then(() => events.end(), e =>
+            if !e?.said
+              context.run(ctx, () => fault("route", e))
+            if events.kind == "events"
+              events.send("error", {e: e?.said ? e.message : `${label} could not be done (id ${ctx.id})`})
+              events.end()
+            else
+              events.end()
+          )
+          return first.opened
+        let answer = wait routeAnswer(first.v, ctx, req)
+        told("ok", answer.status)
+        return answer
+      catch e
+        if e?.said
+          return refuse(e.message, e.status ?? 422, e.status == 400 || e.status == 413 ? "invalid" : "said")
+        // (What went wrong inside is the back end's business: the caller is told that it did, and
+        // the id the log has it under.)
+        context.run(ctx, () => fault("route", e))
+        return refuse(process.env.MOTE_DEV ? String(e?.message ?? e) : `${label} could not be done (id ${ctx.id})`, 500, "fault")
+    if allowed.length
+      return new Response(JSON.stringify({why: "that address does not take " + req.method}), {status: 405, headers: {"content-type": "application/json", allow: [...new Set(allowed)].join(", ")}})
+
+// The server itself. `fns` is {name: [fn, [type of each parameter], [their names], who may call]}.
+// (AUF, AUC, NTF and LVW are there only when the program signs people in,
+// notifies or has `live` values: each is asked for with `typeof` first.)
+part SRV needs VAL CTX KEPT LOG STOP ANS uses AUTH NOTE LIVE RTE WB FILE MD SQ PEER GRD LIM SHP AHD
+  fn serve(fns, shapes, plans, routes) as SRV
+    // (Calls to other back ends check what comes back against the program's shapes: peer.mote.)
+    if typeof PEERK != "undefined"
+      PEERK(shapes)
+    // What follows `name` on the command line, if it is there.
+    fn flag(name)
+      let i = process.argv.indexOf(name)
+      return i > 0 ? process.argv[i + 1] : undefined
+    let port = +(flag("--port") ?? process.env.PORT ?? 4870)
+    // The built page: the folder above server/.
+    let root = import.meta.dir + "/.."
+    // What is kept is never served as a file, wherever the data folder is (started
+    // in the page's own folder with no MOTE_DATA, it is `data/` inside it).
+    let paths = require("node:path")
+    // (Both are compared as the places they really are: a folder reached through a link is the same folder.)
+    let really = file =>
+      try
+        return require("node:fs").realpathSync(file)
+      catch
+        return paths.resolve(file)
+    let keptDirs = keptFolders()
+    let kept = given =>
+      let file = really(given)
+      return keptDirs.map(really).some(dir => file == dir || file.startsWith(dir + paths.sep))
+    // The calls the runtime answers itself (`auth.…`, `notify.…`), and who a request is from.
+    let own = {...(typeof AUF != "undefined" ? AUF : {}), ...(typeof NTF != "undefined" ? NTF : {})}
+    let who = typeof AUC != "undefined" ? AUC : () => none
+    let lookShut = ["notify.register", "notify.forget", "notify.read"]
+    // Ready: once what must be done first is (the models' database open and at this build's
+    // schema). `/readyz` says so, and stops saying so when stopping begins.
+    let ready = typeof modelOpened == "undefined"
+    if !ready
+      modelOpened().then(() => ready = true, () => none)
+    // How many requests are being answered now: stopping waits for them.
+    let flying = 0
+    // A file of the built app whose name carries its contents' hash (`assets/logo.1a2b3c4d.png`):
+    // what is at that address never changes, so whoever has it may keep it.
+    let hashedName = new RegExp(r"^/assets/[^/]+\.[0-9a-f]{8}(\.[^./]+)?$")
+    let rangeAsked = new RegExp(r"^bytes=(\d*)-(\d*)$")
+    // The page's tag: its contents' hash, worked out once for the file as it is.
+    let pageTag = {stamp: "", tag: ""}
+    fn tagOf(file)
+      let stamp = file.lastModified + ":" + file.size
+      if pageTag.stamp != stamp
+        let hash = require("node:crypto").createHash("sha256").update(new Uint8Array(wait file.arrayBuffer())).digest("hex")
+        pageTag = {stamp, tag: `"${hash.slice(0, 20)}"`}
+      return pageTag.tag
+    let callGzip = process.env.MOTE_GZIP != "0"
+    // Whether a request takes gzip (`accept-encoding: gzip`, and not `gzip;q=0`).
+    fn takesGzip(req)
+      for one in (req.headers.get("accept-encoding") ?? "").toLowerCase().split(",")
+        let [name, ...rest] = one.trim().split(";").map(part => part.trim())
+        if name == "gzip" || name == "*"
+          let q = rest.find(part => part.startsWith("q="))
+          return !q || +q.slice(2) > 0
+      return false
+    // Who may show the page in a frame: its own site's pages and no other site's, unless
+    // MOTE_FRAME says (`any`; `none`: nobody at all; or origins with spaces or commas between).
+    // (Its own site may: a page of the same origin that shows the app in a frame, a preview
+    // with a bar above it say, is not what the header is against, and worked before there was one.)
+    let frames = (process.env.MOTE_FRAME ?? "").trim()
+    let frameRule = frames == "any" ? "" : "frame-ancestors " + (frames == "none" ? "'none'" : frames ? frames.split(new RegExp("[,\\s]+")).filter(one => new RegExp("^[A-Za-z0-9:/.*'-]+$").test(one)).join(" ") || "'none'" : "'self'")
+    // A file of the built app, as an answer. A hashed name is kept for a year; everything else
+    // is asked for again each time (`no-cache`), and the page (`page`: index.html) answers 304
+    // to whoever has it already. Where `mote build` wrote a `.gz` beside a file, that is what
+    // goes to a request that takes it (never to one for a range of the file).
+    fn sendFile(req, path, file, page)
+      let headers = new Headers({"cache-control": hashedName.test(path) ? "public, max-age=31536000, immutable" : "no-cache"})
+      if page
+        // (The page is not shown inside another site's frame, unless MOTE_FRAME says where it may be.)
+        if frameRule
+          headers.set("content-security-policy", frameRule)
+        // (With what a shared link shows written in for the address it was asked at: share.mote.)
+        let made = typeof SHP != "undefined" ? wait SHP(req, file) : none
+        // (And drawn, where the program asks for that: ahead.mote.)
+        if typeof AHD != "undefined"
+          made = (wait AHD(req, file, made, asked => server.fetch(asked), line ? hear => aheadLine(req, hear) : none)) ?? made
+        let tag = made ? made.tag : wait tagOf(file)
+        headers.set("etag", tag)
+        let has = (req.headers.get("if-none-match") ?? "").split(",").map(one => one.trim().replace(new RegExp("^W/"), ""))
+        if has.includes(tag) || has.includes("*")
+          if made
+            headers.set("vary", made.vary)
+          return new Response(none, {status: 304, headers})
+        if made
+          headers.set("vary", made.vary)
+          headers.set("content-type", file.type)
+          if takesGzip(req)
+            headers.set("content-encoding", "gzip")
+            return new Response(made.zipped(), {headers})
+          return new Response(made.text, {headers})
+      // A part of the file (`range: bytes=100-199`, `bytes=100-`, `bytes=-500`): what a player
+      // asks of a long video. Never from the `.gz`: the bytes asked for are the file's own.
+      headers.set("accept-ranges", "bytes")
+      let range = rangeAsked.exec(req.headers.get("range") ?? "")
+      if range && (range[1] || range[2])
+        let size = file.size
+        let from = range[1] ? +range[1] : Math.max(0, size - +range[2])
+        let to = range[1] && range[2] ? Math.min(+range[2], size - 1) : size - 1
+        if from > to || from >= size
+          headers.set("content-range", `bytes */${size}`)
+          return new Response(none, {status: 416, headers})
+        headers.set("content-range", `bytes ${from}-${to}/${size}`)
+        headers.set("content-type", file.type)
+        return new Response(file.slice(from, to + 1), {status: 206, headers})
+      // (Only one written after the file itself: a file changed by hand since is sent as it is.)
+      let zipped = Bun.file(root + path + ".gz")
+      if (wait zipped.exists()) && zipped.lastModified >= file.lastModified
+        headers.set("vary", "accept-encoding")
+        if !req.headers.get("range") && takesGzip(req)
+          headers.set("content-encoding", "gzip")
+          headers.set("content-type", file.type)
+          return new Response(zipped, {headers})
+      return new Response(file, {headers})
+    // The open line's handlers; and a line for a page drawn ahead (ahead.mote): the same
+    // handlers with no socket under them, as the person who asked for the page.
+    let pageAt = {path: none}
+    let line = typeof LVW != "undefined" ? LVW(fns, shapes, plans) : undefined
+    fn aheadLine(req, hear)
+      let socket = {data: {user: who(req), subs: new Map(), origin: originOf(req), ip: addressOf(req, server)}, readyState: 1, send: hear, close: () => none}
+      line.open(socket)
+      return {
+        send: raw => line.message(socket, raw)
+        close: () =>
+          socket.readyState = 3
+          line.close(socket)
+      }
+    let server = Bun.serve({
+      port
+      // (Each door has its own cap, and says so when it is passed; Bun's is a backstop well above them.)
+      maxRequestBodySize: Math.max(maxBody(), typeof FLM != "undefined" ? FLM() : 0) * 2 + 1048576
+      websocket: line
+      fetch: async (req, bun) =>
+        flying += 1
+        try
+          let answer = wait answerTo(req, bun)
+          // (Nothing the back end sends is to be guessed at by a browser.)
+          if answer && !answer.headers.has("x-content-type-options")
+            answer.headers.set("x-content-type-options", "nosniff")
+          return answer
+        finally
+          flying -= 1
+    })
+    fn answerTo(req, bun)
+      // (A request whose Host makes no address, `Host: a"><b>`, is nobody's either.)
+      let url = undefined
+      try
+        url = new URL(req.url)
+      catch
+        return new Response("that is not an address", {status: 400})
+      // (An address that cannot be read, `%zz`, is nobody's.)
+      let given = undefined
+      try
+        given = url.pathname.split("/").map(decodeURIComponent)
+      catch
+        return new Response("that is not an address", {status: 400})
+      let path = given.join("/")
+      // The open line for `live` values and events.
+      if path == "/live" && typeof LVW != "undefined"
+        // (Only this site's own pages open the line; and one address may hold only so many: live.mote.)
+        let ip = addressOf(req, bun)
+        if !originOk(req)
+          logLine("debug", "line refused", none, {status: "refused", why: "origin", address: ip})
+          return new Response("this line is opened from the app's own pages only", {status: 403})
+        if typeof LVA != "undefined" && !LVA(ip)
+          return new Response("too many open lines from this address", {status: 429})
+        return bun.upgrade(req, {data: {user: who(req), subs: new Map(), origin: originOf(req), ip}}) ? undefined : new Response("this is a WebSocket's address", {status: 400})
+      // (`secure`: the call came over https, here or at a proxy in front that says so.)
+      let secure = url.protocol == "https:" || (req.headers.get("x-forwarded-proto") ?? "").split(",")[0].trim().toLowerCase() == "https"
+      // A model's files: one sent, or one asked for.
+      if given[1] == "file" && typeof FLX != "undefined"
+        let sender = who(req)
+        // (A file is sent from the app's own pages; and not by someone who is only looking, acting as another.)
+        if req.method == "POST"
+          let no = !originOk(req) ? "files are sent from the app's own pages only" : none
+          if !no && sender?.acting?.look
+            try
+              context.run({user: sender, cookie: none, name: "POST /file", id: idGiven(req.headers.get("x-mote-call"))}, () => AULK("a file sent"))
+            catch e
+              no = e.message
+          if no
+            return new Response(JSON.stringify({why: no}), {status: 403, headers: {"content-type": "application/json", "cache-control": "no-store"}})
+        return wait FLX(req, url, given, sender, typeof AUC != "undefined")
+      if path.startsWith("/rpc/")
+        let name = path.slice(5)
+        let entry = fns[name] ?? own[name]
+        // (`secure`: the call came over https, here or at a proxy in front that says so.)
+        // (The call's id: the one the page made and sent, if it is an id; else one made here. It is
+        // in every line the log has of this call, and goes back in the answer's `x-mote-call`.)
+        let began = Date.now()
+        let ctx = {user: none, cookie: none, secure, origin: originOf(req), name: name.slice(0, 200), id: idGiven(req.headers.get("x-mote-call")), ip: addressOf(req, bun)}
+        // An answer, with the session's cookie if the call set one (or two, to take one back).
+        // (An answer that holds bytes goes as one binary body: part WB.)
+        // Each is a line of the log: the call, how it ended (`kind`: ok, said, fault, refused,
+        // invalid), how long it took, who asked, the id.
+        // (`peer`: another back end asked. A request for a `requires peer` fn that is not a
+        // back end's, however it came, is a line at debug: asking cannot fill the log.)
+        let peer = none
+        // (`once`: what this call's answer is remembered under; `again`: the answer it was given before. once.mote.)
+        // (`quiet`: a line at debug, for what anyone can make happen as often as they like.)
+        let once = none
+        let json = (answer, status = 200, kind = "ok", again, quiet) =>
+          let level = quiet || (entry && (entry[6] == 3 || (entry[3] == "peer" && !peer))) ? "debug" : "info"
+          let packed = again ? again.packed : (typeof WBP != "undefined" ? WBP(answer) : none)
+          let body = again ? again.body : packed ?? JSON.stringify(answer)
+          if once && !again
+            ANSD(once, status == 200 || status == 422 ? {status, kind, body, packed, cookie: ctx.cookie} : none)
+          let headers = new Headers({"content-type": packed ? "application/x-mote-bytes" : "application/json", "cache-control": "no-store", "x-mote-call": ctx.id})
+          // (A call made too often says when to come back.)
+          if status == 429 && answer?.d?.retryAfter
+            headers.set("retry-after", String(answer.d.retryAfter))
+          for cookie in [].concat(ctx.cookie ?? [])
+            headers.append("set-cookie", cookie)
+          let said = peer ? {status: kind, ms: Date.now() - began, peer: true} : {status: kind, ms: Date.now() - began}
+          if again
+            said.again = true
+          context.run(ctx, () => logLine(level, "call", none, said))
+          // An answer of some length goes packed, to whoever takes that (a list of rows is a
+          // sixth of itself). Not what holds bytes (pictures and files are packed already),
+          // and not where MOTE_GZIP=0 says a proxy in front does it.
+          if typeof body == "string" && body.length > 1400 && callGzip && takesGzip(req)
+            headers.set("content-encoding", "gzip")
+            headers.set("vary", "accept-encoding")
+            return new Response(Bun.gzipSync(new TextEncoder().encode(body), {level: body.length > 400000 ? 2 : 5}), {status, headers})
+          return new Response(body, {status, headers})
+        if !entry || req.method != "POST"
+          return json({why: "no such call"}, 404, "invalid")
+        ctx.user = who(req, ctx)
+        // (A bearer, an API key or a token, is someone only at a fn whose `requires` names a scope
+        // or `apiCall`: everywhere else it is nobody, so a key made for one API is not a session.)
+        if !ctx.user && entry[5]?.b && typeof AUB != "undefined"
+          ctx.user = wait AUB(req, ctx)
+        // A call that rides on the session's cookie is taken only from this site's own pages
+        // (a second lock beside the cookie's SameSite). A call between back ends shows no cookie.
+        // (A door of the runtime's own for the page, entry[6] == 3, is a page's to use, signed in or
+        // not: where it came from is asked whenever the request says.)
+        if entry[3] != "peer" && ((req.headers.get("cookie") ?? "").includes("mote_sid=") || entry[6] == 3) && !originOk(req)
+          return json({why: "this call is taken from the app's own pages only"}, 403, "refused", none, 1)
+        if entry[3] == "signedIn" && !ctx.user
+          return json({why: "sign in first"}, 401, "refused")
+        // (The runtime's own calls that change something are not for someone who is only looking, acting as another.)
+        if ctx.user?.acting?.look && own[name] && lookShut.includes(name)
+          try
+            context.run(ctx, () => AULK(name))
+          catch e
+            return json({why: e.message}, 403, "refused")
+        // A fn only other back ends may call (`requires peer`): to anyone who cannot show
+        // they are one, it is not there. (peer.mote reads the body to check the signature.)
+        if entry[3] == "peer"
+          peer = typeof PEERV != "undefined" ? wait PEERV(req, path) : none
+          if !peer
+            return json({why: "no such call"}, 404, "invalid")
+          ctx.user = peer.user
+        let args = undefined
+        try
+          let sent = peer ? peer.sent : wait bodyBytes(req, maxBody())
+          let binary = (req.headers.get("content-type") ?? "").startsWith("application/x-mote-bytes")
+          if binary && typeof WBU == "undefined"
+            throw Error("no call here takes bytes")
+          args = binary ? WBU(sent) : JSON.parse(new TextDecoder().decode(sent))
+          if !Array.isArray(args) || args.length > entry[1].length
+            throw Error("the arguments are to be a list, no longer than the fn takes")
+          // (An argument left out is checked as none.)
+          entry[1].forEach((type, i) => check(type, args[i] ?? none, entry[2][i], shapes))
+        catch e
+          return json({why: `${name}: ${e.message}`}, e.status ?? 400, "invalid")
+        // WHAT STANDS AT A CALL'S DOOR, IN ORDER. Each step may answer, and then none after it is asked:
+        //   1. the address is one of a call's, and the call is there (404);
+        //   2. who is calling: the session, and whom they act as (`who`, above);
+        //   3. where it came from: a call that rides on the session's cookie is taken from this
+        //      site's own pages only (403; a call between back ends shows no cookie, and is not asked);
+        //   4. `requires signedIn` (401); what someone who is only looking may not ask (403);
+        //      `requires peer` (404 to anyone who is not a back end);
+        //   5. the body, no larger than a call may be, and its arguments, each of its type (400, 413);
+        //   6. `requires <test>`: a rule, asked with the arguments (403);
+        //   7. answered once: a call that comes again under an id it was answered under is given
+        //      that answer, and nothing below is asked again (once.mote);
+        //   8. `limit` (429, with `retry-after`);
+        //   9. the fn.
+        // Why 7 stands where it does. After 1 to 6, so that a refusal is never remembered as a
+        // call's answer, and a call refused once may be asked again when things have changed.
+        // Before 8, so that a call sent again because its answer was lost is given that answer
+        // and is not counted as another try: only a call that would run the fn takes from the
+        // limit's bucket, each time it comes. From 7 on the id is held as "being answered":
+        // whatever answers after it must go through `json`, which lets the id go (`ANSD(once,
+        // none)`) for every status but 200 and 422, the only two that are remembered. A 403 and
+        // a 429 are never remembered. A refusal that returned any other way would leave every
+        // repeat of the id waiting for ever.
+        // (A door of the runtime's own for the page is an entry of the table whose seventh field
+        // is 3: what a page reports of how it is used, `usage.send` (usage.mote). It goes through
+        // 1 to 5 as any call; at 3 it is asked where it came from with or without a cookie; it is
+        // never answered once (7 is passed over); its bounds are its own part's; its line of the
+        // log is at debug.)
+        let guards = entry[5]
+        if guards?.t
+          let no = wait context.run(ctx, () => GRD({t: guards.t}, name, args))
+          if no
+            return json({why: no.words, d: no.data}, no.status, no.sort)
+        // A call is answered once: one that comes again under the id it came under before, from the
+        // same caller, is given the answer it was given then (once.mote). Not a read of a model
+        // (entry[6] == 1), nor another back end's call. A model's write (entry[6] == 2) is
+        // remembered with its turn too.
+        if !peer && entry[6] != 1 && entry[6] != 3
+          once = ANS(ctx, name, req.headers.get("x-mote-call"), ctx.ip, entry[6] == 2)
+          let again = once ? wait ANSB(once) : none
+          if again
+            ctx.cookie = again.cookie
+            return json(none, again.status, again.kind, again)
+        if guards?.l
+          let no = wait context.run(ctx, () => GRD({l: guards.l}, name, args))
+          if no
+            return json({why: no.words, d: no.data}, no.status, no.sort)
+        // (A failure the program made on purpose, with `fail`, is an answer; anything else is a fault, and is logged.)
+        try
+          let result = shown(entry[4], (wait context.run(ctx, () => entry[0](...args))) ?? none, plans, ctx.user?.id)
+          // (A fn of the program's that signed someone in or out says so, for the page to open its line again as them;
+          // the page knows that of `auth.signIn` and its like by their names.)
+          // (And a model's write says when the row it kept is one its writer may not read: `unread`, model.mote.)
+          let answer = ctx.cookie && !name.startsWith("auth.sign") ? {result: result, who: 1} : {result: result}
+          if ctx.unseen
+            answer.unread = 1
+          return json(answer)
+        catch e
+          // (`k` and `d`: the kind and the data the program gave `fail`, if it gave any.)
+          // (One that says its own status: a call made too often, 429.)
+          if e?.said
+            return json({why: e.message, k: e.sort, d: e.more}, e.status == 429 || e.status == 403 ? e.status : 422, e.status == 429 ? "limited" : e.status == 403 ? "refused" : "said")
+          context.run(ctx, () => fault("call", e))
+          // (What went wrong inside is the back end's business: the page is told only that
+          // it did, and the id the log has it under, for a person to quote; unless this is
+          // `mote dev`, where whoever is looking wrote the program.)
+          return json({why: process.env.MOTE_DEV ? String(e?.message ?? e) : `${name} could not be done (id ${ctx.id})`}, 500, "fault")
+      // The program's own routes, before any file: the first that matches answers.
+      if typeof RTE != "undefined" && routes.length && given[1] != "server"
+        let answer = wait RTE(routes, req, url, given, {user: none, cookie: none, secure, origin: originOf(req), id: idGiven(req.headers.get("x-mote-call")), ip: addressOf(req, bun)}, who)
+        if answer
+          return answer
+      // Whether the process is up, and whether it is ready for calls: for whatever watches it.
+      // (They say nothing else. A route of the program's own at either address was asked first.)
+      if path == "/healthz" || path == "/readyz"
+        let up = path == "/healthz" || (ready && !stopState.on)
+        return new Response(up ? "ok" : "not ready", {status: up ? 200 : 503, headers: {"content-type": "text/plain; charset=utf-8", "cache-control": "no-store"}})
+      // Nothing above the page's folder, and nothing of the back end's own.
+      // (Nor what a build writes for whoever runs it: `Dockerfile`, `.env.example`; nor any
+      // file whose name begins with a dot, but for `.well-known`.)
+      if path.includes("..") || path.startsWith("/server/") || path == "/server" || path == "/Dockerfile" || given.some(part => part[0] == "." && part != ".well-known")
+        return new Response("not found", {status: 404})
+      let wanted = path.endsWith("/") ? path + "index.html" : path
+      if kept(paths.resolve(root + wanted))
+        return new Response("not found", {status: 404})
+      // The page as it was built. (Where `mote build` wrote its pages drawn, for a host that only
+      // serves files, index.html is the first of them, and so is each `<route>/index.html`: the
+      // page to draw from is kept beside this, and those addresses are the app's, drawn now.)
+      if pageAt.path == none
+        pageAt.path = (wait Bun.file(root + "/server/index.html").exists()) ? "/server/index.html" : "/index.html"
+      if wanted == "/index.html" || (pageAt.path != "/index.html" && wanted.endsWith("/index.html"))
+        return sendFile(req, pageAt.path, Bun.file(root + pageAt.path), true)
+      let file = Bun.file(root + wanted)
+      if wait file.exists()
+        return sendFile(req, wanted, file, false)
+      // (A path with no file is an address in the app.)
+      if !wanted.split("/").pop().includes(".")
+        return sendFile(req, pageAt.path, Bun.file(root + pageAt.path), true)
+      return new Response("not found", {status: 404})
+    // Stopping: no new connections; every open page is told the back end is going; the calls
+    // being answered are waited for (as long as stopping may take in all). Last, the open
+    // lines and the databases are closed.
+    onStop(10, async until =>
+      server.stop()
+      if typeof LVB != "undefined"
+        LVB()
+      while flying > 0 && Date.now() < until
+        wait new Promise(ok => setTimeout(ok, 20))
+    )
+    onStop(50, () =>
+      if typeof LVX != "undefined"
+        LVX()
+      if typeof AHX != "undefined"
+        AHX()
+    )
+    onStop(60, () =>
+      if typeof AUZZ != "undefined"
+        AUZZ()
+      if typeof SQX != "undefined"
+        SQX()
+    )
+    logLine(STQ, "listening", none, {address: `http://localhost:${server.port}`})
+    // (For whoever began it by hand: a test of the page, which stops it when the test is over.)
+    return server
+
+// `detach f(x)`: the call goes on after the one that made it has answered.
+// It runs as whoever that was; the turn its caller may hold (an `atomic`
+// block's) is not its own, so it has a store of its own to keep one in. One
+// that fails is logged under the fn's name.
+part DET needs CTX LOG
+  fn detach(name, run) as DET
+    let from = context.getStore()
+    let label = name + " (detached)"
+    // (It keeps the id of the call that began it, so the log ties the two.)
+    context.run({user: from?.user ?? none, cookie: none, origin: from?.origin, block: label, id: from?.id}, run).catch(e => logFailure("detach", label, e))
+
+// The back end's own work: `server start` blocks, run once when it is up (and
+// its models, if it has any, are open and at this build's schema), and `server
+// every` blocks, run on a timer, one run of each at a time. Nobody is signed
+// in in either; one that fails is logged (and `server on failure` hears it), and
+// the back end goes on. When the back end is stopping, no timer fires again, the
+// `server every` block that is running is let finish, and then each `server stop`
+// block is run, once.
+// `starts` is [[what to call it, fn]…], `everys` [[what to call it, ms, fn, whether one back end only]…], `stops` as `starts`.
+part BG needs CTX LOG STOP uses MD MSH TEST
+  fn background(starts, everys, stops) as BG
+    let timers = []
+    let running = new Set()
+    fn alone(where, label, run)
+      try
+        wait context.run({user: none, cookie: none, block: label}, run)
+      catch e
+        logFailure(where, label, e)
+    // (In a test no timer runs: the harness runs the blocks as the test's clock passes them.)
+    if typeof TESTM != "undefined"
+      TBG(starts, everys)
+      return
+    fn begin()
+      if typeof modelOpened != "undefined"
+        wait modelOpened()
+      for [label, run] in starts
+        alone("start", label, run)
+      for [label, ms, work, once] in everys
+        // (`once`: of the back ends at one database, whichever holds the block's lease.)
+        let run = once && typeof ONCE != "undefined" ? () => ONCE(label, ms, work) : work
+        let busy = false
+        timers.push(setInterval(() =>
+          if busy
+            return
+          busy = true
+          let turn = alone("every", label, run).finally(() =>
+            busy = false
+            running.delete(turn)
+          )
+          running.add(turn)
+        , Math.max(1, +ms || 0)))
+    onStop(20, async until =>
+      timers.forEach(timer => clearInterval(timer))
+      if running.size
+        wait Promise.race([Promise.all([...running]), new Promise(ok => setTimeout(ok, Math.max(0, until - Date.now())))])
+    )
+    onStop(30, async () =>
+      for [label, run] in stops ?? []
+        wait alone("stop", label, run)
+    )
+    begin().catch(e => logFailure("start", "mote", e))

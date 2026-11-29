@@ -1,0 +1,525 @@
+// Slick: the back end's own code. What the models' rules cannot say is
+// here, and only that:
+//   - hooks: what happens around a write, whoever makes it (a channel's
+//     creator joins it, a reply is counted on its thread, a reaction is
+//     written onto its message, a mention is recorded and told);
+//   - server fns: writes that are several rows at once or need a role
+//     checked (a workspace made, an invitation used, a DM opened, a role
+//     changed), counts across tables (`unread`), and events (`typing`).
+// Later features add their server fns in their own files, not here.
+
+// ---- Names.
+fn slugOf(name: string): string
+  let s = re.replace(name.trim().toLowerCase(), r"[\s#@,.:;!?/\\'\x22()]+", "-")
+  return re.replace(s, r"^-+|-+$", "")
+
+fn handleOf(name: string): string
+  let s = re.replace(name.trim().toLowerCase(), r"[^a-z0-9]+", ".")
+  let h = re.replace(s, r"^\.+|\.+$", "")
+  return h == "" ? "someone" : h
+
+// ---- Who is calling.
+fn callerId(): string
+  let u = auth.me()?
+  return u?.id ?? ""
+
+fn isAdmin(m: Member?): bool = m != none && (m.role == "owner" || m.role == "admin")
+
+fn memberIn(ws: string, user: string): Member?
+  return Member.one({workspace: ws, user, active: true})?
+
+// A handle nobody in the workspace has yet.
+fn freeHandle(ws: string, name: string): string
+  let base = handleOf(name)
+  let h = base
+  let n = 1
+  while Profile.has({workspace: ws, handle: h})?
+    n += 1
+    h = `${base}${n}`
+  return h
+
+fn freeSlug(name: string): string
+  let base = slugOf(name) == "" ? "team" : slugOf(name)
+  let s = base
+  let n = 1
+  while Workspace.has({slug: s})? || ["join", "demo", "new", "w"].includes(s)
+    n += 1
+    s = `${base}-${n}`
+  return s
+
+fn audit(ws: string, who: string, action: string, target: string, detail: json): number
+  Audit.add({workspace: ws, who, action, target, detail})?
+  return 1
+
+// ---- Time, where a person is. The zone their clock is read in: their own
+// (Profile.zone, which their page keeps), else the workspace's, else UTC.
+fn zoneOf(ws: string, user: string): string
+  let p = Profile.one({workspace: ws, user})?
+  if p && p.zone != "" && time.zones().includes(p.zone) return p.zone
+  let w = Workspace.get(ws)?
+  if w && w.zone != "" && time.zones().includes(w.zone) return w.zone
+  return "UTC"
+
+// The minute of the day (0 to 1439) it is for a person at a moment: what a
+// do-not-disturb window is measured by, right across a change of the clocks.
+// (For activity.mote's `tellList`, in place of `minuteOf(at, p.offset)`.)
+fn minuteFor(ws: string, user: string, at: number): number
+  let p = time.parts(at, zoneOf(ws, user)?)
+  return p.hour * 60 + p.minute
+
+// The day (as "2026-11-15") and the hour it is for a person at a moment.
+fn dayFor(ws: string, user: string, at: number): string = time.stamp(at, zoneOf(ws, user)?).slice(0, 10)
+fn hourFor(ws: string, user: string, at: number): number = time.parts(at, zoneOf(ws, user)?).hour
+
+// ---- Hooks: channels.
+server before Channel.add(c)
+  if c.kind == "channel"
+    c.name = slugOf(c.name)
+    if c.name == "" fail("a channel needs a name")?
+    let w = Workspace.get(c.workspace)?
+    if w && w.createChannels == "admins" && !isAdmin(memberIn(c.workspace, callerId()?)?) fail("only admins may make channels here")?
+    if (Channel.has({workspace: c.workspace, name: c.name})?) fail(`there is already a channel called ${c.name}`)?
+
+// What a channel's maker or an admin may change (the model's rule says who):
+// what cannot be is refused here, and what was done is said in the channel
+// and kept in the audit log, whoever asked and by which door.
+server before Channel.change(was, now)
+  if was.kind != "channel" || now.kind != "channel" return
+  if now.name != was.name
+    now.name = slugOf(now.name)
+    if now.name == "" fail("a channel needs a name")?
+  if now.posting != "everyone" && now.posting != "admins" fail("who may post is everyone or admins")?
+  if now.general && now.archived fail("this channel cannot be archived: everyone is in it")?
+  if now.general && now.private fail("this channel cannot be private: everyone is in it")?
+  let uid = callerId()?
+  let who = uid == "" ? was.creator : uid
+  if now.archived != was.archived
+    Message.add({workspace: was.workspace, channel: was.id, who, text: now.archived ? "archived this channel" : "brought this channel back", kind: "system", data: {event: now.archived ? "archive" : "unarchive"}, sys: true})?
+    audit(was.workspace, who, "channel.archived", was.id, {on: now.archived})?
+  if now.private != was.private
+    Message.add({workspace: was.workspace, channel: was.id, who, text: now.private ? "made this channel private" : "made this channel public", kind: "system", data: {event: now.private ? "private" : "public"}, sys: true})?
+    audit(was.workspace, who, "channel.private", was.id, {on: now.private})?
+  if now.posting != was.posting audit(was.workspace, who, "channel.posting", was.id, {on: now.posting == "admins"})?
+
+// Whoever makes a channel is in it.
+server after Channel.add(c)
+  if c.kind == "channel" && !ChannelMember.has({channel: c.id, user: c.creator})?
+    ChannelMember.add({workspace: c.workspace, channel: c.id, user: c.creator, by: c.creator, quiet: true})?
+
+server after ChannelMember.add(cm)
+  if !cm.quiet
+    Message.add({workspace: cm.workspace, channel: cm.channel, who: cm.user, text: "joined", kind: "system", data: {event: cm.by == cm.user ? "join" : "added", by: cm.by}, sys: true})?
+  changed("unread", cm.workspace, cm.user)
+  if cm.by != cm.user changed("activity", cm.workspace, cm.user)
+
+server after ChannelMember.remove(cm)
+  if Channel.has({id: cm.channel})?
+    Message.add({workspace: cm.workspace, channel: cm.channel, who: cm.user, text: "left", kind: "system", data: {event: "leave"}, sys: true})?
+  changed("unread", cm.workspace, cm.user)
+
+// ---- Hooks: messages.
+// Who a text names: "@handle" for a person, "@channel" / "@everyone" and
+// "@here" for everyone in the conversation, a user group's handle for its
+// members. Given back as ids (with "channel" and "here").
+fn mentionsOf(ws: string, text: string): string[]
+  if !text.includes("@") return []
+  let out: string[] = []
+  for w in re.all(text.toLowerCase(), r"@[a-z0-9._-]+")
+    let h = w.text.slice(1).toLowerCase()
+    let name = re.replace(h, r"[._-]+$", "")
+    if name == "channel" || name == "everyone"
+      if !out.includes("channel") out.push("channel")
+    else if name == "here"
+      if !out.includes("here") out.push("here")
+    else
+      let p = Profile.one({workspace: ws, handle: name})?
+      if p
+        if !out.includes(p.user) out.push(p.user)
+      else
+        let g = UserGroup.one({workspace: ws, handle: name})?
+        if g
+          for id in g.members
+            if !out.includes(id) out.push(id)
+  return out
+
+// What a second send of the same message (Message.cid) is refused with.
+fn sentAlready(): string = "that message was sent already"
+
+// The kinds of message a page may say (the rest are the back end's own).
+fn pageKinds(): string[] = ["text", "poll", "snippet", "file"]
+
+server before Message.add(m)
+  m.text = m.text.trim()
+  if !m.sys
+    m.at = now()
+    if !pageKinds().includes(m.kind) m.kind = "text"
+    m.edited = 0
+    m.deleted = false
+    m.replies = 0
+    m.lastReply = 0
+    m.repliers = ""
+    m.replierIds = []
+    m.reacts = ""
+    m.reactions = []
+    m.as = ""
+    // (Asked first: a message its page has sent once is not said again.)
+    if m.cid != "" && Message.has({who: callerId()?, cid: m.cid})? fail(sentAlready())?
+    if m.text == "" && m.files.length == 0 && m.kind == "text" fail("nothing to send")?
+    let c = Channel.get(m.channel)?
+    if c && c.posting == "admins" && !isAdmin(memberIn(m.workspace, callerId()?)?) fail("only admins may post in this channel")?
+  let parent = m.parent
+  if parent
+    let p = Message.get(parent)?
+    if p == none || p.channel != m.channel || p.parent != none fail("that thread is not in this conversation")?
+  else
+    m.inChannel = true
+  m.mentionIds = mentionsOf(m.workspace, m.text)?
+  m.mentions = m.mentionIds.join(",")
+
+// What a change to a message may be, whoever asks (the model's rule says
+// who may ask at all): its author rewords it within the workspace's window,
+// and it then says it was edited, by the back end's clock; taken back, by
+// its author within the window or by an admin at any time, it is emptied;
+// a file can be taken off it, never put on.
+server before Message.change(was, to)
+  let uid = callerId()?
+  let page = pageKinds().includes(was.kind)
+  let gone = to.deleted && !was.deleted
+  if gone
+    if page && uid == was.who
+      let w = Workspace.get(was.workspace)?
+      let mins = w?.deleteWindow ?? 0
+      if mins != 0 && !isAdmin(memberIn(was.workspace, uid)?) && (mins < 0 || now() - was.at > mins * 60000) fail(mins < 0 ? "messages cannot be deleted in this workspace: ask an admin" : `a message can be deleted for ${mins} ${mins == 1 ? "minute" : "minutes"} after it is said`)?
+    to.text = ""
+    to.files = []
+    if uid != "" && uid != was.who audit(was.workspace, uid, "message.delete", was.id, {author: was.who})?
+  else if to.text != was.text && page && !was.deleted
+    if uid == was.who
+      let w = Workspace.get(was.workspace)?
+      let mins = w?.editWindow ?? 0
+      if mins != 0 && (mins < 0 || now() - was.at > mins * 60000) fail(mins < 0 ? "messages cannot be edited in this workspace" : `a message can be edited for ${mins} ${mins == 1 ? "minute" : "minutes"} after it is said`)?
+    to.edited = now()
+  else
+    to.edited = was.edited
+  if !gone && to.files.some(f => !was.files.includes(f)) fail("a file is added by sending it")?
+
+// A person follows a thread from now on (or still does).
+fn follow(m: Message, root: string, user: string, seen: number): number
+  let had = Follow.one({root, user})?
+  if had == none Follow.add({workspace: m.workspace, channel: m.channel, root, user, seen, latest: m.at})?
+  return 1
+
+fn clip(text: string): string = text.length > 140 ? `${text.slice(0, 140)}…` : text
+
+server after Message.add(m)
+  let parent = m.parent
+  if parent
+    atomic
+      let p = Message.get(parent)?
+      if p
+        let who = [m.who, ...p.repliers.split(",").filter(x => x != "" && x != m.who)].slice(0, 5)
+        Message.set(p.id, {replies: p.replies + 1, lastReply: m.at, repliers: who.join(","), replierIds: who})?
+        follow(m, p.id, p.who, 0)?
+    follow(m, parent, m.who, m.at)?
+    Follow.setAll({root: parent}, {latest: m.at})?
+    Follow.setAll({root: parent, user: m.who}, {seen: m.at})?
+  // Search (search.mote) keeps what was said. (Each of these stands on its
+  // own: one that fails is logged, and the rest still happen.)
+  let kept = searchPut(m) else -1
+  if kept < 0 log(`search: message ${m.id} was not put in the index; it is built again when the back end next starts`)
+  if m.kind != "system"
+    let c = Channel.get(m.channel)?
+    // Someone writes in a DM that was taken off a sidebar: it comes back.
+    if c != none && c.kind != "channel" Place.setAll({channel: m.channel, closed: true}, {closed: false})?
+    // Who is named, whose keyword it holds, and who is told now, by each
+    // person's own preferences (activity.mote: `tellList` decides).
+    let told = announce(m) else -1
+    if told < 0 log(`notify: nobody was told about message ${m.id}`)
+  changed("unread", m.workspace)
+  // ---- Other features' lines go here, one each (the owner of these hooks adds them):
+
+server after Message.change(was, now)
+  if !was.deleted && now.deleted
+    let parent = now.parent
+    if parent
+      atomic
+        let p = Message.get(parent)?
+        if p Message.set(p.id, {replies: Math.max(0, p.replies - 1)})?
+    Mention.del({message: now.id})?
+    changed("unread", now.workspace)
+  // Search (search.mote) follows a message's words, and its going.
+  if was.text != now.text || was.deleted != now.deleted searchPut(now)?
+
+server after Message.remove(was)
+  searchDrop(was.id)?
+
+// When the back end starts: the search index is there and whole.
+server start
+  searchStart()?
+
+// Schema 5 gave a message `reactions`, `replierIds` and `mentionIds` beside
+// the text fields that said the same ("👍=id,id|🎉=id", "id,id"): rows older
+// than that are filled in here, once (a row that has them is not found again).
+server start
+  let n = 0
+  for m in Message.find({reacts: after("")}, {limit: 100000})?
+    if m.reactions.length == 0
+      Message.set(m.id, {reactions: reactsOf(m.id)?})?
+      n += 1
+  for m in Message.find({repliers: after("")}, {limit: 100000})?
+    if m.replierIds.length == 0
+      Message.set(m.id, {replierIds: m.repliers.split(",").filter(x => x != "")})?
+      n += 1
+  for m in Message.find({mentions: after("")}, {limit: 100000})?
+    if m.mentionIds.length == 0
+      Message.set(m.id, {mentionIds: m.mentions.split(",").filter(x => x != "")})?
+      n += 1
+  if n > 0 log(`schema 5: ${n} messages were given their reactions, repliers and mentions as lists`)
+
+// The reactions of a message, kept on the message itself: each emoji and
+// who gave it, in the order each emoji was first given.
+fn reactsOf(message: string): {emoji: string, who: string[]}[]
+  let out: {emoji: string, who: string[]}[] = []
+  for r in Reaction.find({message}, {order: "at"})?
+    let had = out.find(x => x.emoji == r.emoji)
+    if had had.who.push(r.who) else out.push({emoji: r.emoji, who: [r.who]})
+  return out
+
+// (`reacts` is the same as text, "👍=id,id|🎉=id", for readers not yet moved over.)
+fn reactsKeep(message: string): number
+  let list = reactsOf(message)?
+  Message.set(message, {reactions: list, reacts: list.map(x => `${x.emoji}=${x.who.join(",")}`).join("|")})?
+  return list.length
+
+// (Whoever wrote the message sees the reaction in their Activity.)
+server after Reaction.add(r)
+  reactsKeep(r.message)?
+  let m = Message.get(r.message)?
+  if m && m.who != r.who changed("activity", r.workspace, m.who)
+
+server after Reaction.remove(r)
+  let m = Message.get(r.message)?
+  if m
+    reactsKeep(r.message)?
+    if m.who != r.who changed("activity", r.workspace, m.who)
+
+// ---- Hooks: a person's picture. A page gives `avatar` a data: address; the
+// back end makes it small (256 at most a side) and keeps it as a file
+// (`picture`), which is what a page should show. A picture it cannot read
+// is left as it was given.
+fn pictureBytes(address: string): bytes
+  let at = address.indexOf(";base64,")
+  if !address.startsWith("data:image/") || at < 0 fail("that is not a picture")?
+  return bytes.base64(address.slice(at + 8))?
+
+fn pictureSmall(address: string, side: number): bytes
+  let p = img.decode(pictureBytes(address)?)?
+  return img.png(img.fit(p, side, side)?)?
+
+server before Profile.change(was, now)
+  if now.avatar == was.avatar return
+  if now.avatar == ""
+    now.picture = none
+  else if now.avatar.startsWith("data:image/") && now.avatar.includes(";base64,")
+    let small = pictureSmall(now.avatar, 256) else none
+    if small now.picture = files.keep(small, "picture.png")?
+
+// ---- Hooks: what a person has read.
+server after Place.add(p)
+  changed("unread", p.workspace, p.user)
+
+// (Reading a conversation up to a time reads what named them there up to then.)
+server after Place.change(was, now)
+  if now.seen > was.seen && Mention.setAll({user: now.user, channel: now.channel, seen: false, at: before(now.seen + 1)}, {seen: true})? > 0 changed("activity", now.workspace, now.user)
+  changed("unread", now.workspace, now.user)
+
+server after Follow.add(f)
+  changed("unread", f.workspace, f.user)
+
+server after Follow.change(was, now)
+  changed("unread", now.workspace, now.user)
+  if was.seen != now.seen || was.on != now.on changed("activity", now.workspace, now.user)
+
+server after Mention.change(was, now)
+  if was.seen != now.seen changed("activity", now.workspace, now.user)
+
+server after NotifyPref.change(was, now)
+  if was.seenAt != now.seenAt changed("activity", now.workspace, now.user)
+
+// ---- Counts across tables: what is unread, a conversation each.
+shape Unread
+  channel: string
+  n: number
+  mentions: number
+  latest: number
+
+// For each conversation the person is in: messages since they last read it
+// (not their own, not system lines), how many of those name them, and the
+// time of its newest message. One more row, whose channel is "threads":
+// followed threads with replies they have not seen.
+server live fn unread(ws: string, user: string): Unread[]
+  if callerId()? != user return []
+  let d = sql.open("app")?
+  let rows: Unread[] = sql.run(d, "select cm.channel channel, (select count(*) from Message m where m.channel = cm.channel and m.inChannel = 1 and m.deleted = 0 and m.kind != 'system' and m.who != ? and m.at > coalesce(p.seen, cm.at)) n, (select count(*) from Mention x where x.channel = cm.channel and x.user = ? and x.at > coalesce(p.seen, cm.at)) mentions, coalesce((select max(m.at) from Message m where m.channel = cm.channel), 0) latest from ChannelMember cm left join Place p on p.channel = cm.channel and p.user = cm.user where cm.user = ? and cm.workspace = ? and cm.active = 1", [user, user, user, ws])?
+  let threads: {n: number}[] = sql.run(d, "select count(*) n from Follow f where f.user = ? and f.workspace = ? and f.\"on\" = 1 and f.latest > f.seen", [user, ws])?
+  return [...rows, {channel: "threads", n: threads[0].n, mentions: 0, latest: 0}]
+
+// How many people each channel of a workspace has (for the channel browser).
+shape Headcount
+  channel: string
+  n: number
+
+server fn headcounts(ws: string): Headcount[] requires signedIn
+  if memberIn(ws, callerId()?)? == none return []
+  let rows: Headcount[] = sql.run(sql.open("app")?, "select channel, count(*) n from ChannelMember where workspace = ? and active = 1 group by channel", [ws])?
+  return rows
+
+// ---- Events.
+// "… is typing": told to the others in the conversation, and nobody else.
+server fn typing(channel: string, thread: string): number requires signedIn
+  let uid = callerId()?
+  if (!ChannelMember.has({channel, user: uid, active: true})?) return 0
+  for cm in ChannelMember.find({channel, active: true})?
+    if cm.user != uid emitTo(cm.user, "typing", {channel, thread, user: uid})
+  return 1
+
+// ---- Workspaces.
+// A workspace, its owner, and its first two channels: one write.
+server fn createWorkspace(name: string, mine: string): string requires signedIn
+  let u = auth.me()?
+  let uid = u?.id ?? ""
+  if name.trim() == "" fail("a workspace needs a name")?
+  if mine.trim() == "" fail("say what you are called")?
+  let slug = freeSlug(name)?
+  atomic
+    let w = Workspace.add({name: name.trim(), slug, owner: uid})?
+    Member.add({workspace: w.id, user: uid, role: "owner"})?
+    Profile.add({workspace: w.id, user: uid, handle: handleOf(mine), name: mine.trim(), email: u?.email ?? ""})?
+    Channel.add({workspace: w.id, name: "general", general: true, creator: uid, about: "Everyone is here. Announcements and anything the whole team should see."})?
+    Channel.add({workspace: w.id, name: "random", creator: uid, about: "Everything that fits nowhere else."})?
+    audit(w.id, uid, "workspace.create", w.id, {name: w.name})?
+  return slug
+
+// ---- Invitations.
+fn code(): string = crypto.random(9)
+
+server fn createInvite(ws: string, role: string, email: string): string requires signedIn
+  let uid = callerId()?
+  let m = memberIn(ws, uid)?
+  if m == none || m.guest fail("you may not invite people here")?
+  let w = Workspace.get(ws)?
+  if w && w.invites == "admins" && !isAdmin(m) fail("only admins may invite people here")?
+  if role == "guest" && !isAdmin(m) fail("only admins may invite guests")?
+  let c = code()
+  Invite.add({workspace: ws, code: c, by: uid, email: email.trim().toLowerCase(), role: role == "guest" ? "guest" : "member", expires: now() + 30 * 86400000})?
+  audit(ws, uid, "invite.create", c, {role, email})?
+  return c
+
+shape InviteView
+  ok: bool
+  why: string
+  name: string
+  slug: string
+  icon: string
+  by: string
+  people: number
+  mine: bool
+
+// What an invitation is to, for whoever holds its link (signed in or not).
+server fn peekInvite(c: string): InviteView
+  let i = Invite.one({code: c})?
+  let no = {ok: false, why: "That invitation is not valid any more. Ask for a new link.", name: "", slug: "", icon: "", by: "", people: 0, mine: false}
+  if i == none || (i.expires > 0 && i.expires < now()) || (i.maxUses > 0 && i.uses >= i.maxUses) return no
+  let w = Workspace.get(i.workspace)?
+  if w == none return no
+  let by = Profile.one({workspace: w.id, user: i.by})?
+  let uid = callerId()?
+  return {ok: true, why: "", name: w.name, slug: w.slug, icon: w.icon, by: by?.name ?? "Someone", people: Member.count({workspace: w.id, active: true, bot: false})?, mine: uid != "" && Member.has({workspace: w.id, user: uid})?}
+
+// Uses an invitation: a member (or guest), a profile, and the channels everyone is in.
+server fn joinInvite(c: string, mine: string): string requires signedIn
+  let u = auth.me()?
+  let uid = u?.id ?? ""
+  let i = Invite.one({code: c})?
+  if i == none || (i.expires > 0 && i.expires < now()) || (i.maxUses > 0 && i.uses >= i.maxUses) fail("that invitation is not valid any more")?
+  let w = Workspace.get(i?.workspace ?? "")?
+  if i == none || w == none return ""
+  let had = Member.one({workspace: w.id, user: uid})?
+  if had
+    if !had.active fail("your account in this workspace is deactivated")?
+    return w.slug
+  if mine.trim() == "" fail("say what you are called")?
+  let guest = i.role == "guest"
+  atomic
+    Member.add({workspace: w.id, user: uid, role: i.role, guest, invitedBy: i.by})?
+    Profile.add({workspace: w.id, user: uid, handle: freeHandle(w.id, mine)?, name: mine.trim(), email: u?.email ?? ""})?
+    Invite.set(i.id, {uses: i.uses + 1})?
+  if guest
+    for id in i.channels
+      if (Channel.has({id, workspace: w.id})?) ChannelMember.add({workspace: w.id, channel: id, user: uid, by: i.by})?
+  else
+    for ch in Channel.find({workspace: w.id, general: true})?
+      ChannelMember.add({workspace: w.id, channel: ch.id, user: uid, by: uid})?
+  audit(w.id, uid, "member.join", uid, {invite: c, role: i.role})?
+  return w.slug
+
+// ---- Conversations.
+// The 1:1 or group conversation of these people (and the caller): the one
+// there is, or a new one.
+server fn openDm(ws: string, users: string[]): string requires signedIn
+  let uid = callerId()?
+  if memberIn(ws, uid)? == none fail("you are not in that workspace")?
+  let ids = [uid]
+  for id in users
+    if !ids.includes(id)
+      if memberIn(ws, id)? == none fail("someone there is not in this workspace")?
+      ids.push(id)
+  if ids.length > 9 fail("a group conversation is nine people at most")?
+  ids.sort()
+  let name = `dm-${crypto.hash(ids.join(":"))?.slice(0, 40)}`
+  let had = Channel.one({workspace: ws, name})?
+  if had return had.id
+  let made = ""
+  atomic
+    let c = Channel.add({workspace: ws, kind: ids.length > 2 ? "group" : "dm", name, private: true, creator: uid, people: ids.join(",")})?
+    for id in ids
+      ChannelMember.add({workspace: ws, channel: c.id, user: id, by: uid, quiet: true})?
+    made = c.id
+  return made
+
+// What only a channel's maker or an admin may change: archived, private, who
+// may post. (The model's rule lets their page say `Channel.set` itself, and
+// the hooks above do the rest; this is the same by name, for callers that
+// still ask this way.)
+server fn channelAdmin(id: string, what: string, on: bool): number requires signedIn
+  let uid = callerId()?
+  let c = Channel.get(id)?
+  if c == none || c.kind != "channel" fail("there is no such channel")?
+  if c == none return 0
+  if c.creator != uid && !isAdmin(memberIn(c.workspace, uid)?) fail("only the channel's maker or an admin may do that")?
+  if what == "archived"
+    Channel.set(id, {archived: on})?
+  else if what == "private"
+    Channel.set(id, {private: on})?
+  else if what == "posting"
+    Channel.set(id, {posting: on ? "admins" : "everyone"})?
+  else
+    fail("there is no such setting")?
+  return 1
+
+// An admin takes someone else's message down. (The model's rule lets an
+// admin's page say `Message.set(id, {deleted: true})` itself; the hook
+// empties the message and writes the audit log either way.)
+server fn moderate(message: string): number requires signedIn
+  let uid = callerId()?
+  let m = Message.get(message)?
+  if m == none return 0
+  if m.who != uid && !isAdmin(memberIn(m.workspace, uid)?) fail("only an admin may delete someone else's message")?
+  if !m.deleted Message.set(message, {deleted: true})?
+  return 1
+
+// Where this site is, for a link someone else is to open: the page cannot
+// learn its own address, so whoever runs the back end says it
+// (SLICK_URL=https://chat.example). Unsaid, links are shown without it.
+server fn siteAddress(): string
+  return env("SLICK_URL")

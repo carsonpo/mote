@@ -1,0 +1,746 @@
+// `model`: where the back end keeps its models, who is asking, the hooks,
+// which kept values a write touches, and the door the page calls through. The
+// engine (runtime/shared/model.mote, part MD) makes the SQL; this runs it on
+// bun:sqlite, in `app.sqlite` of the data folder: the database `sql.open("app")`
+// gives a `server fn`, so `sql.run` can read the same tables.
+
+host Bun, process, require
+
+// A message on the open line (as in live.mote).
+short fnName n, args a
+// (What a write sends of a kept value as rows is written here with the names
+// it has on the line: {t: "row", id, k, o}: the name of the model's key, and
+// what to do, in order: [1, row, how] (have this row; how: 1 it was just
+// added, 2 it was in what the read finds and stands where it stood, 0
+// neither is known), [0, key] (have no row of this key). And what MOTE_ROWS_CHECK sends
+// after, {t: "chk", id, h}: a number for the whole value.)
+
+part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
+  let modelDb as mxdb = undefined
+  // {Model: {"before add": [fn…], "after add": …, "after change": …, "after remove": …}}.
+  let modelHookTable as mxh = {}
+
+  fn setModelHooks(table) as MDH
+    modelHookTable = table
+
+  // The database is opened, and brought to this build's schema, when the back end
+  // starts: one it cannot bring there stops it, with why.
+  fn modelStart(opened) as MXS
+    opened().catch(e =>
+      console.error("mote: " + e.message)
+      process.exit(1)
+    )
+
+  // Writes go through `modelDb`, one turn at a time; reads that stand in no
+  // turn go through `readDb`, a second connection that only reads. The file is
+  // kept with a write-ahead log (`app.sqlite-wal` beside it), so a reader sees
+  // the last state kept and never waits for a writer, nor a writer for it.
+  let readDb as mxrd = undefined
+  let readTail as mxrt = Promise.resolve()
+  let modelLogged as mxwl = false
+
+  // The file is opened as every database is (part DBS, in data.mote), with
+  // `synchronous = FULL`: a write that was answered is on the disk, as it was
+  // before there was a log (the log is synced at every commit).
+  fn modelOpen() as MXO
+    let handle = wait sql("open", "app")
+    modelDb = opened(handle)
+    modelLogged = modelDb.query("PRAGMA journal_mode").get().journal_mode == "wal"
+    if modelLogged
+      modelDb.run("PRAGMA synchronous = FULL")
+    // (Where the ids of the page's writes are remembered with their answers: `modelAnswered`, below.
+    // Made here, outside any turn: a turn that is undone would take the table with it.)
+    modelDb.run("CREATE TABLE IF NOT EXISTS mote_answered (who TEXT NOT NULL, id TEXT NOT NULL, call TEXT, at INTEGER, answer TEXT, PRIMARY KEY (who, id)) WITHOUT ROWID")
+    modelDb.run("CREATE INDEX IF NOT EXISTS mote_answered_at ON mote_answered (at)")
+
+  // (`aside`: on the reading connection.)
+  fn modelRun(statement, params, aside) as MXR
+    let prepared = (aside ? readDb : modelDb).prepare(statement)
+    try
+      return wait prepared.all(...(params ?? []))
+    finally
+      prepared.finalize()
+
+  // A write turn begins. Where other back ends keep their models in this
+  // database (MOTE_SQL), one of them may be in a turn of its own: it is waited
+  // for without holding up this process (its reads, its other calls), for as
+  // long as the setting's `wait` says, and then the caller is told the data is
+  // busy, as a failure it can meet (`fail`'s kind: 422 to a page), not a fault.
+  fn modelBegin() as MXB
+    let shared = sharedSetting()
+    if !shared
+      return wait modelRun("BEGIN IMMEDIATE", [])
+    let until = Date.now() + shared.wait
+    while true
+      // (Asked without waiting, so that the wait is this fn's and not SQLite's, which would stop everything here.)
+      modelDb.run("PRAGMA busy_timeout = 0")
+      try
+        modelDb.run("BEGIN IMMEDIATE")
+        return
+      catch e
+        if e?.code != "SQLITE_BUSY" && !String(e?.message).includes("database is locked")
+          throw e
+        if Date.now() >= until
+          throw Object.assign(Error("the data is busy: another app is writing it. Try again"), {said: 1, busy: 1})
+      finally
+        modelDb.run("PRAGMA busy_timeout = 5000")
+      wait new Promise(ok => setTimeout(ok, 4 + Math.random() * 12))
+
+  // (The statement is run before this returns, and the commits are counted in
+  // the same breath: whatever reads after sees both, or neither.)
+  fn modelEnd(kept) as MXE
+    let ended = modelRun(kept ? "COMMIT" : "ROLLBACK", [])
+    if kept
+      commits += 1
+    return ended
+
+  // How many write turns this process has kept: the clock a kept value's runs
+  // and a write's rows are put in order by.
+  let commits as mxcc = 0
+
+  fn commitClock() as MXC = commits
+
+  // A read that stands in no turn: run on the reading connection, as one
+  // transaction, so that all it reads (a `find` and the rows its `with`
+  // follows) is the data as it was kept at one moment. Reads take turns with
+  // each other only: none of them waits for anything but SQLite. Gives
+  // `[the answer]`; nothing where the file could not be given a log (then a
+  // read takes its turn with the writes).
+  // (The connection is opened at the first read: the database is at this
+  // build's schema by then.)
+  fn modelApart(read) as MXP
+    if !modelLogged
+      return
+    let release = undefined
+    let before = readTail
+    readTail = new Promise(ok => release = ok)
+    wait before
+    try
+      if !readDb
+        let {Database} = require("bun:sqlite")
+        readDb = new Database(modelFolder() + "/app.sqlite", {readonly: true})
+        readDb.run("PRAGMA busy_timeout = 5000")
+      readDb.run("BEGIN")
+      try
+        return [wait read()]
+      finally
+        readDb.run("COMMIT")
+    finally
+      release()
+
+  // The reading connection is closed: the back end is stopping. (The writing one is
+  // `sql.open("app")`'s, closed with the databases: data.mote.)
+  fn modelClose() as mxcl
+    let db = readDb
+    readDb = undefined
+    modelLogged = false
+    try
+      db?.close()
+    catch
+      return
+  onStop(58, modelClose)
+
+  // The turn this call already holds: an `atomic` block's, or that of the
+  // operation whose hook is running. It is kept with who is calling, so a fn
+  // called inside the block, and a hook, stand in it too.
+  fn modelHolding(tx) as MXH
+    let ctx = context.getStore()
+    return (ctx && ctx.tx) || tx
+
+  fn modelEnter(token) as MXI
+    let ctx = context.getStore()
+    if ctx
+      ctx.tx = token
+
+  fn modelLeave(token) as MXL
+    let ctx = context.getStore()
+    if ctx && ctx.tx == token
+      ctx.tx = undefined
+
+  // `me`: the id of who is signed in on this call, or none.
+  fn modelMe() as MXM
+    let ctx = context.getStore()
+    return (ctx && ctx.user && ctx.user.id) || none
+
+  // `me.email`: their address (kept in lower case), or none.
+  fn modelEmail() as MXME = context.getStore()?.user?.email ?? none
+
+  // A write by someone who is acting as another only to look is refused (auth.mote says so, and why).
+  fn modelLooking(what) as MXLK
+    if context.getStore()?.user?.acting
+      looking(what)
+
+  fn modelHooks(name, when) as MXK = (modelHookTable[name] ?? {})[when] ?? []
+
+  // A model's `file` fields (runtime/server/files.mote, there when a model has one).
+  fn modelFiles() as MXFS
+    if typeof FLS != "undefined"
+      wait FLS()
+
+  fn modelAttach(m, name, value, old, door, env) as MXFA = FLA(m, name, value, old, door, env)
+
+  fn modelDrop(value) as MXFD = FLD(value)
+
+  fn modelOlder() as MXA = "the data is of a newer schema than this build knows, and a step since changed what was there (not only added to it): run the build that made it, or a newer one"
+
+  fn modelWatch() as MXW = undefined
+
+  // A write the page asked for, under the id its call came with (`ctx.once`:
+  // once.mote), standing in its own turn. If that id was answered before, by
+  // this back end or another at the same database, what comes back is
+  // {answer: [what it was given]}, and the write is not made again. Else
+  // {keep}: `keep(out)` writes the answer down in this turn, so that the write
+  // and the memory of it are kept together, or neither is.
+  // (Taken once: an operation a hook makes later in the same call is its own.)
+  // (Not where a row holds bytes, which the text kept could not say again.)
+  let answeredPruned as mxap = 0
+
+  fn modelAnswered(m, token) as MXAN
+    let ctx = context.getStore()
+    let once = ctx?.once
+    if !once || !token.writes
+      return none
+    ctx.once = none
+    if Object.keys(m.fields).some(name => m.fields[name].kind == "y")
+      return none
+    let rows = wait modelRun("SELECT call, at, answer FROM mote_answered WHERE who = ? AND id = ?", [once.who, once.id])
+    let now = Date.now()
+    if rows.length && rows[0].at >= now - ANSW
+      if rows[0].call != once.name
+        throw Object.assign(Error(once.name + ": this call's id was used for another call"), {said: 1, sort: "invalid"})
+      return {answer: [JSON.parse(rows[0].answer)]}
+    return {keep: async out =>
+      // (Those past their time go, a few times a minute at most.)
+      if now - answeredPruned > 20000
+        answeredPruned = now
+        wait modelRun("DELETE FROM mote_answered WHERE at < ?", [now - ANSW])
+      wait modelRun("INSERT OR REPLACE INTO mote_answered (who, id, call, at, answer) VALUES (?, ?, ?, ?, ?)", [once.who, once.id, once.name, now, JSON.stringify(out ?? none)])
+    }
+
+  // What a turn changed, once it is kept: every `live` value kept on a read
+  // that a changed row could be in is brought up to date, and the `after`
+  // hooks run (one that fails is logged, and undoes nothing).
+  // (The values first, and before anything is waited for: turns are told in
+  // the order they were kept, and a hook that takes its time holds no page up.)
+  // (`between`: what waited on the turn being kept, run once the pages are told and
+  // before the hooks: a job queued in the turn can be taken from here on.)
+  fn modelDone(schema, changes, between) as MXD
+    if typeof FLG != "undefined"
+      FLG(schema, changes)
+    try
+      modelTell(schema, changes)
+    catch e
+      fault("live", e)
+    for run in between ?? []
+      try
+        run()
+      catch e
+        fault("job", e)
+    for change in changes
+      let when = change.before == none ? "after add" : (change.after == none ? "after remove" : "after change")
+      for hook in modelHooks(change.model, when)
+        try
+          if when == "after change"
+            wait hook(change.before, change.after, {page: !!change.page})
+          else
+            wait hook(change.after ?? change.before, {page: !!change.page})
+        catch e
+          fault("hook", e, {block: change.model + " (" + when + ")"})
+
+  // Every `live` value kept on a read that one of `changes` could be in is
+  // brought up to date, for its own reader: by the rows that changed where
+  // that is enough to know what the read now gives (below), else by running
+  // the read again. (Also for what another back end at the same database
+  // changed, `far`: runtime/server/shared.mote. `wide`: a change told without
+  // its rows, which any read near its model may hold.)
+  fn modelTell(schema, changes, far) as MXT
+    if typeof sockets == "undefined"
+      return
+    let clock = commits
+    // (A turn that changed many rows, or one told without them: every read is run again.)
+    let few = !rowsOff && changes.length <= rowsMostChanges && !changes.some(change => change.wide)
+    let cache = new Map()
+    let turns = new Map()
+    for socket in sockets
+      for [id, sub] in socket.data.subs
+        let name = String(sub.fnName)
+        let dot = name.indexOf(".")
+        let model = name.slice(0, dot)
+        if dot <= 0 || !Object.hasOwn(schema, model)
+          continue
+        let op = name.slice(dot + 1)
+        let me = socket.data.user?.id ?? none
+        fn near(change)
+          let m = schema[model]
+          let followed = (op == "find" && sub.args[1] && sub.args[1].with) || []
+          return change.model == model || m.near.some(one => one[0] == change.model) || followed.some(field => m.fields[field] && m.fields[field].ref == change.model)
+        let touching = changes.filter(change => change.wide ? near(change) : modelTouches(schema, model, op, sub.args, change, me))
+        if !touching.length
+          continue
+        // (A row of another model, which a rule looks into or `with` follows: the read is run again.)
+        // (And so is one whose reader did not say it takes rows.)
+        let plan = few && sub.byRows && touching.every(change => change.model == model) ? rowsPlanOf(schema[model], op, sub) : 0
+        if !plan
+          runSub(socket, id, sub, true)
+          continue
+        // (The turn's rows of this model, taken down once, now: a hook that runs after may write on the rows it is handed.)
+        if !turns.has(model)
+          turns.set(model, rowsOfTurn(schema[model], changes.filter(change => change.model == model)))
+        let rows = turns.get(model).filter(row => touching.some(change => (change.before ?? change.after)[schema[model].key] == row[0]))
+        // (Whatever goes wrong in working the rows out: the read is run again, which says so
+        // at debug; if that run breaks too it is a fault, and the page is told as for any value.)
+        // (Once the back end is stopping no row is worked out: its pages have been told it is
+        // going and ask for their values whole when they come back; until their lines close,
+        // what the calls still being answered change reaches them as it did before rows.)
+        subQueue(sub, () => stopState.on ? runSubNow(socket, id, sub, true) : rowsSend(socket, id, sub, schema[model], op, plan, rows, clock, far, cache).catch(e =>
+          logLine("debug", "rows", none, {call: name, words: "the rows could not be worked out, and the read is run again: " + String(e?.message ?? e)})
+          return runSubNow(socket, id, sub, true)
+        ))
+
+  // ---- Rows, not lists.
+  //
+  // A value kept on `T.find` (or `get`, `one`, `count`, `has`) need not be
+  // read again when a row of T changes: what the read now gives follows from
+  // what it gave and the row, as it was and as it is. The page is sent the
+  // row, and puts it in the list it holds (runtime/page/rpc.mote, part LVR).
+  // For each reader the row goes through all a read would put it through: the
+  // `read` rule as that person, what is hidden taken out and what is private
+  // given only to whom it names, the filter before and after. Whatever cannot
+  // be worked out so is not guessed: the read is run again, as it always was.
+  //
+  // MOTE_ROWS=0 turns this off (every read is run again). MOTE_ROWS_CHECK=1
+  // has the back end also run the read after it sent rows and send a number
+  // for the whole value, which the page holds against its own: a diagnostic.
+  let rowsOff as mxro = process.env.MOTE_ROWS == "0"
+  let rowsCheck as mxrk = !!process.env.MOTE_ROWS_CHECK && process.env.MOTE_ROWS_CHECK != "0"
+  // The rows one turn may change and still be told by its rows.
+  let rowsMostChanges as mxrm = 8
+
+  // A value a filter or a row may hold and SQLite and this agree on: text is
+  // whole letters (no half of a pair, which SQLite would keep as another
+  // letter) and holds no NUL.
+  fn plainText(v) as mxpt = typeof v != "string" || (v.isWellFormed() && !v.includes("\u0000"))
+
+  fn plainValue(f, v) as mxpv = fitsKind(f, v) && plainText(v)
+
+  // Whether a filter is one `rowMatches` answers as the SQL made of it does:
+  // every word of it is known, and it asks of no field that is hidden or
+  // private (of which the SQL asks more than the filter says).
+  fn plainFilter(m, filter, inner) as mxpf
+    if filter == none
+      return true
+    if typeof filter != "object" || Array.isArray(filter)
+      return false
+    for key name in filter
+      let f = fieldOf(m, name)
+      if !f && name == "any"
+        let any = filter.any
+        if inner || !Array.isArray(any) || any.length > modelMost.any || !any.every(one => plainFilter(m, one ?? {}, true))
+          return false
+        continue
+      if !f || f.hide || f.priv || f.kind == "j" || f.kind == "y"
+        return false
+      let v = filter[name]
+      if v == none
+        continue
+      let orders = f.kind == "s" || f.kind == "n" || f.kind == "i"
+      if Array.isArray(v)
+        if v.length > modelMost.list || !v.every(one => plainValue(f, one))
+          return false
+      else if typeof v == "object"
+        let words = Object.keys(v)
+        if words.length != 1
+          return false
+        let word = words[0]
+        if (word == "after" || word == "before") && orders
+          if !plainValue(f, v[word])
+            return false
+        else if word == "between" && orders
+          if !Array.isArray(v.between) || v.between.length != 2 || !v.between.every(one => plainValue(f, one))
+            return false
+        else if word == "startsWith" && f.kind == "s"
+          if !plainValue(f, v.startsWith)
+            return false
+        else
+          return false
+      else if !plainValue(f, v)
+        return false
+    return true
+
+  // What telling a kept read by rows needs to know of it: {filter, withs: the
+  // references it follows, field: what it is ordered by, fresh: whether a row
+  // just added is known to come last of those equal in that order}. None where
+  // the read is one whose answer a changed row alone does not give.
+  fn rowsPlan(m, op, args) as mxrl
+    // (A rule that looks into its own model: another row's change may change who reads this one.)
+    if !m.rules.read || m.near.some(one => one[0] == m.name)
+      return none
+    let key = m.fields[m.key]
+    if key.hide || key.priv || (key.kind != "s" && key.kind != "n" && key.kind != "i")
+      return none
+    // (Rows equal in a read's order come as they were added, which is by `rowid`:
+    // a row just added has the largest. Not where the key is a whole number, which
+    // is then the rowid itself; nor where another process adds rows too.)
+    let fresh = key.kind != "i" && !sharedSetting()
+    if op == "get"
+      return plainValue(key, args[0]) ? {filter: {[m.key]: args[0]}, withs: [], field: none, fresh} : none
+    if op != "one" && op != "find" && op != "count" && op != "has"
+      return none
+    if !plainFilter(m, args[0], false)
+      return none
+    let o = (op == "find" ? args[1] : none) ?? {}
+    if typeof o != "object" || Array.isArray(o)
+      return none
+    for key name in o
+      if !["order", "limit", "last", "with"].includes(name) && !(name == "after" && o.after == none)
+        return none
+    let field = orderOf(m, o.order, true)[2]
+    let bound = o.last != none ? o.last : o.limit
+    if bound != none && (!Number.isSafeInteger(bound) || bound < 0 || bound > modelMost.asked)
+      return none
+    let withs = o.with ?? []
+    if !Array.isArray(withs)
+      return none
+    for name in withs
+      let f = typeof name == "string" ? fieldOf(m, name) : none
+      // (Ordered by a reference it follows: the page has the row there, not the key.)
+      if !f || !f.ref || f.hide || f.priv || name == field || !modelTable[f.ref].rules.read
+        return none
+    return {filter: args[0] ?? none, withs, field, fresh}
+
+  // (Worked out once for each kept value. One the engine would refuse has no plan: it is run, and refused.)
+  fn rowsPlanOf(m, op, sub) as mxrq
+    if sub.rows == undefined
+      try
+        sub.rows = rowsPlan(m, op, Array.isArray(sub.args) ? sub.args : []) ?? 0
+      catch
+        sub.rows = 0
+    return sub.rows
+
+  // A turn's changes to one model, row by row: [the key, the row as it was
+  // before the turn, the row as it is after it], each a copy.
+  fn rowsOfTurn(m, changes) as mxro2
+    let byKey = new Map()
+    for change in changes
+      let key = (change.before ?? change.after)[m.key]
+      let one = byKey.get(key)
+      if one
+        one[2] = change.after
+      else
+        byKey.set(key, [key, change.before, change.after])
+    return [...byKey.values()].map(one => [one[0], one[1] && {...one[1]}, one[2] && {...one[2]}])
+
+  // A rule on a row held here, without asking the database: 1, 0, none (what
+  // SQL calls NULL, which is not yes), or undefined where the rule looks
+  // beyond the row (`exists`, a reference's field) or at something this
+  // cannot be sure SQLite sees the same way.
+  fn ruleHolds(m, rule, row, me, email) as mxrh
+    let unsure = false
+    fn value(x)
+      let v = undefined
+      if x[0] == "f"
+        v = row[x[1]]
+        if v == undefined
+          unsure = true
+      else if x[0] == "me"
+        v = me
+      else if x[0] == "email"
+        v = email ?? none
+      else if x[0] == "set"
+        v = ruleSetting(x)
+      else if x[0] == "v"
+        v = x[1]
+      else
+        unsure = true
+      if typeof v == "boolean"
+        return v ? 1 : 0
+      if v != none && typeof v != "string" && typeof v != "number"
+        unsure = true
+      return v ?? none
+    // (`IS`: equal, and so are two nones.)
+    fn same(a, b)
+      if a == none || b == none
+        return a == none && b == none ? 1 : 0
+      if typeof a != typeof b
+        unsure = true
+      return a == b ? 1 : 0
+    fn holds(rule)
+      let kind = rule[0]
+      if kind == "and" || kind == "or"
+        let a = holds(rule[1])
+        let b = holds(rule[2])
+        let wins = kind == "and" ? 0 : 1
+        if a == wins || b == wins
+          return wins
+        return a == none || b == none ? none : 1 - wins
+      if kind == "not"
+        let a = holds(rule[1])
+        return a == none ? none : 1 - a
+      if kind == "==" || kind == "!="
+        let equal = same(value(rule[1]), value(rule[2]))
+        return kind == "==" ? equal : 1 - equal
+      if kind == "in"
+        let listed = ruleItems(rule[2])
+        if !listed.length
+          return 0
+        let left = value(rule[1])
+        let items = listed.map(value)
+        if left == none
+          return none
+        if items.some(item => item != none && same(left, item))
+          return 1
+        return items.some(item => item == none) ? none : 0
+      if kind == "exists"
+        unsure = true
+        return 0
+      return same(value(rule), 1)
+    let out = holds(rule)
+    return unsure ? undefined : out
+
+  // A read that stands in no turn, as the engine makes its own: on the reading
+  // connection where there is one (`aside`), else in a turn that writes nothing.
+  fn readOnce(work) as mxr1
+    let apart = wait modelApart(() => work(1))
+    if apart
+      return apart[0]
+    let token = wait modelTake(false)
+    try
+      return wait work()
+    finally
+      wait modelGive(token, false)
+
+  // Whether the `read` rule lets `me` read a row that is held here (as it was
+  // before a write, say): from the row where that is enough, else asked of
+  // the database, as one small question.
+  fn rowReadable(m, row, me, email) as mxrr
+    let known = ruleHolds(m, m.rules.read, row, me, email)
+    if known != undefined
+      return known == 1
+    let params = []
+    let sql = "SELECT " + ruleSql(m, m.rules.read, {me, email}, row, params) + " AS ok"
+    let rows = wait readOnce(aside => modelRun(sql, params, aside))
+    return !!rows[0].ok
+
+  // Whether a model's `read` rule, or a private field, makes what a person is given of a row their own.
+  fn rowsPersonal(m) as mxrp
+    if m.personal == undefined
+      fn mentions(rule) = Array.isArray(rule) && (rule[0] == "me" || rule[0] == "email" || rule.some(mentions))
+      m.personal = mentions(m.rules.read) || Object.keys(m.fields).some(name => m.fields[name].priv)
+      // (Bytes and files are read from the database, never handed on from a write.)
+      m.rich = Object.keys(m.fields).some(name => m.fields[name].kind == "y" || m.fields[name].file)
+    return m.personal
+
+  // One changed row for one person: {was: whether they could read it as it was,
+  // now: the row as they may have it now, or none}. Worked out once in a turn
+  // for each person (for everyone at once, where the rule and the fields are
+  // nobody's own).
+  // Where the rule is about the row and `me` alone, and the row was written by
+  // this process, it is worked out from the row held. Else the row is read
+  // again by its key, as that person: for a rule that looks further, and for a
+  // row another process wrote (a record from another process is not trusted
+  // for what a page is sent, and leaves out what is not text or a number).
+  fn rowFor(m, row, user, origin, far, cache) as mxrf
+    let me = user?.id ?? none
+    let email = user?.email ?? none
+    let [key, before, after] = row
+    let mark = (rowsPersonal(m) ? "p" + JSON.stringify(me) : "") + " " + m.name + " " + JSON.stringify(key)
+    let known = cache.get(mark)
+    if !known
+      fn work()
+        let now = none
+        if after != none
+          let held = undefined
+          if !far && !m.rich && Object.keys(m.fields).every(name => plainText(after[name]))
+            held = ruleHolds(m, m.rules.read, after, me, email)
+          if held != undefined
+            now = held == 1 ? shownRow(m, after, 1, {me, email}) : none
+          else
+            now = wait context.run({user, cookie: none, origin}, () => modelOp(m.name, "get", [key], 1))
+        let was = before != none && wait rowReadable(m, before, me, email)
+        return {was, now}
+      known = work()
+      cache.set(mark, known)
+    return wait known
+
+  // A row with its references followed, as a find with `with` gives it to this person.
+  fn rowFollowed(m, key, withs, user, origin, cache) as mxrw
+    let mark = "w" + JSON.stringify([user?.id ?? none, m.name, key, withs])
+    let known = cache.get(mark)
+    if !known
+      known = context.run({user, cookie: none, origin}, () => modelOp(m.name, "find", [{[m.key]: key}, {with: withs}], 1)).then(rows => rows[0] ?? none)
+      cache.set(mark, known)
+    return wait known
+
+  // One kept value brought up to date by the rows a turn changed. It runs in
+  // the value's own line (`subQueue`), after every run and every row sent
+  // before it. `clock`: the commits there were when the turn was kept.
+  fn rowsSend(socket, id, sub, m, op, plan, rows, clock, far, cache) as mxrs
+    fn again() = runSubNow(socket, id, sub, true)
+    fn mine() = socket.data.subs.get(id) == sub && socket.readyState == 1
+    if !mine()
+      return
+    // (Never yet given, or refused: it is run.)
+    if !sub.ran
+      return wait again()
+    // (The value the page holds was read after this turn was kept.)
+    if !far && clock <= sub.ran[0]
+      return
+    // Whether the page holds the value just as it was before this turn: not
+    // where the turn may or may not be in what was last read, nor where another
+    // process writes too (what it wrote may not have been heard yet).
+    let exact = !far && clock > sub.ran[1] && !sharedSetting()
+    let user = whoOn(socket)
+    let origin = socket.data.origin
+    let ops = []
+    let more = 0
+    let any = false
+    for row in rows
+      let [key, before, after] = row
+      let it = wait rowFor(m, row, user, origin, far, cache)
+      let now = it.now != none && rowMatches(plan.filter, it.now) ? it.now : none
+      let was = it.was && rowMatches(plan.filter, before)
+      if op == "count" || op == "has"
+        more += (now ? 1 : 0) - (was ? 1 : 0)
+        any ||= !!now
+        continue
+      if now
+        let fresh = exact && plan.fresh && before == none
+        // (A row that comes into a list with no order of its own: where it stands is the database's to say.)
+        if op != "get" && !plan.field && !fresh && !was
+          return wait again()
+        // (A row that was in what the read finds, and stands where it stood in its
+        // order: a page that does not hold it holds a part of the list it is not in.)
+        let stays = !far && was && (!plan.field || valueOrder(before[plan.field], now[plan.field]) == 0)
+        if plan.withs.length
+          now = wait rowFollowed(m, key, plan.withs, user, origin, cache)
+          if now == none
+            return wait again()
+        ops.push([1, now, fresh ? 1 : (stays ? 2 : 0)])
+      // (Out of the list only if it was theirs to see in it: else nothing is said of it.
+      // A row they may read now, and that the filter no longer finds, is no secret.)
+      else if was || it.now != none
+        ops.push([0, key])
+    if !mine()
+      return
+    if op == "count"
+      // (A number cannot be told twice: it is counted on only from a value known to the row.)
+      if !exact || typeof sub.held != "number"
+        return wait again()
+      if more
+        sub.held += more
+        sub.sent = JSON.stringify({t: "val", id, v: sub.held})
+        socket.send(sub.sent)
+    else if op == "has"
+      if any
+        if sub.held != true
+          sub.held = true
+          sub.sent = JSON.stringify({t: "val", id, v: true})
+          socket.send(sub.sent)
+      // (The last row it found may have gone: whether another is there is the database's to say.)
+      else if more < 0
+        return wait again()
+    else if ops.length
+      // (What a later run gives is compared with nothing: the page no longer holds what was last sent whole.)
+      sub.sent = none
+      socket.send(JSON.stringify({t: "row", id, k: m.key, o: ops}))
+    // (MOTE_ROWS_CHECK: the read is run, and the page told a number for what it
+    // gave, where the page should now hold just that: nothing more is waiting to
+    // be sent for this value, here or from another back end.)
+    if rowsCheck && !sub.waiting
+      try
+        let value = wait context.run({user, cookie: none, origin}, () => liveFns[sub.fnName][0](...sub.args))
+        // (A turn kept while that ran has told of itself by the next turn of the clock.)
+        wait new Promise(ok => setTimeout(ok, 0))
+        if mine() && !sub.waiting && (typeof SHQ == "undefined" || SHQ())
+          socket.send(JSON.stringify({t: "chk", id, h: textHash(JSON.stringify(value ?? none))}))
+      catch
+        // (A read that fails is told by the next run.)
+        return
+
+// The door: each operation of each model the page may ask for, as a call the
+// server answers like a `server fn` (`POST /rpc/Message.find`), with the types
+// its arguments are checked against (part VAL) before anything runs. An
+// operation with no rule has no entry: it is closed, and the page is told
+// there is no such call.
+part MDD needs MD
+  // A kind as VAL knows it.
+  let modelWire as mddw = {s: "s", n: "n", i: "n", b: "b", j: "j", y: "y"}
+
+  fn modelDoor() as MDD
+    let fns = {}
+    for key name in modelTable
+      let m = modelTable[name]
+      let key = modelWire[m.fields[m.key].kind]
+      let filter = {}
+      let row = {}
+      let changes = {}
+      for key field in m.fields
+        let f = m.fields[field]
+        // What is hidden is not there at all, as far as the page can tell.
+        if f.hide
+          continue
+        // (A file is given by its id: the rest is the back end's to say.)
+        let type = f.file ? ["r", {id: "s"}] : modelWire[f.kind]
+        if f.kind != "j" && f.kind != "y"
+          filter[field] = ["f", type]
+        // (Who is signed in is the back end's to fill in.)
+        if f.fill == "me"
+          continue
+        row[field] = f.opt || f.fill || f.def != undefined ? ["o", type] : type
+        // (Where every `change` rule names its fields, only those are the page's to change.)
+        if field != m.key && m.rules.change && m.rules.change.some(rule => !rule[0] || rule[0].includes(field))
+          // (A number may be given as `inc(n)`: what to add to it.)
+          changes[field] = ["o", (f.kind == "n" || f.kind == "i") && !f.ref ? ["e", type, ["x", {"$inc": "n"}]] : type]
+      // (`any: [filter…]`, where the model has no field of that name: each a filter of these fields.)
+      let plain = {...filter}
+      if !Object.hasOwn(m.fields, "any")
+        filter.any = ["o", ["a", ["x", plain]]]
+      let options = ["o", ["x", {order: ["o", "s"], limit: ["o", "n"], last: ["o", "n"], after: "j", with: ["o", ["a", "s"]]}]]
+      // (The seventh: 1 a read, which runs as often as it is asked; 2 a write, which is answered once: once.mote.
+      // The sixth is what guards a program's own fn, `requires` and `limit`: a model's door has its rules instead.)
+      fn ask(op, types, names)
+        let reads = ["get", "one", "find", "count", "has", "search", "searchCount"].includes(op)
+        let run = (...args) => modelOp(name, op, args, 1)
+        // A row the page added or changed may be one its writer cannot read (a `read` rule the
+        // row does not pass). The answer then says so (`ctx.unseen`), for a page that showed
+        // the row at once to take it back: no `live` value of that person's would hold it.
+        if (op == "add" || op == "set" || op == "put") && JSON.stringify(m.rules.read ?? none) != "[\"v\",true]"
+          run = async (...args) =>
+            let out = wait modelOp(name, op, args, 1)
+            let seen = false
+            try
+              seen = !!m.rules.read && out != none && wait modelOp(name, "has", [{[m.key]: out[m.key]}], 1)
+            catch
+              seen = false
+            let ctx = context.getStore()
+            if !seen && ctx
+              ctx.unseen = 1
+            return out
+        fns[name + "." + op] = [run, types, names, undefined, undefined, undefined, reads ? 1 : 2]
+      if m.rules.read
+        ask("get", [key], ["key"])
+        ask("one", [["o", ["x", filter]]], ["filter"])
+        ask("find", [["o", ["x", filter]], options], ["filter", "options"])
+        ask("count", [["o", ["x", filter]]], ["filter"])
+        ask("has", [["o", ["x", filter]]], ["filter"])
+      // (Full-text search, where the model has an index: reads like the others.)
+      if m.rules.read && m.fts
+        let snippet = ["o", ["x", {field: ["o", "s"], around: ["o", "n"], mark: ["o", "s"]}]]
+        ask("search", ["s", ["o", ["x", filter]], ["o", ["x", {order: ["o", "s"], limit: ["o", "n"], after: "j", snippet}]]], ["words", "filter", "options"])
+        ask("searchCount", ["s", ["o", ["x", filter]]], ["words", "filter"])
+      // (A model this program only reads has no write to ask for.)
+      if m.ro
+        continue
+      if m.rules.add
+        ask("add", [["x", row]], ["row"])
+        ask("addAll", [["a", ["x", row]]], ["rows"])
+      if m.rules.change
+        ask("set", [key, ["x", changes]], ["key", "changes"])
+        ask("setAll", [["x", filter], ["x", changes]], ["filter", "changes"])
+        ask("take", [["x", filter], ["x", changes], ["o", ["x", {order: ["o", "s"]}]]], ["filter", "changes", "options"])
+      // (`put` is an add or a change, and the page may ask for it where it may do both.)
+      if m.rules.add && m.rules.change
+        ask("put", [["x", row], ["o", ["x", changes]]], ["row", "changes"])
+      if m.rules.remove
+        ask("del", [["e", key, ["x", filter]]], ["what"])
+    return fns

@@ -1,0 +1,290 @@
+// What Slack sends the app, done right: three routes, one for each of the addresses Slack's
+// app settings ask for, each of which
+//
+//   1. checks the signature first (X-Slack-Signature: `v0=` and the HMAC-SHA256, under the
+//      app's signing secret, of `v0:<X-Slack-Request-Timestamp>:<the body as it was sent>`,
+//      compared in constant time), and refuses a timestamp more than five minutes from now;
+//   2. answers within Slack's three seconds: what must be said at once is said in the answer
+//      (the url_verification challenge, a modal's errors, a slash command's first words);
+//   3. hands the rest to a `job fn`: kept across a restart, tried again if it fails. A slash
+//      command's and a button's reply goes to its `response_url`; an event is kept by its id
+//      and done once, though Slack sends it again (it does when the answer is slow).
+//
+//   use "pkg:slack/events.mote"          (it takes slack.mote itself)
+//
+//   POST /slack/events           Event Subscriptions' Request URL
+//   POST /slack/commands         each slash command's Request URL
+//   POST /slack/interactivity    Interactivity & Shortcuts' Request URL (buttons, selects,
+//                                shortcuts, modals submitted)
+//
+// Settings: SLACK_SIGNING_SECRET (Basic Information → App Credentials → Signing Secret), read
+// with `secret`. SLACK_TOLERANCE: seconds (300 unsaid).
+//
+// The hooks, each optional. Those that run in a job are tried again when they fail: make
+// them safe to run twice. Those "in the answer" have Slack's three seconds, all told:
+//
+//   fn slackEvent(e: SlackEventIn): bool              an event (message, app_mention,
+//                                                     reaction_added, app_home_opened, …), once
+//   fn slackCommandNow(c: SlackCommand): string       in the answer: words only the person sees
+//                                                     at once ("" for none); the place to open a
+//                                                     modal with c.trigger
+//   fn slackCommand(c: SlackCommand): SlackReply      in a job: the reply, sent to the command's
+//                                                     response_url (text "" and no blocks: none)
+//   fn slackActionNow(a: SlackAction): bool           in the answer: a button, a select, a
+//                                                     shortcut (open a modal with a.trigger here)
+//   fn slackAction(a: SlackAction): SlackReply        in a job: the reply to its response_url
+//   fn slackCheck(v: SlackSubmission): json           in the answer: a modal submitted, its
+//                                                     errors as {block_id: "why"} ({} for none:
+//                                                     the modal closes)
+//   fn slackSubmitted(v: SlackSubmission): bool       in a job: what the modal asked for, done
+use "./slack.mote"
+
+wants fn slackEvent(e: SlackEventIn): bool = true
+wants fn slackCommandNow(c: SlackCommand): string = ""
+wants fn slackCommand(c: SlackCommand): SlackReply = {text: ""}
+wants fn slackActionNow(a: SlackAction): bool = true
+wants fn slackAction(a: SlackAction): SlackReply = {text: ""}
+wants fn slackCheck(v: SlackSubmission): json = {}
+wants fn slackSubmitted(v: SlackSubmission): bool = true
+
+// An event, as Slack's Events API sent it: the outer envelope's id and team, and the event.
+shape SlackEventIn
+  // Slack's event_id: the same each time it is sent again.
+  id: string
+  // The event's type ("message", "app_mention", …) and subtype ("" for none).
+  type: string
+  subtype: string
+  team: string
+  user: string
+  channel: string
+  text: string
+  ts: string
+  // The ts of the thread it is in, "" for none.
+  thread: string
+  // When it happened, in milliseconds.
+  at: number
+  // The whole event, as Slack wrote it.
+  event: json
+
+// A slash command, typed by `user` in `channel`.
+shape SlackCommand
+  // "/deploy".
+  command: string
+  // What was typed after it.
+  text: string
+  user: string
+  userName: string
+  channel: string
+  channelName: string
+  team: string
+  // Where its replies go: five at most, for half an hour.
+  responseUrl: string
+  // For opening a modal, for three seconds.
+  trigger: string
+
+// A button pressed, a select chosen, a shortcut taken.
+shape SlackAction
+  // "block_actions", "shortcut" (global), "message_action" (on a message).
+  type: string
+  user: string
+  team: string
+  channel: string
+  trigger: string
+  // "" where there is none (a global shortcut, a modal's button).
+  responseUrl: string
+  // The element's action_id and its block's block_id; a shortcut's callback_id.
+  action: string
+  block: string
+  callback: string
+  // What it carries: a button's value, a select's chosen value, a date picker's date.
+  value: string
+  // The ts of the message it was on ("" for none).
+  message: string
+  // The view it was in (a modal, the home tab), as Slack sent it; none for a message's.
+  view: json
+  // The whole payload.
+  payload: json
+
+// A modal submitted.
+shape SlackSubmission
+  callback: string
+  view: string
+  hash: string
+  user: string
+  team: string
+  // The modal's private_metadata, as it was opened with.
+  metadata: string
+  // The fields: {block_id: {action_id: {type, value | selected_option | …}}}; read one with
+  // `slackValue(v.values, block, action)`.
+  values: json
+  payload: json
+
+// A reply to a response_url.
+shape SlackReply
+  text: string
+  blocks: SlackBlock[]?
+  // true: seen by the channel (in_channel); unsaid, only the person sees it (ephemeral).
+  everyone: bool?
+  // true: it takes the place of the message the button was on.
+  replace: bool?
+  // true: the message the button was on goes, and nothing is posted.
+  remove: bool?
+
+shape SlackVerdict
+  ok: bool
+  why: string
+
+// Each event Slack sent, once, by its event_id. Kept a week (Slack sends again for an hour).
+model SlackEvent
+  id: string key
+  type: string
+  data: json
+  state: string = "waiting"
+  at: time = now
+  index at
+
+fn slackTolerance(): number = Number(env("SLACK_TOLERANCE")) || 300
+
+// Whether a request is Slack's: its X-Slack-Signature and X-Slack-Request-Timestamp, the body
+// as it was sent, the signing secret, now (milliseconds) and how far from now the timestamp
+// may be (seconds). `why` says what was wrong.
+fn slackVerify(signature: string, timestamp: string, body: string, key: string, at: number, tolerance: number): SlackVerdict
+  if timestamp == "" || !re.test(timestamp, r"^\d+$") return {ok: false, why: "the request has no X-Slack-Request-Timestamp"}
+  if !signature.startsWith("v0=") return {ok: false, why: "the request has no v0 signature"}
+  if Math.abs(at / 1000 - Number(timestamp)) > tolerance return {ok: false, why: "the timestamp is too old (or from the future): a replay is refused"}
+  let good = slackSigned(signature, timestamp, body, key) else err => false
+  return good ? {ok: true, why: ""} : {ok: false, why: "the signature is not this body's under the signing secret"}
+
+// The signature alone (webhook.check's "slack"): the moment is held to `at` above.
+fn slackSigned(signature: string, timestamp: string, body: string, key: string): bool
+  webhook.check({body, headers: {"x-slack-signature": signature, "x-slack-request-timestamp": timestamp}}, "slack", key, {tolerance: 1000000000000})?
+  return true
+
+// A request's verdict, from its headers.
+fn slackChecked(req: request, body: string): SlackVerdict = slackVerify(req.header("x-slack-signature") ?? "", req.header("x-slack-request-timestamp") ?? "", body, secret("SLACK_SIGNING_SECRET"), now(), slackTolerance())
+
+// One field's value in a modal's values, whatever its element: a text, a select's choice, a
+// date, a time, a person, a channel. "" when it is not there.
+fn slackValue(values: json, block: string, action: string): string
+  if values == none return ""
+  let b: json = values[block]
+  if b == none return ""
+  let v: json = b[action]
+  if v == none return ""
+  for k in ["value", "selected_date", "selected_time", "selected_user", "selected_conversation", "selected_channel", "selected_date_time"]
+    if v[k] != none return `${v[k]}`
+  if v.selected_option != none return slackText(v.selected_option.value)
+  return ""
+
+// The values of a multi-select or checkboxes.
+fn slackValues(values: json, block: string, action: string): string[]
+  if values == none return []
+  let b: json = values[block]
+  if b == none return []
+  let v: json = b[action]
+  if v == none return []
+  for k in ["selected_users", "selected_conversations", "selected_channels"]
+    if v[k] != none return (v[k] ?? []).map(x => `${x}`)
+  let picked: json[] = v.selected_options ?? []
+  return picked.map(o => slackText(o.value))
+
+// A reply to a slash command's or a button's response_url (no token: the address is its own).
+fn slackRespond(responseUrl: string, r: SlackReply): bool
+  if responseUrl == "" fail("There is no response_url to reply to.", {kind: "invalid", data: {method: "response_url", error: "", needed: "", status: 0}})?
+  let body = slackClean({text: r.text, blocks: r.blocks, response_type: r.everyone == true ? "in_channel" : "ephemeral", replace_original: r.replace, delete_original: r.remove})
+  let a = net.send("POST", responseUrl, {body, timeout: 15000}) else err => fail("Slack did not answer (response_url).", {kind: "offline", data: {method: "response_url", error: "", needed: "", status: 0}})?
+  if !a.ok
+    fail(`Slack refused the reply: ${a.status} ${a.text.slice(0, 200)}`, {kind: a.status == 404 ? "missing" : a.status >= 500 ? "slack" : "invalid", data: {method: "response_url", error: a.text.slice(0, 200), needed: "", status: a.status}})?
+  return true
+
+fn slackSays(r: SlackReply): bool = r.text != "" || (r.blocks ?? []).length > 0 || r.remove == true
+
+fn slackEventOf(id: string, env: json): SlackEventIn
+  let e = env.event ?? {}
+  let item = e.item ?? {}
+  return {id, type: slackText(e.type), subtype: slackText(e.subtype), team: slackText(env.team_id), user: slackText(e.user), channel: slackText(e.channel) == "" ? slackText(item.channel) : slackText(e.channel), text: slackText(e.text), ts: slackText(e.ts) == "" ? slackText(item.ts) : slackText(e.ts), thread: slackText(e.thread_ts), at: slackNum(env.event_time) * 1000, event: e}
+
+// ---- The routes
+
+server route POST "/slack/events"(req) requires anyone limit 3000 per minute by ip
+  let body = req.text()?
+  let verdict = slackChecked(req, body)
+  if !verdict.ok
+    log.warn("slack: a request was refused", {route: "events", why: verdict.why})
+    return {status: 401, json: {error: verdict.why}}
+  let j: json = JSON.parse(body) else err => none
+  if j == none return {status: 400, json: {error: "that is not JSON"}}
+  if j.type == "url_verification"
+    return {json: {challenge: slackText(j.challenge)}}
+  if j.type != "event_callback"
+    return {status: 200}
+  let id = slackText(j.event_id)
+  if id == "" return {status: 400, json: {error: "that event has no event_id"}}
+  atomic
+    if SlackEvent.get(id)? == none
+      SlackEvent.add({id, type: slackText(j.event?.type), data: j})?
+      slackDeliver(id)
+  return {status: 200}
+
+job fn slackDeliver(id: string) retries=8
+  let e = SlackEvent.get(id)?
+  if e == none || e.state == "done" return
+  slackEvent(slackEventOf(id, e.data))?
+  SlackEvent.set(id, {state: "done"})?
+
+server route POST "/slack/commands"(req) requires anyone limit 3000 per minute by ip
+  let body = req.text()?
+  let verdict = slackChecked(req, body)
+  if !verdict.ok
+    log.warn("slack: a request was refused", {route: "commands", why: verdict.why})
+    return {status: 401, json: {error: verdict.why}}
+  let f = url.query(body)
+  let c: SlackCommand = {command: slackText(f.command), text: slackText(f.text), user: slackText(f.user_id), userName: slackText(f.user_name), channel: slackText(f.channel_id), channelName: slackText(f.channel_name), team: slackText(f.team_id), responseUrl: slackText(f.response_url), trigger: slackText(f.trigger_id)}
+  let now = slackCommandNow(c) else err => `${err}`
+  slackRunCommand(c)
+  if now == "" return {status: 200}
+  return {json: {response_type: "ephemeral", text: now}}
+
+job fn slackRunCommand(c: SlackCommand) retries=3
+  let r = slackCommand(c)?
+  if slackSays(r) && c.responseUrl != ""
+    slackRespond(c.responseUrl, r)?
+
+server route POST "/slack/interactivity"(req) requires anyone limit 3000 per minute by ip
+  let body = req.text()?
+  let verdict = slackChecked(req, body)
+  if !verdict.ok
+    log.warn("slack: a request was refused", {route: "interactivity", why: verdict.why})
+    return {status: 401, json: {error: verdict.why}}
+  let p: json = JSON.parse(slackText(url.query(body).payload)) else err => none
+  if p == none return {status: 400, json: {error: "that is not an interaction's payload"}}
+  let type = slackText(p.type)
+  if type == "view_submission"
+    let v: SlackSubmission = {callback: slackText(p.view?.callback_id), view: slackText(p.view?.id), hash: slackText(p.view?.hash), user: slackText(p.user?.id), team: slackText(p.team?.id), metadata: slackText(p.view?.private_metadata), values: p.view?.state?.values ?? {}, payload: p}
+    let errors = slackCheck(v) else err => {}
+    if Object.keys(errors ?? {}).length > 0
+      return {json: {response_action: "errors", errors}}
+    slackRunSubmitted(v)
+    return {status: 200}
+  if type == "block_actions" || type == "shortcut" || type == "message_action"
+    let acts: json[] = p.actions ?? []
+    let first = acts.length > 0 ? acts[0] : {}
+    let value = slackText(first.value) != "" ? slackText(first.value) : slackText(first.selected_option?.value) != "" ? slackText(first.selected_option?.value) : slackText(first.selected_date) != "" ? slackText(first.selected_date) : slackText(first.selected_user)
+    let a: SlackAction = {type, user: slackText(p.user?.id), team: slackText(p.team?.id), channel: slackText(p.channel?.id), trigger: slackText(p.trigger_id), responseUrl: slackText(p.response_url), action: slackText(first.action_id), block: slackText(first.block_id), callback: slackText(p.callback_id) == "" ? slackText(p.view?.callback_id) : slackText(p.callback_id), value, message: slackText(p.container?.message_ts) == "" ? slackText(p.message?.ts) : slackText(p.container?.message_ts), view: p.view, payload: p}
+    slackActionNow(a) else err => log.warn("slack: the program's slackActionNow failed", {why: `${err}`})
+    slackRunAction(a)
+    return {status: 200}
+  // (view_closed, and kinds not handled here: answered, and nothing done.)
+  return {status: 200}
+
+job fn slackRunAction(a: SlackAction) retries=3
+  let r = slackAction(a)?
+  if slackSays(r) && a.responseUrl != ""
+    slackRespond(a.responseUrl, r)?
+
+job fn slackRunSubmitted(v: SlackSubmission) retries=3
+  slackSubmitted(v)?
+
+// What is kept of events goes after a week.
+server every 86400000
+  SlackEvent.del({at: before(now() - 7 * 86400000)})?

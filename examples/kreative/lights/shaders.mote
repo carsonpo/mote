@@ -1,0 +1,523 @@
+// The develop pipeline on the GPU. A photo is a texture; its settings are
+// uniforms; nothing here touches the stored pixels. The passes:
+//   geo    the source turned, flipped, undistorted and transformed: "the frame"
+//   d1…b2  two blurred copies of the frame in linear light (0.4% and 2% of its width)
+//   base   the frame with the healing spots applied
+//   br0…3  brush masks, drawn from their dabs
+//   final  crop and straighten, noise reduction and sharpening, local masks,
+//          white balance, exposure, dehaze, tone, curves, colour mixer,
+//          vibrance, grading, vignettes, grain: to the screen or to a target.
+// Thumbnails and exports are made by the same passes on a pen that is not on
+// the page (`develop`, at the end), and read back with `gl.image`.
+
+state quadFull: number[] = [-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1]
+state quadUnit: number[] = [0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1]
+
+fn vsFull(): string = "in vec2 p; out vec2 at; void main(){ at = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }"
+
+fn glslCommon(): string = `
+const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+vec3 toLin(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
+vec3 toGam(vec3 c){ c = clamp(c, 0.0, 1.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
+vec3 bil(sampler2D t, vec2 uv, vec2 sz){
+  vec2 p = uv * sz - 0.5; vec2 f = fract(p); ivec2 i = ivec2(floor(p)); ivec2 m = ivec2(sz) - 1;
+  vec3 a = texelFetch(t, clamp(i, ivec2(0), m), 0).rgb;
+  vec3 b = texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), m), 0).rgb;
+  vec3 c = texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), m), 0).rgb;
+  vec3 d = texelFetch(t, clamp(i + ivec2(1, 1), ivec2(0), m), 0).rgb;
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+`
+
+// The frame from the source: every geometric correction, backwards (for a
+// place in the frame, where in the source it comes from).
+fn fsGeo(): string = `
+uniform sampler2D src; uniform vec2 fsize;
+uniform float turns, flipH, flipV, distort, pv, ph, prot, pscale, pox, poy, paspx, paspy, fringe;
+in vec2 at; out vec4 o;
+vec2 toSrc(vec2 f){
+  vec2 asp = vec2(fsize.x / fsize.y, 1.0);
+  vec2 q = (f - 0.5) * 2.0 * asp;
+  q = q / pscale - vec2(pox, poy);
+  float cr = cos(prot), sr = sin(prot);
+  q = vec2(cr * q.x + sr * q.y, -sr * q.x + cr * q.y);
+  q *= vec2(paspx, paspy);
+  q /= max(1.0 + pv * q.y + ph * q.x / asp.x, 0.05);
+  float r2 = dot(q, q) / (asp.x * asp.x + 1.0);
+  q *= (1.0 + distort * r2) / (1.0 + max(distort, 0.0));
+  vec2 s = q / asp * 0.5 + 0.5;
+  if (flipH > 0.5) s.x = 1.0 - s.x;
+  if (flipV > 0.5) s.y = 1.0 - s.y;
+  if (turns > 2.5) s = vec2(1.0 - s.y, s.x); else if (turns > 1.5) s = 1.0 - s; else if (turns > 0.5) s = vec2(s.y, 1.0 - s.x);
+  return s;
+}
+void main(){
+  vec2 s = toSrc(at);
+  if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) { o = vec4(0.0); return; }
+  vec3 c = texture(src, s).rgb;
+  if (fringe != 0.0) {
+    c.r = texture(src, (s - 0.5) * (1.0 + fringe) + 0.5).r;
+    c.b = texture(src, (s - 0.5) * (1.0 - fringe) + 0.5).b;
+  }
+  o = vec4(c, 1.0);
+}
+`
+
+// Sixteen taps under each texel of a smaller target.
+fn fsDown(): string = glslCommon() + `
+uniform sampler2D t; uniform vec2 stp; uniform float lin; in vec2 at; out vec4 o;
+void main(){
+  vec3 s = vec3(0.0);
+  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+    vec3 c = texture(t, at + (vec2(float(i), float(j)) - 1.5) * stp).rgb;
+    if (lin > 0.5) c = toLin(c);
+    s += c;
+  }
+  o = vec4(s / 16.0, 1.0);
+}
+`
+
+// One direction of a Gaussian, sigma two texels.
+fn fsBlur(): string = `
+uniform sampler2D t; uniform vec2 dir; in vec2 at; out vec4 o;
+void main(){
+  vec3 s = texture(t, at).rgb * 0.2042;
+  s += (texture(t, at + dir).rgb + texture(t, at - dir).rgb) * 0.1802;
+  s += (texture(t, at + dir * 2.0).rgb + texture(t, at - dir * 2.0).rgb) * 0.1238;
+  s += (texture(t, at + dir * 3.0).rgb + texture(t, at - dir * 3.0).rgb) * 0.0663;
+  s += (texture(t, at + dir * 4.0).rgb + texture(t, at - dir * 4.0).rgb) * 0.0276;
+  o = vec4(s, 1.0);
+}
+`
+
+// Spots: inside each circle the frame is taken from somewhere else. Cloning
+// copies; healing also moves the copy's broad colour to that of where it lands.
+fn fsBase(): string = glslCommon() + `
+uniform sampler2D geo, b2; uniform vec2 fsize, s2; uniform float sp[84]; uniform float nsp;
+in vec2 at; out vec4 o;
+void main(){
+  vec4 c = texture(geo, at);
+  for (int i = 0; i < 12; i++) {
+    if (float(i) >= nsp) break;
+    vec2 pos = vec2(sp[i * 7], sp[i * 7 + 1]); float r = sp[i * 7 + 2];
+    vec2 from = vec2(sp[i * 7 + 3], sp[i * 7 + 4]);
+    float dist = length((at - pos) * fsize) / max(r * fsize.x, 0.5);
+    if (dist < 1.0) {
+      float heal = step(1.5, sp[i * 7 + 6]); float fe = sp[i * 7 + 6] - heal * 2.0;
+      float a = sp[i * 7 + 5] * (1.0 - smoothstep(1.0 - fe, 1.0001, dist));
+      vec2 off = from - pos;
+      vec3 s = texture(geo, at + off).rgb;
+      if (heal > 0.5) s = toGam(max(toLin(s) + bil(b2, at, s2) - bil(b2, at + off, s2), 0.0));
+      c.rgb = mix(c.rgb, s, a);
+    }
+  }
+  o = c;
+}
+`
+
+fn vsDab(): string = "in vec2 q; in vec4 dab; uniform vec2 fsize; out vec2 lp; out float fl; void main(){ lp = q; fl = dab.w; vec2 c = dab.xy + q * dab.z * vec2(1.0, fsize.x / fsize.y); gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0); }"
+
+fn fsDab(): string = "uniform float feather; in vec2 lp; in float fl; out vec4 o; void main(){ float d = length(lp); float a = abs(fl) * (1.0 - smoothstep(1.0 - feather, 1.0001, d)); o = fl > 0.0 ? vec4(a) : vec4(0.0, 0.0, 0.0, a); }"
+
+fn vsFinal(): string = "in vec2 p; uniform vec4 rect; uniform float ysign; out vec2 q; void main(){ q = p; vec2 c = rect.xy + p * rect.zw; gl_Position = vec4(c.x * 2.0 - 1.0, (1.0 - c.y * 2.0) * ysign, 0.0, 1.0); }"
+
+fn fsFinal(): string = glslCommon() + `
+uniform sampler2D base, b1, b2, lut, br0, br1, br2, br3;
+uniform vec2 fsize, vc, ve, cc, cs, s1, s2, brs, lim;
+uniform float angle, clipw, showMask, nmask;
+uniform float bw, temp, tint, exposure, contrast, highlights, shadows, whites, blacks, textr, clarity, dehaze, vibrance, saturation;
+uniform float hue[8], sat[8], lum[8], gray[8];
+uniform float grade[14];
+uniform float sharp, sharpR, sharpD, sharpM, nr, nrColor;
+uniform float lvig, lmid, vig, vigMid, vigRound, vigFeather, grain, grainSize, grainRough;
+uniform float mk[48], ma[60];
+in vec2 q; out vec4 o;
+const vec2 OFF[8] = vec2[8](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0), vec2(0.7071, 0.7071), vec2(-0.7071, 0.7071), vec2(0.7071, -0.7071), vec2(-0.7071, -0.7071));
+const float HC[9] = float[9](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0, 360.0);
+float band(float h, float v[8]){
+  float hd = h * 360.0;
+  for (int i = 0; i < 8; i++) {
+    if (hd < HC[i + 1]) { float t = (hd - HC[i]) / (HC[i + 1] - HC[i]); t = t * t * (3.0 - 2.0 * t); return mix(v[i], v[(i + 1) % 8], t); }
+  }
+  return v[0];
+}
+vec3 rgb2hsl(vec3 c){
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)); float l = (mx + mn) * 0.5, d = mx - mn, h = 0.0, s = 0.0;
+  if (d > 1e-5) {
+    s = d / (1.0 - abs(2.0 * l - 1.0) + 1e-5);
+    if (mx == c.r) h = mod((c.g - c.b) / d, 6.0); else if (mx == c.g) h = (c.b - c.r) / d + 2.0; else h = (c.r - c.g) / d + 4.0;
+    h /= 6.0;
+  }
+  return vec3(h, min(s, 1.0), l);
+}
+vec3 hsl2rgb(vec3 h){
+  vec3 k = mod(vec3(0.0, 8.0, 4.0) + h.x * 12.0, 12.0); float a = h.y * min(h.z, 1.0 - h.z);
+  return h.z - a * max(min(min(k - 3.0, 9.0 - k), 1.0), -1.0);
+}
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y); }
+float lk(float x, int ch){ float p = clamp(x, 0.0, 1.0) * 63.0; int i = min(int(p), 62); return mix(texelFetch(lut, ivec2(i, 0), 0)[ch], texelFetch(lut, ivec2(i + 1, 0), 0)[ch], p - float(i)); }
+vec3 tintOf(float h){ vec3 c = hsl2rgb(vec3(h / 360.0, 1.0, 0.5)); return c - dot(c, LW); }
+void main(){
+  if (q.x < lim.x || q.x > lim.y) discard;
+  float ca = cos(angle), sa = sin(angle);
+  vec2 d = (q - 0.5) * ve;
+  vec2 P = vc + vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y) / fsize;
+  if (P.x < 0.0 || P.y < 0.0 || P.x > 1.0 || P.y > 1.0) { o = vec4(0.075, 0.075, 0.075, 1.0); return; }
+  vec3 g = bil(base, P, fsize);
+  // Noise reduction (a small bilateral filter, lightness and colour apart), then sharpening.
+  float l0 = dot(g, LW); vec3 ch = g - l0; float l = l0;
+  if (nr > 0.0 || nrColor > 0.0) {
+    float sl = 0.008 + nr * 0.0009, sc = 0.02 + nrColor * 0.002;
+    float wl = 1.0, wc = 1.0, al = l0; vec3 ac = ch;
+    float rad = 1.0 + floor(max(nr, nrColor) / 50.0);
+    for (int i = 0; i < 8; i++) {
+      vec3 t = bil(base, P + OFF[i] * rad / fsize, fsize);
+      float tl = dot(t, LW), dl = tl - l0;
+      float a = exp(-dl * dl / (2.0 * sl * sl)), b = exp(-dl * dl / (2.0 * sc * sc));
+      al += a * tl; wl += a; ac += b * (t - tl); wc += b;
+    }
+    l = mix(l0, al / wl, min(1.0, nr / 40.0));
+    ch = mix(ch, ac / wc, min(1.0, nrColor / 40.0));
+  }
+  if (sharp > 0.0) {
+    float bl = l0 * 0.2, e = 0.0;
+    for (int i = 0; i < 8; i++) {
+      float tl = dot(bil(base, P + OFF[i] * sharpR / fsize, fsize), LW);
+      bl += tl * 0.1; e = max(e, abs(tl - l0));
+    }
+    float dd = l0 - bl;
+    dd *= smoothstep(0.0, (1.0 - sharpD / 100.0) * 0.03 + 1e-4, abs(dd));
+    float mg = sharpM > 0.0 ? smoothstep(sharpM * 0.0008, sharpM * 0.003 + 1e-4, e) : 1.0;
+    l += dd * sharp / 100.0 * 2.5 * mg;
+  }
+  g = clamp(ch + l, 0.0, 1.0);
+  // Local adjustments add to the sliders where their masks are.
+  float ex = exposure, co = contrast, hi = highlights, sh = shadows, tp = temp, tn = tint, sa2 = saturation, cl = clarity, dh = dehaze, tx = textr;
+  float mshow = 0.0;
+  for (int i = 0; i < 6; i++) {
+    if (float(i) >= nmask) break;
+    float kind = mk[i * 8]; float k = abs(kind);
+    vec2 a = vec2(mk[i * 8 + 1], mk[i * 8 + 2]), b = vec2(mk[i * 8 + 3], mk[i * 8 + 4]); float fe = mk[i * 8 + 5];
+    float m = 0.0;
+    if (k < 1.5) { vec2 ab = (b - a) * fsize; float t = dot((P - a) * fsize, ab) / max(dot(ab, ab), 1e-6); m = 1.0 - smoothstep(0.0, 1.0, t); }
+    else if (k < 2.5) { float r = length((P - a) * fsize / max(b * fsize.x, vec2(1e-4))); m = 1.0 - smoothstep(1.0 - fe, 1.0001, r); }
+    else { int bi = int(a.x + 0.5); m = (bi == 0 ? bil(br0, P, brs) : bi == 1 ? bil(br1, P, brs) : bi == 2 ? bil(br2, P, brs) : bil(br3, P, brs)).r; }
+    if (kind < 0.0) m = 1.0 - m;
+    // Only where the picture's own lightness is inside the mask's range.
+    float lo = mk[i * 8 + 6], hi2 = mk[i * 8 + 7];
+    if (hi2 - lo < 0.999) m *= smoothstep(lo - 0.08, lo + 0.0001, l0) * (1.0 - smoothstep(hi2, hi2 + 0.08, l0));
+    ex += m * ma[i * 10]; co += m * ma[i * 10 + 1]; hi += m * ma[i * 10 + 2]; sh += m * ma[i * 10 + 3]; tp += m * ma[i * 10 + 4];
+    tn += m * ma[i * 10 + 5]; sa2 += m * ma[i * 10 + 6]; cl += m * ma[i * 10 + 7]; dh += m * ma[i * 10 + 8]; tx += m * ma[i * 10 + 9];
+    if (float(i) == showMask) mshow = m;
+  }
+  vec3 c = toLin(g);
+  vec3 B1 = bil(b1, P, s1), B2 = bil(b2, P, s2);
+  // Lens vignetting, about the middle of the frame.
+  float fa = fsize.x / fsize.y;
+  float rr = length((P - 0.5) * 2.0 * vec2(fa, 1.0)) / length(vec2(fa, 1.0));
+  float lg = exp2(lvig / 100.0 * 1.5 * smoothstep(lmid / 100.0 * 0.8, 1.2, rr));
+  // White balance and exposure, in linear light.
+  float T = tp / 100.0, N = tn / 100.0;
+  vec3 wb = vec3(exp2(0.5 * T + 0.15 * N), exp2(-0.25 * N), exp2(-0.5 * T + 0.15 * N));
+  wb *= exp2(ex) * lg / dot(wb, LW);
+  c *= wb; B1 *= wb; B2 *= wb;
+  // Dehaze: the haze is judged from how light the darkest channel is nearby.
+  if (dh != 0.0) {
+    float a = dh / 100.0;
+    if (a > 0.0) {
+      float tr = max(1.0 - 0.75 * a * min(min(B2.r, min(B2.g, B2.b)) / 0.95, 1.0), 0.3);
+      c = max((c - 0.95) / tr + 0.95, 0.0); B1 = max((B1 - 0.95) / tr + 0.95, 0.0); B2 = max((B2 - 0.95) / tr + 0.95, 0.0);
+    } else { c = mix(c, vec3(0.95), -a * 0.6); B1 = mix(B1, vec3(0.95), -a * 0.6); B2 = mix(B2, vec3(0.95), -a * 0.6); }
+  }
+  // Tone, on lightness, in a perceptual scale; colour follows in proportion.
+  float L = max(dot(c, LW), 1e-6);
+  float t = pow(L, 1.0 / 2.2), t1 = pow(max(dot(B1, LW), 1e-6), 1.0 / 2.2), t2 = pow(max(dot(B2, LW), 1e-6), 1.0 / 2.2);
+  float m = clamp(mix(t, t2, 0.6), 0.0, 1.0);
+  float x = t + tx / 100.0 * 0.9 * (t - t1) + cl / 100.0 * 0.7 * (t - t2) * (1.0 - pow(abs(2.0 * clamp(t, 0.0, 1.0) - 1.0), 3.0));
+  x *= 1.0 + hi / 100.0 * 0.22 * smoothstep(0.25, 0.85, m);
+  x += sh / 100.0 * 0.2 * 6.75 * m * (1.0 - m) * (1.0 - m);
+  float xc = clamp(x, 0.0, 1.0);
+  x *= 1.0 + whites / 100.0 * 0.25 * xc * xc;
+  x += blacks / 100.0 * 0.15 * (1.0 - xc) * (1.0 - xc) * (1.0 - xc);
+  xc = clamp(x, 0.0, 1.0);
+  if (co > 0.0) x = mix(x, xc < 0.5 ? 2.0 * xc * xc : 1.0 - 2.0 * (1.0 - xc) * (1.0 - xc), min(co / 100.0, 1.0) * 0.8);
+  else x = mix(x, 0.46, min(-co / 100.0, 1.0) * 0.6);
+  x = max(x, 0.0);
+  c *= pow(x, 2.2) / L;
+  vec3 v = toGam(c);
+  // The tone curve, per channel.
+  v = vec3(lk(v.r, 0), lk(v.g, 1), lk(v.b, 2));
+  // The colour mixer: hue, saturation and lightness by band of hue. In black and white the bands set the grey.
+  vec3 h = rgb2hsl(v);
+  if (bw > 0.5) {
+    float gy = dot(v, LW) * (1.0 + band(h.x, gray) / 100.0 * 0.8 * h.y);
+    v = vec3(clamp(gy, 0.0, 1.0));
+  } else {
+    float hs = band(h.x, hue), ss = band(h.x, sat), ls = band(h.x, lum);
+    if (hs != 0.0 || ss != 0.0 || ls != 0.0) {
+      h.x = fract(h.x + hs / 100.0 * 30.0 / 360.0);
+      h.y = clamp(h.y * (1.0 + ss / 100.0), 0.0, 1.0);
+      h.z = clamp(h.z * (1.0 + ls / 100.0 * 0.5 * h.y), 0.0, 1.0);
+      v = hsl2rgb(h);
+    }
+    float gy = dot(v, LW);
+    float sv = max(v.r, max(v.g, v.b)) - min(v.r, min(v.g, v.b));
+    v = gy + (v - gy) * (1.0 + vibrance / 100.0 * (1.0 - sv) * (vibrance > 0.0 ? 1.2 : 1.0));
+    v = gy + (v - gy) * max(1.0 + sa2 / 100.0, 0.0);
+  }
+  // Colour grading: a tint each for the shadows, the midtones and the highlights, and one over all.
+  float gl = clamp(dot(v, LW), 0.0, 1.0);
+  float gb = grade[13] / 100.0 * 0.25, bl2 = grade[12] / 100.0;
+  float ws = 1.0 - smoothstep(0.0, 0.3 + 0.5 * bl2 + gb, gl);
+  float wh = smoothstep(0.7 - 0.5 * bl2 + gb, 1.0, gl);
+  float wm = max(0.0, 1.0 - ws - wh);
+  v += tintOf(grade[0]) * grade[1] / 100.0 * 0.5 * ws + grade[2] / 100.0 * 0.25 * ws;
+  v += tintOf(grade[3]) * grade[4] / 100.0 * 0.5 * wm + grade[5] / 100.0 * 0.25 * wm;
+  v += tintOf(grade[6]) * grade[7] / 100.0 * 0.5 * wh + grade[8] / 100.0 * 0.25 * wh;
+  v += tintOf(grade[9]) * grade[10] / 100.0 * 0.5 + grade[11] / 100.0 * 0.25;
+  // After the crop: a vignette and grain, in the crop's own space.
+  vec2 dk = (P - cc) * fsize;
+  vec2 kq = vec2(ca * dk.x + sa * dk.y, -sa * dk.x + ca * dk.y) / (cs * fsize);
+  if (vig != 0.0) {
+    vec2 kk = abs(kq) * 2.0; float n = 2.0 + (1.0 - vigRound / 100.0) * 2.0;
+    float rv = pow(pow(kk.x, n) + pow(kk.y, n), 1.0 / n);
+    float md = vigMid / 100.0, fe = vigFeather / 100.0;
+    float w = smoothstep(md - fe * 0.5, md + fe * 0.5 + 0.3, rv);
+    if (vig < 0.0) v *= 1.0 + vig / 100.0 * w; else v = mix(v, vec3(1.0), vig / 100.0 * w * 0.8);
+  }
+  if (grain > 0.0) {
+    vec2 gp = (kq + 0.5) * cs * fsize / max(cs.x * fsize.x, cs.y * fsize.y) * (1600.0 / (0.6 + grainSize / 25.0));
+    float n = mix(vnoise(gp), hash(floor(gp * 2.0)), grainRough / 100.0 * 0.7);
+    float gy = clamp(dot(v, LW), 0.0, 1.0);
+    v += (n - 0.5) * grain / 100.0 * 0.4 * (1.0 - 0.5 * abs(2.0 * gy - 1.0));
+  }
+  v = clamp(v, 0.0, 1.0);
+  if (clipw > 0.5) {
+    if (max(v.r, max(v.g, v.b)) >= 0.999) v = vec3(1.0, 0.0, 0.0);
+    else if (max(v.r, max(v.g, v.b)) <= 0.004) v = vec3(0.0, 0.2, 1.0);
+  }
+  v = mix(v, vec3(1.0, 0.12, 0.08), mshow * 0.5);
+  o = vec4(v, 1.0);
+}
+`
+
+// ---- what the shaders are told
+
+// The frame's size: the source's, on its side after a quarter turn.
+fn frameSize(w: number, h: number, d: Dev): number[] = d.turns % 2 == 1 ? [h, w] : [w, h]
+
+fn geoUni(d: Dev): json = {turns: d.turns, flipH: d.flipH, flipV: d.flipV, distort: d.distort / 100 * 0.35, pv: d.pv / 100 * 0.5, ph: d.ph / 100 * 0.5, prot: d.prot * Math.PI / 180, pscale: d.pscale / 100, pox: d.pox / 100, poy: d.poy / 100, paspx: Math.exp(-d.pasp / 100 * 0.4), paspy: Math.exp(d.pasp / 100 * 0.4), fringe: d.fringe / 100 * 0.004}
+
+fn geoPlain(d: Dev): bool = d.distort == 0 && d.pv == 0 && d.ph == 0 && d.prot == 0 && d.pscale == 100 && d.pox == 0 && d.poy == 0 && d.pasp == 0 && d.fringe == 0
+
+fn spotList(d: Dev): number[]
+  let o: number[] = []
+  for s in d.spots.slice(0, 12)
+    o.push(s.x, s.y, s.r, s.sx, s.sy, s.opacity, s.feather * 0.99 + (s.heal > 0 ? 2 : 0))
+  while o.length < 84
+    o.push(0)
+  return o
+
+// Masks as two lists: where each is, and what it adds. Brushes are numbered as they come.
+fn maskGeo(d: Dev): number[]
+  let o: number[] = []
+  let b = 0
+  for m in d.masks.slice(0, 6)
+    let sign = m.invert > 0 ? -1 : 1
+    if m.kind == "linear"
+      o.push(sign, m.x0, m.y0, m.x1, m.y1, m.feather, m.lumLo, m.lumHi)
+    else if m.kind == "radial"
+      o.push(2 * sign, m.x0, m.y0, m.x1, m.y1, m.feather, m.lumLo, m.lumHi)
+    else
+      o.push(3 * sign, Math.min(b, 3), 0, 0, 0, m.feather, m.lumLo, m.lumHi)
+      b += 1
+  while o.length < 48
+    o.push(0)
+  return o
+
+fn maskAdj(d: Dev): number[]
+  let o: number[] = []
+  for m in d.masks.slice(0, 6)
+    o.push(m.exposure, m.contrast, m.highlights, m.shadows, m.temp, m.tint, m.saturation, m.clarity, m.dehaze, m.texture)
+  while o.length < 60
+    o.push(0)
+  return o
+
+fn gradeList(d: Dev): number[] = [d.gsh, d.gss, d.gsl, d.gmh, d.gms, d.gml, d.ghh, d.ghs, d.ghl, d.ggh, d.ggs, d.ggl, d.gblend, d.gbal]
+
+// The middle of the crop and its size, in parts of the frame.
+fn cropMid(d: Dev): number[] = [(d.cl + d.cr) / 2, (d.ct + d.cb) / 2]
+fn cropSpan(d: Dev): number[] = [d.cr - d.cl, d.cb - d.ct]
+
+// What is on show: the crop, or (while cropping) the whole frame, turned
+// upright. [middle x, middle y, width, height]: the middle in parts of the
+// frame, the size in the frame's pixels.
+fn viewOf(d: Dev, fw: number, fh: number, whole: bool): number[]
+  if whole
+    let a = d.angle * Math.PI / 180
+    let c = Math.abs(Math.cos(a))
+    let s = Math.abs(Math.sin(a))
+    return [0.5, 0.5, fw * c + fh * s, fw * s + fh * c]
+  return [(d.cl + d.cr) / 2, (d.ct + d.cb) / 2, (d.cr - d.cl) * fw, (d.cb - d.ct) * fh]
+
+fn finalUni(d: Dev, fw: number, fh: number): json = {fsize: [fw, fh], cc: cropMid(d), cs: cropSpan(d), angle: -d.angle * Math.PI / 180, bw: d.bw, temp: d.temp, tint: d.tint, exposure: d.exposure, contrast: d.contrast, highlights: d.highlights, shadows: d.shadows, whites: d.whites, blacks: d.blacks, textr: d.texture, clarity: d.clarity, dehaze: d.dehaze, vibrance: d.vibrance, saturation: d.saturation, hue: d.hue, sat: d.sat, lum: d.lum, gray: d.gray, grade: gradeList(d), sharp: d.sharp, sharpR: d.sharpR, sharpD: d.sharpD, sharpM: d.sharpM, nr: d.nr, nrColor: d.nrColor, lvig: d.lvig, lmid: d.lmid, vig: d.vig, vigMid: d.vigMid, vigRound: d.vigRound, vigFeather: d.vigFeather, grain: d.grain, grainSize: d.grainSize, grainRough: d.grainRough, mk: maskGeo(d), ma: maskAdj(d), nmask: Math.min(6, d.masks.length)}
+
+// Only the geometry of a set of settings: the "before" of a before and after.
+fn devPlain(d: Dev): Dev = {...devNew(), cl: d.cl, ct: d.ct, cr: d.cr, cb: d.cb, angle: d.angle, ratio: d.ratio, turns: d.turns, flipH: d.flipH, flipV: d.flipV, distort: d.distort, pv: d.pv, ph: d.ph, prot: d.prot, pscale: d.pscale, pox: d.pox, poy: d.poy, pasp: d.pasp}
+
+fn smallSize(fw: number, fh: number, edge: number): number[]
+  let k = edge / Math.max(fw, fh)
+  return [Math.max(4, Math.round(fw * k)), Math.max(4, Math.round(fh * k))]
+
+// Everything before the last pass, into targets named with `pre`.
+fn glPrep(g: pen, pic: image, d: Dev, pre: string)
+  let f = frameSize(pic.width, pic.height, d)
+  let fw = f[0]
+  let fh = f[1]
+  let s1 = smallSize(fw, fh, 512)
+  let s2 = smallSize(fw, fh, 128)
+  gl.target(g, pre + "geo", fw, fh, {})
+  gl.draw(g, {target: pre + "geo", vs: vsFull(), fs: fsGeo(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {src: {texture: {width: pic.width, height: pic.height, data: pic.data, smooth: true}}, fsize: [fw, fh], ...geoUni(d)}, count: 6})
+  gl.target(g, pre + "d1", s1[0], s1[1], {float: true})
+  gl.target(g, pre + "b1h", s1[0], s1[1], {float: true})
+  gl.target(g, pre + "b1", s1[0], s1[1], {float: true})
+  gl.target(g, pre + "d2", s2[0], s2[1], {float: true})
+  gl.target(g, pre + "b2h", s2[0], s2[1], {float: true})
+  gl.target(g, pre + "b2", s2[0], s2[1], {float: true})
+  gl.draw(g, {target: pre + "d1", vs: vsFull(), fs: fsDown(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {t: {target: pre + "geo"}, stp: [0.25 / s1[0], 0.25 / s1[1]], lin: 1}, count: 6})
+  gl.draw(g, {target: pre + "b1h", vs: vsFull(), fs: fsBlur(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {t: {target: pre + "d1"}, dir: [1 / s1[0], 0]}, count: 6})
+  gl.draw(g, {target: pre + "b1", vs: vsFull(), fs: fsBlur(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {t: {target: pre + "b1h"}, dir: [0, 1 / s1[1]]}, count: 6})
+  gl.draw(g, {target: pre + "d2", vs: vsFull(), fs: fsDown(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {t: {target: pre + "b1"}, stp: [0.25 / s2[0], 0.25 / s2[1]], lin: 0}, count: 6})
+  gl.draw(g, {target: pre + "b2h", vs: vsFull(), fs: fsBlur(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {t: {target: pre + "d2"}, dir: [1 / s2[0], 0]}, count: 6})
+  gl.draw(g, {target: pre + "b2", vs: vsFull(), fs: fsBlur(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {t: {target: pre + "b2h"}, dir: [0, 1 / s2[1]]}, count: 6})
+  if d.spots.length > 0
+    gl.target(g, pre + "base", fw, fh, {})
+    gl.draw(g, {target: pre + "base", vs: vsFull(), fs: fsBase(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {geo: {target: pre + "geo"}, b2: {target: pre + "b2"}, fsize: [fw, fh], s2, sp: spotList(d), nsp: Math.min(12, d.spots.length)}, count: 6})
+  let brushes = d.masks.slice(0, 6).filter(m => m.kind == "brush")
+  if brushes.length > 0
+    let bs = smallSize(fw, fh, Math.min(1024, Math.max(fw, fh)))
+    let i = 0
+    for m in brushes.slice(0, 4)
+      gl.target(g, `${pre}br${i}`, bs[0], bs[1], {})
+      gl.clear(g, "#00000000", {target: `${pre}br${i}`})
+      if m.dabs.length >= 4
+        gl.draw(g, {target: `${pre}br${i}`, vs: vsDab(), fs: fsDab(), attributes: {q: {data: quadFull, size: 2}, dab: {data: m.dabs, size: 4, instanced: true}}, uniforms: {fsize: [fw, fh], feather: m.feather}, count: 6, instances: Math.floor(m.dabs.length / 4), blend: true})
+      i += 1
+
+shape Look
+  x: number
+  y: number
+  w: number
+  h: number
+  target: string
+  from: number
+  to: number
+  whole: bool
+  clip: bool
+  show: number
+
+// The last pass. `v` says where on the canvas (in parts of it), and how.
+fn glFinal(g: pen, pic: image, d: Dev, lut: number[], pre: string, v: Look)
+  let f = frameSize(pic.width, pic.height, d)
+  let fw = f[0]
+  let fh = f[1]
+  let s1 = smallSize(fw, fh, 512)
+  let s2 = smallSize(fw, fh, 128)
+  let bs = smallSize(fw, fh, Math.min(1024, Math.max(fw, fh)))
+  let vw = viewOf(d, fw, fh, v.whole)
+  let u: json = {...finalUni(d, fw, fh), base: {target: pre + (d.spots.length > 0 ? "base" : "geo")}, b1: {target: pre + "b1"}, b2: {target: pre + "b2"}, lut: {width: 64, height: 1, data: lut, float: true}, br0: {target: pre + "br0"}, br1: {target: pre + "br1"}, br2: {target: pre + "br2"}, br3: {target: pre + "br3"}, s1, s2, brs: bs, vc: [vw[0], vw[1]], ve: [vw[2], vw[3]], rect: [v.x, v.y, v.w, v.h], ysign: 1, lim: [v.from, v.to], clipw: v.clip ? 1 : 0, showMask: v.show}
+  if v.target == ""
+    gl.draw(g, {vs: vsFinal(), fs: fsFinal(), attributes: {p: {data: quadUnit, size: 2}}, uniforms: u, count: 6})
+  else
+    gl.draw(g, {target: v.target, vs: vsFinal(), fs: fsFinal(), attributes: {p: {data: quadUnit, size: 2}}, uniforms: u, count: 6})
+
+// ---- the histogram, also on the GPU: every pixel of a small developed copy
+// is a point drawn at its value's place in a row of 256 counters.
+fn vsCount(): string = "uniform sampler2D t; uniform vec2 sz; uniform float ch; void main(){ int w = int(sz.x); ivec2 ij = ivec2(gl_VertexID % w, gl_VertexID / w); vec3 c = texelFetch(t, ij, 0).rgb; float v = ch < 0.5 ? c.r : ch < 1.5 ? c.g : ch < 2.5 ? c.b : dot(c, vec3(0.2126, 0.7152, 0.0722)); gl_Position = vec4((floor(v * 255.0 + 0.5) + 0.5) / 256.0 * 2.0 - 1.0, 0.0, 0.0, 1.0); gl_PointSize = 1.0; }"
+
+fn fsCount(): string = "uniform float ch; out vec4 o; void main(){ o = ch < 0.5 ? vec4(1.0, 0.0, 0.0, 0.0) : ch < 1.5 ? vec4(0.0, 1.0, 0.0, 0.0) : ch < 2.5 ? vec4(0.0, 0.0, 1.0, 0.0) : vec4(1.0, 0.0, 0.0, 0.0); }"
+
+fn fsPeak(): string = "uniform sampler2D hh, hl; out vec4 o; void main(){ float m = 1.0; for (int i = 3; i < 253; i++) { vec3 c = texelFetch(hh, ivec2(i, 0), 0).rgb; m = max(m, max(c.r, max(c.g, max(c.b, texelFetch(hl, ivec2(i, 0), 0).r)))); } o = vec4(m, 0.0, 0.0, 1.0); }"
+
+fn fsHist(): string = `
+uniform sampler2D hh, hl, pk; uniform float total; in vec2 at; out vec4 o;
+void main(){
+  int b = clamp(int(at.x * 256.0), 0, 255);
+  float mx = texelFetch(pk, ivec2(0, 0), 0).r * 1.05;
+  vec3 c = texelFetch(hh, ivec2(b, 0), 0).rgb / mx; float l = texelFetch(hl, ivec2(b, 0), 0).r / mx;
+  float y = at.y;
+  vec3 on = vec3(step(y, c.r), step(y, c.g), step(y, c.b));
+  float n = on.r + on.g + on.b;
+  vec3 col = vec3(0.105);
+  if (y < l) col = vec3(0.3);
+  if (n > 2.5) col = vec3(0.78); else if (n > 0.5) col = on * 0.82 + 0.08;
+  // The clipping lights: lit when the darkest or the lightest counter is not empty.
+  vec3 lo = texelFetch(hh, ivec2(0, 0), 0).rgb / total, hi = texelFetch(hh, ivec2(255, 0), 0).rgb / total;
+  vec2 tl = vec2(at.x, 1.0 - at.y) * vec2(250.0, 110.0);
+  if (tl.x < 13.0 && tl.y < 13.0 && tl.x + tl.y < 13.0) { vec3 s = step(vec3(0.0005), lo); col = dot(s, vec3(1.0)) > 0.5 ? (dot(s, vec3(1.0)) > 2.5 ? vec3(1.0) : s) : vec3(0.22); }
+  vec2 tr = vec2(250.0 - tl.x, tl.y);
+  if (tr.x < 13.0 && tr.y < 13.0 && tr.x + tr.y < 13.0) { vec3 s = step(vec3(0.0005), hi); col = dot(s, vec3(1.0)) > 0.5 ? (dot(s, vec3(1.0)) > 2.5 ? vec3(1.0) : s) : vec3(0.22); }
+  o = vec4(col, 1.0);
+}
+`
+
+// Draws the histogram of `pic` as developed by `d` over the whole canvas.
+fn glHistogram(g: pen, pic: image, d: Dev, lut: number[])
+  glPrep(g, pic, d, "h")
+  let f = frameSize(pic.width, pic.height, d)
+  let sp = cropSpan(d)
+  let k = Math.min(1, 200 / Math.max(1, Math.max(sp[0] * f[0], sp[1] * f[1])))
+  let w = Math.max(2, Math.round(sp[0] * f[0] * k))
+  let h = Math.max(2, Math.round(sp[1] * f[1] * k))
+  gl.target(g, "hsrc", w, h, {})
+  glFinal(g, pic, d, lut, "h", {x: 0, y: 0, w: 1, h: 1, target: "hsrc", from: 0, to: 1, whole: false, clip: false, show: -1})
+  gl.target(g, "hh", 256, 1, {float: true})
+  gl.target(g, "hl", 256, 1, {float: true})
+  gl.target(g, "hpk", 1, 1, {float: true})
+  gl.clear(g, "#00000000", {target: "hh"})
+  gl.clear(g, "#00000000", {target: "hl"})
+  for ch in [0, 1, 2]
+    gl.draw(g, {target: "hh", vs: vsCount(), fs: fsCount(), uniforms: {t: {target: "hsrc"}, sz: [w, h], ch}, count: w * h, mode: "points", blend: true})
+  gl.draw(g, {target: "hl", vs: vsCount(), fs: fsCount(), uniforms: {t: {target: "hsrc"}, sz: [w, h], ch: 3}, count: w * h, mode: "points", blend: true})
+  gl.draw(g, {target: "hpk", vs: vsFull(), fs: fsPeak(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {hh: {target: "hh"}, hl: {target: "hl"}}, count: 6})
+  gl.clear(g, "#1b1b1bff")
+  gl.draw(g, {vs: vsFull(), fs: fsHist(), attributes: {p: {data: quadFull, size: 2}}, uniforms: {hh: {target: "hh"}, hl: {target: "hl"}, pk: {target: "hpk"}, total: w * h}, count: 6})
+
+// ---- a picture developed, with no bench: the same passes on a pen that is
+// not on the page, into a target the size of the crop, read back. `detail`
+// off leaves out noise reduction and sharpening (for thumbnails, where a
+// pixel is not a pixel of the photo). The large targets are let go after.
+fn develop(src: image, d: Dev, detail: bool): image
+  let dd = detail ? d : {...d, sharp: 0, nr: 0, nrColor: 0}
+  let g = gl.pen(1, 1)
+  glPrep(g, src, dd, "x")
+  let f = frameSize(src.width, src.height, dd)
+  let sp = cropSpan(dd)
+  let ow = Math.max(1, Math.round(sp[0] * f[0]))
+  let oh = Math.max(1, Math.round(sp[1] * f[1]))
+  gl.target(g, "xout", ow, oh, {})
+  glFinal(g, src, dd, lutDev(dd), "x", {x: 0, y: 0, w: 1, h: 1, target: "xout", from: 0, to: 1, whole: false, clip: false, show: -1})
+  let out = gl.image(g, {target: "xout"})
+  for name in ["xgeo", "xbase", "xout"]
+    gl.target(g, name, 1, 1, {})
+  return out
+
+// Sharpening for the size a file leaves at: an unsharp mask over the finished
+// pixels (the outermost ring of them is left as it is).
+fn fsUnsharp(): string = `
+uniform sampler2D src; uniform vec2 size; uniform float amount; out vec4 o;
+void main(){
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 c = texelFetch(src, p, 0);
+  o = c;
+  if (p.x > 0 && p.y > 0 && p.x < int(size.x) - 1 && p.y < int(size.y) - 1) {
+    vec3 near = texelFetch(src, p + ivec2(-1, 0), 0).rgb + texelFetch(src, p + ivec2(1, 0), 0).rgb + texelFetch(src, p + ivec2(0, -1), 0).rgb + texelFetch(src, p + ivec2(0, 1), 0).rgb;
+    vec3 far = texelFetch(src, p + ivec2(-1, -1), 0).rgb + texelFetch(src, p + ivec2(1, -1), 0).rgb + texelFetch(src, p + ivec2(-1, 1), 0).rgb + texelFetch(src, p + ivec2(1, 1), 0).rgb;
+    vec3 around = near * 0.125 + far * 0.0625 + c.rgb * 0.25;
+    o.rgb = c.rgb + (c.rgb - around) * amount;
+  }
+}
+`
+
+fn sharpenOut(p: image, amount: number): image = gl.filter(p, fsUnsharp(), {amount})

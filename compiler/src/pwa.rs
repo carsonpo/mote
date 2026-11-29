@@ -1,0 +1,280 @@
+//! What makes a build installable: the manifest, the
+//! service worker, and an icon when the app brings none. The PNG encoder is
+//! in-tree; its deflate is the `flate` battery's.
+
+use crate::diag::{json_str, json_strict};
+use crate::flate;
+
+// ---- PNG ----
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend((data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend(kind);
+    out.extend(data);
+    let crc = flate::crc32(&out[start..]);
+    out.extend(crc.to_be_bytes());
+}
+
+/// A two-colour PNG, one bit per pixel. `on(x, y)` picks the second colour.
+pub fn png(size: u32, colors: [[u8; 3]; 2], on: impl Fn(u32, u32) -> bool) -> Vec<u8> {
+    let row = (size as usize).div_ceil(8);
+    let mut raw = Vec::with_capacity((row + 1) * size as usize);
+    let mut prev = vec![0u8; row];
+    for y in 0..size {
+        let mut cur = vec![0u8; row];
+        for x in 0..size {
+            if on(x, y) {
+                cur[x as usize / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        // Filter 2 (Up): a row that repeats the one above becomes zeros.
+        raw.push(2);
+        raw.extend(cur.iter().zip(&prev).map(|(c, p)| c.wrapping_sub(*p)));
+        prev = cur;
+    }
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut ihdr = Vec::new();
+    ihdr.extend(size.to_be_bytes());
+    ihdr.extend(size.to_be_bytes());
+    ihdr.extend([1, 3, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"PLTE", &colors.concat());
+    chunk(&mut out, b"IDAT", &flate::zlib(&raw, 9));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// The width and height a PNG file declares.
+pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let n = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    Some((n(16), n(20)))
+}
+
+/// The width and height a JPEG file declares: in its first frame header (an SOF marker),
+/// found by stepping over the segments before it.
+pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xff {
+            return None;
+        }
+        let marker = bytes[i + 1];
+        // (Fill bytes, and the markers that stand alone.)
+        if marker == 0xff {
+            i += 1;
+            continue;
+        }
+        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        // SOF0–SOF15, but for DHT (c4), JPG (c8) and DAC (cc), which share the range.
+        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            if i + 9 > bytes.len() {
+                return None;
+            }
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+            return Some((w, h));
+        }
+        if len < 2 {
+            return None;
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// A PNG's or a JPEG's width and height.
+pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    png_size(bytes).or_else(|| jpeg_size(bytes))
+}
+
+// ---- the generated icon ----
+
+/// A 5×7 face for A–Z and 0–9, one row per item, the left pixel the high bit.
+const FACE: [[u8; 7]; 36] = [
+    [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+    [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+    [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+    [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+    [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+    [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+    [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c],
+    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+    [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+    [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+    [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+    [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+    [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+    [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+    [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+    [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+    [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+    [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+    [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+    [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
+    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+    [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+    [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+];
+
+/// `#rgb` or `#rrggbb` to bytes.
+pub fn rgb(hex: &str) -> [u8; 3] {
+    let h: Vec<u32> = hex.trim_start_matches('#').chars().filter_map(|c| c.to_digit(16)).collect();
+    match h.len() {
+        3 | 4 => [(h[0] * 17) as u8, (h[1] * 17) as u8, (h[2] * 17) as u8],
+        6 | 8 => [(h[0] * 16 + h[1]) as u8, (h[2] * 16 + h[3]) as u8, (h[4] * 16 + h[5]) as u8],
+        _ => [10, 108, 255],
+    }
+}
+
+/// The app's first letter in white on its accent colour, full bleed with the
+/// letter inside the middle 60%, so the system's mask never cuts it.
+pub fn icon(size: u32, title: &str, accent: &str) -> Vec<u8> {
+    let glyph = title.chars().find(|c| c.is_ascii_alphanumeric()).map(|c| {
+        let c = c.to_ascii_uppercase();
+        FACE[if c.is_ascii_digit() { 26 + (c as usize - '0' as usize) } else { c as usize - 'A' as usize }]
+    });
+    let cell = size / 12;
+    let (x0, y0) = ((size - cell * 5) / 2, (size - cell * 7) / 2);
+    png(size, [rgb(accent), [255, 255, 255]], |x, y| {
+        if x < x0 || y < y0 {
+            return false;
+        }
+        let (cx, cy) = ((x - x0) / cell, (y - y0) / cell);
+        match glyph {
+            Some(g) => cx < 5 && cy < 7 && g[cy as usize] & (0x10 >> cx) != 0,
+            // No letter to show: a plain mark.
+            None => cx < 5 && (1..6).contains(&cy),
+        }
+    })
+}
+
+// ---- manifest and service worker ----
+
+pub struct Icon {
+    pub src: String,
+    pub sizes: String,
+    pub mime: &'static str,
+}
+
+/// (A file read as JSON: a `<` in the app's name is `\u003c`, not JavaScript's `\x3c`.)
+pub fn manifest(title: &str, theme: &str, icons: &[Icon]) -> String {
+    let icons: Vec<String> = icons
+        .iter()
+        .map(|i| {
+            format!(
+                "{{\"src\":{},\"sizes\":{},\"type\":{},\"purpose\":\"any maskable\"}}",
+                json_strict(&i.src),
+                json_strict(&i.sizes),
+                json_strict(i.mime)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"name\":{0},\"short_name\":{0},\"id\":\"./\",\"start_url\":\"./\",\"scope\":\"./\",\"display\":\"standalone\",\"background_color\":\"#ffffff\",\"theme_color\":{1},\"icons\":[{2}]}}",
+        json_strict(title),
+        json_strict(theme),
+        icons.join(",")
+    )
+}
+
+/// FNV-1a: names a build's cache. It only has to change when the build does.
+pub fn hash(parts: &[&[u8]]) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for p in parts {
+        for &b in *p {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// The service worker. It stores the build at install and answers from
+/// that store first, so the app opens offline. A new build is a new worker
+/// with a new store; the browser installs it in the background and it takes
+/// over once every window of the old one has closed.
+/// `push`: the page shows notifications a server sends ({title, body, url,
+/// data, tag, silent, renotify} as JSON); a press on one brings a window of
+/// the app forward and tells it (`on notify.opened`), or opens the app at the
+/// note's `url` when it has no window.
+/// `ahead`: the back end sends each page drawn, with its data (`render=ahead`): a page is then
+/// asked of the back end first, and the stored one is for when it cannot be reached (it holds
+/// the data of the day it was stored).
+pub fn service_worker(title: &str, build: &str, files: &[String], push: bool, ahead: bool) -> String {
+    let slug: String =
+        title.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let prefix = format!("mote:{slug}:");
+    // (Each file once: a name both the program's `public/` and the build give is one file, and a
+    // browser refuses to store a list that names an address twice, which leaves no worker at all.)
+    let mut seen = std::collections::HashSet::new();
+    let list: Vec<String> = std::iter::once("./".to_string())
+        .chain(files.iter().map(|f| format!("./{f}")))
+        .filter(|f| seen.insert(f.clone()))
+        .map(|f| json_str(&f))
+        .collect();
+    format!(
+        "const P={p},C=P+{b},A=[{a}];\
+addEventListener(\"install\",e=>e.waitUntil(caches.open(C).then(c=>c.addAll(A)).then(()=>skipWaiting())));\
+addEventListener(\"activate\",e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(n=>n.startsWith(P)&&n!=C).map(n=>caches.delete(n)))).then(()=>clients.claim())));\
+addEventListener(\"fetch\",e=>{{const r=e.request;if(r.method!=\"GET\"||new URL(r.url).origin!=location.origin)return;{n}\
+e.respondWith(caches.open(C).then(c=>c.match(r,{{ignoreSearch:true}})).then(m=>m||fetch(r).catch(()=>r.mode==\"navigate\"?caches.match(\"./\"):Response.error())))}});",
+        p = json_str(&prefix),
+        n = if ahead {
+            "if(r.mode==\"navigate\"){e.respondWith(fetch(r).catch(()=>caches.open(C).then(c=>c.match(r,{ignoreSearch:true})).then(m=>m||caches.match(\"./\"))));return}"
+        } else {
+            ""
+        },
+        b = json_str(build),
+        a = list.join(",")
+    ) + if push {
+        // What arrives is shown, and keeps what it was sent with ({id, title, body, url, data}). A press
+        // closes it; then the window in front (or any) is told which one was pressed and brought forward,
+        // or, with no window, the app is opened at the note's `url`.
+        "addEventListener(\"push\",e=>{let d={};try{d=e.data.json()}catch{d={title:e.data?e.data.text():\"\"}}if(!d||typeof d!=\"object\")d={title:String(d??\"\")};\
+const o={body:d.body,data:{id:d.id||0,title:String(d.title||\"\"),body:String(d.body||\"\"),url:String(d.url||\"\"),data:d.data??null}};\
+if(d.tag){o.tag=String(d.tag);if(d.renotify)o.renotify=true}if(d.silent)o.silent=true;\
+e.waitUntil(registration.showNotification(d.title||\"\",o))});\
+addEventListener(\"notificationclick\",e=>{const n=e.notification,k=n.data,d=k&&typeof k==\"object\"?k:{id:0,title:n.title,body:n.body||\"\",url:typeof k==\"string\"?k:\"\",data:null};n.close();\
+e.waitUntil(clients.matchAll({type:\"window\",includeUncontrolled:true}).then(w=>{const c=w.find(c=>c.focused)||w.find(c=>c.visibilityState==\"visible\")||w[0];\
+if(!c)return clients.openWindow(d.url||\"./\");c.postMessage({mote:\"opened\",note:d});return c.focus().catch(()=>{})}))});"
+    } else {
+        ""
+    }
+}
+
+/// Standard base64, for wasm carried inside a page.
+pub fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        o.push(A[(n >> 18) as usize & 63] as char);
+        o.push(A[(n >> 12) as usize & 63] as char);
+        o.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        o.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    o
+}

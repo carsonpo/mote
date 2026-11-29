@@ -1,0 +1,592 @@
+// Redis (and Valkey, KeyDB, Dragonfly, a managed one), over RESP on `tcp.open`, or over
+// Upstash's REST API behind the same calls: no client library.
+//
+//   redisSet("session:17", token, {ex: 3600})?
+//   let n = redisIncr("visits")?
+//   let r = redisCall(["XADD", "orders", "*", "id", id])?
+//
+// Settings: REDIS_URL, a secret: redis://user:password@host:6379/0, rediss:// for TLS, or
+// https://:<token>@<name>.upstash.io for Upstash's REST flavour.
+// The whole of it is docs/redis.md.
+
+// The server as REDIS_URL says it.
+shape RedisCfg
+  host: string
+  port: number
+  user: string
+  password: string
+  db: number
+  tls: bool
+  // Where to connect, when it is not `host` (`?addr=`): the certificate is still `host`'s.
+  addr: string
+  // REST (Upstash) instead of a socket: its address and token.
+  rest: string
+  token: string
+  size: number
+  idle: number
+  wait: number
+  timeout: number
+  // The authority that signs the server's certificate (REDIS_CA, PEM), when this machine's do not.
+  ca: string
+  key: string
+
+// Its own connection, subscribed (redisSubscribe).
+shape RedisSub
+  c: socket
+  cfg: RedisCfg
+  channels: string[]
+  patterns: string[]
+
+// A message on a channel: the channel, what was sent, and the pattern it matched (or "").
+shape RedisMessage
+  channel: string
+  message: string
+  pattern: string
+
+// A lock held: its name, the token only its holder knows, and its fencing token (a number
+// that is larger for every later holder: give it to what the lock guards, and let that
+// refuse a write with a smaller one than it has seen).
+shape RedisLock
+  name: string
+  token: string
+  fence: number
+
+// What `redisLimit` says: whether this one may go, how many there were in the window, and
+// how many seconds until one more may.
+shape RedisLimit
+  allowed: bool
+  count: number
+  retryAfter: number
+
+shape RedisEntry
+  id: string
+  fields: json
+
+shape RedisScored
+  member: string
+  score: number
+
+shape RedisSetHow
+  ex: number?
+  px: number?
+  nx: bool?
+  xx: bool?
+  keepTtl: bool?
+
+// ---- Settings
+
+fn redisConfig(): RedisCfg = redisParse(secret("REDIS_URL"))?
+
+// Upstash's REST address with its token as the password: `https://:<token>@<name>.upstash.io`
+// (UPSTASH_REDIS_REST_URL with UPSTASH_REDIS_REST_TOKEN put in it).
+fn redisRestOf(text: string): RedisCfg
+  let rest = text.slice(text.indexOf("://") + 3)
+  let at = rest.indexOf("@")
+  let token = at >= 0 ? rest.slice(0, at) : ""
+  let colon = token.indexOf(":")
+  if colon >= 0 token = token.slice(colon + 1)
+  if token == "" fail("Redis (REST): the address carries the token as its password: https://:<token>@<name>.upstash.io", {kind: "invalid"})?
+  let place = at >= 0 ? rest.slice(at + 1) : rest
+  let address = `${text.slice(0, text.indexOf("://"))}://${place.endsWith("/") ? place.slice(0, -1) : place}`
+  return {host: place, port: 0, user: "", password: "", db: 0, tls: text.startsWith("https"), addr: "", rest: address, token: url.decode(token) else token, size: 0, idle: 0, wait: 0, timeout: 10000, ca: "", key: "redis rest"}
+
+// `redis://[user:password@]host[:port][/db][?pool=…&idle=…&timeout=…]`, `rediss://` for TLS.
+fn redisParse(text: string): RedisCfg
+  if text.startsWith("https://") || text.startsWith("http://") return redisRestOf(text)?
+  let scheme = text.indexOf("://")
+  let kind = scheme > 0 ? text.slice(0, scheme) : ""
+  if kind != "redis" && kind != "rediss" fail("Redis: the address begins redis:// (or rediss:// for TLS)", {kind: "invalid"})?
+  let rest = text.slice(scheme + 3)
+  let mark = rest.indexOf("?")
+  let query: json = mark >= 0 ? url.query(rest.slice(mark + 1)) : {}
+  if mark >= 0 rest = rest.slice(0, mark)
+  let slash = rest.indexOf("/")
+  let db = slash >= 0 && rest.slice(slash + 1) != "" ? Number(rest.slice(slash + 1)) : 0
+  let place = slash >= 0 ? rest.slice(0, slash) : rest
+  let at = place.lastIndexOf("@")
+  let who = at >= 0 ? place.slice(0, at) : ""
+  let hostPort = at >= 0 ? place.slice(at + 1) : place
+  let colon = who.indexOf(":")
+  let user = colon >= 0 ? url.decode(who.slice(0, colon)) else "" : ""
+  let password = colon >= 0 ? url.decode(who.slice(colon + 1)) else "" : url.decode(who) else ""
+  let host = hostPort
+  let port = 6379
+  if hostPort.startsWith("[")
+    host = hostPort.slice(1, hostPort.indexOf("]"))
+    let after = hostPort.slice(hostPort.indexOf("]") + 1)
+    if after.startsWith(":") port = Number(after.slice(1))
+  else if hostPort.includes(":")
+    host = hostPort.slice(0, hostPort.lastIndexOf(":"))
+    port = Number(hostPort.slice(hostPort.lastIndexOf(":") + 1))
+  if !Number.isInteger(port) || port < 1 || port > 65535 fail(`Redis: ${port} is not a port`, {kind: "invalid"})?
+  if !Number.isInteger(db) || db < 0 fail(`Redis: /${db} is not a database's number`, {kind: "invalid"})?
+  let addr = `${query.addr ?? ""}`
+  let alike = crypto.hash(JSON.stringify([user, password, kind, addr]))?.slice(0, 8)
+  return {host, port, user, password, db, tls: kind == "rediss", addr: addr == "" ? host : addr, rest: "", token: "", size: Number(query.pool ?? "") || 10, idle: Number(query.idle ?? "") || 60000, wait: Number(query.pool_wait ?? "") || 10000, timeout: Number(query.timeout ?? "") || 10000, ca: env("REDIS_CA"), key: `redis ${host}:${port}/${db} ${alike}`}
+
+// ---- RESP
+
+// A command as RESP writes one: an array of bulk strings.
+fn redisFrame(args: json[]): bytes
+  let b = bytes.buffer()
+  b.add("*" + args.length + "\r\n")
+  for a in args
+    let data = redisBytes(a)
+    b.add("$" + data.length + "\r\n").add(data).add("\r\n")
+  return b.bytes()
+
+// An argument as its bytes: text as UTF-8, bytes as they are, a number or a bool as text.
+fn redisBytes(a: json): bytes
+  if a != none && a.BYTES_PER_ELEMENT == 1 && a.byteLength != none return a
+  if a == true return bytes("1")
+  if a == false return bytes("0")
+  return bytes(`${a ?? ""}`)
+
+// One reply, whole. An error reply is `{error: words}` here: the caller says whether it fails.
+fn redisReply(c: socket, ms: number): json
+  let head = c.line(ms)?
+  if head == none fail("Redis: the connection ended before its reply", {kind: "offline"})?
+  let type = head.slice(0, 1)
+  let rest = head.slice(1)
+  match type
+    "+" return rest
+    "-" return {error: rest}
+    ":" return Number(rest)
+    "$"
+      let size = Number(rest)
+      if size < 0 return none
+      let data = c.read(size + 2, ms)?
+      return data.slice(0, size).text()
+    "*", "~", ">"
+      let count = Number(rest)
+      if count < 0 return none
+      let items: json[] = []
+      let i = 0
+      while i < count
+        items.push(redisReply(c, ms)?)
+        i += 1
+      return type == ">" ? {push: items} : items
+    "%"
+      let pairs = Number(rest)
+      let record: json = {}
+      let j = 0
+      while j < pairs
+        let k = redisReply(c, ms)?
+        record[`${k}`] = redisReply(c, ms)?
+        j += 1
+      return record
+    "_" return none
+    "#" return rest == "t"
+    "," return rest == "inf" ? Infinity : rest == "-inf" ? -Infinity : Number(rest)
+    "(" return rest
+    "!", "="
+      let size = Number(rest)
+      let text = c.read(size + 2, ms)?.slice(0, size).text()
+      return type == "!" ? {error: text} : text.slice(4)
+    "|"
+      // (Attributes, which say something of the reply that follows: passed over.)
+      let attributes = Number(rest)
+      let a = 0
+      while a < attributes * 2
+        redisReply(c, ms)?
+        a += 1
+      return redisReply(c, ms)?
+  fail(`Redis: what came back is not RESP (${head.slice(0, 40)})`, {kind: "protocol"})?
+  return none
+
+fn redisIsError(v: json): bool = v != none && !Array.isArray(v) && `${v}` == "[object Object]" && v.error != none
+
+// The kind of an error reply, by its first word.
+fn redisKind(words: string): string
+  let first = words.split(" ")[0]
+  match first
+    "WRONGTYPE" return "wrongtype"
+    "NOAUTH", "WRONGPASS", "NOPERM" return "auth"
+    "BUSY", "LOADING", "TRYAGAIN", "MASTERDOWN" return "busy"
+    "MOVED", "ASK", "CROSSSLOT", "CLUSTERDOWN" return "cluster"
+    "OOM" return "full"
+    "EXECABORT" return "aborted"
+    "READONLY" return "readonly"
+    "NOSCRIPT" return "noscript"
+  return "redis"
+
+fn redisRaise(v: json): json
+  if redisIsError(v) fail(`Redis: ${v.error}`, {kind: redisKind(`${v.error}`), data: {error: v.error}})?
+  return v
+
+// ---- Connections
+
+// Signs in (HELLO 3, with AUTH when there is a password), picks the database. A server
+// older than 6 has no HELLO: RESP2 then, and AUTH alone.
+fn redisHello(c: socket, cfg: RedisCfg): none
+  let hello: json[] = ["HELLO", "3"]
+  if cfg.password != "" hello = [...hello, "AUTH", cfg.user == "" ? "default" : cfg.user, cfg.password]
+  c.write(redisFrame([...hello, "SETNAME", "mote"]))?
+  let said = redisReply(c, cfg.timeout)?
+  if redisIsError(said)
+    if !`${said.error}`.startsWith("ERR unknown command") redisRaise(said)?
+    if cfg.password != ""
+      let auth: json[] = cfg.user == "" ? ["AUTH", cfg.password] : ["AUTH", cfg.user, cfg.password]
+      c.write(redisFrame(auth))?
+      redisRaise(redisReply(c, cfg.timeout)?)?
+  if cfg.db != 0
+    c.write(redisFrame(["SELECT", cfg.db]))?
+    redisRaise(redisReply(c, cfg.timeout)?)?
+
+fn redisOpen(cfg: RedisCfg, pooled: bool): socket
+  let c = cfg.tls ? (cfg.ca == "" ? tcp.open(cfg.addr, cfg.port, {tls: true, servername: cfg.host, timeout: cfg.timeout, pool: pooled ? cfg.key : ""})? : tcp.open(cfg.addr, cfg.port, {tls: true, servername: cfg.host, ca: cfg.ca, timeout: cfg.timeout, pool: pooled ? cfg.key : ""})?) : tcp.open(cfg.addr, cfg.port, {timeout: cfg.timeout, pool: pooled ? cfg.key : ""})?
+  redisHello(c, cfg) else err => fail(redisDrop(c, err.words), {kind: err.kind, data: err.data})?
+  return c
+
+fn redisDrop(c: socket, words: string): string
+  c.close()
+  return words
+
+fn redisConn(cfg: RedisCfg): socket
+  let idle = tcp.take(cfg.key, {size: cfg.size, idle: cfg.idle, wait: cfg.wait})?
+  if idle != none return idle
+  return redisOpen(cfg, true)?
+
+// Commands that only read, so that one sent on a connection that turned out to be dead is
+// sent again on a new one.
+fn redisReads(name: string): bool = ["GET", "MGET", "EXISTS", "TTL", "PTTL", "HGET", "HMGET", "HGETALL", "HLEN", "LRANGE", "LLEN", "SMEMBERS", "SISMEMBER", "SCARD", "ZRANGE", "ZSCORE", "ZCARD", "ZRANGEBYSCORE", "XRANGE", "XLEN", "PING", "TYPE", "STRLEN"].includes(name.toUpperCase())
+
+// Commands in a row on one connection, all written at once and the replies read after:
+// each reply as it came (an error reply is `{error}`).
+fn redisSend(cfg: RedisCfg, cmds: json[][]): json[]
+  if cfg.rest != "" return redisRest(cfg, cmds)?
+  let c = redisConn(cfg)?
+  let fresh = c.kept("redis") == none
+  let first = redisOn(c, cfg, cmds) else err => none
+  if first != none
+    redisGive(c)
+    return first
+  c.close()
+  if fresh || !cmds.every(cmd => redisReads(`${cmd[0]}`)) fail(`Redis at ${cfg.host}: the connection broke during the command`, {kind: "offline"})?
+  let again = redisOpen(cfg, true)?
+  let replies = redisOn(again, cfg, cmds) else err => fail(redisDrop(again, err.words), {kind: err.kind, data: err.data})?
+  redisGive(again)
+  return replies
+
+fn redisOn(c: socket, cfg: RedisCfg, cmds: json[][]): json[]
+  let b = bytes.buffer()
+  for cmd in cmds
+    b.add(redisFrame(cmd))
+  c.write(b.bytes())?
+  let out: json[] = []
+  for cmd in cmds
+    out.push(redisReply(c, cfg.timeout)?)
+  return out
+
+fn redisGive(c: socket)
+  c.keep("redis", {used: true})
+  c.give()
+
+// ---- REST (Upstash)
+
+// The same commands as JSON over HTTPS: one at `/`, several at `/pipeline`, MULTI/EXEC at
+// `/multi-exec`. What comes back is RESP2's shape (a map is a flat list).
+fn redisRest(cfg: RedisCfg, cmds: json[][]): json[]
+  let texts = cmds.map(cmd => cmd.map(a => a == true ? "1" : a == false ? "0" : `${a ?? ""}`))
+  let multi = texts.length > 2 && `${texts[0][0]}`.toUpperCase() == "MULTI" && `${texts[texts.length - 1][0]}`.toUpperCase() == "EXEC"
+  let path = multi ? "/multi-exec" : "/pipeline"
+  let body: json = multi ? texts.slice(1, -1) : texts
+  let a = net.send("POST", `${cfg.rest}${path}`, {auth: {bearer: cfg.token}, body, timeout: cfg.timeout}) else err => fail("Redis (REST) did not answer.", {kind: "offline"})?
+  if a.status == 401 || a.status == 403 fail(`Redis (REST): ${a.json?.error ?? "the token was refused"}`, {kind: "auth"})?
+  if !a.ok fail(`Redis (REST): ${a.json?.error ?? a.status}`, {kind: a.status == 429 ? "limited" : "redis"})?
+  let answers: json[] = Array.isArray(a.json) ? a.json : []
+  let replies: json[] = answers.map(r => r?.error != none ? {error: r.error} : r?.result)
+  if !multi return replies
+  // (As a socket would have it: OK for MULTI, QUEUED for each, then EXEC's list.)
+  let out: json[] = ["OK"]
+  for r in replies
+    out.push("QUEUED")
+  out.push(replies)
+  return out
+
+// ---- What a program calls
+
+// Any command, as its words: its reply (none, a text, a number, a list, a record). An error
+// reply fails, with the first word of its words as its kind (wrongtype, auth, busy, …).
+fn redisCall(args: json[]): json
+  let cfg = redisConfig()?
+  let replies = redisSend(cfg, [args])?
+  return redisRaise(replies[0])?
+
+// Several commands sent at once, the replies read after (a pipeline: one round trip, not
+// one transaction). An error reply is `{error}` in its place; nothing fails for it.
+fn redisPipe(cmds: json[][]): json[]
+  let cfg = redisConfig()?
+  return redisSend(cfg, cmds)?
+
+// Several commands as one transaction (MULTI … EXEC): their replies, or a failure when one
+// was refused before it ran (EXECABORT). One that fails as it runs is `{error}` in its place.
+fn redisMulti(cmds: json[][]): json[]
+  let cfg = redisConfig()?
+  let replies = redisSend(cfg, [["MULTI"], ...cmds, ["EXEC"]])?
+  let queued = replies.slice(1, -1).find(r => redisIsError(r))
+  if queued != none redisRaise(queued)?
+  let done = redisRaise(replies[replies.length - 1])?
+  if done == none fail("Redis: the transaction was not run (a WATCHed key changed)", {kind: "aborted"})?
+  return done
+
+fn redisGet(key: string): string? = redisCall(["GET", key])?
+
+// SET, with a time to live (`ex` seconds or `px` ms), only if it is not there (`nx`) or only
+// if it is (`xx`), or keeping the time it had (`keepTtl`). Whether it was set.
+fn redisSet(key: string, value: string, how: RedisSetHow?): bool
+  let args: json[] = ["SET", key, value]
+  let ex = how?.ex
+  let px = how?.px
+  if ex != none args.push("EX", ex)
+  if px != none args.push("PX", px)
+  if how?.nx == true args.push("NX")
+  if how?.xx == true args.push("XX")
+  if how?.keepTtl == true args.push("KEEPTTL")
+  return redisCall(args)? == "OK"
+
+fn redisDel(keys: string[]): number = redisCall(["DEL", ...keys])?
+fn redisExists(key: string): bool = redisCall(["EXISTS", key])? == 1
+fn redisIncr(key: string, by: number?): number = redisCall(["INCRBY", key, by ?? 1])?
+fn redisExpire(key: string, seconds: number): bool = redisCall(["EXPIRE", key, seconds])? == 1
+// Seconds it has left: -1 for a key that does not expire, -2 for one that is not there.
+fn redisTtl(key: string): number = redisCall(["TTL", key])?
+
+// ---- Hashes
+
+// A record's fields into a hash: how many were new.
+fn redisHset(key: string, fields: json): number
+  let args: json[] = ["HSET", key]
+  for k in Object.keys(fields)
+    args.push(k, `${fields[k]}`)
+  return redisCall(args)?
+
+fn redisHget(key: string, field: string): string? = redisCall(["HGET", key, field])?
+fn redisHdel(key: string, fields: string[]): number = redisCall(["HDEL", key, ...fields])?
+fn redisHincr(key: string, field: string, by: number): number = redisCall(["HINCRBY", key, field, by])?
+
+// The whole hash, as a record of texts (RESP3 gives a map, RESP2 and REST a flat list).
+fn redisHgetall(key: string): json = redisPairs(redisCall(["HGETALL", key])?)
+
+fn redisPairs(v: json): json
+  if !Array.isArray(v) return v ?? {}
+  let out: json = {}
+  let i = 0
+  while i + 1 < v.length
+    out[`${v[i]}`] = v[i + 1]
+    i += 2
+  return out
+
+// ---- Lists
+
+// Values onto a list, at its end (or its head with `left`): its length now.
+fn redisPush(key: string, values: string[], left: bool?): number = redisCall([left == true ? "LPUSH" : "RPUSH", key, ...values])?
+fn redisPop(key: string, left: bool?): string? = redisCall([left == true ? "LPOP" : "RPOP", key])?
+fn redisRange(key: string, start: number, stop: number): string[] = redisCall(["LRANGE", key, start, stop])?
+fn redisLen(key: string): number = redisCall(["LLEN", key])?
+
+// The first value of the first of these lists that has one, waiting up to `seconds` for one
+// (BLPOP): {key, value}, or none. On a connection of its own, as it holds it while it waits.
+fn redisWaitPop(keys: string[], seconds: number): json?
+  let cfg = redisConfig()?
+  if cfg.rest != "" fail("Redis (REST): a pop that waits needs a connection, which REST has not: poll redisPop instead", {kind: "invalid"})?
+  let c = redisOpen(cfg, false)?
+  c.write(redisFrame(["BLPOP", ...keys, seconds])) else err => fail(redisDrop(c, err.words), {kind: err.kind})?
+  let r = redisReply(c, seconds * 1000 + cfg.timeout) else err => fail(redisDrop(c, err.words), {kind: err.kind})?
+  c.close()
+  redisRaise(r)?
+  if r == none return none
+  return {key: r[0], value: r[1]}
+
+// ---- Sets
+
+fn redisSadd(key: string, members: string[]): number = redisCall(["SADD", key, ...members])?
+fn redisSrem(key: string, members: string[]): number = redisCall(["SREM", key, ...members])?
+fn redisMembers(key: string): string[] = redisCall(["SMEMBERS", key])?
+fn redisIsMember(key: string, member: string): bool = redisCall(["SISMEMBER", key, member])? == 1
+
+// ---- Sorted sets
+
+fn redisZadd(key: string, items: RedisScored[]): number
+  let args: json[] = ["ZADD", key]
+  for it in items
+    args.push(it.score, it.member)
+  return redisCall(args)?
+
+fn redisZincr(key: string, member: string, by: number): number = Number(redisCall(["ZINCRBY", key, by, member])?)
+fn redisZscore(key: string, member: string): number?
+  let s = redisCall(["ZSCORE", key, member])?
+  return s == none ? none : Number(s)
+fn redisZrem(key: string, members: string[]): number = redisCall(["ZREM", key, ...members])?
+
+// Members by rank, from `start` to `stop` (0 and -1: all), highest first with `rev`, with
+// their scores.
+fn redisZrange(key: string, start: number, stop: number, rev: bool?): RedisScored[]
+  let args: json[] = ["ZRANGE", key, start, stop]
+  if rev == true args.push("REV")
+  args.push("WITHSCORES")
+  return redisScored(redisCall(args)?)
+
+// Members with a score from `min` to `max`.
+fn redisZbyScore(key: string, min: number, max: number): RedisScored[] = redisScored(redisCall(["ZRANGE", key, min, max, "BYSCORE", "WITHSCORES"])?)
+
+// (RESP3 gives [member, score] pairs; RESP2 and REST one flat list.)
+fn redisScored(v: json): RedisScored[]
+  let out: RedisScored[] = []
+  if !Array.isArray(v) return out
+  if v.length > 0 && Array.isArray(v[0])
+    for pair in v
+      out.push({member: `${pair[0]}`, score: Number(pair[1])})
+    return out
+  let i = 0
+  while i + 1 < v.length
+    out.push({member: `${v[i]}`, score: Number(v[i + 1])})
+    i += 2
+  return out
+
+// ---- Streams
+
+// An entry onto a stream (its id, "*": made by the server), the stream kept to about
+// `maxlen` entries if that is given: the entry's id.
+fn redisXadd(stream: string, fields: json, maxlen: number?): string
+  let args: json[] = ["XADD", stream]
+  if maxlen != none args.push("MAXLEN", "~", maxlen)
+  args.push("*")
+  for k in Object.keys(fields)
+    args.push(k, `${fields[k]}`)
+  return redisCall(args)?
+
+fn redisXlen(stream: string): number = redisCall(["XLEN", stream])?
+
+// Entries from `start` to `end` ("-" and "+": all), `count` at most.
+fn redisXrange(stream: string, start: string, end: string, count: number): RedisEntry[] = redisEntries(redisCall(["XRANGE", stream, start, end, "COUNT", count])?)
+
+fn redisEntries(v: json): RedisEntry[]
+  let out: RedisEntry[] = []
+  if !Array.isArray(v) return out
+  for e in v
+    out.push({id: `${e[0]}`, fields: redisPairs(e[1])})
+  return out
+
+// A consumer group of a stream, made with the stream if it is not there; one already there is fine.
+fn redisXgroup(stream: string, group: string, start: string): none
+  let r = redisPipe([["XGROUP", "CREATE", stream, group, start, "MKSTREAM"]])?
+  if redisIsError(r[0]) && !`${r[0].error}`.startsWith("BUSYGROUP") redisRaise(r[0])?
+
+// Entries for this consumer of a group that no other consumer of it was given (`>`), up to
+// `count`, waiting `blockMs` for one if there are none (0: not at all).
+fn redisXreadGroup(stream: string, group: string, consumer: string, count: number, blockMs: number): RedisEntry[]
+  let cfg = redisConfig()?
+  let args: json[] = ["XREADGROUP", "GROUP", group, consumer, "COUNT", count]
+  if blockMs > 0 args.push("BLOCK", blockMs)
+  args.push("STREAMS", stream, ">")
+  let r = blockMs > 0 && cfg.rest == "" ? redisAlone(cfg, args, blockMs)? : redisCall(args)?
+  if r == none return []
+  // (RESP3: {stream: entries}; RESP2 and REST: [[stream, entries]].)
+  let entries: json = Array.isArray(r) ? (r[0] ?? [])[1] : r[stream]
+  return redisEntries(entries)
+
+fn redisXack(stream: string, group: string, ids: string[]): number = redisCall(["XACK", stream, group, ...ids])?
+
+// One command on a connection of its own (one that blocks), closed after.
+fn redisAlone(cfg: RedisCfg, args: json[], waitMs: number): json
+  let c = redisOpen(cfg, false)?
+  c.write(redisFrame(args)) else err => fail(redisDrop(c, err.words), {kind: err.kind})?
+  let r = redisReply(c, waitMs + cfg.timeout) else err => fail(redisDrop(c, err.words), {kind: err.kind})?
+  c.close()
+  return redisRaise(r)?
+
+// ---- Pub/sub
+
+fn redisPublish(channel: string, message: string): number = redisCall(["PUBLISH", channel, message])?
+
+// A connection of its own, subscribed to these channels (and patterns: `orders.*`). Not over
+// REST. It fails when the connection broke: subscribe again after a pause.
+fn redisSubscribe(channels: string[], patterns: string[]): RedisSub
+  let cfg = redisConfig()?
+  if cfg.rest != "" fail("Redis (REST): subscribing needs a connection, which REST has not", {kind: "invalid"})?
+  let c = redisOpen(cfg, false)?
+  if channels.length > 0
+    c.write(redisFrame(["SUBSCRIBE", ...channels])) else err => fail(redisDrop(c, err.words), {kind: err.kind})?
+  if patterns.length > 0
+    c.write(redisFrame(["PSUBSCRIBE", ...patterns])) else err => fail(redisDrop(c, err.words), {kind: err.kind})?
+  // (Each channel and pattern is answered once, as it is taken.)
+  let i = 0
+  while i < channels.length + patterns.length
+    redisReply(c, cfg.timeout) else err => fail(redisDrop(c, err.words), {kind: err.kind})?
+    i += 1
+  return {c, cfg, channels, patterns}
+
+// The next message, or none when none came in `ms`.
+fn redisMessage(sub: RedisSub, ms: number): RedisMessage?
+  while true
+    let r = redisReply(sub.c, ms) else err => {error: err.kind}
+    if redisIsError(r)
+      if r.error == "timeout" return none
+      sub.c.close()
+      fail(`Redis at ${sub.cfg.host}: the subscription's connection broke`, {kind: "offline"})?
+    let parts: json[] = Array.isArray(r) ? r : (r?.push ?? [])
+    let what = `${parts[0] ?? ""}`
+    if what == "message" return {channel: `${parts[1]}`, message: `${parts[2]}`, pattern: ""}
+    if what == "pmessage" return {channel: `${parts[2]}`, message: `${parts[3]}`, pattern: `${parts[1]}`}
+
+fn redisUnsubscribe(sub: RedisSub)
+  sub.c.close()
+
+// ---- What a product wants of it
+
+// At most `most` in any `windowMs` (a sliding window, by a sorted set of moments): whether
+// this one may go. One round trip, done in the server as one (a script).
+fn redisLimit(key: string, most: number, windowMs: number): RedisLimit
+  let at = now()
+  let r = redisCall(["EVAL", redisLimitScript(), 1, key, at, windowMs, most, `${at}-${crypto.random(4)}`])?
+  let allowed = r[0] == 1
+  let oldest = Number(r[2])
+  return {allowed, count: Number(r[1]), retryAfter: allowed ? 0 : Math.max(1, Math.ceil((oldest + windowMs - at) / 1000))}
+
+fn redisLimitScript(): string = "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1] - ARGV[2]) local n = redis.call('ZCARD', KEYS[1]) local allowed = 0 if n < tonumber(ARGV[3]) then redis.call('ZADD', KEYS[1], ARGV[1], ARGV[4]) n = n + 1 allowed = 1 end redis.call('PEXPIRE', KEYS[1], ARGV[2]) local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES') return {allowed, n, first[2] or ARGV[1]}"
+
+// A lock for `ttlMs`: none if another holds it. With it, a fencing token larger than any
+// before (`fence`): what the lock guards should refuse a write that carries a smaller one,
+// so that a holder whose lock ran out while it was paused cannot write over the next.
+fn redisLock(name: string, ttlMs: number): RedisLock?
+  let token = crypto.random(16)
+  let fence = redisCall(["EVAL", redisLockScript(), 2, name, `${name}:fence`, token, ttlMs])?
+  if fence == none return none
+  return {name, token, fence: Number(fence)}
+
+fn redisLockScript(): string = "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return redis.call('INCR', KEYS[2]) end return false"
+
+// Lets it go, if it is still this holder's: whether it was.
+fn redisUnlock(lock: RedisLock): bool = redisCall(["EVAL", redisUnlockScript(), 1, lock.name, lock.token])? == 1
+
+fn redisUnlockScript(): string = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
+
+// More time, if it is still this holder's: whether it was.
+fn redisExtend(lock: RedisLock, ttlMs: number): bool = redisCall(["EVAL", redisExtendScript(), 1, lock.name, lock.token, ttlMs])? == 1
+
+fn redisExtendScript(): string = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0"
+
+// Cache-aside: what was kept under `key` (as JSON), or none; after a miss the program works
+// the value out and keeps it with `redisCachePut`. A tenth of the time is added at random,
+// so that what was kept together does not all run out together.
+//
+//   let hit = redisCacheGet(`user:${id}`)?
+//   if hit != none return hit
+//   let fresh = loadUser(id)?
+//   redisCachePut(`user:${id}`, fresh, 300)?
+fn redisCacheGet(key: string): json?
+  let text = redisGet(key)?
+  if text == none return none
+  return JSON.parse(text)
+
+fn redisCachePut(key: string, value: json, seconds: number): none
+  let spread = Math.floor(seconds * 0.1 * Math.random())
+  redisSet(key, JSON.stringify(value), {ex: seconds + spread})?
+
+// The kept value is no longer true: the next read works it out again.
+fn redisCacheDrop(key: string): none
+  redisDel([key])?
+
+// How the pools stand: for a health page.
+fn redisPools(): json = tcp.pools().filter(p => p.name.startsWith("redis "))

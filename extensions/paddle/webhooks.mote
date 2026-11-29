@@ -1,0 +1,157 @@
+// Paddle's events (its "notifications"), done right: a route Paddle posts each one to, which
+//
+//   1. checks the `Paddle-Signature` header (`ts=<seconds>;h1=<hex>`): an HMAC-SHA256, under
+//      the notification destination's secret key, of `<ts>:<the body as it was sent>`,
+//      compared in constant time with each `h1` it gives (there are two while a key is
+//      rotated), and refuses a `ts` more than PADDLE_WEBHOOK_TOLERANCE seconds from now;
+//   2. keeps the event by its id (`event_id`), once (PaddleEvent);
+//   3. answers at once, and hands it to a job, kept across a restart and tried again if a
+//      hook fails;
+//   4. in that job, keeps PaddleSubscriptionKept current from the subscription read again
+//      from Paddle (events come in any order), and calls the program's hooks.
+//
+//   use "pkg:paddle/webhooks.mote"          (beside pkg:paddle/paddle.mote)
+//
+// Settings: PADDLE_WEBHOOK_SECRET (the destination's secret key, pdl_ntfset_…), read with
+// `secret`; PADDLE_WEBHOOK_TOLERANCE (seconds, 300 unsaid).
+//
+// The hooks, each optional (make each safe to run twice):
+//
+//   fn paddlePaid(t: PaddleTransaction): bool                    a transaction was paid and processed
+//                                                                (transaction.completed): give what was bought
+//   fn paddlePaymentFailed(t: PaddleTransaction): bool           a payment was refused (transaction.payment_failed)
+//   fn paddleSubscriptionChanged(s: PaddleSubscriptionKept): bool began, changed, paused, resumed, went past due, ended
+//   fn paddleAdjusted(a: PaddleAdjustment): bool                 a refund or credit was made, approved or rejected
+//   fn paddleEvent(e: PaddleEventSeen): bool                     every event, after the above
+use "./paddle.mote"
+
+wants fn paddlePaid(t: PaddleTransaction): bool = true
+wants fn paddlePaymentFailed(t: PaddleTransaction): bool = true
+wants fn paddleSubscriptionChanged(s: PaddleSubscriptionKept): bool = true
+wants fn paddleAdjusted(a: PaddleAdjustment): bool = true
+wants fn paddleEvent(e: PaddleEventSeen): bool = true
+
+model PaddleEvent
+  id: string key
+  type: string
+  created: number
+  data: json
+  state: string = "waiting"
+  at: time = now
+  index at
+
+// The app's side of a Paddle subscription.
+model PaddleSubscriptionKept
+  id: string key
+  customer: string
+  user: string = ""
+  status: string
+  price: string = ""
+  product: string = ""
+  quantity: number = 1
+  periodEnd: number = 0
+  scheduled: string = ""
+  scheduledAt: number = 0
+  updated: time = now
+  index user
+
+shape PaddleEventSeen
+  id: string
+  type: string
+  created: number
+  data: json
+
+shape PaddleVerdict
+  ok: bool
+  why: string
+
+// Whether a `Paddle-Signature` header is Paddle's for this body, under this key, at `at`
+// (milliseconds), within `tolerance` seconds.
+fn paddleVerify(header: string, body: string, key: string, at: number, tolerance: number): PaddleVerdict
+  let ts = ""
+  let signatures: string[] = []
+  for part in header.split(";")
+    let eq = part.indexOf("=")
+    if eq < 1 continue
+    let name = part.slice(0, eq).trim()
+    let value = part.slice(eq + 1).trim()
+    if name == "ts"
+      ts = value
+    if name == "h1"
+      signatures.push(value)
+  if ts == "" || !re.test(ts, r"^\d+$") return {ok: false, why: "the signature header has no time"}
+  if signatures.length == 0 return {ok: false, why: "the signature header has no h1 signature"}
+  if Math.abs(at / 1000 - Number(ts)) > tolerance return {ok: false, why: "the signature is too old (or from the future): a replay is refused"}
+  let good = paddleSigned(header, body, key) else err => false
+  return good ? {ok: true, why: ""} : {ok: false, why: "no signature in the header is this body's under the secret key"}
+
+// The signature alone (webhook.check's "paddle"): the moment is held to `at` above.
+fn paddleSigned(header: string, body: string, key: string): bool
+  webhook.check({body, headers: {"paddle-signature": header}}, "paddle", key, {tolerance: 1000000000000})?
+  return true
+
+fn paddleTolerance(): number = Number(env("PADDLE_WEBHOOK_TOLERANCE")) || 300
+
+// What the route does, as a fn (a test can hand it a body and its header).
+fn paddleReceive(header: string, body: string): json
+  let verdict = paddleVerify(header, body, secret("PADDLE_WEBHOOK_SECRET"), now(), paddleTolerance())
+  if !verdict.ok
+    log.warn("paddle: an event was refused", {why: verdict.why})
+    return {status: 400, json: {error: verdict.why}}
+  let event: json = JSON.parse(body)
+  let id = paddleText(event.event_id)
+  if id == "" return {status: 400, json: {error: "that is not an event"}}
+  let kept = false
+  atomic
+    if PaddleEvent.get(id)? == none
+      PaddleEvent.add({id, type: paddleText(event.event_type), created: paddleTime(event.occurred_at), data: event.data ?? {}})?
+      paddleDeliver(id)
+      kept = true
+  return {status: 200, json: {received: true, again: !kept}}
+
+server route POST "/paddle/webhook"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  return paddleReceive(req.header("paddle-signature") ?? "", body)?
+
+job fn paddleDeliver(id: string) retries=8
+  let e = PaddleEvent.get(id)?
+  if e == none || e.state == "done" return
+  let o = e.data
+  let type = e.type
+  if type == "transaction.completed"
+    let t = paddleTransactionOf(o)
+    paddleLinkFrom(t.user, t.customer)?
+    paddlePaid(t)?
+  if type == "transaction.payment_failed"
+    paddlePaymentFailed(paddleTransactionOf(o))?
+  if type.startsWith("subscription.")
+    let row = paddleKeepRow(paddleSubscriptionGet(paddleText(o.id))?)?
+    paddleSubscriptionChanged(row)?
+  if type.startsWith("adjustment.")
+    paddleAdjusted(paddleAdjustmentOf(o))?
+  paddleEvent({id, type, created: e.created, data: o})?
+  PaddleEvent.set(id, {state: "done"})?
+
+fn paddleLinkFrom(user: string, customer: string)
+  if user == "" || customer == "" return
+  if PaddleLink.get(user)? == none && PaddleLink.one({customer})? == none
+    PaddleLink.add({user, customer}) else none
+
+fn paddleKeepRow(s: PaddleSubscription): PaddleSubscriptionKept
+  let kept = PaddleSubscriptionKept.get(s.id)?
+  let user = s.user != "" ? s.user : (kept?.user ?? paddleUserOf(s.customer)?)
+  let row = {customer: s.customer, user, status: s.status, price: s.price, product: s.product, quantity: s.quantity, periodEnd: s.periodEnd, scheduled: s.scheduled, scheduledAt: s.scheduledAt, updated: now()}
+  return PaddleSubscriptionKept.put({id: s.id, ...row}, row)?
+
+// Whether an account has what it pays for (of `product`, unless ""): active, trialing, or
+// past due while Paddle still tries the card (it ends the subscription if every try fails).
+fn paddleActive(user: string, product: string): bool
+  let rows = PaddleSubscriptionKept.find({user})?
+  return rows.some(s => (product == "" || s.product == product) && ["active", "trialing", "past_due"].includes(s.status))
+
+server fn paddleMine(): PaddleSubscriptionKept[] requires signedIn
+  let me = auth.me()?
+  return PaddleSubscriptionKept.find({user: me?.id ?? ""}, {order: "updated desc"})?
+
+server every 86400000
+  PaddleEvent.del({at: before(now() - 30 * 86400000)})?

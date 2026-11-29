@@ -1,0 +1,701 @@
+// `tcp` and `ws` on the back end: a connection of its own to another machine, below HTTP.
+//
+// `tcp.open(host, port, {tls, …})` is a byte stream, plain or TLS (on `Bun.connect`), read
+// by count, up to a delimiter, or as it comes, each wait with a limit; `startTls` upgrades
+// one that is open. A TLS connection is checked as a browser checks one, and Bun is not
+// trusted to do it: Bun goes on through a certificate it could not verify, and does not
+// look at its name, so the handshake is looked at here (`tlsCheck`) and a connection that
+// fails it is closed before anything is read or written.
+//
+// `ws.open(url, {headers, protocols, reconnect})` is a WebSocket the back end opens (the
+// host's own), its messages waited for one at a time.
+//
+// Each failure says its kind (`err.kind`): "refused" (nothing listens there), "lookup" (no
+// such host), "reset" (the other side broke it off), "timeout" (a wait ran out), "tls" (the
+// certificate or the handshake), "closed" (it ended before what was asked was there),
+// "busy" (a pool had nothing to give in time), "toobig" (more held unread than `max`).
+// Every connection still open is closed when the back end stops.
+
+host Bun, require, process, WebSocket, URL
+
+part TCP needs STOP BYF
+  let tcpSockets as tcs = new Set()
+  let tcpPoolsHeld as tcpl = new Map()
+  let tcpStopping as tcsw = false
+
+  fn tcpWait() as tcw
+    let said = process.env.MOTE_NET_TIMEOUT
+    let ms = said == none || said == "" ? 30000 : +said
+    return Number.isFinite(ms) && ms >= 0 ? ms : 30000
+
+  fn tcpFailed(words, kind) as tcf = Object.assign(Error(words), {sort: kind})
+
+  // The kind of a failure the host gave.
+  fn tcpKindOf(e) as tck
+    let code = String(e?.code ?? "")
+    if code == "ECONNREFUSED"
+      return "refused"
+    if code == "ENOTFOUND" || code == "EAI_AGAIN" || code == "EAI_NONAME" || code == "DNS_ENOTFOUND"
+      return "lookup"
+    if code == "ETIMEDOUT"
+      return "timeout"
+    if code.includes("CERT") || code.includes("TLS") || code.includes("SSL") || code.includes("SELF_SIGNED") || code.includes("ALTNAME")
+      return "tls"
+    return "reset"
+
+  fn tcpCloseAll() as tcx
+    tcpStopping = true
+    for one in [...tcpSockets]
+      one.close()
+
+  onStop(45, tcpCloseAll)
+
+  // PEM text, or a list of them, as the host takes it.
+  fn tcpPem(v) as tcpe = v == none ? undefined : Array.isArray(v) ? v.map(String) : String(v)
+
+  // What `tls` options the host is given (the checking is `tlsCheck`'s).
+  fn tcpTlsOptions(host, o) as tco
+    let out = {serverName: o.servername ?? host, rejectUnauthorized: false}
+    if o.ca != none
+      out.ca = tcpPem(o.ca)
+    if o.cert != none
+      out.cert = tcpPem(o.cert)
+    if o.key != none
+      out.key = String(o.key)
+    return out
+
+  // Why a handshake is not good enough, or none: the chain (unless `pin` names this very
+  // certificate, or `verify: false`), and the name the certificate is for.
+  fn tcpTlsCheck(socket, host, o, authorizationError) as tcv
+    if o.verify == false
+      return none
+    let name = o.servername ?? host
+    let certificate = none
+    try
+      certificate = socket.getPeerCertificate()
+    catch
+      certificate = none
+    if !certificate || !certificate.raw
+      return `${name} gave no certificate`
+    if o.pin != none
+      let want = String(o.pin).replace(new RegExp("[^0-9a-f]", "gi"), "").toLowerCase()
+      let has = String(certificate.fingerprint256 ?? "").replace(new RegExp(":", "g"), "").toLowerCase()
+      if want != has
+        return `${name}'s certificate is not the pinned one (it is ${certificate.fingerprint256})`
+    else if authorizationError
+      let why = authorizationError?.code ?? authorizationError?.message ?? authorizationError
+      return `${name}'s certificate is not one this machine trusts (${why}): give the authority that signed it as \`ca\`, or its fingerprint as \`pin\``
+    let wrong = require("node:tls").checkServerIdentity(name, certificate)
+    if wrong
+      return `${name}'s certificate is for another name: ${String(wrong.message ?? wrong).replace(new RegExp("[:\\s]+$"), "")}`
+    return none
+
+  // A connection's state, and the handlers the host calls: one set, for the socket the
+  // connection is on now (after `startTls`, the new one; the old one's calls are not heard).
+  fn tcpState(host, port, o) as tcsn
+    let state = {host, port, o, socket: none, held: new Uint8Array(0), at: 0, ended: false, closed: false, error: none, tls: false, wakers: [], drains: [], pool: o.pool ?? "", notes: new Map(), opening: none}
+    state.wake = () =>
+      for waker in state.wakers.splice(0)
+        waker()
+    state.handlers = {
+      data: (socket, chunk) =>
+        if socket != state.socket
+          return
+        let fresh = new Uint8Array(chunk)
+        let left = state.held.length - state.at
+        let max = o.max ?? 16777216
+        if left + fresh.length > max
+          state.error = tcpFailed(`tcp: more than ${max} bytes from ${host}:${port} are waiting to be read (max)`, "toobig")
+          socket.end()
+          state.wake()
+          return
+        let joined = new Uint8Array(left + fresh.length)
+        joined.set(state.held.subarray(state.at), 0)
+        joined.set(fresh, left)
+        state.held = joined
+        state.at = 0
+        state.wake()
+      drain: socket =>
+        if socket != state.socket
+          return
+        for waker in state.drains.splice(0)
+          waker()
+      end: socket =>
+        if socket != state.socket
+          return
+        state.ended = true
+        state.wake()
+      close: (socket, e) =>
+        if socket != state.socket
+          return
+        state.ended = true
+        state.closed = true
+        if e && !state.error
+          state.error = tcpFailed(`tcp: ${host}:${port} broke the connection off (${e?.code ?? e?.message ?? e})`, tcpKindOf(e))
+        state.wake()
+        for waker in state.drains.splice(0)
+          waker()
+      error: (socket, e) =>
+        if socket != state.socket
+          return
+        if !state.error
+          state.error = tcpFailed(`tcp: ${host}:${port}: ${e?.code ?? e?.message ?? e}`, tcpKindOf(e))
+        state.wake()
+      connectError: (socket, e) =>
+        if state.opening
+          state.opening.no(e)
+      handshake: (socket, success, authorizationError) =>
+        if !state.opening
+          return
+        let wrong = success ? tcpTlsCheck(socket, host, state.o, authorizationError) : `the TLS handshake with ${host}:${port} failed (${authorizationError?.code ?? authorizationError?.message ?? authorizationError})`
+        if wrong
+          state.opening.no(tcpFailed(`tcp: ${wrong}`, "tls"))
+        else
+          state.opening.ok(socket)
+      open: socket =>
+        if state.opening && !state.opening.tls
+          state.opening.ok(socket)
+    }
+    return state
+
+  // Waits until `ready()` is true (or the connection is over), at most `ms` (0: no limit).
+  fn tcpWaitFor(state, ms, what, ready) as tcwf
+    let deadline = ms ? Date.now() + ms : 0
+    while !ready()
+      if state.error
+        throw state.error
+      if state.ended
+        return false
+      let left = deadline ? deadline - Date.now() : 0
+      if deadline && left <= 0
+        throw tcpFailed(`tcp: ${state.host}:${state.port} sent ${what} in ${ms} ms`, "timeout")
+      let timer = none
+      wait new Promise(ok =>
+        state.wakers.push(ok)
+        if deadline
+          timer = setTimeout(ok, left)
+      )
+      clearTimeout(timer)
+    return true
+
+  fn tcpTakeBytes(state, n) as tctk
+    let out = state.held.slice(state.at, state.at + n)
+    state.at += n
+    if state.at == state.held.length
+      state.held = new Uint8Array(0)
+      state.at = 0
+    return out
+
+  fn tcpLimit(state, given) as tcl = given != none ? given : state.o.timeout != none ? state.o.timeout : tcpWait()
+
+  // Connects, as `tcp.open` and `startTls` do: the socket, once it may be used.
+  fn tcpConnect(state, how) as tccn
+    let ms = tcpLimit(state, none)
+    let timer = none
+    let pending = new Promise((ok, no) =>
+      state.opening = {ok, no, tls: how.tls}
+      if ms
+        timer = setTimeout(() => no(tcpFailed(`tcp: ${state.host}:${state.port} did not answer in ${ms} ms`, "timeout")), ms)
+    )
+    try
+      let made = how.start()
+      made?.catch?.(e => state.opening?.no(e))
+      let socket = wait pending
+      return socket
+    catch e
+      let kind = e?.sort ?? tcpKindOf(e)
+      let words = e?.sort ? e.message : kind == "refused" ? `tcp: nothing listens at ${state.host}:${state.port} (refused)` : kind == "lookup" ? `tcp: there is no host ${state.host}` : `tcp: ${state.host}:${state.port}: ${e?.code ?? e?.message ?? e}`
+      throw tcpFailed(words, kind)
+    finally
+      clearTimeout(timer)
+      state.opening = none
+
+  // `tcp.open(host, port, options)`.
+  fn tcpOpen(host, port, options) as TCO
+    let o = options ?? {}
+    if tcpStopping
+      throw tcpFailed("tcp: the back end is stopping", "closed")
+    if typeof host != "string" || !host
+      throw tcpFailed("tcp.open: the host is a name or an address, as text", "invalid")
+    if !Number.isInteger(port) || port < 1 || port > 65535
+      throw tcpFailed(`tcp.open: ${port} is not a port (1 to 65535)`, "invalid")
+    let room = o.pool ? tcpPoolOf(o.pool, none) : none
+    let state = tcpState(host, port, o)
+    let tls = o.tls == true
+    let via = tcpProxyOf(o.proxy, host)
+    let me = none
+    try
+      if via
+        // (Through a proxy: a plain connection to it, CONNECT, then TLS inside the tunnel, as the host's.)
+        state.socket = wait tcpConnect(state, {tls: false, start: () => Bun.connect({hostname: via.host, port: via.port, allowHalfOpen: true, socket: state.handlers})})
+        me = tcpHandle(state)
+        let ask = `CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${via.auth ? `Proxy-Authorization: Basic ${via.auth}\r\n` : ""}\r\n`
+        wait me.write(ask)
+        let head = new TextDecoder().decode(wait me.readUntil("\r\n\r\n"))
+        let status = +(head.split(" ")[1] ?? 0)
+        if status != 200
+          me.close()
+          throw tcpFailed(`tcp: the proxy at ${via.host}:${via.port} would not connect to ${host}:${port} (${head.split("\r\n")[0]})`, status == 407 ? "auth" : "refused")
+        if tls
+          wait me.startTls({})
+      else
+        // (Bun says a name with no address is a refusal: the name is looked up first, and connected to by its address.)
+        let address = wait tcpLookup(host)
+        state.socket = wait tcpConnect(state, {tls, start: () => Bun.connect({hostname: address, port, allowHalfOpen: true, tls: tls ? tcpTlsOptions(host, o) : undefined, socket: state.handlers})})
+        state.tls = tls
+        me = tcpHandle(state)
+    catch e
+      me?.close()
+      if room
+        room.held = Math.max(0, room.held - 1)
+        tcpPoolWake(room)
+      throw e
+    if room
+      room.held = Math.max(0, room.held - 1)
+      room.out += 1
+    return me
+
+  // A host's first address (an address is its own); a name with none fails, as "lookup".
+  fn tcpLookup(host) as tclk
+    let bare = host.startsWith("[") ? host.slice(1, -1) : host
+    if new RegExp("^[0-9.]+$").test(bare) || bare.includes(":")
+      return bare
+    try
+      let found = wait require("node:dns").promises.lookup(bare)
+      return found.address
+    catch e
+      throw tcpFailed(`tcp: there is no host ${host} (${e?.code ?? e?.message ?? e})`, "lookup")
+
+  // The proxy a connection goes through: `proxy: "http://user:pass@host:port"`, or `true` for
+  // HTTPS_PROXY's (none where NO_PROXY names the host); none for none.
+  fn tcpProxyOf(proxy, host) as tcpx
+    let said = proxy == true ? (process.env.HTTPS_PROXY ?? process.env.https_proxy ?? "") : proxy ?? ""
+    if !said
+      return none
+    if proxy == true
+      let skip = String(process.env.NO_PROXY ?? process.env.no_proxy ?? "").split(",").map(w => w.trim().toLowerCase()).filter(w => w)
+      let name = host.toLowerCase()
+      if skip.some(w => w == "*" || name == w.replace(new RegExp("^\\."), "") || name.endsWith(w.startsWith(".") ? w : "." + w))
+        return none
+    let address = undefined
+    try
+      address = new URL(String(said).includes("://") ? String(said) : "http://" + said)
+    catch
+      throw tcpFailed(`tcp: ${said} is not a proxy's address (http://host:port)`, "invalid")
+    if address.protocol != "http:"
+      throw tcpFailed(`tcp: a proxy is reached over http:// (CONNECT); ${address.protocol}// is not taken`, "invalid")
+    let auth = address.username ? btoa(decodeURIComponent(address.username) + ":" + decodeURIComponent(address.password)) : ""
+    return {host: address.hostname, port: +(address.port || 80), auth}
+
+  // The handle a program holds.
+  fn tcpHandle(state) as tch
+    let me = none
+    fn checkOpen(what)
+      if state.closed || !state.socket
+        throw state.error ?? tcpFailed(`tcp: the connection to ${state.host}:${state.port} is closed (${what})`, "closed")
+    fn read(n, ms)
+      if !Number.isInteger(n) || n < 0
+        throw tcpFailed(`tcp: read takes how many bytes, a whole number (not ${n})`, "invalid")
+      let there = wait tcpWaitFor(state, tcpLimit(state, ms), `no ${n} bytes`, () => state.held.length - state.at >= n)
+      if !there
+        throw state.error ?? tcpFailed(`tcp: ${state.host}:${state.port} ended the connection with ${state.held.length - state.at} of the ${n} bytes asked for`, "closed")
+      return tcpTakeBytes(state, n)
+    fn readUntil(delimiter, ms)
+      let needle = typeof delimiter == "string" ? new TextEncoder().encode(delimiter) : delimiter
+      if !needle?.length
+        throw tcpFailed("tcp: readUntil takes what ends the part: a text or bytes, not empty", "invalid")
+      let max = state.o.max ?? 16777216
+      let found = -1
+      let looked = state.at
+      let there = wait tcpWaitFor(state, tcpLimit(state, ms), "no end of the part", () =>
+        found = findBytes(state.held, needle, looked)
+        if found < 0
+          looked = Math.max(state.at, state.held.length - needle.length + 1)
+          if state.held.length - state.at > max
+            throw tcpFailed(`tcp: more than ${max} bytes from ${state.host}:${state.port} and no end of the part (max)`, "toobig")
+        return found >= 0
+      )
+      if !there
+        throw state.error ?? tcpFailed(`tcp: ${state.host}:${state.port} ended the connection before the end of the part`, "closed")
+      let out = tcpTakeBytes(state, found - state.at)
+      tcpTakeBytes(state, needle.length)
+      return out
+    fn readSome(ms)
+      let there = wait tcpWaitFor(state, tcpLimit(state, ms), "nothing", () => state.held.length > state.at)
+      if !there
+        if state.error
+          throw state.error
+        return none
+      return tcpTakeBytes(state, state.held.length - state.at)
+    fn line(ms)
+      let there = wait tcpWaitFor(state, tcpLimit(state, ms), "no line", () => state.held.indexOf(10, state.at) >= 0)
+      if !there
+        if state.error
+          throw state.error
+        if state.held.length > state.at
+          return new TextDecoder().decode(tcpTakeBytes(state, state.held.length - state.at))
+        return none
+      let piece = tcpTakeBytes(state, state.held.indexOf(10, state.at) - state.at + 1)
+      let text = new TextDecoder().decode(piece.subarray(0, piece.length - 1))
+      return text.endsWith("\r") ? text.slice(0, -1) : text
+    fn write(data)
+      checkOpen("write")
+      let rest = typeof data == "string" ? new TextEncoder().encode(data) : data
+      if !(rest instanceof Uint8Array)
+        throw tcpFailed("tcp: write takes text or bytes", "invalid")
+      let ms = tcpLimit(state, none)
+      let deadline = ms ? Date.now() + ms : 0
+      while rest.length
+        checkOpen("write")
+        let sent = state.socket.write(rest)
+        if sent < 0
+          throw state.error ?? tcpFailed(`tcp: the connection to ${state.host}:${state.port} is closed (write)`, "closed")
+        rest = rest.subarray(sent)
+        if rest.length
+          let left = deadline ? deadline - Date.now() : 0
+          if deadline && left <= 0
+            throw tcpFailed(`tcp: ${state.host}:${state.port} took nothing more in ${ms} ms`, "timeout")
+          let timer = none
+          wait new Promise(ok =>
+            state.drains.push(ok)
+            if deadline
+              timer = setTimeout(ok, left)
+          )
+          clearTimeout(timer)
+      return none
+    fn startTls(options)
+      checkOpen("startTls")
+      if state.tls
+        throw tcpFailed(`tcp: the connection to ${state.host}:${state.port} is already TLS`, "invalid")
+      let more = {...state.o, ...options}
+      state.o = more
+      state.held = new Uint8Array(0)
+      state.at = 0
+      let old = state.socket
+      let upgraded = wait tcpConnect(state, {tls: true, start: () =>
+        let pair = old.upgradeTLS({tls: tcpTlsOptions(state.host, more), socket: state.handlers})
+        state.socket = pair[1]
+        return none
+      })
+      state.socket = upgraded
+      state.tls = true
+      return none
+    fn end()
+      if state.socket && !state.closed
+        state.socket.shutdown()
+      return none
+    fn close()
+      if !state.closed
+        state.closed = true
+        state.ended = true
+        try
+          state.socket?.end()
+        catch
+          state.closed = true
+        try
+          state.socket?.terminate?.()
+        catch
+          state.closed = true
+        state.wake()
+      tcpSockets.delete(me)
+      tcpPoolLeft(state)
+      return none
+    // Back to its pool, for the next `tcp.take` of it; closed if it has none, is closed, or
+    // still holds bytes nobody read (it would hand them to whoever took it next).
+    fn give()
+      if !state.pool || state.closed || state.ended || state.error || state.held.length > state.at
+        close()
+        return none
+      let room = tcpPoolsHeld.get(state.pool)
+      if !room
+        close()
+        return none
+      room.out = Math.max(0, room.out - 1)
+      state.given = true
+      let idle = {me, state, timer: none}
+      if room.idle > 0
+        idle.timer = setTimeout(() =>
+          room.free.splice(room.free.indexOf(idle) >>> 0, 1)
+          state.given = false
+          room.out += 1
+          close()
+        , room.idle)
+      room.free.push(idle)
+      tcpPoolWake(room)
+      return none
+    fn keep(key, value)
+      state.notes.set(String(key), value)
+      return none
+    fn kept(key) = state.notes.get(String(key))
+    me = {
+      get host() => state.host
+      get port() => state.port
+      get tls() => state.tls
+      get open() => !state.closed && !state.ended && !state.error
+      get pool() => state.pool
+      read
+      readUntil
+      readSome
+      line
+      write
+      startTls
+      end
+      close
+      give
+      keep
+      kept
+    }
+    tcpSockets.add(me)
+    return me
+
+  // A pool: how many may be out, how long one may stand idle, those given back.
+  fn tcpPoolOf(name, settings) as tcpo
+    let room = tcpPoolsHeld.get(name)
+    if !room
+      room = {name, size: 10, idle: 30000, out: 0, held: 0, free: [], wakers: []}
+      tcpPoolsHeld.set(name, room)
+    if settings?.size != none
+      room.size = Math.max(1, settings.size)
+    if settings?.idle != none
+      room.idle = Math.max(0, settings.idle)
+    return room
+
+  fn tcpPoolWake(room) as tcpw
+    let next = room.wakers.shift()
+    if next
+      next()
+
+  // A connection of a pool is gone (closed while out, or idle past its time): its room is free.
+  fn tcpPoolLeft(state) as tcpf
+    if !state.pool || state.left
+      return
+    state.left = true
+    let room = tcpPoolsHeld.get(state.pool)
+    if !room
+      return
+    if state.given
+      return
+    room.out = Math.max(0, room.out - 1)
+    tcpPoolWake(room)
+
+  // `tcp.take(name, {size, idle, wait})`: an idle connection of the pool, still open; or none,
+  // which says there is room for one more, held for the next `tcp.open(…, {pool: name})`
+  // (for a minute at most); or, with all `size` out, the first given back within `wait` ms.
+  fn tcpTake(name, settings) as TCT
+    let room = tcpPoolOf(String(name), settings)
+    let ms = settings?.wait ?? 10000
+    let deadline = Date.now() + ms
+    while true
+      while room.free.length
+        let idle = room.free.pop()
+        clearTimeout(idle.timer)
+        idle.state.given = false
+        if idle.me.open
+          room.out += 1
+          return wait idle.me
+        // (One the other side closed while it stood idle: it held no room, and is let go.)
+        idle.state.left = true
+        idle.me.close()
+      if room.out + room.held < room.size
+        room.held += 1
+        setTimeout(() =>
+          room.held = Math.max(0, room.held - 1)
+        , 60000)
+        return none
+      let left = deadline - Date.now()
+      if left <= 0
+        throw tcpFailed(`tcp.take: all ${room.size} connections of "${room.name}" are in use, and none was given back in ${ms} ms`, "busy")
+      let timer = none
+      let waker = none
+      wait new Promise(ok =>
+        waker = ok
+        room.wakers.push(ok)
+        timer = setTimeout(ok, left)
+      )
+      clearTimeout(timer)
+      let at = room.wakers.indexOf(waker)
+      if at >= 0
+        room.wakers.splice(at, 1)
+
+  // `tcp.pools()`: how each pool stands, for a health page.
+  fn tcpPools() as TCPS = [...tcpPoolsHeld.values()].map(room => ({name: room.name, size: room.size, out: room.out, idle: room.free.length}))
+
+// `ws.open(url, options)`: a WebSocket from the back end.
+part WSC needs TCP
+  let wsClients as wscs = new Set()
+
+  onStop(46, () =>
+    for one in [...wsClients]
+      one.close(1001, "the back end is stopping")
+  )
+
+  fn wsOpen(url, options) as WSO
+    let o = options ?? {}
+    let address = String(url)
+    if !address.startsWith("ws://") && !address.startsWith("wss://")
+      throw tcpFailed(`ws.open: ${address} is not a ws:// or wss:// address`, "invalid")
+    let again = o.reconnect == true ? {} : o.reconnect ? o.reconnect : none
+    let tries = again?.tries ?? 10
+    let pause = again?.wait ?? 500
+    let most = again?.most ?? 30000
+    let max = o.max ?? 10000
+    let ms = o.timeout != none ? o.timeout : tcpWait()
+    let state = {socket: none, queue: [], wakers: [], state: "connecting", code: 0, reason: "", opens: 0, asked: false, protocol: "", pings: [], dropped: 0}
+    let wake = () =>
+      for waker in state.wakers.splice(0)
+        waker()
+    let me = none
+    fn push(message)
+      state.queue.push(message)
+      if state.queue.length > max
+        state.queue.shift()
+        state.dropped += 1
+      wake()
+    // One connection: what comes back says how it went (opened, or why not).
+    fn dial()
+      return new Promise(settle =>
+        let socket = undefined
+        let done = false
+        let timer = ms ? setTimeout(() =>
+          if !done
+            done = true
+            try
+              socket?.close()
+            catch
+              done = true
+            settle({ok: false, kind: "timeout", words: `ws: ${address} did not open in ${ms} ms`})
+        , ms) : none
+        try
+          socket = new WebSocket(address, {headers: o.headers ?? undefined, protocols: o.protocols ?? undefined})
+        catch e
+          clearTimeout(timer)
+          settle({ok: false, kind: "invalid", words: `ws: ${address}: ${e?.message ?? e}`})
+          return none
+        socket.binaryType = "arraybuffer"
+        socket.onopen = () =>
+          if done
+            return none
+          done = true
+          clearTimeout(timer)
+          state.socket = socket
+          state.state = "open"
+          state.protocol = socket.protocol ?? ""
+          state.opens += 1
+          if state.opens > 1
+            push({text: "", bytes: new Uint8Array(0), binary: false, reopened: true})
+          settle({ok: true})
+        socket.onmessage = e =>
+          if typeof e.data == "string"
+            push({text: e.data, bytes: new TextEncoder().encode(e.data), binary: false, reopened: false})
+          else
+            let b = new Uint8Array(e.data)
+            push({text: "", bytes: b, binary: true, reopened: false})
+        socket.addEventListener("pong", () =>
+          for waiter in state.pings.splice(0)
+            waiter()
+        )
+        socket.onerror = e =>
+          if !done
+            done = true
+            clearTimeout(timer)
+            settle({ok: false, kind: "refused", words: `ws: ${address}: ${e?.message ?? "it did not open"}`})
+        socket.onclose = e =>
+          if !done
+            done = true
+            clearTimeout(timer)
+            settle({ok: false, kind: "refused", words: `ws: ${address} closed as it opened (${e.code}${e.reason ? " " + e.reason : ""})`})
+            return none
+          if state.socket != socket
+            return none
+          state.code = e.code
+          state.reason = e.reason ?? ""
+          state.socket = none
+          if state.asked || !again
+            state.state = "closed"
+            wsClients.delete(me)
+            wake()
+            return none
+          state.state = "reconnecting"
+          redial()
+      )
+    // Again, after a pause that doubles each time (with a little chance in it), up to `most`.
+    fn redial()
+      for turn in 0..(tries || 1000000000)
+        let pauseNow = Math.min(most, pause * 2 ** turn) * (0.8 + Math.random() * 0.4)
+        wait new Promise(ok => setTimeout(ok, pauseNow))
+        if state.asked
+          break
+        let how = wait dial()
+        if how.ok
+          return none
+      state.state = "closed"
+      wsClients.delete(me)
+      wake()
+    let first = wait dial()
+    if !first.ok
+      throw tcpFailed(first.words, first.kind)
+    fn send(data)
+      if state.state != "open"
+        throw tcpFailed(`ws: ${address} is ${state.state}: nothing can be sent now`, "closed")
+      if typeof data != "string" && !(data instanceof Uint8Array)
+        throw tcpFailed("ws: send takes text or bytes", "invalid")
+      state.socket.send(data)
+      return none
+    fn next(limit)
+      let wait_ms = limit != none ? limit : 0
+      let deadline = wait_ms ? Date.now() + wait_ms : 0
+      while !state.queue.length
+        if state.state == "closed"
+          return none
+        let left = deadline ? deadline - Date.now() : 0
+        if deadline && left <= 0
+          throw tcpFailed(`ws: nothing came from ${address} in ${wait_ms} ms`, "timeout")
+        let timer = none
+        wait new Promise(ok =>
+          state.wakers.push(ok)
+          if deadline
+            timer = setTimeout(ok, left)
+        )
+        clearTimeout(timer)
+      return state.queue.shift()
+    fn ping(limit)
+      if state.state != "open"
+        throw tcpFailed(`ws: ${address} is ${state.state}: no ping can be sent`, "closed")
+      let began = Date.now()
+      let limitNow = limit ?? (ms || 30000)
+      let timer = none
+      let answered = wait new Promise(ok =>
+        state.pings.push(() => ok(true))
+        timer = setTimeout(() => ok(false), limitNow)
+        state.socket.ping()
+      )
+      clearTimeout(timer)
+      if !answered
+        throw tcpFailed(`ws: ${address} did not answer a ping in ${limitNow} ms`, "timeout")
+      return Date.now() - began
+    fn close(code, reason)
+      state.asked = true
+      if state.socket
+        try
+          state.socket.close(code ?? 1000, reason ?? "")
+        catch
+          state.asked = true
+      state.state = "closed"
+      wsClients.delete(me)
+      wake()
+      return none
+    me = {
+      get url() => address
+      get state() => state.state
+      get protocol() => state.protocol
+      get code() => state.code
+      get reason() => state.reason
+      get opens() => state.opens
+      get dropped() => state.dropped
+      send
+      next
+      ping
+      close
+    }
+    wsClients.add(me)
+    return me

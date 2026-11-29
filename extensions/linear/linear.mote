@@ -1,0 +1,356 @@
+// Linear: a workspace's issues and their comments over Linear's GraphQL API, and what Linear
+// posts the program (its webhooks), from the back end. An extension: ordinary Mote, taken with
+//
+//   use "pkg:linear/linear.mote"          issues listed (a filter, by cursor), got, made and
+//                                         changed; comments; teams and their states; the
+//                                         webhook checked and each delivery done once in a job
+//
+// Settings of the back end's surroundings:
+//
+//   LINEAR_KEY        a personal API key (lin_api_…, Settings → Security & access), read with
+//                     `secret`: the back end does not start without it, and it is never
+//                     written to the log. Every call takes a `token`: "" for this one, or
+//                     another: a person's OAuth access token (sent as a bearer).
+//   LINEAR_WEBHOOK_SECRET   the webhook's signing secret (Settings → API → Webhooks), a secret.
+//   LINEAR_API        another address for the API (a stand-in, in tests). Unset:
+//                     https://api.linear.app/graphql.
+//   LINEAR_WAIT       the longest wait for Linear's limit to reset, in seconds (30 unsaid).
+//
+// Every call can fail, with a sentence (Linear's own message) and a kind:
+//
+//   "auth"       the key is wrong or may not do this
+//   "missing"    no such issue, team, state or person
+//   "invalid"    Linear did not take what was asked (a field, an input)
+//   "limited"    Linear's limit for this key is spent (requests or complexity an hour), after
+//                the wait the call makes; `data.reset` says when it resets (milliseconds)
+//   "linear"     Linear broke (5xx, an internal error)
+//   "offline"    Linear did not answer
+//
+// with `data: {status, code, path}`.
+//
+// The requests go through pkg:graphql: the program's mote.toml names it beside linear
+// (`graphql = "…/extensions/graphql"`).
+use "pkg:graphql/graphql.mote"
+
+wants fn linearEvent(e: LinearEventIn): bool = true
+wants fn linearIssueChanged(action: string, i: LinearIssue): bool = true
+
+fn linearOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn linearBase(): string = linearOr(env("LINEAR_API"), "https://api.linear.app/graphql")
+
+fn linearMaxWait(): number = Number(env("LINEAR_WAIT")) || 30
+
+// The authorization header: a personal key as it is; another token (OAuth) as a bearer.
+fn linearAuth(token: string): string
+  if token == "" return secret("LINEAR_KEY")
+  return token.startsWith("lin_api_") ? token : `Bearer ${token}`
+
+fn linearText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn linearArr(v: json): json[]
+  if v == none return []
+  return v
+
+fn linearKind(status: number, code: string, type: string): string
+  let c = code.toUpperCase()
+  let t = type.toLowerCase()
+  if c == "RATELIMITED" || status == 429 return "limited"
+  if c == "AUTHENTICATION_ERROR" || c == "FORBIDDEN" || t.includes("authentication") || t.includes("forbidden") || status == 401 || status == 403 return "auth"
+  if c == "ENTITY_NOT_FOUND" || c == "NOT_FOUND" || t.includes("not found") || t.includes("entity") return "missing"
+  if c == "INTERNAL_SERVER_ERROR" || t.includes("internal") || status >= 500 return "linear"
+  return "invalid"
+
+// Until when Linear said its limit for this back end's key is spent (milliseconds).
+model LinearHold
+  key: string key
+  until: number
+
+fn linearWaitFor()
+  let held = LinearHold.get("api")?
+  if held == none return
+  let wait = held.until - now()
+  if wait <= 0 return
+  if wait > linearMaxWait() * 1000
+    fail(`Linear's limit is spent: it resets in ${Math.ceil(wait / 1000)} s.`, {kind: "limited", data: {status: 400, code: "RATELIMITED", path: "", reset: held.until}})?
+  time.sleep(wait)
+
+fn linearHeld(until: number)
+  if LinearHold.get("api")? == none
+    LinearHold.add({key: "api", until}) else none
+  else
+    LinearHold.set("api", {until}) else none
+
+// One GraphQL request (pkg:graphql's `graphqlAnswer`): the query, its variables, and what came
+// back as `data`, or the failure Linear's first error is. A spent limit (Linear's RATELIMITED,
+// or a 429) is waited out until the limit resets, once, when that is within LINEAR_WAIT.
+fn linearQuery(query: string, variables: json, token: string): json
+  let tries = 0
+  while true
+    tries += 1
+    linearWaitFor()?
+    let a = graphqlAnswer(linearBase(), query, variables, {authorization: linearAuth(token), retries: 0}) else err => fail("Linear did not answer.", {kind: "offline", data: {status: 0, code: "", path: ""}})?
+    if a.status >= 200 && a.status < 300 && a.errors.length == 0 && a.data != none
+      return a.data
+    let e: GraphqlError = a.errors.length > 0 ? a.errors[0] : {message: a.said, code: "", path: "", extensions: {}}
+    let ext: json = e.extensions
+    let code = linearText(ext?.code)
+    let type = linearText(ext?.type)
+    let kind = a.errors.length == 0 && a.status >= 500 ? "linear" : linearKind(a.status, code, type)
+    if kind == "limited" && tries < 2
+      let reset = Number(a.headers["x-ratelimit-requests-reset"] ?? a.headers["x-ratelimit-complexity-reset"] ?? 0) || now() + 60000
+      linearHeld(reset)?
+      if reset - now() <= linearMaxWait() * 1000
+        continue
+    let said = linearText(ext?.userPresentableMessage) != "" ? linearText(ext?.userPresentableMessage) : e.message
+    let data = {status: a.status, code, path: e.path, reset: kind == "limited" ? Number(a.headers["x-ratelimit-requests-reset"] ?? 0) || 0 : 0}
+    log.warn("linear: a request was refused", data)
+    fail(`Linear: ${said == "" ? `answered ${a.status}` : said}`, {kind, data})?
+  return none
+
+// ---- What comes back, typed
+
+shape LinearState
+  id: string
+  name: string
+  // "triage", "backlog", "unstarted", "started", "completed" or "canceled".
+  type: string
+
+shape LinearPerson
+  id: string
+  name: string
+  email: string
+
+shape LinearIssue
+  id: string
+  // "ENG-12": the team's key and the issue's number.
+  identifier: string
+  title: string
+  // Markdown.
+  description: string
+  url: string
+  // 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+  priority: number
+  estimate: number?
+  // "2026-12-01", or "".
+  due: string
+  state: LinearState
+  team: string
+  teamKey: string
+  // "" when no one is.
+  assignee: string
+  assigneeName: string
+  labels: string[]
+  created: string
+  updated: string
+
+shape LinearIssues
+  issues: LinearIssue[]
+  // The cursor of the next page ("" at the end).
+  next: string
+
+shape LinearComment
+  id: string
+  // Markdown.
+  body: string
+  url: string
+  user: string
+  userName: string
+  created: string
+
+shape LinearComments
+  comments: LinearComment[]
+  next: string
+
+shape LinearTeam
+  id: string
+  key: string
+  name: string
+
+// The fields asked of every issue.
+fn linearIssueFields(): string = "id identifier title description url priority estimate dueDate createdAt updatedAt state { id name type } team { id key } assignee { id name } labels { nodes { name } }"
+
+fn linearIssueOf(j: json): LinearIssue
+  let est = j.estimate
+  return {id: linearText(j.id), identifier: linearText(j.identifier), title: linearText(j.title), description: linearText(j.description), url: linearText(j.url), priority: Number(j.priority ?? 0) || 0, estimate: est == none ? none : Number(est), due: linearText(j.dueDate), state: {id: linearText(j.state?.id), name: linearText(j.state?.name), type: linearText(j.state?.type)}, team: linearText(j.team?.id ?? j.teamId), teamKey: linearText(j.team?.key), assignee: linearText(j.assignee?.id ?? j.assigneeId), assigneeName: linearText(j.assignee?.name), labels: linearArr(j.labels?.nodes ?? j.labels).map(l => linearText(l.name)), created: linearText(j.createdAt), updated: linearText(j.updatedAt)}
+
+fn linearCommentOf(j: json): LinearComment = {id: linearText(j.id), body: linearText(j.body), url: linearText(j.url), user: linearText(j.user?.id), userName: linearText(j.user?.name), created: linearText(j.createdAt)}
+
+// ---- Issues
+
+// One page of issues (50 unsaid, 250 at most), the latest changed first. `filter` is Linear's
+// IssueFilter: `{team: {key: {eq: "ENG"}}, state: {type: {nin: ["completed", "canceled"]}}}`,
+// `{assignee: {email: {eq: "ada@x.test"}}}`, `{labels: {name: {eq: "bug"}}}`; none for all.
+fn linearIssues(filter: json, size: number, cursor: string, token: string): LinearIssues
+  let d = linearQuery(`query Issues($filter: IssueFilter, $first: Int, $after: String) { issues(filter: $filter, first: $first, after: $after, orderBy: updatedAt) { nodes { ${linearIssueFields()} } pageInfo { hasNextPage endCursor } } }`, {filter, first: Math.min(250, size <= 0 ? 50 : size), after: cursor == "" ? none : cursor}, token)?
+  let page = d.issues ?? {}
+  return {issues: linearArr(page.nodes).map(linearIssueOf), next: page.pageInfo?.hasNextPage == true ? linearText(page.pageInfo?.endCursor) : ""}
+
+// Every page of them, up to `most`.
+fn linearAllIssues(filter: json, most: number, token: string): LinearIssue[]
+  let out: LinearIssue[] = []
+  let cursor = ""
+  while out.length < most
+    let page = linearIssues(filter, Math.min(100, most - out.length), cursor, token)?
+    for i in page.issues
+      out.push(i)
+    if page.next == "" || page.issues.length == 0
+      break
+    cursor = page.next
+  return out.slice(0, most)
+
+// One issue, by its id or its identifier ("ENG-12").
+fn linearIssue(id: string, token: string): LinearIssue
+  let d = linearQuery(`query Issue($id: String!) { issue(id: $id) { ${linearIssueFields()} } }`, {id}, token)?
+  if d.issue == none fail(`Linear: there is no issue ${id}`, {kind: "missing", data: {status: 200, code: "", path: "issue"}})?
+  return linearIssueOf(d.issue)
+
+// What a new issue is: a team, a title, and what else is said. `description` is Markdown.
+shape LinearNew
+  team: string
+  title: string
+  description: string?
+  priority: number?
+  assignee: string?
+  state: string?
+  labels: string[]?
+  estimate: number?
+  due: string?
+  parent: string?
+  project: string?
+
+fn linearInput(n: json): json
+  let all = {teamId: n.team, title: n.title, description: n.description, priority: n.priority, assigneeId: n.assignee, stateId: n.state, labelIds: n.labels, estimate: n.estimate, dueDate: n.due, parentId: n.parent, projectId: n.project}
+  let out = {}
+  for k in Object.keys(all)
+    if all[k] != none
+      out[k] = all[k]
+  return out
+
+fn linearIssueCreate(n: LinearNew, token: string): LinearIssue
+  let d = linearQuery(`mutation Make($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${linearIssueFields()} } } }`, {input: linearInput(n)}, token)?
+  if d.issueCreate?.success != true fail("Linear did not make the issue.", {kind: "linear", data: {status: 200, code: "", path: "issueCreate"}})?
+  return linearIssueOf(d.issueCreate.issue)
+
+// What changes of an issue: only what is said.
+shape LinearChange
+  title: string?
+  description: string?
+  priority: number?
+  assignee: string?
+  state: string?
+  labels: string[]?
+  estimate: number?
+  due: string?
+  team: string?
+
+fn linearIssueUpdate(id: string, c: LinearChange, token: string): LinearIssue
+  let d = linearQuery(`mutation Change($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${linearIssueFields()} } } }`, {id, input: linearInput(c)}, token)?
+  if d.issueUpdate?.success != true fail("Linear did not change the issue.", {kind: "linear", data: {status: 200, code: "", path: "issueUpdate"}})?
+  return linearIssueOf(d.issueUpdate.issue)
+
+// ---- Comments
+
+fn linearComment(issue: string, body: string, token: string): LinearComment
+  let d = linearQuery("mutation Say($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id body url createdAt user { id name } } } }", {input: {issueId: issue, body}}, token)?
+  if d.commentCreate?.success != true fail("Linear did not take the comment.", {kind: "linear", data: {status: 200, code: "", path: "commentCreate"}})?
+  return linearCommentOf(d.commentCreate.comment)
+
+fn linearComments(issue: string, cursor: string, token: string): LinearComments
+  let d = linearQuery("query Comments($id: String!, $after: String) { issue(id: $id) { comments(first: 100, after: $after) { nodes { id body url createdAt user { id name } } pageInfo { hasNextPage endCursor } } } }", {id: issue, after: cursor == "" ? none : cursor}, token)?
+  let page = d.issue?.comments ?? {}
+  return {comments: linearArr(page.nodes).map(linearCommentOf), next: page.pageInfo?.hasNextPage == true ? linearText(page.pageInfo?.endCursor) : ""}
+
+// ---- Teams, their states, who the key is
+
+fn linearTeams(token: string): LinearTeam[]
+  let d = linearQuery("query { teams(first: 250) { nodes { id key name } } }", {}, token)?
+  return linearArr(d.teams?.nodes).map(t => ({id: linearText(t.id), key: linearText(t.key), name: linearText(t.name)}))
+
+// A team's workflow states (its columns), by the team's id.
+fn linearStates(team: string, token: string): LinearState[]
+  let d = linearQuery("query States($team: ID) { workflowStates(first: 250, filter: {team: {id: {eq: $team}}}) { nodes { id name type position } } }", {team}, token)?
+  return linearArr(d.workflowStates?.nodes).map(s => ({id: linearText(s.id), name: linearText(s.name), type: linearText(s.type)}))
+
+fn linearMe(token: string): LinearPerson
+  let d = linearQuery("query { viewer { id name email } }", {}, token)?
+  return {id: linearText(d.viewer?.id), name: linearText(d.viewer?.name), email: linearText(d.viewer?.email)}
+
+// ---- Webhooks
+
+// A delivery of Linear's, as the program is told it.
+shape LinearEventIn
+  // "create", "update" or "remove".
+  action: string
+  // "Issue", "Comment", "IssueLabel", "Project", "Cycle", "Reaction", …
+  type: string
+  // The entity, as Linear sent it.
+  data: json
+  // For "update": the fields as they were before.
+  updatedFrom: json
+  url: string
+  actor: string
+  // When it happened (ISO 8601).
+  at: string
+
+// Each delivery once, by Linear's id for it (the Linear-Delivery header).
+model LinearDelivery
+  id: string key
+  body: string
+  state: string = "waiting"
+  at: time = now
+  index at
+
+// The signature alone (webhook.check's "linear"); the moment, in the body, is held to below.
+fn linearSigned(signature: string, body: string, key: string): bool
+  webhook.check({body, headers: {"linear-signature": signature}}, "linear", key)?
+  return true
+
+shape LinearVerdict
+  ok: bool
+  why: string
+
+// Whether a delivery is Linear's: `Linear-Signature` the hex HMAC-SHA256 of the body under the
+// webhook's secret, and its `webhookTimestamp` (milliseconds) within a minute of `at`.
+fn linearVerify(signature: string, body: string, key: string, at: number): LinearVerdict
+  if signature == "" return {ok: false, why: "the delivery has no Linear-Signature"}
+  let good = linearSigned(signature, body, key) else err => false
+  if !good return {ok: false, why: "the signature is not this body's under the webhook's secret"}
+  let j = (JSON.parse(body) else err => none)
+  let stamp = Number(j?.webhookTimestamp ?? 0) || 0
+  if Math.abs(at - stamp) > 60000 return {ok: false, why: "the delivery is more than a minute old (or from the future): a replay is refused"}
+  return {ok: true, why: ""}
+
+// Linear posts here. Nothing is believed before the signature is; each delivery is kept by its
+// id and answered at once, and done in a job.
+server route POST "/linear/webhook"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  let verdict = linearVerify(req.header("linear-signature") ?? "", body, secret("LINEAR_WEBHOOK_SECRET"), now())
+  if !verdict.ok
+    log.warn("linear: a delivery was refused", {why: verdict.why})
+    return {status: 400, json: {error: verdict.why}}
+  let id = req.header("linear-delivery") ?? ""
+  let key = id == "" ? crypto.hash(body)? : id
+  let kept = false
+  atomic
+    if LinearDelivery.get(key)? == none
+      LinearDelivery.add({id: key, body})?
+      linearDeliver(key)
+      kept = true
+  return {status: 200, json: {received: true, again: !kept}}
+
+job fn linearDeliver(id: string) retries=8
+  let d = LinearDelivery.get(id)?
+  if d == none || d.state == "done" return
+  let j = JSON.parse(d.body)
+  let e: LinearEventIn = {action: linearText(j.action), type: linearText(j.type), data: j.data ?? {}, updatedFrom: j.updatedFrom ?? {}, url: linearText(j.url), actor: linearText(j.actor?.name ?? j.actor?.id), at: linearText(j.createdAt)}
+  if e.type == "Issue"
+    linearIssueChanged(e.action, linearIssueOf(e.data))?
+  linearEvent(e)?
+  LinearDelivery.set(id, {state: "done", body: ""})?
+
+// What is kept of deliveries goes after a month.
+server every 86400000
+  LinearDelivery.del({at: before(now() - 30 * 86400000)})?

@@ -1,0 +1,119 @@
+// Twilio: text messages, and checking a phone number with a code (Verify), over Twilio's
+// HTTP API. An extension: ordinary Mote, taken with
+//
+//   use "pkg:twilio/twilio.mote"
+//
+// Settings of the back end's surroundings:
+//
+//   TWILIO_SID        the account's SID (AC…)
+//   TWILIO_TOKEN      its auth token. Read with `secret`: the back end does not start without
+//                     it, and it is never written to the log.
+//   TWILIO_FROM       the number messages are from (+15551234567), or a Messaging Service
+//                     (MG…)
+//   TWILIO_VERIFY     the Verify service's SID (VA…), for twilioVerify / twilioCheck
+//   TWILIO_STATUS     the whole address of this back end's `/twilio/status` route, as Twilio
+//                     reaches it (https://shop.example/twilio/status): a message then says
+//                     how it went (fn twilioStatus), signed, and checked
+//   TWILIO_API  TWILIO_VERIFY_API   other addresses (stand-ins, in tests)
+//
+// Every call can fail with a sentence (Twilio's own message) and a kind: "invalid" (Twilio's
+// `code` is in data: 21211 not a number, 21610 the person said STOP, …), "auth", "limited",
+// "twilio" (5xx), "offline".
+wants fn twilioStatus(s: TwilioStatus): bool = true
+
+fn twilioOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn twilioAuth(): json = {user: env("TWILIO_SID"), password: secret("TWILIO_TOKEN")}
+
+shape TwilioMessage
+  sid: string
+  // "queued", "accepted", "sending", "sent", "delivered", "undelivered", "failed".
+  status: string
+  to: string
+  from: string
+  // How many parts the text was sent in.
+  segments: number
+
+shape TwilioVerification
+  sid: string
+  // "pending" until the code is right, then "approved"; "canceled", "expired".
+  status: string
+  to: string
+  channel: string
+
+// What Twilio said a message came to (its status callback).
+shape TwilioStatus
+  sid: string
+  status: string
+  to: string
+  error: string
+
+fn twilioText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn twilioKind(status: number): string
+  if status == 401 || status == 403 return "auth"
+  if status == 429 return "limited"
+  if status >= 500 return "twilio"
+  return "invalid"
+
+fn twilioAnswer(what: string, a: json): json
+  if a.ok return a.json
+  let code = Number(a.json?.code ?? 0) || 0
+  let said = twilioText(a.json?.message)
+  log.warn(`twilio: ${what} was refused`, {status: a.status, code})
+  fail(said == "" ? `Twilio could not ${what} (${a.status})` : said, {kind: twilioKind(a.status), data: {status: a.status, code, more: twilioText(a.json?.more_info)}})?
+  return none
+
+// A number as Twilio takes it: E.164, a + and digits (spaces, dashes, dots and brackets are
+// taken out). Anything else is refused before anything is sent.
+fn twilioNumber(n: string): string
+  let bare = n.replaceAll(" ", "").replaceAll("-", "").replaceAll(".", "").replaceAll("(", "").replaceAll(")", "")
+  if !re.test(bare, r"^\+[1-9]\d{6,14}$") fail(`That is not a phone number with its country: ${n} (write it +15551234567)`, {kind: "invalid"})?
+  return bare
+
+// Sends a text message. Twilio's API keeps no idempotency key for a message, so a send is
+// not tried again by itself (a try that reached Twilio would be a second text): from a
+// `job fn`, keep what was sent in a row and look before sending.
+fn twilioSend(to: string, body: string): TwilioMessage
+  let number = twilioNumber(to)?
+  if body == "" fail("A message says something.", {kind: "invalid"})?
+  let from = env("TWILIO_FROM")
+  if from == "" fail("Say who messages are from: set TWILIO_FROM.", {kind: "invalid"})?
+  let base = twilioOr(env("TWILIO_API"), "https://api.twilio.com")
+  let status = env("TWILIO_STATUS")
+  let form = {To: number, Body: body, From: from.startsWith("MG") ? none : from, MessagingServiceSid: from.startsWith("MG") ? from : none, StatusCallback: status == "" ? none : status}
+  let a = net.send("POST", `${base}/2010-04-01/Accounts/${url.encode(env("TWILIO_SID"))}/Messages.json`, {auth: twilioAuth(), form, timeout: 30000}) else err => fail("Twilio did not answer.", {kind: "offline"})?
+  let j = twilioAnswer("send the message", a)?
+  return {sid: twilioText(j.sid), status: twilioText(j.status), to: twilioText(j.to), from: twilioText(j.from), segments: Number(j.num_segments ?? 1) || 1}
+
+fn twilioVerifyBase(): string = `${twilioOr(env("TWILIO_VERIFY_API"), "https://verify.twilio.com")}/v2/Services/${url.encode(env("TWILIO_VERIFY"))}`
+
+// Sends a code to a number ("sms", "call", "whatsapp" or "email"), for twilioCheck.
+fn twilioVerify(to: string, channel: string): TwilioVerification
+  let number = channel == "email" ? to : twilioNumber(to)?
+  let a = net.send("POST", `${twilioVerifyBase()}/Verifications`, {auth: twilioAuth(), form: {To: number, Channel: channel}, timeout: 30000}) else err => fail("Twilio did not answer.", {kind: "offline"})?
+  let j = twilioAnswer("send the code", a)?
+  return {sid: twilioText(j.sid), status: twilioText(j.status), to: twilioText(j.to), channel: twilioText(j.channel)}
+
+// Whether the code the person typed is the one sent to that number: true once it is.
+fn twilioCheck(to: string, code: string): bool
+  let number = to.includes("@") ? to : twilioNumber(to)?
+  if !re.test(code, r"^[0-9A-Za-z]{4,10}$") return false
+  let a = net.send("POST", `${twilioVerifyBase()}/VerificationCheck`, {auth: twilioAuth(), form: {To: number, Code: code}, timeout: 30000}) else err => fail("Twilio did not answer.", {kind: "offline"})?
+  // (A code asked about after it expired, or too often, is a 404: not right.)
+  if a.status == 404 return false
+  let j = twilioAnswer("check the code", a)?
+  return twilioText(j.status) == "approved"
+
+server route POST "/twilio/status"(req) requires anyone limit 600 per minute by ip
+  let address = env("TWILIO_STATUS")
+  if address == "" return {status: 404, text: "TWILIO_STATUS is not set"}
+  // (`X-Twilio-Signature` is the base64 of HMAC-SHA1, under the auth token, of the whole address
+  // followed by each form field's name and value, the names sorted: `webhook.check` refuses what
+  // is not Twilio's, as a 400 and a line of the log. The address is TWILIO_STATUS, as Twilio was
+  // given it, not what a proxy in front made of it.)
+  let fields = webhook.check(req, "twilio", secret("TWILIO_TOKEN"), {url: address})?
+  twilioStatus({sid: twilioText(fields.MessageSid), status: twilioText(fields.MessageStatus), to: twilioText(fields.To), error: twilioText(fields.ErrorCode)}) else err => log.warn("twilio: the program's twilioStatus failed", {why: `${err}`})
+  return {status: 204}

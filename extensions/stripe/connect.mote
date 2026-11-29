@@ -1,0 +1,245 @@
+// Connect: a marketplace or a platform, whose sellers are accounts of Stripe's connected to
+// the program's own.
+//
+//   use "pkg:stripe/connect.mote"        (it takes webhooks.mote)
+//
+//   accounts          stripeAccountFor(user, …): a seller's account, made once (Express or
+//                     Standard), and its onboarding page (Stripe's, no script); account
+//                     sessions for Connect's embedded components; the Express dashboard
+//   kept current      StripeAccount: whether it may take charges and be paid out, and what
+//                     Stripe still needs of it, set by account.updated (read again from
+//                     Stripe) and capability.updated
+//   charges           destination charges (stripeCheckout's `destination` and `fee`, or
+//                     stripeCharge's), direct charges (`account`), and separate charges and
+//                     transfers (stripeTransfer, after a charge of the platform's), with the
+//                     platform's fee
+//   back again        refunds with the transfer reversed and the fee given back
+//                     (stripeRefundWith), transfer reversals, fee refunds
+//   payouts           a connected account's balance and payouts (payments.mote, `account`)
+//   events            POST /stripe/connect/webhook: Connect's own endpoint, with its own
+//                     signing secret (STRIPE_CONNECT_WEBHOOK_SECRET), each event carrying the
+//                     account it is of
+//
+// Any other call for a connected account: stripeRaw(method, path, fields, key, "acct_…"),
+// which sends `Stripe-Account`.
+use "./webhooks.mote"
+
+wants fn stripeAccountChanged(a: StripeAccount): bool = true
+wants fn stripeTransferChanged(t: StripeTransfer): bool = true
+
+// A connected account, as the events left it.
+model StripeAccount
+  id: string key
+  // The program's account it is the seller of.
+  user: string = ""
+  // "express", "standard", "custom", or "" (an account made with `controller` properties).
+  type: string = ""
+  email: string = ""
+  country: string = ""
+  // May it take charges, be paid out; has it given what onboarding asks.
+  charges: bool = false
+  payouts: bool = false
+  submitted: bool = false
+  // What Stripe needs of it, with commas between: now (`due`), already late (`pastDue`),
+  // later (`eventually`); why it is held (`disabled`: "requirements.past_due", …); by when.
+  due: string = ""
+  pastDue: string = ""
+  eventually: string = ""
+  disabled: string = ""
+  deadline: number = 0
+  // Each capability and its status: {card_payments: "active", transfers: "pending"}.
+  capabilities: json = {}
+  // The platform's access was taken back (account.application.deauthorized).
+  gone: bool = false
+  eventAt: number = 0
+  updated: time = now
+  index user
+
+shape StripeTransfer
+  id: string
+  amount: number
+  currency: string
+  destination: string
+  group: string
+  // The charge it was paid from (source_transaction), and what of it was reversed.
+  charge: string
+  reversed: number
+  metadata: json
+
+fn stripeTransferOf(j: json): StripeTransfer
+  return {id: stripeText(j.id), amount: stripeNum(j.amount), currency: stripeText(j.currency), destination: stripeId(j.destination), group: stripeText(j.transfer_group), charge: stripeId(j.source_transaction), reversed: stripeNum(j.amount_reversed), metadata: j.metadata ?? {}}
+
+fn stripeWords(v: json): string
+  let rows: json[] = v ?? []
+  return rows.map(r => stripeText(r)).join(",")
+
+// An account, as Stripe says it, kept.
+fn stripeAccountKeep(j: json, created: number): StripeAccount?
+  let id = stripeText(j.id)
+  if id == "" return none
+  let kept = StripeAccount.get(id)?
+  let caps: json = j.capabilities ?? {}
+  let r = j.requirements
+  let user = stripeText(j.metadata?.user)
+  let row = {user: user != "" ? user : kept?.user ?? "", type: stripeText(j.type), email: stripeText(j.email), country: stripeText(j.country), charges: j.charges_enabled == true, payouts: j.payouts_enabled == true, submitted: j.details_submitted == true, due: stripeWords(r?.currently_due), pastDue: stripeWords(r?.past_due), eventually: stripeWords(r?.eventually_due), disabled: stripeText(r?.disabled_reason), deadline: stripeMs(r?.current_deadline), capabilities: caps, gone: false, eventAt: Math.max(created, kept?.eventAt ?? 0), updated: now()}
+  if kept == none
+    StripeAccount.add({id, ...row})?
+  else
+    StripeAccount.set(id, row)?
+  return StripeAccount.get(id)?
+
+shape StripeAccountAsk
+  // "express" (Stripe's onboarding and a light dashboard: most marketplaces) or "standard"
+  // (the seller's own full Stripe account).
+  type: string
+  country: string?
+  email: string?
+  // What it is to do: ["card_payments", "transfers"] unsaid (Express; Standard asks for itself).
+  capabilities: string[]?
+  // "individual" or "company", if known.
+  business: string?
+
+// A seller's connected account: the one kept for that account of the program's, else made
+// (once: an idempotency key of the account's).
+fn stripeAccountFor(user: string, ask: StripeAccountAsk): StripeAccount
+  let kept = StripeAccount.one({user})?
+  if kept != none return kept
+  if ask.type != "express" && ask.type != "standard"
+    fail(`a connected account here is "express" or "standard", not "${ask.type}"`, {kind: "invalid"})?
+  let wanted = ask.capabilities ?? ["card_payments", "transfers"]
+  let caps: json = {}
+  for c in wanted
+    caps[c] = {requested: true}
+  let fields = {type: ask.type, country: ask.country, email: ask.email, business_type: ask.business, capabilities: ask.type == "express" ? caps : none, metadata: {user}}
+  let made = stripeCall("POST", "/v1/accounts", fields, `mote-account-${user}`)?
+  let a = stripeAccountKeep(made, 0)?
+  if a == none fail("Stripe made no account", {kind: "stripe"})?
+  return a
+
+fn stripeAccountGet(id: string): StripeAccount
+  let a = stripeAccountKeep(stripeCall("GET", `/v1/accounts/${url.encode(id)}`, none, "")?, 0)?
+  if a == none fail("no such account", {kind: "invalid"})?
+  return a
+
+// Stripe's onboarding page for the account (or, for one that is done, the page where it
+// changes what it gave: `update`). `back`: where Stripe sends the seller after;
+// `again`: where it sends them when the link has expired (make a new one there). A link is
+// good once, for a few minutes: make it when the seller presses the button.
+fn stripeOnboarding(account: string, back: string, again: string, update: bool): string
+  let j = stripeCall("POST", "/v1/account_links", {account, return_url: back, refresh_url: again, type: update ? "account_update" : "account_onboarding", collection_options: {fields: "eventually_due"}}, "")?
+  return stripeText(j.url)
+
+// For Connect's embedded components (Connect.js in the page: not part of this extension):
+// a session's client secret, for the components named ("account_onboarding", "payments",
+// "payouts", "account_management", "notification_banner").
+fn stripeAccountSession(account: string, components: string[]): string
+  let c: json = {}
+  for name in components
+    c[name] = {enabled: true}
+  return stripeText(stripeCall("POST", "/v1/account_sessions", {account, components: c}, "")?.client_secret)
+
+// An Express account's own dashboard (its payouts, its details): a link good once.
+fn stripeDashboard(account: string): string = stripeText(stripeCall("POST", `/v1/accounts/${url.encode(account)}/login_links`, {}, "")?.url)
+
+// Whether a seller may sell now: charges on, nothing past due.
+fn stripeSellerReady(user: string): bool
+  let a = StripeAccount.one({user})?
+  return a != none && a.charges && !a.gone && a.pastDue == ""
+
+// ---- Money to sellers
+
+shape StripeTransferAsk
+  amount: number
+  currency: string
+  // The connected account (acct_…).
+  destination: string
+  // The charge it is paid from (ch_…): the transfer waits for that charge's money, and is
+  // tied to it in reports. Or a group, to tie several.
+  charge: string?
+  group: string?
+  description: string?
+  key: string
+
+// Separate charges and transfers: the platform charged the buyer, and pays each seller
+// their part.
+fn stripeTransfer(ask: StripeTransferAsk): StripeTransfer
+  let fields = {amount: ask.amount, currency: ask.currency, destination: ask.destination, source_transaction: ask.charge, transfer_group: ask.group, description: ask.description}
+  return stripeTransferOf(stripeCall("POST", "/v1/transfers", fields, ask.key)?)
+
+fn stripeTransfers(destination: string, group: string): StripeTransfer[] = stripeAll("/v1/transfers", {destination: destination == "" ? none : destination, transfer_group: group == "" ? none : group}, 1000)?.map(stripeTransferOf)
+
+// Takes money back from a seller (all of a transfer, `amount` 0, or part of it): after a
+// refund of a separate charge, say.
+fn stripeTransferBack(transfer: string, amount: number, key: string): StripeTransfer
+  stripeCall("POST", `/v1/transfers/${url.encode(transfer)}/reversals`, {amount: amount > 0 ? amount : none}, key)?
+  return stripeTransferOf(stripeCall("GET", `/v1/transfers/${url.encode(transfer)}`, none, "")?)
+
+shape StripeFee
+  id: string
+  amount: number
+  refunded: number
+  currency: string
+  account: string
+  charge: string
+
+fn stripeFeeOf(j: json): StripeFee = {id: stripeText(j.id), amount: stripeNum(j.amount), refunded: stripeNum(j.amount_refunded), currency: stripeText(j.currency), account: stripeId(j.account), charge: stripeId(j.charge)}
+
+// The platform's fees, of one account ("" for all), newest first, a page at a time.
+fn stripeFees(account: string, after: string): StripeFee[]
+  let page = stripePageOf("/v1/application_fees", {account: account == "" ? none : account}, 50, after, "")?
+  return page.rows.map(stripeFeeOf)
+
+// Gives back the platform's fee (all, `amount` 0, or part).
+fn stripeFeeBack(fee: string, amount: number, key: string): StripeFee
+  stripeCall("POST", `/v1/application_fees/${url.encode(fee)}/refunds`, {amount: amount > 0 ? amount : none}, key)?
+  return stripeFeeOf(stripeCall("GET", `/v1/application_fees/${url.encode(fee)}`, none, "")?)
+
+// ---- Connect's events
+
+// Connect's endpoint (Developers → Webhooks → "Events on connected accounts"): its own
+// signing secret, and each event says the account it is of.
+server route POST "/stripe/connect/webhook"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  return stripeReceive(req.header("stripe-signature") ?? "", body, secret("STRIPE_CONNECT_WEBHOOK_SECRET"))?
+
+// What webhooks.mote hands over: an account read again and kept, a transfer told.
+fn stripeConnectApply(e: StripeEventSeen): bool
+  let o = e.object
+  // (An account's own event is said of it on Connect's endpoint; on the platform's, the account is the object.)
+  let acct = e.type.startsWith("account.") ? stripeText(o.id) : e.account
+  if e.type == "account.application.deauthorized"
+    let who = e.account != "" ? e.account : acct
+    if StripeAccount.get(who)? != none
+      StripeAccount.set(who, {gone: true, charges: false, payouts: false, updated: now()})?
+      let a = StripeAccount.get(who)?
+      if a != none
+        stripeAccountChanged(a)?
+    return true
+  if e.type == "account.updated" || e.type == "capability.updated" || e.type.startsWith("person.")
+    let id = e.type == "account.updated" ? acct : (e.account != "" ? e.account : stripeId(o.account))
+    if id == "" return true
+    let j = stripeFetch(`/v1/accounts/${url.encode(id)}`, e.type == "account.updated" ? o : {id}, "")?
+    let a = stripeAccountKeep(j, e.created)?
+    if a != none
+      stripeAccountChanged(a)?
+  if e.type.startsWith("transfer.")
+    stripeTransferChanged(stripeTransferOf(stripeFetch(`/v1/transfers/${url.encode(stripeText(o.id))}`, o, "")?))?
+  return true
+
+// For a page: whether whoever is signed in is a seller ready to sell, and what Stripe still
+// needs of them.
+server fn stripeMySeller(): StripeAccount? requires signedIn
+  let me = auth.me()?
+  return StripeAccount.one({user: me?.id ?? ""})?
+
+// For a page: the onboarding page for whoever is signed in (their account made the first
+// time), Express, in the country given.
+server fn stripeBecomeSeller(country: string, back: string): string requires signedIn limit 10 per minute
+  let me = auth.me()?
+  let a = stripeAccountFor(me?.id ?? "", {type: "express", country, email: me?.email})?
+  let home = stripeBack(back)
+  return stripeOnboarding(a.id, home, home, a.submitted)?
+
+action stripeSellerGo(country: string)
+  let to = stripeBecomeSeller(country, route.url)?
+  go(to)

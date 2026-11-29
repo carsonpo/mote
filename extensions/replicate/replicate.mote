@@ -1,0 +1,272 @@
+// Replicate: running models, over Replicate's HTTP API. An extension: ordinary Mote, taken
+// with
+//
+//   use "pkg:replicate/replicate.mote"
+//
+// Settings of the back end's surroundings:
+//
+//   REPLICATE_KEY          the API token (r8_…). Read with `secret`: the back end does not
+//                          start without it, and it is never written to the log.
+//   REPLICATE_WEBHOOK      the whole address Replicate is to post a prediction's end to:
+//                          https://shop.example/replicate/webhook. Unset: no webhook, and a
+//                          run is followed by polling alone.
+//   REPLICATE_SECRET       the webhooks' signing secret (whsec_…; Replicate gives it at
+//                          GET /v1/webhooks/default/secret). Needed with REPLICATE_WEBHOOK:
+//                          read with `env`, so that a program that only polls need not set it.
+//   REPLICATE_API          another address for the API (a stand-in, in tests).
+//
+// Two ways to run a model:
+//
+//   replicatePredict / replicateWait     a prediction now, and waiting for it in this call:
+//                                        for what takes seconds
+//   replicateStart                       a prediction kept as a row (ReplicateRun), followed
+//                                        by a job that polls it (and by the webhook, where
+//                                        there is one) until it ends, across restarts; the
+//                                        program is told by `fn replicateDone(r: ReplicateRun): bool`
+//
+// A model is said with its version: "owner/name:<version id>" (or the version id alone), so
+// that the same input gives what it gave when it was written. "owner/name" alone runs an
+// official model's current version.
+//
+// Every call can fail, with a sentence and a kind: "invalid" (Replicate did not take the
+// input: its words), "auth", "limited", "replicate" (5xx), "offline", "failed" (the model
+// ran and failed: its error), "canceled", "timeout" (waited longer than was said).
+wants fn replicateDone(r: ReplicateRun): bool = true
+
+fn replicateOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn replicateBase(): string = replicateOr(env("REPLICATE_API"), "https://api.replicate.com")
+
+// A prediction, as Replicate says it.
+shape ReplicatePrediction
+  id: string
+  // "owner/name" and the version id.
+  model: string
+  version: string
+  // "starting", "processing", "succeeded", "failed", "canceled".
+  status: string
+  input: json
+  // What the model gave: text, a list of pieces of text, an address of a file, a list of
+  // them, or a record: as the model says.
+  output: json
+  error: string
+  logs: string
+  // Where its output streams from, for a model that streams ("" if none).
+  stream: string
+  // Seconds it ran, as Replicate measured it.
+  seconds: number
+
+// A file sent to Replicate (`replicateUpload`): its id and the address a model is given.
+shape ReplicateFile
+  id: string
+  url: string
+  name: string
+  size: number
+
+fn replicateText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn replicateOf(j: json): ReplicatePrediction
+  return {id: replicateText(j.id), model: replicateText(j.model), version: replicateText(j.version), status: replicateText(j.status), input: j.input ?? {}, output: j.output, error: replicateText(j.error), logs: replicateText(j.logs), stream: replicateText(j.urls?.stream), seconds: Number(j.metrics?.predict_time ?? 0) || 0}
+
+fn replicateKind(status: number): string
+  if status == 401 || status == 403 return "auth"
+  if status == 429 return "limited"
+  if status >= 500 return "replicate"
+  return "invalid"
+
+// What Replicate answered, or the failure it is (its `detail`, or its `title`).
+fn replicateAnswer(what: string, a: json): json
+  if a.ok return a.json
+  let said = replicateText(a.json?.detail ?? a.json?.title)
+  log.warn(`replicate: ${what} was refused`, {status: a.status, said})
+  fail(said != "" ? `Replicate: ${said}` : `Replicate could not ${what} (${a.status})`, {kind: replicateKind(a.status), data: {status: a.status, said}})?
+  return none
+
+fn replicateAuth(): json = {bearer: secret("REPLICATE_KEY")}
+
+// "owner/name:version" → where to post and what version to say.
+fn replicateWhere(model: string): json
+  let colon = model.indexOf(":")
+  if colon > 0 return {path: "/v1/predictions", version: model.slice(colon + 1)}
+  if model.includes("/") return {path: `/v1/models/${model}/predictions`, version: none}
+  return {path: "/v1/predictions", version: model}
+
+// Begins a prediction. `wait`: seconds Replicate may hold the answer until it is done (1 to
+// 60; 0: answer at once). Replicate does not say it keeps an idempotency key, so a request
+// to begin one is not tried again (a try that was taken would be a second prediction, and
+// paid for): its failure is the caller's to see. `replicateStart` keeps a key of its own.
+fn replicatePredict(model: string, input: json, wait: number): ReplicatePrediction
+  let where = replicateWhere(model)
+  let hook = env("REPLICATE_WEBHOOK")
+  let body = {version: where.version, input, stream: true, webhook: hook == "" ? none : hook, webhook_events_filter: hook == "" ? none : ["completed"]}
+  let headers = wait > 0 ? {prefer: `wait=${Math.min(60, Math.round(wait))}`} : {}
+  let a = net.send("POST", `${replicateBase()}${where.path}`, {auth: replicateAuth(), headers, body, timeout: (wait + 30) * 1000}) else err => fail("Replicate did not answer.", {kind: "offline"})?
+  return replicateOf(replicateAnswer("start a prediction", a)?)
+
+fn replicateGet(id: string): ReplicatePrediction
+  let a = net.send("GET", `${replicateBase()}/v1/predictions/${url.encode(id)}`, {auth: replicateAuth(), retries: 3, timeout: 30000}) else err => fail("Replicate did not answer.", {kind: "offline"})?
+  return replicateOf(replicateAnswer("read a prediction", a)?)
+
+fn replicateCancel(id: string): ReplicatePrediction
+  let a = net.send("POST", `${replicateBase()}/v1/predictions/${url.encode(id)}/cancel`, {auth: replicateAuth(), timeout: 30000}) else err => fail("Replicate did not answer.", {kind: "offline"})?
+  let p = replicateOf(replicateAnswer("cancel a prediction", a)?)
+  if ReplicateRun.get(id)? != none
+    replicateKeep(p)?
+  return p
+
+fn replicateOver(status: string): bool = status == "succeeded" || status == "failed" || status == "canceled"
+
+// What a prediction that ended is: itself if it succeeded, else the failure it is.
+fn replicateEnded(p: ReplicatePrediction): ReplicatePrediction
+  if p.status == "failed" fail(`The model failed: ${p.error == "" ? "it did not say why" : p.error}`, {kind: "failed", data: {id: p.id, logs: p.logs.slice(-2000)}})?
+  if p.status == "canceled" fail("The prediction was cancelled.", {kind: "canceled", data: {id: p.id}})?
+  return p
+
+// Waits for a prediction to end, for at most `most` seconds, asking every second (then every
+// two, at most five). Gives it when it succeeded; fails when it failed, was cancelled, or ran
+// past `most` (kind "timeout": it goes on at Replicate, and `replicateCancel` stops it).
+fn replicateWait(p: ReplicatePrediction, most: number): ReplicatePrediction
+  let began = Date.now()
+  let current = p
+  let gap = 1000
+  let asked = 0
+  // (However the clock goes, as many asks as there are seconds at most: a test's clock stands still.)
+  while !replicateOver(current.status)
+    asked += 1
+    if Date.now() - began > most * 1000 || asked > most
+      fail(`The prediction did not end in ${most} s.`, {kind: "timeout", data: {id: current.id}})?
+    time.sleep(gap)
+    gap = Math.min(5000, gap * 2)
+    current = replicateGet(current.id)?
+  return replicateEnded(current)?
+
+// A model run in this call, start to end: for one that takes seconds.
+fn replicateRun(model: string, input: json, most: number): ReplicatePrediction
+  let p = replicatePredict(model, input, Math.min(60, most))?
+  return replicateWait(p, most)?
+
+// A model's output as it is made, for one that streams (a language model): each piece is
+// told to the person `to` as the event `event` (`on event(piece: string)` in their page),
+// and all of it is given at the end. Fails as the stream says when it fails.
+fn replicateStreamTo(p: ReplicatePrediction, to: string, event: string): string
+  if p.stream == "" fail("This model does not stream its output.", {kind: "invalid"})?
+  let s = net.stream("GET", p.stream, {auth: replicateAuth(), headers: {accept: "text/event-stream", "cache-control": "no-store"}, timeout: 30000}) else err => fail("Replicate did not answer.", {kind: "offline"})?
+  if !s.ok fail(`Replicate's stream answered ${s.status}`, {kind: replicateKind(s.status)})?
+  let all = ""
+  while true
+    let e = s.event()?
+    if e == none || e.event == "done"
+      break
+    if e.event == "error"
+      fail(`The model failed: ${e.data}`, {kind: "failed", data: {id: p.id}})?
+    if e.event == "output"
+      all += e.data
+      if to != ""
+        emitTo(to, event, e.data)
+  s.stop()
+  return all
+
+// ---- Files in and out
+
+// Sends a file for a model to read; give the model `.url` as the input (an image, audio).
+fn replicateUpload(data: bytes, name: string, type: string): ReplicateFile
+  let a = net.send("POST", `${replicateBase()}/v1/files`, {auth: replicateAuth(), multipart: {content: {data, name, type: type == "" ? "application/octet-stream" : type}}, timeout: 120000}) else err => fail("Replicate did not answer.", {kind: "offline"})?
+  let j = replicateAnswer("take a file", a)?
+  return {id: replicateText(j.id), url: replicateText(j.urls?.get), name: replicateText(j.name), size: Number(j.size ?? 0) || 0}
+
+// The bytes of a file a model made (an address in its output), `most` bytes at most. Only an
+// address at Replicate's (replicate.delivery, replicate.com, or REPLICATE_API) is fetched,
+// so an output cannot point the back end at anything else.
+fn replicateDownload(address: string, most: number): bytes
+  let host = url.parse(address)?.host ?? ""
+  let ours = host == "replicate.delivery" || host.endsWith(".replicate.delivery") || host == "api.replicate.com" || address.startsWith(`${replicateBase()}/`)
+  if !ours fail(`That is not a file of Replicate's: ${host}`, {kind: "invalid"})?
+  let a = net.send("GET", address, {auth: host == "api.replicate.com" || address.startsWith(`${replicateBase()}/`) ? replicateAuth() : none, bytes: true, max: most, retries: 2, timeout: 120000}) else err => fail(`The file could not be read: ${err}`, {kind: "offline"})?
+  if !a.ok fail(`The file answered ${a.status}`, {kind: replicateKind(a.status)})?
+  return a.bytes
+
+// The addresses of files in an output: itself, the texts of a list, or none.
+fn replicateFiles(output: json): string[]
+  if output == none return []
+  let t = replicateText(output)
+  if t != "" return t.startsWith("http") ? [t] : []
+  let xs: json[] = Array.isArray(output) ? output : []
+  return xs.map(replicateText).filter(x => x.startsWith("http"))
+
+// ---- A run that outlives the call
+
+// A prediction the program began and follows until it ends. `purpose`: the program's own
+// word for what it is for ("avatar:u1"), to find it by.
+model ReplicateRun
+  id: string key
+  // The caller's name for this run (its id, where it gave none).
+  key: string
+  purpose: string
+  model: string
+  status: string
+  input: json
+  output: json = none
+  error: string = ""
+  seconds: number = 0
+  // The program was told it ended (replicateDone).
+  told: bool = false
+  began: time = now
+  ended: time = 0
+  index purpose
+  unique key
+
+// Keeps what a prediction now says, and once it has ended, tells the program once.
+fn replicateKeep(p: ReplicatePrediction)
+  let kept = ReplicateRun.get(p.id)?
+  if kept == none || kept.told return
+  ReplicateRun.set(p.id, {status: p.status, output: p.output, error: p.error, seconds: p.seconds, ended: replicateOver(p.status) ? now() : 0})?
+  if replicateOver(p.status)
+    let run = ReplicateRun.get(p.id)?
+    if run != none
+      replicateDone(run)?
+      ReplicateRun.set(p.id, {told: true})?
+
+// Begins a prediction that is followed by a job (and by the webhook, where there is one)
+// until it ends, whatever restarts on the way; the program is told by `replicateDone`.
+// `key`: names this run ("avatar-u1-3"): begun again with the same key, it is the run there
+// is, and nothing is asked of Replicate.
+fn replicateStart(model: string, input: json, purpose: string, key: string): ReplicateRun
+  if key != ""
+    let had = ReplicateRun.one({key})?
+    if had != none return had
+  let p = replicatePredict(model, input, 0)?
+  atomic
+    ReplicateRun.add({id: p.id, key: key == "" ? p.id : key, purpose, model, status: p.status, input})?
+    replicateFollow.in(2000, p.id, 1)
+  return ReplicateRun.get(p.id)? ?? {id: p.id, key, purpose, model, status: p.status, input, output: none, error: "", seconds: 0, told: false, began: now(), ended: 0}
+
+// Polls a run until it ends: again after 2 s, 4 s, … a minute at most between, for a day.
+job fn replicateFollow(id: string, turn: number) retries=5
+  let kept = ReplicateRun.get(id)?
+  if kept == none || kept.told return
+  let p = replicateGet(id)?
+  replicateKeep(p)?
+  if !replicateOver(p.status) && turn < 2000 && now() - kept.began < 86400000
+    replicateFollow.in(Math.min(60000, 2000 * Math.pow(2, Math.min(turn, 5))), id, turn + 1)
+
+// The runs kept for a purpose, the newest first.
+fn replicateRuns(purpose: string): ReplicateRun[] = ReplicateRun.find({purpose}, {order: "began desc"})?
+
+// ---- The webhook
+
+// Replicate posts a prediction here when it ends. What it says is checked, and then asked of
+// Replicate again (the body is not trusted for the output: the prediction is read by its id).
+server route POST "/replicate/webhook"(req) requires anyone limit 600 per minute by ip
+  // (Replicate signs as Standard Webhooks do: `webhook.check` refuses what is not its, as a 400
+  // and a line of the log.)
+  let j = webhook.check(req, "replicate", env("REPLICATE_SECRET"))?
+  let id = replicateText(j.id)
+  let kept = ReplicateRun.get(id)?
+  if kept == none || kept.told return {status: 200, json: {received: true, again: true}}
+  replicateKeep(replicateOf(j))?
+  return {status: 200, json: {received: true}}
+
+server every 86400000
+  ReplicateRun.del({began: before(now() - 30 * 86400000)})?

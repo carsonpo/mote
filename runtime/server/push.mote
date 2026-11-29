@@ -1,0 +1,253 @@
+// Web Push, by hand on WebCrypto (RFC 8291 and 8292). The back end has one
+// key pair (P-256, made on first use and kept in the data folder as
+// vapid.json). A message to a device is encrypted for that device's own key
+// (ECDH, HKDF, AES-128-GCM: "aes128gcm") and posted to the address its
+// browser gave, with a signed note saying who sends it (VAPID).
+
+//
+// The address is the page's word (it is what a browser gave it, or what a
+// program that is not a browser says one gave it), so it is not trusted: it
+// is an https address with no name and password in it, the host it names has
+// only public addresses when the message is sent, and an answer that points
+// elsewhere is not followed. MOTE_PUSH_ALLOW (names, `*.names`, addresses,
+// `10.1.0.0/16`, with commas between) lets a push service of one's own
+// through, over http too.
+
+host Bun, Buffer, crypto, process, require, URL, AbortSignal
+
+part PUSH needs DATA NETS
+  fn pushAllow() as pal = (process.env.MOTE_PUSH_ALLOW ?? "").split(",").map(entry => entry.trim()).filter(entry => entry)
+
+  // Whether an address could be a push service's, as far as can be said
+  // without asking anyone: {host, named} (named: MOTE_PUSH_ALLOW has its
+  // host by name), or none.
+  fn pushWay(endpoint) as PWY
+    let to = none
+    try
+      to = new URL(String(endpoint))
+    catch
+      return none
+    let host = to.hostname.toLowerCase()
+    host = host.startsWith("[") ? host.slice(1, -1) : host
+    let named = netAllowed(pushAllow(), host, host)
+    if String(endpoint).length > 2048 || to.username || to.password || !host
+      return none
+    if to.protocol != "https:" && !(to.protocol == "http:" && named)
+      return none
+    // (An address written out is checked now; a name, when it is sent to.)
+    if !named && (netFour(host) || (host.includes(":") && netEight(host))) && !netOpen(host)
+      return none
+    return {host, named}
+
+  // Bytes to base64url and back.
+  fn toBase64Url(bytes) as b64u = Buffer.from(bytes).toString("base64url")
+  fn fromBase64Url(text) as u64b = new Uint8Array(Buffer.from(text, "base64url"))
+
+  // Byte arrays, one after another, as one.
+  fn concat(...chunks) as cat
+    let joined = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0))
+    let at = 0
+    for chunk in chunks
+      joined.set(chunk, at)
+      at += chunk.length
+    return joined
+
+  // HKDF with SHA-256: `length` bytes from the key material, a salt and a label.
+  fn hkdf(salt, keyMaterial, info, length) as hkdf
+    return new Uint8Array(wait crypto.subtle.deriveBits({name: "HKDF", hash: "SHA-256", salt, info}, wait crypto.subtle.importKey("raw", keyMaterial, "HKDF", false, ["deriveBits"]), length * 8))
+
+  // The back end's own key, once read or made: {key: to sign with, pub: the
+  // public point (0x04, x, y) as base64url, which is what a page subscribes with}.
+  let vapid as vapid = undefined
+
+  fn vapidKey() as PVK
+    if vapid
+      return vapid
+    let file = Bun.file(dataFolder() + "/vapid.json")
+    let jwk = undefined
+    if wait file.exists()
+      jwk = wait file.json()
+    else
+      let pair = wait crypto.subtle.generateKey({name: "ECDSA", namedCurve: "P-256"}, true, ["sign"])
+      jwk = wait crypto.subtle.exportKey("jwk", pair.privateKey)
+      wait Bun.write(file, JSON.stringify(jwk))
+    vapid = {
+      key: wait crypto.subtle.importKey("jwk", jwk, {name: "ECDSA", namedCurve: "P-256"}, false, ["sign"])
+      pub: toBase64Url(concat(new Uint8Array([4]), fromBase64Url(jwk.x), fromBase64Url(jwk.y)))
+    }
+    return vapid
+
+  // The message as the device will read it: salt, record size, the sender's one-time key, then the sealed text.
+  // `p256dh` and `auth` are the device's public key and secret, as its browser gave them.
+  // (`test` gives a fixed salt and key pair, so the RFC's own example can be checked.)
+  fn encrypt(p256dh, auth, text, test) as PENC
+    let theirKey = fromBase64Url(p256dh)
+    let secret = fromBase64Url(auth)
+    let salt = test?.salt ?? crypto.getRandomValues(new Uint8Array(16))
+    let pair = test?.pair ?? (wait crypto.subtle.generateKey({name: "ECDH", namedCurve: "P-256"}, true, ["deriveBits"]))
+    let ourKey = new Uint8Array(wait crypto.subtle.exportKey("raw", pair.publicKey))
+    let shared = new Uint8Array(wait crypto.subtle.deriveBits({name: "ECDH", public: wait crypto.subtle.importKey("raw", theirKey, {name: "ECDH", namedCurve: "P-256"}, false, [])}, pair.privateKey, 256))
+    let encoder = new TextEncoder()
+    // The key material of RFC 8291, then the key and the nonce of RFC 8188.
+    let keyMaterial = wait hkdf(secret, shared, concat(encoder.encode("WebPush: info\0"), theirKey, ourKey), 32)
+    let contentKey = wait hkdf(salt, keyMaterial, encoder.encode("Content-Encoding: aes128gcm\0"), 16)
+    let nonce = wait hkdf(salt, keyMaterial, encoder.encode("Content-Encoding: nonce\0"), 12)
+    // (The text ends with the byte 2: this is the last record.)
+    let sealed = new Uint8Array(wait crypto.subtle.encrypt({name: "AES-GCM", iv: nonce}, wait crypto.subtle.importKey("raw", contentKey, "AES-GCM", false, ["encrypt"]), concat(encoder.encode(text), new Uint8Array([2]))))
+    // (The record size is 4096, in four bytes; then the length of our key.)
+    return concat(salt, new Uint8Array([0, 0, 16, 0, ourKey.length]), ourKey, sealed)
+
+  // Sends one. True if the push service took it; "gone" if the device is no longer signed up.
+  // `subscription` is {endpoint, keys: {p256dh, auth}}, as a browser gives it.
+  // (An address that is not a push service's is "gone" too: it is never tried again.)
+  fn send(subscription, text) as PSEND
+    let way = pushWay(subscription.endpoint)
+    if !way
+      return "gone"
+    if !way.named
+      for address in wait netLookup(way.host)
+        if !netOpen(address) && !netAllowed(pushAllow(), way.host, address)
+          return "gone"
+    let ours = wait vapidKey()
+    let url = new URL(subscription.endpoint)
+    let encoder = new TextEncoder()
+    // The sender's note: a JWT for the push service, good for twelve hours, signed with our key.
+    let head = toBase64Url(encoder.encode(JSON.stringify({typ: "JWT", alg: "ES256"})))
+    let claims = toBase64Url(encoder.encode(JSON.stringify({aud: url.origin, exp: Math.floor(Date.now() / 1000) + 43200, sub: process.env.MOTE_CONTACT ?? "mailto:admin@localhost"})))
+    let signature = toBase64Url(new Uint8Array(wait crypto.subtle.sign({name: "ECDSA", hash: "SHA-256"}, ours.key, encoder.encode(head + "." + claims))))
+    let response = wait fetch(subscription.endpoint, {
+      method: "POST"
+      redirect: "error"
+      signal: AbortSignal.timeout(20000)
+      headers: {"content-encoding": "aes128gcm", "content-type": "application/octet-stream", ttl: "86400", authorization: `vapid t=${head}.${claims}.${signature}, k=${ours.pub}`}
+      body: wait encrypt(subscription.keys.p256dh, subscription.keys.auth, text)
+    })
+    return response.status == 404 || response.status == 410 ? "gone" : response.ok
+
+// `notify` on the back end: `notify.send(userId, {title, body, url}, {data,
+// only, tag, silent, renotify}?)` puts it in that person's inbox, tells their
+// open pages (the event `notified`), and pushes it to the devices they
+// enabled. `only` narrows the last two: "desk" or "phone" (what each device's
+// page said it was when it enabled them), or a list of device ids. The
+// page's `notify.enable()`, `notify.devices()`, `notify.disable()`,
+// `notify.inbox()` and `notify.read(id)` are calls it answers, each for
+// whoever is signed in and for nobody else: no call takes a person's id.
+part NOTE needs PUSH DATA DBS CTX LIVE LOG CLK uses AUTH
+  let notifyDb as ntdb = undefined
+  // The most devices one person has (the oldest goes when another comes), and the most `data` may be, as JSON.
+  let notifyDevices as ntdm = 20
+  let notifyData as ntda = 2000
+
+  // The database, opened (and its two tables made, or brought up to date) on first use.
+  fn db() as ntd
+    if !notifyDb
+      notifyDb = openKept(dataFolder() + "/mote_notify.sqlite")
+      notifyDb.exec("create table if not exists device(endpoint text primary key, user text, p256dh text, auth text); create table if not exists inbox(id integer primary key, user text, title text, body text, url text, at integer, read integer)")
+      // (What a database made before these columns were has not got.)
+      for [table, column, type] in [["device", "id", "text"], ["device", "kind", "text"], ["device", "at", "integer"], ["inbox", "data", "text"]]
+        if !notifyDb.query(`select 1 from pragma_table_info('${table}') where name = ?`).get(column)
+          notifyDb.exec(`alter table ${table} add column ${column} ${type}`)
+      notifyDb.exec("update device set id = lower(hex(randomblob(8))) where id is null; update device set kind = 'desk' where kind is null; update device set at = 0 where at is null")
+    return notifyDb
+
+  fn notifySaid(message) as ntsd = Object.assign(Error(message), {said: 1})
+
+  // Who is calling; nobody signed in is a failure the page is told.
+  fn signedIn() as ntme
+    let user = context.getStore()?.user
+    if !user
+      throw notifySaid("sign in first")
+    return user
+
+  // A text of at most `most` bytes as UTF-8, cut at a whole letter.
+  fn notifyCut(text, most) as ntct
+    let bytes = new TextEncoder().encode(text)
+    if bytes.length <= most
+      return text
+    return new TextDecoder().decode(bytes.subarray(0, most)).replace(new RegExp("�+$"), "")
+
+  fn notify(userId, note, options) as NTSEND
+    // (Not by someone who is only looking, acting as another: auth.mote.)
+    if context.getStore()?.user?.acting
+      AULK("notify.send")
+    let o = options ?? {}
+    let data = o.data ?? none
+    let kept = data == none ? none : JSON.stringify(data)
+    if kept != none && new TextEncoder().encode(kept).length > notifyData
+      throw notifySaid(`notify.send: \`data\` is ${new TextEncoder().encode(kept).length} bytes as JSON, and ${notifyData} is the most (a push is small: send an id, and let the page ask for the rest)`)
+    // Who it is for: every device, the desks, the phones, or the devices named.
+    let only = o.only ?? none
+    if only != none && only != "desk" && only != "phone"
+      only = [].concat(only).map(String)
+    let row = {title: String(note?.title ?? ""), body: String(note?.body ?? ""), url: String(note?.url ?? ""), at: NOW()}
+    let id = Number(db().query("insert into inbox(user, title, body, url, at, read, data) values (?, ?, ?, ?, ?, 0, ?)").run(String(userId), row.title, row.body, row.url, row.at, kept).lastInsertRowid)
+    let heard = {id, ...row, read: false, data: kept == none ? none : JSON.parse(kept)}
+    emitTo(String(userId), "notified", only == none ? heard : {...heard, only})
+    // What a device is sent: small enough for any push service (4096 bytes, sealed), so a long line is cut.
+    let pushed = {id, title: notifyCut(row.title, 300), body: notifyCut(row.body, 900), url: notifyCut(row.url, 500), at: row.at}
+    if kept != none
+      pushed.data = heard.data
+    if o.tag != none
+      pushed.tag = notifyCut(String(o.tag), 64)
+    if o.silent
+      pushed.silent = true
+    if o.renotify && pushed.tag
+      pushed.renotify = true
+    let text = JSON.stringify(pushed)
+    // The pushes are not waited for. A device that is gone is forgotten; any other failure is logged.
+    for device in db().query("select endpoint, p256dh, auth, id, kind from device where user = ?").all(String(userId))
+      if only != none && (typeof only == "string" ? device.kind != only : !only.includes(device.id))
+        continue
+      send({endpoint: device.endpoint, keys: {p256dh: device.p256dh, auth: device.auth}}, text).then(outcome =>
+        if outcome == "gone"
+          db().query("delete from device where endpoint = ?").run(device.endpoint)
+      , e => fault("push", e))
+    return wait none
+
+  // The caller's last 200, newest first.
+  fn inbox() as NTINBOX
+    return wait db().query("select id, title, body, url, at, read, data from inbox where user = ? order by id desc limit 200").all(signedIn().id).map(row => ({...row, read: !!row.read, data: row.data == none ? none : JSON.parse(row.data)}))
+
+  fn markRead(id) as NTREAD
+    db().query("update inbox set read = 1 where user = ? and id = ?").run(signedIn().id, id)
+    return wait none
+
+  // A device of the caller's, as its browser subscribed it, and what its page
+  // says it is ("phone", or else "desk"). What comes back is the device's id:
+  // the same one when the same browser enables again for the same person. An
+  // address someone else's device had is this person's from now on (it is the
+  // browser's, and whoever is signed in there is who it is for).
+  fn register(subscription, kind) as ntreg
+    let me = String(signedIn().id)
+    let key = Buffer.from(String(subscription.keys.p256dh), "base64url")
+    let secret = Buffer.from(String(subscription.keys.auth), "base64url")
+    if !pushWay(subscription.endpoint) || key.length != 65 || key[0] != 4 || secret.length != 16
+      throw notifySaid("notify: that is not a device's push subscription")
+    let had = db().query("select id, user from device where endpoint = ?").get(subscription.endpoint)
+    let id = had && had.user == me ? had.id : Buffer.from(crypto.getRandomValues(new Uint8Array(8))).toString("hex")
+    db().query("insert or replace into device(endpoint, user, p256dh, auth, id, kind, at) values (?, ?, ?, ?, ?, ?, ?)").run(subscription.endpoint, me, key.toString("base64url"), secret.toString("base64url"), id, kind == "phone" ? "phone" : "desk", NOW())
+    db().query("delete from device where user = ? and endpoint not in (select endpoint from device where user = ? order by at desc, rowid desc limit ?)").run(me, me, notifyDevices)
+    return wait id
+
+  // `notify.devices()`: the devices of one person, each {id, kind, here}
+  // (`here`: it is the one whose address is given). Never an address or a key.
+  fn devicesOf(userId, endpoint) as ntdv
+    return db().query("select id, kind, endpoint from device where user = ? order by at, rowid").all(String(userId)).map(device => ({id: device.id, kind: device.kind, here: endpoint != none && device.endpoint == endpoint}))
+
+  // In a `server fn`: of the person named, or of whoever is calling.
+  fn devices(userId) as NTDEV = wait devicesOf(userId ?? signedIn().id, none)
+
+  // `notify.disable()`: the caller's device with this address is forgotten.
+  fn forget(endpoint) as ntfg
+    return wait db().query("delete from device where user = ? and endpoint = ?").run(String(signedIn().id), endpoint).changes > 0
+
+  // The calls a page makes for these, as the server's table has them:
+  // [fn, [type of each parameter], [their names]].
+  let calls as NTF = {
+    "notify.key": [() => (wait vapidKey()).pub, [], []]
+    "notify.register": [register, [["r", {endpoint: "s", keys: ["r", {p256dh: "s", auth: "s"}]}], ["o", "s"]], ["subscription", "kind"]]
+    "notify.devices": [endpoint => (wait devicesOf(signedIn().id, endpoint ?? none)), [["o", "s"]], ["endpoint"]]
+    "notify.forget": [forget, ["s"], ["endpoint"]]
+    "notify.inbox": [inbox, [], []]
+    "notify.read": [markRead, ["n"], ["id"]]
+  }

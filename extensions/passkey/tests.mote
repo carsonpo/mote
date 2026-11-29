@@ -1,0 +1,158 @@
+// The extension's own tests, against a pretend authenticator written here (a key pair, the
+// authenticator data and attestation object as WebAuthn lays them out, CBOR, COSE): a passkey
+// made and used with each alg, and every answer made to be refused. Run from a program that
+// takes the extension (tests/passkey/unit.mote, which has `server fn payout … requires
+// secondFactor(10)`): `mote test unit.mote`. The same with a browser's own WebAuthn and
+// Chrome's virtual authenticator is the run tests/all.sh real_passkey.
+
+shape PkTest
+  pair: json
+  alg: string
+  id: bytes
+  counter: number
+
+fn pkTestDevice(alg: string): PkTest = {pair: crypto.keyPair(alg)?, alg, id: bytes.hex(crypto.random(16))?, counter: 0}
+
+// The public key as COSE has it (RFC 9053): EC2 P-256, RSA, or OKP Ed25519.
+fn pkTestCose(d: PkTest): json
+  let k = d.pair.public
+  if d.alg == "ES256" return {"1": 2, "3": -7, "-1": 1, "-2": bytes.base64url(k.x)?, "-3": bytes.base64url(k.y)?}
+  if d.alg == "RS256" return {"1": 3, "3": -257, "-1": bytes.base64url(k.n)?, "-2": bytes.base64url(k.e)?}
+  return {"1": 1, "3": -8, "-1": 6, "-2": bytes.base64url(k.x)?}
+
+// Authenticator data (WebAuthn 6.1): the RP ID's hash, the flags, the counter, and the
+// attested credential (an AAGUID of zeros, the id's length, the id, the COSE key) when there is one.
+fn pkTestData(rp: string, flags: number, counter: number, d: PkTest, cose: json): bytes
+  let head = bytes.new(37)
+  head.set(bytes.hex(crypto.hash(rp)?)?, 0)
+  head[32] = flags
+  head.write(33, "u32be", counter)
+  if cose == none return head
+  let len = bytes.new(2)
+  len.write(0, "u16be", d.id.length)
+  return bytes.join([head, bytes.new(16), len, d.id, cbor.encode(cose)?])
+
+fn pkTestClient(kind: string, challenge: string, origin: string): string = bytes(JSON.stringify({type: kind, challenge, origin, crossOrigin: false})).base64url()
+
+// What `passkey.create` would give, for the options a back end made.
+fn pkTestMade(d: PkTest, options: json, rp: string, origin: string, flags: number): PasskeyMade
+  let att = cbor.encode({fmt: "none", attStmt: {}, authData: pkTestData(rp, flags, 0, d, pkTestCose(d)?)?})?
+  return {id: d.id.base64url(), clientData: pkTestClient("webauthn.create", `${options.challenge}`, origin), attestation: att.base64url(), transports: ["internal"]}
+
+// What `passkey.get` would give: the signature of the authenticator data and the client data's hash.
+fn pkTestGot(d: PkTest, options: json, counter: number, flags: number, handle: string): PasskeyGot
+  let data = pkTestData("localhost", flags, counter, d, none)?
+  let client = pkTestClient("webauthn.get", `${options.challenge}`, "http://localhost")
+  let signed = bytes.join([data, bytes.hex(crypto.hash(bytes.base64url(client)?)?)?])
+  let signature = crypto.sign(d.pair.private, signed, {alg: d.alg, der: d.alg == "ES256"})?
+  return {id: d.id.base64url(), clientData: client, authenticator: data.base64url(), signature: signature.base64url(), userHandle: handle}
+
+test "a passkey made and used to sign in, with each alg; it is both factors"
+  clock "2026-03-01T09:00"
+  for alg in ["ES256", "RS256", "EdDSA"]
+    as `${alg.toLowerCase()}@shop.test`
+    let d = pkTestDevice(alg)?
+    let begun = passkeyRegisterBegin()?
+    expect [begun.options.rp.id, begun.options.attestation, begun.options.authenticatorSelection.residentKey] == ["localhost", "none", "preferred"]
+    // (Its user.id is random, never the address.)
+    expect `${begun.options.user.id}`.includes("@") == false
+    expect passkeyRegisterFinish(begun.handle, pkTestMade(d, begun.options, "localhost", "http://localhost", 1 | 4 | 64)?, "laptop")
+    expect passkeyList()?.map(p => p.name) == ["laptop"]
+    auth.signOut()?
+    let asked = passkeySignInBegin()?
+    expect [asked.options.rpId, asked.options.userVerification, asked.options.allowCredentials.length] == ["localhost", "required", 0]
+    expect passkeySignInFinish(asked.handle, pkTestGot(d, asked.options, 1, 1 | 4, "")?) == `${alg.toLowerCase()}@shop.test`
+    // Both factors at once: a call that asks for a second factor is answered.
+    expect payout() == "paid"
+    auth.signOut()?
+
+test "a password alone owes the passkey; the passkey pays it"
+  clock "2026-03-01T09:00"
+  as "bo@shop.test"
+  let bo = auth.me()?.id ?? ""
+  let d = pkTestDevice("ES256")?
+  let begun = passkeyRegisterBegin()?
+  passkeyRegisterFinish(begun.handle, pkTestMade(d, begun.options, "localhost", "http://localhost", 1 | 4 | 64)?, "phone")?
+  trusted
+    expect auth.hasSecondFactor(bo)
+    auth.setPassword(bo, "a password of bo's")?
+  auth.signOut()?
+  expect auth.signIn("bo@shop.test", "a password of bo's") fails kind "second"
+  let asked = passkeySignInBegin()?
+  // (For someone owing it, the passkeys named are theirs.)
+  expect asked.options.allowCredentials.length == 1
+  expect passkeyCheck(asked.handle, pkTestGot(d, asked.options, 1, 1, "")?)
+  expect auth.me()?.email == "bo@shop.test"
+  expect payout() == "paid"
+
+test "answers made to be refused"
+  clock "2026-03-01T09:00"
+  as "cy@shop.test"
+  let d = pkTestDevice("ES256")?
+  let other = pkTestDevice("ES256")?
+  let refusals: string[] = []
+  // Registering: another site's origin, another RP ID, another challenge, nobody there, an id that is not its own.
+  for c in [["https://evil.test", "localhost", 65, ""], ["http://localhost", "evil.test", 65, ""], ["http://localhost", "localhost", 64, ""], ["http://localhost", "localhost", 65, "wrong id"]]
+    let begun = passkeyRegisterBegin()?
+    let made = pkTestMade(d, begun.options, c[1], c[0], c[2])?
+    let given = c[3] == "" ? made : {...made, id: other.id.base64url()}
+    refusals.push(passkeyRegisterFinish(begun.handle, given, "") else err => err)
+  let replayed = passkeyRegisterBegin()?
+  let fine = pkTestMade(d, replayed.options, "localhost", "http://localhost", 69)?
+  expect passkeyRegisterFinish(replayed.handle, fine, "")
+  refusals.push(passkeyRegisterFinish(replayed.handle, fine, "") else err => err)
+  // The other challenge's answer, on this handle.
+  let one = passkeyRegisterBegin()?
+  let two = passkeyRegisterBegin()?
+  refusals.push(passkeyRegisterFinish(one.handle, pkTestMade(other, two.options, "localhost", "http://localhost", 65)?, "") else err => err)
+  auth.signOut()?
+  // Signing in: an answer to a challenge the back end never made, a type that is not get,
+  // a signature by another key, no UV, a counter that goes back, another's user handle.
+  let a = passkeySignInBegin()?
+  refusals.push(passkeySignInFinish(a.handle, pkTestGot(d, {challenge: "AAAA"}, 1, 5, "")?) else err => err)
+  let b = passkeySignInBegin()?
+  let gotB = pkTestGot(d, b.options, 1, 5, "")?
+  refusals.push(passkeySignInFinish(b.handle, {...gotB, clientData: pkTestClient("webauthn.create", `${b.options.challenge}`, "http://localhost")}) else err => err)
+  let c1 = passkeySignInBegin()?
+  let forged = pkTestGot({...d, pair: other.pair}, c1.options, 1, 5, "")?
+  refusals.push(passkeySignInFinish(c1.handle, forged) else err => err)
+  let e = passkeySignInBegin()?
+  refusals.push(passkeySignInFinish(e.handle, pkTestGot(d, e.options, 2, 1, "")?) else err => err)
+  let f = passkeySignInBegin()?
+  expect passkeySignInFinish(f.handle, pkTestGot(d, f.options, 7, 5, "")?) == "cy@shop.test"
+  auth.signOut()?
+  let g = passkeySignInBegin()?
+  refusals.push(passkeySignInFinish(g.handle, pkTestGot(d, g.options, 7, 5, "")?) else err => err)
+  let h = passkeySignInBegin()?
+  refusals.push(passkeySignInFinish(h.handle, pkTestGot(d, h.options, 9, 5, "c29tZW9uZSBlbHNl")?) else err => err)
+  // An answer for a challenge, used twice.
+  let i = passkeySignInBegin()?
+  let gotI = pkTestGot(d, i.options, 10, 5, "")?
+  expect passkeySignInFinish(i.handle, gotI) == "cy@shop.test"
+  auth.signOut()?
+  refusals.push(passkeySignInFinish(i.handle, gotI) else err => err)
+  expect refusals == ["That passkey could not be taken (asked from https://evil.test).", "That passkey could not be taken (made for another site).", "That passkey could not be taken (nobody was there (UP)).", "That passkey could not be taken (its id is not the one it says).", "That passkey could not be taken (that was not begun here, or took too long, or was used).", "That passkey could not be taken (another challenge).", "That passkey could not be taken (another challenge).", "That passkey could not be taken (the client data is of webauthn.create, not webauthn.get).", "That passkey could not be taken (its signature is not that passkey's).", "That passkey could not be taken (it did not check it was you (no PIN, face or fingerprint)).", "That passkey could not be taken (its counter went back).", "That passkey could not be taken (its user handle is another's).", "That passkey could not be taken (that was not begun here, or took too long, or was used)."]
+  expect auth.me() == none
+
+test "a challenge is good for five minutes"
+  clock "2026-03-01T09:00"
+  as "di@shop.test"
+  let d = pkTestDevice("EdDSA")?
+  let begun = passkeyRegisterBegin()?
+  clock +6 minutes
+  expect passkeyRegisterFinish(begun.handle, pkTestMade(d, begun.options, "localhost", "http://localhost", 65)?, "") fails "That passkey could not be taken (that was not begun here, or took too long, or was used)."
+
+test "taking the last passkey away asks for a second factor, and takes the factor with it"
+  clock "2026-03-01T09:00"
+  as "ed@shop.test"
+  let ed = auth.me()?.id ?? ""
+  let d = pkTestDevice("ES256")?
+  let begun = passkeyRegisterBegin()?
+  passkeyRegisterFinish(begun.handle, pkTestMade(d, begun.options, "localhost", "http://localhost", 65)?, "key")?
+  let id = d.id.base64url()
+  expect passkeyRemove(id) fails kind "second"
+  let asked = passkeySignInBegin()?
+  expect passkeyCheck(asked.handle, pkTestGot(d, asked.options, 1, 1, "")?)
+  expect passkeyRemove(id)
+  trusted
+    expect auth.hasSecondFactor(ed) == false

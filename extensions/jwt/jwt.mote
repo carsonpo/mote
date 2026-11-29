@@ -1,0 +1,101 @@
+// A public API's front door: API keys and tokens for a program's own accounts, the keys
+// its tokens are checked with at /.well-known/jwks.json, turned over on a schedule, and the
+// small fns a back end that signs or checks other tokens wants. Taken with
+//
+//   use "pkg:jwt/jwt.mote"
+//
+// The keys and tokens themselves are the back end's (`auth.keyMake`, `auth.token`, `auth.jwks`):
+// a call that comes with `Authorization: Bearer <an API key or a token>` is that key's person,
+// with its scopes, wherever `requires` names a scope:
+//
+//   server route GET "/api/orders"(req) requires scope("orders:read")
+//   server fn refund(order: id): bool requires scope("orders:write") && apiCall
+//
+// and nobody anywhere else (a key made for the API is not a way into the app's pages).
+//
+// Settings, each optional: JWT_ROTATE_DAYS (30 unset; 0: never by itself), MOTE_TOKEN_ISSUER
+// (what tokens say issued them: unset, "mote:<the app's name>").
+
+// When the token keys were last turned over by the schedule.
+model JwtRotated
+  slug: string key
+  at: time
+
+// A key as a page may show it, and the one time it is shown whole.
+shape JwtKey
+  id: string
+  name: string
+  prefix: string
+  scopes: string[]
+  made: time
+  last: time
+  until: time
+
+shape JwtKeyMade
+  id: string
+  key: string
+  prefix: string
+
+// The public keys, for whoever checks this back end's tokens.
+server route GET "/.well-known/jwks.json"(req) requires anyone limit 120 per minute by ip
+  return {json: auth.jwks()?, headers: {"cache-control": "public, max-age=3600"}}
+
+// Turns the keys over every JWT_ROTATE_DAYS days: the new key signs, the old still checks
+// for two days (no token lives longer than one).
+server every 3600000 once
+  let days = env("JWT_ROTATE_DAYS") == "" ? 30 : Number(env("JWT_ROTATE_DAYS"))
+  if days > 0
+    let last = JwtRotated.get("keys")?
+    if last == none
+      JwtRotated.add({slug: "keys", at: now()})?
+    else if now() - last.at >= days * 86400000
+      auth.rotateKeys()?
+      JwtRotated.set("keys", {at: now()})?
+
+// Whoever is signed in: their API keys, without the secrets.
+server fn jwtKeys(): JwtKey[] requires signedIn
+  let me = auth.me()?
+  return (auth.keys(me?.id ?? "")?).map(k => ({id: k.id, name: k.name, prefix: k.prefix, scopes: k.scopes, made: k.made, last: k.last, until: k.until}))
+
+// A new key for whoever is signed in, with these scopes (each one the program lets people
+// have: `jwtScopes`), shown this once. For someone who showed a second factor, if they have one.
+server fn jwtKeyMake(name: string, scopes: string[], days: number): JwtKeyMade requires signedIn limit 20 per hour
+  let me = auth.me()?
+  let user = me?.id ?? ""
+  if auth.hasSecondFactor(user)? && (auth.secondAt()? < now() - 600000) fail("a second factor is asked for: the code from your app, or your passkey", {kind: "second"})?
+  let allowed = jwtScopes(user)?
+  for s in scopes
+    if !allowed.includes(s) fail(`You cannot give a key the scope ${s}.`)?
+  if auth.keys(user)?.length >= 50 fail("You have fifty keys: take one back first.")?
+  let made = auth.keyMake(user, {name, scopes, days})?
+  return {id: made.id, key: made.key, prefix: made.prefix}
+
+server fn jwtKeyRevoke(id: string): bool requires signedIn limit 60 per hour
+  let me = auth.me()?
+  return auth.keyRevoke(me?.id ?? "", id)?
+
+// The scopes a person may give a key (unsaid: none, and no key can be made).
+wants fn jwtScopes(user: string): string[] = []
+
+// A token for an API key's holder, for at most a quarter of an hour, with the scopes asked
+// for (only those the key has): for a client that would rather not send the key each time.
+// POST /api/token, with the key as a bearer and a body {scopes: […]}; answers {token, expires}.
+server route POST "/api/token"(req) requires apiCall limit 60 per minute
+  let me = auth.me()?
+  let held = auth.bearer()?
+  if held == none || held.key == "" return {status: 401, json: {error: "an API key is asked for, not a token"}}
+  let body = req.json() else {}
+  let asked: string[] = Array.isArray(body?.scopes) ? body.scopes.filter(s => held.scopes.includes(`${s}`)).map(s => `${s}`) : held.scopes
+  let token = auth.token(me?.id ?? "", {scopes: asked, minutes: 15})?
+  return {json: {token, expires: 900, scopes: asked}}
+
+// A token for some other party (a service of your own, a partner), with `iat`, `exp` and a
+// `jti` put in: `key` is a private key (PEM or JWK) or {secret} for HS256.
+fn jwtMake(key: json, claims: json, alg: string, minutes: number, kid: string): string
+  let at = Math.floor(now() / 1000)
+  let options: json = {alg}
+  if kid != "" options.kid = kid
+  return crypto.jwt.sign(key, {iat: at, exp: at + Math.max(1, minutes) * 60, jti: crypto.random(12), ...claims}, options)?
+
+// Another party's token, checked: its issuer and audience must be these, its alg one of these.
+fn jwtCheck(token: string, keys: json, iss: string, aud: string, algs: string[]): json = crypto.jwt.verify(token, keys, {iss, aud, algs, leeway: 30})?

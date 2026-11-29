@@ -1,0 +1,427 @@
+// Slack: a workspace's messages, people, channels, files and modals, over Slack's Web API,
+// from the back end. An extension: ordinary Mote, taken with
+//
+//   use "pkg:slack/slack.mote"        the Web API: messages and threads, reactions, files,
+//                                     people and channels page by page, modals and the home tab
+//   use "pkg:slack/blocks.mote"       Block Kit as shapes, and fns that make them
+//   use "pkg:slack/events.mote"       what Slack sends: events, slash commands, buttons and
+//                                     modals, each checked, answered at once, done in a job
+//
+// (A line to a channel through an incoming webhook alone is pkg:alert's `alertSend`.)
+//
+// Settings of the back end's surroundings:
+//
+//   SLACK_BOT_TOKEN   the bot's token (xoxb-…), read with `secret`: the back end does not start
+//                     without it, and it is never written to the log. Every call takes a
+//                     `token`: "" for this one, or another (a person's xoxp-… token, got by
+//                     OAuth, to act as them; an install's own bot token in an app on several
+//                     workspaces); or "team:<id>" for the bot token the program keeps for
+//                     that workspace, by its `fn slackTeamToken(team)` (an event, a command
+//                     and an action each say their `team`). A program that is only on
+//                     several workspaces declares `fn slackBotToken()` (unsaid, the secret)
+//                     and needs no SLACK_BOT_TOKEN.
+//   SLACK_API         another address for the Web API (a stand-in, in tests). Unset:
+//                     https://slack.com/api.
+//   SLACK_WAIT        the longest Retry-After waited for, in seconds (30 unsaid): asked to wait
+//                     longer, the call fails "limited" and says how long.
+//
+// Every call can fail, with a sentence (Slack's own error code in it: `channel_not_found`) and
+// a kind:
+//
+//   "auth"       the token is wrong, revoked, or lacks a scope (`data.needed` names it)
+//   "missing"    no such channel, person, message or view
+//   "refused"    the bot may not do this here (not in the channel, archived, restricted)
+//   "invalid"    Slack did not take what was asked (`data.error` is its code)
+//   "limited"    Slack is limiting this method, after the waits the call makes
+//   "slack"      Slack broke (5xx, fatal_error)
+//   "offline"    Slack did not answer
+//
+// with `data: {method, error, needed, status}`.
+//
+// Rate limits: Slack limits each method by its tier (1 to 4: from 1 a minute to 100+), per
+// workspace, and says when to come back with `Retry-After` on a 429. A read is asked again by
+// `net.send` itself after that wait; a write is asked again here (a 429 means it was not done,
+// so asking again is not doing it twice). While a method is waited on, the others' calls of it
+// wait too (SlackLimit), and a wait longer than SLACK_WAIT is a failure, not a hung job.
+// chat.postMessage has its own limit of about one message a second in each channel.
+use "./blocks.mote"
+
+fn slackOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn slackBase(): string = slackOr(env("SLACK_API"), "https://slack.com/api")
+
+fn slackMaxWait(): number = Number(env("SLACK_WAIT")) || 30
+
+wants fn slackBotToken(): string = secret("SLACK_BOT_TOKEN")
+// The bot token kept for a workspace (from its install: the `oauth` extension's, when it is on
+// main). Unsaid: none is kept, and the call fails "auth" with why.
+wants fn slackTeamToken(team: string): string = fail(`No bot token is kept for the workspace ${team}: declare fn slackTeamToken(team) to give the one its install made.`, {kind: "auth", data: {method: "", error: "not_authed", needed: "", status: 0}})?
+
+fn slackToken(token: string): string
+  if token == "" return slackBotToken()?
+  if token.startsWith("team:") return slackTeamToken(token.slice(5))?
+  return token
+
+// A value of Slack's as text: itself when it is a text, "" for none and anything else.
+fn slackText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn slackNum(v: json): number = Number(v ?? 0) || 0
+
+// Until when a method is not asked again (milliseconds), after Slack said to wait.
+model SlackLimit
+  method: string key
+  until: number
+
+// A record or a list: JSON text for a form field (blocks, a view, attachments); a field
+// unsaid is not sent at all.
+fn slackForm(args: json): json
+  let out = {}
+  for k in Object.keys(args)
+    let v = args[k]
+    if v == none continue
+    let whole = JSON.stringify(v)
+    out[k] = whole.startsWith("{") || whole.startsWith("[") ? JSON.stringify(slackClean(v)) : v
+  return out
+
+fn slackKind(error: string, status: number): string
+  if status >= 500 || error == "fatal_error" || error == "internal_error" || error == "service_unavailable" || error == "request_timeout" return "slack"
+  if error == "ratelimited" || status == 429 return "limited"
+  if ["invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive", "missing_scope", "no_permission", "not_allowed_token_type", "invalid_token", "team_access_not_granted"].includes(error) return "auth"
+  if error.endsWith("_not_found") || error == "no_such_subteam" || error == "expired_trigger_id" || error == "not_found" return "missing"
+  if ["not_in_channel", "is_archived", "channel_is_archived", "restricted_action", "cant_update_message", "cant_delete_message", "msg_too_long", "posting_to_general_channel_denied", "ekm_access_denied", "cant_invite_self"].includes(error) return "refused"
+  return "invalid"
+
+// What Slack answered, or the failure it is. (Slack answers 200 with `ok: false` and a code.)
+fn slackAnswer(method: string, a: json): json
+  let j = a.json
+  if a.ok && j?.ok == true return j
+  let error = slackText(j?.error) == "" ? `${a.status}` : slackText(j?.error)
+  let needed = slackText(j?.needed)
+  let data = {method, error, needed, status: a.status}
+  log.warn(`slack: ${method} was refused`, data)
+  let more = needed == "" ? "" : ` (the token needs ${needed})`
+  fail(`Slack refused ${method}: ${error}${more}`, {kind: slackKind(error, a.status), data})?
+  return none
+
+// Wait, if Slack has said to, before asking `method` again.
+fn slackWaitFor(method: string)
+  let held = SlackLimit.get(method)?
+  if held == none return
+  let wait = held.until - now()
+  if wait <= 0 return
+  if wait > slackMaxWait() * 1000
+    fail(`Slack is limiting ${method}: try again in ${Math.ceil(wait / 1000)} s.`, {kind: "limited", data: {method, error: "ratelimited", needed: "", status: 429, retryAfter: Math.ceil(wait / 1000)}})?
+  time.sleep(wait)
+
+fn slackHeld(method: string, seconds: number)
+  let until = now() + seconds * 1000
+  if SlackLimit.get(method)? == none
+    SlackLimit.add({method, until}) else none
+  else
+    SlackLimit.set(method, {until}) else none
+
+// One write to the Web API: a form (blocks and views in it as JSON), the token as a bearer.
+// A 429 is waited out and asked again, twice at most.
+fn slackCall(method: string, args: json, token: string): json
+  let url = `${slackBase()}/${method}`
+  let form = slackForm(args)
+  let tries = 0
+  while true
+    tries += 1
+    slackWaitFor(method)?
+    let bearer = slackToken(token)?
+    let a = net.send("POST", url, {auth: {bearer}, form, timeout: 30000}) else err => fail(`Slack did not answer (${method}).`, {kind: "offline", data: {method, error: "", needed: "", status: 0}})?
+    if a.status != 429
+      return slackAnswer(method, a)?
+    let wait = Number(a.headers["retry-after"] ?? 1) || 1
+    slackHeld(method, wait)?
+    if tries >= 3 || wait > slackMaxWait()
+      fail(`Slack is limiting ${method}: try again in ${wait} s.`, {kind: "limited", data: {method, error: "ratelimited", needed: "", status: 429, retryAfter: wait}})?
+    time.sleep(wait * 1000)
+  return none
+
+// One read: a GET with the fields as its query, asked again by `net.send` on 429 (after its
+// Retry-After) and 5xx.
+fn slackRead(method: string, args: json, token: string): json
+  slackWaitFor(method)?
+  let query = net.form(slackForm(args))
+  let bearer = slackToken(token)?
+  let a = net.send("GET", query == "" ? `${slackBase()}/${method}` : `${slackBase()}/${method}?${query}`, {auth: {bearer}, retries: 3, retryWait: slackMaxWait() * 1000, timeout: 30000}) else err => fail(`Slack did not answer (${method}).`, {kind: "offline", data: {method, error: "", needed: "", status: 0}})?
+  if a.status == 429
+    let wait = Number(a.headers["retry-after"] ?? 1) || 1
+    slackHeld(method, wait)?
+    fail(`Slack is limiting ${method}: try again in ${wait} s.`, {kind: "limited", data: {method, error: "ratelimited", needed: "", status: 429, retryAfter: wait}})?
+  return slackAnswer(method, a)?
+
+// ---- Pages
+
+// One page of a list Slack gives a cursor for: its rows (under `key`: "members", "channels",
+// "messages") and the cursor of the next page ("" at the end).
+shape SlackPage
+  items: json[]
+  next: string
+
+fn slackPage(method: string, args: json, key: string, cursor: string, token: string): SlackPage
+  let j = slackRead(method, {...args, cursor: cursor == "" ? none : cursor}, token)?
+  let items: json[] = j[key] ?? []
+  return {items, next: slackText(j.response_metadata?.next_cursor)}
+
+// Every page, up to `most` rows.
+fn slackAll(method: string, args: json, key: string, most: number, token: string): json[]
+  let out: json[] = []
+  let cursor = ""
+  while out.length < most
+    let page = slackPage(method, {...args, limit: Math.min(200, most - out.length)}, key, cursor, token)?
+    for r in page.items
+      out.push(r)
+    if page.next == "" || page.items.length == 0
+      break
+    cursor = page.next
+  return out.slice(0, most)
+
+// ---- What comes back, typed
+
+// A message that was posted: where, and its `ts` (its id in the channel, which a reply,
+// an update and a reaction name it by).
+shape SlackPosted
+  channel: string
+  ts: string
+  text: string
+
+shape SlackReaction
+  name: string
+  count: number
+  users: string[]
+
+shape SlackMessage
+  ts: string
+  // Who wrote it ("" for a bot: then `bot` is its id).
+  user: string
+  bot: string
+  text: string
+  // "" for a plain message; else Slack's subtype ("bot_message", "channel_join", …).
+  subtype: string
+  // The ts of the thread it is in ("" when it is in none); its own ts when it began one.
+  thread: string
+  replies: number
+  reactions: SlackReaction[]
+  blocks: json
+  files: json
+
+shape SlackUser
+  id: string
+  // The name shown: the display name, else the real name, else the handle.
+  name: string
+  realName: string
+  handle: string
+  // Only with the users:read.email scope.
+  email: string
+  bot: bool
+  deleted: bool
+  admin: bool
+  tz: string
+  image: string
+
+shape SlackChannel
+  id: string
+  name: string
+  private: bool
+  // A direct message (then `user` is the other person).
+  im: bool
+  user: string
+  archived: bool
+  member: bool
+  members: number
+  topic: string
+  purpose: string
+
+shape SlackHistory
+  messages: SlackMessage[]
+  // The cursor of the next (older) page: "" at the end.
+  next: string
+
+shape SlackFile
+  id: string
+  title: string
+  name: string
+  url: string
+
+// A view that was opened, updated or published: its id, and the hash an update gives back.
+shape SlackViewed
+  id: string
+  hash: string
+  callback: string
+
+fn slackMessageOf(m: json): SlackMessage
+  let reactions: json[] = m.reactions ?? []
+  return {ts: slackText(m.ts), user: slackText(m.user), bot: slackText(m.bot_id), text: slackText(m.text), subtype: slackText(m.subtype), thread: slackText(m.thread_ts), replies: slackNum(m.reply_count), reactions: reactions.map(r => ({name: slackText(r.name), count: slackNum(r.count), users: (r.users ?? []).map(u => slackText(u))})), blocks: m.blocks ?? [], files: m.files ?? []}
+
+fn slackUserOf(u: json): SlackUser
+  let p = u.profile ?? {}
+  let display = slackText(p.display_name)
+  let real = slackText(p.real_name) == "" ? slackText(u.real_name) : slackText(p.real_name)
+  return {id: slackText(u.id), name: display != "" ? display : real != "" ? real : slackText(u.name), realName: real, handle: slackText(u.name), email: slackText(p.email), bot: u.is_bot == true, deleted: u.deleted == true, admin: u.is_admin == true, tz: slackText(u.tz), image: slackText(p.image_192)}
+
+fn slackChannelOf(c: json): SlackChannel
+  return {id: slackText(c.id), name: slackText(c.name), private: c.is_private == true, im: c.is_im == true, user: slackText(c.user), archived: c.is_archived == true, member: c.is_member == true, members: slackNum(c.num_members), topic: slackText(c.topic?.value), purpose: slackText(c.purpose?.value)}
+
+fn slackViewedOf(j: json): SlackViewed = {id: slackText(j.view?.id), hash: slackText(j.view?.hash), callback: slackText(j.view?.callback_id)}
+
+// ---- Messages
+
+// What a message says: its text (the notification's words, and all of it when there are no
+// blocks), its blocks, and where and how it goes.
+shape SlackOut
+  text: string
+  blocks: SlackBlock[]?
+  // The ts of the message whose thread it goes in.
+  thread: string?
+  // In a thread: shown in the channel too.
+  broadcast: bool?
+  // false: links in it are not unfurled.
+  unfurl: bool?
+  // A name and an icon of its own (chat:write.customize).
+  username: string?
+  icon: string?
+  // Metadata of the program's, carried with the message and seen in its events.
+  metadata: SlackMetadata?
+
+shape SlackMetadata
+  event_type: string
+  event_payload: json
+
+fn slackOutArgs(m: SlackOut): json
+  let icon = m.icon ?? ""
+  return {text: m.text, blocks: m.blocks, thread_ts: m.thread, reply_broadcast: m.broadcast, unfurl_links: m.unfurl, unfurl_media: m.unfurl, username: m.username, icon_emoji: icon.startsWith(":") ? icon : none, icon_url: icon != "" && !icon.startsWith(":") ? icon : none, metadata: m.metadata}
+
+// A message to a channel (an id: C…, G…, D…; or a person's id, U…, for their DM with the bot).
+fn slackPost(channel: string, m: SlackOut, token: string): SlackPosted
+  let j = slackCall("chat.postMessage", {channel, ...slackOutArgs(m)}, token)?
+  return {channel: slackText(j.channel), ts: slackText(j.ts), text: slackText(j.message?.text)}
+
+// A line of text to a channel.
+fn slackSay(channel: string, text: string, token: string): SlackPosted = slackPost(channel, {text}, token)?
+
+// A reply in the thread of the message `ts`.
+fn slackReply(channel: string, ts: string, m: SlackOut, token: string): SlackPosted = slackPost(channel, {...m, thread: ts}, token)?
+
+// A message only `user` sees, in the channel, until they reload.
+fn slackWhisper(channel: string, user: string, m: SlackOut, token: string): string
+  let j = slackCall("chat.postEphemeral", {channel, user, ...slackOutArgs(m)}, token)?
+  return slackText(j.message_ts)
+
+fn slackUpdate(channel: string, ts: string, m: SlackOut, token: string): SlackPosted
+  let j = slackCall("chat.update", {channel, ts, text: m.text, blocks: m.blocks ?? [], metadata: m.metadata}, token)?
+  return {channel: slackText(j.channel), ts: slackText(j.ts), text: slackText(j.text)}
+
+fn slackDelete(channel: string, ts: string, token: string): bool
+  slackCall("chat.delete", {channel, ts}, token)?
+  return true
+
+// A message to a person, in their DM with the bot (opened if it was not).
+fn slackDm(user: string, m: SlackOut, token: string): SlackPosted
+  let j = slackCall("conversations.open", {users: user}, token)?
+  return slackPost(slackText(j.channel?.id), m, token)?
+
+// A message's permanent link.
+fn slackLink(channel: string, ts: string, token: string): string = slackText(slackRead("chat.getPermalink", {channel, message_ts: ts}, token)?.permalink)
+
+// ---- Reactions
+
+// An emoji's name, without its colons ("thumbsup"). Already there is not a failure.
+fn slackReact(channel: string, ts: string, name: string, token: string): bool
+  let j = slackCall("reactions.add", {channel, timestamp: ts, name: name.replaceAll(":", "")}, token) else err => err.data?.error == "already_reacted" ? {ok: true} : fail(err.words, {kind: err.kind, data: err.data})?
+  return j.ok == true
+
+fn slackUnreact(channel: string, ts: string, name: string, token: string): bool
+  let j = slackCall("reactions.remove", {channel, timestamp: ts, name: name.replaceAll(":", "")}, token) else err => err.data?.error == "no_reaction" ? {ok: true} : fail(err.words, {kind: err.kind, data: err.data})?
+  return j.ok == true
+
+// ---- People and channels
+
+fn slackUser(id: string, token: string): SlackUser = slackUserOf(slackRead("users.info", {user: id}, token)?.user)
+
+fn slackUserByEmail(email: string, token: string): SlackUser = slackUserOf(slackRead("users.lookupByEmail", {email}, token)?.user)
+
+// Everyone in the workspace (bots and those deactivated among them), up to `most`.
+fn slackUsers(most: number, token: string): SlackUser[] = slackAll("users.list", {}, "members", most, token)?.map(slackUserOf)
+
+fn slackChannel(id: string, token: string): SlackChannel = slackChannelOf(slackRead("conversations.info", {channel: id}, token)?.channel)
+
+// The channels the token sees, up to `most`. `types`: "public_channel" unsaid (""), or with
+// commas: "public_channel,private_channel,mpim,im". Archived ones are left out.
+fn slackChannels(types: string, most: number, token: string): SlackChannel[] = slackAll("conversations.list", {types: slackOr(types, "public_channel"), exclude_archived: true}, "channels", most, token)?.map(slackChannelOf)
+
+// The ids of a channel's members, up to `most`.
+fn slackMembers(channel: string, most: number, token: string): string[] = slackAll("conversations.members", {channel}, "members", most, token)?.map(m => slackText(m))
+
+fn slackJoin(channel: string, token: string): SlackChannel = slackChannelOf(slackCall("conversations.join", {channel}, token)?.channel)
+
+// One page of a channel's messages, the newest first; `cursor` "" for the first. `oldest` and
+// `latest` (ts, "" for unsaid) bound it.
+fn slackHistory(channel: string, oldest: string, latest: string, cursor: string, token: string): SlackHistory
+  let page = slackPage("conversations.history", {channel, oldest: oldest == "" ? none : oldest, latest: latest == "" ? none : latest, limit: 100}, "messages", cursor, token)?
+  return {messages: page.items.map(slackMessageOf), next: page.next}
+
+// One page of a thread: the message that began it first, then its replies.
+fn slackThread(channel: string, ts: string, cursor: string, token: string): SlackHistory
+  let page = slackPage("conversations.replies", {channel, ts, limit: 200}, "messages", cursor, token)?
+  return {messages: page.items.map(slackMessageOf), next: page.next}
+
+// ---- Files
+
+// A file to share: its bytes and name, and where it goes (a channel, a thread; "" for none:
+// uploaded, shared nowhere yet).
+shape SlackUpload
+  name: string
+  data: bytes
+  title: string?
+  // The message it comes with.
+  comment: string?
+  channel: string?
+  thread: string?
+
+// A file up, Slack's way since 2024 (files.upload is gone): ask for an address, send the
+// bytes there, then say it is complete (and where it is shared).
+fn slackUpload(f: SlackUpload, token: string): SlackFile
+  let got = slackCall("files.getUploadURLExternal", {filename: f.name, length: f.data.length}, token)?
+  let address = slackText(got.upload_url)
+  let id = slackText(got.file_id)
+  let up = net.send("POST", address, {multipart: {file: {data: f.data, name: f.name, type: "application/octet-stream"}}, timeout: 120000}) else err => fail("Slack did not take the file's bytes (no answer).", {kind: "offline", data: {method: "upload", error: "", needed: "", status: 0}})?
+  if !up.ok
+    fail(`Slack did not take the file's bytes (${up.status}).`, {kind: up.status >= 500 ? "slack" : "invalid", data: {method: "upload", error: `${up.status}`, needed: "", status: up.status}})?
+  let done = slackCall("files.completeUploadExternal", {files: [{id, title: f.title ?? f.name}], channel_id: f.channel, thread_ts: f.thread, initial_comment: f.comment}, token)?
+  let files: json[] = done.files ?? []
+  let first = files.length > 0 ? files[0] : {id}
+  return {id: slackText(first.id), title: slackText(first.title), name: slackText(first.name), url: slackText(first.permalink)}
+
+// ---- Modals and the home tab
+
+// A modal, opened for whoever pressed or typed (`trigger`: the trigger_id Slack sent; it is
+// good for three seconds, so this is called in the answer, not in a job).
+fn slackOpen(trigger: string, view: SlackView, token: string): SlackViewed = slackViewedOf(slackCall("views.open", {trigger_id: trigger, view}, token)?)
+
+// Another modal over the open one.
+fn slackPush(trigger: string, view: SlackView, token: string): SlackViewed = slackViewedOf(slackCall("views.push", {trigger_id: trigger, view}, token)?)
+
+// A modal changed while it is open. `hash` ("" for none): the one it was last seen with, so
+// that a change made meanwhile is not overwritten (Slack refuses: hash_conflict).
+fn slackUpdateView(id: string, view: SlackView, hash: string, token: string): SlackViewed = slackViewedOf(slackCall("views.update", {view_id: id, view, hash: hash == "" ? none : hash}, token)?)
+
+// A person's home tab, as the app shows it to them.
+fn slackHome(user: string, view: SlackView, token: string): SlackViewed = slackViewedOf(slackCall("views.publish", {user_id: user, view}, token)?)
+
+// ---- Who the token is
+
+shape SlackWho
+  team: string
+  teamName: string
+  user: string
+  bot: string
+  url: string
+
+fn slackWhoAmI(token: string): SlackWho
+  let j = slackCall("auth.test", {}, token)?
+  return {team: slackText(j.team_id), teamName: slackText(j.team), user: slackText(j.user_id), bot: slackText(j.bot_id), url: slackText(j.url)}

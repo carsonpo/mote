@@ -1,0 +1,134 @@
+// SMTP (RFC 5321) as a third provider behind `mailSend` (MAIL_PROVIDER=smtp), on `tcp.open`,
+// sending the MIME message of mime.mote: any mail server, a relay, Postmark's, SES's or
+// Mailgun's SMTP endpoint.
+//
+//   MAIL_SMTP   smtps://user@smtp.example.com:465 (TLS from the first byte), or
+//               smtp://user@smtp.example.com:587 (STARTTLS, which is then required);
+//               `?tls=none` for a relay on this machine that has none; `?addr=` to connect
+//               to an address while the certificate is the host's
+//   MAIL_SMTP_CA the authority that signs the server's certificate (PEM), if not this machine's
+//   MAIL_KEY    the password (a secret)
+//
+// A password is never sent over a connection that is not TLS.
+
+shape MailSmtp
+  host: string
+  // Where to connect, when it is not `host` (`?addr=`): the certificate is still `host`'s.
+  addr: string
+  // The authority that signs the server's certificate (MAIL_SMTP_CA, PEM), when this machine's do not.
+  ca: string
+  port: number
+  user: string
+  tls: string
+  helo: string
+
+fn mailSmtpConfig(): MailSmtp
+  let text = env("MAIL_SMTP")
+  let scheme = text.indexOf("://")
+  let kind = scheme > 0 ? text.slice(0, scheme) : ""
+  if kind != "smtp" && kind != "smtps" fail("MAIL_SMTP is smtps://user@host:465 or smtp://user@host:587", {kind: "invalid"})?
+  let rest = text.slice(scheme + 3)
+  let mark = rest.indexOf("?")
+  let query: json = mark >= 0 ? url.query(rest.slice(mark + 1)) : {}
+  if mark >= 0 rest = rest.slice(0, mark)
+  let at = rest.lastIndexOf("@")
+  let user = at >= 0 ? url.decode(rest.slice(0, at)) else rest.slice(0, at) : ""
+  let place = at >= 0 ? rest.slice(at + 1) : rest
+  let colon = place.lastIndexOf(":")
+  let host = colon >= 0 ? place.slice(0, colon) : place
+  let port = colon >= 0 ? Number(place.slice(colon + 1)) : (kind == "smtps" ? 465 : 587)
+  let tls = kind == "smtps" ? "implicit" : `${query.tls ?? ""}` == "none" ? "none" : "starttls"
+  let addr = `${query.addr ?? ""}`
+  return {host, addr: addr == "" ? host : addr, ca: env("MAIL_SMTP_CA"), port, user, tls, helo: `${query.helo ?? "mote.localhost"}`}
+
+// A reply: its code and its lines' words (a reply of several lines is `250-…` then `250 …`).
+shape MailReply
+  code: number
+  text: string
+
+fn mailSmtpReply(c: socket): MailReply
+  let lines: string[] = []
+  while true
+    let line = c.line(60000)?
+    if line == none fail("The mail server closed the connection.", {kind: "offline", data: {status: 0, provider: "smtp"}})?
+    lines.push(line.slice(4))
+    if line.slice(3, 4) != "-" return {code: Number(line.slice(0, 3)), text: lines.join("\n")}
+  return {code: 0, text: ""}
+
+// A command, and the reply it must have (its first figure): else the message is refused.
+fn mailSmtpSay(c: socket, line: string, want: number): MailReply
+  c.write(`${line}\r\n`)?
+  let r = mailSmtpReply(c)?
+  if Math.floor(r.code / 100) != want mailSmtpRefused(c, r)?
+  return r
+
+fn mailSmtpRefused(c: socket, r: MailReply)
+  c.close()
+  let kind = r.code == 535 || r.code == 534 || r.code == 530 ? "auth" : r.code >= 400 && r.code < 500 ? "limited" : "invalid"
+  log.warn("mail: the SMTP server refused a message", {status: r.code, said: r.text})
+  fail(`The mail server did not take the message: ${r.code} ${r.text}`, {kind, data: {status: r.code, said: r.text, provider: "smtp"}})?
+
+// ---- Sending
+
+fn mailSmtp(m: MailMessage, suppressed: string[]): MailSent
+  let s = mailSmtpConfig()?
+  let how: json = s.ca == "" ? {tls: s.tls == "implicit", servername: s.host, timeout: 30000} : {tls: s.tls == "implicit", servername: s.host, ca: s.ca, timeout: 30000}
+  let c = tcp.open(s.addr, s.port, how) else err => fail("The mail server did not answer.", {kind: "offline", data: {status: 0, provider: "smtp"}})?
+  let sent = mailSmtpOn(c, s, m) else err => fail(mailSmtpDrop(c, err.words), {kind: err.kind, data: err.data})?
+  // (`to` is those the server took; one it refused is in the log, with why.)
+  return {id: `${sent.id}`, provider: "smtp", to: m.to.filter(who => !sent.refused.includes(mailAddress(who))), suppressed}
+
+fn mailSmtpDrop(c: socket, words: string): string
+  c.close()
+  return words
+
+fn mailSmtpOn(c: socket, s: MailSmtp, m: MailMessage): json
+  let hello = mailSmtpReply(c)?
+  if hello.code != 220 mailSmtpRefused(c, hello)?
+  let ehlo = mailSmtpSay(c, `EHLO ${s.helo}`, 2)?
+  if s.tls == "starttls"
+    if !ehlo.text.split("\n").some(l => l.toUpperCase().startsWith("STARTTLS")) fail(`The mail server at ${s.host} offers no STARTTLS, and a password is not sent in the clear (smtps:// and port 465, or ?tls=none for a relay on this machine)`, {kind: "invalid", data: {status: 0, provider: "smtp"}})?
+    mailSmtpSay(c, "STARTTLS", 2)?
+    if s.ca == ""
+      c.startTls({servername: s.host})?
+    else
+      c.startTls({servername: s.host, ca: s.ca})?
+    ehlo = mailSmtpSay(c, `EHLO ${s.helo}`, 2)?
+  if s.user != ""
+    if !c.tls && s.tls != "none" fail("A password is not sent in the clear.", {kind: "invalid"})?
+    let auth = ehlo.text.split("\n").find(l => l.toUpperCase().startsWith("AUTH")) ?? ""
+    let password = mailKey()?
+    if auth.toUpperCase().includes("PLAIN")
+      mailSmtpSay(c, `AUTH PLAIN ${bytes(`\0${s.user}\0${password}`).base64()}`, 2)?
+    else if auth.toUpperCase().includes("LOGIN")
+      mailSmtpSay(c, "AUTH LOGIN", 3)?
+      mailSmtpSay(c, bytes(s.user).base64(), 3)?
+      mailSmtpSay(c, bytes(password).base64(), 2)?
+    else
+      fail(`The mail server at ${s.host} offers no way of signing in this sends (PLAIN, LOGIN): ${auth}`, {kind: "auth", data: {status: 0, provider: "smtp"}})?
+  let from = m.from ?? env("MAIL_FROM")
+  mailSmtpSay(c, `MAIL FROM:<${mailAddress(from)}>`, 2)?
+  let taken = 0
+  let refused: string[] = []
+  let why: string[] = []
+  for who in [...m.to, ...(m.cc ?? []), ...(m.bcc ?? [])]
+    c.write(`RCPT TO:<${mailAddress(who)}>\r\n`)?
+    let r = mailSmtpReply(c)?
+    if Math.floor(r.code / 100) == 2
+      taken += 1
+    else
+      refused.push(mailAddress(who))
+      why.push(`${mailAddress(who)}: ${r.code} ${r.text}`)
+  if taken == 0 fail(`The mail server took none of the addresses: ${why.join("; ")}`, {kind: "invalid", data: {status: 550, said: why.join("; "), provider: "smtp"}})?
+  if refused.length > 0 log.warn("mail: the SMTP server refused some of the addresses", {said: why.join("; ")})
+  mailSmtpSay(c, "DATA", 3)?
+  let id = `${uid()}`
+  let text = mailMime(m, from, id, now())
+  // (A line that begins with a dot is given another, so that it is not the end: RFC 5321 4.5.2.)
+  let stuffed = text.split("\r\n").map(l => l.startsWith(".") ? `.${l}` : l).join("\r\n")
+  c.write(`${stuffed}\r\n.\r\n`)?
+  let done = mailSmtpReply(c)?
+  if Math.floor(done.code / 100) != 2 mailSmtpRefused(c, done)?
+  c.write("QUIT\r\n") else none
+  c.close()
+  return {id, refused}

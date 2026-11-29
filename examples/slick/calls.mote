@@ -1,0 +1,873 @@
+// Slick: calls. Sound, pictures and a shared screen between the people of
+// one conversation (docs/calls.md): a call a channel or DM, its room named by
+// the Channel's id.
+//
+// Who may be in a room is the back end's word (`server call`): an active
+// member of that conversation, in a workspace they are active in, and the
+// runtime asks it again every half minute, so someone taken out of a channel
+// is out of its call too. Someone refused learns nothing.
+//
+// Who IS in a call is kept in the models (Call, CallPeer), whose rules give
+// the rows to members of the conversation only: so the banner ("Call in
+// progress · 3 people · Join") and the sidebar's mark are drawn from rows a
+// non-member is never sent. The rows are written through the back end
+// (`callEnter`, `callExit`), kept warm by a heartbeat every ten seconds, and
+// swept when a page vanished without saying so.
+//
+// The seams, for the files that draw around a conversation:
+//   CallPanel      beside a conversation (shell.mote `SidePane`): the check
+//                  before joining, then the call itself
+//   CallBanner     under the conversation's header: a call is going on here
+//   CallMount      once, in the frame: an incoming call, the large view
+//   CallBar        under the frame: the strip while the reader is elsewhere
+//   CallButton     the header's button (it lights while a call is on)
+//   CallMark c=id  a small mark for a sidebar line
+//
+// What a call leaves behind: while it runs, a message "started a call" whose
+// thread is the call's notes (kept if anything was written there); when it
+// ends, a line that says who was there and for how long; in a DM that nobody
+// answered, "missed a call from …".
+
+// ================================================================ the back end
+
+fn callMay(channel: string, user: string): bool
+  let c = Channel.get(channel)?
+  if c == none || c.archived return false
+  if (!Member.has({workspace: c.workspace, user, active: true})?) return false
+  return ChannelMember.has({channel, user, active: true})?
+
+// Asked by the runtime before anyone is let into a room, and every half minute after.
+server call(room: string): bool
+  let u = auth.me()?
+  if u == none return false
+  return callMay(room, u.id)?
+
+// A call keeps who was ever in it (`Call.people`: a CallPeer row goes when its
+// person leaves) and the message its notes hang under (`Call.root`).
+//
+// When the back end starts, everyone still in a call is given a fresh
+// heartbeat: the sweep below must not take a call for dead because the back
+// end itself was away.
+server start
+  for p in CallPeer.find({}, {limit: 10000})?
+    CallPeer.set(p.id, {muted: p.muted})?
+
+shape CallIn
+  call: string
+  root: string
+  started: bool
+
+fn callRootOf(call: string): string
+  let c = Call.get(call)?
+  return c?.root ?? ""
+
+// Into the conversation's call: the one that is going on, or a new one.
+// (One write, so two people starting at once are in one call.)
+server fn callEnter(channel: string, muted: bool, video: bool): CallIn requires signedIn
+  let uid = callerId()?
+  if (!callMay(channel, uid)?) fail("you are not in that conversation")?
+  let c = Channel.get(channel)?
+  if c == none return {call: "", root: "", started: false}
+  let id = ""
+  let started = false
+  atomic
+    let had = Call.one({channel, ended: 0})?
+    if had
+      id = had.id
+    else
+      let made = Call.add({workspace: c.workspace, channel, by: uid})?
+      id = made.id
+      started = true
+    let mine = CallPeer.one({call: id, user: uid})?
+    if mine
+      CallPeer.set(mine.id, {muted, video, sharing: false})?
+    else
+      CallPeer.add({workspace: c.workspace, channel, call: id, user: uid, muted, video})?
+    let now = Call.get(id)?
+    if now && !now.people.includes(uid) Call.set(id, {people: [...now.people, uid]})?
+  if started
+    let said = Message.add({workspace: c.workspace, channel, who: uid, text: "📞 Started a call. Notes for it go in this thread.", kind: "call", data: {call: id}, sys: true})?
+    Call.set(id, {root: said.id})?
+  return {call: id, root: callRootOf(id)?, started}
+
+fn callName(ws: string, user: string): string
+  let p = Profile.one({workspace: ws, user})?
+  return p == none ? "Someone" : (p.display.trim() == "" ? p.name : p.display.trim())
+
+fn callList(names: string[]): string
+  if names.length == 0 return "nobody"
+  if names.length == 1 return names[0]
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+
+fn callSpan(ms: number): string
+  let s = Math.max(1, Math.round(ms / 1000))
+  if s < 60 return `${s} s`
+  let m = Math.round(s / 60)
+  if m < 60 return `${m} min`
+  return `${Math.floor(m / 60)} h ${m % 60} min`
+
+// A call nobody is in any more is over: claimed once, then said in the
+// conversation. In a DM nobody answered, the line is the missed call.
+fn callFinish(id: string): number
+  let c = Call.get(id)?
+  if c == none || c.ended != 0 return 0
+  let t = now()
+  let claimed = 0
+  atomic
+    claimed = Call.setAll({id, ended: 0}, {ended: t})?
+  if claimed != 1 return 0
+  CallPeer.del({call: id})?
+  let root = c.root ?? ""
+  let ch = Channel.get(c.channel)?
+  if ch == none return 0
+  // (A call nobody was ever in: it leaves nothing.)
+  if c.people.length == 0
+    Call.del(id)?
+    return 0
+  let ids = c.people
+  let others = ids.filter(x => x != c.by)
+  let lasted = callSpan(t - c.at)
+  let kept = false
+  if root != ""
+    let r = Message.get(root)?
+    if r && r.replies > 0
+      kept = true
+      Message.set(root, {text: `📞 Call notes · ${lasted}`, data: {call: id, ended: t, lasted: t - c.at, people: ids}})?
+    else if r
+      Message.del(root)?
+  if others.length == 0 && ch.kind != "channel"
+    let w = Workspace.get(c.workspace)?
+    let from = callName(c.workspace, c.by)?
+    for cm in ChannelMember.find({channel: c.channel, active: true})?
+      if cm.user == c.by continue
+      let line = Message.add({workspace: c.workspace, channel: c.channel, who: cm.user, text: `missed a call from ${from}`, kind: "system", data: {event: "call-missed", call: id, from: c.by}, at: t, sys: true})?
+      if !cm.user.includes(":")
+        // (A notification for when Slick is not in front; and `pinged`, which their open pages show as a note with a way to the line: activity.mote `Pings`.)
+        notify.send(cm.user, {title: `Missed call from ${from}`, body: "Open the conversation to call back.", url: `/#/${w?.slug ?? ""}/c/${c.channel}`})?
+        emitTo(cm.user, "pinged", {channel: c.channel, message: line.id, thread: "", why: "call", title: `Missed call from ${from}`, body: "Open the conversation to call back.", desk: true, phone: true, sound: "none"})
+  else
+    let names: string[] = []
+    for u in others
+      names.push(callName(c.workspace, u)?)
+    let text = others.length == 0 ? `started a call that nobody joined (${lasted})` : `was in a call with ${callList(names)} for ${lasted}`
+    Message.add({workspace: c.workspace, channel: c.channel, who: c.by, text, kind: "system", data: {event: "call", call: id, lasted: t - c.at, people: ids, notes: kept ? root : ""}, at: t, sys: true})?
+  changed("unread", c.workspace)
+  return 1
+
+server fn callExit(call: string): number requires signedIn
+  let uid = callerId()?
+  CallPeer.del({call, user: uid})?
+  if (CallPeer.has({call})?) return 0
+  return callFinish(call)?
+
+// Whoever began it, or an admin of the workspace, ends it for everyone.
+server fn callEndAll(call: string): number requires signedIn
+  let uid = callerId()?
+  let c = Call.get(call)?
+  if c == none || c.ended != 0 return 0
+  if c.by != uid && !isAdmin(memberIn(c.workspace, uid)?) fail("only whoever started the call, or an admin, ends it for everyone")?
+  if (!callMay(c.channel, uid)?) fail("you are not in that conversation")?
+  for p in CallPeer.find({call})?
+    if p.user != uid emitTo(p.user, "callEnded", {call, by: uid})
+  CallPeer.del({call})?
+  return callFinish(call)?
+
+// "Not now": whoever is calling is told, and nobody else.
+server fn callDecline(call: string): number requires signedIn
+  let uid = callerId()?
+  let c = Call.get(call)?
+  if c == none || c.ended != 0 return 0
+  if (!callMay(c.channel, uid)?) return 0
+  for p in CallPeer.find({call})?
+    emitTo(p.user, "callDeclined", {call, user: uid})
+  return 1
+
+// Pages that vanished without leaving (a closed lid, a lost network): their
+// rows go when their heartbeat has been silent for a while, and a call left
+// empty is finished.
+server every 10000
+  for p in CallPeer.find({at: before(now() - 35000)}, {limit: 200})?
+    CallPeer.del(p.id)?
+  for c in Call.find({ended: 0}, {limit: 500})?
+    if c.at < now() - 20000 && !(CallPeer.has({call: c.id})?) callFinish(c.id)?
+
+// ================================================================ the page
+
+// ---- Calls that are going on in this workspace, as far as this person may
+// know (the models' rules: conversations they are in).
+live liveCalls: Call[] = Call.find({workspace: wsId, ended: 0}) else []
+live callPeers: CallPeer[] = CallPeer.find({workspace: wsId}) else []
+fn callIn(channel: string): Call? = liveCalls.find(c => c.channel == channel)
+fn callFolk(call: string): CallPeer[] = callPeers.filter(p => p.call == call)
+
+// ---- The call this page is in.
+state callOn: call? = none
+// The Channel it is in, the Call row, the message its notes hang under, and
+// the workspace's slug (to come back from elsewhere).
+state callChan = ""
+state callRow = ""
+state callRoot = ""
+state callSlug = ""
+state callSince = 0
+// A clock that moves each second while it matters (a call on, or one ringing).
+state callNow = now()
+// The large view, over everything.
+state callBig = false
+state callNotesOpen = false
+state callNote = ""
+// What to bring: chosen before joining, kept for the next call.
+state callMic = true persist
+state callCam = false persist
+state callMicId = "" persist
+state callCamId = "" persist
+state callSpeakerId = "" persist
+state callDevOpen = false
+// The camera looking at oneself before joining.
+state callPreview = false
+// Hands up (peer ids), and what was just thrown (a reaction over a tile).
+state callHands: string[] = []
+shape CallFx
+  id: string
+  peer: string
+  emoji: string
+  at: number
+state callFx: CallFx[] = []
+// Incoming calls this person said "not now" to; and what happened last, in words.
+state callDeclinedIds: string[] = []
+state callSaid = ""
+state callWhy = ""
+
+derive callHere = callOn != none && callOn.state == "joined"
+derive callRinging = liveCalls.filter(c => c.by != meId && c.id != callRow && !callDeclinedIds.includes(c.id) && callNow - c.at < 40000 && (channels.find(x => x.id == c.channel)?.kind ?? "channel") != "channel" && !callPeers.some(p => p.call == c.id && p.user == meId))
+
+every 1000
+  if callOn != none || liveCalls.length > 0 callNow = now()
+  if callFx.length > 0 && callFx.some(f => now() - f.at > 3500) callFx = callFx.filter(f => now() - f.at <= 3500)
+
+resource callDevices = rtc.devices() else {mics: [], cameras: [], speakers: []}
+
+fn callClock(ms: number): string
+  let s = Math.max(0, Math.floor(ms / 1000))
+  let m = Math.floor(s / 60)
+  return m >= 60 ? `${Math.floor(m / 60)}:${`${m % 60}`.padStart(2, "0")}:${`${s % 60}`.padStart(2, "0")}` : `${m}:${`${s % 60}`.padStart(2, "0")}`
+
+fn callWhyWords(f: string): string
+  let w = f.startsWith("rtc: ") ? f.slice(5) : f
+  if w.includes("refused") return "You cannot join this call: it is for the people of this conversation."
+  if w.includes("full") return "This call is full (eight people at most)."
+  return w.slice(0, 1).toUpperCase() + w.slice(1) + "."
+
+// ---- Joining and leaving.
+action callOpen
+  panel = "call"
+  callWhy = ""
+  refresh(callDevices)
+
+action callJoin(channel: string)
+  if callOn != none && callOn.state == "joined"
+    if callChan == channel return
+    callLeave()
+  callWhy = ""
+  callSaid = ""
+  callPreview = false
+  let joined = rtc.join(channel, {audio: callMic, video: callCam, name: myself.name, levels: true})?
+  callOn = joined
+  callChan = channel
+  callSlug = wsSlug
+  callHands = []
+  callFx = []
+  callNotesOpen = false
+  let r = callEnter(channel, !callMic, callCam) else none
+  if r == none
+    joined.leave()
+    callOn = none
+    callChan = ""
+    callWhy = "The call could not be started. Try again in a moment."
+    return
+  callRow = r.call
+  callRoot = r.root
+  callSince = now()
+  refresh(callDevices)
+  if callMicId != "" || callCamId != "" || callSpeakerId != "" callUse()
+
+
+watch failure(callJoin)
+  let f = failure(callJoin)
+  if f callWhy = callWhyWords(f)
+
+// (A device that has gone, or a browser that cannot choose a speaker: the call goes on with what it has.)
+action callUse
+  let c = callOn
+  if c == none return
+  if callMicId != "" && callDevices.mics.some(d => d.id == callMicId)
+    c.use({mic: callMicId}) else none
+  if callCamId != "" && c.me.video && callDevices.cameras.some(d => d.id == callCamId)
+    c.use({camera: callCamId}) else none
+  if callSpeakerId != "" && callDevices.speakers.some(d => d.id == callSpeakerId)
+    c.use({speaker: callSpeakerId}) else none
+
+action callLeave
+  let c = callOn
+  let row = callRow
+  callOn = none
+  callRow = ""
+  callRoot = ""
+  callChan = ""
+  callBig = false
+  callHands = []
+  callFx = []
+  if c c.leave()
+  if row != ""
+    callExit(row) else 0
+
+action callEndForAll
+  let row = callRow
+  if row == "" return
+  callEndAll(row)?
+  callLeave()
+
+watch failure(callEndForAll)
+  let f = failure(callEndForAll)
+  if f toast("Could not end the call", f, "error")
+
+action callMute
+  let c = callOn
+  if c == none return
+  c.mute(c.me.audio)?
+  callMic = c.me.audio
+  callBeat()
+
+action callCamera
+  let c = callOn
+  if c == none return
+  c.camera(!c.me.video)?
+  callCam = c.me.video
+  if c.me.video && callCamId != "" && callDevices.cameras.some(d => d.id == callCamId)
+    c.use({camera: callCamId}) else none
+  callBeat()
+
+action callShare
+  let c = callOn
+  if c == none return
+  c.share(!c.me.screen)?
+  callBeat()
+
+watch failure(callMute)
+  let f = failure(callMute)
+  if f toast("The microphone", callWhyWords(f), "error")
+
+watch failure(callCamera)
+  let f = failure(callCamera)
+  if f toast("The camera", callWhyWords(f), "error")
+
+watch failure(callShare)
+  let f = failure(callShare)
+  if f && !f.includes("dismissed") && !f.includes("cancel") toast("Sharing your screen", callWhyWords(f), "error")
+
+action callPick(kind: string, id: string)
+  if kind == "mic" callMicId = id
+  if kind == "camera" callCamId = id
+  if kind == "speaker" callSpeakerId = id
+  let c = callOn
+  if c == none return
+  if kind == "mic" c.use({mic: id})?
+  if kind == "camera" && c.me.video c.use({camera: id})?
+  if kind == "speaker" c.use({speaker: id})?
+
+watch failure(callPick)
+  let f = failure(callPick)
+  if f toast("That device could not be used", callWhyWords(f), "error")
+
+// ---- The heartbeat: this person's row says what they have on, and that
+// they are still here. A row that has gone (swept while the lid was shut) is
+// put back, unless the call itself was ended.
+action callBeat
+  let c = callOn
+  if c == none || callRow == "" return
+  if c.state != "joined" return
+  let n = CallPeer.setAll({call: callRow, user: meId}, {muted: !c.me.audio, video: c.me.video, sharing: c.me.screen}) else -1
+  if n == 0
+    let row = Call.get(callRow) else none
+    if row && row.ended == 0
+      let r = callEnter(callChan, !c.me.audio, c.me.video) else none
+      if r
+        callRow = r.call
+        callRoot = r.root
+    else if row
+      callSaid = "The call has ended."
+      callLeave()
+
+every 10000
+  if callOn != none callBeat()
+
+// The call ended by itself (no longer admitted, the line refused it): the row goes too.
+watch callOn?.state
+  let c = callOn
+  if c && c.state == "left"
+    callSaid = callWhyWords(c.error ?? "the call ended")
+    let row = callRow
+    callRow = ""
+    callBig = false
+    if row != ""
+      callExit(row) else 0
+
+on callEnded(e: {call: string, by: string})
+  if e.call == callRow && callOn != none
+    callSaid = `${who(e.by).name} ended the call for everyone.`
+    let c = callOn
+    callOn = none
+    callRow = ""
+    callRoot = ""
+    callChan = ""
+    callBig = false
+    if c c.leave()
+
+on callDeclined(e: {call: string, user: string})
+  if e.call == callRow toast(`${who(e.user).name} cannot talk right now`, "They declined the call.")
+
+// ---- Small messages between the browsers of a call: a reaction, a hand.
+on rtc.message(m: {room: string, from: string, data: json})
+  if callOn == none || m.room != callChan return
+  let kind = `${m.data.kind ?? ""}`
+  if kind == "react"
+    let e = `${m.data.emoji ?? ""}`
+    if callReacts().includes(e) callFx = [...callFx.slice(-11), {id: uid(), peer: m.from, emoji: e, at: now()}]
+  if kind == "hand"
+    callHands = m.data.up == true ? [...callHands.filter(x => x != m.from), m.from] : callHands.filter(x => x != m.from)
+
+fn callReacts(): string[] = ["👍", "👏", "❤️", "😂", "🎉", "🤔"]
+
+action callReact(e: string)
+  let c = callOn
+  if c == none return
+  c.send({kind: "react", emoji: e})
+  callFx = [...callFx.slice(-11), {id: uid(), peer: c.me.id, emoji: e, at: now()}]
+
+action callHand
+  let c = callOn
+  if c == none return
+  let up = !callHands.includes(c.me.id)
+  c.send({kind: "hand", up})
+  callHands = up ? [...callHands, c.me.id] : callHands.filter(x => x != c.me.id)
+
+// (Someone who comes later never heard an earlier message: a hand that is up is said again.)
+watch callOn?.peers?.length
+  let c = callOn
+  if c && callHands.includes(c.me.id) c.send({kind: "hand", up: true})
+  if c callHands = callHands.filter(id => id == c.me.id || c.peers.some(p => p.id == id))
+
+// ---- An incoming call (a DM or a group): answer, or not now.
+action callAnswer(c: Call)
+  let ch = channels.find(x => x.id == c.channel)
+  if ch go(hrefOf(ch))
+  panel = "call"
+  callJoin(c.channel)
+
+action callNotNow(c: Call)
+  callDeclinedIds = [...callDeclinedIds, c.id]
+  callDecline(c.id) else 0
+
+// ---- Notes: replies under the call's own message.
+live callNotes: Message[] = Message.find({parent: callRoot == "" ? "-" : callRoot}, {order: "at"}) else []
+
+action callAddNote
+  let text = callNote.trim()
+  if text == "" || callRoot == "" || callChan == "" return
+  callNote = ""
+  Message.add({workspace: wsId, channel: callChan, text, parent: callRoot, inChannel: false})?
+
+watch failure(callAddNote)
+  let f = failure(callAddNote)
+  if f toast("That note was not kept", f, "error")
+
+// ================================================================ drawn
+
+fn callPerson(p: peer): Person = who(p.user ?? "")
+fn callPeerName(p: peer): string = p.user == none || callPerson(p).handle == "" ? p.name : callPerson(p).name
+
+// One person of the call: their camera, or their face; a ring while they
+// speak, a bar for how loud, what they have off, a hand, what they threw.
+component CallTile(p: peer, small: bool?)
+  let person = callPerson(p)
+  let tiny = small ?? false
+  view position=relative overflow=hidden border-radius=(tiny ? 10 : 14) background=#1b2428 color=#ffffff display=flex align-items=center justify-content=center min-height=(tiny ? 0 : 84) width=(tiny ? "112px" : "auto") height=(tiny ? "84px" : "auto") flex-shrink=0 outline=(p.speaking && p.audio ? "3px solid #3ddc97" : "3px solid transparent") outline-offset=-3 transition="outline-color 160ms" class="call-tile" data-user=(p.user ?? "") data-me=(p.me ? "yes" : "no") data-speaking=(p.speaking ? "yes" : "no") data-state=p.state data-video=(p.video ? "yes" : "no") data-muted=(p.audio ? "no" : "yes")
+    if p.video
+      video of=p width=100% height=100% object-fit=cover display=block position=absolute inset=0 transform=(p.me ? "scaleX(-1)" : "none") class="call-cam"
+    else
+      Face p=person size=(tiny ? 36 : 64) card=false
+    if p.state != "connected" && !p.me
+      column position=absolute inset=0 align-items=center justify-content=center gap=6 background=#0c1114cc font-size=12 font-weight=600 class="call-peer-state"
+        Spinner size=16
+        text (p.state == "connecting" ? "Connecting…" : (p.state == "reconnecting" ? "Reconnecting…" : "Lost the connection"))
+    for f in callFx.filter(f => f.peer == p.id) key=f.id
+      text f.emoji position=absolute top=(tiny ? 4 : 10) left=50% translate="-50% 0" font-size=(tiny ? 22 : 40) filter="drop-shadow(0 2px 6px #0008)" class="call-fx"
+    if callHands.includes(p.id)
+      row position=absolute top=6 left=6 align-items=center gap=4 padding="2px 7px" border-radius=999 background=#f2a23d color=#1d1500 font-size=12 font-weight=700 class="call-hand"
+        text "✋"
+        if !tiny
+          text "Hand up"
+    row position=absolute left=6 right=6 bottom=6 align-items=center gap=6 min-width=0
+      row align-items=center gap=5 min-width=0 max-width=100% padding="2px 8px" border-radius=999 background=#0c1114b3 font-size=12 font-weight=600 class="call-name"
+        if !p.audio
+          icon "mic-off" size=12 color=#ff8f7a
+        text (p.me ? "You" : callPeerName(p)) overflow=hidden text-overflow=ellipsis white-space=nowrap
+        if p.screen
+          icon "monitor-up" size=12 color=#8fd3ff
+      view flex=1
+      if p.audio && !tiny
+        view width=34 height=5 border-radius=3 background=#ffffff33 overflow=hidden aria-hidden="true"
+          view height=100% border-radius=3 background=#3ddc97 width=`${Math.min(100, Math.round(p.level * 160))}%` transition="width 120ms" class="call-level"
+
+// Everyone of the call, laid out: a grid; or, while someone shares a
+// screen, that screen large and the people in a strip beside it.
+component CallStage(big: bool)
+  let c = callOn
+  if c
+    let sharer = c.me.screen ? c.me : c.peers.find(p => p.screen)
+    let n = c.peers.length + 1
+    if sharer
+      column flex=1 min-height=0 gap=8 class="call-stage" data-layout="focus"
+        view position=relative flex=1 min-height=(big ? 0 : 200) border-radius=14 overflow=hidden background=#05080a display=flex align-items=center justify-content=center class="call-screen" data-of=(sharer.user ?? "")
+          video of=sharer screen width=100% height=100% object-fit=contain display=block
+          row position=absolute left=10 top=10 align-items=center gap=6 padding="3px 10px" border-radius=999 background=#0c1114cc color=#ffffff font-size=12 font-weight=600
+            icon "monitor-up" size=13 color=#8fd3ff
+            text (sharer.me ? "You are sharing your screen" : `${callPeerName(sharer)} is sharing their screen`)
+        row gap=8 overflow-x=auto flex-shrink=0 padding-bottom=2 class="call-strip"
+          CallTile p=c.me small=true
+          for p in c.peers key=p.id
+            CallTile p=p small=true
+    else
+      grid flex=1 min-height=0 gap=8 grid-auto-rows="minmax(84px, 1fr)" max-height=(n == 1 && !big ? "420px" : "none") grid-template-columns=(n == 1 ? "minmax(0, 1fr)" : (big && n > 4 ? "repeat(3, minmax(0, 1fr))" : (big || n > 2 ? "repeat(2, minmax(0, 1fr))" : "minmax(0, 1fr)"))) overflow-y=auto class="call-stage" data-layout="grid" data-n=`${n}`
+        phone grid-template-columns=(n > 2 ? "repeat(2, minmax(0, 1fr))" : "minmax(0, 1fr)")
+        CallTile p=c.me
+        for p in c.peers key=p.id
+          CallTile p=p
+
+component CallRound(label: string, press: () => none, on: bool?, danger: bool?, disabled: bool?)
+  button type=button aria-label=label aria-pressed=(on == none ? none : (on ? "true" : "false")) press=press disabled=disabled display=flex align-items=center justify-content=center width=42 height=42 flex-shrink=0 border=none border-radius=50% cursor=pointer transition="background 120ms" background=((danger ?? false) ? "#e5484d" : ((on ?? false) ? "#ffffff" : "#ffffff1f")) color=((on ?? false) && !(danger ?? false) ? "#10181c" : "#ffffff") class="call-round"
+    hover opacity=0.86
+    disabled opacity=0.4
+    slot
+    tip label
+
+// The pickers: which microphone, camera and speaker.
+component CallDevices
+  column gap=10 min-width=240 class="call-devices"
+    column gap=4
+      Label "Microphone"
+      NativeSelect value=callMicId size="sm" change={callPick("mic", it)} class="call-pick-mic"
+        NativeSelectOption "The system's own" value=""
+        for d in callDevices.mics key=d.id
+          NativeSelectOption (d.label == "" ? "Microphone" : d.label) value=d.id
+    column gap=4
+      Label "Camera"
+      NativeSelect value=callCamId size="sm" change={callPick("camera", it)} class="call-pick-cam"
+        NativeSelectOption "The system's own" value=""
+        for d in callDevices.cameras key=d.id
+          NativeSelectOption (d.label == "" ? "Camera" : d.label) value=d.id
+    column gap=4
+      Label "Speaker"
+      if callDevices.speakers.length == 0
+        text "This browser plays through the system's own speaker." font-size=12 color=dim
+      else
+        NativeSelect value=callSpeakerId size="sm" change={callPick("speaker", it)} class="call-pick-speaker"
+          NativeSelectOption "The system's own" value=""
+          for d in callDevices.speakers key=d.id
+            NativeSelectOption (d.label == "" ? "Speaker" : d.label) value=d.id
+    button "Look for devices again" type=button press={refresh(callDevices)} padding=0 border=none background=transparent color=accent font-size=12 font-weight=600 cursor=pointer text-align=left
+      hover text-decoration=underline
+
+// The row of round buttons under the people.
+component CallControls(big: bool)
+  let c = callOn
+  if c
+    let row0 = liveCalls.find(x => x.id == callRow)
+    row gap=8 align-items=center justify-content=center flex-wrap=wrap flex-shrink=0 padding="4px 0" class="call-controls"
+      CallRound label=(c.me.audio ? "Mute" : "Unmute") press=callMute on=!c.me.audio disabled=pending(callMute) id="call-mute"
+        if c.me.audio
+          icon "mic" size=18
+        else
+          icon "mic-off" size=18
+      CallRound label=(c.me.video ? "Turn the camera off" : "Turn the camera on") press=callCamera on=c.me.video disabled=pending(callCamera) id="call-camera"
+        if c.me.video
+          icon "video" size=18
+        else
+          icon "video-off" size=18
+      if !screen.phone
+        CallRound label=(c.me.screen ? "Stop sharing your screen" : "Share your screen") press=callShare on=c.me.screen disabled=pending(callShare) id="call-share"
+          icon "monitor-up" size=18
+      button type=button aria-label="React" display=flex align-items=center justify-content=center width=42 height=42 flex-shrink=0 border=none border-radius=50% cursor=pointer background=#ffffff1f color=#ffffff id="call-react"
+        hover opacity=0.86
+        icon "smile-plus" size=18
+        popover placement="top" padding=6 border-radius=999 border="1px solid" border-color=line background=bg color=fg box-shadow="0 10px 30px #00000040"
+          row gap=2 class="call-reacts"
+            for e in callReacts() key=e
+              button e type=button press=callReact(e) aria-label=`React with ${e}` width=36 height=36 border=none border-radius=50% background=transparent font-size=19 cursor=pointer class="call-react-pick" data-emoji=e
+                hover background=card
+      CallRound label=(callHands.includes(c.me.id) ? "Lower your hand" : "Raise your hand") press=callHand on=callHands.includes(c.me.id) id="call-hand"
+        icon "hand" size=18
+      CallRound label=(callNotesOpen ? "Hide the notes" : "Notes for this call") press={callNotesOpen = !callNotesOpen} on=callNotesOpen id="call-notes-toggle"
+        icon "notebook-pen" size=18
+      button type=button aria-label="Microphone, camera and speaker" display=flex align-items=center justify-content=center width=42 height=42 flex-shrink=0 border=none border-radius=50% cursor=pointer background=#ffffff1f color=#ffffff id="call-settings"
+        hover opacity=0.86
+        icon "settings" size=18
+        popover placement="top" padding=14 border-radius=14 border="1px solid" border-color=line background=bg color=fg box-shadow="0 10px 30px #00000040"
+          CallDevices
+      if !screen.phone
+        CallRound label=(big ? "Back to the side" : "Make it large") press={callBig = !big} id="call-size"
+          if big
+            icon "minimize-2" size=18
+          else
+            icon "maximize-2" size=18
+      button type=button aria-label="Leave the call" press=callLeave display=flex align-items=center gap=8 height=42 padding="0 16px" flex-shrink=0 border=none border-radius=21 cursor=pointer background=#e5484d color=#ffffff font-weight=700 font-size=14 id="call-leave"
+        hover opacity=0.86
+        icon "phone-off" size=17
+        text "Leave"
+      if row0 && (row0.by == meId || amAdmin) && c.peers.length > 0
+        button type=button aria-label="More" display=flex align-items=center justify-content=center width=42 height=42 flex-shrink=0 border=none border-radius=50% cursor=pointer background=#ffffff1f color=#ffffff id="call-more"
+          hover opacity=0.86
+          icon "ellipsis" size=18
+          Menu
+            MenuItem "End the call for everyone" danger=true press=callEndForAll id="call-end-all"
+
+// The call's notes: what is written under its message, by anyone in the conversation.
+component CallNotes
+  column gap=6 flex-shrink=0 max-height=40% min-height=120 padding=10 border-radius=12 background=#ffffff12 color=#ffffff class="call-notes"
+    row align-items=center gap=8
+      icon "notebook-pen" size=14
+      text "Notes" font-weight=700 font-size=13 flex=1
+      if callRoot != "" && callNotes.length > 0
+        button "Open as a thread" type=button press={callBig = false; openThread(callRoot)} padding=0 border=none background=transparent color=#8fd3ff font-size=12 font-weight=600 cursor=pointer id="call-notes-thread"
+          hover text-decoration=underline
+    column gap=6 flex=1 min-height=0 overflow-y=auto class="call-notes-list"
+      if callNotes.length == 0
+        text "Nothing written yet. What is decided here stays in the conversation after the call, as a thread." font-size=12 opacity=0.7 line-height=1.4
+      for m in callNotes.filter(m => !m.deleted) key=m.id
+        column gap=1 class="call-note"
+          row gap=6 align-items=baseline
+            text who(m.who).name font-weight=700 font-size=12
+            text clockOf(m.at) font-size=11 opacity=0.6
+          text m.text font-size=13 line-height=1.4 white-space=pre-wrap overflow-wrap=anywhere
+    row gap=6 align-items=center
+      input value=callNote placeholder="Write a note…" aria-label="A note for this call" submit=callAddNote flex=1 min-width=0 height=34 padding="0 10px" border-radius=9 border="1px solid #ffffff33" background=#00000033 color=#ffffff font=inherit font-size=13 outline=none id="call-note"
+      button type=button aria-label="Add the note" press=callAddNote disabled=(callNote.trim() == "") display=flex align-items=center justify-content=center width=34 height=34 border=none border-radius=9 background=#ffffff26 color=#ffffff cursor=pointer id="call-note-add"
+        disabled opacity=0.4
+        icon "send-horizontal" size=15
+
+// The call itself: who it is in, how long, the people, the controls.
+component CallRoom(big: bool)
+  let c = callOn
+  let ch = channels.find(x => x.id == callChan)
+  if c
+    column flex=1 min-height=0 gap=10 padding=(big ? 18 : 12) background=#10181c color=#ffffff class="call-room" data-big=(big ? "yes" : "no")
+      row align-items=center gap=8 flex-shrink=0
+        view width=8 height=8 border-radius=50% background=#3ddc97 flex-shrink=0
+        text (ch ? (ch.kind == "channel" ? `#${ch.name}` : titleOf(ch)) : "Call") font-weight=700 font-size=14 overflow=hidden text-overflow=ellipsis white-space=nowrap class="call-where"
+        text callClock(callNow - (liveCalls.find(x => x.id == callRow)?.at ?? callSince)) font-size=13 opacity=0.75 font-variant-numeric=tabular-nums id="call-time"
+        view flex=1
+        row align-items=center gap=5 font-size=12 opacity=0.8 id="call-count"
+          icon "users" size=13
+          text plural(c.peers.length + 1, "person", "people")
+      if c.peers.length == 0
+        row align-items=center gap=8 padding="8px 12px" border-radius=10 background=#ffffff12 font-size=13 flex-shrink=0 id="call-alone"
+          if ch && ch.kind != "channel" && callNow - callSince < 40000
+            Spinner size=14
+            text `Ringing ${titleOf(ch)}…`
+          else if ch && ch.kind != "channel"
+            icon "phone-missed" size=14
+            text "No answer yet. They will see that you called."
+          else
+            icon "users" size=14
+            text "You are the only one here. Everyone in this conversation can see the call and join."
+      if offDown
+        row align-items=center gap=8 padding="6px 12px" border-radius=10 background=#3a2a12 color=#ffe2b0 font-size=12 flex-shrink=0 id="call-line-down"
+          icon "wifi-off" size=13
+          text "The line to Slick dropped. The call goes on between your browsers; who is in it is told again when the line is back."
+      CallStage big=big
+      if callNotesOpen
+        CallNotes
+      CallControls big=big
+
+// Before joining: what you will bring, how you look, who is there.
+component CallLobby
+  let c = chan
+  let going = callIn(chanId)
+  let folk = going ? callFolk(going.id) : []
+  if c
+    column flex=1 min-height=0 overflow-y=auto gap=14 padding=18 class="call-lobby"
+      if callSaid != ""
+        Alert title=callSaid id="call-said"
+      if going
+        column gap=8 padding=12 border-radius=12 border="1px solid" border-color=line background=card id="call-going"
+          row align-items=center gap=8
+            view width=8 height=8 border-radius=50% background=#2bb673
+            text "A call is going on" font-weight=700 font-size=14 flex=1
+            text callClock(callNow - going.at) font-size=12 color=dim font-variant-numeric=tabular-nums
+          row gap=6 align-items=center flex-wrap=wrap
+            for p in folk.slice(0, 8) key=p.id
+              Face p=who(p.user) size=28 card=false
+            text callList(folk.map(p => p.user == meId ? "you (elsewhere)" : firstName(who(p.user).name))) font-size=13 color=dim
+      else
+        column gap=4
+          text (c.kind == "channel" ? `Start a call in #${c.name}` : `Call ${titleOf(c)}`) font-size=18 font-weight=800
+          text (c.kind == "channel" ? "Everyone in this channel sees that a call is on and can join. Sound and pictures go straight between your browsers." : "They will see the call ring. Sound and pictures go straight between your browsers.") font-size=13 color=dim line-height=1.45
+      view position=relative border-radius=14 overflow=hidden background=#1b2428 aspect-ratio="4 / 3" display=flex align-items=center justify-content=center id="call-preview"
+        if callCam && callPreview
+          camera on=callPreview width=100% height=100% object-fit=cover transform="scaleX(-1)"
+        else
+          column align-items=center gap=8 color=#ffffff
+            Face p=myself size=64 card=false
+            text (callCam ? "Your camera will be on" : "Your camera is off") font-size=12 opacity=0.8
+        row position=absolute left=0 right=0 bottom=10 justify-content=center gap=8
+          CallRound label=(callMic ? "Join muted" : "Join with the microphone on") press={callMic = !callMic} on=!callMic id="call-pre-mic"
+            if callMic
+              icon "mic" size=18
+            else
+              icon "mic-off" size=18
+          CallRound label=(callCam ? "Join without the camera" : "Join with the camera on") press={callCam = !callCam; callPreview = callCam} on=callCam id="call-pre-cam"
+            if callCam
+              icon "video" size=18
+            else
+              icon "video-off" size=18
+      row gap=14 font-size=13 color=dim flex-wrap=wrap id="call-pre-say"
+        row gap=5 align-items=center
+          if callMic
+            icon "mic" size=14
+          else
+            icon "mic-off" size=14
+          text (callMic ? "Microphone on" : "Muted")
+        row gap=5 align-items=center
+          if callCam
+            icon "video" size=14
+          else
+            icon "video-off" size=14
+          text (callCam ? "Camera on" : "Camera off")
+      button type=button press={callDevOpen = !callDevOpen; refresh(callDevices)} aria-expanded=(callDevOpen ? "true" : "false") display=flex align-items=center gap=8 padding="8px 0" border=none border-top="1px solid" border-bottom=(callDevOpen ? "none" : "1px solid") border-color=line background=transparent color=fg font-size=14 font-weight=600 cursor=pointer text-align=left class="call-devices-open"
+        icon "settings" size=15 color=dim
+        text "Microphone, camera and speaker" flex=1
+        if callDevOpen
+          icon "chevron-up" size=15 color=dim
+        else
+          icon "chevron-down" size=15 color=dim
+      if callDevOpen
+        CallDevices
+      if callWhy != ""
+        Alert title=callWhy variant="destructive" id="call-why"
+      if !amIn
+        Alert title="Join this channel to be in its calls." id="call-not-in"
+      else if c.archived
+        Alert title="This channel is archived: there are no calls in it." id="call-archived"
+      else
+        Button size="lg" press=callJoin(c.id) disabled=pending(callJoin) id="call-join"
+          if pending(callJoin)
+            Spinner size=16
+          else
+            icon "phone" size=16
+          text (going ? "Join the call" : (c.kind == "channel" ? "Start the call" : "Call"))
+      if callOn != none && callChan != "" && callChan != c.id
+        text "You are in another call: joining this one leaves it." font-size=12 color=dim id="call-other"
+
+// Beside a conversation.
+component CallPanel
+  column flex=1 min-height=0 min-width=0 id="call"
+    if callHere && callChan == chanId && !callBig
+      row align-items=center gap=8 height=44 padding="0 8px 0 14px" background=#10181c color=#ffffff flex-shrink=0
+        icon "headphones" size=16
+        text "Call" font-weight=800 font-size=15 flex=1
+        button type=button aria-label="Keep the call, close this panel" press={panel = ""} display=flex border=none background=transparent color=#ffffff cursor=pointer padding=6 border-radius=8 id="call-min"
+          hover background=#ffffff1f
+          icon "chevron-down" size=18
+          tip "Keep talking, close this panel"
+      CallRoom big=false
+    else
+      PanelHead title="Call"
+      CallLobby
+
+// Under a conversation's header: a call is going on here.
+component CallBanner
+  let going = callIn(chanId)
+  if going && !(callHere && callChan == chanId && (panel == "call" || callBig))
+    let folk = callFolk(going.id)
+    let mine = callHere && callChan == chanId
+    row align-items=center gap=10 padding="8px 20px" border-bottom="1px solid" border-color=line background="color-mix(in srgb, #2bb673 12%, transparent)" flex-shrink=0 id="call-banner" data-n=`${folk.length}`
+      phone padding="8px 12px"
+      view width=8 height=8 border-radius=50% background=#2bb673 flex-shrink=0
+      icon "headphones" size=16
+      text (mine ? "You are in this call" : "Call in progress") font-weight=700 font-size=14 white-space=nowrap
+      text `· ${plural(folk.length, "person", "people")} · ${callClock(callNow - going.at)}` font-size=13 color=dim white-space=nowrap font-variant-numeric=tabular-nums id="call-banner-n"
+      row gap=3 min-width=0 overflow=hidden
+        phone display=none
+        for p in folk.slice(0, 5) key=p.id
+          Face p=who(p.user) size=22 card=false
+      view flex=1
+      if mine
+        Button "Open" size="sm" variant="outline" press=callOpen id="call-banner-open"
+      else
+        Button "Join" size="sm" press={panel = "call"; callJoin(going.channel)} disabled=pending(callJoin) id="call-banner-join"
+
+// The header's button: it says when a call is on in this conversation.
+component CallButton
+  let going = callIn(chanId)
+  button type=button aria-label=(going ? "Open the call" : "Start a call") press=callOpen display=flex align-items=center gap=5 border=none background=(going ? "color-mix(in srgb, #2bb673 18%, transparent)" : "transparent") color=(going ? "#1f9d61" : "var(--dim)") cursor=pointer padding=6 border-radius=8 id="call-open"
+    hover background=card
+    icon "headphones" size=16
+    if going
+      text `${callFolk(going.id).length}` font-size=12 font-weight=700
+    tip (going ? "A call is going on: open it" : "Start a call")
+
+// For a sidebar's line: a call is going on in that conversation.
+component CallMark(c: string)
+  if callIn(c)
+    row align-items=center flex-shrink=0 color=#3ddc97 class="call-mark" aria-label="A call is going on"
+      icon "headphones" size=13
+
+// While the reader is in a call and looking elsewhere: a strip under the
+// frame (shell.mote), in the page's flow, so it lies over nothing (not the
+// composer's send button) and under nothing (the notes are at the top):
+// where the call is, how long, how many, the microphone, and the way out.
+component CallBar
+  let ch = channels.find(x => x.id == callChan)
+  if callHere && !callBig && !(area == "c" && chanId == callChan && panel == "call" && threadId == "")
+    let c = callOn
+    if c
+      row flex-shrink=0 align-items=center gap=10 padding="4px 12px 4px 16px" background=#10181c color=#ffffff box-sizing=border-box id="call-bar"
+        view width=8 height=8 border-radius=50% background=(c.peers.some(p => p.speaking) || c.me.speaking ? "#3ddc97" : "#3ddc9766") flex-shrink=0 transition="background 160ms"
+        button type=button press={go(`/${callSlug}/c/${ch ? (ch.kind == "channel" ? ch.name : ch.id) : callChan}`); panel = "call"} display=flex flex-direction=column align-items=flex-start gap=0 min-width=0 padding=0 border=none background=transparent color=#ffffff cursor=pointer text-align=left id="call-bar-open"
+          text (ch ? (ch.kind == "channel" ? `#${ch.name}` : titleOf(ch)) : "Call") font-weight=700 font-size=13 max-width=160 overflow=hidden text-overflow=ellipsis white-space=nowrap
+          text `${callClock(callNow - (liveCalls.find(x => x.id == callRow)?.at ?? callSince))} · ${plural(c.peers.length + 1, "person", "people")}` font-size=11 opacity=0.75 font-variant-numeric=tabular-nums id="call-bar-n"
+        view flex=1
+        CallRound label=(c.me.audio ? "Mute" : "Unmute") press=callMute on=!c.me.audio id="call-bar-mute"
+          if c.me.audio
+            icon "mic" size=17
+          else
+            icon "mic-off" size=17
+        CallRound label="Leave the call" press=callLeave danger=true id="call-bar-leave"
+          icon "phone-off" size=17
+
+// Once, in the frame: the large view, and calls coming in.
+component CallMount
+  let ch = channels.find(x => x.id == callChan)
+  if callHere && callBig
+    column position=fixed inset=0 z-index=40 background=#10181c id="call-big"
+      CallRoom big=true
+  // (Half way down, on the right: the notes are at the top, the composer at the bottom.)
+  if callRinging.length > 0
+    column position=fixed top=50% right=16 translate="0 -50%" z-index=45 gap=8 width=320 max-width="calc(100vw - 32px)" id="call-ringing"
+      for r in callRinging.slice(0, 3) key=r.id
+        let from = who(r.by)
+        column gap=10 padding=14 border-radius=16 background=#10181c color=#ffffff box-shadow="0 14px 40px #00000066" role=alertdialog aria-label=`${from.name} is calling` class="call-ring" data-call=r.id
+          row gap=10 align-items=center
+            view border-radius=12 outline=(callNow % 2000 < 1000 ? "3px solid #3ddc97" : "3px solid #3ddc9744") transition="outline-color 600ms"
+              Face p=from size=40 card=false
+            column gap=1 min-width=0 flex=1
+              text from.name font-weight=800 font-size=15 overflow=hidden text-overflow=ellipsis white-space=nowrap
+              text "is calling you…" font-size=13 opacity=0.75
+            icon "phone-incoming" size=18 color=#3ddc97
+          row gap=8
+            button type=button press=callNotNow(r) flex=1 height=36 border=none border-radius=10 background=#ffffff1f color=#ffffff font-weight=700 font-size=13 cursor=pointer class="call-decline"
+              hover opacity=0.86
+              text "Not now"
+            button type=button press=callAnswer(r) flex=1 height=36 border=none border-radius=10 background=#2bb673 color=#ffffff font-weight=700 font-size=13 cursor=pointer display=flex align-items=center justify-content=center gap=6 class="call-accept"
+              hover opacity=0.86
+              icon "phone" size=15
+              text "Answer"

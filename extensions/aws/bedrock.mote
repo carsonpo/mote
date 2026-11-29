@@ -1,0 +1,129 @@
+// Amazon Bedrock as a provider of the ai extension: its Converse API, the same for every
+// model Bedrock serves (Anthropic's, Amazon's Nova, Meta's, Mistral's, …), a turn at a time
+// or streamed (ConverseStream, in AWS's binary event stream: eventstream.mote).
+//
+//   use "pkg:ai/ai.mote"
+//   use "pkg:aws/bedrock.mote"         AI_PROVIDER=bedrock
+//
+// AI_MODEL is Bedrock's model id, or an inference profile's
+// ("us.anthropic.claude-opus-4-1-20250805-v1:0", "amazon.nova-pro-v1:0"): there is no
+// default, a model must first be enabled in the account. Signed with the back end's AWS
+// keys (aws.mote); no AI_KEY.
+use "pkg:ai/ai.mote"
+use "./aws.mote"
+use "./eventstream.mote"
+
+fn awsBedrockModel(ask: AiAsk): string
+  let m = ask.model ?? env("AI_MODEL")
+  if m == "" fail("Say which Bedrock model: set AI_MODEL (its model id, or an inference profile's).", {kind: "invalid"})?
+  return m
+
+// The conversation as Converse takes it: a tool's results go back as the user's, together.
+fn awsBedrockMessages(ms: AiMessage[]): json[]
+  let out: json[] = []
+  for m in ms
+    if m.role == "tool"
+      let block = {toolResult: {toolUseId: m.callId ?? "", content: [{text: m.text}], status: m.failed == true ? "error" : none}}
+      let last = out.length > 0 ? out[out.length - 1] : none
+      if last != none && last.role == "user" && last.content.every(b => b.toolResult != none)
+        last.content.push(block)
+      else
+        out.push({role: "user", content: [block]})
+    else if m.role == "assistant"
+      if (m.raw ?? "") != ""
+        out.push({role: "assistant", content: JSON.parse(m.raw ?? "[]")})
+      else
+        let blocks: json[] = m.text == "" ? [] : [{text: m.text}]
+        for c in m.calls ?? []
+          blocks.push({toolUse: {toolUseId: c.id, name: c.name, input: c.input}})
+        out.push({role: "assistant", content: blocks})
+    else
+      out.push({role: "user", content: [{text: m.text}]})
+  return out
+
+fn awsBedrockBody(ask: AiAsk): json
+  let tools = ask.tools?.map(t => ({toolSpec: {name: t.name, description: t.description, inputSchema: {json: t.schema}}}))
+  return {messages: awsBedrockMessages(ask.messages), system: (ask.system ?? "") == "" ? none : [{text: ask.system}], inferenceConfig: {maxTokens: ask.maxTokens ?? 8000}, toolConfig: tools == none ? none : {tools}}
+
+fn awsBedrockStop(said: string): string
+  if said == "end_turn" || said == "stop_sequence" return "end"
+  if said == "tool_use" return "tool"
+  if said == "max_tokens" return "max"
+  if said == "guardrail_intervened" || said == "content_filtered" return "refusal"
+  return "other"
+
+fn awsBedrockReply(blocks: json[], stop: string, model: string, usage: AiUsage): AiReply
+  let text = blocks.filter(b => b.text != none).map(b => `${b.text}`).join("")
+  let calls: AiCall[] = blocks.filter(b => b.toolUse != none).map(b => ({id: `${b.toolUse.toolUseId ?? ""}`, name: `${b.toolUse.name ?? ""}`, input: b.toolUse.input ?? {}}))
+  return {text, calls, stop: awsBedrockStop(stop), model, usage, message: {role: "assistant", text, calls, raw: JSON.stringify(blocks)}}
+
+fn awsBedrockRefused(a: AwsAnswer)
+  let code = awsCode(a)
+  // (Bedrock's words for a busy model.)
+  if code == "ModelNotReadyException" || code == "ServiceUnavailableException" || a.status == 503
+    fail(`Bedrock's model is busy: ${awsSaid(a)}`, {kind: "overloaded", data: {status: a.status, code}})?
+  awsRefused("answer", a)?
+
+fn aiViaBedrock(ask: AiAsk, stream: bool, to: string, event: string): AiReply
+  let model = awsBedrockModel(ask)?
+  let body = bytes(JSON.stringify(awsClean(awsBedrockBody(ask))))
+  let headers: AwsPair[] = [{name: "content-type", value: "application/json"}]
+  if !stream
+    let a = awsSend({service: "bedrock", method: "POST", path: `/model/${model}/converse`, query: [], headers, body, tries: 3})?
+    if !a.ok awsBedrockRefused(a)?
+    let j = a.json ?? {}
+    let blocks: json[] = j.output?.message?.content ?? []
+    return awsBedrockReply(blocks, `${j.stopReason ?? ""}`, model, {input: Number(j.usage?.inputTokens ?? 0) || 0, output: Number(j.usage?.outputTokens ?? 0) || 0})
+  // Streamed: signed as any request, and its answer read as AWS's event stream.
+  let base = awsEndpoint("bedrock")
+  let scheme = base.slice(0, base.indexOf("://") + 3)
+  let host = base.slice(scheme.length).split("/")[0]
+  let prefix = base.slice(scheme.length + host.length)
+  let creds = awsCredentials()?
+  let signed = awsSign(creds.keys, {method: "POST", host, path: `${prefix}/model/${model}/converse-stream`, query: [], headers, payload: crypto.hash(body)?}, awsHeader(awsRegion(), "bedrock"), now())?
+  let sending = {}
+  for h in signed.headers
+    sending[h.name] = h.value
+  let s = net.stream("POST", `${scheme}${host}${signed.path}`, {headers: sending, body, timeout: 60000}) else err => fail("Bedrock did not answer.", {kind: "offline"})?
+  if !s.ok
+    let text = s.rest() else ""
+    awsBedrockRefused({status: s.status, ok: false, headers: s.headers, text, json: JSON.parse(text) else err => none, bytes: bytes("")})?
+  let blocks: json[] = []
+  let inputs: string[] = []
+  let stop = ""
+  let usage: AiUsage = {input: 0, output: 0}
+  let held = bytes("")
+  while true
+    let piece = s.chunkBytes()?
+    if piece == none break
+    let read = awsStreamRead(bytes.join([held, piece]))?
+    held = read.rest
+    for m in read.messages
+      if m.kind != "event"
+        let said = (JSON.parse(m.payload.text()) else err => none)?.message ?? m.payload.text()
+        fail(`Bedrock broke off: ${m.type}, ${said}`, {kind: m.type == "throttlingException" ? "limited" : m.type == "modelStreamErrorException" ? "ai" : "invalid", data: {code: m.type}})?
+      let d = JSON.parse(m.payload.text()) else err => none
+      if d == none continue
+      let i = Number(d.contentBlockIndex ?? 0)
+      while blocks.length <= i
+        blocks.push({})
+        inputs.push("")
+      if m.type == "contentBlockStart" && d.start?.toolUse != none
+        blocks[i] = {toolUse: {toolUseId: d.start.toolUse.toolUseId, name: d.start.toolUse.name, input: {}}}
+      if m.type == "contentBlockDelta"
+        if d.delta?.text != none
+          let text = `${d.delta.text}`
+          blocks[i].text = `${blocks[i].text ?? ""}${text}`
+          if to != "" emitTo(to, event, text)
+        if d.delta?.toolUse != none
+          inputs[i] += `${d.delta.toolUse.input ?? ""}`
+      if m.type == "messageStop"
+        stop = `${d.stopReason ?? ""}`
+      if m.type == "metadata"
+        usage = {input: Number(d.usage?.inputTokens ?? 0) || 0, output: Number(d.usage?.outputTokens ?? 0) || 0}
+  s.stop()
+  if held.length > 0 fail("Bedrock's stream ended in the middle of a message.", {kind: "ai"})?
+  for b, i in blocks
+    if b.toolUse != none
+      b.toolUse.input = inputs[i] == "" ? {} : (JSON.parse(inputs[i]) else err => ({text: inputs[i]}))
+  return awsBedrockReply(blocks.filter(b => b.text != none || b.toolUse != none), stop, model, usage)

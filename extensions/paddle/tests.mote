@@ -1,0 +1,125 @@
+// The Paddle extension's own tests: what is sent to Paddle (as `sent(net)` shows it) and what
+// is made of what Paddle answers. Run them from a program that takes the extension:
+//
+//   use "pkg:paddle/paddle.mote"
+//   use "pkg:paddle/webhooks.mote"
+//   use "pkg:paddle/tests.mote"
+//
+// and `mote test app.mote` (tests/svc_paddle/unit.mote in Mote's repository is that program,
+// with a `paddlePaid` that keeps a `Given` row). The route, against a stand-in Paddle that
+// signs its own events, is the run: tests/all.sh real_svc_paddle.
+
+// A signature header as Paddle makes one, for a body at a moment, under a secret key.
+fn paddleTestSign(body: string, at: number, key: string): string
+  let ts = Math.floor(at / 1000)
+  return `ts=${ts};h1=${crypto.hmac(key, `${ts}:${body}`)?.hex()}`
+
+test "paddle: a checkout is a transaction of JSON, the key as a bearer, Paddle-Version 1, made once"
+  given secret "PADDLE_KEY" is "pdl_sdbx_apikey_test"
+  given net "https://sandbox-api.paddle.com/transactions" answers {status: 201, json: {data: {id: "txn_01h", status: "ready", customer_id: "ctm_01", currency_code: "EUR", custom_data: {user: "u1"}, details: {totals: {total: "1428", grand_total: "1428", tax: "228"}}, checkout: {url: "https://shop.test/pay?_ptxn=txn_01h"}}}}
+  trusted
+    let t = paddleCheckout({items: [{price: "pri_01", quantity: 2}], customer: "ctm_01", user: "u1"})?
+    expect [t.id, t.status, t.total, t.tax, t.currency, t.user, t.checkout] == ["txn_01h", "ready", 1428, 228, "EUR", "u1", "https://shop.test/pay?_ptxn=txn_01h"]
+    let s = sent(net)[0]
+    expect [s.method, s.headers["authorization"], s.headers["paddle-version"], s.headers["content-type"]] == ["POST", "Bearer pdl_sdbx_apikey_test", "1", "application/json"]
+    expect [s.body.items[0].price_id, s.body.items[0].quantity, s.body.customer_id, s.body.custom_data.user, s.body.collection_mode] == ["pri_01", 2, "ctm_01", "u1", "automatic"]
+    // (Paddle keeps no idempotency key: nothing is said of one.)
+    expect s.headers["idempotency-key"] == none
+    expect paddleCheckout({items: []}) fails "a checkout sells something: give it items"
+
+test "paddle: a refusal is Paddle's detail with a kind; a write is not tried again, a read is"
+  given secret "PADDLE_KEY" is "pdl_sdbx_apikey_test"
+  given net "https://sandbox-api.paddle.com/transactions" answers {status: 503, json: {error: {type: "api_error", code: "internal_error", detail: "Something went wrong."}, meta: {request_id: "r1"}}}
+  given net "https://sandbox-api.paddle.com/prices/*" answers {status: 503, json: {error: {type: "api_error", code: "internal_error", detail: "Something went wrong."}}}
+  given net "https://sandbox-api.paddle.com/subscriptions/sub_x" answers {status: 404, json: {error: {type: "request_error", code: "entity_not_found", detail: "Entity sub_x not found"}, meta: {request_id: "r2"}}}
+  given net "https://sandbox-api.paddle.com/customers/*" answers {status: 403, json: {error: {type: "request_error", code: "forbidden", detail: "You aren't permitted to perform this request."}}}
+  trusted
+    expect paddleCheckout({items: [{price: "pri_01"}]}) fails kind "paddle"
+    expect sent(net).length == 1
+    expect paddlePriceGet("pri_01") fails kind "paddle"
+    expect sent(net).length == 4
+    expect paddleSubscriptionGet("sub_x") fails "Entity sub_x not found"
+    let why = paddleSubscriptionGet("sub_x") else err => `${err.kind} ${err.data?.code} ${err.data?.request}`
+    expect why == "invalid entity_not_found r2"
+    expect paddleCustomerGet("ctm_1") fails kind "auth"
+
+test "paddle: a person is one customer; one Paddle has of that address already is found"
+  given secret "PADDLE_KEY" is "pdl_sdbx_apikey_test"
+  given net "https://sandbox-api.paddle.com/customers" answers {status: 409, json: {error: {type: "request_error", code: "customer_already_exists", detail: "customer email conflicts with customer of id ctm_01old"}}}
+  given net "https://sandbox-api.paddle.com/customers?email=*" answers {status: 200, json: {data: [{id: "ctm_01old", email: "ada@shop.test"}], meta: {pagination: {has_more: false}}}}
+  trusted
+    expect paddleCustomerFor("u1", "ada@shop.test") == "ctm_01old"
+    expect paddleCustomerFor("u1", "ada@shop.test") == "ctm_01old"
+    expect sent(net).map(s => s.method) == ["POST", "GET"]
+    expect sent(net)[1].url == "https://sandbox-api.paddle.com/customers?email=ada%40shop.test"
+    expect paddleUserOf("ctm_01old") == "u1"
+
+test "paddle: a subscription is changed with how it is billed, cancelled at its end and kept, paused"
+  given secret "PADDLE_KEY" is "pdl_sdbx_apikey_test"
+  given net "https://sandbox-api.paddle.com/subscriptions/sub_01*" answers {status: 200, json: {data: {id: "sub_01", status: "active", customer_id: "ctm_01", currency_code: "USD", custom_data: {user: "u1"}, items: [{quantity: 3, price: {id: "pri_year", product_id: "pro_01"}}], current_billing_period: {ends_at: "2026-12-27T10:00:00.000000Z"}, next_billed_at: "2026-12-27T10:00:00.000000Z", scheduled_change: {action: "cancel", effective_at: "2026-12-27T10:00:00.000000Z"}, update_summary: {result: {action: "credit", amount: "550"}}}}}
+  trusted
+    let s = paddleChange("sub_01", [{price: "pri_year", quantity: 3}], "prorated_immediately")?
+    expect [s.price, s.product, s.quantity, s.user, s.periodEnd, s.scheduled, s.scheduledAt == s.periodEnd] == ["pri_year", "pro_01", 3, "u1", time.of({year: 2026, month: 12, day: 27, hour: 10}, "UTC"), "cancel", true]
+    let c = sent(net)[0]
+    expect [c.method, c.body.items[0].price_id, c.body.items[0].quantity, c.body.proration_billing_mode] == ["PATCH", "pri_year", 3, "prorated_immediately"]
+    expect paddleChange("sub_01", [], "now") fails kind "invalid"
+    expect paddlePreview("sub_01", [{price: "pri_month"}], "prorated_immediately")?.now == -550
+    expect sent(net)[1].url.endsWith("/subscriptions/sub_01/preview")
+    paddleCancel("sub_01", true)?
+    expect sent(net)[2].body.effective_from == "next_billing_period"
+    paddleKeep("sub_01")?
+    expect [sent(net)[3].method, sent(net)[3].text] == ["PATCH", "{\"scheduled_change\":null}"]
+    paddlePause("sub_01", false, time.of({year: 2027, month: 1, day: 5}, "UTC"))?
+    expect [sent(net)[4].body.effective_from, sent(net)[4].body.resume_at] == ["immediately", "2027-01-05T00:00:00Z"]
+
+test "paddle: a signature is the body's under the secret key, at its time, among several"
+  clock "2026-03-01T09:00"
+  let key = "pdl_ntfset_01gkpjp8bkh3ae8hhxqhqffq5n_test"
+  let body = "{\"event_id\":\"evt_1\",\"event_type\":\"transaction.completed\"}"
+  let good = paddleTestSign(body, now(), key)?
+  expect paddleVerify(good, body, key, now(), 300).ok
+  let ts = Math.floor(now() / 1000)
+  expect paddleVerify(`ts=${ts};h1=${"0".repeat(64)};${good.split(";")[1]}`, body, key, now(), 300).ok
+  expect paddleVerify(good, body + " ", key, now(), 300).why == "no signature in the header is this body's under the secret key"
+  expect paddleVerify(good, body, "pdl_ntfset_another", now(), 300).ok == false
+  expect paddleVerify(good, body, key, now() + 301000, 300).why == "the signature is too old (or from the future): a replay is refused"
+  expect paddleVerify(`ts=${ts}`, body, key, now(), 300).why == "the signature header has no h1 signature"
+  expect paddleVerify("h1=abc", body, key, now(), 300).why == "the signature header has no time"
+  // (Stripe's shape, a comma and v1, is not Paddle's.)
+  expect paddleVerify(`t=${ts},v1=${crypto.hmac(key, `${ts}.${body}`)?.hex()}`, body, key, now(), 300).ok == false
+
+test "paddle: an event is kept once and done by a job; a subscription's is read again from Paddle"
+  clock "2026-11-27T10:00"
+  given secret "PADDLE_WEBHOOK_SECRET" is "pdl_ntfset_test"
+  given secret "PADDLE_KEY" is "pdl_sdbx_apikey_test"
+  given net "https://sandbox-api.paddle.com/subscriptions/sub_01" answers {status: 200, json: {data: {id: "sub_01", status: "active", customer_id: "ctm_07", items: [{quantity: 1, price: {id: "pri_month", product_id: "pro_01"}}]}}}
+  trusted
+    let paid = "{\"event_id\":\"evt_01\",\"event_type\":\"transaction.completed\",\"occurred_at\":\"2026-11-27T09:59:59.5Z\",\"data\":{\"id\":\"txn_01\",\"status\":\"completed\",\"customer_id\":\"ctm_07\",\"custom_data\":{\"user\":\"u7\"},\"currency_code\":\"USD\",\"details\":{\"totals\":{\"grand_total\":\"1440\"}}}}"
+    expect paddleReceive(paddleTestSign(paid, now(), "pdl_ntfset_test")?, paid)?.json.again == false
+    expect paddleReceive(paddleTestSign(paid, now(), "pdl_ntfset_test")?, paid)?.json.again == true
+    expect paddleReceive(paddleTestSign(paid, now(), "pdl_ntfset_other")?, paid)?.status == 400
+    // (The event's copy says canceled, as one sent before the last change would: Paddle is asked.)
+    let sub = "{\"event_id\":\"evt_02\",\"event_type\":\"subscription.updated\",\"data\":{\"id\":\"sub_01\",\"status\":\"canceled\"}}"
+    paddleReceive(paddleTestSign(sub, now(), "pdl_ntfset_test")?, sub)?
+  run jobs
+  trusted
+    expect Given.get("txn_01")?.total == 1440
+    expect PaddleLink.get("u7")?.customer == "ctm_07"
+    // (The subscription said no account: its customer's is used.)
+    let kept = PaddleSubscriptionKept.get("sub_01")?
+    expect [kept?.status, kept?.user, kept?.product] == ["active", "u7", "pro_01"]
+    expect paddleActive("u7", "pro_01")
+    expect PaddleEvent.get("evt_01")?.created == time.of({year: 2026, month: 11, day: 27, hour: 9, minute: 59, second: 59}, "UTC") + 500
+
+test "paddle: only a price the program sells is bought, by someone signed in"
+  given env "PADDLE_PRICES" is "pri_month"
+  given secret "PADDLE_KEY" is "pdl_sdbx_apikey_test"
+  given net "https://sandbox-api.paddle.com/customers" answers {status: 201, json: {data: {id: "ctm_09"}}}
+  given net "https://sandbox-api.paddle.com/transactions" answers {status: 201, json: {data: {id: "txn_09", status: "ready", checkout: {url: "https://shop.test/pay?_ptxn=txn_09"}}}}
+  expect paddleBuy("pri_month") fails kind "signin"
+  as "ada@shop.test"
+  expect paddleBuy("pri_free") fails "That is not for sale here."
+  expect paddleBuy("pri_month") == "https://shop.test/pay?_ptxn=txn_09"
+  // (Someone who never paid has no portal to go to.)
+  as "bo@shop.test"
+  expect paddleManage() == ""

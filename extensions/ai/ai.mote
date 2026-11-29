@@ -1,0 +1,726 @@
+// AI: language models over each provider's own HTTP API, behind one surface: Anthropic's
+// Messages API, OpenAI's Responses API, any OpenAI-style Chat Completions API, and Google's
+// Gemini API. An extension: ordinary Mote, taken with
+//
+//   use "pkg:ai/ai.mote"           aiChat, aiStreamTo, aiRun (tools), aiObject (an answer in a
+//                                  shape), aiEmbed, the shapes; each provider's own calls
+//                                  (anthropic.mote, openai.mote, gemini.mote) come with it
+//   use "pkg:ai/chat.mote"         AiChat: a chat in the page, of the kit's chat parts
+//   use "pkg:ai/retrieval.mote"    chunks, a vector store in the program's own database,
+//                                  Pinecone and Qdrant, reranking
+//   use "pkg:ai/eval.mote"         for `mote test`: answers as the providers give them, grading
+//
+// Settings of the back end's surroundings:
+//
+//   AI_PROVIDER     "anthropic" (unsaid), "openai" (Chat Completions, OpenAI's or any service
+//                   that speaks it), "responses" (OpenAI's Responses API) or "gemini" (the
+//                   Gemini API); "bedrock" with pkg:aws/bedrock.mote, "vertex" with
+//                   pkg:gcloud/vertex.mote. An ask may name its own (`provider:`).
+//   AI_KEY          the provider's API key, read with `secret(…, "")` by `fn aiKey(provider)`
+//                   (Bedrock and Vertex sign in their own way and need none). A program that
+//                   speaks to several providers declares that fn itself (each provider its
+//                   own secret); one that makes no live call (recorded answers) declares it
+//                   as "".
+//   AI_MODEL        the model, in place of `aiDefaultModel` below.
+//   AI_API          another address for the provider's API (an OpenAI-style service of your
+//                   own, a stand-in in tests). AI_API_ANTHROPIC, AI_API_OPENAI, AI_API_GEMINI,
+//                   AI_API_VOYAGE, AI_API_COHERE say one for each provider.
+//   AI_FALLBACKS    "off": at Anthropic, no server-side fallback to another model when the model
+//                   declines (on unsaid: `fallbacks: "default"`).
+//   AI_RETRIES      how many times a request the provider refused for being too many (429) or
+//                   overloaded (529) is sent again, after what it says to wait: 2 unsaid.
+//   AI_CACHE        seconds a reply is kept and given again for the very same request (its
+//                   hash). Unsaid, nothing is kept.
+//   AI_RECORD       a folder of the data folder: every reply is written there, by the request's
+//                   hash. AI_REPLAY: the same folder, read: replies come only from there, and
+//                   nothing is sent to a provider (tests, demos, CI).
+//   AI_BUDGET_TOKENS, AI_BUDGET_DOLLARS   what one person (an ask's `user`) may spend in a day.
+//                   Unsaid, no limit. `fn aiBudget(user)` says it per person.
+//   AI_PRICES       "model=in/out,…" in dollars a million tokens, over the table in aiPrice.
+//
+// A conversation is a list of AiMessage, the same for every provider, its parts text, images
+// and documents (bytes, an address, or a provider's file). A tool is a name, a description and
+// a JSON Schema for its input, best made from a typed fn: `aiToolFor("weather",
+// schema(weatherIn))`; its calls come back typed (AiCall), and `aiRun` runs them through
+// the program's own `fn aiTool(name, input)`, each input checked against its schema first.
+// Every call can fail with a sentence and a kind: "invalid", "auth", "limited", "overloaded",
+// "ai" (5xx), "offline", "budget" (the person's day is spent), "replay" (no recorded answer),
+// "refusal" and "max" (aiObject: no whole answer).
+use "./anthropic.mote"
+use "./openai.mote"
+use "./gemini.mote"
+
+wants fn aiTool(name: string, input: json): string = fail(`There is no tool named ${name} here.`)?
+wants fn aiKey(provider: string): string = secret("AI_KEY", "")
+// A reply that is not asked of anyone: the program's own, recorded or made, for an ask (a
+// demo, a test); none to ask the provider.
+wants fn aiReplay(ask: AiAsk): AiReply? = none
+wants fn aiBudget(user: string): AiBudget = {tokens: Number(env("AI_BUDGET_TOKENS")) || 0, dollars: Number(env("AI_BUDGET_DOLLARS")) || 0}
+
+// Providers of other extensions: Amazon Bedrock (pkg:aws/bedrock.mote) and Google's Vertex
+// AI (pkg:gcloud/vertex.mote) declare these: a turn, streamed or not (each piece told to `to`
+// as `event`, as aiStreamTo does).
+wants fn aiViaBedrock(ask: AiAsk, stream: bool, to: string, event: string): AiReply = fail("AI_PROVIDER is \"bedrock\": take the aws extension's pkg:aws/bedrock.mote too.", {kind: "invalid"})?
+wants fn aiViaVertex(ask: AiAsk, stream: bool, to: string, event: string): AiReply = fail("AI_PROVIDER is \"vertex\": take the gcloud extension's pkg:gcloud/vertex.mote too.", {kind: "invalid"})?
+
+fn aiOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn aiProvider(): string = aiOr(env("AI_PROVIDER"), "anthropic")
+
+fn aiProviderOf(ask: AiAsk): string = aiOr(ask.provider ?? "", aiProvider())
+
+// The models used when none is said: the one place to change them (or set AI_MODEL, or say
+// `model:` in an ask). As of 2026-11: Anthropic's is checked against Anthropic's model list;
+// OpenAI's and Google's are the newest this was written knowing of (check them); an
+// OpenAI-style service of another (AI_API set) has none here.
+fn aiDefaultModel(provider: string): string
+  if provider == "anthropic" return "claude-opus-5-5"
+  if (provider == "openai" || provider == "responses") && env("AI_API") == "" && env("AI_API_OPENAI") == "" return "gpt-5"
+  if provider == "gemini" return "gemini-2.5-flash"
+  return ""
+
+fn aiModelOf(ask: AiAsk): string
+  if (ask.model ?? "") != "" return ask.model ?? ""
+  let said = env("AI_MODEL")
+  if said != "" && aiProviderOf(ask) == aiProvider() return said
+  let made = aiDefaultModel(aiProviderOf(ask))
+  if made == "" fail("Say which model: set AI_MODEL (an OpenAI-style provider has no default here).", {kind: "invalid"})?
+  return made
+
+fn aiModel(): string = aiModelOf({messages: []})?
+
+// Where a provider's API is: AI_API_<PROVIDER>, else AI_API for the provider AI_PROVIDER names
+// (OpenAI's two APIs counting as one), else the provider's own.
+fn aiBase(provider: string): string
+  let own = env(`AI_API_${provider == "responses" ? "OPENAI" : provider.toUpperCase()}`)
+  if own != "" return own
+  let openai = (p: string) => p == "openai" || p == "responses"
+  if env("AI_API") != "" && (provider == aiProvider() || (openai(provider) && openai(aiProvider()))) return env("AI_API")
+  if provider == "anthropic" return "https://api.anthropic.com"
+  if provider == "gemini" return "https://generativelanguage.googleapis.com"
+  if provider == "voyage" return "https://api.voyageai.com"
+  if provider == "cohere" return "https://api.cohere.com"
+  return "https://api.openai.com/v1"
+
+// ---- The shapes
+
+// A call of a tool the model made: its id (the result goes back under it), the tool's
+// name, and its input as the model wrote it.
+shape AiCall
+  id: string
+  name: string
+  input: json
+
+// A part of a message beside its text: "text", "image" or "document". What it is: `data`
+// (bytes, with `type`, its media type: image/png, application/pdf, text/plain), or `url` (an
+// address the provider fetches), or `file` (an id from aiFileUpload at that provider). `name`:
+// a document's title. `cache`: at Anthropic, the prompt up to here is kept for the next
+// request (a cache breakpoint). `cite`: at Anthropic, the reply says where in this document
+// it read what it says (AiReply.citations).
+shape AiPart
+  kind: string
+  text: string?
+  data: bytes?
+  type: string?
+  url: string?
+  file: string?
+  name: string?
+  cache: bool?
+  cite: bool?
+
+// One message of a conversation. `role`: "user", "assistant" or "tool" (a tool's result:
+// `callId` is the call it answers, `name` the tool, `failed` whether it failed). `parts`:
+// images and documents beside the text. An assistant message carries the calls it made;
+// `raw` is the provider's own content for it (JSON text), kept so that a turn sent back is
+// sent as it came (Anthropic's thinking blocks must be).
+shape AiMessage
+  role: string
+  text: string
+  parts: AiPart[]?
+  calls: AiCall[]?
+  callId: string?
+  failed: bool?
+  raw: string?
+  name: string?
+
+shape AiTool
+  name: string
+  description: string
+  // A JSON Schema of an object: {type: "object", properties: {…}, required: […]}, as
+  // `schema(aFn)` writes one.
+  schema: json
+  // The provider holds the model to the schema exactly (Anthropic's and OpenAI's `strict`).
+  strict: bool?
+
+// What is asked. Each field but `messages` may be left out.
+//   toolChoice   "auto" (unsaid), "none", "required" (some tool), or a tool's name. (Claude
+//                Opus 5.5 and Anthropic's other new models refuse the last two: steer with the
+//                prompt, or ask for a `schema`.)
+//   schema       the answer is JSON that holds to this JSON Schema (`schema(Recipe)`):
+//                structured output, read into AiReply.json. `aiObject` checks it as well.
+//   effort       "low", "medium", "high", "xhigh", "max": how hard the model thinks
+//                (Anthropic's output_config.effort, OpenAI's reasoning effort, Gemini's level).
+//   thinking     "summarized": the provider gives a summary of the model's thinking
+//                (AiReply.thinking); unsaid, none is shown.
+//   cache        at Anthropic, the prompt (tools, system, the messages) is kept for the next
+//                request: "5m" or "1h". Unsaid, it is not.
+//   temperature  OpenAI and Gemini only (Anthropic's current API refuses it).
+//   user         whose turn this is: what it costs is counted against their budget (aiBudget).
+//   provider     another provider than AI_PROVIDER, for this ask.
+shape AiAsk
+  messages: AiMessage[]
+  system: string?
+  tools: AiTool[]?
+  model: string?
+  maxTokens: number?
+  toolChoice: string?
+  schema: json?
+  schemaName: string?
+  effort: string?
+  thinking: string?
+  cache: string?
+  temperature: number?
+  stop: string[]?
+  user: string?
+  provider: string?
+
+// Tokens: in, out, and of the input those read from (`cacheRead`) or written to (`cacheWrite`)
+// the provider's prompt cache; `cost` in dollars, as aiPrice prices the model (0 unpriced).
+shape AiUsage
+  input: number
+  output: number
+  cacheRead: number?
+  cacheWrite: number?
+  cost: number?
+
+// Where a reply's words come from, in a document the ask gave with `cite: true`: the words
+// of the reply (`text`), the words quoted (`cited`), which document (`document`, from 0, and
+// its `title`), and where: characters, pages or blocks from `start` to `end` (`kind` says which).
+shape AiCitation
+  text: string
+  cited: string
+  document: number
+  title: string
+  kind: string
+  start: number
+  end: number
+
+// What the model said: its text, the calls it made, why it stopped ("end", "tool": it
+// wants its calls' results; "max": it ran out of tokens; "refusal": it declined; "other"),
+// and the assistant message to put in the conversation. `json`: the answer read as JSON, when
+// the ask gave a `schema`. `from`: "provider", "cache" or "replay".
+shape AiReply
+  text: string
+  calls: AiCall[]
+  stop: string
+  model: string
+  usage: AiUsage
+  message: AiMessage
+  json: json?
+  thinking: string?
+  citations: AiCitation[]?
+  provider: string?
+  from: string?
+
+shape AiBudget
+  // Tokens (in and out) one person may use in a day; 0: no limit.
+  tokens: number
+  // Dollars, as aiPrice prices them; 0: no limit.
+  dollars: number
+
+// Dollars a million tokens.
+shape AiPrice
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+
+// What each person has spent, by day (UTC, "2026-11-27"): kept by every call with a `user`.
+model AiSpend
+  id: string key
+  user: string
+  day: string
+  calls: number = 0
+  input: number = 0
+  output: number = 0
+  dollars: number = 0
+  index user
+
+// Replies kept for AI_CACHE seconds, by the request's hash.
+model AiCached
+  key: string key
+  reply: json
+  at: time = now
+  index at
+
+// ---- Small things
+
+fn aiText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn aiNum(v: json): number = Number(v ?? 0) || 0
+
+// A request's JSON with what was not said left out (a field unsaid is not sent as null),
+// in its records and its lists of records too.
+fn aiClean(v: json): json
+  if v == none return none
+  if Array.isArray(v) return v.map(aiClean)
+  if !JSON.stringify(v).startsWith("{") return v
+  let out = {}
+  for k in Object.keys(v)
+    if v[k] != none
+      out[k] = aiClean(v[k])
+  return out
+
+fn aiKind(status: number): string
+  if status == 401 || status == 403 return "auth"
+  if status == 429 return "limited"
+  if status == 529 || status == 503 return "overloaded"
+  if status >= 500 return "ai"
+  return "invalid"
+
+fn aiRefused(a: json)
+  let e = Array.isArray(a.json) ? a.json[0]?.error : a.json?.error
+  let said = aiText(e?.message) == "" ? aiText(a.json?.message) : aiText(e?.message)
+  let type = aiText(e?.type) == "" ? aiText(e?.status) : aiText(e?.type)
+  log.warn("ai: the provider refused", {status: a.status, type})
+  fail(`The model's service refused: ${said == "" ? `${a.status}` : said}`, {kind: aiKind(a.status), data: {status: a.status, type, code: aiText(e?.code), retryAfter: a.headers == none ? "" : aiText(a.headers["retry-after"])}})?
+
+fn aiStop(said: string): string
+  if said == "end_turn" || said == "stop_sequence" || said == "stop" || said == "STOP" || said == "completed" return "end"
+  if said == "tool_use" || said == "tool_calls" return "tool"
+  if said == "max_tokens" || said == "length" || said == "MAX_TOKENS" || said == "max_output_tokens" return "max"
+  if said == "refusal" || said == "content_filter" || said == "SAFETY" || said == "PROHIBITED_CONTENT" || said == "RECITATION" return "refusal"
+  return "other"
+
+// A tool call's arguments, as the model wrote them: JSON, or (when it is not) its text.
+fn aiArgs(text: string): json
+  if text == "" return {}
+  let parsed = (JSON.parse(text) else err => none)
+  return parsed == none ? {text} : parsed
+
+// An answer that is to be JSON, read: none when it is not.
+fn aiJsonOf(text: string): json
+  let t = text.trim()
+  // (A model sometimes fences it, though asked not to.)
+  if t.startsWith("```")
+    t = t.slice(t.indexOf("\n") + 1)
+    if t.trim().endsWith("```")
+      t = t.trim().slice(0, -3)
+  return (JSON.parse(t) else err => none)
+
+fn aiDataUrl(p: AiPart): string = p.data == none ? p.url ?? "" : `data:${p.type ?? "application/octet-stream"};base64,${p.data?.base64() ?? ""}`
+
+// A tool made from a JSON Schema `schema` wrote: its description is the comment above the
+// fn (or the shape) it was made from.
+fn aiToolFor(name: string, schema: json): AiTool = {name, description: aiText(schema?.description), schema}
+
+// The same schema as OpenAI's strict mode takes it: every field in `required` (one that may be
+// left out already takes null).
+fn aiStrict(schema: json): json
+  if schema == none return none
+  if Array.isArray(schema) return schema.map(aiStrict)
+  if !JSON.stringify(schema).startsWith("{") return schema
+  let out: json = {}
+  for k in Object.keys(schema)
+    out[k] = k == "description" || k == "enum" || k == "const" ? schema[k] : aiStrict(schema[k])
+  if schema.type == "object" && schema.properties != none
+    out.required = Object.keys(schema.properties)
+  return out
+
+// Whether a schema holds a `{}` (anything, `json`), which OpenAI's strict mode refuses.
+fn aiLoose(schema: json): bool = JSON.stringify(schema ?? {}).includes(":{}")
+
+// Whether a value holds to a JSON Schema (the part of it `schema` writes, and what tools
+// are usually given: type, properties, required, additionalProperties, items, anyOf, enum,
+// const): "" when it does, else where and why it does not.
+fn aiCheck(schema: json, v: json, at: string): string
+  if schema == none return ""
+  if schema.anyOf != none
+    let all: json[] = schema.anyOf
+    for one in all
+      if aiCheck(one, v, at) == "" return ""
+    return `${at} is none of what it may be`
+  if schema.enum != none
+    let all: json[] = schema.enum
+    if !all.some(x => JSON.stringify(x) == JSON.stringify(v)) return `${at} is not one of ${JSON.stringify(all)}`
+  if schema.const != none && JSON.stringify(schema.const) != JSON.stringify(v) return `${at} is not ${JSON.stringify(schema.const)}`
+  let types: json[] = schema.type == none ? [] : Array.isArray(schema.type) ? schema.type : [schema.type]
+  if types.length == 0 return ""
+  let isText = v != none && `${v}` == v
+  let isList = Array.isArray(v)
+  let isBool = v == true || v == false
+  let isNum = v != none && !isText && !isBool && !isList && Number.isFinite(v)
+  let isRecord = v != none && !isList && !isText && !isBool && !isNum
+  let fits = types.some(t => (t == "string" && isText) || (t == "number" && isNum) || (t == "integer" && isNum && Number.isInteger(v)) || (t == "boolean" && isBool) || (t == "null" && v == none) || (t == "array" && isList) || (t == "object" && isRecord))
+  if !fits return `${at} is to be ${types.join(" or ")}`
+  if isList && schema.items != none
+    let xs: json[] = v
+    for x, i in xs
+      let why = aiCheck(schema.items, x, `${at}[${i}]`)
+      if why != "" return why
+  if isRecord
+    let props = schema.properties ?? {}
+    let need: json[] = schema.required ?? []
+    for k in need
+      if v[k] == none return `${at}.${k} is missing`
+    for k in Object.keys(v)
+      if props[k] != none
+        let why = aiCheck(props[k], v[k], `${at}.${k}`)
+        if why != "" return why
+      else if schema.additionalProperties == false
+        return `${at} has ${k}, which it may not`
+  return ""
+
+// ---- Tokens and money
+
+// About how many tokens a text is, without asking: a token is about four characters of
+// English. For chunking and budgets; aiCountTokens asks the provider.
+fn aiTokensAbout(text: string): number = Math.ceil(text.length / 4)
+
+fn aiPriceSaid(model: string): AiPrice?
+  for one in env("AI_PRICES").split(",")
+    let eq = one.indexOf("=")
+    if eq > 0 && one.slice(0, eq).trim() == model
+      let io = one.slice(eq + 1).split("/")
+      let input = Number(io[0]) || 0
+      return {input, output: Number(io[1] ?? "0") || 0, cacheRead: input / 10, cacheWrite: input * 1.25}
+  return none
+
+// Dollars a million tokens, by model: AI_PRICES first, then Anthropic's list prices as of
+// 2026-11 (cache reads as Anthropic prices them, writes a quarter over the input's price).
+// Other providers' models are unpriced here (0): say them in AI_PRICES.
+fn aiPrice(model: string): AiPrice
+  let said = aiPriceSaid(model)
+  if said != none return said
+  let table = {"claude-opus-5-5": [4, 20, 0.2], "claude-sonnet-5-5": [2, 10, 0.1], "claude-haiku-5-5": [0.1, 0.5, 0.01], "claude-fable-5-2": [8, 40, 0.2], "claude-opus-5": [5, 25, 0.5], "claude-sonnet-5": [2, 10, 0.2], "claude-opus-4-8": [5, 25, 0.5], "claude-sonnet-4-6": [3, 15, 0.3], "claude-haiku-4-5": [1, 5, 0.1]}
+  let row = table[model]
+  if row == none return {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
+  return {input: row[0], output: row[1], cacheRead: row[2], cacheWrite: row[0] * 1.25}
+
+// What a turn cost, in dollars. (Input here is all of it, the cached part among it.)
+fn aiCost(model: string, u: AiUsage): number
+  let p = aiPrice(model)
+  let read = u.cacheRead ?? 0
+  let wrote = u.cacheWrite ?? 0
+  return (Math.max(0, u.input - read - wrote) * p.input + read * p.cacheRead + wrote * p.cacheWrite + u.output * p.output) / 1000000
+
+fn aiDay(): string = time.stamp(now(), "UTC").slice(0, 10)
+
+// What a person has spent today.
+fn aiSpentToday(user: string): AiSpend?
+  if user == "" return none
+  return AiSpend.get(`${user}:${aiDay()}`)?
+
+fn aiBudgetLeft(user: string)
+  if user == "" return
+  let b = aiBudget(user)
+  if b.tokens <= 0 && b.dollars <= 0 return
+  let s = aiSpentToday(user)?
+  if s == none return
+  if b.tokens > 0 && s.input + s.output >= b.tokens fail("You have used today's share of the model; it comes back tomorrow.", {kind: "budget", data: {tokens: s.input + s.output, limit: b.tokens}})?
+  if b.dollars > 0 && s.dollars >= b.dollars fail("You have used today's share of the model; it comes back tomorrow.", {kind: "budget", data: {dollars: s.dollars, limit: b.dollars}})?
+
+fn aiSpend(user: string, u: AiUsage)
+  if user == "" return
+  let id = `${user}:${aiDay()}`
+  atomic
+    let s = AiSpend.get(id)?
+    if s == none
+      AiSpend.add({id, user, day: aiDay(), calls: 1, input: u.input, output: u.output, dollars: u.cost ?? 0})?
+    else
+      AiSpend.set(id, {calls: s.calls + 1, input: s.input + u.input, output: s.output + u.output, dollars: s.dollars + (u.cost ?? 0)})?
+
+// For a page: what whoever is signed in has spent today, and may.
+shape AiMySpend
+  calls: number
+  tokens: number
+  dollars: number
+  tokenLimit: number
+  dollarLimit: number
+
+server fn aiMySpend(): AiMySpend requires signedIn
+  let me = auth.me()?
+  let id = `${me?.id ?? ""}`
+  let s = aiSpentToday(id)?
+  let b = aiBudget(id)
+  return {calls: s?.calls ?? 0, tokens: (s?.input ?? 0) + (s?.output ?? 0), dollars: s?.dollars ?? 0, tokenLimit: b.tokens, dollarLimit: b.dollars}
+
+// ---- Sending
+
+fn aiTries(): number = env("AI_RETRIES") == "" ? 2 : Number(env("AI_RETRIES")) || 0
+
+// One request to a provider: sent again when it is refused for being too many or overloaded
+// (nothing was done: AI_RETRIES times, 2 unsaid, after what it says to wait), never when no
+// answer came (it may have been done, and paid for).
+fn aiSend(method: string, url: string, headers: json, body: json, timeout: number): json
+  let a = net.send(method, url, {headers, body, timeout, retries: aiTries(), retryOn: [429, 529]}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  return a
+
+fn aiHeaders(provider: string): json
+  if provider == "anthropic" return aiAnthropicHeaders()
+  if provider == "gemini" return {"x-goog-api-key": aiKey("gemini")}
+  return {authorization: `Bearer ${aiKey(provider)}`}
+
+fn aiUrl(provider: string, model: string, stream: bool): string
+  let base = aiBase(provider)
+  if provider == "anthropic" return `${base}/v1/messages`
+  if provider == "gemini" return stream ? `${base}/v1beta/models/${model}:streamGenerateContent?alt=sse` : `${base}/v1beta/models/${model}:generateContent`
+  if provider == "responses" return `${base}/responses`
+  return `${base}/chat/completions`
+
+fn aiBody(provider: string, ask: AiAsk, stream: bool): json
+  if provider == "anthropic" return aiAnthropicBody(ask, stream)?
+  if provider == "openai" return aiOpenAiBody(ask, stream)?
+  if provider == "responses" return aiResponsesBody(ask, stream)?
+  if provider == "gemini" return aiGeminiBody(ask)?
+  fail(`AI_PROVIDER is "anthropic", "openai", "responses", "gemini", "bedrock" or "vertex", not "${provider}"`, {kind: "invalid"})?
+  return none
+
+fn aiReplyOf(provider: string, j: json): AiReply
+  if provider == "anthropic" return aiAnthropicReply(j)
+  if provider == "responses" return aiResponsesReply(j)
+  if provider == "gemini" return aiGeminiReply(j)
+  return aiOpenAiReply(j)
+
+// The request's hash: what the cache and the recordings know a request by.
+fn aiHashOf(provider: string, url: string, body: json): string = crypto.hash(JSON.stringify([provider, url, body]))?
+
+// A reply finished: the json of a structured answer read, the cost worked out, where it came from.
+fn aiFinish(ask: AiAsk, provider: string, r: AiReply, from: string): AiReply
+  let usage = {...r.usage, cost: aiCost(r.model, r.usage)}
+  let read = ask.schema != none && r.json == none && r.stop == "end" ? aiJsonOf(r.text) : r.json
+  return {...r, usage, json: read, provider, from}
+
+// What the program, the recordings or the cache already have for this request; none to ask.
+fn aiKept(ask: AiAsk, key: string): AiReply?
+  let mine = aiReplay(ask)?
+  if mine != none return {...mine, from: "replay"}
+  let replay = env("AI_REPLAY")
+  if replay != ""
+    let text = fs.text(`${replay}/${key}.json`) else err => fail(`There is no recorded answer for this request (${key}) in ${replay}: record it with AI_RECORD=${replay} against the provider.`, {kind: "replay", data: {key}})?
+    let r: AiReply = JSON.parse(text)
+    return {...r, from: "replay"}
+  let ttl = Number(env("AI_CACHE")) || 0
+  if ttl > 0
+    let c = AiCached.get(key)?
+    if c != none && c.at > now() - ttl * 1000
+      let r: AiReply = c.reply
+      return {...r, from: "cache"}
+  return none
+
+fn aiKeep(key: string, r: AiReply)
+  if (Number(env("AI_CACHE")) || 0) > 0
+    AiCached.put({key, reply: r, at: now()}) else none
+  let record = env("AI_RECORD")
+  if record != ""
+    fs.write(`${record}/${key}.json`, JSON.stringify(r, none, 2)) else err => log.warn("ai: a reply could not be recorded", {key})
+
+// ---- The calls
+
+// One turn of the model's: what it says to the conversation so far.
+fn aiChat(ask: AiAsk): AiReply
+  let provider = aiProviderOf(ask)
+  if provider == "bedrock" return aiViaBedrock(ask, false, "", "")?
+  if provider == "vertex" return aiViaVertex(ask, false, "", "")?
+  let model = aiModelOf(ask)?
+  let body = aiBody(provider, {...ask, model}, false)?
+  let url = aiUrl(provider, model, false)
+  let key = aiHashOf(provider, url, body)?
+  let kept = aiKept(ask, key)?
+  if kept != none return kept
+  aiBudgetLeft(ask.user ?? "")?
+  let a = aiSend("POST", url, aiHeaders(provider), body, 600000)?
+  if !a.ok aiRefused(a)?
+  let r = aiFinish(ask, provider, aiReplyOf(provider, a.json), "provider")
+  aiSpend(ask.user ?? "", r.usage)?
+  aiKeep(key, r)
+  return r
+
+// A piece told to the person `to` as the event `event` ("" for nobody): it goes on.
+fn aiTellTo(to: string, event: string, piece: string): bool
+  if to != ""
+    emitTo(to, event, piece)
+  return true
+
+// A reply kept or made, told as a stream would have told it: a word at a time.
+fn aiTellWords(text: string, tell: (piece: string) => bool)
+  let words = text.split(" ")
+  for w, i in words
+    if !tell(i == words.length - 1 ? w : `${w} `) return
+
+// The same turn as aiChat, streamed: each piece of its text is handed to `tell` as it is
+// written (which says whether to go on: false stops the stream), and the whole reply is given
+// at the end, its calls with their input whole.
+fn aiStreamEach(ask: AiAsk, tell: (piece: string) => bool): AiReply
+  let provider = aiProviderOf(ask)
+  // (Bedrock's and Vertex's turns stream to a person through aiStreamTo; handed to `tell`,
+  // the whole reply is told a word at a time.)
+  if provider == "bedrock" || provider == "vertex"
+    let whole = provider == "bedrock" ? aiViaBedrock(ask, false, "", "")? : aiViaVertex(ask, false, "", "")?
+    aiTellWords(whole.text, tell)
+    return whole
+  let model = aiModelOf(ask)?
+  // (Made first: a body that cannot be made is its own failure, not "did not answer".)
+  let body = aiBody(provider, {...ask, model}, true)?
+  let url = aiUrl(provider, model, true)
+  let key = aiHashOf(provider, url, body)?
+  let kept = aiKept(ask, key)?
+  if kept != none
+    aiTellWords(kept.text, tell)
+    return kept
+  aiBudgetLeft(ask.user ?? "")?
+  let s = net.stream("POST", url, {headers: aiHeaders(provider), body, timeout: 60000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  if !s.ok
+    let text = s.rest() else ""
+    let j = (JSON.parse(text) else err => none)
+    aiRefused({status: s.status, json: j, headers: s.headers})?
+  let made = provider == "anthropic" ? aiAnthropicStream(s, tell)? : provider == "responses" ? aiResponsesStream(s, tell)? : provider == "gemini" ? aiGeminiStream(s, tell)? : aiOpenAiStream(s, tell)?
+  let r = aiFinish(ask, provider, made, "provider")
+  aiSpend(ask.user ?? "", r.usage)?
+  aiKeep(key, r)
+  return r
+
+// The same turn, streamed to a person: each piece of its text is told to `to` as the event
+// `event` (`on event(piece: string)` in their page; `""` for nobody) as it is written.
+fn aiStreamTo(ask: AiAsk, to: string, event: string): AiReply
+  let provider = aiProviderOf(ask)
+  if provider == "bedrock" return aiViaBedrock(ask, true, to, event)?
+  if provider == "vertex" return aiViaVertex(ask, true, to, event)?
+  return aiStreamEach(ask, p => aiTellTo(to, event, p))?
+
+// The model and the program's tools, until the model is done: each call it makes is checked
+// against its tool's schema and run through `fn aiTool(name, input)` (the program's: a `match`
+// on the name into its own typed fns), its result (or its failure, marked so) sent back,
+// `turns` times at most. A turn that stops for any other reason than its calls ends it: its
+// stop says why ("max", "refusal"). `to`/`event`: the text of each turn is streamed there
+// ("" for nobody: not streamed). The reply's usage is all the turns' together.
+fn aiRun(ask: AiAsk, turns: number, to: string, event: string): AiReply = aiLoop(ask, turns, to != "", p => aiTellTo(to, event, p))?
+
+// The same, each turn streamed to `tell` (aiStreamEach).
+fn aiRunEach(ask: AiAsk, turns: number, tell: (piece: string) => bool): AiReply = aiLoop(ask, turns, true, tell)?
+
+fn aiLoop(ask: AiAsk, turns: number, streamed: bool, tell: (piece: string) => bool): AiReply
+  let messages: AiMessage[] = [...ask.messages]
+  let n = 0
+  let all: AiUsage = {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0}
+  while true
+    n += 1
+    let reply = streamed ? aiStreamEach({...ask, messages}, tell)? : aiChat({...ask, messages})?
+    all = {input: all.input + reply.usage.input, output: all.output + reply.usage.output, cacheRead: (all.cacheRead ?? 0) + (reply.usage.cacheRead ?? 0), cacheWrite: (all.cacheWrite ?? 0) + (reply.usage.cacheWrite ?? 0), cost: (all.cost ?? 0) + (reply.usage.cost ?? 0)}
+    messages.push(reply.message)
+    if reply.stop != "tool" || reply.calls.length == 0 || n >= turns
+      return {...reply, usage: all}
+    for c in reply.calls
+      let tool = (ask.tools ?? []).find(t => t.name == c.name)
+      // (A tool's input streamed eagerly may be cut short, or not JSON: it is sent back as a
+      // failure, not to the tool.)
+      let why = tool == none ? "" : aiCheck(tool?.schema, c.input, "the input")
+      if why != ""
+        messages.push({role: "tool", text: `INVALID_INPUT: ${why}; call the tool again with input that holds to its schema`, callId: c.id, failed: true, name: c.name})
+      else
+        let result = aiTool(c.name, c.input) else err => `failed: ${err}`
+        messages.push({role: "tool", text: result, callId: c.id, failed: result.startsWith("failed: "), name: c.name})
+  return {text: "", calls: [], stop: "other", model: "", usage: all, message: {role: "assistant", text: ""}}
+
+// A model's answer out of a server route, as server-sent events, for a client that is not one
+// of the program's pages: an event "delta" for each piece of text as it is written (the tools
+// run between turns, as aiRun runs them), then "done" with {text, stop, model, usage}. A
+// failure is the stream's last event, "error" (the route's own). It stops when the client goes.
+fn aiEventsOut(req: request, ask: AiAsk, turns: number): AiReply
+  let r = aiRunEach(ask, turns, p => req.event("delta", p))?
+  req.event("done", {text: r.text, stop: r.stop, model: r.model, usage: r.usage})
+  return r
+
+// An answer in a shape: the model is held to `schema` (`schema(Recipe)`), and what it
+// wrote is read and checked against it: `let r: Recipe = aiObject(ask, schema(Recipe))?`.
+// Fails "refusal" when the model declined, "max" when it ran out of tokens, "invalid" when what
+// it wrote does not hold to the schema (which structured output makes rare).
+fn aiObject(ask: AiAsk, schema: json): json
+  let r = aiChat({...ask, schema})?
+  if r.stop == "refusal" fail(`The model declined: ${r.text}`, {kind: "refusal"})?
+  if r.stop == "max" fail("The model ran out of tokens before its answer was whole: give it more (maxTokens).", {kind: "max"})?
+  let v = r.json ?? aiJsonOf(r.text)
+  if v == none fail("The model's answer is not JSON.", {kind: "invalid", data: {text: r.text.slice(0, 500)}})?
+  let why = aiCheck(schema, v, "the answer")
+  if why != "" fail(`The model's answer does not hold to the schema: ${why}.`, {kind: "invalid"})?
+  return v
+
+// How many tokens an ask is, as the provider counts them (Anthropic's count_tokens, Gemini's
+// countTokens); for OpenAI, about (aiTokensAbout), since it has no such call.
+fn aiCountTokens(ask: AiAsk): number
+  let provider = aiProviderOf(ask)
+  let model = aiModelOf(ask)?
+  if provider == "anthropic"
+    let body = aiAnthropicBody({...ask, model}, false)?
+    let a = aiSend("POST", `${aiBase(provider)}/v1/messages/count_tokens`, aiHeaders(provider), aiClean({model, system: body.system, messages: body.messages, tools: body.tools, tool_choice: body.tool_choice, output_config: body.output_config}), 60000)?
+    if !a.ok aiRefused(a)?
+    return aiNum(a.json?.input_tokens)
+  if provider == "gemini"
+    let body = aiGeminiBody({...ask, model})?
+    let a = aiSend("POST", `${aiBase(provider)}/v1beta/models/${model}:countTokens`, aiHeaders(provider), {contents: body.contents}, 60000)?
+    if !a.ok aiRefused(a)?
+    return aiNum(a.json?.totalTokens)
+  let words = [ask.system ?? "", ...ask.messages.map(m => m.text)].join("\n")
+  return aiTokensAbout(words)
+
+// ---- Embeddings
+
+// Each text as a vector, by the provider of embeddings AI_EMBED: "openai", "gemini", "voyage",
+// "cohere", or "local" (the text's words, hashed: no service, and it finds texts that share
+// words, not meaning). Unsaid: AI_PROVIDER's where it has embeddings, else "local". The model
+// is AI_EMBED_MODEL, else aiEmbedModel's. `kind`: "query" or "document", which Voyage, Cohere
+// and Gemini embed differently.
+fn aiEmbed(texts: string[], kind: string): number[][]
+  if texts.length == 0 return []
+  let provider = aiEmbedProvider()
+  if provider == "local" return texts.map(t => aiLocalVector(t, 256))
+  let model = aiEmbedModel(provider)
+  if provider == "gemini"
+    let a = aiSend("POST", `${aiBase("gemini")}/v1beta/models/${model}:batchEmbedContents`, aiHeaders("gemini"), {requests: texts.map(t => ({model: `models/${model}`, content: {parts: [{text: t}]}, taskType: kind == "query" ? "RETRIEVAL_QUERY" : "RETRIEVAL_DOCUMENT"}))}, 120000)?
+    if !a.ok aiRefused(a)?
+    let es: json[] = a.json?.embeddings ?? []
+    return es.map(e => e.values ?? [])
+  if provider == "cohere"
+    let a = aiSend("POST", `${aiBase("cohere")}/v2/embed`, {authorization: `Bearer ${aiKey("cohere")}`}, {model, texts, input_type: kind == "query" ? "search_query" : "search_document", embedding_types: ["float"]}, 120000)?
+    if !a.ok aiRefused(a)?
+    return a.json?.embeddings?.float ?? []
+  let base = provider == "voyage" ? `${aiBase("voyage")}/v1` : aiBase("openai")
+  let body = provider == "voyage" ? {model, input: texts, input_type: kind} : {model, input: texts}
+  let a = aiSend("POST", `${base}/embeddings`, {authorization: `Bearer ${aiKey(provider)}`}, body, 120000)?
+  if !a.ok aiRefused(a)?
+  let rows: json[] = a.json?.data ?? []
+  let sorted = [...rows].sort((x, y) => aiNum(x.index) - aiNum(y.index))
+  return sorted.map(r => r.embedding ?? [])
+
+fn aiEmbedProvider(): string
+  let said = env("AI_EMBED")
+  if said != "" return said
+  let p = aiProvider()
+  return p == "openai" || p == "responses" ? "openai" : p == "gemini" ? "gemini" : "local"
+
+// The embedding models used when AI_EMBED_MODEL says none (as of 2026; check for newer).
+fn aiEmbedModel(provider: string): string
+  if env("AI_EMBED_MODEL") != "" return env("AI_EMBED_MODEL")
+  if provider == "gemini" return "gemini-embedding-001"
+  if provider == "voyage" return "voyage-3.5"
+  if provider == "cohere" return "embed-v4.0"
+  return "text-embedding-3-small"
+
+// A text as a vector of its words, hashed into `dims` numbers, of length 1: texts that share
+// words point the same way. No service and no meaning: for tests, demos, and a start.
+fn aiLocalVector(text: string, dims: number): number[]
+  let v: number[] = []
+  while v.length < dims
+    v.push(0)
+  let words = text.toLowerCase().split(" ").map(w => w.split("").filter(c => (c >= "a" && c <= "z") || (c >= "0" && c <= "9")).join("")).filter(w => w.length > 2)
+  for w in words
+    // (A word's first five letters: "running" and "runner" count together.)
+    let h = 7
+    for c in w.slice(0, 5).split("")
+      h = (h * 31 + c.charCodeAt(0)) % 1000003
+    let at = h % dims
+    v[at] = v[at] + 1
+  let size = Math.sqrt(v.reduce((s, x) => s + x * x, 0))
+  return size == 0 ? v : v.map(x => x / size)

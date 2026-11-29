@@ -1,0 +1,382 @@
+// `file`: a model's field whose value is {id, name, type, size} and whose bytes
+// are a file in `files/` of the data folder, named by the id.
+//
+// A page sends one with `POST /file?name=<its name>` (the body is the bytes, as
+// they are; it is written to disk as it arrives, never held whole). It is then
+// "pending": a row of `mote_files` (in app.sqlite) that says whose it is. A
+// model's row takes it by its id when the row is added or changed (FLA: only a
+// pending file, only the person who sent it, only once), and from then on the
+// file is that row's: it is served through the row (`GET /file/<Model>/<key>/
+// <field>`, FLX), so whoever asks must pass the model's `read` rule for it, and
+// it goes when the row goes or the field is given another (FLD, FLG). A pending
+// file nobody took within the hour is swept.
+
+host Bun, process, require, crypto
+
+part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
+  // What a file is, by the end of its name: what the page says it is counts for
+  // nothing (a page that could call a script a picture could run it on this origin).
+  let fileTypes as flty = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp"
+    avif: "image/avif", bmp: "image/bmp", ico: "image/x-icon", svg: "image/svg+xml", heic: "image/heic"
+    tif: "image/tiff", tiff: "image/tiff"
+    mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", ogv: "video/ogg"
+    mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg", oga: "audio/ogg"
+    opus: "audio/ogg", flac: "audio/flac", aac: "audio/aac", weba: "audio/webm"
+    pdf: "application/pdf", txt: "text/plain", md: "text/markdown", csv: "text/csv", html: "text/html"
+    htm: "text/html", css: "text/css", js: "text/javascript", json: "application/json", xml: "application/xml"
+    zip: "application/zip", gz: "application/gzip", tar: "application/x-tar", wasm: "application/wasm"
+    doc: "application/msword", xls: "application/vnd.ms-excel", ppt: "application/vnd.ms-powerpoint"
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  }
+  // What a browser may show in place (a picture, a film, a sound, a PDF, plain
+  // text); everything else is handed over as a download.
+  let fileInline as flin = new RegExp(r"^(image/(png|jpeg|gif|webp|avif|bmp)|video/|audio/|application/pdf$|text/plain$)")
+  let fileId as flid = new RegExp("^[0-9a-f]{32}$")
+  let fileRange as flrg = new RegExp(r"^bytes=(\d*)-(\d*)$")
+  let fileUnsafe as flus = new RegExp(r"[\x00-\x1f\x7f]", "g")
+  let fileSwept as flsw = false
+  // What a download's name may not hold besides: marks that turn the letters around (a name could show another ending).
+  let fileTurned as fltu = new RegExp(r"[‎‏‪-‮⁦-⁩]", "g")
+  // The pictures that may be kept beside a file, and the most one may be (2 MB).
+  let fileKinds as flkd = ["thumb", "preview", "poster"]
+  let fileDerivedMost as fldm = 2097152
+
+  fn fileDir() as fldr
+    let dir = modelFolder() + "/files"
+    require("node:fs").mkdirSync(dir, {recursive: true})
+    return dir
+
+  // The most a file may be, in bytes: MOTE_MAX_FILE, 100 MB if unset.
+  fn maxFile() as FLM = +(process.env.MOTE_MAX_FILE || 0) || 104857600
+
+  fn fileSaid(message, status) as flsd = Object.assign(Error(message), {said: 1, status})
+
+  // A name as it is kept: its last part, without what cannot be shown, 200 letters at most.
+  fn fileName(given) as flnm
+    let name = String(given ?? "").split("/").pop().split("\\").pop().replace(fileUnsafe, "").trim().slice(0, 200)
+    return name || "file"
+
+  fn fileType(name) as fltp
+    let end = name.includes(".") ? name.split(".").pop().toLowerCase() : ""
+    return Object.hasOwn(fileTypes, end) ? fileTypes[end] : "application/octet-stream"
+
+  // The turn a write to `mote_files` stands in: the one this call already
+  // holds (an `atomic` block, an operation's hook), or one of its own.
+  fn fileTurn(run) as fltn
+    wait modelOpened()
+    if modelHolding()
+      return wait run()
+    let token = wait modelTake(true)
+    let kept = false
+    try
+      let out = wait run()
+      kept = true
+      return out
+    finally
+      wait modelGive(token, kept)
+
+  // The table, made when the models' database is opened; and the sweep begun.
+  fn fileStart() as FLS
+    wait modelRun("CREATE TABLE IF NOT EXISTS mote_files (id TEXT PRIMARY KEY, owner TEXT, name TEXT, type TEXT, size INTEGER, at INTEGER, held INTEGER)", [])
+    if !fileSwept
+      fileSwept = true
+      let sweep = () => fileSweep().catch(e => logFailure("mote (files)", e))
+      setTimeout(sweep, 2000).unref()
+      setInterval(sweep, 600000).unref()
+
+  // A file that is on disk becomes a pending one of `owner`'s.
+  fn fileRecord(id, owner, given, size) as flrc
+    let name = fileName(given)
+    let type = fileType(name)
+    wait fileTurn(() => modelRun("INSERT INTO mote_files (id, owner, name, type, size, at, held) VALUES (?, ?, ?, ?, ?, ?, 0)", [id, owner ?? none, name, type, size, NOW()]))
+    return {id, name, type, size, url: ""}
+
+  // Pending files nobody took within the hour go; and so does anything in the
+  // folder that no row knows (what a stop between two steps left).
+  // (Of the back ends that keep their files in one folder, one sweeps at a
+  // time. What another is still receiving is a `.part` it writes to as it
+  // arrives, and a file it has just written is new: neither is an hour old.)
+  fn fileSweep() as flsp
+    if !sharedSetting()
+      return wait fileSweepNow()
+    if wait LEASE("files", 60000)
+      try
+        wait fileSweepNow()
+      finally
+        wait LEASED("files")
+
+  fn fileSweepNow() as flsn2
+    let fs = require("node:fs")
+    let dir = fileDir()
+    let old = NOW() - 3600000
+    let known = wait fileTurn(async () =>
+      let stale = wait modelRun("SELECT id FROM mote_files WHERE held = 0 AND at < ?", [old])
+      for row in stale
+        wait modelRun("DELETE FROM mote_files WHERE id IS ?", [row.id])
+      let rows = wait modelRun("SELECT id FROM mote_files", [])
+      return new Set(rows.map(row => row.id))
+    )
+    for name in fs.readdirSync(dir)
+      // (A file's derived pictures, `<id>.thumb`, are known by its id.)
+      if !known.has(name.split(".")[0]) && fs.statSync(dir + "/" + name).mtimeMs < old
+        fs.rmSync(dir + "/" + name, {force: true})
+
+  // `POST /file?name=…`: the body is written to disk as it arrives; one over
+  // the cap is stopped there, and what was written of it is taken away.
+  fn fileTake(req, url, user) as fltk
+    let most = maxFile()
+    let over = () => fileSaid(`a file is ${most} bytes at most`, 413)
+    if +(req.headers.get("content-length") ?? 0) > most
+      throw over()
+    let fs = require("node:fs")
+    let id = crypto.randomUUID().replaceAll("-", "")
+    let path = fileDir() + "/" + id
+    let writer = Bun.file(path + ".part").writer()
+    let size = 0
+    try
+      if req.body
+        for wait chunk in req.body
+          size += chunk.length
+          if size > most
+            throw over()
+          writer.write(chunk)
+          // (Each piece is on disk before the next is read: a large file is never held whole.)
+          wait writer.flush()
+      wait writer.end()
+      fs.renameSync(path + ".part", path)
+    catch e
+      try
+        wait writer.end()
+      catch
+        size = 0
+      fs.rmSync(path + ".part", {force: true})
+      throw e
+    return wait fileRecord(id, user?.id, url.searchParams.get("name"), size)
+
+  // `files.keep(data, name)`: the back end's own code keeps bytes (or text) as a file.
+  // (A file kept is something changed: not for whoever is only looking, acting as another.)
+  fn fileKeep(data, name) as FLK
+    if typeof AULK != "undefined"
+      AULK("files.keep")
+    let bytes = typeof data == "string" ? new TextEncoder().encode(data) : data
+    if !(bytes instanceof Uint8Array)
+      throw fileSaid("files.keep takes bytes or text, and a name", 422)
+    let id = crypto.randomUUID().replaceAll("-", "")
+    wait Bun.write(fileDir() + "/" + id, bytes)
+    return wait fileRecord(id, modelMe(), name, bytes.length)
+
+  // `files.path(f)`: where a file's bytes are on the back end's machine.
+  fn filePath(value) as FLP
+    if !value || !fileId.test(String(value.id))
+      throw fileSaid("that is not a file", 422)
+    return fileDir() + "/" + value.id
+
+  // `files.bytes(f)`: a file's bytes, whole.
+  fn fileBytes(value) as FLB
+    let file = Bun.file(filePath(value))
+    if !(wait file.exists())
+      throw fileSaid("there is no such file", 422)
+    return new Uint8Array(wait file.arrayBuffer())
+
+  // What a picture is, by its first bytes (the four kinds a derived picture may be), or none.
+  fn fileSniff(bytes) as flsn
+    let starts = (at, ...with) => with.every((byte, i) => bytes[at + i] == byte)
+    if starts(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+      return ["image/png", "png"]
+    if starts(0, 0xff, 0xd8, 0xff)
+      return ["image/jpeg", "jpg"]
+    if starts(0, 0x47, 0x49, 0x46, 0x38) && (bytes[4] == 0x37 || bytes[4] == 0x39) && bytes[5] == 0x61
+      return ["image/gif", "gif"]
+    if starts(0, 0x52, 0x49, 0x46, 0x46) && starts(8, 0x57, 0x45, 0x42, 0x50)
+      return ["image/webp", "webp"]
+    return none
+
+  // `files.derive(f, kind, data)`: a picture made from a file (a small one of
+  // a photo, a first page, a film's still) is kept beside it, and served at
+  // the file's address with `/<kind>` after it, to whoever may read the row.
+  // It goes when the file goes. Kept again, it takes the last one's place.
+  fn fileDerive(value, kind, data) as FLV
+    let path = filePath(value)
+    if !fileKinds.includes(kind)
+      throw fileSaid("files.derive keeps a \"thumb\", a \"preview\" or a \"poster\"", 422)
+    if !(data instanceof Uint8Array) || !fileSniff(data)
+      throw fileSaid("files.derive takes a picture's bytes: a png, a jpeg, a webp or a gif", 422)
+    let most = Math.min(maxFile(), fileDerivedMost)
+    if data.length > most
+      throw fileSaid(`a derived picture is ${most} bytes at most`, 413)
+    let rows = wait fileTurn(() => modelRun("SELECT id FROM mote_files WHERE id IS ?", [value.id]))
+    if !rows.length || !(wait Bun.file(path).exists())
+      throw fileSaid("there is no such file", 422)
+    wait Bun.write(path + "." + kind, data)
+    return wait none
+
+  // A download's name, when the address asks for one (`?download=<name>`):
+  // its last part, without what cannot be shown or would show it turned
+  // around, and with the ending of the name the file was kept under (so the
+  // name can change and what the file is taken for cannot).
+  fn fileSaveAs(asked, stored) as flsa
+    let name = fileName(String(asked ?? "").replace(fileTurned, "")).replace(new RegExp(r"^\.+"), "").trim()
+    if !asked || !name
+      return stored
+    let dot = stored.lastIndexOf(".")
+    let end = dot > 0 ? stored.slice(dot) : ""
+    if !end
+      return name.replaceAll(".", "_")
+    if name.toLowerCase().endsWith(end.toLowerCase())
+      name = name.slice(0, name.length - end.length)
+    return name.slice(0, 200 - end.length) + end
+
+  // The picture kept beside a file (`…/thumb`), for whoever passed the row's rule.
+  fn fileServeDerived(req, id, kind) as flvd
+    let plain = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
+    let file = Bun.file(fileDir() + "/" + id + "." + kind)
+    let is = fileKinds.includes(kind) && (wait file.exists()) ? fileSniff(new Uint8Array(wait file.slice(0, 16).arrayBuffer())) : none
+    if !is
+      return new Response("not found", {status: 404, headers: plain})
+    let etag = `"${id}.${kind}.${file.size}.${Math.floor(file.lastModified)}"`
+    let headers = new Headers({
+      "content-type": is[0]
+      "content-disposition": `inline; filename="${kind}.${is[1]}"`
+      "x-content-type-options": "nosniff"
+      "cache-control": "private, no-cache"
+      "etag": etag
+      "cross-origin-resource-policy": "same-origin"
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    })
+    if req.headers.get("if-none-match") == etag
+      return new Response(none, {status: 304, headers})
+    headers.set("content-length", String(file.size))
+    return new Response(req.method == "HEAD" ? none : file, {status: 200, headers})
+
+  // A row takes a file: the value its field keeps. Only a pending file, and, when
+  // the page asks, only one this person sent. (The same file the field already
+  // holds stays as it is.) Whatever is wrong, the page is told one thing.
+  fn fileAttach(m, name, value, old, door, env) as FLA
+    let no = () => modelSaid(m.name + "." + name + " takes a file just sent with `files.upload`, once")
+    if typeof value != "object" || typeof value.id != "string"
+      throw no()
+    if old && old.id == value.id
+      return {id: old.id, name: old.name, type: old.type, size: old.size}
+    let rows = wait modelRun("SELECT owner, name, type, size FROM mote_files WHERE id IS ? AND held = 0", [value.id])
+    if !rows.length || (door && (rows[0].owner ?? none) != (env.me ?? none))
+      throw no()
+    wait modelRun("UPDATE mote_files SET held = 1 WHERE id IS ?", [value.id])
+    return {id: value.id, name: rows[0].name, type: rows[0].type, size: rows[0].size}
+
+  // A row lets a file go (in the row's own turn: undone if the turn is).
+  fn fileDrop(value) as FLD
+    if value && typeof value.id == "string"
+      wait modelRun("DELETE FROM mote_files WHERE id IS ?", [value.id])
+
+  // Once a turn is kept: the bytes of every file a row let go are taken away.
+  fn fileGone(schema, changes) as FLG
+    for change in changes
+      let m = schema[change.model]
+      for key name in m.fields
+        let before = change.before && change.before[name]
+        let after = change.after && change.after[name]
+        if m.fields[name].file && before && before.id != (after && after.id) && fileId.test(String(before.id))
+          require("node:fs").rmSync(fileDir() + "/" + before.id, {force: true})
+          for kind in fileKinds
+            require("node:fs").rmSync(fileDir() + "/" + before.id + "." + kind, {force: true})
+
+  // `GET /file/<Model>/<key>/<field>[/<name>[/<kind>]]`: the file that row's field holds
+  // (or the picture of that kind kept beside it),
+  // for whoever may read the row. To anyone else, and for a row or a file that is
+  // not there, the answer is the same: not found.
+  fn fileServe(req, url, given, user) as flsv
+    let plain = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
+    let missing = () => new Response("not found", {status: 404, headers: plain})
+    // (A seventh part asks for a picture kept beside the file: `…/<name>/thumb`.)
+    if given.length < 5 || given.length > 7
+      return missing()
+    let m = Object.hasOwn(modelTable, given[2]) ? modelTable[given[2]] : none
+    let f = m && Object.hasOwn(m.fields, given[4]) ? m.fields[given[4]] : none
+    if !f || !f.file || f.hide || !m.rules.read
+      return missing()
+    let key = m.fields[m.key].kind == "s" ? given[3] : Number(given[3])
+    let row = none
+    try
+      row = wait context.run({user, cookie: none}, () => modelOp(m.name, "get", [key], 1))
+    catch e
+      if !e?.said
+        throw e
+    let value = row && row[given[4]]
+    if !value || !fileId.test(String(value.id))
+      return missing()
+    if given.length == 7
+      return wait fileServeDerived(req, value.id, given[6])
+    let file = Bun.file(fileDir() + "/" + value.id)
+    if !(wait file.exists())
+      return missing()
+    let size = file.size
+    // (What it is, and whether it may be shown in place, come from the name it was kept under: never from the address.)
+    let type = String(value.type)
+    let inline = fileInline.test(type) && !url.searchParams.has("download")
+    // `?download=<name>`: the name it is saved under (the kept name's ending stays).
+    // (Written as the address's whole query, the name is all that follows `download=`: an `&` or a `+` in it is its own.)
+    let asked = url.searchParams.get("download")
+    if url.search.startsWith("?download=")
+      try
+        asked = decodeURIComponent(url.search.slice(10))
+      catch
+        asked = url.searchParams.get("download")
+    let saved = fileSaveAs(asked, String(value.name))
+    let ascii = saved.replace(new RegExp(r#"[^\x20-\x7e]|["\\]"#, "g"), "_")
+    let coded = encodeURIComponent(saved).replace(new RegExp("['()*]", "g"), c => "%" + c.charCodeAt(0).toString(16).toUpperCase())
+    let etag = "\"" + value.id + "\""
+    let headers = new Headers({
+      "content-type": type.startsWith("text/") ? type + "; charset=utf-8" : type
+      "content-disposition": (inline ? "inline" : "attachment") + "; filename=\"" + ascii + "\"; filename*=UTF-8''" + coded
+      "x-content-type-options": "nosniff"
+      // (Kept by the browser, and asked about every time: who may read can change.)
+      "cache-control": "private, no-cache"
+      "etag": etag
+      "accept-ranges": "bytes"
+      "cross-origin-resource-policy": "same-origin"
+    })
+    // (Nothing a file holds runs as this origin, even opened on its own. A PDF's viewer does not open under it.)
+    if type != "application/pdf"
+      headers.set("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+    if req.headers.get("if-none-match") == etag
+      return new Response(none, {status: 304, headers})
+    let from = 0
+    let to = size - 1
+    let status = 200
+    let range = fileRange.exec((req.headers.get("range") ?? "").trim())
+    if range && (range[1] != "" || range[2] != "")
+      if range[1] == ""
+        from = Math.max(0, size - +range[2])
+      else
+        from = +range[1]
+        to = range[2] == "" ? size - 1 : Math.min(+range[2], size - 1)
+      if from > to || from >= size || (range[1] == "" && +range[2] == 0)
+        headers.set("content-range", `bytes */${size}`)
+        return new Response(none, {status: 416, headers})
+      status = 206
+      headers.set("content-range", `bytes ${from}-${to}/${size}`)
+    headers.set("content-length", String(to - from + 1))
+    if req.method == "HEAD"
+      return new Response(none, {status, headers})
+    return new Response(status == 206 ? file.slice(from, to + 1) : file, {status, headers})
+
+  // Everything under `/file`: a file sent (POST /file), or a file asked for.
+  fn fileDoor(req, url, given, user, signs) as FLX
+    let answer = (body, status) => new Response(JSON.stringify(body), {status, headers: {"content-type": "application/json", "cache-control": "no-store"}})
+    if req.method == "POST" && given.length == 2
+      // (Where people sign in, a file is sent by someone.)
+      if signs && !user
+        return answer({e: "sign in first"}, 401)
+      try
+        return answer({v: wait fileTake(req, url, user)}, 200)
+      catch e
+        if e?.said
+          return answer({e: e.message}, e.status ?? 422)
+        fault("file", e)
+        return answer({e: "the file could not be kept"}, 500)
+    if req.method != "GET" && req.method != "HEAD"
+      return answer({e: "that address does not take " + req.method}, 405)
+    return wait fileServe(req, url, given, user)

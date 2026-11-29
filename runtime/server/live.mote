@@ -1,0 +1,274 @@
+// The open line. A page subscribes to a `server live fn` with arguments
+// ({t: "sub", id, n, a}) and is sent its value ({t: "val", id, v}) then and
+// every time the program says `changed(name, …)` with arguments that match
+// the subscription's first ones. `emit(name, value)` sends an event to every
+// open page ({t: "ev", n, v}); `emitTo(userId, name, value)` to that person's.
+//
+// A socket's `data` is {user, subs}: who opened it, and its subscriptions by
+// the id the page gave each ({n, a}: the fn's name and the arguments).
+
+// The fields of a message, as they go over the line.
+short kind t, fnName n, args a, result v, why e
+
+host process
+
+part LIVE needs VAL CTX LOG uses AUTH RTS BUS MX GRD
+  let sockets as lvs = new Set()
+  // The bounds of the open line: how many values one line may keep (MOTE_LIVE_SUBS),
+  // how many messages a page may send on it in a second (MOTE_LIVE_RATE), how long
+  // one message may be (MOTE_LIVE_MESSAGE, bytes), and how many lines one address
+  // may hold open (MOTE_LIVE_SOCKETS).
+  let liveBounds as lvb = {
+    subs: +(process.env.MOTE_LIVE_SUBS || 0) || 500
+    rate: +(process.env.MOTE_LIVE_RATE || 0) || 50
+    size: +(process.env.MOTE_LIVE_MESSAGE || 0) || 1048576
+    sockets: +(process.env.MOTE_LIVE_SOCKETS || 0) || 1000
+  }
+  // How many lines each address holds open.
+  let liveHeld as lvh = new Map()
+
+  // Whether an address may open one more line (asked before the line is opened).
+  fn liveAdmit(address) as LVA = (liveHeld.get(address ?? "") ?? 0) < liveBounds.sockets
+
+  // A line that says too much is closed, and said in the log: 1008 for too many
+  // messages, 1009 for one that is too long. (Bun reads no message longer than
+  // `maxPayloadLength`, below: it drops such a line itself, before anything here hears of it.)
+  fn liveTooMuch(socket, raw) as lvtm
+    let now = Date.now()
+    let code = 0
+    if (raw?.length ?? raw?.byteLength ?? 0) > liveBounds.size
+      code = 1009
+    else
+      // (A bucket: so many a second, and ten seconds' worth at once, since a page that
+      // opens its line asks for every value it keeps in one breath.)
+      let data = socket.data
+      let most = liveBounds.rate * 10
+      data.left = Math.min(most, (data.left ?? most) + (now - (data.since ?? now)) / 1000 * liveBounds.rate)
+      data.since = now
+      if data.left < 1
+        code = 1008
+      else
+        data.left -= 1
+    if code
+      context.run({user: socket.data.user, cookie: none, ip: socket.data.ip}, () => logLine("warn", "line closed", none, {reason: code == 1009 ? "a message too long" : "too many messages in a second", code, address: socket.data.ip}))
+      try
+        socket.close(code, code == 1009 ? "too long" : "too many messages")
+      catch
+        return true
+    return !!code
+  let liveFns as lvf = {}
+  let livePlans as lvp = {}
+
+  // Who a socket speaks for now. It was told when it opened; the session may
+  // have been ended since (signed out in another tab, or in another app that
+  // shares the accounts), and then it speaks for nobody.
+  fn whoOn(socket) as lvwho
+    if socket.data.user && typeof AUK != "undefined" && !AUK(socket.data.user)
+      socket.data.user = none
+    return socket.data.user
+
+  // Runs a subscription's fn as the socket's person and sends what it gives,
+  // or why it failed. (A failure made with `fail` is not logged.)
+  // (`quiet`: a model's write asked for this run, and what it gives is sent only
+  // if it is not what was sent last, so that a row this person may not read
+  // never shows as a message on their line.)
+  // (A value kept on a model's read takes its runs one at a time, in the order
+  // they were asked for: what a write sends of it as rows goes in the same line,
+  // runtime/server/model.mote, so the page is told everything in the order it happened.)
+  fn runSub(socket, id, sub, quiet) as lvrun
+    if typeof MXC == "undefined" || !String(sub.fnName).includes(".")
+      return runSubNow(socket, id, sub, quiet)
+    return subQueue(sub, () => runSubNow(socket, id, sub, quiet))
+
+  // (`waiting`: how many of its jobs have not begun.)
+  // (One that fails outside its own answer is a fault, as any of the runtime's work is.)
+  fn subQueue(sub, job) as LVQ
+    sub.waiting = (sub.waiting ?? 0) + 1
+    sub.tail = (sub.tail ?? Promise.resolve()).then(() =>
+      sub.waiting -= 1
+      return job()
+    ).catch(e => fault("live", e, {call: String(sub.fnName).slice(0, 200)}))
+    return sub.tail
+
+  // (`ran`: the models' commits there had been when the run began and when it
+  // ended, so that what it gave is known to hold every write up to the first;
+  // `held`: what it gave.)
+  fn runSubNow(socket, id, sub, quiet) as lvrn
+    let entry = liveFns[sub.fnName]
+    let user = whoOn(socket)
+    let clock = typeof MXC != "undefined" ? MXC() : 0
+    sub.ran = none
+    if entry[3] == "signedIn" && !user
+      sub.sent = none
+      if socket.readyState == 1
+        socket.send(JSON.stringify({kind: "err", id, why: `${sub.fnName}: sign in first`, k: "signin"}))
+      return
+    try
+      // (What stands at the fn's door, `requires` a rule, is asked each time, as who is signed in is.)
+      let store = {user, cookie: none, origin: socket.data.origin, ip: socket.data.ip}
+      if entry[5]?.t
+        let no = wait context.run(store, () => GRD({t: entry[5].t}, sub.fnName, sub.args))
+        if no
+          // (A refusal that was told already is not told again each time something changes.)
+          if sub.sent == "refused"
+            return
+          sub.sent = "refused"
+          throw Object.assign(Error(no.words), {said: 1, sort: no.sort})
+      let value = shown(entry[4], wait context.run(store, () => entry[0](...sub.args)), livePlans, user?.id)
+      let text = JSON.stringify({kind: "val", id, result: value ?? none})
+      // (Asked for again, or given up, while this ran: the answer is nobody's.)
+      if typeof MXC != "undefined" && socket.data.subs.get(id) != sub
+        return
+      sub.held = value ?? none
+      sub.ran = [clock, typeof MXC != "undefined" ? MXC() : 0]
+      if quiet && sub.sent == text
+        return
+      sub.sent = text
+      if socket.readyState == 1
+        socket.send(text)
+    catch e
+      // (A failure the program made is its words, with the kind and data it gave. Anything else
+      // is a fault: written under an id, and the page is told that id and no more, as a call is;
+      // under `mote dev` whoever is looking wrote the program, and is told why.)
+      let problem = {kind: "err", id, why: `${sub.fnName}: ${e?.message ?? e}`, k: e?.sort ?? "said", d: e?.more}
+      if !e?.said
+        let ref = context.run({user, cookie: none, name: String(sub.fnName).slice(0, 200), id: callId()}, () => fault("live", e))
+        problem = {kind: "err", id, why: process.env.MOTE_DEV ? problem.why : `${sub.fnName} could not be done (id ${ref})`, k: "fault", i: ref}
+      if socket.readyState == 1
+        socket.send(JSON.stringify(problem))
+
+  // `changed(name, …)`: every subscription to `name` whose first arguments
+  // are these (compared as JSON) is run again.
+  // (A subscription's name is what the page sent, so it is compared loosely, as it always was.)
+  // `changed("Message")`, a model's name alone, runs every value kept on that model's
+  // operations: for a write made around the model, with `sql.run`.
+  // (Other back ends at the same database are told, and do the same for their pages: runtime/server/shared.mote.)
+  fn changed(name, ...first) as CHG
+    changedHere(name, ...first)
+    if typeof BUSP != "undefined"
+      BUSP("c", [name, ...first])
+
+  fn changedHere(name, ...first) as CHGH
+    let wanted = first.map(x => JSON.stringify(x))
+    for socket in sockets
+      for [id, sub] in socket.data.subs
+        let ofModel = !first.length && String(sub.fnName).startsWith(name + ".")
+        if ofModel || (loose(sub.fnName, name) && wanted.every((json, i) => json == JSON.stringify(sub.args[i])))
+          runSub(socket, id, sub)
+
+  // Every kept value, worked out again (a back end that may have missed what another said).
+  fn changedAll() as CHGA
+    for socket in sockets
+      for [id, sub] in socket.data.subs
+        runSub(socket, id, sub, true)
+
+  // (The pages of this program's other back ends hear it too.)
+  fn emit(name, value) as EMIT
+    emitHere(name, value)
+    if typeof BUSP != "undefined"
+      BUSP("e", [name, value ?? none])
+
+  fn emitHere(name, value) as EMITH
+    let message = JSON.stringify({kind: "ev", fnName: name, result: value ?? none})
+    for socket in sockets
+      if socket.readyState == 1
+        socket.send(message)
+
+  // (Loose on purpose: a socket nobody signed in on has no id, and that is
+  // equal to a `userId` of none, as it was in the JavaScript.)
+  fn emitTo(userId, name, value) as EMITTO
+    emitToHere(userId, name, value)
+    if typeof BUSP != "undefined"
+      BUSP("t", [userId ?? none, name, value ?? none])
+
+  fn emitToHere(userId, name, value) as EMITTOH
+    let message = JSON.stringify({kind: "ev", fnName: name, result: value ?? none})
+    for socket in sockets
+      if loose(socket.data.user?.id, userId) && socket.readyState == 1 && (!socket.data.user || whoOn(socket))
+        socket.send(message)
+
+  // The back end is stopping: every open page is told (so that it comes back after a random
+  // part of `ms`, not all of them in the same instant), and then the lines are closed.
+  // (Under `mote dev` there is one page and the back end is back at once: it need not wait.)
+  // `ms` is MOTE_BYE_MS, a second unless set: enough to spread the pages of one back end over
+  // many round trips, and not long enough for a person to feel at every deploy. 0: no spread
+  // (each page comes back after its usual first pause).
+  fn liveBye() as LVB
+    let spread = Math.max(0, +(process.env.MOTE_BYE_MS ?? 1000) || 0)
+    let message = JSON.stringify({kind: "bye", ms: process.env.MOTE_DEV ? 0 : spread})
+    for socket in sockets
+      if socket.readyState == 1
+        socket.send(message)
+
+  fn liveCloseAll() as LVX
+    for socket in [...sockets]
+      try
+        socket.close(1001, "going away")
+      catch
+        continue
+
+  // What Bun.serve is given for the WebSocket. `fns` is the server's table:
+  // {name: [fn, [type of each parameter], [their names], who may call]}.
+  fn liveSocket(fns, shapes, plans) as LVW
+    liveFns = fns
+    livePlans = plans
+    return {
+      maxPayloadLength: liveBounds.size
+      open: socket =>
+        sockets.add(socket)
+        liveHeld.set(socket.data.ip ?? "", (liveHeld.get(socket.data.ip ?? "") ?? 0) + 1)
+      close: socket =>
+        sockets.delete(socket)
+        let held = (liveHeld.get(socket.data.ip ?? "") ?? 1) - 1
+        if held > 0
+          liveHeld.set(socket.data.ip ?? "", held)
+        else
+          liveHeld.delete(socket.data.ip ?? "")
+        // (Out of every call it was in: runtime/server/rtc.mote.)
+        if typeof RTSX != "undefined"
+          RTSX(socket)
+      message: (socket, raw) =>
+        if liveTooMuch(socket, raw)
+          return
+        let message = undefined
+        try
+          message = JSON.parse(raw)
+        catch
+          return
+        // (What a page sent is not trusted to be text: these two stay loose, as they were.)
+        if loose(message.kind, "unsub")
+          socket.data.subs.delete(message.id)
+          return
+        // (A call's signalling rides this line: runtime/server/rtc.mote.)
+        if loose(message.kind, "rtc")
+          if typeof RTSM != "undefined"
+            RTSM(socket, message).catch(e => fault("rtc", e))
+          return
+        // (A page that shows its writes at once asks who it is signed in as, for a row's `= me`.)
+        if loose(message.kind, "who")
+          socket.send(JSON.stringify({kind: "who", result: whoOn(socket)?.id ?? none}))
+          return
+        if !loose(message.kind, "sub")
+          return
+        let entry = fns[message.fnName]
+        let refuse = (why, k = "invalid") => socket.send(JSON.stringify({kind: "err", id: message.id, why, k}))
+        // (A fn only other back ends may call is not there for a page: serve.mote.)
+        if !entry || entry[3] == "peer"
+          return refuse(`${message.fnName}: no such call`)
+        if entry[3] == "signedIn" && !whoOn(socket)
+          return refuse(`${message.fnName}: sign in first`, "signin")
+        // The arguments are checked as a call's are.
+        try
+          if !Array.isArray(message.args) || message.args.length > entry[1].length
+            throw Error("the arguments are to be a list, no longer than the fn takes")
+          entry[1].forEach((type, i) => check(type, message.args[i] ?? none, entry[2][i], shapes))
+        catch e
+          return refuse(`${message.fnName}: ${e.message}`)
+        // (A line keeps only so many values: one more is refused, and the rest go on.)
+        if socket.data.subs.size >= liveBounds.subs && !socket.data.subs.has(message.id)
+          return refuse(`${message.fnName}: this page keeps too many live values (${liveBounds.subs})`, "limited")
+        // (`rows`: whoever asks can be sent a model's read row by row: a page of this build's. One that does not say so is sent every value whole.)
+        let sub = {fnName: message.fnName, args: message.args, byRows: loose(message.rows, 1)}
+        socket.data.subs.set(message.id, sub)
+        runSub(socket, message.id, sub)
+    }

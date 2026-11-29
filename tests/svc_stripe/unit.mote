@@ -1,0 +1,129 @@
+// A program that takes the Stripe extension, to run the extension's own tests
+// (extensions/stripe/tests.mote) with `mote test`, and its own: the hooks it declares are
+// told what was paid and what changed. tests/all.sh real_svc_stripe runs it.
+app "Unit"
+use "pkg:stripe/connect.mote"
+use "pkg:stripe/testing.mote"
+use "pkg:stripe/tests.mote"
+
+// The program's plans, written once: stripeSync keeps them at Stripe.
+fn stripePlans(): StripePlanSpec[]
+  return [{key: "pro", name: "Pro", features: ["export", "api"], taxCode: "txcd_10103000", prices: [{key: "pro_month", amount: 1200, interval: "month", currencies: [{currency: "eur", amount: 1100}]}, {key: "pro_year", amount: 12000, interval: "year"}]}, {key: "api", name: "API calls", prices: [{key: "api_calls", amount: 2, interval: "month", meter: "api_calls"}]}]
+
+fn stripeMeters(): StripeMeterSpec[]
+  return [{event: "api_calls", name: "API calls"}]
+
+// What the program gives for what was paid, and what it heard.
+model Given
+  checkout: string key
+  user: string
+  amount: number
+
+model Heard
+  what: string
+  at: time = now
+
+fn stripePaid(c: StripeCheckout): bool
+  if c.user == "fails" fail("the shop's own database is busy")?
+  if Given.get(c.id)? == none
+    Given.add({checkout: c.id, user: c.user, amount: c.amountTotal})?
+  return true
+
+fn stripeSubscriptionChanged(p: StripePlan): bool
+  Heard.add({what: `plan ${p.id} ${p.status} for ${p.user}`})?
+  return true
+
+fn stripeEvent(e: StripeEventSeen): bool
+  Heard.add({what: `event ${e.type}`})?
+  return true
+
+text "Nothing to see: this program is its tests."
+
+test "stripe hooks: a paid checkout is given once, and its customer is kept for its account"
+  given env "STRIPE_FETCH_FRESH" is "no"
+  clock "2026-03-01T09:00"
+  trusted
+    let done = {id: "cs_1", object: "checkout.session", mode: "payment", status: "complete", payment_status: "paid", customer: "cus_7", client_reference_id: "u7", amount_total: 2500, currency: "usd"}
+    StripeEvent.add({id: "evt_a", type: "checkout.session.completed", created: 1000, data: done})?
+    stripeDeliver("evt_a")
+    // (Not paid yet, as with a bank transfer: nothing is given until it is.)
+    StripeEvent.add({id: "evt_b", type: "checkout.session.completed", created: 1000, data: {...done, id: "cs_2", payment_status: "unpaid"}})?
+    stripeDeliver("evt_b")
+  run jobs
+  trusted
+    expect Given.count({}) == 1
+    expect Given.get("cs_1")?.amount == 2500
+    expect StripeLink.get("u7")?.customer == "cus_7"
+    expect Heard.find({}, {order: "at"})?.map(h => h.what) == ["event checkout.session.completed", "event checkout.session.completed"]
+    // The same event run again (a job is at least once) gives nothing twice.
+    stripeDeliver("evt_a")
+  run jobs
+  trusted
+    expect Given.count({}) == 1
+
+test "stripe hooks: a hook that fails is tried again, and the event is not done until it holds"
+  given env "STRIPE_FETCH_FRESH" is "no"
+  clock "2026-03-01T09:00"
+  trusted
+    StripeEvent.add({id: "evt_f", type: "checkout.session.completed", created: 1000, data: {id: "cs_f", payment_status: "paid", client_reference_id: "fails"}})?
+    stripeDeliver("evt_f")
+  run jobs
+  expect queued(stripeDeliver)[0].words == "the shop's own database is busy"
+  trusted
+    expect StripeEvent.get("evt_f")?.state == "waiting"
+
+test "stripe plans: made at Stripe from the code, by product id and lookup key, each write keyed by what it asks"
+  given secret "STRIPE_KEY" is "sk_test_0123456789"
+  given net "https://api.stripe.com/v1/billing/meters?*" answers {status: 200, json: {has_more: false, data: []}}
+  given net "https://api.stripe.com/v1/billing/meters" answers {status: 200, json: {id: "mtr_1", event_name: "api_calls", display_name: "API calls", default_aggregation: {formula: "sum"}}}
+  given net "https://api.stripe.com/v1/products/*" answers {status: 404, json: {error: {type: "invalid_request_error", code: "resource_missing", message: "No such product"}}}
+  given net "https://api.stripe.com/v1/products" answers {status: 200, json: {id: "pro"}}
+  given net "https://api.stripe.com/v1/products?*" answers {status: 200, json: {has_more: false, data: []}}
+  given net "https://api.stripe.com/v1/prices?*" answers {status: 200, json: {has_more: false, data: []}}
+  given net "https://api.stripe.com/v1/prices" answers {status: 200, json: {id: "price_new"}}
+  trusted
+    let dry = stripeSync(false)?
+    expect dry.map(s => `${s.what} ${s.name}`) == ["make meter api_calls", "make product pro", "make price pro_month", "make price pro_year", "make product api", "make price api_calls"]
+    expect sent(net).every(s => s.method == "GET")
+    expect dry[2].why == "1200 usd every 1 month and eur:1100"
+    let before = sent(net).length
+    let did = stripeSync(true)?
+    expect did.every(s => s.done)
+    let writes = sent(net).slice(before).filter(s => s.method == "POST")
+    expect writes.map(s => s.url.split("/v1/")[1]) == ["billing/meters", "products", "prices", "prices", "products", "prices"]
+    expect writes.every(s => s.headers["idempotency-key"].startsWith("mote-sync-"))
+    let product = writes[1].text
+    expect [stripeTestField(product, "id"), stripeTestField(product, "name"), stripeTestField(product, "tax_code"), stripeTestField(product, "metadata[mote_features]")] == ["pro", "Pro", "txcd_10103000", "export,api"]
+    let month = writes[2].text
+    expect [stripeTestField(month, "product"), stripeTestField(month, "lookup_key"), stripeTestField(month, "unit_amount"), stripeTestField(month, "recurring[interval]"), stripeTestField(month, "currency_options[eur][unit_amount]")] == ["pro", "pro_month", "1200", "month", "1100"]
+    let metered = writes[5].text
+    expect [stripeTestField(metered, "recurring[usage_type]"), stripeTestField(metered, "recurring[meter]")] == ["metered", "mtr_1"]
+    let meter = writes[0].text
+    expect [stripeTestField(meter, "event_name"), stripeTestField(meter, "default_aggregation[formula]"), stripeTestField(meter, "customer_mapping[event_payload_key]"), stripeTestField(meter, "value_settings[event_payload_key]")] == ["api_calls", "sum", "stripe_customer_id", "value"]
+    // (The same ask is the same key: two back ends starting at once make one of each.)
+    let again = sent(net).length
+    stripeSync(true)?
+    let second = sent(net).slice(again).filter(s => s.method == "POST")
+    expect second.map(s => s.headers["idempotency-key"]) == writes.map(s => s.headers["idempotency-key"])
+
+test "stripe plans: a price whose amount changed in the code is replaced (the key moved, the old archived); what is the same is left"
+  given secret "STRIPE_KEY" is "sk_test_0123456789"
+  given net "https://api.stripe.com/v1/billing/meters?*" answers {status: 200, json: {has_more: false, data: [{id: "mtr_1", event_name: "api_calls", display_name: "API calls", default_aggregation: {formula: "sum"}}]}}
+  given net "https://api.stripe.com/v1/products/pro" answers {status: 200, json: {id: "pro", name: "Pro", description: none, active: true, tax_code: "txcd_10103000", metadata: {mote_plan: "pro", mote_features: "export,api"}}}
+  given net "https://api.stripe.com/v1/products/api" answers {status: 200, json: {id: "api", name: "API calls", active: true, metadata: {mote_plan: "api", mote_features: ""}}}
+  given net "https://api.stripe.com/v1/products?*" answers {status: 200, json: {has_more: false, data: [{id: "pro", active: true, metadata: {mote_plan: "pro"}}, {id: "old", active: true, metadata: {mote_plan: "old"}}]}}
+  given net "https://api.stripe.com/v1/prices?*" answers {status: 200, json: {has_more: false, data: [{id: "price_m", product: "pro", active: true, lookup_key: "pro_month", currency: "usd", unit_amount: 1000, recurring: {interval: "month", interval_count: 1}, currency_options: {usd: {unit_amount: 1000}, eur: {unit_amount: 1100}}}, {id: "price_y", product: "pro", active: true, lookup_key: "pro_year", currency: "usd", unit_amount: 12000, recurring: {interval: "year", interval_count: 1}}, {id: "price_api", product: "api", active: true, lookup_key: "api_calls", currency: "usd", unit_amount: 2, recurring: {interval: "month", interval_count: 1, usage_type: "metered", meter: "mtr_1"}}]}}
+  given net "https://api.stripe.com/v1/prices" answers {status: 200, json: {id: "price_m2"}}
+  given net "https://api.stripe.com/v1/prices/price_m" answers {status: 200, json: {id: "price_m", active: false}}
+  given net "https://api.stripe.com/v1/products/old" answers {status: 200, json: {id: "old", active: false}}
+  trusted
+    let steps = stripeSync(true)?
+    expect steps.map(s => `${s.what} ${s.name}`) == ["replace price pro_month", "archive product old"]
+    expect steps[0].why == "1000 usd every 1 month and eur:1100 → 1200 usd every 1 month and eur:1100; price_m archived"
+    let made = sent(net).find(s => s.method == "POST" && s.url.endsWith("/v1/prices"))
+    expect [stripeTestField(made?.text ?? "", "transfer_lookup_key"), stripeTestField(made?.text ?? "", "unit_amount")] == ["true", "1200"]
+    let archived = sent(net).find(s => s.method == "POST" && s.url.endsWith("/v1/prices/price_m"))
+    expect stripeTestField(archived?.text ?? "", "active") == "false"
+    expect StripeCatalog.get("pro_year")?.features == "export,api"
+    expect stripeListed("pro_year")
+    expect stripeListed("nothing") == false

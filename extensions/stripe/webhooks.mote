@@ -1,0 +1,484 @@
+// Stripe's events, done right: a route Stripe posts each event to, which
+//
+//   1. checks the `Stripe-Signature` header (`webhook.check(req, "stripe", …)`): an HMAC-SHA256,
+//      under the endpoint's signing secret, of `<t>.<the body as it was sent>`, compared in
+//      constant time with each `v1` signature the header gives (there are several while a
+//      secret is being rolled), and refuses one whose `t` is more than five minutes from now;
+//   2. keeps the event by its id, once (StripeEvent): an event Stripe sends again, or sends
+//      twice at once, is answered and not done again;
+//   3. answers at once (Stripe waits a few seconds, then counts it as failed), and hands the
+//      event to a job: kept across a restart, and tried again if the program's hook fails;
+//   4. in that job, reads the object again from Stripe (events come in any order, and late:
+//      what Stripe says now is what is kept, never an older copy), keeps StripePlan (the
+//      app's side of each subscription, and what `stripeCan` reads) current, and calls the
+//      program's hooks with typed values.
+//
+//   use "pkg:stripe/webhooks.mote"          (it takes stripe.mote, billing.mote, payments.mote)
+//
+// Settings: STRIPE_WEBHOOK_SECRET, the endpoint's signing secret (whsec_…), read with
+// `secret`. STRIPE_WEBHOOK_TOLERANCE, seconds (300 unsaid). STRIPE_FETCH_FRESH ("no": the
+// event's own copy of the object is kept, an older event never undoing a newer one; unsaid:
+// read again). STRIPE_GRACE_DAYS (7): how long a past_due plan still gives what it gives.
+// STRIPE_CATCH_UP ("start": the events missed while the back end was down are read from
+// Stripe's list when it starts).
+//
+// At Stripe: Developers → Webhooks → an endpoint at `<the site>/stripe/webhook`, with the
+// events below (or all), at the API version stripe.mote pins. With the Stripe CLI,
+// `stripe listen --forward-to localhost:<port>/stripe/webhook` prints a secret to set.
+//
+// The hooks, each optional (a program declares the fn to be told; false or a failure is
+// not a no to Stripe, but a job that fails and is tried again: make each safe to run twice):
+//
+//   fn stripePaid(c: StripeCheckout): bool                a checkout was paid (or needed no
+//                                                         payment): give what was bought
+//   fn stripeCheckoutFailed(c: StripeCheckout): bool      a delayed payment (a bank debit) failed
+//   fn stripeCheckoutExpired(c: StripeCheckout): bool     a checkout was left: the cart, for a mail
+//   fn stripeSubscriptionChanged(p: StripePlan): bool     a subscription began, changed, was
+//                                                         paused, or ended: StripePlan is current
+//   fn stripeTrialEnding(p: StripePlan): bool             a trial ends in three days
+//   fn stripeInvoicePaid(i: StripeInvoice): bool          an invoice was paid (a renewal: a receipt)
+//   fn stripePaymentFailed(i: StripeInvoice): bool        an invoice could not be paid (`nextAttempt`:
+//                                                         when Stripe tries again; 0: no more)
+//   fn stripeActionRequired(i: StripeInvoice): bool       the bank wants the person: send them `i.url`
+//   fn stripeInvoiceUpcoming(i: StripeInvoice): bool      a renewal is coming (days before, as set)
+//   fn stripeInvoiceChanged(i: StripeInvoice): bool       finalized, voided, uncollectible, overdue
+//   fn stripePaymentChanged(p: StripePayment): bool       a payment intent succeeded, failed,
+//                                                         needs action, was cancelled, is capturable
+//   fn stripeCardSaved(s: StripeSetup): bool              a way of paying was saved
+//   fn stripeRefunded(r: StripeRefunded): bool            a charge was refunded (in part or all)
+//   fn stripeDisputed(d: StripeDispute): bool             a dispute was opened, changed, closed
+//   fn stripePayoutChanged(p: StripePayout): bool         a payout was made, paid, failed
+//   fn stripeEntitlementsChanged(e: StripeEntitlements): bool    Stripe's own Entitlements changed
+//   fn stripeEvent(e: StripeEventSeen): bool              every event, after the above
+use "./stripe.mote"
+use "./billing.mote"
+use "./payments.mote"
+
+wants fn stripePaid(c: StripeCheckout): bool = true
+wants fn stripeCheckoutFailed(c: StripeCheckout): bool = true
+wants fn stripeCheckoutExpired(c: StripeCheckout): bool = true
+wants fn stripeSubscriptionChanged(p: StripePlan): bool = true
+wants fn stripeTrialEnding(p: StripePlan): bool = true
+wants fn stripeInvoicePaid(i: StripeInvoice): bool = true
+wants fn stripePaymentFailed(i: StripeInvoice): bool = true
+wants fn stripeActionRequired(i: StripeInvoice): bool = true
+wants fn stripeInvoiceUpcoming(i: StripeInvoice): bool = true
+wants fn stripeInvoiceChanged(i: StripeInvoice): bool = true
+wants fn stripePaymentChanged(p: StripePayment): bool = true
+wants fn stripeCardSaved(s: StripeSetup): bool = true
+wants fn stripeRefunded(r: StripeRefunded): bool = true
+wants fn stripeDisputed(d: StripeDispute): bool = true
+wants fn stripePayoutChanged(p: StripePayout): bool = true
+wants fn stripeEntitlementsChanged(e: StripeEntitlements): bool = true
+wants fn stripeEvent(e: StripeEventSeen): bool = true
+// (Connect's events: connect.mote declares it. Not one for the program.)
+wants fn stripeConnectApply(e: StripeEventSeen): bool = true
+
+// Each event Stripe sent, once, by its id: `state` "waiting" until its job has run, then
+// "done". Kept for a month (Stripe sends again for three days at most).
+model StripeEvent
+  id: string key
+  type: string
+  // When Stripe made it, in milliseconds.
+  created: number
+  data: json
+  // The connected account it is of (a Connect endpoint's events), "" for the platform's.
+  account: string = ""
+  state: string = "waiting"
+  at: time = now
+  index at
+  index created
+
+// The app's side of a subscription, kept current by the events: whether someone has what
+// they pay for is `stripeCan(user, feature)` and `stripeStanding(user)`, read here and not
+// asked of Stripe each time.
+model StripePlan
+  id: string key
+  customer: string
+  // The program's account ("" until known: from the subscription's metadata.user, or the
+  // customer kept in StripeLink).
+  user: string = ""
+  status: string
+  // The first item's; every item is in `items`.
+  price: string = ""
+  product: string = ""
+  lookupKey: string = ""
+  quantity: number = 1
+  items: json = []
+  // What the plan gives (the program's stripePlans, else the product's mote_features), with
+  // commas between.
+  features: string = ""
+  currency: string = ""
+  periodEnd: number = 0
+  cancelAtPeriodEnd: bool = false
+  cancelAt: number = 0
+  canceledAt: number = 0
+  trialEnd: number = 0
+  // Collection paused ("void", "keep_as_draft", "mark_uncollectible"; "" for none).
+  paused: string = ""
+  // Since when it has been past_due or unpaid (0: it is not): what the grace runs from.
+  owingSince: number = 0
+  // Its last invoice, and that invoice's page (where it is paid, a card confirmed).
+  invoice: string = ""
+  invoiceUrl: string = ""
+  // A connected account's subscription (Connect, made on that account).
+  account: string = ""
+  // The `created` of the newest event it was set from.
+  eventAt: number = 0
+  updated: time = now
+  index user
+  index customer
+
+// Stripe's own Entitlements (features attached to products in the dashboard), when a program
+// uses them: each customer's active ones, by lookup key.
+model StripeEntitlement
+  customer: string key
+  features: string = ""
+  eventAt: number = 0
+  updated: time = now
+
+shape StripeRefunded
+  charge: string
+  payment: string
+  customer: string
+  user: string
+  amount: number
+  refunded: number
+  currency: string
+  // The whole of it was given back.
+  whole: bool
+
+shape StripeEntitlements
+  customer: string
+  user: string
+  features: string[]
+
+shape StripeEventSeen
+  id: string
+  type: string
+  created: number
+  // The event's object (`data.object`), as Stripe sent it.
+  object: json
+  account: string
+
+fn stripeTolerance(): number = Number(env("STRIPE_WEBHOOK_TOLERANCE")) || 300
+
+fn stripeFresh(): bool = env("STRIPE_FETCH_FRESH") != "no"
+
+fn stripeGraceDays(): number
+  let said = env("STRIPE_GRACE_DAYS")
+  return said == "" ? 7 : Math.max(0, Number(said) || 0)
+
+// What the route answers an event: checked under `key` (the endpoint's signing secret) by
+// `webhook.check` (a refusal is a 400 with its sentence, and a line of the log), kept and its
+// job queued the first time its id is seen, in one turn (`webhook.once`). The route of each
+// endpoint (this file's, connect.mote's) is this; so is `stripeTestSend` (testing.mote).
+fn stripeReceive(header: string, body: string, key: string): json
+  let refused = stripeRefusal(header, body, key) else err => err.words
+  if refused != ""
+    log.warn("stripe: an event was refused", {why: refused})
+    return {status: 400, json: {error: refused}}
+  let event: json = JSON.parse(body) else none
+  let id = stripeText(event?.id)
+  if id == "" return {status: 400, json: {error: "that is not an event"}}
+  let kept = stripeKeep(event)?
+  return {status: 200, json: {received: true, again: !kept}}
+
+// "" when the body is Stripe's under `key`; else webhook.check's failure, whose words say why.
+fn stripeRefusal(header: string, body: string, key: string): string
+  webhook.check({body, headers: {"stripe-signature": header}}, "stripe", key, {tolerance: stripeTolerance()})?
+  return ""
+
+// Keeps an event once, and queues its job in the same turn: true if it was new.
+fn stripeKeep(event: json): bool
+  let id = stripeText(event.id)
+  let kept = false
+  webhook.once(`stripe:${id}`)
+    if StripeEvent.get(id)? == none
+      StripeEvent.add({id, type: stripeText(event.type), created: stripeMs(event.created), data: event.data?.object ?? {}, account: stripeText(event.account)})?
+      stripeDeliver(id)
+      kept = true
+  return kept
+
+// Stripe posts here. Nothing is believed before the signature is.
+server route POST "/stripe/webhook"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  return stripeReceive(req.header("stripe-signature") ?? "", body, secret("STRIPE_WEBHOOK_SECRET"))?
+
+fn stripeIs(type: string, kinds: string[]): bool = kinds.includes(type)
+
+// One event, done: the object read again, the plan kept current, then the program's hooks.
+// Tried again (1 s, 4 s, 16 s, …) if a hook fails or a call to Stripe does.
+job fn stripeDeliver(id: string) retries=8
+  let e = StripeEvent.get(id)?
+  if e == none || e.state == "done" return
+  let o = e.data
+  let type = e.type
+  let acct = e.account
+  let seen: StripeEventSeen = {id, type, created: e.created, object: o, account: acct}
+  if stripeIs(type, ["checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed", "checkout.session.expired"])
+    let c = stripeCheckoutOf(stripeFetch(`/v1/checkout/sessions/${url.encode(stripeText(o.id))}`, o, acct)?)
+    stripeLinkFrom(c.user, c.customer)?
+    if c.subscription != ""
+      stripePlanRead(c.subscription, e.created, acct, none)?
+    if type == "checkout.session.expired"
+      stripeCheckoutExpired(c)?
+    else if type == "checkout.session.async_payment_failed"
+      stripeCheckoutFailed(c)?
+    else if c.paymentStatus == "paid" || c.paymentStatus == "no_payment_required"
+      stripePaid(c)?
+  if type.startsWith("customer.subscription.")
+    let plan = stripePlanRead(stripeText(o.id), e.created, acct, o)?
+    if plan != none
+      if type == "customer.subscription.trial_will_end"
+        stripeTrialEnding(plan)?
+      else
+        stripeSubscriptionChanged(plan)?
+  if type.startsWith("invoice.")
+    let i = stripeInvoiceOf(stripeFetch(`/v1/invoices/${url.encode(stripeText(o.id))}`, o, acct)?)
+    // (An invoice of a subscription changes the subscription's standing: read it again.)
+    if i.subscription != "" && type != "invoice.upcoming"
+      let plan = stripePlanRead(i.subscription, e.created, acct, none)?
+      if plan != none && (type == "invoice.paid" || type == "invoice.payment_failed")
+        stripeSubscriptionChanged(plan)?
+    if type == "invoice.paid"
+      stripeInvoicePaid(i)?
+    else if type == "invoice.payment_failed"
+      stripePaymentFailed(i)?
+    else if type == "invoice.payment_action_required"
+      stripeActionRequired(i)?
+    else if type == "invoice.upcoming"
+      stripeInvoiceUpcoming(i)?
+    else if stripeIs(type, ["invoice.finalized", "invoice.voided", "invoice.marked_uncollectible", "invoice.finalization_failed", "invoice.overdue", "invoice.will_be_due"])
+      stripeInvoiceChanged(i)?
+  if type.startsWith("payment_intent.")
+    stripePaymentChanged(stripePaymentOf(stripeFetch(`/v1/payment_intents/${url.encode(stripeText(o.id))}`, o, acct)?))?
+  if type == "setup_intent.succeeded"
+    stripeCardSaved(stripeSetupOf(o))?
+  if type == "charge.refunded"
+    stripeRefunded(stripeRefundedOf(stripeFetch(`/v1/charges/${url.encode(stripeText(o.id))}`, o, acct)?))?
+  if type.startsWith("charge.dispute.")
+    stripeDisputed(stripeDisputeOf(stripeFetch(`/v1/disputes/${url.encode(stripeText(o.id))}?expand[0]=charge`, o, acct)?))?
+  if type.startsWith("payout.")
+    stripePayoutChanged(stripePayoutOf(stripeFetch(`/v1/payouts/${url.encode(stripeText(o.id))}`, o, acct)?, acct))?
+  if type == "entitlements.active_entitlement_summary.updated"
+    stripeEntitlementsFrom(stripeText(o.customer), e.created)?
+  if type.startsWith("account.") || type.startsWith("capability.") || type.startsWith("transfer.") || type.startsWith("application_fee.") || type.startsWith("person.")
+    stripeConnectApply(seen)?
+  stripeEvent(seen)?
+  StripeEvent.set(id, {state: "done"})?
+
+// The object an event is of, as Stripe has it now; the event's own copy where reading is
+// turned off (STRIPE_FETCH_FRESH=no) or the object is gone.
+fn stripeFetch(path: string, copy: json, account: string): json
+  if !stripeFresh() return copy
+  return stripeCallOn("GET", path, none, "", account) else err => (err.data?.code == "resource_missing" ? copy : fail(`${err}`, {kind: err.kind, data: err.data})?)
+
+// A checkout said which account it was for: that account is its customer, if none is kept yet.
+fn stripeLinkFrom(user: string, customer: string)
+  if user == "" || customer == "" return
+  if StripeLink.get(user)? == none && StripeLink.one({customer})? == none
+    StripeLink.add({user, customer}) else none
+
+// A subscription read again from Stripe (with its prices' products, for their features) and
+// kept as the plan; `copy`: the event's own, used where reading is turned off.
+fn stripePlanRead(id: string, created: number, account: string, copy: json): StripePlan?
+  if id == "" return none
+  let fresh = stripeFresh()
+  let j = fresh ? stripeCallOn("GET", `/v1/subscriptions/${url.encode(id)}`, {expand: ["items.data.price.product", "latest_invoice"]}, "", account) else err => (err.data?.code == "resource_missing" ? copy : fail(`${err}`, {kind: err.kind, data: err.data})?) : copy
+  if j == none return StripePlan.get(id)?
+  return stripePlanFrom(j, created, account, fresh)?
+
+// What a subscription's items give, from the code's plans, else each product's mote_features.
+fn stripeFeaturesFromItems(j: json): string[]
+  let out: string[] = []
+  let items: json[] = j.items?.data ?? []
+  for it in items
+    let price = it.price
+    let product = stripeId(price?.product)
+    let said = stripeFeaturesOf(product, stripeId(price), stripeText(price?.lookup_key))?
+    let own = stripeText(price?.product?.metadata?.mote_features)
+    let these = said.length > 0 ? said : (own == "" ? [] : own.split(","))
+    for f in these
+      if f.trim() != "" && !out.includes(f.trim())
+        out.push(f.trim())
+  return out
+
+// The plan, as a subscription is now; none when it is an event's copy older than what is kept.
+fn stripePlanFrom(j: json, created: number, account: string, fresh: bool): StripePlan?
+  let s = stripeSubscriptionOf(j)
+  if s.id == "" return none
+  let kept = StripePlan.get(s.id)?
+  if !fresh && kept != none && kept.eventAt > created return none
+  let user = stripeText(s.metadata?.user)
+  let who = user != "" ? user : kept?.user ?? stripeUserOf(s.customer)?
+  let owing = s.status == "past_due" || s.status == "unpaid"
+  let since = owing ? (kept != none && kept.owingSince > 0 ? kept.owingSince : now()) : 0
+  let first = s.items.at(0)
+  let row = {customer: s.customer, user: who, status: s.status, price: s.price, product: s.product, lookupKey: first?.lookupKey ?? "", quantity: s.quantity, items: s.items, features: stripeFeaturesFromItems(j)?.join(","), currency: s.currency, periodEnd: s.periodEnd, cancelAtPeriodEnd: s.cancelAtPeriodEnd, cancelAt: s.cancelAt, canceledAt: s.canceledAt, trialEnd: s.trialEnd, paused: s.paused, owingSince: since, invoice: s.latestInvoice, invoiceUrl: s.invoiceUrl, account, eventAt: Math.max(created, kept?.eventAt ?? 0), updated: now()}
+  if kept == none
+    StripePlan.add({id: s.id, ...row})?
+  else
+    StripePlan.set(s.id, row)?
+  return StripePlan.get(s.id)?
+
+fn stripeRefundedOf(j: json): StripeRefunded
+  let customer = stripeId(j.customer)
+  return {charge: stripeText(j.id), payment: stripeId(j.payment_intent), customer, user: stripeUserOf(customer) else "", amount: stripeNum(j.amount), refunded: stripeNum(j.amount_refunded), currency: stripeText(j.currency), whole: j.refunded == true}
+
+// Stripe's own Entitlements of a customer, read again and kept.
+fn stripeEntitlementsFrom(customer: string, created: number)
+  if customer == "" return
+  let rows = stripeAll("/v1/entitlements/active_entitlements", {customer}, 1000)?
+  let features = rows.map(r => stripeText(r.lookup_key)).filter(f => f != "")
+  let row = {features: features.join(","), eventAt: created, updated: now()}
+  if StripeEntitlement.get(customer)? == none
+    StripeEntitlement.add({customer, ...row})?
+  else
+    StripeEntitlement.set(customer, row)?
+  stripeEntitlementsChanged({customer, user: stripeUserOf(customer)?, features})?
+
+// ---- What a person may do: their standing, and stripeCan
+
+// The statuses in which someone has what they pay for.
+fn stripeGood(status: string): bool = status == "active" || status == "trialing"
+
+// What a plan lets its person do now, and what the page should ask of them:
+//
+//   access   "full"     active or trialing: everything the plan gives
+//            "grace"    past_due, within STRIPE_GRACE_DAYS of the failed payment: still
+//                       everything, while Stripe retries; ask for another card
+//            "limited"  past_due after the grace, or unpaid: nothing the plan gives; ask
+//                       them to pay the invoice
+//            "pending"  incomplete: the first payment waits for the person (their bank)
+//            "paused"   paused (a trial ended with no card), or its collection paused
+//            "none"     canceled, incomplete_expired, or no plan
+//   next     what to offer: "update_card", "pay_invoice", "confirm_payment", "resume",
+//            "undo_cancel" (a cancel at the period's end), "subscribe", or ""
+//   url      the invoice's page for "pay_invoice" and "confirm_payment" (no script needed);
+//            for "update_card", stripeFixCardGo
+//   until    when "grace" ends, or when a cancelled plan ends, in milliseconds
+shape StripeStanding
+  access: string
+  next: string
+  url: string
+  until: number
+  // In words, for the page: "Your payment failed. Update your card by 3 March to keep Pro."
+  why: string
+  plan: StripePlan?
+
+fn stripeStandingOf(p: StripePlan?, at: number): StripeStanding
+  if p == none return {access: "none", next: "subscribe", url: "", until: 0, why: "No plan.", plan: none}
+  let s = p.status
+  if s == "active" || s == "trialing"
+    if p.paused != "" return {access: "paused", next: "resume", url: "", until: 0, why: "Paused.", plan: p}
+    if p.cancelAtPeriodEnd || p.cancelAt > 0
+      let ends = p.cancelAt > 0 ? p.cancelAt : p.periodEnd
+      return {access: "full", next: "undo_cancel", url: "", until: ends, why: `Ends on ${stripeDay(ends)}.`, plan: p}
+    return {access: "full", next: "", url: "", until: 0, why: s == "trialing" ? `On trial until ${stripeDay(p.trialEnd)}.` : "", plan: p}
+  if s == "past_due"
+    let ends = (p.owingSince > 0 ? p.owingSince : at) + stripeGraceDays() * 86400000
+    if at < ends return {access: "grace", next: "update_card", url: p.invoiceUrl, until: ends, why: `The last payment failed. Update your card by ${stripeDay(ends)} to keep your plan.`, plan: p}
+    return {access: "limited", next: "pay_invoice", url: p.invoiceUrl, until: 0, why: "The last payment failed. Pay the invoice to go on.", plan: p}
+  if s == "unpaid" return {access: "limited", next: "pay_invoice", url: p.invoiceUrl, until: 0, why: "An invoice is unpaid. Pay it to go on.", plan: p}
+  if s == "incomplete" return {access: "pending", next: "confirm_payment", url: p.invoiceUrl, until: 0, why: "The first payment waits for you: confirm it with your bank.", plan: p}
+  if s == "paused" return {access: "paused", next: "resume", url: "", until: 0, why: "Paused: add a way of paying to go on.", plan: p}
+  return {access: "none", next: "subscribe", url: "", until: 0, why: "No plan.", plan: p}
+
+// A day, in words, as UTC has it (the standing's words are the back end's; a page that
+// knows its reader's zone writes its own from `until`).
+fn stripeDay(at: number): string = time.date(at, {zone: "UTC", style: "long"})
+
+fn stripeRank(access: string): number = ["none", "limited", "paused", "pending", "grace", "full"].indexOf(access)
+
+// An account's standing: its best plan's (an account may have several subscriptions).
+fn stripeStanding(user: string): StripeStanding
+  let plans = StripePlan.find({user}, {order: "updated desc"})?
+  let best = stripeStandingOf(none, now())
+  for p in plans
+    let s = stripeStandingOf(p, now())
+    if stripeRank(s.access) > stripeRank(best.access)
+      best = s
+  return best
+
+// Whether an account may use a feature: one of its plans whose access is "full" or "grace"
+// gives it (the code's `stripePlans` features, else the product's mote_features), or
+// Stripe's own Entitlements do. Read from what the events left here: no request to Stripe.
+fn stripeCan(user: string, feature: string): bool
+  let at = now()
+  let plans = StripePlan.find({user})?
+  for p in plans
+    let a = stripeStandingOf(p, at).access
+    if (a == "full" || a == "grace") && p.features.split(",").includes(feature)
+      return true
+  let link = StripeLink.get(user)?
+  if link == none return false
+  let ent = StripeEntitlement.get(link.customer)?
+  return ent != none && ent.features.split(",").includes(feature)
+
+// The plan an account has now: the newest of its subscriptions that is active or trialing;
+// else none.
+fn stripePlanOf(user: string): StripePlan?
+  let plans = StripePlan.find({user}, {order: "updated desc"})?
+  let good = plans.filter(p => stripeGood(p.status))
+  return good.length > 0 ? good[0] : none
+
+// Every plan of an account, newest first (a customer may have several subscriptions).
+fn stripePlansOf(user: string): StripePlan[] = StripePlan.find({user}, {order: "updated desc"})?
+
+// Whether an account has a subscription that is active or trialing (of `product`, unless "").
+fn stripeActive(user: string, product: string): bool
+  let plans = StripePlan.find({user})?
+  return plans.some(p => stripeGood(p.status) && (product == "" || p.product == product))
+
+// For a page: the plan of whoever is signed in.
+server fn stripeMyPlan(): StripePlan? requires signedIn
+  let me = auth.me()?
+  return stripePlanOf(me?.id ?? "")?
+
+// For a page: the standing of whoever is signed in (what to show, what to offer).
+server fn stripeMyStanding(): StripeStanding requires signedIn
+  let me = auth.me()?
+  return stripeStanding(me?.id ?? "")?
+
+// For a page: whether whoever is signed in may use a feature (to show it; the back end asks
+// stripeCan itself before doing it).
+server fn stripeMayI(feature: string): bool requires signedIn
+  let me = auth.me()?
+  return stripeCan(me?.id ?? "", feature)?
+
+// ---- After downtime: the events missed, read from Stripe's list
+
+// Reads the events made since `since` (milliseconds; Stripe keeps 30 days) from Stripe's
+// list, oldest first, and keeps and does each one not yet kept, as the route would have:
+// what a back end that was down missed. Of a connected account with `account`. Gives how
+// many were new.
+fn stripeCatchUp(since: number, account: string): number
+  let rows = stripeAllOn("/v1/events", {created: {gte: Math.floor(since / 1000)}}, 10000, account)?
+  let fresh = 0
+  // (Stripe lists the newest first: they are done oldest first, as they were made.)
+  let i = rows.length - 1
+  while i >= 0
+    let ev = rows[i]
+    let full = account == "" || stripeText(ev.account) != "" ? ev : {...ev, account}
+    if stripeKeep(full)?
+      fresh += 1
+    i -= 1
+  if fresh > 0
+    log.info("stripe: events missed were caught up", {fresh, since})
+  return fresh
+
+// From the newest event kept (an hour before it, as events may be made out of order), or
+// three days back when none is.
+job fn stripeCatchUpJob() unique retries=5
+  let last = StripeEvent.find({account: ""}, {order: "created desc", limit: 1})?
+  let since = last.length > 0 ? last[0].created - 3600000 : now() - 3 * 86400000
+  stripeCatchUp(since, "")?
+
+server start
+  if env("STRIPE_CATCH_UP") == "start"
+    stripeCatchUpJob()
+
+// What is kept of events goes after a month.
+server every 86400000
+  StripeEvent.del({at: before(now() - 30 * 86400000)})?

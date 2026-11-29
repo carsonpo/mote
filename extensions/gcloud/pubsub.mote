@@ -1,0 +1,123 @@
+// Pub/Sub: messages published to a topic, pulled from a subscription (and acknowledged, or
+// given more time), and pushed to the back end by a push subscription, each push checked:
+// the OIDC token Google signs it with (its signature by Google's keys, kept a while; its
+// audience; the service account it names).
+//
+//   use "pkg:gcloud/pubsub.mote"
+//
+//   fn gcloudPubsubHandle(subscription: string, m: GcloudMessage): bool    (the program's)
+//
+// A push subscription's endpoint is `<the site>/gcloud/pubsub/push`, with authentication on:
+// its service account in PUBSUB_PUSH_EMAIL, its audience in PUBSUB_PUSH_AUDIENCE (unsaid:
+// the endpoint's own address). A handler that answers true has the message acknowledged;
+// false or a failure, and Pub/Sub sends it again (at least once: a handler that must act
+// once keeps the message's id).
+use "./gcloud.mote"
+
+wants fn gcloudPubsubHandle(subscription: string, m: GcloudMessage): bool = fail(`A message came on ${subscription} and the program declares no fn gcloudPubsubHandle(subscription: string, m: GcloudMessage): bool`)?
+
+fn gcloudPubsubScope(): string = "https://www.googleapis.com/auth/pubsub"
+
+fn gcloudPubsubBase(): string = `${gcloudBase("pubsub", "https://pubsub.googleapis.com")}/v1`
+
+// A message: its data as text (what was published), its attributes, its id, when, its
+// ordering key; `ack`: what acknowledging a pulled one needs; `attempt`: its delivery
+// attempt where a dead-letter policy counts them (0 elsewhere).
+shape GcloudMessage
+  data: string
+  attributes: json
+  id: string
+  at: number
+  key: string
+  ack: string
+  attempt: number
+
+fn gcloudMessageOf(m: json, ack: string, attempt: number): GcloudMessage
+  let data = (bytes.base64(`${m.data ?? ""}`) else bytes("")).text()
+  return {data, attributes: m.attributes ?? {}, id: `${m.messageId ?? m.message_id ?? ""}`, at: Date.parse(`${m.publishTime ?? ""}`) || 0, key: `${m.orderingKey ?? ""}`, ack, attempt}
+
+fn gcloudTopicPath(topic: string): string = topic.startsWith("projects/") ? topic : `projects/${gcloudProject()?}/topics/${topic}`
+
+fn gcloudSubscriptionPath(s: string): string = s.startsWith("projects/") ? s : `projects/${gcloudProject()?}/subscriptions/${s}`
+
+// One to publish: its data, attributes, and an ordering key ("" for none).
+shape GcloudPublish
+  data: string
+  attributes: json
+  key: string?
+
+// Publishes them (up to a thousand), in one request: their ids, in order.
+fn gcloudPubsubPublish(auth: GcloudAuth, topic: string, messages: GcloudPublish[]): string[]
+  let body = {messages: messages.map(m => gcloudClean({data: bytes(m.data).base64(), attributes: m.attributes, orderingKey: (m.key ?? "") == "" ? none : m.key}))}
+  let j = gcloudCall(auth, "POST", `${gcloudPubsubBase()}/${gcloudTopicPath(topic)?}:publish`, body, 1, "publish")?
+  let ids: json[] = j.messageIds ?? []
+  return ids.map(i => `${i}`)
+
+// Up to `most` messages, if there are any now (`wait`: wait a while for some).
+fn gcloudPubsubPull(auth: GcloudAuth, subscription: string, most: number): GcloudMessage[]
+  let j = gcloudCall(auth, "POST", `${gcloudPubsubBase()}/${gcloudSubscriptionPath(subscription)?}:pull`, {maxMessages: Math.max(1, Math.min(1000, most))}, 3, "pull")?
+  let got: json[] = j.receivedMessages ?? []
+  return got.map(r => gcloudMessageOf(r.message ?? {}, `${r.ackId ?? ""}`, Number(r.deliveryAttempt ?? 0) || 0))
+
+fn gcloudPubsubAck(auth: GcloudAuth, subscription: string, acks: string[]): bool
+  if acks.length == 0 return true
+  gcloudCall(auth, "POST", `${gcloudPubsubBase()}/${gcloudSubscriptionPath(subscription)?}:acknowledge`, {ackIds: acks}, 3, "acknowledge")?
+  return true
+
+// More time to handle them (seconds, 0 to 600; 0: let them go now, to be sent again).
+fn gcloudPubsubExtend(auth: GcloudAuth, subscription: string, acks: string[], seconds: number): bool
+  gcloudCall(auth, "POST", `${gcloudPubsubBase()}/${gcloudSubscriptionPath(subscription)?}:modifyAckDeadline`, {ackIds: acks, ackDeadlineSeconds: Math.max(0, Math.min(600, seconds))}, 3, "extend the deadline")?
+  return true
+
+// One turn of a pull consumer (for a `server every`): pull, hand each to the handler,
+// acknowledge those it says are done. How many.
+fn gcloudPubsubPoll(auth: GcloudAuth, subscription: string, most: number): number
+  let done: string[] = []
+  for m in gcloudPubsubPull(auth, subscription, most)?
+    let ok = gcloudPubsubHandle(subscription, m) else err => false
+    if ok
+      done.push(m.ack)
+  gcloudPubsubAck(auth, subscription, done)?
+  return done.length
+
+// ---- Pushes
+
+// Google's keys, as a JWKS, kept for as long as its answer says (an hour unsaid).
+model GcloudCerts
+  name: string key
+  jwks: string
+  until: number
+
+fn gcloudGoogleKeys(): json
+  let kept = GcloudCerts.get("google")?
+  if kept != none && kept.until > now() return JSON.parse(kept.jwks) else err => ({keys: []})
+  let address = gcloudOr(env("GOOGLE_CERTS_URL"), "https://www.googleapis.com/oauth2/v3/certs")
+  let a = net.send("GET", address, {retries: 2, timeout: 10000}) else err => fail("Google's keys could not be fetched.", {kind: "offline"})?
+  if !a.ok || a.json?.keys == none fail(`Google's keys could not be fetched: ${a.status}.`, {kind: "google"})?
+  let age = re.find(`${a.headers["cache-control"] ?? ""}`, r"max-age=(\d+)")
+  let until = now() + (age == none ? 3600 : Number(age.groups[0]) || 3600) * 1000
+  if kept == none
+    GcloudCerts.add({name: "google", jwks: a.text, until}) else none
+  else
+    GcloudCerts.set("google", {jwks: a.text, until}) else none
+  return a.json
+
+// The claims of a push's token, once it is Google's, for this audience, from that account.
+fn gcloudPubsubCheck(authorization: string, audience: string, email: string): json
+  if !authorization.startsWith("Bearer ") fail("A push carries Google's token: Bearer <JWT>.", {kind: "auth"})?
+  let claims = crypto.jwt.verify(authorization.slice(7), gcloudGoogleKeys()?, {aud: audience}) else err => fail(`That push's token is not Google's: ${err}`, {kind: "auth"})?
+  let iss = `${claims.iss ?? ""}`
+  if iss != "https://accounts.google.com" && iss != "accounts.google.com" fail(`That push's token is from ${iss}, not Google.`, {kind: "auth"})?
+  if email != "" && (`${claims.email ?? ""}` != email || claims.email_verified != true) fail(`That push's token is for ${claims.email ?? "nobody"}, not ${email}.`, {kind: "auth"})?
+  return claims
+
+server route POST "/gcloud/pubsub/push"(req) requires anyone limit 1200 per minute by ip
+  let audience = gcloudOr(env("PUBSUB_PUSH_AUDIENCE"), `${route.origin}/gcloud/pubsub/push`)
+  let ok = gcloudPubsubCheck(req.header("authorization") ?? "", audience, env("PUBSUB_PUSH_EMAIL")) else err => none
+  if ok == none
+    log.warn("gcloud: a push was refused: not Google's")
+    return {status: 401, json: {error: "that push is not Google's"}}
+  let b = req.json()?
+  let m = gcloudMessageOf(b.message ?? {}, "", Number(b.deliveryAttempt ?? 0) || 0)
+  let done = gcloudPubsubHandle(`${b.subscription ?? ""}`, m) else err => false
+  return done ? {status: 204} : {status: 500, json: {error: "not handled: send it again"}}

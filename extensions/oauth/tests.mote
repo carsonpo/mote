@@ -1,0 +1,344 @@
+// The extension's own tests: each provider's quirks, tokens kept and refreshed, the flows with
+// no browser, connections by issuer, against providers that are nothing but what each test
+// says their addresses answer (`given net`), by the test's clock. Run them from a program
+// that takes the provider files and this one (tests/oauth/unit.mote in Mote's repository):
+//
+//   use "pkg:oauth/github.mote"      (… and the others)
+//   use "pkg:oauth/tests.mote"
+//
+// then `mote test unit.mote`. The flow itself (state, PKCE, nonce, every claim of an id
+// token, whose account someone is) is tested by extensions/google/tests.mote, which is this
+// same flow under Google's name; what needs a browser and a provider that answers for itself
+// is in the runs (tests/all.sh real_oauth, real_google_signin, real_google_hostile).
+
+// What the provider's address was asked with, as a record.
+fn oauthTestAsked(begun: OidcBegun): json = url.query(begun.url.slice(begun.url.indexOf("?") + 1))
+
+fn oauthTestBack(begun: OidcBegun): OidcAnswer = {state: oauthTestAsked(begun).state, code: "the-code", error: "", user: ""}
+
+// An id token signed with `key` (a pair crypto.keyPair made), for the sign-in begun.
+fn oauthTestToken(key: json, begun: OidcBegun, claims: json): string
+  let at = Math.floor(now() / 1000)
+  return crypto.jwt.sign(key.private, {iat: at, exp: at + 3600, nonce: oauthTestAsked(begun).nonce, email_verified: true, ...claims}, {alg: key.public.alg, kid: key.kid})?
+
+// What was sent to an address, last, as a form.
+fn oauthTestForm(all: json, address: string): json
+  let s = all.filter(x => x.url == address)
+  return s.length == 0 ? {} : url.query(s[s.length - 1].text)
+
+test "github: who someone is comes from its API; the primary address, only if verified"
+  clock "2026-03-01T09:00"
+  given env "GITHUB_CLIENT_ID" is "gh-client"
+  given env "GITHUB_REDIRECT" is "https://shop.test/auth/github/callback"
+  given net "https://github.com/login/oauth/access_token" answers {status: 200, json: {access_token: "gho_token", token_type: "bearer", scope: "read:user,user:email"}}
+  given net "https://api.github.com/user" answers {status: 200, json: {id: 583231, login: "octocat", name: "The Octocat", avatar_url: "https://avatars.test/583231"}}
+  given net "https://api.github.com/user/emails" answers {status: 200, json: [{email: "octo@old.test", primary: false, verified: true}, {email: "Octo@Shop.test", primary: true, verified: true}]}
+  trusted
+    let p = githubProvider()
+    let begun = oauthBegin(p, "/", "", "")?
+    let asked = oauthTestAsked(begun)
+    expect begun.url.startsWith("https://github.com/login/oauth/authorize?")
+    expect [asked.scope, asked.nonce, asked.code_challenge_method] == ["read:user user:email", none, "S256"]
+    let done = oauthFinish(p, begun.handle, oauthTestBack(begun))?
+    expect done.ok
+    expect auth.me()?.email == "octo@shop.test"
+    expect OidcLink.one({provider: "github", sub: "583231"})?.name == "The Octocat"
+    // (The API was asked with the token as a bearer.)
+    expect sent(net).find(s => s.url == "https://api.github.com/user")?.headers.authorization == "Bearer gho_token"
+    // The token is not kept: GITHUB_KEEP is not set.
+    expect OauthGrant.count({}) == 0
+    auth.signOut()?
+    // A primary address that is not verified: refused, and no account.
+    given net "https://api.github.com/user" answers {status: 200, json: {id: 99, login: "eve"}}
+    given net "https://api.github.com/user/emails" answers {status: 200, json: [{email: "eve@shop.test", primary: true, verified: false}, {email: "eve@else.test", primary: false, verified: true}]}
+    let eve = oauthBegin(p, "/", "", "")?
+    expect oauthFinish(p, eve.handle, oauthTestBack(eve)).why == "address not verified"
+    expect auth.find("eve@shop.test") == none
+    // No address at all (the scope was refused): refused.
+    given net "https://api.github.com/user/emails" answers {status: 404, json: {message: "Not Found"}}
+    let none1 = oauthBegin(p, "/", "", "")?
+    expect oauthFinish(p, none1.handle, oauthTestBack(none1)).why == "no address"
+
+test "github is the mail service of no address: an account already here is not joined on its word"
+  clock "2026-03-01T09:00"
+  given env "GITHUB_CLIENT_ID" is "gh-client"
+  given net "https://github.com/login/oauth/access_token" answers {status: 200, json: {access_token: "gho_token"}}
+  given net "https://api.github.com/user" answers {status: 200, json: {id: 7, login: "ada"}}
+  given net "https://api.github.com/user/emails" answers {status: 200, json: [{email: "ada@shop.test", primary: true, verified: true}]}
+  as "ada@shop.test"
+  as none
+  trusted
+    let ada = auth.find("ada@shop.test")?
+    auth.setVerified(ada?.id ?? "")?
+    let p = {...githubProvider(), redirect: "https://shop.test/auth/github/callback"}
+    let begun = oauthBegin(p, "/", "", "")?
+    let done = oauthFinish(p, begun.handle, oauthTestBack(begun))?
+    expect [done.ok, done.why] == [false, "ask"]
+    expect OidcLink.count({}) == 0
+
+test "microsoft: the common issuer, with the token's own tenant in it; work addresses verified only as Microsoft or the program says"
+  clock "2026-03-01T09:00"
+  given env "MICROSOFT_CLIENT_ID" is "ms-client"
+  given env "MICROSOFT_REDIRECT" is "https://shop.test/auth/microsoft/callback"
+  given env "MICROSOFT_TRUSTED_TENANTS" is "22222222-2222-2222-2222-222222222222"
+  trusted
+    let key = crypto.keyPair("RS256")?
+    given net "https://login.microsoftonline.com/common/discovery/v2.0/keys" answers {status: 200, json: {keys: [key.public]}}
+    let p = microsoftProvider()
+    expect p.issuers == ["https://login.microsoftonline.com/{tenantid}/v2.0"]
+    let work = "11111111-1111-1111-1111-111111111111"
+    let trusted1 = "22222222-2222-2222-2222-222222222222"
+    let consumer = "9188040d-6c67-4c5b-b112-36a304b66dad"
+    let base = "https://login.microsoftonline.com/"
+    // [what it is, the claims, ok and why]
+    let cases: json = [["a work account whose tenant owns the domain (xms_edov)", {sub: "m1", tid: work, iss: `${base}${work}/v2.0`, aud: "ms-client", email: "ada@contoso.test", xms_edov: true}, "true "],
+      ["a work account, no xms_edov: its address is only what an admin typed", {sub: "m2", tid: work, iss: `${base}${work}/v2.0`, aud: "ms-client", email: "ceo@victim.test"}, "false address not verified"],
+      ["a tenant the program trusts", {sub: "m3", tid: trusted1, iss: `${base}${trusted1}/v2.0`, aud: "ms-client", email: "bo@fabrikam.test"}, "true "],
+      ["a personal account (the consumer tenant)", {sub: "m4", tid: consumer, iss: `${base}${consumer}/v2.0`, aud: "ms-client", email: "cy@outlook.com"}, "true "],
+      ["the iss of one tenant, the tid of another", {sub: "m5", tid: trusted1, iss: `${base}${work}/v2.0`, aud: "ms-client", email: "di@fabrikam.test"}, "false issuer"],
+      ["a tid that is no tenant's id", {sub: "m6", tid: "evil", iss: `${base}evil/v2.0`, aud: "ms-client", email: "ed@fabrikam.test"}, "false issuer"],
+      ["another issuer altogether", {sub: "m7", tid: work, iss: `https://login.evil.test/${work}/v2.0`, aud: "ms-client", email: "fi@contoso.test", xms_edov: true}, "false issuer"],
+      ["the address only as preferred_username", {sub: "m8", tid: consumer, iss: `${base}${consumer}/v2.0`, aud: "ms-client", preferred_username: "gil@hotmail.com"}, "true "]]
+    for c in cases
+      let begun = oauthBegin(p, "/", "", "")?
+      given net "https://login.microsoftonline.com/common/oauth2/v2.0/token" answers {status: 200, json: {access_token: "ms-at", id_token: oauthTestToken(key, begun, {...c[1], email_verified: none})?}}
+      let done = oauthFinish(p, begun.handle, oauthTestBack(begun))?
+      expect `${c[0]}: ${done.ok} ${done.why}` == `${c[0]}: ${c[2]}`
+      auth.signOut()?
+    expect OidcLink.one({provider: "microsoft", sub: "m3"})?.email == "bo@fabrikam.test"
+
+test "microsoft: only the tenants listed, whatever the token says"
+  clock "2026-03-01T09:00"
+  given env "MICROSOFT_CLIENT_ID" is "ms-client"
+  given env "MICROSOFT_REDIRECT" is "https://shop.test/auth/microsoft/callback"
+  given env "MICROSOFT_TENANTS" is "22222222-2222-2222-2222-222222222222"
+  trusted
+    let key = crypto.keyPair("RS256")?
+    given net "https://login.microsoftonline.com/common/discovery/v2.0/keys" answers {status: 200, json: {keys: [key.public]}}
+    let p = microsoftProvider()
+    let other = "11111111-1111-1111-1111-111111111111"
+    let begun = oauthBegin(p, "/", "", "")?
+    given net "https://login.microsoftonline.com/common/oauth2/v2.0/token" answers {status: 200, json: {id_token: oauthTestToken(key, begun, {sub: "x", tid: other, iss: `https://login.microsoftonline.com/${other}/v2.0`, aud: "ms-client", email: "a@contoso.test", xms_edov: true})?}}
+    expect oauthFinish(p, begun.handle, oauthTestBack(begun)).why == "domain"
+    expect auth.find("a@contoso.test") == none
+
+test "apple: the client secret is a token signed with the team's key; the form, the name once, true as text"
+  clock "2026-03-01T09:00"
+  given env "APPLE_CLIENT_ID" is "com.shop.signin"
+  given env "APPLE_TEAM_ID" is "TEAM123456"
+  given env "APPLE_KEY_ID" is "KEY1234567"
+  given env "APPLE_REDIRECT" is "https://shop.test/auth/apple/callback"
+  given secret "APPLE_PRIVATE_KEY" is "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIE2x3hSEtNy3Z489Lke4HZoN22111aYqVDNIGlqdtpaFoAoGCCqGSM49\nAwEHoUQDQgAEMEBJMTvN5lmtWF+m2b8IlfUcrFkL5Ey/UrtR0wFAVUhg1JzYgkgh\njOxIPm1UCxAYlR46vXZujLQORj8EGFwjWw==\n-----END EC PRIVATE KEY-----\n"
+  trusted
+    let key = crypto.keyPair("RS256")?
+    given net "https://appleid.apple.com/auth/keys" answers {status: 200, json: {keys: [key.public]}}
+    let p = appleProvider()?
+    let begun = oauthBegin(p, "/", "", "")?
+    let asked = oauthTestAsked(begun)
+    expect [asked.response_mode, asked.scope, asked.code_challenge, asked.nonce != none] == ["form_post", "name email", none, true]
+    // The sign-in's cookie is sent with a post from Apple's site.
+    expect oauthCookie(p, begun.handle).includes("SameSite=None; Max-Age=600; Secure")
+    given net "https://appleid.apple.com/auth/token" answers {status: 200, json: {access_token: "a-at", id_token: oauthTestToken(key, begun, {iss: "https://appleid.apple.com", aud: "com.shop.signin", sub: "001234.abc", email: "x7@privaterelay.appleid.com", email_verified: "true", is_private_email: "true"})?}}
+    let done = oauthFinish(p, begun.handle, {...oauthTestBack(begun), user: "{\"name\":{\"firstName\":\"Ada\",\"lastName\":\"Lovelace\"},\"email\":\"x7@privaterelay.appleid.com\"}"})?
+    expect done.ok
+    expect OidcLink.one({provider: "apple", sub: "001234.abc"})?.name == "Ada Lovelace"
+    // What was sent as the client's secret: a token the team's public key checks, saying what Apple asks.
+    let secretSent = oauthTestForm(sent(net), "https://appleid.apple.com/auth/token").client_secret
+    let claims = crypto.jwt.verify(secretSent, "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMEBJMTvN5lmtWF+m2b8IlfUcrFkL\n5Ey/UrtR0wFAVUhg1JzYgkghjOxIPm1UCxAYlR46vXZujLQORj8EGFwjWw==\n-----END PUBLIC KEY-----\n", {aud: "https://appleid.apple.com", iss: "TEAM123456"})?
+    expect [claims.sub, claims.exp - claims.iat, crypto.jwt.read(secretSent).header.kid] == ["com.shop.signin", 300, "KEY1234567"]
+    expect oauthTestForm(sent(net), "https://appleid.apple.com/auth/token").code_verifier == none
+    // The next time, no name comes: the one kept stays.
+    auth.signOut()?
+    let again = oauthBegin(p, "/", "", "")?
+    given net "https://appleid.apple.com/auth/token" answers {status: 200, json: {id_token: oauthTestToken(key, again, {iss: "https://appleid.apple.com", aud: "com.shop.signin", sub: "001234.abc", email: "x7@privaterelay.appleid.com", email_verified: true})?}}
+    expect oauthFinish(p, again.handle, oauthTestBack(again)).ok
+    expect OidcLink.one({provider: "apple", sub: "001234.abc"})?.name == "Ada Lovelace"
+    // "true" as text is Apple's alone: from another provider it is not a yes.
+    expect oauthFromClaims({...p, quirks: []}, {sub: "s", email: "a@b.test", email_verified: "true"}, oauthTestBack(again)).verified == false
+
+test "slack: a 200 that says ok: false is a no; only the workspaces listed"
+  clock "2026-03-01T09:00"
+  given env "SLACK_CLIENT_ID" is "sl-client"
+  given env "SLACK_REDIRECT" is "https://shop.test/auth/slack/callback"
+  given env "SLACK_TEAM" is "T0SHOP"
+  trusted
+    let key = crypto.keyPair("RS256")?
+    given net "https://slack.com/openid/connect/keys" answers {status: 200, json: {keys: [key.public]}}
+    let p = slackProvider()
+    let refused = oauthBegin(p, "/", "", "")?
+    expect oauthTestAsked(refused).team == "T0SHOP"
+    given net "https://slack.com/api/openid.connect.token" answers {status: 200, json: {ok: false, error: "invalid_code"}}
+    expect oauthFinish(p, refused.handle, oauthTestBack(refused)).why == "code not taken"
+    let other = oauthBegin(p, "/", "", "")?
+    given net "https://slack.com/api/openid.connect.token" answers {status: 200, json: {ok: true, id_token: oauthTestToken(key, other, {iss: "https://slack.com", aud: "sl-client", sub: "U1", email: "a@shop.test", "https://slack.com/team_id": "T0OTHER"})?}}
+    expect oauthFinish(p, other.handle, oauthTestBack(other)).why == "domain"
+    let ours = oauthBegin(p, "/", "", "")?
+    given net "https://slack.com/api/openid.connect.token" answers {status: 200, json: {ok: true, id_token: oauthTestToken(key, ours, {iss: "https://slack.com", aud: "sl-client", sub: "U2", email: "b@shop.test", "https://slack.com/team_id": "T0SHOP"})?}}
+    expect oauthFinish(p, ours.handle, oauthTestBack(ours)).ok
+
+test "discord: an address it has not verified is not taken"
+  clock "2026-03-01T09:00"
+  given env "DISCORD_CLIENT_ID" is "dc-client"
+  given env "DISCORD_REDIRECT" is "https://shop.test/auth/discord/callback"
+  given net "https://discord.com/api/oauth2/token" answers {status: 200, json: {access_token: "dc-at", expires_in: 604800, refresh_token: "dc-rt"}}
+  trusted
+    let p = discordProvider()
+    given net "https://discord.com/api/users/@me" answers {status: 200, json: {id: "80351110224678912", username: "nelly", email: "nelly@shop.test", verified: false}}
+    let begun = oauthBegin(p, "/", "", "")?
+    expect oauthFinish(p, begun.handle, oauthTestBack(begun)).why == "address not verified"
+    given net "https://discord.com/api/users/@me" answers {status: 200, json: {id: "80351110224678912", username: "nelly", global_name: "Nelly", avatar: "8342729096ea3675442027381ff50dfe", email: "nelly@shop.test", verified: true}}
+    let ok = oauthBegin(p, "/", "", "")?
+    expect oauthFinish(p, ok.handle, oauthTestBack(ok)).ok
+    expect OidcLink.one({provider: "discord"})?.picture == "https://cdn.discordapp.com/avatars/80351110224678912/8342729096ea3675442027381ff50dfe.png"
+
+test "tokens: kept sealed, refreshed when they end, turned over, and let go when refused"
+  clock "2026-03-01T09:00"
+  given env "DISCORD_CLIENT_ID" is "dc-client"
+  given env "DISCORD_REDIRECT" is "https://shop.test/auth/discord/callback"
+  given env "DISCORD_KEEP" is "1"
+  given net "https://discord.com/api/users/@me" answers {status: 200, json: {id: "42", username: "kim", email: "kim@shop.test", verified: true}}
+  given net "https://discord.com/api/oauth2/token" answers {status: 200, json: {access_token: "at-1", expires_in: 3600, refresh_token: "rt-1", scope: "identify email"}}
+  trusted
+    let p = discordProvider()
+    let begun = oauthBegin(p, "/", "", "")?
+    expect oauthFinish(p, begun.handle, oauthTestBack(begun)).ok
+    let kim = auth.me()?.id ?? ""
+    let row = OauthGrant.one({provider: "discord", user: kim})?
+    expect row?.scope == "identify email"
+    // Sealed: neither token is in the row as it is kept.
+    expect (row?.access ?? bytes("")).hex().includes(bytes("at-1").hex()) == false
+    expect (row?.refresh ?? bytes("")).hex().includes(bytes("rt-1").hex()) == false
+    // A sealed token copied into another person's row does not open there.
+    expect oauthOpened("discord", "someone-else", row?.access ?? bytes("")) fails
+    // Good for an hour: given as it is, nothing asked.
+    let asked = sent(net).length
+    expect oauthToken(p, kim) == "at-1"
+    expect sent(net).length == asked
+    // An hour later: refreshed with the refresh token, and the new one (turned over) kept.
+    clock +59 minutes
+    given net "https://discord.com/api/oauth2/token" answers {status: 200, json: {access_token: "at-2", expires_in: 3600, refresh_token: "rt-2"}}
+    expect oauthToken(p, kim) == "at-2"
+    let form = oauthTestForm(sent(net), "https://discord.com/api/oauth2/token")
+    expect [form.grant_type, form.refresh_token, form.client_id] == ["refresh_token", "rt-1", "dc-client"]
+    clock +2 hours
+    given net "https://discord.com/api/oauth2/token" answers {status: 400, json: {error: "invalid_grant"}}
+    expect oauthToken(p, kim) fails kind "connect"
+    expect oauthTestForm(sent(net), "https://discord.com/api/oauth2/token").refresh_token == "rt-2"
+    expect OauthGrant.count({}) == 0
+    expect oauthToken(p, kim) fails "Discord is not connected to this account."
+
+test "tokens: taken back at the provider, and disconnecting"
+  clock "2026-03-01T09:00"
+  given env "DISCORD_CLIENT_ID" is "dc-client"
+  given env "DISCORD_REDIRECT" is "https://shop.test/auth/discord/callback"
+  given env "DISCORD_KEEP" is "1"
+  given net "https://discord.com/api/users/@me" answers {status: 200, json: {id: "42", username: "kim", email: "kim@shop.test", verified: true}}
+  given net "https://discord.com/api/oauth2/token" answers {status: 200, json: {access_token: "at-1", expires_in: 3600, refresh_token: "rt-1"}}
+  given net "https://discord.com/api/oauth2/token/revoke" answers {status: 200, json: {}}
+  trusted
+    let p = discordProvider()
+    let begun = oauthBegin(p, "/", "", "")?
+    expect oauthFinish(p, begun.handle, oauthTestBack(begun)).ok
+    // The only way in: not disconnected.
+    expect oauthDisconnect(p) fails kind "refused"
+    expect OauthGrant.count({}) == 1
+    // Revoked: RFC 7009, the refresh token, with the client's word.
+    expect oauthRevoke(p, auth.me()?.id ?? "")
+    let form = oauthTestForm(sent(net), "https://discord.com/api/oauth2/token/revoke")
+    expect [form.token, form.token_type_hint, form.client_id] == ["rt-1", "refresh_token", "dc-client"]
+    expect OauthGrant.count({}) == 0
+
+test "client credentials: a token for the back end itself, kept while it is good"
+  clock "2026-03-01T09:00"
+  given env "MICROSOFT_CLIENT_ID" is "ms-client"
+  given env "MICROSOFT_TENANT" is "11111111-1111-1111-1111-111111111111"
+  given net "https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/oauth2/v2.0/token" answers {status: 200, json: {access_token: "app-at-1", expires_in: 3599, token_type: "Bearer"}}
+  trusted
+    let p = microsoftProvider()
+    expect oauthClientToken(p, "https://graph.microsoft.com/.default", "") == "app-at-1"
+    expect oauthClientToken(p, "https://graph.microsoft.com/.default", "") == "app-at-1"
+    expect sent(net).length == 1
+    let form = oauthTestForm(sent(net), "https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/oauth2/v2.0/token")
+    expect [form.grant_type, form.scope, form.client_id] == ["client_credentials", "https://graph.microsoft.com/.default", "ms-client"]
+    clock +1 hour
+    given net "https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/oauth2/v2.0/token" answers {status: 200, json: {access_token: "app-at-2", expires_in: 3599}}
+    expect oauthClientToken(p, "https://graph.microsoft.com/.default", "") == "app-at-2"
+    given net "https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/oauth2/v2.0/token" answers {status: 401, json: {error: "invalid_client"}}
+    expect oauthClientToken(p, "api://other/.default", "") fails kind "auth"
+
+test "device code: waiting, slower, then done; denied; and asked no faster than it says"
+  clock "2026-03-01T09:00"
+  given env "GITHUB_CLIENT_ID" is "gh-client"
+  given net "https://github.com/login/device/code" answers {status: 200, json: {device_code: "dev-code-1", user_code: "WDJB-MJHT", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5}}
+  trusted
+    let p = githubProvider()
+    let start = oauthDeviceBegin(p, "app")?
+    expect [start.code, start.uri, start.every] == ["WDJB-MJHT", "https://github.com/login/device", 5]
+    // (GitHub says "pending" with a 200.)
+    given net "https://github.com/login/oauth/access_token" answers {status: 200, json: {error: "authorization_pending"}}
+    expect oauthDevicePoll(p, start.handle).state == "waiting"
+    let asked = sent(net).length
+    expect oauthDevicePoll(p, start.handle).state == "waiting"
+    expect sent(net).length == asked
+    clock +5 seconds
+    given net "https://github.com/login/oauth/access_token" answers {status: 200, json: {error: "slow_down"}}
+    expect oauthDevicePoll(p, start.handle).state == "waiting"
+    clock +5 seconds
+    expect oauthDevicePoll(p, start.handle).state == "waiting"
+    expect sent(net).length == asked + 1
+    clock +6 seconds
+    given net "https://github.com/login/oauth/access_token" answers {status: 200, json: {access_token: "gho_app", token_type: "bearer", scope: "repo"}}
+    expect oauthDevicePoll(p, start.handle).state == "done"
+    expect oauthTestForm(sent(net), "https://github.com/login/oauth/access_token").device_code == "dev-code-1"
+    expect oauthToken(p, "app") == "gho_app"
+    expect oauthDevicePoll(p, start.handle).state == "expired"
+    let other = oauthDeviceBegin(p, "app")?
+    given net "https://github.com/login/oauth/access_token" answers {status: 400, json: {error: "access_denied"}}
+    expect oauthDevicePoll(p, other.handle).state == "denied"
+    expect oauthDevicePoll(p, "not-a-handle").state == "expired"
+
+test "sso: a connection by its issuer; its domains, and no others'"
+  clock "2026-03-01T09:00"
+  given net "https://acme.okta.test/.well-known/openid-configuration" answers {status: 200, json: {issuer: "https://acme.okta.test", authorization_endpoint: "https://acme.okta.test/v1/authorize", token_endpoint: "https://acme.okta.test/v1/token", jwks_uri: "https://acme.okta.test/v1/keys", userinfo_endpoint: "https://acme.okta.test/v1/userinfo"}}
+  given net "https://wrong.test/.well-known/openid-configuration" answers {status: 200, json: {issuer: "https://other.test"}}
+  as "pat@acme.test"
+  as none
+  trusted
+    let pat = auth.find("pat@acme.test")?
+    auth.setVerified(pat?.id ?? "")?
+    expect ssoAdd({name: "acme", label: "Acme", issuer: "https://wrong.test", client: "c", secret: "s", domains: "acme.test"}) fails "That document says its issuer is https://other.test: give that address."
+    expect ssoAdd({name: "Acme!", label: "", issuer: "https://acme.okta.test", client: "c", secret: "s", domains: ""}) fails
+    let made = ssoAdd({name: "acme", label: "Acme", issuer: "https://acme.okta.test", client: "acme-client", secret: "acme-secret", domains: "Acme.test, acme.example"})?
+    expect made.domains == ["acme.test", "acme.example"]
+    expect ssoAdd({name: "other", label: "", issuer: "https://acme.okta.test", client: "c", secret: "s", domains: "acme.test"}) fails "acme.test is the connection acme's already."
+    expect [ssoFor("Pat@acme.test"), ssoFor("pat@else.test")] == ["acme", ""]
+    // The secret is sealed in its row.
+    expect (OauthIssuer.get("acme")?.secret ?? bytes("")).hex().includes(bytes("acme-secret").hex()) == false
+    let key = crypto.keyPair("ES256")?
+    given net "https://acme.okta.test/v1/keys" answers {status: 200, json: {keys: [key.public]}}
+    let found = ssoOf("acme")?
+    let p = {...(found ?? oauthBase("none", "none")), redirect: "https://shop.test/auth/sso/acme/callback"}
+    expect [p.name, p.secret] == ["sso/acme", "acme-secret"]
+    // Acme's admin made an account there with someone else's address: refused.
+    let stray = oauthBegin(p, "/", "", "")?
+    given net "https://acme.okta.test/v1/token" answers {status: 200, json: {id_token: oauthTestToken(key, stray, {iss: "https://acme.okta.test", aud: "acme-client", sub: "00u1", email: "ceo@victim.test"})?}}
+    let refused = oauthFinish(p, stray.handle, oauthTestBack(stray))?
+    expect [refused.why, refused.words] == ["domain", "Acme signs in people of acme.test, acme.example only."]
+    // Pat, whose account is here already: joined on Acme's word, for it is Acme's domain.
+    let begun = oauthBegin(p, "/", "", "")?
+    given net "https://acme.okta.test/v1/token" answers {status: 200, json: {id_token: oauthTestToken(key, begun, {iss: "https://acme.okta.test", aud: "acme-client", sub: "00u2", email: "pat@acme.test"})?}}
+    let done = oauthFinish(p, begun.handle, oauthTestBack(begun))?
+    expect [done.ok, done.user] == [true, pat?.id]
+    expect oauthTestForm(sent(net), "https://acme.okta.test/v1/token").client_secret == "acme-secret"
+    // The cookie of a connection: its name with no `/` in it.
+    expect oauthCookie(p, "h").startsWith("mote_oidc_sso_acme=h; Path=/auth/sso/acme;")
+    // Turned off: not there.
+    ssoSwitch("acme", false)?
+    expect ssoOf("acme") == none
+    expect ssoFor("pat@acme.test") == ""
+
+test "a provider that is not set up says so, and begins nothing"
+  trusted
+    let begun = oauthBegin(gitlabProvider(), "/", "", "")?
+    expect [begun.ok, begun.words] == [false, "Signing in with GitLab is not set up here."]
+    expect OidcPending.count({}) == 0

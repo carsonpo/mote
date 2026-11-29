@@ -1,0 +1,197 @@
+// A second factor by a code from an authenticator app (TOTP, RFC 6238, over HOTP, RFC 4226),
+// with recovery codes. Taken with
+//
+//   use "pkg:totp/totp.mote"
+//
+// and one secret, TOTP_KEY, that the apps' secrets are sealed with (crypto.seal: whoever reads
+// the database without it cannot make codes). TOTP_ISSUER (unset: the app's name) is what the
+// app shows the code under.
+//
+// A person turns it on in two steps: `totpBegin()` gives a secret, as text to type and as an
+// otpauth:// address (for a QR code: `TotpQr`, drawn by qr.mote), and `totpConfirm(code)`
+// takes a code from the app, turns it on, and gives ten recovery codes, shown once. From then
+// on their password alone does not sign them in (`auth.secondFactor`): `auth.signIn` fails
+// with the kind "second", and `totpCheck(code)` (a code, or a recovery code) finishes it. A
+// call whose `requires` says `secondFactor(10)` asks for a code shown in the last ten minutes:
+// `totpCheck` is that too, for someone signed in.
+//
+// A code is taken once: one time-step's code, used, is never taken again (a code seen over a
+// shoulder, or sent twice, is no use). The step before and after are taken too (a clock off by
+// thirty seconds). Ten wrong codes in a row and the account takes none for fifteen minutes.
+use "./qr.mote"
+
+model TotpSecret
+  user: string key
+  secret: bytes
+  on: bool = false
+  // The last time-step whose code was taken.
+  step: number = 0
+  wrong: number = 0
+  shut: time = 0
+  made: time = now
+
+model TotpRecovery
+  user: string
+  hash: string
+  used: bool = false
+  index user
+
+// What a person is shown to turn it on: the secret as text (in groups of four, to type), the
+// address an app reads from a QR code, and that QR code as an SVG.
+shape TotpStart
+  secret: string
+  uri: string
+  svg: string
+
+shape TotpState
+  on: bool
+  recoveryLeft: number
+
+fn totpKey(): string = secret("TOTP_KEY")
+
+fn totpAad(user: string): string = `totp|${user}`
+
+// RFC 4226: the HOTP code of a counter, `digits` long, by HMAC-SHA1 (or "sha256", "sha512",
+// as RFC 6238's appendix has them too).
+fn totpHotp(key: bytes, counter: number, digits: number, kind: string): string
+  let message = bytes.new(8)
+  message.write(0, "u32be", Math.floor(counter / 4294967296))
+  message.write(4, "u32be", counter % 4294967296)
+  let mac = crypto.hmac(key, message, kind)?
+  let at = mac[mac.length - 1] & 15
+  let value = ((mac[at] & 127) * 16777216) + (mac[at + 1] * 65536) + (mac[at + 2] * 256) + mac[at + 3]
+  return `${value % Math.pow(10, digits)}`.padStart(digits, "0")
+
+// RFC 6238: the code for a moment (ms), 30-second steps.
+fn totpAt(key: bytes, at: number, digits: number, kind: string): string = totpHotp(key, Math.floor(at / 30000), digits, kind)?
+
+fn totpIssuer(): string = env("TOTP_ISSUER") == "" ? (app.info()?).name : env("TOTP_ISSUER")
+
+// The otpauth:// address an authenticator app reads (Google's "Key Uri Format").
+fn totpUri(secretText: string, email: string): string
+  let issuer = totpIssuer()?
+  return `otpauth://totp/${url.encode(`${issuer}:${email}`)}?secret=${secretText}&issuer=${url.encode(issuer)}&algorithm=SHA1&digits=6&period=30`
+
+fn totpGrouped(text: string): string
+  let out: string[] = []
+  let at = 0
+  while at < text.length
+    out.push(text.slice(at, at + 4))
+    at += 4
+  return out.join(" ")
+
+fn totpWho(): json
+  let me = auth.me()?
+  if me != none return me
+  let owed = auth.owed()?
+  if owed != none return owed
+  fail("Sign in first.", {kind: "signin"})?
+  return none
+
+// A code as a person types it: the digits, with spaces and dashes let be.
+fn totpClean(code: string): string = code.replaceAll(" ", "").replaceAll("-", "").trim()
+
+// Whether `code` is this secret's for a step near now, and not one taken before: the step it is, or -1.
+fn totpMatch(key: bytes, code: string, after: number): number
+  let now1 = Math.floor(now() / 30000)
+  for d in [0, -1, 1]
+    let step = now1 + d
+    if step > after && crypto.equal(totpHotp(key, step, 6, "sha1")?, code)
+      return step
+  return -1
+
+// A recovery code: ten letters and digits in two groups, kept as its hash.
+fn totpRecoveryCodes(user: string): string[]
+  TotpRecovery.del({user})?
+  let codes: string[] = []
+  while codes.length < 10
+    let raw = (bytes.hex(crypto.random(8))?).base32().slice(0, 10).toLowerCase()
+    let code = `${raw.slice(0, 5)}-${raw.slice(5)}`
+    codes.push(code)
+    TotpRecovery.add({user, hash: crypto.hash(`totp recovery|${user}|${code}`)?})?
+  return codes
+
+// Begins turning it on for whoever is signed in: a new secret, not yet on.
+server fn totpBegin(): TotpStart requires signedIn limit 10 per minute
+  let me = auth.me()?
+  if me == none fail("Sign in first.", {kind: "signin"})?
+  let had = TotpSecret.get(me?.id ?? "")?
+  if had != none && had.on fail("A code app is on already: turn it off first.")?
+  let key = bytes.hex(crypto.random(20))?
+  let sealed = crypto.seal(totpKey(), key, {aad: totpAad(me?.id ?? "")})?
+  if had == none
+    TotpSecret.add({user: me?.id ?? "", secret: sealed})?
+  else
+    TotpSecret.set(had.user, {secret: sealed, step: 0, wrong: 0})?
+  let text = key.base32().replaceAll("=", "")
+  let uri = totpUri(text, me?.email ?? "")?
+  return {secret: totpGrouped(text), uri, svg: qrSvg(uri, 4)?}
+
+// The secret, opened.
+fn totpOpened(row: TotpSecret): bytes = crypto.open(totpKey(), row.secret, {aad: totpAad(row.user)})?
+
+// Takes the first code from the app: it is on, and the ten recovery codes are given, once.
+server fn totpConfirm(code: string): string[] requires signedIn limit 10 per minute
+  let me = auth.me()?
+  let row = TotpSecret.get(me?.id ?? "")?
+  if row == none fail("Begin first.")?
+  if row.on fail("It is on already.")?
+  let step = totpMatch(totpOpened(row)?, totpClean(code), 0)?
+  if step < 0 fail("That is not the code the app shows now. Try the next one.")?
+  TotpSecret.set(row.user, {on: true, step, wrong: 0})?
+  auth.secondFactor(row.user, "totp", true)?
+  auth.secondPassed()?
+  log.info("totp: turned on", {user: row.user})
+  return totpRecoveryCodes(row.user)?
+
+// A code (or a recovery code) for whoever signed in and owes it, or who is signed in and is
+// asked for it again: their session has its second factor, as of now.
+server fn totpCheck(code: string): bool requires anyone limit 10 per minute by ip
+  let who = totpWho()?
+  let user = `${who.id}`
+  let row = TotpSecret.get(user)?
+  if row == none || !row.on fail("There is no code app on this account.")?
+  if row.shut > now() fail("Too many wrong codes: wait a quarter of an hour.", {kind: "limited"})?
+  let given = totpClean(code)
+  if re.test(given, r"^[0-9]{6}$")
+    let step = totpMatch(totpOpened(row)?, given, row.step)?
+    if step >= 0
+      TotpSecret.set(user, {step, wrong: 0})?
+      auth.secondPassed()?
+      return true
+  else
+    let hash = crypto.hash(`totp recovery|${user}|${given.toLowerCase().slice(0, 5)}-${given.toLowerCase().replaceAll("-", "").slice(5, 10)}`)?
+    let spent = TotpRecovery.setAll({user, hash, used: false}, {used: true})?
+    if spent == 1
+      TotpSecret.set(user, {wrong: 0})?
+      log.warn("totp: a recovery code was used", {user, left: TotpRecovery.count({user, used: false})?})
+      auth.secondPassed()?
+      return true
+  let wrong = row.wrong + 1
+  TotpSecret.set(user, {wrong, shut: wrong >= 10 ? now() + 900000 : 0})?
+  log.warn("totp: a wrong code", {user, wrong})
+  fail("That code is not right, or was used already.")?
+  return false
+
+// New recovery codes, the old ones no longer good: for someone who showed a code just now.
+server fn totpNewRecovery(): string[] requires secondFactor(5) limit 5 per hour
+  let me = auth.me()?
+  let row = TotpSecret.get(me?.id ?? "")?
+  if row == none || !row.on fail("There is no code app on this account.")?
+  return totpRecoveryCodes(row.user)?
+
+// Turns it off: for someone who showed a second factor in the last five minutes.
+server fn totpOff(): bool requires secondFactor(5) limit 5 per hour
+  let me = auth.me()?
+  let user = me?.id ?? ""
+  if TotpSecret.get(user)? == none return false
+  TotpSecret.del(user)?
+  TotpRecovery.del({user})?
+  auth.secondFactor(user, "totp", false)?
+  log.info("totp: turned off", {user})
+  return true
+
+server fn totpState(): TotpState requires signedIn
+  let me = auth.me()?
+  let row = TotpSecret.get(me?.id ?? "")?
+  return {on: row != none && row.on, recoveryLeft: TotpRecovery.count({user: me?.id ?? "", used: false})?}

@@ -1,0 +1,2868 @@
+// `terminal`: a terminal emulator screen (docs/kit/terminal.md). The page
+// appends to `output` and the screen is its view; what the user types leaves
+// as `input` events carrying the bytes a terminal would send. Everything is
+// in this one closure: a VT parser, two screen buffers with scrollback, and
+// a canvas renderer that redraws only the rows that changed.
+//
+// In order: the tables (cell bits, box drawing, widths, palettes, keys), then
+// for each terminal: the screen buffer, the escape sequences and their
+// parser, resizing, the look and the drawing, the queue of writes, selection,
+// the mouse, the keys, and what tests read.
+
+host document, navigator, window, getComputedStyle, performance, matchMedia
+host requestAnimationFrame, ResizeObserver, MutationObserver, Event, URL
+host addEventListener, removeEventListener
+
+// A line of the screen: four typed arrays with a cell each, whether the line
+// goes on from the one above (a soft wrap), the cells that hold more than one
+// code point (cell → string), and the link each cell belongs to (0: none).
+short chars c, fore f, back b, attrs a, softWrap w, marks m, linkIds k
+// A saved cursor (DECSC), and a selection in absolute lines.
+short column cx, row cy, penForeground fg, penBackground bg, penAttributes at
+short originMode om, wrapPending wp, charsetG0 g0, charsetG1 g1, charsetInUse gl
+short startLine l0, startCol c0, endLine l1, endCol c1
+
+part TM needs core
+  let terminal as TM = (() =>
+    // ---- Tables
+
+    // A cell is four numbers in four typed arrays per line: the code point, the
+    // foreground, the background (0: default, INDEXED|index, DIRECT|rrggbb) and these.
+    let BOLD = 1
+    let DIM = 2
+    let ITALIC = 4
+    // Three bits for the kind of underline: 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
+    let UNDERLINE = 56
+    let BLINK = 64
+    let INVERSE = 128
+    let HIDDEN = 256
+    let STRIKE = 512
+    // The first cell of a two-cell character, and the cell after it.
+    let WIDE = 1024
+    let TAIL = 2048
+    let OVERLINE = 4096
+    let INDEXED = 1 << 24
+    let DIRECT = 2 << 24
+    // Colours only the renderer uses: the theme's foreground and background
+    // as explicit colours, and the selection's.
+    let DEFAULT_FG = 3 << 24
+    let DEFAULT_BG = DEFAULT_FG + 1
+    let SELECTION = DEFAULT_FG + 2
+    let ESC = "\x1b"
+    // The parser's states.
+    let GROUND = 0
+    let ESCAPE = 1
+    let CSI = 2
+    let OSC = 3
+    // DCS, SOS, PM and APC: strings that are read and dropped.
+    let STRING = 4
+    // ESC met inside an OSC, and inside one of the dropped strings.
+    let OSC_ESC = 5
+    let STRING_ESC = 6
+    // Box drawing, U+2500 to U+257F: the weight of each arm (up right down
+    // left: 0 none, 1 light, 2 heavy, 3 double). Dashes, arcs and diagonals are
+    // 0000 here and drawn by their own code.
+    let BOX_ARMS = (
+      "0101020210102020" + "0".repeat(32) + "0110021001200220" +
+      "0011001200210022" + "1100120021002200" + "1001100220012002" + "1110121021101120" +
+      "2120221012202220" + "1011101220111021" + "2021201210222022" + "0111011202110212" +
+      "0121012202210222" + "1101110212011202" + "2101210222012202" + "1111111212111212" +
+      "2111112121212112" + "2211112212212212" + "1222212222212222" + "0".repeat(16) +
+      "0303303003100130" + "0330001300310033" + "1300310033001003" + "3001300313103130" +
+      "3330101330313033" + "0313013103331303" + "3101330313133131" + "3333" + "0".repeat(12) +
+      "0".repeat(16) + "0001100001000010" + "0002200002000020" + "0201102001022010"
+    )
+    // The quadrant blocks, U+2596 to U+259F: which quarters are filled
+    // (1 upper left, 2 upper right, 4 lower left, 8 lower right).
+    let QUADRANTS = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14]
+    // DEC special graphics (ESC ( 0): what ` to ~ become.
+    let DEC_GRAPHICS = "◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·"
+    // The emoji below U+2E80 that are two cells wide.
+    let WIDE_EMOJI = new Set([
+      0x231a, 0x231b, 0x23e9, 0x23ea, 0x23eb, 0x23ec, 0x23f0, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615
+      0x2648, 0x2649, 0x264a, 0x264b, 0x264c, 0x264d, 0x264e, 0x264f, 0x2650, 0x2651, 0x2652, 0x2653
+      0x267f, 0x2693, 0x26a1, 0x26aa, 0x26ab, 0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26ce, 0x26d4, 0x26ea
+      0x26f2, 0x26f3, 0x26f5, 0x26fa, 0x26fd, 0x2705, 0x270a, 0x270b, 0x2728, 0x274c, 0x274e, 0x2753
+      0x2754, 0x2755, 0x2757, 0x2795, 0x2796, 0x2797, 0x27b0, 0x27bf, 0x2b1b, 0x2b1c, 0x2b50, 0x2b55
+    ])
+
+    // How many cells a code point takes: 0 (it joins the one before), 1 or 2.
+    fn cellWidth(c)
+      if c < 0x300
+        // The C1 controls take none.
+        return c >= 0x7f && c < 0xa0 ? 0 : 1
+      // Combining diacritical marks.
+      if c < 0x370
+        return 0
+      // Cyrillic, Hebrew, Arabic and Thai marks.
+      if c < 0x1100
+        return (
+          (c >= 0x483 && c <= 0x489) || (c >= 0x591 && c <= 0x5bd) || (c >= 0x610 && c <= 0x61a) ||
+          (c >= 0x64b && c <= 0x65f) || c == 0xe31 || (c >= 0xe34 && c <= 0xe3a) || (c >= 0xe47 && c <= 0xe4e)
+        ) ? 0 : 1
+      // Hangul lead consonants.
+      if c <= 0x115f
+        return 2
+      if c < 0x2e80
+        // Zero-width spaces and joiners, direction marks, combining marks.
+        if (
+          (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064) ||
+          (c >= 0x20d0 && c <= 0x20ff) || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff)
+        )
+          return 0
+        return c >= 0x231a && c <= 0x2b55 && WIDE_EMOJI.has(c) ? 2 : 1
+      // CJK radicals, kana, ideographs, Yi.
+      if c <= 0xa4cf
+        return c == 0x303f ? 1 : 2
+      if c < 0xac00
+        return c >= 0xa960 && c <= 0xa97c ? 2 : 1
+      // Hangul syllables.
+      if c <= 0xd7a3
+        return 2
+      if c < 0xf900
+        return 1
+      // CJK compatibility ideographs.
+      if c <= 0xfaff
+        return 2
+      if c < 0xfe00
+        return 1
+      // Variation selectors, combining half marks, the byte-order mark.
+      if c <= 0xfe0f || (c >= 0xfe20 && c <= 0xfe2f) || c == 0xfeff
+        return 0
+      if c >= 0xfe30 && c <= 0xfe6f
+        return 2
+      // Fullwidth forms.
+      if (c >= 0xff01 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6)
+        return 2
+      if c < 0x1f000
+        return (c >= 0x16fe0 && c <= 0x18aff) || (c >= 0x1b000 && c <= 0x1b2ff) ? 2 : 1
+      // Skin tones join the emoji before them.
+      if c >= 0x1f3fb && c <= 0x1f3ff
+        return 0
+      // A regional indicator alone is one cell (two make a flag: see `write`).
+      if c >= 0x1f1e6 && c <= 0x1f1ff
+        return 1
+      // Emoji.
+      if (
+        (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f680 && c <= 0x1f6ff) || (c >= 0x1f900 && c <= 0x1f9ff) ||
+        (c >= 0x1fa70 && c <= 0x1faff) || c == 0x1f004 || c == 0x1f0cf || c == 0x1f18e ||
+        (c >= 0x1f191 && c <= 0x1f19a) || (c >= 0x1f200 && c <= 0x1f2ff) || (c >= 0x1f7e0 && c <= 0x1f7eb)
+      )
+        return 2
+      // The ideographic planes.
+      if c >= 0x20000 && c <= 0x3fffd
+        return 2
+      // Tags and more variation selectors.
+      if c >= 0xe0000 && c <= 0xe0fff
+        return 0
+      return 1
+
+    // The 256 colours: sixteen that are given, a 6x6x6 cube, 24 greys.
+    fn makePalette(sixteen)
+      let palette = sixteen.slice()
+      let levels = [0, 95, 135, 175, 215, 255]
+      for i in 0..216
+        palette.push("rgb(" + levels[i / 36 | 0] + "," + levels[(i / 6 | 0) % 6] + "," + levels[i % 6] + ")")
+      for i in 0..24
+        let grey = 8 + i * 10
+        palette.push("rgb(" + grey + "," + grey + "," + grey + ")")
+      return palette
+    let DARK_PALETTE = makePalette([
+      "#2e3440", "#e5534b", "#57ab5a", "#c69026", "#539bf5", "#b083f0", "#39c5cf", "#c9d1d9"
+      "#6e7681", "#ff7b72", "#7ee787", "#e3b341", "#79c0ff", "#d2a8ff", "#56d4dd", "#ffffff"
+    ])
+    let LIGHT_PALETTE = makePalette([
+      "#24292f", "#cf222e", "#116329", "#9a6700", "#0969da", "#8250df", "#1b7c83", "#6e7781"
+      "#57606a", "#a40e26", "#1a7f37", "#bf8700", "#218bff", "#a475f9", "#3192aa", "#8c959f"
+    ])
+
+    // Any CSS colour as [r, g, b, a], by painting it.
+    let probe = none
+    fn colourOf(css)
+      if !probe
+        let canvas = document.createElement("canvas")
+        canvas.height = 1
+        canvas.width = 1
+        probe = canvas.getContext("2d", {willReadFrequently: true})
+      probe.clearRect(0, 0, 1, 1)
+      // (A colour the browser does not know leaves the black.)
+      probe.fillStyle = "#000"
+      probe.fillStyle = css
+      probe.fillRect(0, 0, 1, 1)
+      let pixel = probe.getImageData(0, 0, 1, 1).data
+      return [pixel[0], pixel[1], pixel[2], pixel[3]]
+    fn luminance(rgb) = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255
+
+    // The element's own look has no weight (`:where`), so any style the page
+    // writes on it wins.
+    let styled = 0
+    fn addStyles()
+      if styled
+        return
+      styled = 1
+      let sheet = document.createElement("style")
+      sheet.textContent = r#":where(.hk-tm){position:relative;display:block;overflow:hidden;background:var(--bg,Canvas);color:var(--fg,CanvasText);font:13px/1.2 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono","DejaVu Sans Mono",monospace;padding:6px 8px;border:1px solid var(--line,color-mix(in srgb,currentColor 20%,transparent));border-radius:8px;cursor:text;-webkit-user-select:none;user-select:none;text-align:left}:where(.hk-tm):focus-within{outline:2px solid var(--accent,#4c8dff);outline-offset:1px}:where(.hk-tm-w){width:fit-content;max-width:100%}"#
+      document.head.append(sheet)
+
+    // One box-drawing, block, braille or powerline glyph, in device pixels, in
+    // the current fill colour. `cut` empties a rectangle back to the cell's
+    // background (the gap inside a double line).
+    fn drawBox(ctx, code, x, y, w, h, thin, cut)
+      fn fill(left, top, width, height)
+        if width > 0 && height > 0
+          ctx.fillRect(left, top, width, height)
+      // Powerline, U+E0B0 to U+E0B3: two filled triangles and two chevrons.
+      if code >= 0xe0b0
+        ctx.beginPath()
+        if code == 0xe0b0
+          ctx.moveTo(x, y)
+          ctx.lineTo(x + w, y + h / 2)
+          ctx.lineTo(x, y + h)
+          ctx.fill()
+        else if code == 0xe0b2
+          ctx.moveTo(x + w, y)
+          ctx.lineTo(x, y + h / 2)
+          ctx.lineTo(x + w, y + h)
+          ctx.fill()
+        else
+          ctx.lineWidth = thin
+          ctx.strokeStyle = ctx.fillStyle
+          if code == 0xe0b1
+            ctx.moveTo(x, y)
+            ctx.lineTo(x + w - thin / 2, y + h / 2)
+            ctx.lineTo(x, y + h)
+          else
+            ctx.moveTo(x + w, y)
+            ctx.lineTo(x + thin / 2, y + h / 2)
+            ctx.lineTo(x + w, y + h)
+          ctx.stroke()
+        return
+      // Braille, U+2800 to U+28FF: a bit per dot, two columns of four.
+      if code >= 0x2800
+        let dots = code - 0x2800
+        let size = Math.max(1, Math.round(w / 5))
+        let columns = [x + Math.round(w * 0.3 - size / 2), x + Math.round(w * 0.7 - size / 2)]
+        // The bit of each dot, down the left column and then down the right.
+        let bitOf = [0, 1, 2, 6, 3, 4, 5, 7]
+        for i in 0..8
+          if dots >> bitOf[i] & 1
+            fill(columns[i >> 2], y + Math.round(h * (0.2 + 0.2 * (i & 3)) - size / 2), size, size)
+        return
+      // Block elements, U+2580 to U+259F.
+      if code >= 0x2580
+        let halfW = Math.round(w / 2)
+        let halfH = Math.round(h / 2)
+        if code == 0x2580
+          // The upper half.
+          fill(x, y, w, halfH)
+        else if code <= 0x2588
+          // The lower eighths, up to the full block.
+          let tall = Math.round(h * (code - 0x2580) / 8)
+          fill(x, y + h - tall, w, tall)
+        else if code <= 0x258f
+          // The left eighths.
+          fill(x, y, Math.round(w * (0x2590 - code) / 8), h)
+        else if code == 0x2590
+          // The right half.
+          fill(x + halfW, y, w - halfW, h)
+        else if code <= 0x2593
+          // The three shades.
+          let alpha = ctx.globalAlpha
+          ctx.globalAlpha = alpha * (code - 0x2590) / 4
+          fill(x, y, w, h)
+          ctx.globalAlpha = alpha
+        else if code == 0x2594
+          // The upper eighth.
+          fill(x, y, w, Math.max(1, Math.round(h / 8)))
+        else if code == 0x2595
+          // The right eighth.
+          let wide = Math.max(1, Math.round(w / 8))
+          fill(x + w - wide, y, wide, h)
+        else
+          let quarters = QUADRANTS[code - 0x2596]
+          if quarters & 1
+            fill(x, y, halfW, halfH)
+          if quarters & 2
+            fill(x + halfW, y, w - halfW, halfH)
+          if quarters & 4
+            fill(x, y + halfH, halfW, h - halfH)
+          if quarters & 8
+            fill(x + halfW, y + halfH, w - halfW, h - halfH)
+        return
+      // Lines, U+2500 to U+257F: the weight of each arm.
+      let at = (code - 0x2500) * 4
+      let up = BOX_ARMS.charCodeAt(at) - 48
+      let right = BOX_ARMS.charCodeAt(at + 1) - 48
+      let down = BOX_ARMS.charCodeAt(at + 2) - 48
+      let left = BOX_ARMS.charCodeAt(at + 3) - 48
+      // How thick an arm of a weight is, and where one starts to sit in the middle.
+      fn thick(weight) = weight * thin
+      fn midX(weight) = x + ((w - weight * thin) >> 1)
+      fn midY(weight) = y + ((h - weight * thin) >> 1)
+      if !(up | right | down | left)
+        // Dashes: two, three or four to the cell, light or heavy, level or upright.
+        if (code >= 0x2504 && code <= 0x250b) || (code >= 0x254c && code <= 0x254f)
+          let count = code >= 0x254c ? 2 : code < 0x2508 ? 3 : 4
+          let upright = code >> 1 & 1
+          let weight = (code & 1) + 1
+          let length = upright ? h : w
+          let gap = Math.max(1, Math.round(length / count / 3))
+          for j in 0..count
+            let from = Math.round(j * length / count) + (gap >> 1)
+            let to = Math.round((j + 1) * length / count) - gap + (gap >> 1)
+            if upright
+              fill(midX(weight), y + from, thick(weight), to - from)
+            else
+              fill(x + from, midY(weight), to - from, thick(weight))
+          return
+        ctx.lineWidth = thin
+        ctx.strokeStyle = ctx.fillStyle
+        ctx.beginPath()
+        let centreX = midX(1) + thin / 2
+        let centreY = midY(1) + thin / 2
+        if code >= 0x256d && code <= 0x2570
+          // Arcs: a rounded corner.
+          let dx = code == 0x256d || code == 0x2570 ? 1 : -1
+          let dy = code <= 0x256e ? 1 : -1
+          let radius = Math.min(w, h) / 2
+          ctx.moveTo(centreX, dy > 0 ? y + h : y)
+          ctx.lineTo(centreX, centreY + dy * radius)
+          ctx.quadraticCurveTo(centreX, centreY, centreX + dx * radius, centreY)
+          ctx.lineTo(dx > 0 ? x + w : x, centreY)
+        else
+          // Diagonals: one, the other, or both.
+          if code != 0x2572
+            ctx.moveTo(x + w, y)
+            ctx.lineTo(x, y + h)
+          if code != 0x2571
+            ctx.moveTo(x, y)
+            ctx.lineTo(x + w, y + h)
+        ctx.stroke()
+        return
+      // The middle, where arms meet: as wide as the thickest upright, as tall
+      // as the thickest level arm.
+      let uprightThick = Math.max(thick(up), thick(down))
+      let levelThick = Math.max(thick(left), thick(right))
+      let middleLeft = uprightThick ? x + ((w - uprightThick) >> 1) : x + (w >> 1)
+      let middleRight = middleLeft + uprightThick
+      let middleTop = levelThick ? y + ((h - levelThick) >> 1) : y + (h >> 1)
+      let middleBottom = middleTop + levelThick
+      let triple = 3 * thin
+      // Double arms: a bar three lines thick, then its middle line taken out.
+      if up == 3
+        fill(midX(3), y, triple, middleBottom - y)
+      if down == 3
+        fill(midX(3), middleTop, triple, y + h - middleTop)
+      if left == 3
+        fill(x, midY(3), middleRight - x, triple)
+      if right == 3
+        fill(middleLeft, midY(3), x + w - middleLeft, triple)
+      if up == 3
+        cut(midX(3) + thin, y, thin, (levelThick == triple ? middleBottom - thin : middleBottom) - y)
+      if down == 3
+        cut(midX(3) + thin, levelThick == triple ? middleTop + thin : middleTop, thin, y + h - (levelThick == triple ? middleTop + thin : middleTop))
+      if left == 3
+        cut(x, midY(3) + thin, (uprightThick == triple ? middleRight - thin : middleRight) - x, thin)
+      if right == 3
+        cut(uprightThick == triple ? middleLeft + thin : middleLeft, midY(3) + thin, x + w - (uprightThick == triple ? middleLeft + thin : middleLeft), thin)
+      // Single and heavy arms. One that meets a double line running straight
+      // through stops at its near side.
+      let levelThrough = left == 3 && right == 3
+      let uprightThrough = up == 3 && down == 3
+      if up && up < 3
+        fill(midX(up), y, thick(up), (levelThrough && !down ? middleTop + thin : middleBottom) - y)
+      if down && down < 3
+        let from = levelThrough && !up ? middleBottom - thin : middleTop
+        fill(midX(down), from, thick(down), y + h - from)
+      if left && left < 3
+        fill(x, midY(left), (uprightThrough && !right ? middleLeft + thin : middleRight) - x, thick(left))
+      if right && right < 3
+        let from = uprightThrough && !left ? middleRight - thin : middleLeft
+        fill(from, midY(right), x + w - from, thick(right))
+
+    // The keyboard. On a Mac, Command is the shortcut key and Option types.
+    let onMac = new RegExp(r"Mac|iP(hone|ad|od)").test(navigator.platform || navigator.userAgent || "")
+    // The final letter of the cursor keys (CSI A, or SS3 A in application mode),
+    // of F1 to F4 (SS3 P), and the number of the keys sent as CSI n ~.
+    let CURSOR_KEYS = {ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", Home: "H", End: "F"}
+    let FUNCTION_KEYS = {F1: "P", F2: "Q", F3: "R", F4: "S"}
+    let TILDE_KEYS = {Insert: 2, Delete: 3, PageUp: 5, PageDown: 6, F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11: 23, F12: 24}
+
+    // Patterns used on every key, sequence or line.
+    let linkScheme = new RegExp(r"^(https?|mailto|ftp):", "i")
+    let controlChars = new RegExp(r"[\x00-\x1f\x7f]", "g")
+    let trailingSpace = new RegExp(r"\s+$")
+    let trailingNewlines = new RegExp(r"\n+$")
+    let letterKey = new RegExp(r"^Key([A-Z])$")
+    let letterOrDigitKey = new RegExp(r"^(?:Key([A-Z])|Digit(\d))$")
+    let lineBreaks = new RegExp(r"\r?\n", "g")
+
+    // ---- One terminal: `read` holds the page's props as fns (output, cols,
+    // rows, scrollback, cursor), `tell` the fns that set the page's cols and rows.
+    return (node, read, tell) =>
+      read = read || {}
+      tell = tell || {}
+      addStyles()
+      node.classList.add("hk-tm")
+      fn make(tag, style)
+        let made = document.createElement(tag)
+        made.style.cssText = style
+        return made
+      // The scroller holds a sizer as tall as scrollback and screen together,
+      // and the canvas sticks to its top: the browser's own scrollbar, wheel
+      // and touch scrolling move through history.
+      let scroller = make("div", "position:relative;width:100%;height:100%;overflow:hidden scroll;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,currentColor 35%,transparent) transparent")
+      let sizer = make("div", "position:relative;min-width:100%")
+      let canvas = make("canvas", "position:sticky;top:0;left:0;display:block")
+      // The hidden field that has the focus and takes the typing.
+      let field = make("textarea", "position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;outline:0;overflow:hidden;white-space:pre;background:var(--bg,Canvas);color:inherit;font:inherit;caret-color:transparent;pointer-events:none;z-index:1")
+      // Where the link under the pointer is shown.
+      let linkTip = make("div", "position:absolute;left:0;bottom:0;max-width:100%;padding:2px 8px;font:12px system-ui;background:var(--card,Canvas);color:var(--fg,CanvasText);border-top:1px solid var(--line,#8884);border-right:1px solid var(--line,#8884);border-top-right-radius:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none;z-index:2;pointer-events:none")
+      // Never shown: its colour is the page's accent, read for the selection.
+      let accentProbe = make("i", "display:none;color:var(--accent,#4c8dff)")
+      for [name, value] in [["aria-label", "Terminal input"], ["autocapitalize", "off"], ["autocorrect", "off"], ["autocomplete", "off"], ["spellcheck", "false"], ["rows", "1"]]
+        field.setAttribute(name, value)
+      scroller.title = ""
+      sizer.append(canvas)
+      scroller.append(sizer)
+      node.append(scroller, field, linkTip, accentProbe)
+      let ctx = canvas.getContext("2d")
+
+      // ---- The screen buffer
+
+      // The grid, its lines, the main screen's lines while the alternate one
+      // is shown, and whether it is.
+      let cols = 80
+      let rows = 24
+      let screen = []
+      let mainScreen = none
+      let onAlt = false
+      // The cursor, whether the next character wraps first (the cursor stands
+      // on the last column, which is written), and the pen: colours,
+      // attributes and link of what is written next.
+      let cursorX = 0
+      let cursorY = 0
+      let wrapNext = false
+      let penFore = 0
+      let penBack = 0
+      let penAttrs = 0
+      let penLink = 0
+      // The scroll region (DECSTBM) and the tab stops.
+      let regionTop = 0
+      let regionBottom = 23
+      let tabStops = new Uint8Array(80)
+      // Scrollback: the lines from `scrollbackStart` on, `scrollbackCount` of
+      // them, at most `scrollbackLimit`. `dropped` counts every line that has
+      // left it, so line `i` of what is kept is absolute line `i + dropped`;
+      // `evicted` counts those dropped since the last frame.
+      let scrollback = []
+      let scrollbackStart = 0
+      let scrollbackCount = 0
+      let scrollbackLimit = 1000
+      let dropped = 0
+      let evicted = 0
+      // Modes: autowrap (DECAWM), origin (DECOM), application cursor keys
+      // (DECCKM), cursor shown (DECTCEM), insert (IRM), new line (LNM),
+      // bracketed paste, reverse video (DECSCNM).
+      let autoWrap = true
+      let originOn = false
+      let appCursorKeys = false
+      let cursorShown = true
+      let insertMode = false
+      let newLineMode = false
+      let bracketedPaste = false
+      let reverseVideo = false
+      // Mouse reporting (0 none, 1 clicks, 2 and drags, 3 and every move), in
+      // SGR form or not; focus reporting; the wheel as arrows on the alternate screen.
+      let mouseMode = 0
+      let sgrMouse = false
+      let reportFocus = false
+      let altScroll = true
+      // The cursor: its shape (0 block, 1 underline, 2 bar), whether it
+      // blinks, and whether the page wants one at all.
+      let cursorShape = 0
+      let cursorBlinks = true
+      let cursorWanted = true
+      // Character sets: G0 and G1 (1: DEC graphics) and which is in use; the
+      // last character written (for REP); whether it was a zero-width joiner;
+      // a high surrogate that ended a write.
+      let g0 = 0
+      let g1 = 0
+      let inUse = 0
+      let lastChar = 0
+      let afterJoiner = false
+      let heldSurrogate = 0
+      // The saved cursor of each screen, and the links cells point into.
+      let saved = [none, none]
+      let links = [""]
+      // The parser: its state, the parameters read so far (`isSub`: the one
+      // after a colon), the one being read, the private prefix (< = > ?),
+      // the intermediate characters, and the text of an OSC.
+      let state = 0
+      let paramCount = 0
+      let param = 0
+      let prefix = 0
+      let intermediates = ""
+      let oscText = ""
+      let params = new Int32Array(32)
+      let isSub = new Uint8Array(33)
+      // What to draw again: rows, everything, and whether sizes must be set again.
+      let dirty = new Uint8Array(24)
+      let redrawAll = 1
+      let layoutStale = 1
+
+      fn newLine(width) = {
+        chars: new Uint32Array(width)
+        fore: new Uint32Array(width)
+        back: penBack ? new Uint32Array(width).fill(penBack) : new Uint32Array(width)
+        attrs: new Uint16Array(width)
+        softWrap: false
+        marks: none
+        linkIds: none
+      }
+      fn wipe(line)
+        line.chars.fill(0)
+        line.fore.fill(0)
+        line.back.fill(penBack)
+        line.attrs.fill(0)
+        line.softWrap = false
+        line.marks = none
+        line.linkIds = none
+        return line
+      // A stop every eight columns.
+      fn defaultTabs()
+        tabStops = new Uint8Array(cols)
+        for i in 8..cols by 8
+          tabStops[i] = 1
+      // A wide character cut in half by what is about to be written at x: both halves go.
+      fn splitWide(line, x)
+        if x > 0 && x < cols && (line.attrs[x] & TAIL)
+          line.chars[x - 1] = 0
+          line.attrs[x - 1] &= ~WIDE
+          line.attrs[x] &= ~TAIL
+          if line.marks
+            line.marks.delete(x - 1)
+      // Empties the cells from `from` up to `to`, in the pen's background.
+      fn erase(line, from, to)
+        if from >= to
+          return
+        splitWide(line, from)
+        splitWide(line, to)
+        line.chars.fill(0, from, to)
+        line.fore.fill(0, from, to)
+        line.back.fill(penBack, from, to)
+        line.attrs.fill(0, from, to)
+        if line.linkIds
+          line.linkIds.fill(0, from, to)
+        if line.marks
+          for x in [...line.marks.keys()]
+            if x >= from && x < to
+              line.marks.delete(x)
+      // Moves the marks at `from` and after by `by` cells; those pushed off
+      // the line, or back over what is before `from`, go.
+      fn shiftMarks(line, from, by)
+        if !line.marks
+          return
+        let moved = new Map()
+        for [x, mark] in line.marks
+          let to = x < from ? x : x + by
+          if to >= 0 && to < cols && (x < from || to >= from)
+            moved.set(to, mark)
+        line.marks = moved.size ? moved : none
+      // A line leaves the top of the screen. Returns one to use again: the
+      // line itself with no scrollback, the oldest when it is full, or none.
+      fn pushScrollback(line)
+        if scrollbackLimit <= 0
+          return line
+        scrollback.push(line)
+        scrollbackCount += 1
+        layoutStale = 1
+        if scrollbackCount <= scrollbackLimit
+          return none
+        let oldest = scrollback[scrollbackStart]
+        scrollback[scrollbackStart] = none
+        scrollbackStart += 1
+        scrollbackCount -= 1
+        dropped += 1
+        evicted += 1
+        // The emptied front of the list is cut off now and then.
+        if scrollbackStart > 1024 && scrollbackStart > scrollback.length >> 1
+          scrollback = scrollback.slice(scrollbackStart)
+          scrollbackStart = 0
+        return oldest
+      fn clearScrollback()
+        dropped += scrollbackCount
+        scrollback = []
+        scrollbackStart = 0
+        scrollbackCount = 0
+        selection = none
+        redrawAll = 1
+        layoutStale = 1
+      // The region moves up `count` lines; on the main screen, what leaves the
+      // top of the screen goes to scrollback.
+      fn scrollUp(count)
+        count = Math.min(count, regionBottom - regionTop + 1)
+        for i in 0..count
+          let line = screen.splice(regionTop, 1)[0]
+          if regionTop == 0 && !onAlt
+            line = pushScrollback(line)
+          screen.splice(regionBottom, 0, line ? wipe(line) : newLine(cols))
+        dirty.fill(1, regionTop, regionBottom + 1)
+      fn scrollDown(count)
+        count = Math.min(count, regionBottom - regionTop + 1)
+        for i in 0..count
+          screen.splice(regionTop, 0, wipe(screen.splice(regionBottom, 1)[0]))
+        dirty.fill(1, regionTop, regionBottom + 1)
+      // Down a line, scrolling at the bottom of the region.
+      fn lineFeed()
+        if cursorY == regionBottom
+          scrollUp(1)
+        else if cursorY < rows - 1
+          cursorY += 1
+      // To the start of the next line, which goes on from this one.
+      fn wrap()
+        cursorX = 0
+        lineFeed()
+        screen[cursorY].softWrap = true
+      // One character, `width` cells wide (1 or 2), at the cursor.
+      fn put(char, width)
+        if wrapNext
+          wrapNext = false
+          if autoWrap
+            wrap()
+        // A wide character with one column left goes to the next line.
+        if width == 2 && cursorX >= cols - 1
+          if cols < 2
+            return
+          if autoWrap
+            wrap()
+          else
+            cursorX = cols - 2
+        let line = screen[cursorY]
+        // Insert mode: what is at the cursor and after moves right first.
+        if insertMode
+          let by = Math.min(width, cols - cursorX)
+          splitWide(line, cursorX)
+          line.chars.copyWithin(cursorX + by, cursorX, cols - by)
+          line.fore.copyWithin(cursorX + by, cursorX, cols - by)
+          line.back.copyWithin(cursorX + by, cursorX, cols - by)
+          line.attrs.copyWithin(cursorX + by, cursorX, cols - by)
+          if line.linkIds
+            line.linkIds.copyWithin(cursorX + by, cursorX, cols - by)
+          shiftMarks(line, cursorX, by)
+          if line.attrs[cols - 1] & WIDE
+            line.chars[cols - 1] = 0
+            line.attrs[cols - 1] &= ~WIDE
+        splitWide(line, cursorX)
+        splitWide(line, cursorX + width)
+        line.chars[cursorX] = char
+        line.fore[cursorX] = penFore
+        line.back[cursorX] = penBack
+        line.attrs[cursorX] = width == 2 ? penAttrs | WIDE : penAttrs
+        if penLink || line.linkIds
+          line.linkIds ||= new Uint16Array(cols)
+          line.linkIds[cursorX] = penLink
+        if line.marks
+          line.marks.delete(cursorX)
+        if width == 2
+          line.chars[cursorX + 1] = 0
+          line.fore[cursorX + 1] = penFore
+          line.back[cursorX + 1] = penBack
+          line.attrs[cursorX + 1] = penAttrs | TAIL
+          if line.linkIds
+            line.linkIds[cursorX + 1] = penLink
+          if line.marks
+            line.marks.delete(cursorX + 1)
+        dirty[cursorY] = 1
+        lastChar = char
+        cursorX += width
+        if cursorX >= cols
+          cursorX = cols - 1
+          wrapNext = autoWrap
+      // A run of plain ASCII, written straight into the line.
+      fn putAscii(text, from, to)
+        while from < to
+          if wrapNext
+            wrapNext = false
+            if autoWrap
+              wrap()
+          let line = screen[cursorY]
+          let count = Math.min(cols - cursorX, to - from)
+          let end = cursorX + count
+          let chars = line.chars
+          splitWide(line, cursorX)
+          splitWide(line, end)
+          for x in cursorX..end
+            chars[x] = text.charCodeAt(from)
+            from += 1
+          line.fore.fill(penFore, cursorX, end)
+          line.back.fill(penBack, cursorX, end)
+          line.attrs.fill(penAttrs, cursorX, end)
+          if penLink || line.linkIds
+            line.linkIds ||= new Uint16Array(cols)
+            line.linkIds.fill(penLink, cursorX, end)
+          if line.marks
+            for x in [...line.marks.keys()]
+              if x >= cursorX && x < end
+                line.marks.delete(x)
+          dirty[cursorY] = 1
+          cursorX = end
+          if cursorX >= cols
+            cursorX = cols - 1
+            if autoWrap
+              wrapNext = true
+            else if from < to
+              // Without autowrap the rest of the run lands on the last column.
+              chars[cursorX] = text.charCodeAt(to - 1)
+              from = to
+        lastChar = text.charCodeAt(to - 1)
+      // A mark or joiner: it goes into the cell of the character before it.
+      // Returns that cell, or -1 when there is none.
+      fn joinToPrevious(char)
+        let x = wrapNext ? cursorX : cursorX - 1
+        let line = screen[cursorY]
+        if x >= 0 && (line.attrs[x] & TAIL)
+          x -= 1
+        if x < 0 || !line.chars[x]
+          return -1
+        let held = (line.marks && line.marks.get(x)) || String.fromCodePoint(line.chars[x])
+        if held.length < 32
+          line.marks ||= new Map()
+          line.marks.set(x, held + String.fromCodePoint(char))
+        dirty[cursorY] = 1
+        return x
+      // Any character that is not plain ASCII.
+      fn putChar(char)
+        let width = cellWidth(char)
+        if width == 0 || afterJoiner
+          // The C1 controls are dropped.
+          if char >= 0x7f && char < 0xa0
+            return
+          let wasAfterJoiner = afterJoiner
+          afterJoiner = char == 0x200d
+          // What follows a joiner joins too; with nothing to join, it is written.
+          if joinToPrevious(char) < 0 && width && wasAfterJoiner
+            put(char, width)
+          return
+        // Two regional indicators are one flag, two cells wide.
+        if char >= 0x1f1e6 && char <= 0x1f1ff
+          let x = wrapNext ? cursorX : cursorX - 1
+          let line = screen[cursorY]
+          if x >= 0 && x + 1 < cols && line.chars[x] >= 0x1f1e6 && line.chars[x] <= 0x1f1ff && !(line.attrs[x] & WIDE) && !(line.marks && line.marks.has(x))
+            joinToPrevious(char)
+            splitWide(line, x + 2)
+            line.attrs[x] |= WIDE
+            line.chars[x + 1] = 0
+            line.fore[x + 1] = line.fore[x]
+            line.back[x + 1] = line.back[x]
+            line.attrs[x + 1] = (line.attrs[x] & ~WIDE) | TAIL
+            if !wrapNext
+              cursorX += 1
+              if cursorX >= cols
+                cursorX = cols - 1
+                wrapNext = autoWrap
+            return
+        put(char, width)
+      // Forward `count` tab stops.
+      fn tabForward(count)
+        while count > 0
+          count -= 1
+          let x = cursorX + 1
+          while x < cols - 1 && !tabStops[x]
+            x += 1
+          cursorX = Math.min(x, cols - 1)
+      // The cursor to a row and column (from 0); in origin mode, rows count
+      // from the top of the region and stay inside it.
+      fn moveCursor(row, col)
+        cursorY = originOn ? Math.min(regionBottom, regionTop + row) : Math.min(rows - 1, row)
+        cursorX = Math.min(cols - 1, col)
+        wrapNext = false
+      // DECSC and DECRC: the cursor, the pen and the character sets, per screen.
+      fn saveCursor()
+        saved[onAlt ? 1 : 0] = {
+          column: cursorX
+          row: cursorY
+          penForeground: penFore
+          penBackground: penBack
+          penAttributes: penAttrs
+          originMode: originOn
+          wrapPending: wrapNext
+          charsetG0: g0
+          charsetG1: g1
+          charsetInUse: inUse
+        }
+      fn restoreCursor()
+        let was = saved[onAlt ? 1 : 0]
+        if was
+          cursorX = Math.min(was.column, cols - 1)
+          cursorY = Math.min(was.row, rows - 1)
+          penFore = was.penForeground
+          penBack = was.penBackground
+          penAttrs = was.penAttributes
+          originOn = was.originMode
+          wrapNext = was.wrapPending
+          g0 = was.charsetG0
+          g1 = was.charsetG1
+          inUse = was.charsetInUse
+        else
+          cursorY = 0
+          cursorX = 0
+          penAttrs = 0
+          penBack = 0
+          penFore = 0
+          originOn = false
+          wrapNext = false
+          inUse = 0
+          g1 = 0
+          g0 = 0
+      fn blankScreen()
+        let lines = []
+        for i in 0..rows
+          lines.push(newLine(cols))
+        return lines
+      // To the alternate screen, which starts empty, in the default background.
+      fn toAltScreen()
+        if onAlt
+          return
+        mainScreen = screen
+        let keptBack = penBack
+        penBack = 0
+        screen = blankScreen()
+        penBack = keptBack
+        onAlt = true
+        regionTop = 0
+        regionBottom = rows - 1
+        selection = none
+        layoutStale = 1
+        redrawAll = 1
+      fn toMainScreen()
+        if !onAlt
+          return
+        screen = mainScreen
+        mainScreen = none
+        onAlt = false
+        regionTop = 0
+        regionBottom = rows - 1
+        selection = none
+        atBottom = true
+        layoutStale = 1
+        redrawAll = 1
+      // Every mode as a terminal starts with it (DECSTR, and part of a full reset).
+      fn resetModes()
+        autoWrap = true
+        reverseVideo = false
+        bracketedPaste = false
+        newLineMode = false
+        insertMode = false
+        appCursorKeys = false
+        originOn = false
+        cursorShown = true
+        mouseMode = 0
+        reportFocus = false
+        sgrMouse = false
+        altScroll = true
+        cursorShape = 0
+        cursorBlinks = true
+        inUse = 0
+        g1 = 0
+        g0 = 0
+        penLink = 0
+        penAttrs = 0
+        penBack = 0
+        penFore = 0
+        regionTop = 0
+        regionBottom = rows - 1
+        saved = [none, none]
+      // A full reset (RIS): modes, both screens, scrollback, the parser.
+      fn reset()
+        resetModes()
+        onAlt = false
+        mainScreen = none
+        screen = blankScreen()
+        clearScrollback()
+        cursorY = 0
+        cursorX = 0
+        wrapNext = false
+        state = GROUND
+        heldSurrogate = 0
+        afterJoiner = false
+        lastChar = 0
+        links = [""]
+        selection = none
+        atBottom = true
+        defaultTabs()
+        layoutStale = 1
+        redrawAll = 1
+
+      // ---- Escape sequences
+
+      // What the terminal says to the page: an `input` event (or `change`,
+      // for a new size), with the text as the element's value.
+      fn emit(value, event)
+        node.value = value
+        node.dispatchEvent(new Event(event || "input", {bubbles: true}))
+      // A C0 control character.
+      fn control(code)
+        match code
+          // BS: back one column.
+          8
+            if cursorX > 0
+              cursorX -= 1
+            wrapNext = false
+          // HT: to the next tab stop.
+          9
+            tabForward(1)
+          // LF, VT, FF: down a line (and to its start, in new line mode).
+          10, 11, 12
+            wrapNext = false
+            lineFeed()
+            if newLineMode
+              cursorX = 0
+          // CR: to the start of the line.
+          13
+            cursorX = 0
+            wrapNext = false
+          // SO and SI: G1, then G0, is the character set in use.
+          14
+            inUse = 1
+          15
+            inUse = 0
+      // ESC and a final character, with any intermediates before it.
+      fn escape(code)
+        let final = String.fromCharCode(code)
+        if intermediates
+          // ESC ( c and ESC ) c: what G0 and G1 are; `0` is DEC graphics.
+          if intermediates == "("
+            g0 = final == "0" ? 1 : 0
+          else if intermediates == ")"
+            g1 = final == "0" ? 1 : 0
+          else if intermediates == "#" && final == "8"
+            // DECALN: the screen full of E, to check alignment.
+            for line in screen
+              wipe(line)
+              line.chars.fill(69)
+            dirty.fill(1)
+            cursorY = 0
+            cursorX = 0
+            wrapNext = false
+          return
+        match final
+          // DECSC and DECRC: save and restore the cursor.
+          "7"
+            saveCursor()
+          "8"
+            restoreCursor()
+          // IND: down a line.
+          "D"
+            wrapNext = false
+            lineFeed()
+          // NEL: to the start of the next line.
+          "E"
+            wrapNext = false
+            lineFeed()
+            cursorX = 0
+          // HTS: a tab stop here.
+          "H"
+            tabStops[cursorX] = 1
+          // RI: up a line, scrolling down at the top of the region.
+          "M"
+            wrapNext = false
+            if cursorY == regionTop
+              scrollDown(1)
+            else if cursorY > 0
+              cursorY -= 1
+          // DECID: what are you? A VT100 with advanced video.
+          "Z"
+            emit(ESC + "[?1;2c")
+          // RIS: full reset.
+          "c"
+            reset()
+      // DECSET and DECRST: a private mode on or off.
+      fn setPrivateMode(mode, on)
+        match mode
+          // DECCKM: the cursor keys send SS3.
+          1
+            appCursorKeys = on
+          // DECSCNM: reverse video.
+          5
+            reverseVideo = on
+            redrawAll = 1
+          // DECOM: origin mode.
+          6
+            originOn = on
+            moveCursor(0, 0)
+          // DECAWM: autowrap.
+          7
+            autoWrap = on
+            if !on
+              wrapNext = false
+          // The cursor blinks.
+          12
+            cursorBlinks = on
+          // DECTCEM: the cursor is shown.
+          25
+            cursorShown = on
+          // The alternate screen.
+          47, 1047
+            if on
+              toAltScreen()
+            else
+              toMainScreen()
+          // Save and restore the cursor.
+          1048
+            if on
+              saveCursor()
+            else
+              restoreCursor()
+          // Both: save the cursor and switch; switch back and restore it.
+          1049
+            if on
+              saveCursor()
+              toAltScreen()
+            else
+              toMainScreen()
+              restoreCursor()
+          // Mouse reporting: clicks (X10 and normal), drags too, every move.
+          9, 1000
+            mouseMode = on ? 1 : 0
+          1002
+            mouseMode = on ? 2 : 0
+          1003
+            mouseMode = on ? 3 : 0
+          // Focus in and out are reported.
+          1004
+            reportFocus = on
+          // Mouse reports in SGR form.
+          1006
+            sgrMouse = on
+          // The wheel sends arrow keys on the alternate screen.
+          1007
+            altScroll = on
+          // Bracketed paste.
+          2004
+            bracketedPaste = on
+      // DECRQM's answer for a private mode: 1 set, 2 reset, 0 not known.
+      fn privateModeState(mode)
+        let on = {
+          1: appCursorKeys
+          5: reverseVideo
+          6: originOn
+          7: autoWrap
+          12: cursorBlinks
+          25: cursorShown
+          47: onAlt
+          1047: onAlt
+          1049: onAlt
+          1000: mouseMode == 1
+          1002: mouseMode == 2
+          1003: mouseMode == 3
+          1004: reportFocus
+          1006: sgrMouse
+          1007: altScroll
+          2004: bracketedPaste
+        }[mode]
+        return on == none ? 0 : on ? 1 : 2
+      // SGR (CSI … m): the pen's colours and attributes.
+      fn selectGraphics()
+        let i = 0
+        while i < paramCount
+          let p = params[i]
+          if p == 0
+            penAttrs = 0
+            penBack = 0
+            penFore = 0
+          else if p == 1
+            penAttrs |= BOLD
+          else if p == 2
+            penAttrs |= DIM
+          else if p == 3
+            penAttrs |= ITALIC
+          else if p == 4
+            // 4 alone is a single underline; 4:n names the kind.
+            let kind = 1
+            if i + 1 < paramCount && isSub[i + 1]
+              i += 1
+              kind = Math.min(5, params[i])
+              while i + 1 < paramCount && isSub[i + 1]
+                i += 1
+            penAttrs = (penAttrs & ~UNDERLINE) | (kind << 3)
+          else if p == 5 || p == 6
+            penAttrs |= BLINK
+          else if p == 7
+            penAttrs |= INVERSE
+          else if p == 8
+            penAttrs |= HIDDEN
+          else if p == 9
+            penAttrs |= STRIKE
+          else if p == 21
+            // A double underline.
+            penAttrs = (penAttrs & ~UNDERLINE) | 16
+          else if p == 22
+            penAttrs &= ~(BOLD | DIM)
+          else if p == 23
+            penAttrs &= ~ITALIC
+          else if p == 24
+            penAttrs &= ~UNDERLINE
+          else if p == 25
+            penAttrs &= ~BLINK
+          else if p == 27
+            penAttrs &= ~INVERSE
+          else if p == 28
+            penAttrs &= ~HIDDEN
+          else if p == 29
+            penAttrs &= ~STRIKE
+          else if p >= 30 && p <= 37
+            penFore = INDEXED | (p - 30)
+          else if p == 39
+            penFore = 0
+          else if p >= 40 && p <= 47
+            penBack = INDEXED | (p - 40)
+          else if p == 49
+            penBack = 0
+          else if p == 53
+            penAttrs |= OVERLINE
+          else if p == 55
+            penAttrs &= ~OVERLINE
+          else if p >= 90 && p <= 97
+            // The bright colours: 8 to 15.
+            penFore = INDEXED | (p - 82)
+          else if p >= 100 && p <= 107
+            penBack = INDEXED | (p - 92)
+          else if p == 38 || p == 48 || p == 58
+            // 38;5;n  38;2;r;g;b  38:5:n  38:2:r:g:b  38:2:space:r:g:b
+            // (58, the underline's colour, is read and not kept.)
+            let colour = -1
+            if i + 1 < paramCount && isSub[i + 1]
+              let subs = []
+              while i + 1 < paramCount && isSub[i + 1]
+                i += 1
+                subs.push(params[i])
+              if subs[0] == 5 && subs.length > 1
+                colour = INDEXED | (subs[1] & 255)
+              else if subs[0] == 2 && subs.length >= 4
+                let red = subs.length >= 5 ? 2 : 1
+                colour = DIRECT | ((subs[red] & 255) << 16) | ((subs[red + 1] & 255) << 8) | (subs[red + 2] & 255)
+            else if params[i + 1] == 5 && i + 2 < paramCount
+              colour = INDEXED | (params[i + 2] & 255)
+              i += 2
+            else if params[i + 1] == 2 && i + 4 < paramCount
+              colour = DIRECT | ((params[i + 2] & 255) << 16) | ((params[i + 3] & 255) << 8) | (params[i + 4] & 255)
+              i += 4
+            else
+              i = paramCount
+            if colour >= 0
+              if p == 38
+                penFore = colour
+              else if p == 48
+                penBack = colour
+          i += 1
+      // CSI: parameters, intermediates and a final character.
+      fn controlSequence(code)
+        let final = String.fromCharCode(code)
+        let count = params[0] || 1
+        // With `?`: the private ones.
+        if prefix == 63
+          if intermediates == "$"
+            // DECRQM: is this private mode set?
+            if final == "p"
+              emit(ESC + "[?" + params[0] + ";" + privateModeState(params[0]) + "$y")
+            return
+          if final == "h" || final == "l"
+            for i in 0..paramCount
+              setPrivateMode(params[i], final == "h")
+          else if final == "n" && params[0] == 6
+            // DECXCPR: where is the cursor?
+            emit(ESC + "[?" + ((originOn ? cursorY - regionTop : cursorY) + 1) + ";" + (cursorX + 1) + "R")
+          else if final == "J" || final == "K"
+            // DECSED and DECSEL erase as ED and EL do.
+            prefix = 0
+          if prefix
+            return
+        else if prefix == 62
+          // With `>`, secondary device attributes: a VT220 lookalike.
+          if final == "c" && !params[0]
+            emit(ESC + "[>0;276;0c")
+          return
+        else if prefix
+          return
+        if intermediates
+          if intermediates == " " && final == "q"
+            // DECSCUSR: the cursor's shape, and whether it blinks.
+            let style = params[0]
+            cursorShape = style < 3 ? 0 : style < 5 ? 1 : 2
+            cursorBlinks = style == 0 || (style & 1) == 1
+          else if intermediates == "!" && final == "p"
+            // DECSTR: soft reset.
+            resetModes()
+            cursorY = 0
+            cursorX = 0
+            wrapNext = false
+          else if intermediates == "$" && final == "p"
+            // DECRQM for the ANSI modes: insert (4) and new line (20).
+            emit(ESC + "[" + params[0] + ";" + (params[0] == 4 ? (insertMode ? 1 : 2) : params[0] == 20 ? (newLineMode ? 1 : 2) : 0) + "$y")
+          return
+        let line = screen[cursorY]
+        match final
+          // ICH: blank cells at the cursor; what was there moves right.
+          "@"
+            let by = Math.min(count, cols - cursorX)
+            splitWide(line, cursorX)
+            for cells in [line.chars, line.fore, line.back, line.attrs, line.linkIds]
+              if cells
+                cells.copyWithin(cursorX + by, cursorX, cols - by)
+            shiftMarks(line, cursorX, by)
+            erase(line, cursorX, cursorX + by)
+            if line.attrs[cols - 1] & WIDE
+              line.chars[cols - 1] = 0
+              line.attrs[cols - 1] &= ~WIDE
+            dirty[cursorY] = 1
+            wrapNext = false
+          // CUU: up, stopping at the top of the region when inside it.
+          "A"
+            cursorY = Math.max(cursorY >= regionTop ? regionTop : 0, cursorY - count)
+            wrapNext = false
+          // CUD and VPR: down.
+          "B", "e"
+            cursorY = Math.min(cursorY <= regionBottom ? regionBottom : rows - 1, cursorY + count)
+            wrapNext = false
+          // CUF and HPR: right.
+          "C", "a"
+            cursorX = Math.min(cols - 1, cursorX + count)
+            wrapNext = false
+          // CUB: left.
+          "D"
+            cursorX = Math.max(0, cursorX - count)
+            wrapNext = false
+          // CNL: to the start of a line below.
+          "E"
+            cursorY = Math.min(cursorY <= regionBottom ? regionBottom : rows - 1, cursorY + count)
+            cursorX = 0
+            wrapNext = false
+          // CPL: to the start of a line above.
+          "F"
+            cursorY = Math.max(cursorY >= regionTop ? regionTop : 0, cursorY - count)
+            cursorX = 0
+            wrapNext = false
+          // CHA and HPA: to a column.
+          "G", "`"
+            cursorX = Math.min(cols - 1, count - 1)
+            wrapNext = false
+          // CUP and HVP: to a row and column.
+          "H", "f"
+            moveCursor(count - 1, (params[1] || 1) - 1)
+          // CHT: forward tab stops.
+          "I"
+            tabForward(count)
+          // ED: erase below, above, everything, or the scrollback.
+          "J"
+            if params[0] == 0
+              erase(line, cursorX, cols)
+              for r in cursorY + 1..rows
+                wipe(screen[r])
+              dirty.fill(1, cursorY)
+            else if params[0] == 1
+              erase(line, 0, cursorX + 1)
+              for r in 0..cursorY
+                wipe(screen[r])
+              dirty.fill(1, 0, cursorY + 1)
+            else if params[0] == 2
+              for each in screen
+                wipe(each)
+              dirty.fill(1)
+            else if params[0] == 3 && !onAlt
+              clearScrollback()
+            wrapNext = false
+          // EL: erase to the end of the line, to its start, or all of it. A
+          // line emptied to its end no longer runs into the next.
+          "K"
+            if params[0] == 0
+              erase(line, cursorX, cols)
+              if cursorY + 1 < rows
+                screen[cursorY + 1].softWrap = false
+            else if params[0] == 1
+              erase(line, 0, cursorX + 1)
+            else if params[0] == 2
+              erase(line, 0, cols)
+              if cursorY + 1 < rows
+                screen[cursorY + 1].softWrap = false
+            dirty[cursorY] = 1
+            wrapNext = false
+          // IL: blank lines at the cursor; the rest of the region moves down.
+          "L"
+            if cursorY >= regionTop && cursorY <= regionBottom
+              let lines = Math.min(count, regionBottom - cursorY + 1)
+              for i in 0..lines
+                screen.splice(cursorY, 0, wipe(screen.splice(regionBottom, 1)[0]))
+              dirty.fill(1, cursorY, regionBottom + 1)
+              cursorX = 0
+              wrapNext = false
+          // DL: lines at the cursor go; the rest of the region moves up.
+          "M"
+            if cursorY >= regionTop && cursorY <= regionBottom
+              let lines = Math.min(count, regionBottom - cursorY + 1)
+              for i in 0..lines
+                screen.splice(regionBottom, 0, wipe(screen.splice(cursorY, 1)[0]))
+              dirty.fill(1, cursorY, regionBottom + 1)
+              cursorX = 0
+              wrapNext = false
+          // DCH: cells at the cursor go; the rest of the line moves left.
+          "P"
+            let by = Math.min(count, cols - cursorX)
+            splitWide(line, cursorX)
+            splitWide(line, cursorX + by)
+            for cells in [line.chars, line.fore, line.back, line.attrs, line.linkIds]
+              if cells
+                cells.copyWithin(cursorX, cursorX + by, cols)
+            shiftMarks(line, cursorX + by, -by)
+            erase(line, cols - by, cols)
+            dirty[cursorY] = 1
+            wrapNext = false
+          // SU and SD: scroll the region.
+          "S"
+            scrollUp(count)
+          "T"
+            scrollDown(count)
+          // ECH: erase cells from the cursor on.
+          "X"
+            erase(line, cursorX, Math.min(cols, cursorX + count))
+            dirty[cursorY] = 1
+            wrapNext = false
+          // CBT: back tab stops.
+          "Z"
+            for i in 0..count
+              let x = cursorX - 1
+              while x > 0 && !tabStops[x]
+                x -= 1
+              cursorX = Math.max(0, x)
+            wrapNext = false
+          // REP: the last character again.
+          "b"
+            if lastChar
+              let width = cellWidth(lastChar)
+              let i = 0
+              while i < count && i < cols * rows
+                put(lastChar, width || 1)
+                i += 1
+          // DA: what are you?
+          "c"
+            if !params[0]
+              emit(ESC + "[?1;2c")
+          // VPA: to a row.
+          "d"
+            cursorY = originOn ? Math.min(regionBottom, regionTop + count - 1) : Math.min(rows - 1, count - 1)
+            wrapNext = false
+          // TBC: clear the tab stop here, or all of them.
+          "g"
+            if params[0] == 0
+              tabStops[cursorX] = 0
+            else if params[0] == 3
+              tabStops.fill(0)
+          // SM and RM: insert mode (4) and new line mode (20).
+          "h", "l"
+            for i in 0..paramCount
+              if params[i] == 4
+                insertMode = final == "h"
+              else if params[i] == 20
+                newLineMode = final == "h"
+          "m"
+            selectGraphics()
+          // DSR: are you well (5), and where is the cursor (6)?
+          "n"
+            if params[0] == 5
+              emit(ESC + "[0n")
+            else if params[0] == 6
+              emit(ESC + "[" + ((originOn ? cursorY - regionTop : cursorY) + 1) + ";" + (cursorX + 1) + "R")
+          // DECSTBM: the scroll region; the cursor goes home.
+          "r"
+            let first = (params[0] || 1) - 1
+            let last = Math.min(rows, params[1] || rows) - 1
+            if first < last
+              regionTop = first
+              regionBottom = last
+              moveCursor(0, 0)
+          // SCOSC and SCORC: save and restore the cursor.
+          "s"
+            saveCursor()
+          // Window reports: 18 asks for the size in cells.
+          "t"
+            if params[0] == 18
+              emit(ESC + "[8;" + rows + ";" + cols + "t")
+          "u"
+            restoreCursor()
+      // A link a click may open: a web, mail or ftp address that parses.
+      fn safeLink(url)
+        if url.length > 2048 || !linkScheme.test(url)
+          return false
+        try
+          new URL(url)
+          return true
+        catch
+          return false
+      // OSC: 0 and 2 set the title, 8 starts a link (or, with no address, ends it).
+      fn operatingCommand()
+        let semicolon = oscText.indexOf(";")
+        let command = semicolon < 0 ? oscText : oscText.slice(0, semicolon)
+        let text = semicolon < 0 ? "" : oscText.slice(semicolon + 1)
+        if command == "0" || command == "2"
+          node.title = text.replace(controlChars, "").slice(0, 256)
+        else if command == "8"
+          // OSC 8 ; params ; address
+          let url = text.slice(text.indexOf(";") + 1)
+          if !url || !safeLink(url)
+            penLink = 0
+          else if links[links.length - 1] == url
+            penLink = links.length - 1
+          else if links.length < 65535
+            links.push(url)
+            penLink = links.length - 1
+          else
+            penLink = 0
+        oscText = ""
+
+      // ---- The parser: a piece of output, a character at a time
+
+      fn parse(text)
+        // A surrogate pair cut in two by the end of the last piece.
+        if heldSurrogate
+          text = String.fromCharCode(heldSurrogate) + text
+          heldSurrogate = 0
+        let length = text.length
+        let i = 0
+        while i < length
+          let code = text.charCodeAt(i)
+          if state == GROUND
+            if code >= 0x20 && code < 0x7f
+              // Printable ASCII: all of the run at once, unless something
+              // (insert mode, a joiner before it, DEC graphics) needs each
+              // character looked at.
+              let end = i + 1
+              while end < length
+                let next = text.charCodeAt(end)
+                if next < 0x20 || next >= 0x7f
+                  break
+                end += 1
+              if insertMode || afterJoiner || (inUse ? g1 : g0)
+                let graphics = inUse ? g1 : g0
+                while i < end
+                  code = text.charCodeAt(i)
+                  putChar(graphics && code >= 0x60 ? DEC_GRAPHICS.charCodeAt(code - 0x60) : code)
+                  i += 1
+              else
+                putAscii(text, i, end)
+              i = end
+            else if code < 0x20
+              i += 1
+              if code == 27
+                state = ESCAPE
+                intermediates = ""
+              else
+                control(code)
+            else if code == 0x7f
+              // DEL is ignored.
+              i += 1
+            else
+              i += 1
+              // A high surrogate and the low one after it are one character.
+              if code >= 0xd800 && code < 0xdc00
+                if i >= length
+                  heldSurrogate = code
+                  break
+                let low = text.charCodeAt(i)
+                if low >= 0xdc00 && low < 0xe000
+                  code = ((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000
+                  i += 1
+              putChar(code)
+          else if state == ESCAPE
+            i += 1
+            if code == 0x5b
+              // ESC [ starts a control sequence.
+              state = CSI
+              paramCount = 0
+              param = 0
+              prefix = 0
+              intermediates = ""
+              isSub[0] = 0
+            else if code == 0x5d
+              // ESC ] starts an operating system command.
+              state = OSC
+              oscText = ""
+            else if code == 0x50 || code == 0x58 || code == 0x5e || code == 0x5f
+              // ESC P, X, ^ and _ start strings that are dropped.
+              state = STRING
+            else if code >= 0x20 && code < 0x30
+              intermediates += text[i - 1]
+            else if code == 0x18 || code == 0x1a
+              // CAN and SUB end any sequence.
+              state = GROUND
+            else if code == 27
+              intermediates = ""
+            else if code < 0x20
+              control(code)
+            else
+              state = GROUND
+              escape(code)
+          else if state == CSI
+            i += 1
+            if code >= 0x30 && code <= 0x39
+              // A digit of a parameter.
+              param = param * 10 + code - 48
+              if param > 65535
+                param = 65535
+            else if code == 0x3b || code == 0x3a
+              // `;` ends a parameter; `:` ends one that has sub-parameters after it.
+              if paramCount < 32
+                params[paramCount] = param
+                paramCount += 1
+                isSub[paramCount] = code == 0x3a ? 1 : 0
+              param = 0
+            else if code >= 0x40 && code < 0x7f
+              // The final character.
+              if paramCount < 32
+                params[paramCount] = param
+                paramCount += 1
+              params.fill(0, paramCount)
+              state = GROUND
+              controlSequence(code)
+            else if code >= 0x3c && code <= 0x3f
+              prefix = code
+            else if code >= 0x20 && code < 0x30
+              intermediates += text[i - 1]
+            else if code == 27
+              state = ESCAPE
+              intermediates = ""
+            else if code == 0x18 || code == 0x1a
+              state = GROUND
+            else if code < 0x20
+              control(code)
+          else if state == OSC
+            // Up to BEL, ESC, CAN, SUB or ST; no more than 4096 characters are kept.
+            let end = i
+            while end < length
+              let next = text.charCodeAt(end)
+              if next == 7 || next == 27 || next == 0x18 || next == 0x1a || next == 0x9c
+                break
+              end += 1
+            if oscText.length < 4096
+              oscText += text.slice(i, Math.min(end, i + 4096))
+            i = end
+            if i < length
+              code = text.charCodeAt(i)
+              i += 1
+              if code == 27
+                state = OSC_ESC
+              else
+                state = GROUND
+                if code == 7 || code == 0x9c
+                  operatingCommand()
+          else if state == STRING
+            while i < length
+              code = text.charCodeAt(i)
+              if code == 27 || code == 0x18 || code == 0x1a || code == 0x9c
+                break
+              i += 1
+            if i < length
+              i += 1
+              state = code == 27 ? STRING_ESC : GROUND
+          else
+            // ESC inside a string: a backslash ends it, anything else starts a new sequence.
+            if state == OSC_ESC
+              operatingCommand()
+            if code == 0x5c
+              i += 1
+              state = GROUND
+            else
+              state = ESCAPE
+              intermediates = ""
+
+      // ---- Resizing
+
+      // How many cells of a line are in use.
+      fn usedCells(line)
+        let x = line.chars.length
+        while x > 0 && !line.chars[x - 1] && !line.back[x - 1] && !(line.attrs[x - 1] & TAIL)
+          x -= 1
+        return x
+      fn resize(newCols, newRows)
+        if newCols == cols && newRows == rows
+          return
+        selection = none
+        let main = onAlt ? mainScreen : screen
+        let savedMain = saved[0]
+        // The main screen's cursor.
+        let mainX = onAlt ? (savedMain ? savedMain.column : 0) : cursorX
+        let mainY = onAlt ? (savedMain ? savedMain.row : rows - 1) : cursorY
+        // Scrollback and the main screen as one list, down to the cursor's
+        // line or the last line with anything on it.
+        let all = []
+        for i in 0..scrollbackCount
+          all.push(scrollback[scrollbackStart + i])
+        let lastUsed = mainY
+        for r in rows - 1..mainY by -1
+          if usedCells(main[r])
+            lastUsed = r
+            break
+        for r in 0..=lastUsed
+          all.push(main[r])
+        // Where the cursor is in that list.
+        let cursorLine = scrollbackCount + mainY
+        let cursorCol = mainX
+        let out = all
+        let keptBack = penBack
+        penBack = 0
+        if newCols != cols
+          // Lines that were wrapped are laid out again at the new width.
+          out = []
+          let i = 0
+          let newCursorLine = -1
+          let newCursorCol = 0
+          while i < all.length
+            // Lines i to j are one line of text.
+            let j = i
+            while j + 1 < all.length && all[j + 1].softWrap
+              j += 1
+            let length = (j - i) * cols + usedCells(all[j])
+            // The cursor's cell in it, kept even when past the text.
+            let cursorAt = -1
+            if cursorLine >= i && cursorLine <= j
+              cursorAt = (cursorLine - i) * cols + cursorCol
+              if length < cursorAt + 1
+                length = cursorAt + 1
+            let into = newLine(newCols)
+            let x = 0
+            out.push(into)
+            for p in 0..length
+              let source = i + (p / cols | 0)
+              let from = all[source]
+              let fromX = p % cols
+              let attrs = from.attrs[fromX]
+              if attrs & TAIL
+                if p == cursorAt
+                  newCursorLine = out.length - 1
+                  newCursorCol = Math.max(0, x - 1)
+                continue
+              // The cell left empty where a wide character did not fit.
+              if !from.chars[fromX] && fromX == cols - 1 && source < j && (all[source + 1].attrs[0] & WIDE) && p != cursorAt
+                continue
+              let width = attrs & WIDE ? 2 : 1
+              if width == 2 && newCols < 2
+                continue
+              if x + width > newCols
+                into = newLine(newCols)
+                into.softWrap = true
+                out.push(into)
+                x = 0
+              if p == cursorAt
+                newCursorLine = out.length - 1
+                newCursorCol = x
+              into.chars[x] = from.chars[fromX]
+              into.fore[x] = from.fore[fromX]
+              into.back[x] = from.back[fromX]
+              into.attrs[x] = attrs
+              if from.linkIds && from.linkIds[fromX]
+                into.linkIds ||= new Uint16Array(newCols)
+                into.linkIds[x] = from.linkIds[fromX]
+              if from.marks && from.marks.has(fromX)
+                into.marks ||= new Map()
+                into.marks.set(x, from.marks.get(fromX))
+              if width == 2
+                into.fore[x + 1] = from.fore[fromX]
+                into.back[x + 1] = from.back[fromX]
+                into.attrs[x + 1] = (attrs & ~WIDE) | TAIL
+                if into.linkIds
+                  into.linkIds[x + 1] = into.linkIds[x]
+              x += width
+            i = j + 1
+          cursorLine = newCursorLine < 0 ? out.length - 1 : newCursorLine
+          cursorCol = newCursorCol
+        // The last `newRows` lines are the screen, the rest scrollback.
+        let screenStart = Math.max(0, out.length - newRows)
+        let newScrollback = scrollbackLimit > 0 ? out.slice(0, screenStart) : []
+        if newScrollback.length > scrollbackLimit
+          newScrollback = newScrollback.slice(newScrollback.length - scrollbackLimit)
+        let newMain = out.slice(screenStart)
+        while newMain.length < newRows
+          newMain.push(newLine(newCols))
+        dropped += scrollbackCount
+        scrollback = newScrollback
+        scrollbackStart = 0
+        scrollbackCount = newScrollback.length
+        mainY = Math.max(0, cursorLine - screenStart)
+        mainX = Math.min(cursorCol, newCols - 1)
+        if onAlt
+          mainScreen = newMain
+          if savedMain
+            savedMain.column = mainX
+            savedMain.row = mainY
+          // The alternate screen is cut or padded, not laid out again.
+          screen = screen.map(line =>
+            if newCols == cols
+              return line
+            let copy = newLine(newCols)
+            let kept = Math.min(newCols, cols)
+            copy.chars.set(line.chars.subarray(0, kept))
+            copy.fore.set(line.fore.subarray(0, kept))
+            copy.back.set(line.back.subarray(0, kept))
+            copy.attrs.set(line.attrs.subarray(0, kept))
+            if copy.attrs[kept - 1] & WIDE
+              copy.chars[kept - 1] = 0
+              copy.attrs[kept - 1] &= ~WIDE
+            if line.marks
+              copy.marks = new Map()
+              for [x, mark] in line.marks
+                if x < kept
+                  copy.marks.set(x, mark)
+            if line.linkIds
+              copy.linkIds = new Uint16Array(newCols)
+              copy.linkIds.set(line.linkIds.subarray(0, kept))
+            return copy
+          )
+          // Rows go from under the cursor first, then from the top.
+          while screen.length > newRows
+            if cursorY < screen.length - 1
+              screen.pop()
+            else
+              screen.shift()
+              cursorY -= 1
+          while screen.length < newRows
+            screen.push(newLine(newCols))
+          cursorX = Math.min(cursorX, newCols - 1)
+          cursorY = Math.max(0, Math.min(cursorY, newRows - 1))
+        else
+          screen = newMain
+          cursorX = mainX
+          cursorY = mainY
+        penBack = keptBack
+        cols = newCols
+        rows = newRows
+        wrapNext = false
+        regionTop = 0
+        regionBottom = newRows - 1
+        for was in saved
+          if was
+            was.column = Math.min(was.column, newCols - 1)
+            was.row = Math.min(was.row, newRows - 1)
+        defaultTabs()
+        dirty = new Uint8Array(newRows)
+        rowFore = new Uint32Array(newCols)
+        rowBack = new Uint32Array(newCols)
+        layoutStale = 1
+        redrawAll = 1
+
+      // ---- The look: theme, font and size
+
+      // Device pixels to a CSS pixel; a cell's size and the baseline in it,
+      // in device pixels; the font's size and family; how far the font moves
+      // on for a character; whether runs of text can be drawn in one call
+      // (the font's advance is the cell's, or letter spacing can make it so);
+      // the thickness of a thin line.
+      let pixelRatio = 1
+      let cellW = 8
+      let cellH = 16
+      let baseline = 12
+      let fontPx = 13
+      let fontFamily = "monospace"
+      let advance = 8
+      let runsFit = true
+      let canSpace = false
+      let thin = 1
+      // The theme: the palette in use, the foreground, background and
+      // selection colours, and what they were worked out from.
+      let palette = DARK_PALETTE
+      let foreColour = "#ddd"
+      let backColour = "#111"
+      let selectionColour = "#3355aa"
+      let themeKey = ""
+      // What the canvas was last told, so it is told only what changes.
+      let fontNow = ""
+      let spacingNow = ""
+      // The colours of the row being drawn, as shown.
+      let rowFore = new Uint32Array(80)
+      let rowBack = new Uint32Array(80)
+      // The view's height; the furthest it scrolls; the scroll offset last
+      // drawn, in device pixels; the scroller's place in the element; whether
+      // the height comes from the rows (-1: not known yet); whether the first
+      // fit is done; the size last told to the page, and the cols and rows
+      // last written to it.
+      let viewHeight = 0
+      let maxScroll = 0
+      let drawnOffset = -1
+      let padLeft = 0
+      let padTop = 0
+      let autoHeight = -1
+      let ready = 0
+      let saidSize = ""
+      let wroteCols = -1
+      let wroteRows = -1
+      // Whether the view follows the bottom; whether the field has the focus;
+      // the blink's phase; whether anything shown blinks; whether an input
+      // method is composing.
+      let atBottom = true
+      let focused = false
+      let blinkOn = true
+      let anyBlink = false
+      let composing = false
+      // The selection, and the link under the pointer.
+      let selection = none
+      let hoverLink = 0
+
+      // The colours, from the page: the element's own colour, the first
+      // background behind it that is not clear, and the accent.
+      fn readTheme()
+        if !node.isConnected
+          return
+        let fore = colourOf(getComputedStyle(node).color)
+        let accent = colourOf(getComputedStyle(accentProbe).color)
+        let back = none
+        let from = node
+        while from
+          let colour = colourOf(getComputedStyle(from).backgroundColor)
+          if colour[3] > 127
+            back = colour
+            break
+          from = from.parentElement
+        if !back
+          back = luminance(fore) > 0.5 ? [0, 0, 0] : [255, 255, 255]
+        let key = fore.join() + back.join() + accent.join()
+        if key == themeKey
+          return
+        themeKey = key
+        palette = luminance(back) < 0.45 ? DARK_PALETTE : LIGHT_PALETTE
+        fn rgb(c) = "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")"
+        foreColour = rgb(fore)
+        backColour = rgb(back)
+        selectionColour = rgb([0, 1, 2].map(i => Math.round(accent[i] * 0.45 + back[i] * 0.55)))
+        redrawAll = 1
+      // The font and the cell, from the element's style.
+      fn measure()
+        let style = getComputedStyle(node)
+        pixelRatio = window.devicePixelRatio || 1
+        let fontSize = parseFloat(style.fontSize) || 13
+        fontFamily = style.fontFamily
+        fontPx = fontSize * pixelRatio
+        ctx.font = fontPx + "px " + fontFamily
+        canSpace = "letterSpacing" in ctx
+        if canSpace
+          ctx.letterSpacing = "0px"
+        let metrics = ctx.measureText("MMMMMMMMMMMMMMMM")
+        advance = metrics.width / 16
+        cellW = Math.max(1, Math.round(advance))
+        let lineHeight = parseFloat(style.lineHeight)
+        cellH = Math.max(1, Math.round((lineHeight > 0 ? lineHeight : fontSize * 1.2) * pixelRatio))
+        let ascent = metrics.fontBoundingBoxAscent || fontPx * 0.8
+        let descent = metrics.fontBoundingBoxDescent || fontPx * 0.2
+        baseline = Math.round((cellH - ascent - descent) / 2 + ascent)
+        thin = Math.max(1, Math.round(fontPx / 14))
+        runsFit = canSpace || Math.abs(cellW - advance) < 0.02
+        spacingNow = ""
+        fontNow = ""
+        padLeft = scroller.offsetLeft
+        padTop = scroller.offsetTop
+      // The page's `cols` / `rows` fix the grid, unless the value is one this
+      // element wrote back itself (a fitted size the page is only told).
+      fn fixedCols()
+        let wanted = read.cols ? read.cols() | 0 : 0
+        return wanted > 0 && wanted != wroteCols ? Math.min(wanted, 1000) : 0
+      fn fixedRows()
+        let wanted = read.rows ? read.rows() | 0 : 0
+        return wanted > 0 && wanted != wroteRows ? Math.min(wanted, 500) : 0
+      // The grid that fits the element (or the one the page fixed), and the
+      // page told of it.
+      fn fit()
+        if !node.isConnected
+          return
+        measure()
+        readTheme()
+        let cssW = cellW / pixelRatio
+        let cssH = cellH / pixelRatio
+        let fixedC = fixedCols()
+        let fixedR = fixedRows()
+        node.classList.toggle("hk-tm-w", !!fixedC)
+        scroller.style.overflowX = fixedC ? "auto" : "hidden"
+        sizer.style.width = fixedC ? cols * cssW + "px" : ""
+        // No height from the page: the element takes the height of its rows.
+        if autoHeight < 0
+          sizer.style.display = "none"
+          scroller.style.height = "100%"
+          autoHeight = scroller.clientHeight < cssH * 1.5 ? 1 : 0
+          sizer.style.display = ""
+        let newRows = fixedR || (autoHeight ? 24 : Math.max(1, Math.floor((scroller.clientHeight + 0.01) / cssH)))
+        if autoHeight
+          scroller.style.height = newRows * cssH + "px"
+        let newCols = fixedC
+        if !newCols
+          let width = scroller.clientWidth
+          newCols = width > 0 ? Math.max(2, Math.floor((width + 0.01) / cssW)) : cols
+        resize(newCols, newRows)
+        sizer.style.width = fixedC ? cols * cssW + "px" : ""
+        viewHeight = scroller.clientHeight
+        redrawAll = 1
+        layoutStale = 1
+        if !fixedC || !fixedR
+          let size = cols + "x" + rows
+          if size != saidSize
+            saidSize = size
+            if !fixedC && tell.cols
+              wroteCols = cols
+              tell.cols(cols)
+            if !fixedR && tell.rows
+              wroteRows = rows
+              tell.rows(rows)
+            emit(size, "change")
+      // The sizer's height and the canvas's size.
+      fn layout()
+        let cssH = cellH / pixelRatio
+        let history = onAlt ? 0 : scrollbackCount
+        let scrollHeight = history * cssH + Math.max(viewHeight, rows * cssH)
+        sizer.style.height = scrollHeight + "px"
+        maxScroll = Math.max(0, scrollHeight - viewHeight)
+        let width = Math.max(1, cols * cellW)
+        let height = Math.max(1, Math.min(16384, Math.floor(viewHeight * pixelRatio) || rows * cellH))
+        if canvas.width != width || canvas.height != height
+          canvas.width = width
+          canvas.height = height
+          canvas.style.width = width / pixelRatio + "px"
+          canvas.style.height = height / pixelRatio + "px"
+          redrawAll = 1
+          spacingNow = ""
+          fontNow = ""
+
+      // ---- Drawing
+
+      // A cell's colour as CSS.
+      fn cssColour(colour)
+        let kind = colour >>> 24
+        return (
+          kind == 1 ? palette[colour & 255]
+          : kind == 2 ? "#" + ((colour & 0xffffff) | 0x1000000).toString(16).slice(1)
+          : colour == DEFAULT_BG ? backColour
+          : colour == SELECTION ? selectionColour
+          : foreColour
+        )
+      // Line `i` of scrollback and screen together.
+      fn lineAt(i)
+        let history = onAlt ? 0 : scrollbackCount
+        return i < history ? scrollback[scrollbackStart + i] : screen[i - history]
+      fn setFont(attrs)
+        let font = (attrs & ITALIC ? "italic " : "") + (attrs & BOLD ? "bold " : "") + fontPx + "px " + fontFamily
+        if font != fontNow
+          ctx.font = font
+          fontNow = font
+      fn setSpacing(spacing)
+        if canSpace && spacing != spacingNow
+          ctx.letterSpacing = spacing
+          spacingNow = spacing
+      // One row: line `index` (of scrollback and screen together) at `y` on the canvas.
+      fn drawRow(index, y)
+        let width = canvas.width
+        let history = onAlt ? 0 : scrollbackCount
+        let line = lineAt(index)
+        // What is set between save and restore is undone by restore: start each row knowing nothing.
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(0, y, width, cellH)
+        ctx.clip()
+        spacingNow = ""
+        fontNow = ""
+        ctx.clearRect(0, y, width, cellH)
+        if !line
+          ctx.restore()
+          return
+        let chars = line.chars
+        let fores = line.fore
+        let backs = line.back
+        let attrsOf = line.attrs
+        let marks = line.marks
+        let linkIds = line.linkIds
+        let row = index - history
+        let hasCursor = row == cursorY && cursorShown
+        let blockCursor = hasCursor && focused && cursorShape == 0 && blinkOn
+        // The selected cells of this row: from `selFrom` up to `selTo`.
+        let selFrom = -1
+        let selTo = -1
+        if selection
+          let absolute = index + dropped
+          if absolute >= selection.startLine && absolute <= selection.endLine
+            selFrom = absolute == selection.startLine ? selection.startCol : 0
+            selTo = absolute == selection.endLine ? selection.endCol : cols
+        // The colours each cell is shown in, and the last cell with text.
+        let lastText = -1
+        for x in 0..cols
+          let attrs = attrsOf[x]
+          let fore = fores[x]
+          let back = backs[x]
+          if attrs & INVERSE
+            let swap = fore
+            fore = back || DEFAULT_BG
+            back = swap || DEFAULT_FG
+          if reverseVideo
+            fore = fore == 0 ? DEFAULT_BG : fore == DEFAULT_BG ? DEFAULT_FG : fore
+            back = back == 0 ? DEFAULT_FG : back == DEFAULT_BG ? 0 : back
+          if x >= selFrom && x < selTo
+            back = SELECTION
+            if fore == DEFAULT_BG
+              fore = DEFAULT_FG
+          if blockCursor && (x == cursorX || (x == cursorX + 1 && (attrsOf[cursorX] & WIDE)))
+            back = DEFAULT_FG
+            fore = DEFAULT_BG
+          rowFore[x] = fore
+          rowBack[x] = back
+          if (chars[x] && chars[x] != 32) || marks && marks.has(x)
+            lastText = x
+        // Backgrounds: a rectangle for each run of one colour.
+        let x = 0
+        while x < cols
+          let back = rowBack[x]
+          let end = x + 1
+          while end < cols && rowBack[end] == back
+            end += 1
+          if back
+            ctx.fillStyle = cssColour(back)
+            ctx.fillRect(x * cellW, y, (end - x) * cellW, cellH)
+          x = end
+        // Text: runs of Latin letters in one call, anything else a cell at a
+        // time at its own place, so a glyph from another font moves nothing.
+        let run = ""
+        let runX = 0
+        let runKey = -1
+        let runAttrs = 0
+        let runFore = 0
+        fn setStyle(fore, attrs)
+          setFont(attrs)
+          ctx.fillStyle = fore ? cssColour(fore) : foreColour
+          ctx.globalAlpha = attrs & DIM ? 0.55 : 1
+        fn drawRun()
+          if !run
+            return
+          setStyle(runFore, runAttrs)
+          setSpacing(cellW - advance + "px")
+          if ctx.textAlign != "left"
+            ctx.textAlign = "left"
+          ctx.fillText(run, runX * cellW, y + baseline)
+          run = ""
+        for x in 0..=lastText
+          let attrs = attrsOf[x]
+          let char = chars[x]
+          if attrs & TAIL
+            continue
+          if attrs & BLINK
+            anyBlink = true
+          // Nothing to draw here: a space in a run that is open.
+          if !char || char == 32 || (attrs & HIDDEN) || ((attrs & BLINK) && !blinkOn)
+            if run
+              run += " "
+            continue
+          if runsFit && char < 0x250 && !(marks && marks.has(x))
+            // A run is of one colour and one of bold, dim, italic.
+            let key = rowFore[x] * 8 + (attrs & 7)
+            if key != runKey || !run
+              drawRun()
+              runX = x
+              runKey = key
+              runAttrs = attrs
+              runFore = rowFore[x]
+            run += String.fromCharCode(char)
+            continue
+          drawRun()
+          setStyle(rowFore[x], attrs)
+          let left = x * cellW
+          // Box drawing, blocks, braille and powerline are drawn, not typeset.
+          if (char >= 0x2500 && char <= 0x259f) || (char >= 0x2800 && char <= 0x28ff) || (char >= 0xe0b0 && char <= 0xe0b3)
+            let back = rowBack[x]
+            drawBox(ctx, char, left, y, cellW, cellH, thin, (cutX, cutY, cutW, cutH) =>
+              if cutW <= 0 || cutH <= 0
+                return
+              if back
+                let keptFill = ctx.fillStyle
+                ctx.fillStyle = cssColour(back)
+                ctx.fillRect(cutX, cutY, cutW, cutH)
+                ctx.fillStyle = keptFill
+              else
+                ctx.clearRect(cutX, cutY, cutW, cutH)
+            )
+            continue
+          let cells = attrs & WIDE ? 2 : 1
+          setSpacing("0px")
+          if ctx.textAlign != "center"
+            ctx.textAlign = "center"
+          ctx.fillText(marks && marks.get(x) || String.fromCodePoint(char), left + cells * cellW / 2, y + baseline, cells * cellW)
+        drawRun()
+        ctx.globalAlpha = 1
+        // Lines under, through and over.
+        let underlineY = y + Math.min(cellH - thin, baseline + Math.max(1, Math.round(fontPx * 0.1)))
+        for x in 0..cols
+          let attrs = attrsOf[x]
+          let link = linkIds ? linkIds[x] : 0
+          let underline = (attrs & UNDERLINE) >> 3
+          if !(underline || link || (attrs & (STRIKE | OVERLINE)))
+            continue
+          if attrs & HIDDEN
+            continue
+          // A link is dotted under, and lined under when the pointer is on it.
+          if link && !underline
+            underline = link == hoverLink ? 1 : 4
+          ctx.fillStyle = rowFore[x] ? cssColour(rowFore[x]) : foreColour
+          let left = x * cellW
+          if underline == 1
+            ctx.fillRect(left, underlineY, cellW, thin)
+          else if underline == 2
+            // Double.
+            ctx.fillRect(left, underlineY - thin, cellW, thin)
+            ctx.fillRect(left, Math.min(y + cellH - thin, underlineY + thin), cellW, thin)
+          else if underline == 3
+            // Curly.
+            ctx.strokeStyle = ctx.fillStyle
+            ctx.lineWidth = thin
+            ctx.beginPath()
+            ctx.moveTo(left, underlineY + thin / 2)
+            ctx.quadraticCurveTo(left + cellW / 4, underlineY - thin * 1.5, left + cellW / 2, underlineY + thin / 2)
+            ctx.quadraticCurveTo(left + cellW * 0.75, underlineY + thin * 2.5, left + cellW, underlineY + thin / 2)
+            ctx.stroke()
+          else if underline == 4
+            // Dotted.
+            let dot = 0
+            while dot < cellW
+              ctx.fillRect(left + dot, underlineY, thin, thin)
+              dot += thin * 2
+          else if underline == 5
+            // Dashed.
+            ctx.fillRect(left + (cellW >> 2), underlineY, cellW >> 1, thin)
+          if attrs & STRIKE
+            ctx.fillRect(left, y + Math.round(baseline - fontPx * 0.28), cellW, thin)
+          if attrs & OVERLINE
+            ctx.fillRect(left, y, cellW, thin)
+        // The cursor, when it is not a block: an outline without the focus,
+        // else an underline or a bar.
+        if hasCursor && !blockCursor
+          let left = cursorX * cellW
+          let wide = (attrsOf[cursorX] & WIDE ? 2 : 1) * cellW
+          let stroke = Math.max(1, Math.round(pixelRatio))
+          ctx.strokeStyle = foreColour
+          ctx.fillStyle = foreColour
+          if !focused
+            ctx.lineWidth = stroke
+            ctx.strokeRect(left + stroke / 2, y + stroke / 2, wide - stroke, cellH - stroke)
+          else if blinkOn && cursorShape == 1
+            ctx.fillRect(left, y + cellH - 2 * stroke, wide, 2 * stroke)
+          else if blinkOn && cursorShape == 2
+            ctx.fillRect(left, y, 2 * stroke, cellH)
+        ctx.restore()
+      // The row the cursor was drawn on.
+      let drawnCursorY = -1
+      // A frame: everything when the view moved or all is stale, else the rows that changed.
+      fn render()
+        if layoutStale
+          layout()
+          layoutStale = 0
+        // How far down the lines the view starts, in device pixels.
+        let offset = 0
+        if onAlt
+          if scroller.scrollTop
+            scroller.scrollTop = 0
+        else
+          // Lines dropped from the top of a full scrollback: a view that is
+          // not at the bottom moves up with what it shows.
+          if evicted && !atBottom
+            scroller.scrollTop = Math.max(0, scroller.scrollTop - evicted * cellH / pixelRatio)
+          if atBottom
+            if Math.abs(scroller.scrollTop - maxScroll) > 0.5
+              scroller.scrollTop = maxScroll
+            offset = Math.round(maxScroll * pixelRatio)
+          else
+            offset = Math.round(scroller.scrollTop * pixelRatio)
+        evicted = 0
+        let height = canvas.height
+        let history = onAlt ? 0 : scrollbackCount
+        let total = history + rows
+        ctx.textBaseline = "alphabetic"
+        if redrawAll || offset != drawnOffset
+          anyBlink = false
+          ctx.clearRect(0, 0, canvas.width, height)
+          let index = Math.max(0, Math.floor(offset / cellH))
+          while index < total && index * cellH - offset < height
+            drawRow(index, index * cellH - offset)
+            index += 1
+        else
+          // The cursor's row, and the one it left.
+          dirty[cursorY] = 1
+          if drawnCursorY >= 0 && drawnCursorY < rows
+            dirty[drawnCursorY] = 1
+          for r in 0..rows
+            if !dirty[r]
+              continue
+            let y = (history + r) * cellH - offset
+            if y < height && y + cellH > 0
+              drawRow(history + r, y)
+        dirty.fill(0)
+        redrawAll = 0
+        drawnOffset = offset
+        drawnCursorY = cursorY
+        // The hidden field sits on the cursor, so an input method opens there.
+        let fieldX = padLeft + cursorX * cellW / pixelRatio - scroller.scrollLeft
+        let fieldY = padTop + ((history + cursorY) * cellH - offset) / pixelRatio
+        field.style.left = Math.max(0, fieldX) + "px"
+        field.style.top = Math.max(0, Math.min(fieldY, padTop + viewHeight - cellH / pixelRatio)) + "px"
+
+      // ---- Writes, a slice of time per frame
+
+      // What waits to be parsed, how far into its first piece the parser is,
+      // the frame that is asked for, and the blink's timer.
+      let queue = []
+      let queueAt = 0
+      let frameAsked = 0
+      let blinkTimer = 0
+      fn frame()
+        frameAsked = 0
+        if !node.isConnected
+          return
+        if !ready
+          fit()
+          ready = 1
+        // Eight milliseconds of parsing, 8192 characters at a time, then draw.
+        let started = performance.now()
+        while queue.length
+          let piece = queue[0]
+          if piece.length - queueAt <= 8192
+            parse(queueAt ? piece.slice(queueAt) : piece)
+            queue.shift()
+            queueAt = 0
+          else
+            parse(piece.slice(queueAt, queueAt + 8192))
+            queueAt += 8192
+          if performance.now() - started > 8
+            break
+        render()
+        if queue.length
+          askFrame()
+      // Asks for a frame (a hidden page has no animation frames), and keeps the blink going.
+      fn askFrame()
+        if !frameAsked
+          frameAsked = document.hidden ? setTimeout(frame, 30) : requestAnimationFrame(frame)
+        if !blinkTimer
+          blinkTimer = setInterval(() =>
+            if !node.isConnected
+              clearInterval(blinkTimer)
+              blinkTimer = 0
+              return
+            let cursorBlinking = focused && cursorWanted && cursorBlinks && cursorShown
+            if cursorBlinking || anyBlink
+              blinkOn = !blinkOn
+              if anyBlink
+                redrawAll = 1
+              askFrame()
+            else if !blinkOn
+              blinkOn = true
+              askFrame()
+          , 530)
+      fn feed(text)
+        if text
+          queue.push(text)
+          blinkOn = true
+          askFrame()
+      // Parses all that waits, now.
+      fn drain()
+        if !ready && node.isConnected
+          fit()
+          ready = 1
+        while queue.length
+          parse(queueAt ? queue[0].slice(queueAt) : queue[0])
+          queue.shift()
+          queueAt = 0
+      // The page's `output`: what was added to it is fed; anything else is a
+      // new screen.
+      let shownOutput = ""
+      if read.output
+        effect(() =>
+          let output = read.output()
+          output = output == none ? "" : "" + output
+          if output.length >= shownOutput.length && output.startsWith(shownOutput)
+            feed(output.slice(shownOutput.length))
+          else
+            queue = []
+            queueAt = 0
+            reset()
+            feed(output)
+            askFrame()
+          shownOutput = output
+        )
+      // The page's `scrollback`: how many lines are kept.
+      effect(() =>
+        scrollbackLimit = read.scrollback ? Math.max(0, Math.min(1e6, read.scrollback() | 0)) : 1000
+        while scrollbackCount > scrollbackLimit
+          scrollback[scrollbackStart] = none
+          scrollbackStart += 1
+          scrollbackCount -= 1
+          dropped += 1
+        redrawAll = 1
+        layoutStale = 1
+        askFrame()
+      )
+      // The page's `cursor`: whether there is one.
+      effect(() =>
+        cursorWanted = read.cursor ? !!read.cursor() : true
+        blinkOn = true
+        askFrame()
+      )
+      // Fits again, once, in the next frame.
+      let refitAsked = 0
+      fn fitLater()
+        if refitAsked
+          return
+        refitAsked = requestAnimationFrame(() =>
+          refitAsked = 0
+          if node.isConnected
+            fit()
+            ready = 1
+            askFrame()
+        )
+      // The page's `cols` and `rows`, the element's size, the fonts arriving
+      // and the screen's density all change what fits.
+      effect(() =>
+        if read.cols
+          read.cols()
+        if read.rows
+          read.rows()
+        if ready
+          fitLater()
+      )
+      new ResizeObserver(fitLater).observe(node)
+      if document.fonts && document.fonts.ready
+        document.fonts.ready.then(() =>
+          if ready
+            fitLater()
+        )
+      // The scheme can change under us: the page's own switch, or the system's.
+      fn themeAgain()
+        readTheme()
+        askFrame()
+      new MutationObserver(() => requestAnimationFrame(themeAgain)).observe(document.documentElement, {attributes: true})
+      matchMedia("(prefers-color-scheme:dark)").addEventListener("change", () => requestAnimationFrame(themeAgain))
+      matchMedia("(resolution:1dppx)").addEventListener("change", fitLater)
+
+      // ---- Selection
+
+      // Where a mouse event is: [line, cell, the cell boundary nearest to it].
+      fn positionOf(event)
+        let box = canvas.getBoundingClientRect()
+        let total = (onAlt ? 0 : scrollbackCount) + rows
+        let x = (event.clientX - box.left) * pixelRatio / cellW
+        let y = ((event.clientY - box.top) * pixelRatio + drawnOffset) / cellH
+        return [
+          Math.max(0, Math.min(total - 1, Math.floor(y)))
+          Math.max(0, Math.min(cols - 1, Math.floor(x)))
+          Math.max(0, Math.min(cols, Math.round(x)))
+        ]
+      // The text of a line's cells from `from` up to `to`.
+      fn textOf(line, from, to)
+        let text = ""
+        for x in from..to
+          if line.attrs[x] & TAIL
+            continue
+          text += (line.marks && line.marks.get(x)) || (line.chars[x] ? String.fromCodePoint(line.chars[x]) : " ")
+        return text
+      fn selectedText()
+        if !selection
+          return ""
+        let text = ""
+        for absolute in selection.startLine..=selection.endLine
+          let i = absolute - dropped
+          // A line that has left the scrollback.
+          if i < 0
+            continue
+          let line = lineAt(i)
+          if !line
+            break
+          let from = absolute == selection.startLine ? selection.startCol : 0
+          let to = absolute == selection.endLine ? selection.endCol : cols
+          let next = absolute < selection.endLine ? lineAt(i + 1) : none
+          let part = textOf(line, from, to)
+          // A line that wraps into the next is joined to it as it is; any
+          // other loses the blanks at its end and gets a line break.
+          if next && next.softWrap
+            text += part
+          else
+            text += (to >= cols ? part.replace(trailingSpace, "") : part) + (absolute < selection.endLine ? "\n" : "")
+        // Empty rows under the last line of text are not part of what was meant.
+        return selection.endCol >= cols ? text.replace(trailingNewlines, "") : text
+      // A span as [line, col, line, col] in absolute lines, by click count:
+      // a point, a word, or a whole line of text with what it wraps into.
+      fn spanAt(index, cell, boundary, clicks)
+        let absolute = index + dropped
+        if clicks < 2
+          return [absolute, boundary, absolute, boundary]
+        let line = lineAt(index)
+        if clicks == 2
+          // A cell is blank (0), part of a word (1), or a bracket, quote or
+          // separator that is a word alone (2).
+          fn kindOf(x)
+            let char = line.chars[x]
+            return !char || char == 32 ? 0 : "()[]{}<>'\"`|;,".includes(String.fromCodePoint(char)) ? 2 : 1
+          let from = cell
+          let to = cell + 1
+          if line.attrs[from] & TAIL
+            from -= 1
+          let kind = kindOf(from)
+          if kind != 2
+            while from > 0 && (kindOf(from - 1) == kind || (line.attrs[from - 1] & TAIL))
+              from -= 1
+            while to < cols && (kindOf(to) == kind || (line.attrs[to] & TAIL))
+              to += 1
+          return [absolute, from, absolute, to]
+        let first = index
+        let last = index
+        let total = (onAlt ? 0 : scrollbackCount) + rows
+        while first > 0 && lineAt(first).softWrap
+          first -= 1
+        while last + 1 < total && lineAt(last + 1).softWrap
+          last += 1
+        return [first + dropped, 0, last + dropped, cols]
+      // Whether one place is at or before another.
+      fn notAfter(line0, col0, line1, col1) = line0 < line1 || (line0 == line1 && col0 <= col1)
+      // The span where the selection began; the click count of a drag (0:
+      // none); whether the pointer has moved since the press; where it was
+      // pressed; the last mouse event; the timer that scrolls while the
+      // pointer is held outside.
+      let anchor = none
+      let dragClicks = 0
+      let moved = false
+      let pressedAt = none
+      let lastMouse = none
+      let autoScroll = 0
+      // The selection from the anchor to the span under the pointer.
+      fn selectTo(span)
+        let from = anchor
+        let start = notAfter(from[0], from[1], span[0], span[1]) ? from : span
+        let end = notAfter(from[2], from[3], span[2], span[3]) ? span : from
+        selection = start[0] == end[2] && start[1] == end[3] ? none : {startLine: start[0], startCol: start[1], endLine: end[2], endCol: end[3]}
+        redrawAll = 1
+        askFrame()
+      fn copySelection()
+        let text = selectedText()
+        if !text
+          return
+        if navigator.clipboard && navigator.clipboard.writeText
+          navigator.clipboard.writeText(text).catch(() => undefined)
+        else
+          document.execCommand("copy")
+      // The link of a cell (0: none).
+      fn linkAt(index, cell)
+        let line = lineAt(index)
+        return line && line.linkIds ? line.linkIds[cell] : 0
+
+      // ---- The mouse
+
+      // A mouse report to the program: in SGR form (CSI < b ; x ; y M, or m
+      // for a release), or as CSI M and three bytes.
+      fn reportMouse(event, button, released)
+        let [index, cell] = positionOf(event)
+        let row = index - (onAlt ? 0 : scrollbackCount)
+        if row < 0 || row >= rows
+          return
+        button |= (event.shiftKey ? 4 : 0) | (event.altKey ? 8 : 0) | (event.ctrlKey ? 16 : 0)
+        if sgrMouse
+          emit(ESC + "[<" + button + ";" + (cell + 1) + ";" + (row + 1) + (released ? "m" : "M"))
+        else if cell < 223 && row < 223
+          emit(ESC + "[M" + String.fromCharCode(32 + (released ? 3 : button), 33 + cell, 33 + row))
+      // The button held for the program (-1: none), and the cell last reported.
+      let heldButton = -1
+      let reportedCell = ""
+      fn onMove(event)
+        lastMouse = event
+        if heldButton >= 0
+          // A drag is reported once per cell.
+          if mouseMode >= 2
+            let at = positionOf(event)
+            let cellKey = at[0] + "," + at[1]
+            if cellKey != reportedCell
+              reportedCell = cellKey
+              reportMouse(event, heldButton + 32)
+          return
+        if !dragClicks
+          return
+        let [index, cell, boundary] = positionOf(event)
+        // A press that barely moves is a click.
+        if !moved && pressedAt && Math.abs(event.clientX - pressedAt[0]) + Math.abs(event.clientY - pressedAt[1]) < 3
+          return
+        moved = true
+        selectTo(spanAt(index, cell, boundary, dragClicks))
+        // Held above or below the view: it scrolls, and the selection follows.
+        let box = scroller.getBoundingClientRect()
+        let outside = event.clientY < box.top ? -1 : event.clientY > box.bottom ? 1 : 0
+        if outside && !autoScroll && !onAlt
+          autoScroll = setInterval(() =>
+            let way = lastMouse.clientY < box.top ? -1 : lastMouse.clientY > box.bottom ? 1 : 0
+            if !way || !dragClicks
+              clearInterval(autoScroll)
+              autoScroll = 0
+              return
+            scroller.scrollTop += way * cellH / pixelRatio * 2
+            let at = positionOf(lastMouse)
+            selectTo(spanAt(at[0], at[1], at[2], dragClicks))
+          , 40)
+      fn onUp(event)
+        removeEventListener("mousemove", onMove)
+        removeEventListener("mouseup", onUp)
+        if autoScroll
+          clearInterval(autoScroll)
+          autoScroll = 0
+        if heldButton >= 0
+          reportMouse(event, heldButton, 1)
+          heldButton = -1
+          return
+        let clicks = dragClicks
+        dragClicks = 0
+        // A plain click on a link opens it.
+        if clicks == 1 && !moved
+          let [index, cell] = positionOf(event)
+          let link = linkAt(index, cell)
+          if link && links[link] && !event.shiftKey
+            window.open(links[link], "_blank", "noopener,noreferrer")
+      scroller.addEventListener("mousedown", event =>
+        // The scrollbar is the browser's.
+        if event.target == scroller && (event.offsetX >= scroller.clientWidth || event.offsetY >= scroller.clientHeight)
+          return
+        event.preventDefault()
+        field.focus({preventScroll: true})
+        // The program has the mouse, unless Shift is held.
+        if mouseMode && !event.shiftKey
+          if event.button > 2
+            return
+          heldButton = event.button
+          reportedCell = ""
+          reportMouse(event, heldButton)
+          addEventListener("mousemove", onMove)
+          addEventListener("mouseup", onUp)
+          return
+        if event.button != 0
+          return
+        let [index, cell, boundary] = positionOf(event)
+        let clicks = Math.min(3, event.detail || 1)
+        let span = spanAt(index, cell, boundary, clicks)
+        moved = false
+        pressedAt = [event.clientX, event.clientY]
+        if event.shiftKey && selection && clicks == 1
+          // Shift and a click: the selection reaches from its start to here.
+          anchor = [selection.startLine, selection.startCol, selection.startLine, selection.startCol]
+          selectTo(span)
+          moved = true
+        else
+          anchor = span
+          if clicks > 1
+            moved = true
+            selectTo(span)
+          else if selection
+            selection = none
+            redrawAll = 1
+            askFrame()
+        dragClicks = clicks
+        addEventListener("mousemove", onMove)
+        addEventListener("mouseup", onUp)
+      )
+      scroller.addEventListener("click", () =>
+        if document.activeElement != field
+          field.focus({preventScroll: true})
+      )
+      scroller.addEventListener("contextmenu", event =>
+        if mouseMode && !event.shiftKey
+          event.preventDefault()
+      )
+      scroller.addEventListener("mousemove", event =>
+        if dragClicks || heldButton >= 0
+          return
+        // Every move is reported (button 3: none, and 32: a move).
+        if mouseMode == 3 && !event.shiftKey
+          let at = positionOf(event)
+          let cellKey = at[0] + "," + at[1]
+          if cellKey != reportedCell
+            reportedCell = cellKey
+            reportMouse(event, 35)
+        // The link under the pointer.
+        let [index, cell] = positionOf(event)
+        let link = event.target == canvas ? linkAt(index, cell) : 0
+        if link != hoverLink
+          hoverLink = link
+          scroller.style.cursor = link ? "pointer" : ""
+          linkTip.style.display = link ? "block" : "none"
+          linkTip.textContent = link ? links[link] : ""
+          redrawAll = 1
+          askFrame()
+      )
+      scroller.addEventListener("mouseleave", () =>
+        if hoverLink
+          hoverLink = 0
+          scroller.style.cursor = ""
+          linkTip.style.display = "none"
+          redrawAll = 1
+          askFrame()
+      )
+      scroller.addEventListener("wheel", event =>
+        // The wheel is buttons 64 and 65.
+        if mouseMode && !event.shiftKey
+          event.preventDefault()
+          reportMouse(event, event.deltaY < 0 ? 64 : 65)
+          return
+        // On the alternate screen there is no history: the wheel is arrow keys.
+        if onAlt && altScroll
+          event.preventDefault()
+          let lines = Math.max(1, Math.min(5, Math.round(Math.abs(event.deltaY) / (cellH / pixelRatio))))
+          send((ESC + (appCursorKeys ? "O" : "[") + (event.deltaY < 0 ? "A" : "B")).repeat(lines))
+      , {passive: false})
+      scroller.addEventListener("scroll", () =>
+        if !onAlt
+          atBottom = scroller.scrollTop >= maxScroll - 1
+        askFrame()
+      )
+
+      // ---- The keys
+
+      // What was typed, to the page; the view goes back to the bottom.
+      fn send(text)
+        if !atBottom
+          atBottom = true
+        blinkOn = true
+        askFrame()
+        emit(text)
+      // Control with a key: the control character, or none.
+      fn controlKey(key, code)
+        let char = key.length == 1 && key >= " " && key <= "~" ? key : ""
+        // A layout that types no ASCII: the key's place says which letter.
+        if !char
+          let found = letterKey.exec(code || "")
+          char = found ? found[1] : ""
+        if !char
+          return none
+        let upper = char.toUpperCase().charCodeAt(0)
+        // @ A to Z [ \ ] ^ _
+        if upper >= 0x40 && upper <= 0x5f
+          return String.fromCharCode(upper & 31)
+        if char == " " || char == "2"
+          return "\0"
+        // 3 to 7: ESC, FS, GS, RS, US.
+        if char >= "3" && char <= "7"
+          return String.fromCharCode(char.charCodeAt(0) - 24)
+        if char == "8" || char == "?"
+          return "\x7f"
+        if char == "-" || char == "/"
+          return "\x1f"
+        return none
+      // Alt with a key: ESC and the character, or none.
+      fn altKey(event)
+        let key = event.key
+        let found = letterOrDigitKey.exec(event.code || "")
+        if key.length == 1 && key >= " " && key <= "~"
+          // On a Mac, Option with a letter key that gives another ASCII
+          // character is the layout's way to type it (@ on a German keyboard).
+          if onMac && found && key.toUpperCase() != (found[1] || found[2])
+            return none
+          return ESC + key
+        if found
+          return ESC + (found[1] ? (event.shiftKey ? found[1] : found[1].toLowerCase()) : found[2])
+        return none
+      field.addEventListener("keydown", event =>
+        if composing || event.isComposing || event.keyCode == 229
+          return
+        let key = event.key
+        // Shift 1, Alt 2, Control 4: sent as that plus one.
+        let modifiers = (event.shiftKey ? 1 : 0) | (event.altKey ? 2 : 0) | (event.ctrlKey ? 4 : 0)
+        let text = none
+        if event.metaKey
+          // Command-A selects everything.
+          if onMac && key == "a"
+            event.preventDefault()
+            selection = {startLine: dropped, startCol: 0, endLine: dropped + (onAlt ? 0 : scrollbackCount) + rows - 1, endCol: cols}
+            redrawAll = 1
+            askFrame()
+          return
+        if CURSOR_KEYS[key]
+          text = modifiers ? ESC + "[1;" + (modifiers + 1) + CURSOR_KEYS[key] : ESC + (appCursorKeys ? "O" : "[") + CURSOR_KEYS[key]
+        else if FUNCTION_KEYS[key]
+          text = modifiers ? ESC + "[1;" + (modifiers + 1) + FUNCTION_KEYS[key] : ESC + "O" + FUNCTION_KEYS[key]
+        else if TILDE_KEYS[key]
+          // Shift and Page Up or Down scroll the history.
+          if event.shiftKey && !onAlt && (key == "PageUp" || key == "PageDown")
+            event.preventDefault()
+            scroller.scrollTop += (key == "PageUp" ? -1 : 1) * Math.max(cellH / pixelRatio, viewHeight - cellH / pixelRatio)
+            return
+          text = ESC + "[" + TILDE_KEYS[key] + (modifiers ? ";" + (modifiers + 1) : "") + "~"
+        else if key == "Enter"
+          text = (event.altKey ? ESC : "") + (newLineMode ? "\r\n" : "\r")
+        else if key == "Backspace"
+          text = (event.altKey ? ESC : "") + (event.ctrlKey ? "\b" : "\x7f")
+        else if key == "Tab"
+          text = event.shiftKey ? ESC + "[Z" : "\t"
+        else if key == "Escape"
+          text = (event.altKey ? ESC : "") + ESC
+        else if event.ctrlKey && !event.altKey
+          if !onMac
+            // Control-V is the browser's paste; Control-Shift-C copies, and
+            // so does Control-C when something is selected.
+            if key == "v" || key == "V"
+              return
+            if key == "C" || (key == "c" && selection)
+              event.preventDefault()
+              copySelection()
+              if key == "c"
+                selection = none
+                redrawAll = 1
+                askFrame()
+              return
+          text = controlKey(key, event.code)
+        else if event.altKey && !event.ctrlKey
+          text = altKey(event)
+        if text != none
+          event.preventDefault()
+          send(text)
+      )
+      // What the field holds is sent, and the field emptied.
+      fn takeField()
+        let typed = field.value
+        field.value = ""
+        if typed
+          send(typed.replace(lineBreaks, "\r"))
+      field.addEventListener("beforeinput", event =>
+        if !composing && event.inputType == "deleteContentBackward"
+          event.preventDefault()
+          send("\x7f")
+      )
+      field.addEventListener("input", event =>
+        // The field's own events are not the terminal's: only `send` speaks to the page.
+        event.stopPropagation()
+        if composing || event.isComposing
+          return
+        takeField()
+      )
+      field.addEventListener("change", event => event.stopPropagation())
+      // While an input method composes, the field shows at the cursor.
+      field.addEventListener("compositionstart", () =>
+        composing = true
+        field.style.opacity = "1"
+        field.style.width = Math.max(2, cols - cursorX) * cellW / pixelRatio + "px"
+        field.style.height = cellH / pixelRatio + "px"
+        field.style.textDecoration = "underline"
+      )
+      field.addEventListener("compositionend", () =>
+        composing = false
+        field.style.opacity = "0"
+        field.style.height = "1px"
+        field.style.width = "1px"
+        setTimeout(takeField, 0)
+      )
+      field.addEventListener("paste", event =>
+        event.preventDefault()
+        let text = (event.clipboardData || window.clipboardData).getData("text")
+        if !text
+          return
+        text = text.replace(lineBreaks, "\r")
+        // Bracketed paste: between CSI 200 ~ and CSI 201 ~, with no end mark of its own inside.
+        send(bracketedPaste ? ESC + "[200~" + text.split(ESC + "[201~").join("") + ESC + "[201~" : text)
+      )
+      fn onCopy(event)
+        let text = selectedText()
+        if text
+          event.clipboardData.setData("text/plain", text)
+          event.preventDefault()
+      field.addEventListener("copy", onCopy)
+      field.addEventListener("cut", onCopy)
+      // Focus in and out: the cursor changes, and the program is told if it asked (CSI I, CSI O).
+      field.addEventListener("focus", () =>
+        focused = true
+        blinkOn = true
+        redrawAll = 1
+        askFrame()
+        if reportFocus
+          emit(ESC + "[I")
+      )
+      field.addEventListener("blur", () =>
+        focused = false
+        redrawAll = 1
+        askFrame()
+        if reportFocus
+          emit(ESC + "[O")
+      )
+
+      // ---- For tests, and for a page's own script: the screen as it stands
+
+      fn rowText(line) = textOf(line, 0, cols).replace(trailingSpace, "")
+      // A cell's colour: a palette index, "#rrggbb", or "default".
+      fn colourValue(colour)
+        let kind = colour >>> 24
+        return kind == 1 ? colour & 255 : kind == 2 ? "#" + ((colour & 0xffffff) | 0x1000000).toString(16).slice(1) : "default"
+      node.hkWrite = text =>
+        drain()
+        parse("" + text)
+        render()
+      node.hkFeed = text => feed("" + text)
+      node.hkIdle = () => !queue.length
+      node.hkScreen = () =>
+        drain()
+        return screen.map(rowText)
+      node.hkScrollback = () =>
+        drain()
+        let texts = []
+        for i in 0..scrollbackCount
+          texts.push(rowText(scrollback[scrollbackStart + i]))
+        return texts
+      node.hkCell = (row, col) =>
+        drain()
+        let line = screen[row]
+        if !line || col < 0 || col >= cols
+          return none
+        let attrs = line.attrs[col]
+        return {
+          ch: attrs & TAIL ? "" : (line.marks && line.marks.get(col)) || (line.chars[col] ? String.fromCodePoint(line.chars[col]) : "")
+          fg: colourValue(line.fore[col])
+          bg: colourValue(line.back[col])
+          bold: !!(attrs & BOLD)
+          dim: !!(attrs & DIM)
+          italic: !!(attrs & ITALIC)
+          underline: (attrs & UNDERLINE) >> 3
+          blink: !!(attrs & BLINK)
+          inverse: !!(attrs & INVERSE)
+          hidden: !!(attrs & HIDDEN)
+          strike: !!(attrs & STRIKE)
+          overline: !!(attrs & OVERLINE)
+          wide: !!(attrs & WIDE)
+          tail: !!(attrs & TAIL)
+          wrapped: line.softWrap
+          link: line.linkIds && line.linkIds[col] ? links[line.linkIds[col]] : ""
+        }
+      node.hkState = () =>
+        drain()
+        return {
+          cols
+          rows
+          x: cursorX
+          y: cursorY
+          wrap: wrapNext
+          alt: onAlt
+          visible: cursorShown
+          shape: cursorShape
+          blink: cursorBlinks && cursorWanted
+          scrollback: scrollbackCount
+          top: regionTop
+          bottom: regionBottom
+          appCursor: appCursorKeys
+          paste: bracketedPaste
+          mouse: mouseMode
+          stuck: atBottom
+          focused
+          cw: cellW / pixelRatio
+          ch: cellH / pixelRatio
+        }
+      // Selects from one cell to another, in lines of scrollback and screen
+      // (no first line: nothing), and returns the text.
+      node.hkSelect = (startLine, startCol, endLine, endCol) =>
+        drain()
+        selection = startLine == none ? none : {startLine: startLine + dropped, startCol, endLine: endLine + dropped, endCol}
+        redrawAll = 1
+        render()
+        return selectedText()
+      node.hkSelection = selectedText
+      node.hkReset = () =>
+        queue = []
+        queueAt = 0
+        reset()
+        render()
+
+      reset()
+      askFrame()
+  )()

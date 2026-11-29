@@ -1,0 +1,157 @@
+// The worker pool, and the wasm that the batteries run on.
+
+host URL, Blob, Worker, navigator, performance, self, onmessage, postMessage, Response, DecompressionStream, atob
+host __hp     // `mote dev` puts it on the page
+host MOTEH    // the page's first line (compiler/src/build.rs, HARDEN): run in each worker too
+
+short busy b, cancelled c, withdraw x
+short instance x, module m
+
+// The worker pool. `WK` takes the fns that run off the main
+// thread and builds the worker's source from their own text; `W` calls one.
+// Arguments are copied to the worker, bar those `moved` lists (by index),
+// which are moved; bytes in a result are always moved back (`buffersIn`
+// finds them). `token` is the token of the resource run the call is for, if
+// any (see `RC`). A worker says how long each call's work took; on a
+// `mote dev` page (`__hp`) that and the time from sending to answer are kept
+// for `mote check --perf`.
+// Workers start when first needed, at most four, and never more than the
+// machine's cores less one.
+part WK
+  // The worker's source: at first a fn that makes its address, then the address.
+  let workerSource as wu = undefined
+  let workers as wk = []
+  // The calls that wait for a worker: [name, arguments, ok, no, moved, token].
+  let workerQueue as wq = []
+  // The calls now in a worker, by number: [ok, no, name, when it was sent, token]. (A worker is
+  // `busy` with the token of its call, if that has one.)
+  let workerCalls as wc = new Map()
+  let lastWorkerCall as wid = 0
+
+  // Every buffer that stands behind the bytes in a value. (This fn's text is
+  // sent to the worker too: it uses nothing but itself and the host.)
+  fn buffersIn(v, found = new Set()) as tb
+    if ArrayBuffer.isView(v)
+      found.add(v.buffer)
+    else if Array.isArray(v)
+      v.forEach(x => buffersIn(x, found))
+    else if v && typeof v == "object"
+      Object.values(v).forEach(x => buffersIn(x, found))
+    return [...found]
+
+  // What a worker does. (This fn's text is sent to the worker, where nothing
+  // of the page exists: it uses only its parameters and the host.) A call
+  // comes as [number, name, arguments] and is answered with [number, result,
+  // undefined, milliseconds of work], or [number, 0, the failure's message,
+  // undefined, its kind].
+  fn answerCalls(table, buffersOf) as wkm
+    onmessage = e =>
+      let [number, name, args] = e.data
+      let started = performance.now()
+      try
+        let result = wait table[name](...args)
+        postMessage([number, result, undefined, performance.now() - started], buffersOf(result))
+      catch x
+        postMessage([number, 0, x?.message ?? "" + x, undefined, x?.sort])
+
+  // `fns` are the page's fns that run in a worker; `helpers` are the runtime's
+  // (by name: a fn, or a text such as a battery's wasm). The worker's source
+  // declares the helpers, then the fns, a table `T` of all of them by name,
+  // and starts answering.
+  fn workerPool(fns, helpers) as WK
+    workerSource = () =>
+      let declared = Object.entries(helpers).map(([name, v]) => `const ${name}=${typeof v == "string" ? JSON.stringify(v) : v};`).join("")
+      let names = [...fns.map(f => f.name), ...Object.keys(helpers)]
+      return URL.createObjectURL(new Blob([`(${MOTEH})();${declared}${fns.join(";")};const T={${names}};const tb=${buffersIn};(${answerCalls})(T,tb)`]))
+
+  // Hands the calls that wait to the workers that are free, starting one if
+  // all are busy and another is allowed.
+  fn dispatchCalls() as wgo
+    while workerQueue.length
+      let worker = workers.find(w => !w.busy)
+      if !worker
+        if workers.length >= Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1))
+          return
+        if typeof workerSource == "function"
+          workerSource = workerSource()
+        worker = new Worker(workerSource)
+        worker.onmessage = e =>
+          let [number, result, failure, workMs, kind] = e.data
+          let [answered, failed, called, sent] = workerCalls.get(number)
+          workerCalls.delete(number)
+          worker.busy = 0
+          if self.__hp && workMs >= 0
+            __hp(called, performance.now() - sent, workMs)
+          if failure != undefined
+            failed(Object.assign(Error(failure), kind ? {sort: kind} : {}))
+          else
+            answered(result)
+          dispatchCalls()
+        workers.push(worker)
+      let [name, args, ok, no, moved, token] = workerQueue.shift()
+      worker.busy = token ?? 1
+      lastWorkerCall += 1
+      workerCalls.set(lastWorkerCall, [ok, no, name, performance.now(), token])
+      worker.postMessage([lastWorkerCall, name, args], moved ? buffersIn(moved.map(i => args[i])) : [])
+
+  // Calls a worker fn by name. A call for a run that was called off fails at
+  // once; one that is called off while it waits is taken out of the queue.
+  fn callWorker(name, args, moved, token) as W = new Promise((ok, no) =>
+    if token
+      if token.cancelled
+        no(Error("cancelled"))
+        return
+      token.withdraw = () =>
+        workerQueue = workerQueue.filter(job =>
+          if job[5] != token
+            return true
+          job[3](Error("cancelled"))
+          return false
+        )
+    workerQueue.push([name, args, ok, no, moved, token])
+    dispatchCalls()
+  )
+
+// The call a run of a `newest` action was waiting for when it was called off (actions.mote, part
+// NW): one still queued has been taken out of the queue by its `withdraw`; one that is in a worker
+// is stopped here, by ending the worker, which answers one call at a time and so has no other.
+// The next call that finds none free starts another.
+//
+// Not at once. A worker takes 2 to 20 ms to start (a phone, and one whose source carries a
+// battery's wasm, the longest; the battery is then compiled again), so a call that has run less
+// than 50 ms is given that long, as it may be done by then, and its answer is for no one. Work of
+// a few milliseconds called on every key is thus never stopped, and work of seconds goes on 50 ms
+// at most.
+part NWS needs WK
+  fn stopCall(token) as NWS
+    let worker = workers.find(w => w.busy == token)
+    if !worker
+      return
+    let [number, call] = [...workerCalls].find(one => one[1][4] == token)
+    let stop = () =>
+      if workerCalls.delete(number)
+        worker.onmessage = none
+        worker.terminate()
+        workers.splice(workers.indexOf(worker), 1)
+        dispatchCalls()
+    let left = call[3] + 50 - performance.now()
+    if left > 0
+      setTimeout(stop, left)
+    else
+      stop()
+
+// Batteries: each fn of one runs in a worker and never on the page. Its text
+// is sent there with its wasm (`A2W`, `ZPW`: deflated, as base64), which `WX`
+// starts on first use and keeps on the fn itself. A wasm memory never
+// shrinks, so an instance that has grown past 32 MiB is dropped after the
+// call and started afresh next time (from the compiled module, which is kept).
+// (This fn's text is sent to the worker too.)
+part WX needs WK
+  fn wasmOf(driver, packed) as WX
+    if !driver.instance
+      if !driver.module
+        let deflated = new Blob([Uint8Array.from(atob(packed), c => c.charCodeAt(0))])
+        let inflated = deflated.stream().pipeThrough(new DecompressionStream("deflate-raw"))
+        driver.module = wait WebAssembly.compile(wait new Response(inflated).arrayBuffer())
+      driver.instance = new WebAssembly.Instance(driver.module).exports
+    return driver.instance

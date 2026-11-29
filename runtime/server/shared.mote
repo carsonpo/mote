@@ -1,0 +1,502 @@
+// One database for several apps (MOTE_SQL=file:<folder>): two back ends, two
+// different programs, the same rows. What that takes is here:
+//
+// - the bus (part BUS): what one back end tells the others, behind two calls,
+//   `publish` and `subscribe`, so that what carries it can be changed;
+// - a lease (part MSH, `lease(name, ms)`): a row in the database that one
+//   process at a time holds, for what only one of them should do;
+// - bringing a database to a program's schema when other programs keep their
+//   own models (or the same ones) in it;
+// - the first thing to carry the bus: the database itself. A write appends a
+//   small record to `mote_changes` in its own transaction, and each back end
+//   looks for the others' records a few times a second.
+
+host Bun, process, require, crypto
+
+// The bus. `publish(kind, payload, held)` tells the other back ends;
+// `subscribe(hear)` is told what they said, as `hear(kind, payload, from)`
+// (`from.app`: the program that said it). What carries it is an adapter,
+// `{send(kind, payload, held), listen(deliver)}`, given with `busAdapt`: with
+// none (one back end alone) a `publish` goes nowhere, which is right.
+// The kinds: "m" what a turn changed in the models ([{m, b, a}…]: the model,
+// the row as it was and as it is, cut down to what a filter can ask of),
+// "c" a `changed(name, …)`, "e" an `emit`, "t" an `emitTo`.
+// (`held`: the caller stands in the models' write turn, and what it says is
+// to be kept or undone with that turn.)
+part BUS needs LOG
+  let busAdapter as busa = none
+  let busHearers as bush = []
+
+  fn busAdapt(adapter) as BUSA
+    busAdapter = adapter
+    adapter.listen((kind, payload, from) =>
+      for hear in busHearers
+        try
+          hear(kind, payload, from)
+        catch e
+          fault("bus", e, {block: "bus"})
+    )
+
+  fn publish(kind, payload, held) as BUSP
+    if busAdapter
+      busAdapter.send(kind, payload, held)
+
+  fn subscribe(hear) as BUSS
+    busHearers.push(hear)
+
+part MSH needs DATA CTX BUS LOG STOP CLK uses MX MD LIVE JOB
+  // Who this process is, among those at the database; and what its program is called.
+  let sharedMe as shme = crypto.randomUUID()
+  let sharedApp as shap = ""
+  let leaseMade as shlm = false
+  // The connection that looks for the others' records, the last record read,
+  // and what the database said its version was then.
+  let pollDb as shpd = undefined
+  let pollSeen as shps = 0
+  let pollVersion as shpv = -1
+  let pollLast as shpl = 0
+  let pollQuiet as shpq = 0
+  let pollTimer as shtm = none
+  // What is said outside any turn takes turns of its own, in order.
+  let sayTail as shst = Promise.resolve()
+  let pruned as shpr = 0
+  let sharedBusy as shbz = new RegExp("database is locked|SQLITE_BUSY", "i")
+  let sharedRenames as shrn = new RegExp(r"^(ALTER TABLE .+ (RENAME|DROP) |DROP )")
+  let sharedGone as shgn = new RegExp("no such|duplicate column|already exists|there is already", "i")
+
+  fn sharedPause(ms) as shpa = new Promise(ok => setTimeout(ok, ms))
+
+  fn isBusy(e) as shib = e?.code == "SQLITE_BUSY" || sharedBusy.test(String(e?.message ?? e))
+
+  // A statement another process's write may stand in the way of, tried until it is not (some seconds).
+  fn patient(run) as shpt
+    for attempt in 0..200
+      try
+        return run()
+      catch e
+        if !isBusy(e) || attempt == 199
+          throw e
+      wait sharedPause(25)
+
+  // ---- The lease
+
+  // Whether this process now holds `name`, for the next `ms`: it does if nobody
+  // holds it, if who did let its time run out, or if it holds it already (which
+  // gives it the time again). One statement, so of two that ask at once one is told yes.
+  fn leaseTry(name, ms) as shlt
+    if !leaseMade
+      modelDb.run("CREATE TABLE IF NOT EXISTS mote_lease (name TEXT PRIMARY KEY, holder TEXT, until INTEGER)")
+      leaseMade = true
+    let now = NOW()
+    let rows = modelDb.query("INSERT INTO mote_lease (name, holder, until) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET holder = ?2, until = ?3 WHERE mote_lease.holder = ?2 OR mote_lease.until < ?4 RETURNING holder").all(name, sharedMe, now + ms, now)
+    return rows.length > 0
+
+  // In a write turn: the one this call holds, or one of its own.
+  fn inTurn(run) as shtn
+    wait modelOpened()
+    if modelHolding()
+      return run()
+    let token = wait modelTake(true)
+    try
+      return run()
+    finally
+      wait modelGive(token, true)
+
+  // `lease(name, ms)`: true for one process at a time, of all those at the
+  // models' database. Asked again before the time is out, the holder keeps it;
+  // a holder that stopped asking (or died) loses it when the time is out.
+  fn lease(name, ms) as LEASE = inTurn(() => leaseTry(String(name), Math.max(1, +ms || 0)))
+
+  // Lets a lease go before its time is out.
+  fn leaseDrop(name) as LEASED = inTurn(() => modelDb.query("UPDATE mote_lease SET until = 0 WHERE name = ? AND holder = ?").run(String(name), sharedMe))
+
+  // The back end is stopping: every lease this process holds is let go, so that
+  // another back end takes over a `server every … once` block at its next turn,
+  // not when the lease would have run out. (Before the databases are closed; a
+  // database that is busy for the whole of what stopping may wait keeps the lease
+  // until its time is out, as after a crash.)
+  fn leaseDropAll(until) as shld
+    if !leaseMade
+      return
+    try
+      wait Promise.race([inTurn(() => modelDb.query("UPDATE mote_lease SET until = 0 WHERE holder = ?").run(sharedMe)), sharedPause(Math.max(0, until - Date.now()))])
+    catch e
+      if !isBusy(e)
+        fault("lease", e, {block: "lease"})
+  onStop(35, leaseDropAll)
+
+  // And it looks for the others' records no more.
+  fn sharedStop() as shsp
+    clearTimeout(pollTimer)
+    let db = pollDb
+    pollDb = undefined
+    try
+      db?.close()
+    catch
+      return
+  onStop(50, sharedStop)
+
+  // `server every … once`: the run is made by whichever back end holds the
+  // block's lease, which it keeps for as long as it goes on asking.
+  fn onlyOne(label, ms, run) as ONCE
+    if !stopState.on && wait lease("every:" + sharedApp + ":" + label, Math.max(1, +ms || 0) * 2 + 5000)
+      wait run()
+
+  // ---- A database several programs keep their models in
+
+  fn kindColumn(kind) as shkc
+    if kind == "n"
+      return "REAL"
+    if kind == "i" || kind == "b"
+      return "INTEGER"
+    return kind == "y" ? "BLOB" : "TEXT"
+
+  // A field's type, as it is written in a program (near enough to be found there).
+  fn kindWord(kind, opt) as shkw
+    let word = {s: "string", n: "number", i: "int", b: "bool", j: "json", y: "bytes"}[kind] ?? "json"
+    return "`" + word + (opt ? "?" : "") + "`"
+
+  // A default as SQL, for the rows a new column finds already there, and for
+  // rows a program that does not know the column adds.
+  fn defaultSql(f) as shds
+    if f.kind == "b"
+      return f.def ? "1" : "0"
+    if f.kind == "n" || f.kind == "i"
+      return String(+f.def)
+    let text = f.kind == "s" ? String(f.def) : JSON.stringify(f.def)
+    return "'" + text.replaceAll("'", "''") + "'"
+
+  // What this program says of its models, as it is kept for the others to
+  // read: {Model: {key, ro, fields: {name: [kind, may be none, has a default]}}}.
+  fn declared(schema) as shdc
+    let out = {}
+    for key name in schema
+      let m = schema[name]
+      let fields = {}
+      for key field in m.fields
+        let f = m.fields[field]
+        fields[field] = [f.kind, f.opt ? 1 : 0, f.def != undefined ? 1 : 0]
+      out[name] = {key: m.key, ro: m.ro ? 1 : 0, fields}
+    return out
+
+  // Two programs that keep the same model must say the same of it. `others`
+  // is [{app, models}…], what each other program said when it last started;
+  // `columns` is {Model: [the table's columns]} as the database has them now.
+  // What cannot stand is thrown, naming the model, the field and both sides.
+  fn sharedAgree(mine, others, columns) as shgr
+    fn wrong(why) = Error(why + ". Declare a model once, in a package every app that keeps it takes with `use`")
+    for other in others
+      for key name in mine
+        let a = mine[name]
+        let b = other.models[name]
+        if !b
+          continue
+        let here = "this program (" + sharedApp + ")"
+        let there = "`" + other.app + "`"
+        if a.key != b.key
+          throw wrong("`" + name + "` has the key `" + a.key + "` in " + here + " and `" + b.key + "` in " + there + ", which keeps its rows in the same database")
+        for field in new Set([...Object.keys(a.fields), ...Object.keys(b.fields)])
+          let x = a.fields[field]
+          let y = b.fields[field]
+          let full = "`" + name + "." + field + "`"
+          if x && y
+            if x[0] != y[0]
+              throw wrong(full + " is " + kindWord(x[0], x[1]) + " in " + here + " and " + kindWord(y[0], y[1]) + " in " + there + ", which keeps its rows in the same database")
+            // (One that may write none where the other says there is always a value.)
+            if x[1] != y[1] && !(x[1] ? a.ro : b.ro)
+              throw wrong(full + " may be none in " + (x[1] ? here : there) + " and must be there in " + (x[1] ? there : here) + ": the first could add a row the second cannot read (or say `readonly " + name + "` in the first)")
+            continue
+          // A field only one of them knows: the other adds rows without it, so
+          // it may be none, or the database fills it in (a default it was added with).
+          let f = x ?? y
+          let knows = x ? here : there
+          let lacks = x ? there : here
+          let column = (columns[name] ?? []).find(c => c.name == field)
+          // (Added now, by this program, with its default.)
+          let filled = column ? column.dflt_value != none : !!x && !!f[2] && !!columns[name]
+          if !f[1] && !(x ? b.ro : a.ro) && !filled
+            throw wrong(full + " must be there in " + knows + ", and " + lacks + ", which adds `" + name + "` rows, does not declare it: declare it in both, let it be none (`?`), or say `readonly " + name + "` in " + lacks)
+
+  // A model's table, brought to what this program declares without touching
+  // what it does not: a column it lacks is added (with its default; one that
+  // must be there and has none only where there are no rows yet). A column
+  // kept as another type, or another key, stops the start. Gives false where
+  // there is no table yet.
+  fn sharedTable(m, columns) as shtb
+    if !columns.length
+      return false
+    let table = "\"" + m.name + "\""
+    let key = columns.find(c => c.pk == 1)
+    if !key || key.name != m.key
+      throw Error("`" + m.name + "` is kept with the key `" + (key ? key.name : "(none)") + "` in the shared database, and this program (" + sharedApp + ") declares the key `" + m.key + "`")
+    for key name in m.fields
+      let f = m.fields[name]
+      let column = columns.find(c => c.name == name)
+      let want = kindColumn(f.kind)
+      if column
+        if String(column.type).toUpperCase() != want
+          throw Error("`" + m.name + "." + name + "` is kept as " + column.type + " in the shared database, and this program (" + sharedApp + ") declares " + kindWord(f.kind, f.opt) + ", which is kept as " + want)
+        continue
+      let add = "ALTER TABLE " + table + " ADD COLUMN \"" + name + "\" " + want
+      if f.def != undefined
+        modelDb.run(add + " DEFAULT " + defaultSql(f))
+      else if f.opt
+        modelDb.run(add)
+      else if f.fill == "now"
+        modelDb.run(add)
+        modelDb.run("UPDATE " + table + " SET \"" + name + "\" = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE \"" + name + "\" IS NULL")
+      else if !modelDb.query("SELECT 1 FROM " + table + " LIMIT 1").all().length
+        modelDb.run(add)
+      else
+        throw Error("`" + m.name + "." + name + "` must be there, says this program (" + sharedApp + "), and the rows already in the shared database have nothing for it: give it a default, or let it be none (`?`)")
+    return true
+
+  // The database brought to this program's schema, among the others': as one
+  // transaction, by the one process that holds the lease `migrate`.
+  // - What the program's own `schema.lock` says was renamed or dropped since
+  //   it last started here is done (a step another app already did is passed over).
+  // - Everything else comes from the declarations and the database as it is:
+  //   a table that is not there is made, a column that is not there is added.
+  //   A table or a column this program does not declare is left alone.
+  fn sharedMigrate(schema, plan) as shmg
+    wait patient(() => modelDb.run("CREATE TABLE IF NOT EXISTS mote_apps (app TEXT PRIMARY KEY, version INTEGER, models TEXT, at INTEGER)"))
+    // (Kept by a build before `reads`: the column is added.)
+    if !modelDb.query("SELECT 1 FROM pragma_table_info('mote_apps') WHERE name = 'reads'").all().length
+      try
+        wait patient(() => modelDb.run("ALTER TABLE mote_apps ADD COLUMN reads INTEGER"))
+      catch e
+        // (Another back end starting at the same moment added it.)
+        if !String(e?.message).includes("duplicate column")
+          throw e
+    wait patient(() => modelDb.run("CREATE TABLE IF NOT EXISTS mote_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, by TEXT, app TEXT, kind TEXT, at INTEGER, data TEXT)"))
+    wait patient(() => modelDb.run("BEGIN IMMEDIATE"))
+    try
+      let rows = modelDb.query("SELECT app, version, models, reads FROM mote_apps ORDER BY app").all()
+      let own = rows.find(row => row.app == sharedApp)
+      let have = own ? own.version : 0
+      // (Newer than this build, where every step since only added: used as it is, below.)
+      let ahead = have > plan.version
+      if ahead && !(own.reads != none && own.reads <= plan.version)
+        throw Error(modelOlder())
+      let others = rows.filter(row => row.app != sharedApp).map(row => ({app: row.app, models: JSON.parse(row.models)}))
+      let columns = {}
+      fn look()
+        for key name in schema
+          columns[name] = modelDb.query("SELECT name, type, pk, dflt_value FROM pragma_table_info(?)").all(name)
+      look()
+      let mine = declared(schema)
+      sharedAgree(mine, others, columns)
+      if ahead
+        modelDb.run("COMMIT")
+        return
+      if have > 0 && have < plan.version
+        for step in plan.steps.filter(step => step[0] > have)
+          for statement in step[1].filter(one => sharedRenames.test(one))
+            try
+              modelDb.run(statement)
+            catch e
+              if !sharedGone.test(String(e?.message ?? e))
+                throw e
+        look()
+      let whole = true
+      for key name in schema
+        whole = sharedTable(schema[name], columns[name]) && whole
+      // (Each is `IF NOT EXISTS`: a table that is there, an index that is there, stay as they are.)
+      if !whole || have != plan.version
+        for statement in plan.create
+          modelDb.run(statement)
+      modelDb.query("INSERT INTO mote_apps (app, version, models, at, reads) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(app) DO UPDATE SET version = ?2, models = ?3, at = ?4, reads = ?5").run(sharedApp, plan.version, JSON.stringify(mine), NOW(), plan.reads ?? 1)
+      // (Another app dropped what this one still declares, or the other way round: said, not refused,
+      // since the two are deployed one after the other.)
+      look()
+      for other in others
+        for key name in other.models
+          for key field in other.models[name].fields
+            if columns[name] && columns[name].length && !columns[name].some(c => c.name == field)
+              logLine("warn", "shared database", none, {words: "`" + name + "." + field + "` is not in the shared database any more, and `" + other.app + "` still declared it when it last started: deploy it without the field"})
+      modelDb.run("COMMIT")
+    catch e
+      modelDb.run("ROLLBACK")
+      throw e?.said ? e : Error("the shared database (MOTE_SQL) cannot take this program: " + (e?.message ?? e))
+
+  // `modelShared(schema, plan)`: with MOTE_SQL, the database is brought to
+  // this program's schema here, and the bus is started; without, nothing (the
+  // engine does it, as for a database that is one program's own).
+  fn modelShared(schema, plan) as MXSH
+    sharedApp = String(plan.app ?? "")
+    let set = sharedSetting()
+    if !set
+      return false
+    // One process at a time: the rest wait for it, and then find the work done.
+    let until = Date.now() + 60000
+    while !(wait patient(() => leaseTry("migrate", 30000)))
+      if Date.now() > until
+        throw Error("another back end has held the shared database's `migrate` lease for a minute: is one stuck as it starts?")
+      wait sharedPause(20 + Math.random() * 30)
+    try
+      wait modelFiles()
+      wait sharedMigrate(schema, plan)
+    finally
+      wait patient(() => modelDb.query("UPDATE mote_lease SET until = 0 WHERE name = 'migrate' AND holder = ?").run(sharedMe))
+    subscribe((kind, payload, from) => sharedHear(schema, kind, payload, from))
+    busAdapt({send: sharedSay, listen: sharedListen})
+    return true
+
+  // ---- The bus, carried by the database
+
+  // A row as a record holds it: only what a filter can ask of (text, numbers,
+  // yes or no), which is all that telling whose kept values it touches needs.
+  fn slim(m, row) as shsl
+    if row == none
+      return none
+    let out = {}
+    for key name in m.fields
+      let kind = m.fields[name].kind
+      if kind != "j" && kind != "y"
+        out[name] = row[name] ?? none
+    return out
+
+  // `modelNote(schema, changes)`: what a turn changed, told to the other back
+  // ends, in that turn (kept with it, or undone with it).
+  fn modelNote(schema, changes) as MXN
+    if !sharedSetting()
+      return
+    let said = []
+    for change in changes
+      let m = schema[change.model]
+      let one = {m: change.model, b: slim(m, change.before), a: slim(m, change.after)}
+      // (A row too large to say: only that some row of this model changed.)
+      said.push(JSON.stringify(one).length > 2048 ? {m: change.model, x: 1} : one)
+    // (A turn that changed very many rows: which models, no more.)
+    if said.length > 200
+      said = [...new Set(said.map(one => one.m))].map(name => ({m: name, x: 1}))
+    publish("m", said, true)
+
+  fn sharedWrite(kind, text) as shwr
+    // (A record is for whoever is listening now: a minute on, it goes. That minute is the
+    // machine's, as the listeners' looking is: a clock that was set does not keep records, or drop them.)
+    modelDb.query("INSERT INTO mote_changes (by, app, kind, at, data) VALUES (?, ?, ?, ?, ?)").run(sharedMe, sharedApp, kind, Date.now(), text)
+    if Date.now() - pruned > 10000
+      pruned = Date.now()
+      modelDb.query("DELETE FROM mote_changes WHERE at < ?").run(pruned - 60000)
+
+  // The adapter's `send`. What is said in a write turn goes in that turn;
+  // anything else takes a turn of its own, after whatever was said before it.
+  fn sharedSay(kind, payload, held) as shsy
+    let text = JSON.stringify(payload ?? none)
+    if held || modelHolding()
+      sharedWrite(kind, text)
+      return
+    sayTail = sayTail.then(() => inTurn(() => sharedWrite(kind, text))).catch(e => fault("bus", e, {block: "bus"}))
+
+  // The adapter's `listen`: looks for the others' records. First, whether
+  // anything at all was written since the last look (`PRAGMA data_version`,
+  // which reads no table); only then, the records after the last one read.
+  // Looked at every `poll` milliseconds while there is something to hear, and
+  // less often (ten times as long, half a second at most) after two seconds of nothing.
+  fn sharedListen(deliver) as shln
+    // (A program with no open line has no page to tell; one with jobs has workers to wake.)
+    if typeof CHGH == "undefined" && typeof JOBW == "undefined"
+      return
+    let set = sharedSetting()
+    let {Database} = require("bun:sqlite")
+    pollDb = new Database(modelFolder() + "/app.sqlite", {readonly: true})
+    pollSeen = pollDb.query("SELECT coalesce(max(id), 0) AS id FROM mote_changes").get().id
+    pollLast = Date.now()
+    pollQuiet = Date.now()
+    fn look()
+      let now = Date.now()
+      // (This process stood still for longer than a record is kept: it may have missed some, so every kept value is worked out again.)
+      let missed = now - pollLast > 30000
+      pollLast = now
+      let version = pollDb.query("PRAGMA data_version").get().data_version
+      if version != pollVersion
+        pollVersion = version
+        let rows = pollDb.query("SELECT id, by, app, kind, data FROM mote_changes WHERE id > ? ORDER BY id LIMIT 2000").all(pollSeen)
+        for row in rows
+          pollSeen = row.id
+          if row.by == sharedMe
+            continue
+          pollQuiet = now
+          let payload = undefined
+          try
+            payload = JSON.parse(row.data)
+          catch
+            continue
+          deliver(String(row.kind), payload, {app: String(row.app ?? "")})
+      if missed
+        deliver("all", none, {app: sharedApp})
+    fn again()
+      if !pollDb
+        return
+      try
+        look()
+      catch e
+        if !isBusy(e)
+          fault("bus", e, {block: "bus"})
+      let slow = Date.now() - pollQuiet > 2000
+      pollTimer = setTimeout(again, slow ? Math.max(set.poll, Math.min(set.poll * 10, 500)) : set.poll)
+    pollTimer = setTimeout(again, set.poll)
+
+  // Whether every record the other back ends have written has been heard here.
+  fn sharedHeardAll() as SHQ
+    if !pollDb
+      return true
+    return pollDb.query("SELECT coalesce(max(id), 0) AS id FROM mote_changes WHERE by != ?").get(sharedMe).id <= pollSeen
+
+  // What another back end said, done here. A record is not trusted to be
+  // well made (anything that can write the database can write one): what it
+  // names is looked up, and all it can ever cause is that kept values are
+  // worked out again, each for its own reader, under that reader's rules.
+  fn sharedHear(schema, kind, payload, from) as shhr
+    if kind == "m" && Array.isArray(payload)
+      let changes = []
+      for one in payload
+        if !one || typeof one.m != "string" || !Object.hasOwn(schema, one.m)
+          continue
+        let row = value => value != none && typeof value == "object" && !Array.isArray(value) ? value : none
+        let change = {model: one.m, before: row(one.b), after: row(one.a), wide: !!one.x}
+        if change.wide || change.before || change.after
+          changes.push(change)
+      if changes.length
+        modelTell(schema, changes, 1)
+      return
+    if typeof CHGH == "undefined"
+      return
+    if kind == "all"
+      CHGA()
+    else if kind == "c" && Array.isArray(payload) && typeof payload[0] == "string"
+      CHGH(...payload)
+    // (An event is a program's own: one that another program emitted is not this one's to hear.)
+    else if kind == "e" && Array.isArray(payload) && from.app == sharedApp
+      EMITH(payload[0], payload[1])
+    else if kind == "t" && Array.isArray(payload) && from.app == sharedApp
+      EMITTOH(payload[0], payload[1], payload[2])
+
+// `lock(name, {for: ms})` + a block: the block, run by one at a time of all the back ends at
+// the models' database (the lease `server every … once` takes, under "lock:" and the name).
+// One that finds it held fails at once as "busy". It is kept while the block runs (asked again
+// every third of `for`) and let go at its end, however that comes; a holder that died loses it
+// when `for` is out (60 s unsaid).
+part LCK needs MSH
+  let lockHere as lckh = new Set()
+
+  fn lockTake(name, options) as LCK
+    let key = "lock:" + String(name ?? "")
+    let ms = Math.max(1000, +(options?.for ?? 60000) || 60000)
+    if String(name ?? "") == ""
+      throw Object.assign(Error("lock: a lock has a name"), {said: 1, sort: "invalid"})
+    if lockHere.has(key) || !(wait lease(key, ms))
+      throw Object.assign(Error(`${name} is being done elsewhere: try again when it is done`), {said: 1, sort: "busy", status: 409, more: {lock: String(name)}})
+    lockHere.add(key)
+    let timer = setInterval(() => lease(key, ms).catch(() => none), Math.max(500, ms / 3))
+    timer.unref?.()
+    return {key, timer}
+
+  fn lockGive(held) as LCKG
+    clearInterval(held.timer)
+    lockHere.delete(held.key)
+    try
+      wait leaseDrop(held.key)
+    catch
+      return

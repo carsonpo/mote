@@ -1,0 +1,623 @@
+// Product analytics: every event kept one by one in an analytics store, and asked by time and
+// grouped (docs/analytics.md). Taken with
+//
+//   use "pkg:usage/analytics.mote"
+//
+// beside (or instead of) usage.mote, which it takes too. What the runtime gathers (`usage=on`)
+// and what other programs and sites send to the capture door goes into a log (`UsageLog`), and a
+// consumer of the log moves it, in batches, into the store (`UsageEvents`: analytics.sqlite, or
+// ClickHouse where MOTE_ANALYTICS says). On top of the store: people and what is known of them,
+// a visitor joined to the account they sign in as, cohorts, feature flags with rollouts and
+// exposures, experiments and their readout, saved insights and dashboards, export, and the
+// webhooks a team points elsewhere. Every question asks `usageMay()` first, as usage.mote's do.
+use "./usage.mote"
+use "./features.mote"
+use "./demo.mote"
+use "./insights.mote"
+
+// The log: everything gathered, as it came, for a week. `capture`: the door at POST /capture
+// (and PostHog's /batch/, /e/), for events from outside, with a project's key (MOTE_CAPTURE_KEYS).
+log UsageLog
+  kind: string = ""
+  route: string = ""
+  path: string = ""
+  title: string = ""
+  ms: number = -1
+  ok: bool = true
+  referrer: string = ""
+  country: string = ""
+  browser: string = ""
+  os: string = ""
+  device: string = ""
+  keep 7 days
+  capture
+
+// The store: each thing a person did, for 400 days; and by day, each name's count and people.
+fact UsageEvents
+  kind: string = ""
+  route: string = ""
+  path: string = ""
+  title: string = ""
+  ms: number = -1
+  ok: bool = true
+  referrer: string = ""
+  country: string = ""
+  browser: string = ""
+  os: string = ""
+  device: string = ""
+  keep 400 days
+  rollup daily by app, name, day count, uniq(who)
+
+// What is known of each person beyond what they did: what the program said (`usagePersonSet`), and
+// what a client sent with `$set` (PostHog's). `key`: the app and the person, "app|who".
+model UsagePersonProps
+  key: string key
+  app: string = ""
+  who: string
+  props: json = {}
+  first: time = now
+  last: time = now
+  index app, last
+
+// A cohort: people by what they did (`{did: "checkout", within: 30, times: 2}`), by what is known
+// of them (`{prop: "plan", is: "pro"}`), or named one by one (`{people: ["u1", "u2"]}`).
+model UsageCohortDef
+  id: id
+  app: string = ""
+  name: string
+  rule: json = {}
+  made: time = now
+  index app
+
+// A saved question of the store (`kind`: trend, funnel, retention, paths, stickiness, lifecycle,
+// frequency), and a dashboard of them in order.
+model UsageInsight
+  id: id
+  app: string = ""
+  name: string
+  kind: string
+  query: json = {}
+  made: time = now
+  index app
+
+model UsageBoard
+  id: id
+  app: string = ""
+  name: string
+  insights: json = []
+  last: string = "30 days"
+  made: time = now
+  index app
+
+// An experiment: a feature whose first variant is the control, and an event that is its goal.
+model UsageExperiment
+  id: id
+  app: string = ""
+  name: string
+  flag: string
+  goal: string
+  start: time = now
+  stop: number = 0
+  index app
+
+// Where events are sent as they come (`names`: which; none said, every one), signed with `secret`.
+model UsageHook
+  id: id
+  app: string = ""
+  url: string
+  names: json = []
+  secret: string hidden
+  on: bool = true
+
+shape UsagePersonRow
+  who: string
+  first: number
+  last: number
+  events: number
+  props: json
+
+shape UsagePersonView
+  who: string
+  props: json
+  first: number
+  last: number
+  events: UsageEvents[]
+
+shape UsageVariantRow
+  variant: string
+  exposed: number
+  converted: number
+  rate: number
+  lift: number
+  p: number
+  beat: number
+
+shape UsageReadout
+  name: string
+  flag: string
+  goal: string
+  days: number
+  variants: UsageVariantRow[]
+  significant: bool
+  winner: string
+
+shape UsageAnswer
+  kind: string
+  now: json
+  before: json
+  from: number
+  to: number
+
+// Whether a json value is a text, or a record (Mote has no `typeof`: a value is what it shows as).
+fn usageIsText(v: json): bool = v != none && `${v}` == v
+fn usageIsRecord(v: json): bool = v != none && !Array.isArray(v) && `${v}` == "[object Object]"
+
+// ---- In: the usage seam and the capture door into the log, the log into the store
+
+// An event as the runtime hands it over, as a row of the log: what its browser is and where it is
+// worked out once, the id the browser had until a sign-in kept beside it (to join the two).
+fn usageLogRow(e: UsageEvent, app: string, tech: UsageTech?): json
+  let c = e.client
+  let props: json = {...(e.props ?? {})}
+  if (e.kind == "signin" || e.kind == "signup") && e.anon != none && e.user != none
+    props.anon = e.anon
+  if e.utm != none
+    props.utm = e.utm
+  let country = c == none ? "" : c.country ?? usageZoneCountry(c.zone)
+  return {at: e.at, name: e.name, kind: e.kind, who: e.user ?? e.anon ?? "", session: e.session, app, route: e.route ?? "", path: e.path ?? "", title: e.title ?? "", ms: e.ms ?? -1, ok: e.ok ?? true, referrer: e.referrer ?? "", country, browser: tech?.browser ?? "", os: tech?.os ?? "", device: tech?.device ?? "", props}
+
+// A batch as rows of the log, a program's that is not a person left out (as usage.mote does).
+fn usageLogRows(batch: UsageEvent[], app: string): json
+  let out: json = []
+  let techs: json = {}
+  let kept = usageBotsKept()
+  for e in batch
+    let c = e.client
+    let tech: UsageTech? = none
+    if c != none
+      let key = `${c.webdriver}|${c.brands}|${c.ua}`
+      if techs[key] == none techs[key] = usageTechFor(c)
+      tech = techs[key]
+      if tech?.bot == true && !kept continue
+    out.push(usageLogRow(e, app, tech))
+  return out
+
+// Rows lost to a log that is slow: counted, never waited for (usage never holds anything up).
+fn usageLogLost(n: number, why: string)
+  log(`analytics: ${n} events not kept: ${why}`)
+
+server on usage(batch)
+  let rows = usageLogRows(batch, "")
+  UsageLog.appendAll(rows) else err => usageLogLost(rows.length, `${err}`)
+
+// Several apps, one store: what another program passed over, under its app (as usageTake).
+fn usageTakeEvents(batch: UsageEvent[], app: string)
+  UsageLog.appendAll(usageLogRows(batch, app))?
+
+// The log into the store. A sign-in that says the browser's id until then joins the two, and so
+// does PostHog's `$identify` and `$create_alias`; `$set` is what is known of the person.
+server on UsageLog(batch) as store
+  usageStore(batch)?
+
+fn usageStore(batch: UsageLog[])
+  for e in batch
+    let p: json = e.props ?? {}
+    if (e.kind == "signin" || e.kind == "signup") && usageIsText(p.anon) && e.who != ""
+      UsageEvents.alias(p.anon, e.who)?
+    if e.name == "$identify" && usageIsText(p["$anon_distinct_id"]) && e.who != ""
+      UsageEvents.alias(p["$anon_distinct_id"], e.who)?
+    if e.name == "$create_alias" && usageIsText(p.alias) && e.who != ""
+      UsageEvents.alias(p.alias, e.who)?
+    if usageIsRecord(p["$set"]) && e.who != ""
+      usagePersonMerge(e.app, e.who, p["$set"], e.at)?
+  // (Calls and jobs are the back end's own, counted by usage.mote, and a tab saying it is here is
+  // who is here now, kept by visits.mote: the store is what people did.)
+  UsageEvents.addAll(batch.filter(e => e.kind != "call" && e.kind != "job" && e.kind != "here"))?
+
+// ---- People
+
+fn usagePersonKey(app: string, who: string): string = `${app}|${who}`
+
+// More known of a person: the properties given replace those of the same name.
+fn usagePersonMerge(app: string, who: string, props: json, at: number)
+  let key = usagePersonKey(app, who)
+  let was = UsagePersonProps.get(key)?
+  let clean: json = {}
+  for k in Object.keys(props ?? {}).slice(0, 50)
+    let v = props[k]
+    if usageIsText(v) clean[k] = v.slice(0, 200)
+    else if Number.isFinite(v) || v == true || v == false clean[k] = v
+  if was == none
+    UsagePersonProps.add({key, app, who, props: clean, first: at, last: at})?
+  else
+    UsagePersonProps.set(key, {props: {...was.props, ...clean}, last: at > was.last ? at : was.last})?
+
+// What the program knows of a person and wants to break numbers down by, or target a feature
+// at: `usagePersonSet(me.id, {plan: "pro", company: "Acme"})`.
+fn usagePersonSet(who: string, props: json, app: string?)
+  usagePersonMerge(usageApp(app), who, props, now())?
+
+// The people seen in a span, most recent first, with what is known of each.
+server fn usagePeopleList(days: number, limit: number, app: string?): UsagePersonRow[] requires signedIn
+  usageGuard()?
+  let a = usageApp(app)
+  let seen = UsageEvents.people({last: `${usageSpanDays(days)} days`, where: {app: a}, limit: Math.max(1, Math.min(1000, limit || 100))})?
+  let known = UsagePersonProps.find({app: a, who: seen.map(s => s.who)}, {limit: 1000})?
+  let out: UsagePersonRow[] = []
+  for s in seen
+    let k = known.find(p => p.who == s.who)
+    out.push({who: s.who, first: s.first, last: s.last, events: s.events, props: k?.props ?? {}})
+  return out
+
+// One person: what is known of them, and what they did, newest first.
+server fn usagePerson(who: string, app: string?): UsagePersonView requires signedIn
+  usageGuard()?
+  let a = usageApp(app)
+  let events = UsageEvents.rows({where: {app: a, who}, last: "400 days", limit: 300})?
+  let known = UsagePersonProps.get(usagePersonKey(a, who))?
+  let first = events.length > 0 ? events[events.length - 1].at : 0
+  let last = events.length > 0 ? events[0].at : 0
+  return {who, props: known?.props ?? {}, first, last, events}
+
+// A person forgotten: their events in the store, what is known of them, and usage.mote's rows of
+// them. (The log keeps what it has for its week, and then that goes too.)
+server fn usageForget(who: string, app: string?): number requires signedIn
+  usageGuard()?
+  let a = usageApp(app)
+  let gone = UsageEvents.forget(who)?
+  UsagePersonProps.del(usagePersonKey(a, who))?
+  UsageRaw.del({app: a, who})?
+  UsageSeen.del({app: a, who})?
+  UsageVisitor.del({app: a, who})?
+  UsagePerson.del(usageKey(a, who))?
+  UsageLive.del(usageKey(a, who))?
+  return gone
+
+// ---- Questions of the store
+
+// A span as `last` says it ("30 days"), and the one before it, in milliseconds.
+fn usageSpanMs(last: string): number
+  let parts = last.split(" ")
+  let n = Number(parts[0]) || 30
+  let unit = parts[1] ?? "days"
+  let day = 86400000
+  if last == "today" return day
+  if unit.startsWith("hour") return n * 3600000
+  if unit.startsWith("week") return n * 7 * day
+  if unit.startsWith("month") return n * 30 * day
+  if unit.startsWith("year") return n * 365 * day
+  return n * day
+
+// Any question of the store, as an insight says it: the app put in its filter.
+fn usageAskOf(kind: string, query: json, app: string): json
+  let q: json = {...query, where: {...(query.where ?? {}), app}}
+  if kind == "trend" return UsageEvents.trend(q)?
+  if kind == "funnel" return UsageEvents.funnel(q)?
+  if kind == "retention" return UsageEvents.retention(q)?
+  if kind == "paths" return UsageEvents.paths(q)?
+  if kind == "stickiness" return UsageEvents.stickiness(q)?
+  if kind == "lifecycle" return UsageEvents.lifecycle(q)?
+  if kind == "frequency" return UsageEvents.frequency(q)?
+  fail(`an insight is a trend, funnel, retention, paths, stickiness, lifecycle or frequency, not "${kind}"`)?
+  return []
+
+// A question, and with `compare` the same over the span before it.
+server fn usageAsk(kind: string, query: json, compare: bool, app: string?): UsageAnswer requires signedIn
+  usageGuard()?
+  let a = usageApp(app)
+  let span = usageSpanMs(`${query.last ?? "30 days"}`)
+  let to = now()
+  let from = to - span
+  let current = usageAskOf(kind, query, a)?
+  let before: json = []
+  if compare
+    before = usageAskOf(kind, {...query, last: none, from: from - span, to: from}, a)?
+  return {kind, now: current, before, from, to}
+
+// ---- Saved insights and dashboards
+
+server fn usageInsights(app: string?): UsageInsight[] requires signedIn
+  usageGuard()?
+  return UsageInsight.find({app: usageApp(app)}, {order: "made"})?
+
+server fn usageInsightSave(name: string, kind: string, query: json, app: string?): UsageInsight requires signedIn
+  usageGuard()?
+  usageAskOf(kind, {...query, last: "1 days"}, usageApp(app))?
+  return UsageInsight.add({app: usageApp(app), name: name.slice(0, 120), kind, query})?
+
+server fn usageInsightDrop(id: string): bool requires signedIn
+  usageGuard()?
+  UsageInsight.del(id)?
+  return true
+
+// A saved insight asked over a span, and over the span before it.
+server fn usageInsightRun(id: string, last: string, compare: bool): UsageAnswer requires signedIn
+  usageGuard()?
+  let i = UsageInsight.get(id)?
+  if i == none fail("no such insight")?
+  let one = i ?? {id: "", app: "", name: "", kind: "trend", query: {}, made: 0}
+  return usageAsk(one.kind, {...one.query, last}, compare, one.app)?
+
+server fn usageBoards(app: string?): UsageBoard[] requires signedIn
+  usageGuard()?
+  return UsageBoard.find({app: usageApp(app)}, {order: "made"})?
+
+server fn usageBoardSave(name: string, insights: string[], last: string, app: string?): UsageBoard requires signedIn
+  usageGuard()?
+  return UsageBoard.add({app: usageApp(app), name: name.slice(0, 120), insights, last})?
+
+server fn usageBoardSet(id: string, insights: string[], last: string): bool requires signedIn
+  usageGuard()?
+  UsageBoard.set(id, {insights, last})?
+  return true
+
+// ---- Cohorts
+
+server fn usageCohorts(app: string?): UsageCohortDef[] requires signedIn
+  usageGuard()?
+  return UsageCohortDef.find({app: usageApp(app)}, {order: "made"})?
+
+server fn usageCohortSave(name: string, rule: json, app: string?): UsageCohortDef requires signedIn
+  usageGuard()?
+  return UsageCohortDef.add({app: usageApp(app), name, rule})?
+
+// Who is in a cohort now.
+fn usageCohortPeople(id: string): string[]
+  let c = UsageCohortDef.get(id)?
+  if c == none return []
+  let rule: json = c?.rule ?? {}
+  let app = c?.app ?? ""
+  if Array.isArray(rule.people) return rule.people.map(p => `${p}`)
+  if usageIsText(rule.prop)
+    let all = UsagePersonProps.find({app}, {limit: 100000})?
+    return all.filter(p => `${p.props[rule.prop]}` == `${rule.is}`).map(p => p.who)
+  if usageIsText(rule.did)
+    let within = Math.max(1, Math.min(400, Number(rule.within) || 30))
+    let times = Math.max(1, Number(rule.times) || 1)
+    let seen = UsageEvents.people({name: rule.did, last: `${within} days`, where: {app}, limit: 100000})?
+    return seen.filter(s => s.events >= times).map(s => s.who)
+  return []
+
+server fn usageCohortMembers(id: string): string[] requires signedIn
+  usageGuard()?
+  return usageCohortPeople(id)?
+
+// ---- Experiments
+
+// The normal distribution's CDF (Abramowitz and Stegun 7.1.26, to about 1e-7).
+fn usageNormal(x: number): number
+  let t = 1 / (1 + 0.3275911 * Math.abs(x) / Math.SQRT2)
+  let y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(x * x) / 2)
+  return x >= 0 ? (1 + y) / 2 : (1 - y) / 2
+
+// One variant against the control: the two-sided p-value of a two-proportion z-test, and the chance
+// its rate is the higher (Beta(1 + converted, 1 + not) for each, as normals).
+fn usageCompare(c: number, n: number, c0: number, n0: number): json
+  if n == 0 || n0 == 0 return {p: 1, beat: 0.5}
+  let p1 = c / n
+  let p0 = c0 / n0
+  let pool = (c + c0) / (n + n0)
+  let se = Math.sqrt(pool * (1 - pool) * (1 / n + 1 / n0))
+  let z = se > 0 ? (p1 - p0) / se : 0
+  let a1 = 1 + c
+  let b1 = 1 + n - c
+  let a0 = 1 + c0
+  let b0 = 1 + n0 - c0
+  let m1 = a1 / (a1 + b1)
+  let m0 = a0 / (a0 + b0)
+  let v1 = a1 * b1 / ((a1 + b1) * (a1 + b1) * (a1 + b1 + 1))
+  let v0 = a0 * b0 / ((a0 + b0) * (a0 + b0) * (a0 + b0 + 1))
+  return {p: 2 * (1 - usageNormal(Math.abs(z))), beat: usageNormal((m1 - m0) / Math.sqrt(v1 + v0))}
+
+server fn usageExperiments(app: string?): UsageExperiment[] requires signedIn
+  usageGuard()?
+  return UsageExperiment.find({app: usageApp(app)}, {order: "start"})?
+
+server fn usageExperimentSave(name: string, flag: string, goal: string, app: string?): UsageExperiment requires signedIn
+  usageGuard()?
+  return UsageExperiment.add({app: usageApp(app), name, flag, goal})?
+
+// Of the people who saw each variant (the first one each was shown), how many then reached the goal.
+fn usageReadoutOf(x: UsageExperiment): UsageReadout
+  let end = x.stop > 0 ? x.stop : now()
+  let span: json = {from: x.start, to: end, limit: 100000}
+  let seen = UsageEvents.rows({...span, name: "$feature_flag_called", where: {app: x.app, props: {flag: x.flag}}, order: "at"})?
+  let goals = UsageEvents.rows({...span, name: x.goal, where: {app: x.app}, order: "at"})?
+  let shown: json = {}
+  for s in seen
+    if s.who != "" && shown[s.who] == none && usageIsText(s.props.variant)
+      shown[s.who] = {variant: s.props.variant, at: s.at}
+  let reached: json = {}
+  for g in goals
+    let one = shown[g.who]
+    if one != none && g.at >= one.at reached[g.who] = true
+  let f = UsageFeature.get(usageFeatureKey(x.app, x.flag))?
+  let names: string[] = (f?.variants ?? []).map(v => `${v.key}`)
+  for who in Object.keys(shown)
+    if !names.includes(shown[who].variant) names.push(shown[who].variant)
+  let counts: json = {}
+  for v in names
+    counts[v] = {n: 0, c: 0}
+  for who in Object.keys(shown)
+    let v = shown[who].variant
+    counts[v].n += 1
+    if reached[who] == true counts[v].c += 1
+  let control = names.length > 0 ? names[0] : "control"
+  let n0 = counts[control]?.n ?? 0
+  let c0 = counts[control]?.c ?? 0
+  let rows: UsageVariantRow[] = []
+  let winner = ""
+  let significant = false
+  for v in names
+    let n = counts[v].n
+    let c = counts[v].c
+    let rate = n > 0 ? c / n : 0
+    let base = n0 > 0 ? c0 / n0 : 0
+    let cmp = v == control ? {p: 1, beat: 0.5} : usageCompare(c, n, c0, n0)
+    rows.push({variant: v, exposed: n, converted: c, rate, lift: base > 0 ? rate / base - 1 : 0, p: cmp.p, beat: cmp.beat})
+    if v != control && cmp.p < 0.05 && n >= 30 && n0 >= 30
+      significant = true
+      if winner == "" || rate > (rows.find(r => r.variant == winner)?.rate ?? 0) winner = rate > base ? v : control
+  return {name: x.name, flag: x.flag, goal: x.goal, days: Math.round((end - x.start) / 86400000), variants: rows, significant, winner}
+
+server fn usageExperimentReadout(id: string): UsageReadout requires signedIn
+  usageGuard()?
+  let x = UsageExperiment.get(id)?
+  if x == none fail("no such experiment")?
+  return usageReadoutOf(x ?? {id: "", app: "", name: "", flag: "", goal: "", start: 0, stop: 0})?
+
+// ---- Export, and webhooks
+
+// A question's answer as CSV (a row a line, the fields as columns; a list's items with `;` between).
+// One cell of CSV: quoted where it holds a quote, a comma or a line's end.
+fn usageCell(v: json): string
+  let t = Array.isArray(v) ? v.join(";") : usageIsRecord(v) ? JSON.stringify(v) : `${v ?? ""}`
+  return re.test(t, "[\",\\n]") ? `"${t.replaceAll("\"", "\"\"")}"` : t
+
+fn usageCsv(rows: json): string
+  if !Array.isArray(rows) || rows.length == 0 return ""
+  let cols: string[] = Object.keys(rows[0])
+  return [cols.join(",")].concat(rows.map(r => cols.map(c => usageCell(r[c])).join(","))).join("\n") + "\n"
+
+server fn usageExport(kind: string, query: json, format: string, app: string?): string requires signedIn
+  usageGuard()?
+  let rows = usageAskOf(kind, query, usageApp(app))?
+  return format == "csv" ? usageCsv(rows) : JSON.stringify(rows)
+
+server fn usageHookSave(url: string, names: string[], secret: string, app: string?): string requires signedIn
+  usageGuard()?
+  if !re.test(url, r"^https?://") fail("a webhook is an http or https address")?
+  let h = UsageHook.add({app: usageApp(app), url, names, secret})?
+  return h.id
+
+// Each event, as it comes, posted to each webhook that wants it: `{events: [...]}`, signed with its
+// secret (`x-mote-signature: sha256=<hmac of the body>`). At least once: a hook that does not answer
+// with 2xx is posted the same batch again (the log hands it again), so a receiver goes by `id`.
+server on UsageLog(batch) as hooks
+  usageHooksSend(batch)?
+
+fn usageHooksSend(batch: UsageLog[])
+  let hooks = UsageHook.find({on: true}, {limit: 50})?
+  for h in hooks
+    let names: string[] = h.names ?? []
+    let events = batch.filter(e => e.app == h.app && e.kind != "call" && e.kind != "job" && (names.length == 0 || names.includes(e.name)))
+    if events.length == 0 continue
+    let body = JSON.stringify({events})
+    let mac = (crypto.hmac(h.secret ?? "", body)?).hex()
+    net.send("POST", h.url, {headers: {"content-type": "application/json", "x-mote-signature": `sha256=${mac}`}, body: {events}, timeout: 10000})?
+
+// ---- For the panel (insights.mote)
+
+shape UsageNameRow
+  name: string
+  count: number
+
+shape UsageLoyalty
+  // Each bucket's people: new (first seen then), returning (seen the bucket before too), back
+  // after a gap, and gone quiet (seen the bucket before, not this one).
+  buckets: json
+  // People by how many days, and how many visits, they came in the span; and by how long since they last came.
+  days: json
+  visits: json
+  since: json
+  people: number
+  returning: number
+
+shape UsageFeedRow
+  at: number
+  name: string
+  kind: string
+  who: string
+  path: string
+  country: string
+  device: string
+
+shape UsageFeed
+  rows: UsageFeedRow[]
+  minutes: json
+  hour: number
+
+shape UsageBoardPart
+  insight: UsageInsight
+  answer: UsageAnswer
+
+shape UsageBoardView
+  board: UsageBoard
+  parts: UsageBoardPart[]
+
+// The names done in a span, most first: what the panel's pickers offer.
+server fn usageNames(last: string, app: string?): UsageNameRow[] requires signedIn
+  usageGuard()?
+  let rows = UsageEvents.trend({last, every: "all", by: "name", limit: 60, where: {app: usageApp(app)}})?
+  return rows.filter(r => r.by != "(other)" && r.value > 0).map(r => ({name: r.by, count: r.value}))
+
+// The values a field (or "props.plan") had in a span, most first: what a filter offers.
+server fn usageValues(field: string, last: string, app: string?): UsageNameRow[] requires signedIn
+  usageGuard()?
+  if !re.test(field, r"^(country|device|browser|os|referrer|route|kind|props\.[A-Za-z_$][A-Za-z0-9_$]{0,40})$") fail("a filter is by country, device, browser, os, referrer, route, kind or a property")?
+  let rows = UsageEvents.trend({last, every: "all", by: field, limit: 30, where: {app: usageApp(app)}})?
+  return rows.filter(r => r.by != "(other)" && r.by != "" && r.value > 0).map(r => ({name: r.by, count: r.value}))
+
+// New and returning, how often and how lately: one question for the panel's part on loyalty.
+server fn usageLoyalty(last: string, every: string, where: json, app: string?): UsageLoyalty requires signedIn
+  usageGuard()?
+  let w: json = {...(where ?? {}), app: usageApp(app)}
+  let life = UsageEvents.lifecycle({last, every, where: w})?
+  let days = UsageEvents.frequency({last, count: "days", where: w})?
+  let visits = UsageEvents.frequency({last, count: "sessions", where: w})?
+  let since = UsageEvents.frequency({last, count: "recency", where: w})?
+  let people = days.reduce((n, d) => n + d.people, 0)
+  let once = days.length > 0 ? days[0].people : 0
+  let buckets = life.map(b => ({label: b.bucket, fresh: b.fresh, returning: b.returning, back: b.resurrecting, quiet: -b.dormant}))
+  return {buckets, days, visits, since, people, returning: people - once}
+
+// What happened in the last hour, newest first, and a count each minute of the last thirty.
+server fn usageLiveFeed(app: string?): UsageFeed requires signedIn
+  usageGuard()?
+  let rows = UsageEvents.rows({last: "1 hours", where: {app: usageApp(app), kind: ["screen", "track", "action", "signup", "signin"]}, limit: 40})?
+  let recent = UsageEvents.rows({last: "1 hours", where: {app: usageApp(app)}, limit: 5000})?
+  let t = now()
+  let minutes: json = []
+  for i in Array.from({length: 30}, (v, k) => 29 - k)
+    minutes.push({label: i == 0 ? "now" : `-${i}m`, events: 0})
+  for r in recent
+    let ago = Math.floor((t - r.at) / 60000)
+    if ago >= 0 && ago < 30 minutes[29 - ago].events += 1
+  let out: UsageFeedRow[] = rows.map(r => ({at: r.at, name: r.name, kind: r.kind, who: r.who, path: r.path, country: r.country, device: r.device}))
+  return {rows: out, minutes, hour: recent.length}
+
+// A dashboard: each of its insights asked over the board's span (or the one given), with the span before.
+server fn usageBoardRun(id: string, last: string, compare: bool): UsageBoardView requires signedIn
+  usageGuard()?
+  let b = UsageBoard.get(id)?
+  if b == none fail("no such dashboard")?
+  let board = b ?? {id: "", app: "", name: "", insights: [], last: "30 days", made: 0}
+  let span = last != "" ? last : board.last
+  let parts: UsageBoardPart[] = []
+  for i in board.insights ?? []
+    let one = UsageInsight.get(`${i}`)?
+    if one != none
+      let insight = one ?? {id: "", app: "", name: "", kind: "trend", query: {}, made: 0}
+      parts.push({insight, answer: usageAsk(insight.kind, {...insight.query, last: span}, compare, insight.app)?})
+  return {board, parts}
+
+server fn usageBoardDrop(id: string): bool requires signedIn
+  usageGuard()?
+  UsageBoard.del(id)?
+  return true
+
+// The demo's numbers, for a panel that has none yet (the playground's): made once, under `app`.
+server fn usageDemo(app: string): number requires signedIn
+  usageGuard()?
+  if !re.test(app, r"^[a-z][a-z0-9-]{1,30}$") fail("the demo's app is a short name")?
+  return usageDemoSeed(app, 600, 56)?
+
+// An insight saved and put on the first dashboard (one is made where there is none).
+server fn usageInsightPin(name: string, kind: string, query: json, app: string?): UsageInsight requires signedIn
+  let one = usageInsightSave(name, kind, query, app)?
+  let boards = UsageBoard.find({app: usageApp(app)}, {order: "made", limit: 1})?
+  if boards.length == 0
+    UsageBoard.add({app: usageApp(app), name: "Dashboard", insights: [one.id], last: "30 days"})?
+  else
+    UsageBoard.set(boards[0].id, {insights: [...(boards[0].insights ?? []), one.id]})?
+  return one

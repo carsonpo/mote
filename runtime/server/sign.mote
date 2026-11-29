@@ -1,0 +1,513 @@
+// Signatures with a key pair, on the back end, over the WebCrypto Bun has:
+// `crypto.sign(privateKey, data, {alg, der})` and `crypto.verify(publicKey, data,
+// signature, {alg, der})`, and, for tokens another service signed (a JWT),
+// `crypto.jwt.read(token)` (taken apart, nothing checked) and
+// `crypto.jwt.verify(token, keys, {aud, iss, leeway})` (checked, then its payload).
+//
+// alg is "RS256", "RS384", "RS512" (RSA, PKCS #1 v1.5), "PS256" (RSA-PSS, SHA-256,
+// a salt of 32 bytes), "ES256", "ES384" (ECDSA on P-256 and P-384; the signature is
+// r and s end to end, as a JWT carries it, or with `der: true` the DER sequence
+// that X.509, WebAuthn and SendGrid's webhooks write), "EdDSA" (Ed25519), or "RS1"
+// (RSA, PKCS #1 v1.5, SHA-1: checked only, never signed with, for the services that
+// still sign so, as Amazon SNS's signature version 1).
+//
+// A key is PEM text or a JWK (a record, or its JSON). In PEM: a public key
+// ("PUBLIC KEY", SPKI; "RSA PUBLIC KEY", PKCS #1), a certificate ("CERTIFICATE":
+// its public key), or a private key ("PRIVATE KEY", PKCS #8; "RSA PRIVATE KEY",
+// PKCS #1, as GitHub Apps hand them out; "EC PRIVATE KEY", SEC 1). There is no HMAC
+// among them on purpose: a token whose header says HS256 is never checked against
+// a public key as if that key were a shared secret. HS256 is a token's alg only
+// where the key is given as a shared secret, `{secret: …}`, and nowhere else.
+//
+// Beside them: `crypto.jwt.sign(key, claims, {alg, kid})` (a token this back end
+// signs), `crypto.keyPair(alg)` (a new pair, as JWKs, named by its RFC 7638
+// thumbprint), `crypto.cert(pem)` (a certificate read: its public key, who it is
+// of and by, when it holds, its fingerprints), and `crypto.seal(key, data, {aad})`
+// / `crypto.open(key, sealed, {aad})` (AES-256-GCM, for what is kept and must not
+// be read by whoever reads the database: a refresh token, a second factor's
+// secret). (Until another branch's crypto.seal is on main, it is here: the merge
+// keeps one.)
+
+host crypto, atob, btoa
+
+part SIG needs CLK
+  let signAlgs as sgal = {
+    RS256: {name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", kty: "RSA"}
+    RS384: {name: "RSASSA-PKCS1-v1_5", hash: "SHA-384", kty: "RSA"}
+    RS512: {name: "RSASSA-PKCS1-v1_5", hash: "SHA-512", kty: "RSA"}
+    PS256: {name: "RSA-PSS", hash: "SHA-256", kty: "RSA", salt: 32}
+    ES256: {name: "ECDSA", namedCurve: "P-256", hash: "SHA-256", kty: "EC", size: 32}
+    ES384: {name: "ECDSA", namedCurve: "P-384", hash: "SHA-384", kty: "EC", size: 48}
+    EdDSA: {name: "Ed25519", kty: "OKP"}
+    RS1: {name: "RSASSA-PKCS1-v1_5", hash: "SHA-1", kty: "RSA", check: 1}
+  }
+
+  fn signSaid(why) as sgno = Object.assign(Error(why), {said: 1, sort: "invalid"})
+
+  fn signAlg(options) as sgag
+    let alg = options?.alg
+    if !Object.hasOwn(signAlgs, String(alg))
+      throw signSaid("alg is \"RS256\", \"RS384\", \"RS512\", \"PS256\", \"ES256\", \"ES384\", \"EdDSA\" or (to check only) \"RS1\", and this is " + JSON.stringify(alg ?? none))
+    return signAlgs[alg]
+
+  // What WebCrypto's sign and verify are told: the hash for ECDSA, the salt's length for PSS.
+  fn signHow(alg) as sghw = alg.salt ? {name: alg.name, saltLength: alg.salt} : alg.hash ? {name: alg.name, hash: alg.hash} : {name: alg.name}
+
+  // Text or bytes, as bytes.
+  fn signBytes(data) as sgby = typeof data == "string" ? new TextEncoder().encode(data) : data
+
+  // base64url, both ways (what a JWT and a JWK are written in).
+  fn fromUrl64(text) as sgf64
+    let plain = String(text).replace(new RegExp("-", "g"), "+").replace(new RegExp("_", "g"), "/")
+    if !new RegExp("^[A-Za-z0-9+/]*={0,2}$").test(plain)
+      throw signSaid("that is not base64url")
+    return Uint8Array.from(atob(plain), one => one.charCodeAt(0))
+
+  // ---- DER, as much as keys and certificates need
+
+  // The element at `at`: {tag, start (of its content), end}. Only definite lengths, as DER has.
+  fn derAt(der, at) as dera
+    if at + 2 > der.length
+      throw signSaid("that is not DER: it ends too soon")
+    let tag = der[at]
+    let len = der[at + 1]
+    let start = at + 2
+    if len & 0x80
+      let count = len & 0x7f
+      if count < 1 || count > 4 || start + count > der.length
+        throw signSaid("that is not DER: a length it cannot have")
+      len = 0
+      for i in 0..count
+        len = len * 256 + der[start + i]
+      start += count
+    if start + len > der.length
+      throw signSaid("that is not DER: it ends too soon")
+    return {tag, at, start, end: start + len}
+
+  // The elements inside a constructed one, in order.
+  fn derItems(der, el) as deri
+    let out = []
+    let at = el.start
+    while at < el.end
+      let one = derAt(der, at)
+      out.push(one)
+      at = one.end
+    return out
+
+  // An element written: a tag, a length, the content.
+  fn derMake(tag, content) as derm
+    let len = content.length
+    let head = len < 128 ? [len] : len < 256 ? [0x81, len] : len < 65536 ? [0x82, len >> 8, len & 255] : [0x83, len >> 16, (len >> 8) & 255, len & 255]
+    let out = new Uint8Array(1 + head.length + content.length)
+    out[0] = tag
+    out.set(head, 1)
+    out.set(content, 1 + head.length)
+    return out
+
+  fn derJoin(parts) as derj
+    let out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0))
+    let at = 0
+    for part in parts
+      out.set(part, at)
+      at += part.length
+    return out
+
+  // An OID's content, as dotted text.
+  fn derOid(der, el) as dero
+    let bytes = der.subarray(el.start, el.end)
+    let parts = []
+    let value = 0
+    for byte in bytes
+      value = value * 128 + (byte & 0x7f)
+      if !(byte & 0x80)
+        if !parts.length
+          parts.push(value < 80 ? Math.floor(value / 40) : 2, value < 80 ? value % 40 : value - 80)
+        else
+          parts.push(value)
+        value = 0
+    return parts.join(".")
+
+  // The two OIDs a PKCS #8 or SPKI wrapper names an RSA or an EC key by.
+  let derRsa as derrs = Uint8Array.from([0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00])
+  let derCurves as dercv = {"P-256": [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07], "P-384": [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]}
+  let derEc as derec = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+
+  // The DER of the first PEM block with one of these labels: [label, der], or none.
+  fn pemBlock(text, labels) as pemb
+    for label in labels
+      let found = new RegExp("-----BEGIN " + label + "-----([A-Za-z0-9+/=\\s]+)-----END " + label + "-----").exec(text)
+      if found
+        try
+          return [label, Uint8Array.from(atob(found[1].replace(new RegExp("\\s", "g"), "")), one => one.charCodeAt(0))]
+        catch
+          throw signSaid("that PEM's " + label + " is not base64")
+    return none
+
+  // A private key in PEM, as PKCS #8 DER: PKCS #1 and SEC 1 keys wrapped as PKCS #8 has them.
+  fn privateDer(text, alg) as pvdr
+    let block = pemBlock(text, ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])
+    if !block
+      throw signSaid(text.includes("ENCRYPTED PRIVATE KEY") ? "that private key is encrypted with a password: write it out without one (openssl pkcs8 -topk8 -nocrypt)" : "a private key in PEM begins -----BEGIN PRIVATE KEY----- (PKCS #8), -----BEGIN RSA PRIVATE KEY----- (PKCS #1) or -----BEGIN EC PRIVATE KEY-----")
+    let [label, der] = block
+    if label == "RSA PRIVATE KEY"
+      return derMake(0x30, derJoin([Uint8Array.from([2, 1, 0]), derRsa, derMake(0x04, der)]))
+    if label == "EC PRIVATE KEY"
+      let curve = derCurves[alg.namedCurve ?? ""]
+      if !curve
+        throw signSaid("an EC private key signs ES256 or ES384")
+      return derMake(0x30, derJoin([Uint8Array.from([2, 1, 0]), derMake(0x30, Uint8Array.from([...derEc, ...curve])), derMake(0x04, der)]))
+    return der
+
+  // A public key in PEM, as SPKI DER: from a PKCS #1 key, or a certificate's.
+  fn publicDer(text) as pbdr
+    let block = pemBlock(text, ["PUBLIC KEY", "RSA PUBLIC KEY", "CERTIFICATE"])
+    if !block
+      throw signSaid(text.includes("PRIVATE KEY") ? "that is a private key: a signature is checked with the public one" : "a public key in PEM begins -----BEGIN PUBLIC KEY-----, -----BEGIN RSA PUBLIC KEY----- or -----BEGIN CERTIFICATE-----")
+    let [label, der] = block
+    if label == "RSA PUBLIC KEY"
+      return derMake(0x30, derJoin([derRsa, derMake(0x03, derJoin([Uint8Array.from([0]), der]))]))
+    if label == "CERTIFICATE"
+      return certParts(der).spki
+    return der
+
+  // ---- Certificates (X.509): read, never checked here against who issued them.
+
+  let certNames as crtn = {"2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.10": "O", "2.5.4.11": "OU", "2.5.4.5": "serialNumber", "1.2.840.113549.1.9.1": "emailAddress", "0.9.2342.19200300.100.1.25": "DC"}
+
+  // A string of a Name, of whichever kind it is written in.
+  fn certText(der, el) as crtt
+    let bytes = der.subarray(el.start, el.end)
+    if el.tag == 0x1e
+      let out = ""
+      for i in 0..bytes.length by 2
+        out += String.fromCharCode(bytes[i] * 256 + (bytes[i + 1] ?? 0))
+      return out
+    return new TextDecoder().decode(bytes)
+
+  // A Name as text, its parts in the order written: "C=US, O=Example, CN=example.com".
+  fn certName(der, el) as crtm
+    let parts = []
+    for set in derItems(der, el)
+      for pair in derItems(der, set)
+        let [oid, value] = derItems(der, pair)
+        let id = derOid(der, oid)
+        parts.push((certNames[id] ?? id) + "=" + certText(der, value))
+    return parts.join(", ")
+
+  // UTCTime or GeneralizedTime, as ms since 1970.
+  fn certTime(der, el) as crtw
+    let text = new TextDecoder().decode(der.subarray(el.start, el.end))
+    let full = el.tag == 0x17 ? (+text.slice(0, 2) < 50 ? "20" : "19") + text : text
+    let at = Date.UTC(+full.slice(0, 4), +full.slice(4, 6) - 1, +full.slice(6, 8), +full.slice(8, 10), +full.slice(10, 12), +(full.slice(12, 14) || 0))
+    if !Number.isFinite(at)
+      throw signSaid("that certificate's dates cannot be read")
+    return at
+
+  // The parts of a certificate's DER that are read.
+  fn certParts(der) as crtp
+    let outer = derAt(der, 0)
+    let tbs = derItems(der, outer)[0]
+    let fields = derItems(der, tbs)
+    // (The version is there when it is not 1, as [0].)
+    let i = fields[0]?.tag == 0xa0 ? 1 : 0
+    if outer.tag != 0x30 || !tbs || fields.length < i + 6
+      throw signSaid("that is not a certificate")
+    let validity = derItems(der, fields[i + 3])
+    let spki = fields[i + 5]
+    return {serial: der.subarray(fields[i].start, fields[i].end), issuer: certName(der, fields[i + 2]), notBefore: certTime(der, validity[0]), notAfter: certTime(der, validity[1]), subject: certName(der, fields[i + 4]), spki: der.slice(spki.at, spki.end)}
+
+  fn hexOf(bytes) as sghx = [...bytes].map(x => x.toString(16).padStart(2, "0")).join("")
+
+  fn spkiPem(der) as sgpm
+    let text = ""
+    for byte in der
+      text += String.fromCharCode(byte)
+    return "-----BEGIN PUBLIC KEY-----\n" + btoa(text).match(new RegExp(".{1,64}", "g")).join("\n") + "\n-----END PUBLIC KEY-----\n"
+
+  // `crypto.cert(pem)`: {publicKey (PEM), subject, issuer, notBefore, notAfter, serial,
+  // sha1, sha256}: what a certificate says, and the hashes of its DER (its fingerprints, in
+  // hex). Nothing is checked: not who issued it, not whether it holds now.
+  fn cert(text) as CERT
+    let block = pemBlock(String(text ?? ""), ["CERTIFICATE"])
+    if !block
+      throw signSaid("a certificate in PEM begins -----BEGIN CERTIFICATE-----")
+    let der = block[1]
+    let parts = certParts(der)
+    return {publicKey: spkiPem(parts.spki), subject: parts.subject, issuer: parts.issuer, notBefore: parts.notBefore, notAfter: parts.notAfter, serial: hexOf(parts.serial), sha1: hexOf(new Uint8Array(wait crypto.subtle.digest("SHA-1", der))), sha256: hexOf(new Uint8Array(wait crypto.subtle.digest("SHA-256", der)))}
+
+  // ---- ECDSA signatures, both ways between r‖s and DER
+
+  // DER's INTEGER of a big-endian number, as few bytes as it needs, and a 0 before a high bit.
+  fn derInt(bytes) as derin
+    let at = 0
+    while at < bytes.length - 1 && bytes[at] == 0
+      at += 1
+    let rest = bytes.subarray(at)
+    return derMake(0x02, rest[0] & 0x80 ? derJoin([Uint8Array.from([0]), rest]) : rest)
+
+  fn rawToDer(raw, size) as sgrd
+    if raw.length != size * 2
+      throw signSaid("that is not an ECDSA signature of this curve")
+    return derMake(0x30, derJoin([derInt(raw.subarray(0, size)), derInt(raw.subarray(size))]))
+
+  fn derToRaw(der, size) as sgdr
+    let outer = derAt(der, 0)
+    let items = outer.tag == 0x30 && outer.end == der.length ? derItems(der, outer) : []
+    if items.length != 2 || items.some(one => one.tag != 2)
+      throw signSaid("that is not an ECDSA signature in DER (a sequence of two integers)")
+    let out = new Uint8Array(size * 2)
+    for [k, one] in items.entries()
+      let bytes = der.subarray(one.start, one.end)
+      let at = 0
+      while at < bytes.length && bytes[at] == 0
+        at += 1
+      let num = bytes.subarray(at)
+      if num.length > size
+        throw signSaid("that is not an ECDSA signature of this curve")
+      out.set(num, k * size + size - num.length)
+    return out
+
+  // A key, read: PEM text, a JWK as a record, or a JWK as JSON text.
+  // (`secret`: a private key, to sign with.) A key that is not of the kind the
+  // alg asks for is refused, whatever it says of itself.
+  fn signKey(key, alg, secret) as sgky
+    let ops = [secret ? "sign" : "verify"]
+    let how = alg.namedCurve ? {name: alg.name, namedCurve: alg.namedCurve} : alg.hash ? {name: alg.name, hash: alg.hash} : {name: alg.name}
+    let jwk = key
+    if typeof key == "string" && key.includes("-----BEGIN")
+      let der = secret ? privateDer(key, alg) : publicDer(key)
+      try
+        return wait crypto.subtle.importKey(secret ? "pkcs8" : "spki", der, how, false, ops)
+      catch
+        throw signSaid("that key is not one " + alg.kty + " key for this alg")
+    if typeof key == "string"
+      try
+        jwk = JSON.parse(key)
+      catch
+        throw signSaid("a key is PEM text or a JWK")
+    if jwk == none || typeof jwk != "object" || jwk.kty != alg.kty
+      throw signSaid("that key is not of the kind this alg signs with (" + alg.kty + ")")
+    if !secret && jwk.d != none
+      throw signSaid("that is a private key: a signature is checked with the public one")
+    try
+      // (Only what says what the key is: a JWK's own `alg`, `use` and `key_ops` are checked by the caller, or not at all.)
+      let {kty, n, e, d, p, q, dp, dq, qi, crv, x, y} = jwk
+      return wait crypto.subtle.importKey("jwk", {kty, n, e, d, p, q, dp, dq, qi, crv, x, y}, how, false, ops)
+    catch
+      throw signSaid("that key is not one " + alg.kty + " key for this alg")
+
+  // `crypto.sign(privateKey, data, {alg, der})`: the signature, as bytes.
+  fn sign(key, data, options) as SIGN
+    let alg = signAlg(options)
+    if alg.check
+      throw signSaid("RS1 is for checking what others signed: SHA-1 is not signed with here (RS256 is)")
+    let made = new Uint8Array(wait crypto.subtle.sign(signHow(alg), wait signKey(key, alg, true), signBytes(data)))
+    return options?.der && alg.size ? rawToDer(made, alg.size) : made
+
+  // `crypto.verify(publicKey, data, signature, {alg, der})`: whether the signature is that key's of that data.
+  // (A signature given as text is base64url, as a JWT writes it.)
+  fn verify(key, data, signature, options) as SIGV
+    let alg = signAlg(options)
+    let given = typeof signature == "string" ? fromUrl64(signature) : signature
+    if options?.der && alg.size
+      given = derToRaw(given, alg.size)
+    return wait crypto.subtle.verify(signHow(alg), wait signKey(key, alg, false), given, signBytes(data))
+
+  // `crypto.jwt.read(token)`: {header, payload, signed, signature}, as the token says them.
+  // NOTHING IS CHECKED: whoever made the token wrote every word of it.
+  fn jwtRead(token) as JWTR
+    let parts = String(token ?? "").split(".")
+    if parts.length != 3 || !parts[0] || !parts[1]
+      throw signSaid("that is not a token: a JWT is three parts with dots between")
+    let piece = text =>
+      try
+        let value = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(fromUrl64(text)))
+        if value == none || typeof value != "object" || Array.isArray(value)
+          throw signSaid("")
+        return value
+      catch
+        throw signSaid("that is not a token: its header and payload are JSON records in base64url")
+    return wait {header: piece(parts[0]), payload: piece(parts[1]), signed: parts[0] + "." + parts[1], signature: fromUrl64(parts[2])}
+
+  // A shared secret for HS256, as it is given: `{secret: text or bytes}`; none for any other key.
+  // (At least 32 bytes, the hash's own length, as RFC 7518 3.2 asks.)
+  fn jwtSecret(key) as jwsk
+    if key == none || typeof key != "object" || Array.isArray(key) || !Object.hasOwn(key, "secret")
+      return none
+    let secret = signBytes(key.secret ?? "")
+    if !(secret instanceof Uint8Array) || secret.length < 32
+      throw signSaid("a shared secret for HS256 is at least 32 bytes")
+    return secret
+
+  fn jwtHmac(secret, signed) as jwhm
+    let key = wait crypto.subtle.importKey("raw", secret, {name: "HMAC", hash: "SHA-256"}, false, ["sign"])
+    return new Uint8Array(wait crypto.subtle.sign("HMAC", key, signBytes(signed)))
+
+  // base64url without padding, as a token is written.
+  fn toUrl64(data) as sgt64
+    let text = ""
+    for byte in signBytes(data)
+      text += String.fromCharCode(byte)
+    return btoa(text).replace(new RegExp(r"\+", "g"), "-").replace(new RegExp("/", "g"), "_").replace(new RegExp("=+$"), "")
+
+  // `crypto.jwt.sign(key, claims, {alg, kid, typ})`: a token. `key` is a private key (PEM or
+  // JWK) for RS256, PS256, ES256 and EdDSA, or `{secret}` for HS256. The claims are signed as
+  // given: the caller says `exp`, `iat`, `iss`, `aud` (the jwt extension does).
+  fn jwtSign(key, claims, options) as JWTS
+    if claims == none || typeof claims != "object" || Array.isArray(claims)
+      throw signSaid("a token's claims are a record")
+    let name = options?.alg
+    let secret = jwtSecret(key)
+    if (name == "HS256") != (secret != none)
+      throw signSaid(secret != none ? "a shared secret signs HS256 tokens only: say {alg: \"HS256\"}" : name == "HS256" ? "HS256 is signed with a shared secret, given as {secret: …}" : "")
+    if name != "HS256"
+      signAlg(options)
+    let header = {alg: name, typ: options?.typ ?? "JWT"}
+    if options?.kid != none
+      header.kid = String(options.kid)
+    let signed = toUrl64(JSON.stringify(header)) + "." + toUrl64(JSON.stringify(claims))
+    let signature = secret ? wait jwtHmac(secret, signed) : wait sign(key, signed, {alg: name})
+    return signed + "." + toUrl64(signature)
+
+  // `crypto.keyPair(alg)`: a new key pair for that alg, {private, public, kid}: two JWKs, each
+  // with its `kid` (the RFC 7638 thumbprint of the public key), `alg` and `use: "sig"`.
+  fn keyPair(alg) as KEYP
+    let a = signAlg({alg})
+    if a.check
+      throw signSaid("RS1 is for checking only: no key is made for it")
+    let how = a.namedCurve ? {name: a.name, namedCurve: a.namedCurve} : a.kty == "RSA" ? {name: a.name, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: a.hash} : {name: a.name}
+    let pair = wait crypto.subtle.generateKey(how, true, ["sign", "verify"])
+    let pub = wait crypto.subtle.exportKey("jwk", pair.publicKey)
+    let priv = wait crypto.subtle.exportKey("jwk", pair.privateKey)
+    let kid = wait thumbprint(pub)
+    let tidy = jwk =>
+      let {kty, crv, n, e, x, y, d, p, q, dp, dq, qi} = jwk
+      return JSON.parse(JSON.stringify({kty, crv, n, e, x, y, d, p, q, dp, dq, qi, kid, alg, use: "sig"}))
+    return {private: tidy(priv), public: tidy(pub), kid}
+
+  // A public key's RFC 7638 thumbprint: the SHA-256 of its members that say what it is, in
+  // the order of their names, with nothing between, in base64url.
+  fn thumbprint(jwk) as KEYT
+    let k = typeof jwk == "string" ? JSON.parse(jwk) : jwk
+    let members = k?.kty == "RSA" ? {e: k.e, kty: k.kty, n: k.n} : k?.kty == "EC" ? {crv: k.crv, kty: k.kty, x: k.x, y: k.y} : k?.kty == "OKP" ? {crv: k.crv, kty: k.kty, x: k.x} : none
+    if !members || Object.values(members).some(v => typeof v != "string")
+      throw signSaid("a thumbprint is of an RSA, EC or OKP key, as a JWK")
+    return toUrl64(new Uint8Array(wait crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(members)))))
+
+  // The AES-256-GCM key `crypto.seal` and `crypto.open` use: HKDF-SHA256 of what was given
+  // (a text or bytes, at least 16 bytes: a `secret`), so that any long secret will do.
+  fn sealKey(key, use) as slky
+    let material = signBytes(key ?? "")
+    if !(material instanceof Uint8Array) || material.length < 16
+      throw signSaid("a key to seal with is at least 16 bytes: keep one in a secret (crypto.random(32) makes one)")
+    let base = wait crypto.subtle.importKey("raw", material, "HKDF", false, ["deriveKey"])
+    return wait crypto.subtle.deriveKey({name: "HKDF", hash: "SHA-256", salt: new TextEncoder().encode("mote seal 1"), info: new Uint8Array(0)}, base, {name: "AES-GCM", length: 256}, false, [use])
+
+  // `crypto.seal(key, data, {aad})`: the data (a text or bytes) sealed, as bytes: 1 (the form),
+  // twelve random bytes, then what AES-256-GCM made of it with its tag. `aad`: what it is bound
+  // to (a row's id, say), which `crypto.open` must be given again.
+  fn seal(key, data, options) as SEAL
+    let iv = crypto.getRandomValues(new Uint8Array(12))
+    let aad = options?.aad != none ? {additionalData: signBytes(String(options.aad))} : {}
+    let made = new Uint8Array(wait crypto.subtle.encrypt({name: "AES-GCM", iv, ...aad}, wait sealKey(key, "encrypt"), signBytes(data)))
+    let out = new Uint8Array(13 + made.length)
+    out[0] = 1
+    out.set(iv, 1)
+    out.set(made, 13)
+    return out
+
+  // `crypto.open(key, sealed, {aad})`: the bytes that were sealed. Fails for anything that is not
+  // what `crypto.seal` made with this key (and this `aad`): changed by one bit, or made with another.
+  fn unseal(key, sealed, options) as OPEN
+    let given = typeof sealed == "string" ? fromUrl64(sealed) : sealed
+    if !(given instanceof Uint8Array) || given.length < 29 || given[0] != 1
+      throw signSaid("that is not something crypto.seal made")
+    let aad = options?.aad != none ? {additionalData: signBytes(String(options.aad))} : {}
+    try
+      return new Uint8Array(wait crypto.subtle.decrypt({name: "AES-GCM", iv: given.slice(1, 13), ...aad}, wait sealKey(key, "decrypt"), given.slice(13)))
+    catch
+      throw signSaid("that was not sealed with this key, or it was changed since")
+
+  // `crypto.jwt.verify(token, keys, {aud, iss, leeway, algs, maxAge})`: the token's payload,
+  // once its signature is one of these keys' and its claims hold. `keys` is a JWKS ({keys:
+  // […]}), a list of JWKs, one JWK, or one key in PEM; or `{secret}`, a shared secret, for
+  // HS256 and for nothing else. Refused: an alg that is not RS256, PS256, ES256 or EdDSA
+  // (`none`, and every HMAC: a public key is never taken for a shared secret), or, with a
+  // secret, one that is not HS256; an alg `algs` does not list; a key of another kind than
+  // the alg's, or one that says another alg or a use that is not signing; no key of the
+  // token's `kid`; a token with no `exp`, or past it, or before its `nbf`, or made after now
+  // (`iat`), give or take `leeway` seconds (60 unsaid); older than `maxAge` seconds by its
+  // `iat`, when that is asked; an `aud` or an `iss` that is not the one asked for.
+  fn jwtVerify(token, keys, options) as JWTV
+    let read = wait jwtRead(token)
+    let name = read.header.alg
+    let secret = jwtSecret(keys)
+    if options?.algs != none && ![].concat(options.algs).includes(name)
+      throw signSaid("this token says alg " + JSON.stringify(name ?? none) + ", which is not among those asked for (" + [].concat(options.algs).join(", ") + ")")
+    if secret
+      if name != "HS256"
+        throw signSaid("this token says alg " + JSON.stringify(name ?? none) + ": a shared secret checks HS256 tokens only")
+      if !sameSig(wait jwtHmac(secret, read.signed), read.signature)
+        throw signSaid("this token's signature is not this secret's")
+    else
+      wait jwtKeyed(read, name, keys)
+    let claims = read.payload
+    // (The back end's one clock: a test that set it checks a token by it.)
+    let now = NOW() / 1000
+    let leeway = Math.max(0, +(options?.leeway ?? 60) || 0)
+    if typeof claims.exp != "number"
+      throw signSaid("this token does not say when it ends (exp)")
+    if now > claims.exp + leeway
+      throw signSaid("this token has ended")
+    if claims.nbf != none && (typeof claims.nbf != "number" || now < claims.nbf - leeway)
+      throw signSaid("this token is not good yet")
+    if claims.iat != none && (typeof claims.iat != "number" || now < claims.iat - leeway)
+      throw signSaid("this token says it was made later than now (iat)")
+    if options?.maxAge != none && (typeof claims.iat != "number" || now > claims.iat + +options.maxAge + leeway)
+      throw signSaid("this token is older than may be taken (iat, maxAge)")
+    if options?.iss != none && ![].concat(options.iss).includes(claims.iss)
+      throw signSaid("this token is from " + JSON.stringify(claims.iss ?? none) + ", not " + JSON.stringify(options.iss))
+    if options?.aud != none
+      let wanted = [].concat(options.aud)
+      let said = [].concat(claims.aud ?? [])
+      if !said.some(one => wanted.includes(one))
+        throw signSaid("this token is for " + JSON.stringify(claims.aud ?? none) + ", not " + JSON.stringify(options.aud))
+    return claims
+
+  // Two signatures alike, in a time that does not say where they differ.
+  fn sameSig(a, b) as sgeq
+    if a.length != b.length
+      return false
+    let diff = 0
+    for i in 0..a.length
+      diff |= a[i] ^ b[i]
+    return diff == 0
+
+  // The signature of a token, against public keys: one of them signed it, or it fails.
+  fn jwtKeyed(read, name, keys) as jwky
+    if !Object.hasOwn(signAlgs, String(name)) || name == "RS1"
+      throw signSaid("this token says alg " + JSON.stringify(name ?? none) + ": only RS256, RS384, RS512, PS256, ES256, ES384 and EdDSA are checked against public keys")
+    let alg = signAlgs[name]
+    // (A list has a `keys` of its own, which is not a JWKS's.)
+    let inside = given => Array.isArray(given) || typeof given != "object" ? given : given?.keys ?? given
+    let all = inside(keys)
+    if typeof all == "string" && !all.includes("-----BEGIN")
+      try
+        all = inside(JSON.parse(all))
+      catch
+        throw signSaid("the keys are a JWKS, a list of JWKs, a JWK, or a key in PEM")
+    let list = Array.isArray(all) ? all : [all]
+    let fits = list.filter(key => typeof key == "string" || (key && key.kty == alg.kty && (key.alg == none || key.alg == name) && (key.use == none || key.use == "sig") && (read.header.kid == none || key.kid == none || key.kid == read.header.kid)))
+    // (A token that names a key is checked against that key, when the keys have names.)
+    if read.header.kid != none && fits.some(key => key.kid == read.header.kid)
+      fits = fits.filter(key => typeof key == "string" || key.kid == read.header.kid)
+    let good = false
+    for key in fits
+      try
+        good = wait verify(key, read.signed, read.signature, {alg: name})
+      catch
+        good = false
+      if good
+        break
+    if !good
+      throw signSaid(fits.length ? "this token's signature is not one of these keys'" : "none of these keys is one this token could be signed with (" + name + (read.header.kid != none ? ", kid " + JSON.stringify(read.header.kid) : "") + ")")

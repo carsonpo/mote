@@ -1,0 +1,1299 @@
+// Slick: the workspace's settings, for its owner and admins
+// (/<slug>/admin). Seven tabs: the workspace itself (name, icon, what it is
+// for, the channels a new member is put in, who may make channels and
+// invite), its members (roles, deactivating, removing, handing the
+// workspace over), invitations (also for a guest, limited to chosen
+// channels), its own emoji, the record of what admins did, taking the data
+// out, and the two things that cannot be taken back lightly (archive,
+// delete).
+//
+// EVERY server fn here asks again who is calling (`roleOf`), whatever the
+// page showed: a member or a guest who calls one by hand is refused.
+//
+// Also here, because the back end must do them whoever asks:
+//   - a new member (never a guest) is put in the workspace's default channels;
+//   - nothing is written in an archived workspace.
+// And one thing every file may use: `SpaceIcon` (session.mote) shows a
+// workspace's picture, kept as an Upload named "workspace-icon".
+
+// ---- Who is calling. "owner" or "admin"; anyone else is refused.
+fn adminRoleOf(ws: string): string
+  let m = memberIn(ws, callerId()?)?
+  let role = m?.role ?? ""
+  if role != "owner" && role != "admin" fail("only the workspace's owner and admins may do that")?
+  return role
+
+fn ownerOnly(ws: string): string
+  let m = memberIn(ws, callerId()?)?
+  if (m?.role ?? "") != "owner" fail("only the workspace's owner may do that")?
+  return callerId()?
+
+// ---- Hooks.
+// A new member joins the channels the workspace says everyone starts in.
+server after Member.add(m)
+  if !m.guest && !m.bot
+    let w = Workspace.get(m.workspace)?
+    for id in w?.defaults ?? []
+      if (Channel.has({id, workspace: m.workspace, kind: "channel", archived: false})?) && !ChannelMember.has({channel: id, user: m.user})?
+        ChannelMember.add({workspace: m.workspace, channel: id, user: m.user, by: m.user})?
+
+// An archived workspace is to read, not to write in.
+server before Message.add(m)
+  if !m.sys
+    let w = Workspace.get(m.workspace)?
+    if w && w.archived fail("this workspace is archived: it can be read, not written in")?
+
+server before Channel.add(c)
+  let w = Workspace.get(c.workspace)?
+  if w && w.archived && c.kind == "channel" fail("this workspace is archived: it can be read, not written in")?
+
+// ---- The workspace itself.
+shape SpaceIn
+  name: string
+  icon: string
+  about: string
+  defaults: string[]
+  createChannels: string
+  invites: string
+
+server fn saveWorkspace(ws: string, s: SpaceIn): number requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let w = Workspace.get(ws)?
+  if w == none return 0
+  let name = s.name.trim()
+  if name == "" || name.length > 60 fail("a workspace needs a name (60 letters at most)")?
+  if s.icon.length > 8 fail("the icon is one emoji, or a letter or two")?
+  if s.about.length > 280 fail("say what it is for in 280 letters at most")?
+  if !["everyone", "admins"].includes(s.createChannels) || !["everyone", "admins"].includes(s.invites) fail("that is either everyone or admins")?
+  let defaults: string[] = []
+  for id in s.defaults
+    if !defaults.includes(id) && (Channel.has({id, workspace: ws, kind: "channel", private: false, archived: false})?) defaults.push(id)
+  let what: string[] = []
+  if name != w.name what.push("name")
+  if s.icon != w.icon what.push("icon")
+  if s.about.trim() != w.about what.push("description")
+  if defaults.join(",") != w.defaults.join(",") what.push("default channels")
+  if s.createChannels != w.createChannels what.push("who may make channels")
+  if s.invites != w.invites what.push("who may invite")
+  if what.length == 0 return 0
+  Workspace.set(ws, {name, icon: s.icon.trim(), about: s.about.trim(), defaults, createChannels: s.createChannels, invites: s.invites})?
+  audit(ws, uid, "workspace.settings", ws, {changed: what})?
+  return what.length
+
+// Its picture: an Upload of the workspace's own (every member may read
+// those), so `Workspace.icon` stays the emoji or letter shown where there is
+// no picture. The page sends the picture as it was picked; the back end
+// cuts it square, makes it 128 a side and keeps it as the row's file. (A row
+// made before schema 5 has the picture in `thumb`, a data: address.)
+live spaceIcons: Upload[] = Upload.find({scope: "workspace", name: "workspace-icon"}) else []
+fn spacePicture(ws: string): string
+  let u = spaceIcons.find(u => u.workspace == ws)
+  return u == none ? "" : (u.file?.url ?? u.thumb)
+
+// A picture cut square from its middle, `side` a side, as a PNG.
+fn squarePng(data: bytes, side: number): bytes
+  let p = img.decode(data)?
+  let least = Math.min(p.width, p.height)
+  let sq = img.crop(p, Math.round((p.width - least) / 2), Math.round((p.height - least) / 2), least, least)?
+  return img.png(img.resize(sq, Math.min(side, least), Math.min(side, least))?)?
+
+// `image`: a data: address of the picture as it was picked ("" takes it away).
+server fn setWorkspacePicture(ws: string, image: string): number requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  if image != "" && (!image.startsWith("data:image/") || image.length > 8000000) fail("that picture is not one this can keep (a PNG or JPEG of a few megabytes at most)")?
+  if image == ""
+    Upload.del({workspace: ws, scope: "workspace", name: "workspace-icon"})?
+  else
+    let small = squarePng(pictureBytes(image)?, 128) else err => fail("that picture is not one this can keep (a PNG or JPEG)")?
+    let kept = files.keep(small, "workspace-icon.png")?
+    Upload.del({workspace: ws, scope: "workspace", name: "workspace-icon"})?
+    Upload.add({workspace: ws, scope: "workspace", name: "workspace-icon", type: "image/png", size: small.length, width: 128, height: 128, file: kept, who: uid, sys: true})?
+  audit(ws, uid, "workspace.icon", ws, {picture: image != ""})?
+  return 1
+
+// ---- Members.
+// What someone is. The owner stays the owner (that is `transferOwnership`);
+// only the owner makes or unmakes an admin; nobody changes their own.
+server fn adminRole(ws: string, user: string, role: string): number requires signedIn
+  let mine = adminRoleOf(ws)?
+  let uid = callerId()?
+  let m = Member.one({workspace: ws, user})?
+  if m == none fail("there is no such member")?
+  if m == none return 0
+  if m.role == "owner" || role == "owner" fail("the owner's role changes only by handing the workspace over")?
+  if !["admin", "member", "guest"].includes(role) fail("a role is admin, member or guest")?
+  if user == uid fail("you cannot change your own role")?
+  if (m.role == "admin" || role == "admin") && mine != "owner" fail("only the owner makes or unmakes an admin")?
+  if m.bot fail("an app's role is not changed")?
+  if m.role == role return 0
+  Member.set(m.id, {role, guest: role == "guest"})?
+  audit(ws, uid, "member.role", user, {from: m.role, to: role})?
+  return 1
+
+// Deactivated: still listed, shut out of everything in the workspace.
+server fn adminActive(ws: string, user: string, active: bool): number requires signedIn
+  let mine = adminRoleOf(ws)?
+  let uid = callerId()?
+  let m = Member.one({workspace: ws, user})?
+  if m == none return 0
+  if m.role == "owner" fail("the owner cannot be deactivated")?
+  if user == uid fail("you cannot deactivate yourself")?
+  if m.role == "admin" && mine != "owner" fail("only the owner deactivates an admin")?
+  atomic
+    Member.set(m.id, {active})?
+    ChannelMember.setAll({workspace: ws, user}, {active})?
+  audit(ws, uid, active ? "member.reactivate" : "member.deactivate", user, {})?
+  changed("unread", ws, user)
+  return 1
+
+// Taken out altogether: no member, no profile, in no conversation. What
+// they wrote stays (under "Someone"); an invitation lets them back in.
+server fn removeMember(ws: string, user: string): number requires signedIn
+  let mine = adminRoleOf(ws)?
+  let uid = callerId()?
+  let m = Member.one({workspace: ws, user})?
+  if m == none return 0
+  if m.role == "owner" fail("the owner cannot be removed: hand the workspace over first")?
+  if user == uid fail("you cannot remove yourself")?
+  if m.role == "admin" && mine != "owner" fail("only the owner removes an admin")?
+  let p = Profile.one({workspace: ws, user})?
+  atomic
+    ChannelMember.del({workspace: ws, user})?
+    Place.del({workspace: ws, user})?
+    Presence.del({workspace: ws, user})?
+    Follow.del({workspace: ws, user})?
+    Mention.del({workspace: ws, user})?
+    NotifyPref.del({workspace: ws, user})?
+    Section.del({workspace: ws, user})?
+    Saved.del({workspace: ws, user})?
+    Profile.del({workspace: ws, user})?
+    Member.del(m.id)?
+  for g in UserGroup.find({workspace: ws})?
+    if g.members.includes(user) UserGroup.set(g.id, {members: g.members.filter(x => x != user)})?
+  audit(ws, uid, "member.remove", user, {name: p?.name ?? "", handle: p?.handle ?? ""})?
+  changed("unread", ws, user)
+  return 1
+
+// The workspace changes hands: the new owner must be an active member who
+// is no guest, and whoever gives it away must type its name.
+server fn transferOwnership(ws: string, user: string, typed: string): number requires signedIn
+  let uid = ownerOnly(ws)?
+  let w = Workspace.get(ws)?
+  if w == none return 0
+  if typed.trim() != w.name fail("type the workspace's name exactly, to show you mean it")?
+  let to = Member.one({workspace: ws, user, active: true})?
+  let me = Member.one({workspace: ws, user: uid})?
+  if to == none || me == none || to.guest || to.bot || user == uid fail("the new owner must be an active member of the workspace")?
+  if to == none || me == none return 0
+  atomic
+    Member.set(to.id, {role: "owner", guest: false})?
+    Member.set(me.id, {role: "admin"})?
+    Workspace.set(ws, {owner: user})?
+  audit(ws, uid, "workspace.transfer", user, {from: uid})?
+  return 1
+
+// ---- Invitations.
+fn inviteText(w: Workspace?, by: string, c: string): string = `${by} invited you to ${w?.name ?? "a workspace"} on Slick.\n\nOpen this to join:\n${env("SLICK_URL")}/#/join/${c}\n\nOr paste this code where Slick asks "Have an invitation?": ${c}`
+
+// As a member, or as a guest who is put in the channels chosen and sees no
+// others. `days` 0 is a link that does not run out. With an address, the
+// link is also sent there (session.mote `deliver`).
+server fn inviteAs(ws: string, role: string, email: string, chans: string[], days: number): string requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let guest = role == "guest"
+  let mail = email.trim().toLowerCase()
+  if mail != "" && !re.test(mail, r"^[^@\s]+@[^@\s]+\.[^@\s]+$") fail("that is not an email address")?
+  let into: string[] = []
+  for id in chans
+    if guest && !into.includes(id) && (Channel.has({id, workspace: ws, kind: "channel", archived: false})?) into.push(id)
+  if guest && into.length == 0 fail("choose at least one channel for a guest")?
+  if days < 0 || days > 365 fail("an invitation lasts a year at most")?
+  let c = code()
+  Invite.add({workspace: ws, code: c, by: uid, email: mail, role: guest ? "guest" : "member", channels: into, expires: days == 0 ? 0 : now() + days * 86400000})?
+  audit(ws, uid, "invite.create", c, {role: guest ? "guest" : "member", email: mail, channels: into.length})?
+  if mail != ""
+    let by = Profile.one({workspace: ws, user: uid})?
+    detach deliver(mail, `${by?.name ?? "Someone"} invited you to Slick`, inviteText(Workspace.get(ws)?, by?.name ?? "Someone", c))
+  return c
+
+// "Send again" is a new link: the old one stops working, the new one lasts
+// as long as the old one was made to.
+server fn resendInvite(ws: string, id: string): string requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let old = Invite.get(id)?
+  if old == none || old.workspace != ws fail("that invitation is gone")?
+  if old == none return ""
+  let c = code()
+  atomic
+    Invite.del(id)?
+    Invite.add({workspace: ws, code: c, by: uid, email: old.email, role: old.role, channels: old.channels, expires: old.expires == 0 ? 0 : now() + Math.max(86400000, old.expires - old.at)})?
+  audit(ws, uid, "invite.resend", c, {role: old.role, email: old.email})?
+  if old.email != ""
+    let by = Profile.one({workspace: ws, user: uid})?
+    detach deliver(old.email, `${by?.name ?? "Someone"} invited you to Slick`, inviteText(Workspace.get(ws)?, by?.name ?? "Someone", c))
+  return c
+
+server fn revokeInvite(ws: string, id: string): number requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let old = Invite.get(id)?
+  if old == none || old.workspace != ws return 0
+  Invite.del(id)?
+  audit(ws, uid, "invite.revoke", old.code, {role: old.role, email: old.email})?
+  return 1
+
+// ---- The workspace's own emoji.
+fn emojiNameOk(name: string): bool = re.test(name, r"^[a-z0-9][a-z0-9_+-]{1,31}$")
+
+fn emojiTaken(ws: string, name: string): bool
+  return Emoji.has({workspace: ws, name})?
+
+fn emojiPng(image: string): bytes
+  let info = img.info(pictureBytes(image)?)?
+  if info.frames > 1 fail("a moving picture is kept as it is")?
+  return img.png(img.fit(img.decode(pictureBytes(image)?)?, 64, 64)?)?
+
+// (Names of the built-in table are checked in the page, which has it; here:
+// the shape of the name, that it is free, and that the picture is one.)
+server fn addEmoji(ws: string, name: string, image: string): string requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let n = name.trim().toLowerCase().split(":").join("")
+  if !emojiNameOk(n) fail("a name is 2 to 32 of: a to z, 0 to 9, - _ +, starting with a letter or a digit")?
+  if (emojiTaken(ws, n)?) fail(`there is already an emoji :${n}:`)?
+  if !image.startsWith("data:image/") || image.length > 200000 fail("that picture is not one this can keep (a small PNG, JPEG or GIF)")?
+  // (Kept as a file, 64 a side at most, served to members by the row's own
+  // rule; `image` is then the file's address, which is what a page draws. A
+  // picture `img` cannot read, a moving GIF's frames say, stays as it was given.)
+  let small = emojiPng(image) else none
+  if small == none
+    let e = Emoji.add({workspace: ws, name: n, image, by: uid})?
+    audit(ws, uid, "emoji.add", n, {})?
+    return e.id
+  let id = ""
+  atomic
+    let e = Emoji.add({workspace: ws, name: n, image: "", picture: files.keep(small, `${n}.png`)?, by: uid})?
+    Emoji.set(e.id, {image: `${e.picture?.url ?? ""}`})?
+    id = e.id
+  audit(ws, uid, "emoji.add", n, {})?
+  return id
+
+// Another name for an emoji there is: one of the workspace's own, or one
+// of the table's (the page says which names that has).
+server fn aliasEmoji(ws: string, name: string, to: string, builtIn: bool): string requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let n = name.trim().toLowerCase().split(":").join("")
+  let t = to.trim().toLowerCase().split(":").join("")
+  if !emojiNameOk(n) fail("a name is 2 to 32 of: a to z, 0 to 9, - _ +, starting with a letter or a digit")?
+  if (emojiTaken(ws, n)?) fail(`there is already an emoji :${n}:`)?
+  if !builtIn
+    let target = Emoji.one({workspace: ws, name: t})?
+    if target == none || target.image.startsWith("alias:") fail(`there is no emoji :${t}: to name again`)?
+  else if !re.test(t, r"^[a-z0-9-]{2,32}$")
+    fail(`there is no emoji :${t}: to name again`)?
+  let e = Emoji.add({workspace: ws, name: n, image: `alias:${t}`, by: uid})?
+  audit(ws, uid, "emoji.alias", n, {for: t})?
+  return e.id
+
+// (Its other names go with it.)
+server fn removeEmoji(ws: string, id: string): number requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let e = Emoji.get(id)?
+  if e == none || e.workspace != ws return 0
+  atomic
+    Emoji.del({workspace: ws, image: `alias:${e.name}`})?
+    Emoji.del(id)?
+  audit(ws, uid, "emoji.remove", e.name, {})?
+  return 1
+
+// ---- The record of what admins did.
+shape AuditRow
+  id: string
+  who: string
+  action: string
+  target: string
+  // (As it is kept: JSON, as text.)
+  detail: json
+  at: number
+
+shape AuditPage
+  rows: AuditRow[]
+  total: number
+  actions: string[]
+  actors: string[]
+
+// One page of it, newest first. `action` is a whole action
+// ("member.role") or the part before its dot ("member"); `from` / `to` are
+// moments, 0 for no bound.
+server fn auditPage(ws: string, who: string, action: string, from: number, to: number, page: number, size: number): AuditPage requires signedIn
+  adminRoleOf(ws)?
+  let d = sql.open("app")?
+  let where = "workspace = ?"
+  let args: json[] = [ws]
+  if who != ""
+    where = `${where} and who = ?`
+    args.push(who)
+  if action != ""
+    where = `${where} and ("action" = ? or "action" like ?)`
+    args.push(action)
+    args.push(`${action}.%`)
+  if from > 0
+    where = `${where} and at >= ?`
+    args.push(from)
+  if to > 0
+    where = `${where} and at <= ?`
+    args.push(to)
+  let n = Math.max(1, Math.min(100, Math.round(size)))
+  let total: {n: number}[] = sql.run(d, `select count(*) n from Audit where ${where}`, args)?
+  let rows: AuditRow[] = sql.run(d, `select id, who, "action", target, detail, at from Audit where ${where} order by at desc, rowid desc limit ? offset ?`, [...args, n, Math.max(0, Math.round(page)) * n])?
+  let acts: {a: string}[] = sql.run(d, "select distinct \"action\" a from Audit where workspace = ? order by 1", [ws])?
+  let by: {w: string}[] = sql.run(d, "select distinct who w from Audit where workspace = ?", [ws])?
+  return {rows, total: total[0].n, actions: acts.map(x => x.a), actors: by.map(x => x.w)}
+
+// How long a message may be reworded or deleted by its author (minutes: 0
+// is always, -1 never; server.mote's hook holds people to it), and the time
+// zone of whoever has not said their own.
+fn windowsAllowed(): number[] = [0, 1, 5, 30, 60, 1440, 10080, -1]
+
+server fn saveWorkspaceRules(ws: string, editWindow: number, deleteWindow: number, zone: string): number requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let w = Workspace.get(ws)?
+  if w == none return 0
+  if !windowsAllowed().includes(editWindow) || !windowsAllowed().includes(deleteWindow) fail("that is not one of the times offered")?
+  if zone != "" && !time.zones().includes(zone) fail("that is not a time zone")?
+  let what: string[] = []
+  if editWindow != w.editWindow what.push("how long a message may be edited")
+  if deleteWindow != w.deleteWindow what.push("how long a message may be deleted")
+  if zone != w.zone what.push("time zone")
+  if what.length == 0 return 0
+  Workspace.set(ws, {editWindow, deleteWindow, zone})?
+  audit(ws, uid, "workspace.settings", ws, {changed: what})?
+  return what.length
+
+// ---- Taking the data out. What the workspace's admins may read: the
+// workspace, its people, its public channels and everything said in them
+// (with the files sent there, up to a size), its groups, its emoji, its
+// apps and automation (webhooks, subscriptions, commands, workflows: never
+// a token or a secret), the audit log. Private channels and direct messages
+// are not in it. The back end packs it (`zip.pack`) and keeps it as an
+// Export row's file, which only admins can fetch, by its address. A large
+// one is built after the call has answered (`detach`), and the person is
+// told when it is ready.
+shape ExportPart
+  name: string
+  data: bytes
+
+shape ExportJob
+  id: string
+  ready: bool
+  messages: number
+
+// How many bytes of files an export carries at most (their list is always
+// whole): SLICK_EXPORT_FILES, 50 MB unsaid, 0 for none.
+fn exportFilesCap(): number = env("SLICK_EXPORT_FILES") == "" ? 52428800 : Number(env("SLICK_EXPORT_FILES"))
+
+fn exportJson(name: string, value: json): ExportPart = {name, data: bytes(JSON.stringify(value, none, 2))}
+
+fn exportParts(ws: string): ExportPart[]
+  let w = Workspace.get(ws)?
+  let out: ExportPart[] = []
+  let profiles = Profile.find({workspace: ws}, {order: "name"})?
+  let members = Member.find({workspace: ws})?
+  let nameOf = (id: string) => profiles.find(p => p.user == id)?.name ?? "Someone"
+  out.push(exportJson("workspace.json", {name: w?.name ?? "", address: w?.slug ?? "", about: w?.about ?? "", made: w?.at ?? 0, archived: w?.archived ?? false, whoMayMakeChannels: w?.createChannels ?? "", whoMayInvite: w?.invites ?? "", zone: w?.zone ?? "", editMinutes: w?.editWindow ?? 0, deleteMinutes: w?.deleteWindow ?? 0, exported: now()}))
+  out.push(exportJson("people.json", profiles.map(p => ({id: p.user, handle: p.handle, name: p.name, display: p.display, title: p.title, pronouns: p.pronouns, email: p.email, phone: p.phone, zone: p.zone, app: p.bot, role: members.find(m => m.user == p.user)?.role ?? "", active: members.find(m => m.user == p.user)?.active ?? false, joined: members.find(m => m.user == p.user)?.at ?? 0}))))
+  let open = Channel.find({workspace: ws, kind: "channel", private: false}, {order: "name"})?
+  let chans: json[] = []
+  let listed: json[] = []
+  let carried = 0
+  let sent: ExportPart[] = []
+  for c in open
+    let inIt = ChannelMember.find({channel: c.id})?
+    chans.push({id: c.id, name: c.name, topic: c.topic, about: c.about, made: c.at, by: c.creator, archived: c.archived, members: inIt.map(m => m.user)})
+    let said = Message.find({channel: c.id}, {order: "at", limit: 1000000})?
+    out.push(exportJson(`messages/${c.name}.json`, said.filter(m => !m.deleted).map(m => ({id: m.id, by: m.who, name: m.as == "" ? nameOf(m.who) : m.as, at: m.at, text: m.text, kind: m.kind, replyTo: m.parent, edited: m.edited, reactions: m.reactions, files: m.files}))))
+    for u in Upload.find({channel: c.id, scope: "channel"}, {order: "at", limit: 100000})?
+      let f = u.file
+      if f == none continue
+      // (A file is in the archive while there is room; its line says whether.)
+      let path = ""
+      if carried + f.size <= exportFilesCap()
+        let data = files.bytes(f) else none
+        if data
+          path = `files/${c.name}/${u.id.slice(0, 8)}-${u.name}`
+          sent.push({name: path, data})
+          carried += f.size
+      listed.push({id: u.id, name: u.name, type: u.type, size: u.size, by: u.who, at: u.at, channel: c.name, message: u.message, width: u.width, height: u.height, seconds: u.length, inArchive: path})
+  out.push(exportJson("channels.json", chans))
+  out.push(exportJson("files.json", listed))
+  out.push(exportJson("groups.json", (UserGroup.find({workspace: ws})?).map(g => ({handle: g.handle, name: g.name, about: g.about, members: g.members, channels: g.channels}))))
+  out.push(exportJson("emoji.json", (Emoji.find({workspace: ws}, {order: "name"})?).map(e => ({name: e.name, by: e.by, at: e.at, image: e.image}))))
+  let hooks: json[] = []
+  for h in Webhook.find({workspace: ws}, {order: "at"})?
+    hooks.push({id: h.id, name: h.name, channel: h.channel, by: h.by, made: h.at, active: h.active, lastUsed: h.lastUsed, log: (HookLog.find({hook: h.id}, {order: "at"})?).map(l => ({at: l.at, status: l.status, note: l.note, bytes: l.bytes, via: l.via}))})
+  let subs: json[] = []
+  for s in Subscription.find({workspace: ws}, {order: "at"})?
+    subs.push({id: s.id, name: s.name, url: s.url, events: s.events, channels: s.channels, active: s.active, by: s.by, made: s.at, deliveries: (Delivery.find({sub: s.id}, {order: "at"})?).map(d => ({at: d.at, event: d.event, state: d.state, status: d.status, tries: d.tries, note: d.note}))})
+  let addresses = CommandAddress.find({workspace: ws})?
+  let flows: json[] = []
+  for f in Workflow.find({workspace: ws}, {order: "name"})?
+    flows.push({id: f.id, name: f.name, about: f.about, channel: f.channel, by: f.by, active: f.active, form: f.fields, runs: (FlowRun.find({flow: f.id}, {order: "at"})?).map(r => ({at: r.at, by: r.by, ok: r.ok, note: r.note, via: r.via}))})
+  out.push(exportJson("automation.json", {webhooks: hooks, subscriptions: subs, commands: (cmdRowsOf(ws)?).map(c => ({name: c.name, hint: c.hint, about: c.about, kind: c.kind, reply: c.reply, by: c.by, url: addresses.find(a => a.name == c.name)?.url ?? ""})), workflows: flows, rook: {welcome: w?.rookWelcome ?? false, notices: w?.rookNotices ?? ""}}))
+  out.push(exportJson("audit.json", (Audit.find({workspace: ws}, {order: "at", limit: 1000000})?).map(a => ({at: a.at, by: a.who, action: a.action, target: a.target, detail: a.detail}))))
+  out.push({name: "README.txt", data: bytes(`Slick export of ${w?.name ?? "a workspace"}\n\nworkspace.json   the workspace and its settings\npeople.json      everyone in it, with their roles\nchannels.json    its public channels and who is in each\nmessages/        one file a public channel: everything said there, oldest first\n                 (replyTo is the id of the message a reply answers; reactions are a list of {emoji, who})\nfiles.json       every file sent in a public channel: its name, size, who sent it and when;\n                 inArchive is where it is under files/ (empty when the archive had no room for it)\nfiles/           the files themselves, a folder a channel\ngroups.json      user groups\nemoji.json       the workspace's own emoji\nautomation.json  incoming webhooks and their logs, event subscriptions and their deliveries,\n                 slash commands, workflows and their runs (no token and no secret is in it)\naudit.json       what its admins did\n\nNot in it: private channels and direct messages. Times are milliseconds since 1970 (UTC).\n`)})
+  return [...out, ...sent]
+
+// Fills an Export row with its archive (the five newest are kept).
+fn buildExport(ws: string, id: string, uid: string, tell: bool): number
+  let w = Workspace.get(ws)?
+  let parts = exportParts(ws)?
+  let packed = zip.pack(parts)?
+  Export.set(id, {file: files.keep(packed, `slick-${w?.slug ?? "workspace"}-${time.stamp(now(), "UTC").slice(0, 10)}.zip`)?, files: parts.length})?
+  let had = Export.find({workspace: ws}, {order: "at desc"})?
+  for old in had.slice(5)
+    Export.del(old.id)?
+  audit(ws, uid, "export.make", id, {files: parts.length})?
+  if tell
+    emitTo(uid, "exported", {ws, id})
+    notify.send(uid, {title: "Your export is ready", body: `${w?.name ?? "The workspace"}: save it from Workspace settings.`, url: `/#/${w?.slug ?? ""}/admin`})?
+  return parts.length
+
+// Begins one. `later`: build it after this call has answered, whatever its
+// size (anything over two thousand messages is built later anyway). The row
+// is there at once; its file is when it is built.
+server fn exportStart(ws: string, later: bool): ExportJob requires signedIn
+  adminRoleOf(ws)?
+  let uid = callerId()?
+  let n: {n: number}[] = sql.run(sql.open("app")?, "select count(*) n from Message m join Channel c on c.id = m.channel where m.workspace = ? and c.kind = 'channel' and c.private = 0", [ws])?
+  let x = Export.add({workspace: ws, by: uid, messages: n[0].n})?
+  if later || n[0].n > 2000
+    detach buildExport(ws, x.id, uid, true)
+    return {id: x.id, ready: false, messages: n[0].n}
+  buildExport(ws, x.id, uid, false)?
+  return {id: x.id, ready: true, messages: n[0].n}
+
+// Exports made before schema 5 were JSON files in the data folder
+// (`exports/<workspace>/<when>-<id>.json`, a list of {name, text}) that the
+// page packed: each becomes an Export row with its archive, once.
+server start
+  if (!(fs.exists("exports")?)) return
+  for dir in fs.list("exports")?
+    let w = Workspace.get(dir)?
+    for name in fs.list(`exports/${dir}`)?
+      if w && name.endsWith(".json")
+        let old: {name: string, text: string}[] = JSON.parse(fs.text(`exports/${dir}/${name}`)?)
+        let packed = zip.pack(old.map(f => ({name: f.name, data: bytes(f.text)})))?
+        Export.add({workspace: w.id, by: w.owner, at: parseInt(name), file: files.keep(packed, `slick-${w.slug}.zip`)?, files: old.length})?
+      fs.del(`exports/${dir}/${name}`)?
+
+// ---- The danger zone.
+fn spaceTables(): string[] = ["Member", "Profile", "Presence", "Invite", "Channel", "ChannelMember", "Place", "Section", "Message", "Reaction", "Mention", "Follow", "Pin", "Saved", "Scheduled", "Reminder", "PollVote", "Upload", "Bookmark", "Canvas", "CanvasBlock", "CanvasSeat", "CanvasVersion", "UserGroup", "Emoji", "Webhook", "HookLog", "Subscription", "Delivery", "Command", "CommandAddress", "Workflow", "FlowRun", "Digest", "Audit", "Export", "NotifyPref", "Call", "CallPeer"]
+
+// Rows that belong to a workspace, in every table that holds any.
+fn spaceRows(ws: string): number
+  let d = sql.open("app")?
+  let n = 0
+  for t in spaceTables()
+    let c: {n: number}[] = sql.run(d, `select count(*) n from "${t}" where workspace = ?`, [ws])?
+    n += c[0].n
+  return n
+
+shape SpaceSize
+  channels: number
+  messages: number
+  people: number
+  rows: number
+
+server fn workspaceSize(ws: string): SpaceSize requires signedIn
+  adminRoleOf(ws)?
+  return {channels: Channel.count({workspace: ws, kind: "channel"})?, messages: Message.count({workspace: ws})?, people: Member.count({workspace: ws, bot: false})?, rows: spaceRows(ws)?}
+
+// Archived: everything can be read, nothing written. The owner's to say, and to undo.
+server fn archiveWorkspace(ws: string, on: bool): number requires signedIn
+  let uid = ownerOnly(ws)?
+  Workspace.set(ws, {archived: on})?
+  audit(ws, uid, on ? "workspace.archive" : "workspace.unarchive", ws, {})?
+  return 1
+
+shape SpaceDeleted
+  removed: number
+  left: number
+
+// Gone, with everything in it: every model's rows go with their workspace
+// (`cascade`): its automation, its call history and its exports among them.
+// Says how many rows went, and how many are left (none).
+server fn deleteWorkspace(ws: string, typed: string): SpaceDeleted requires signedIn
+  ownerOnly(ws)?
+  let w = Workspace.get(ws)?
+  if w == none fail("there is no such workspace")?
+  if typed.trim() != (w?.name ?? "") fail("type the workspace's name exactly, to show you mean it")?
+  let before = spaceRows(ws)?
+  Workspace.del(ws)?
+  return {removed: before + 1, left: spaceRows(ws)? + Workspace.count({id: ws})?}
+
+// ================================================================ the page
+
+// settings | members | invites | emoji | audit | export | danger
+state adminTab = "settings"
+fn adminTabs(owner: bool): string[][] = [["settings", "Workspace"], ["members", "Members"], ["invites", "Invitations"], ["emoji", "Emoji"], ["audit", "Audit log"], ["export", "Export"], ...(owner ? [["danger", "Danger zone"]] : [])]
+
+fn whenWords(at: number, today: number): string = dayOf(at) == dayOf(today) ? `today, ${clockOf(at)}` : dateLong(at)
+
+// ---- Workspace.
+state sName = ""
+state sIcon = ""
+state sAbout = ""
+state sDefaults: string[] = []
+state sCreate = "everyone"
+state sInvites = "everyone"
+state sEdit = 0
+state sDelete = 0
+state sZone = ""
+state sFor = ""
+state sSaved = false
+
+action loadSettings
+  let w = space
+  if w == none return
+  sName = w.name
+  sIcon = w.icon
+  sAbout = w.about
+  sDefaults = [...w.defaults]
+  sCreate = w.createChannels
+  sInvites = w.invites
+  sEdit = w.editWindow
+  sDelete = w.deleteWindow
+  sZone = w.zone
+  sFor = w.id
+  sSaved = false
+
+action keepSettings
+  sSaved = false
+  saveWorkspace(wsId, {name: sName, icon: sIcon, about: sAbout, defaults: sDefaults, createChannels: sCreate, invites: sInvites})?
+  saveWorkspaceRules(wsId, sEdit, sDelete, sZone)?
+  sSaved = true
+  toast("Workspace settings saved")
+
+action sDefault(id: string)
+  sDefaults = sDefaults.includes(id) ? sDefaults.filter(x => x != id) : [...sDefaults, id]
+action setSCreate(v: string)
+  sCreate = v
+action setSInvites(v: string)
+  sInvites = v
+
+action pickSpacePicture
+  let f = fs.pick("image/png,image/jpeg,image/webp,image/gif,image/bmp")?
+  if f == none return
+  spacePictureFrom(f.data)
+
+action dropSpacePicture(f: {name: string, path: string, data: bytes})
+  spacePictureFrom(f.data)
+
+// (Sent as it was picked, when it is small enough to go in one call; else
+// made smaller here first. The back end cuts it square and keeps it.)
+action spacePictureFrom(data: bytes)
+  let sent = data
+  if data.length > 4000000 sent = img.jpeg(img.fit(img.decode(data)?, 1024, 1024)?, 88)?
+  setWorkspacePicture(wsId, `data:image/${data.length > 4000000 ? "jpeg" : "png"};base64,${sent.base64()}`)?
+  toast("Icon changed")
+
+action clearSpacePicture
+  setWorkspacePicture(wsId, "")?
+
+watch failure(spacePictureFrom)
+  let f = failure(spacePictureFrom)
+  if f toast("That picture could not be used", f, "error")
+
+fn settingsDirty(w: Workspace?): bool = w != none && (sName != w.name || sIcon != w.icon || sAbout != w.about || sCreate != w.createChannels || sInvites != w.invites || sDefaults.join(",") != w.defaults.join(",") || sEdit != w.editWindow || sDelete != w.deleteWindow || sZone != w.zone)
+
+fn windowWords(m: number): string
+  match m
+    0 return "At any time"
+    -1 return "Never"
+    1 return "For 1 minute"
+    60 return "For 1 hour"
+    1440 return "For 1 day"
+    10080 return "For 1 week"
+    else return `For ${m} minutes`
+
+component AdminSettings
+  task
+    loadSettings()
+  watch wsId
+    loadSettings()
+  let w = space
+  column gap=4 id="admin-settings"
+    if w && w.archived
+      Alert title="This workspace is archived" id="admin-archived"
+        text "It can be read, not written in. The owner can bring it back from the danger zone." font-size=13
+    SetRow title="Icon" note="A picture (press, or drop one on it), or an emoji or a letter shown where there is none."
+      button type=button press=pickSpacePicture drop=dropSpacePicture aria-label="Choose a picture for the workspace" width=56 height=56 padding=0 border=none border-radius=14 overflow=hidden cursor=pointer background=tintOf(wsSlug) color=#ffffff font-size=24 font-weight=800 display=flex align-items=center justify-content=center id="space-picture"
+        SpaceIcon ws=wsId icon=sIcon name=sName
+      Input value=sIcon placeholder="🛶" width=70 aria-label="An emoji or a letter" id="space-icon"
+      if spacePicture(wsId) != ""
+        Button "Remove picture" variant="ghost" size="sm" press=clearSpacePicture id="space-picture-clear"
+    SetRow title="Name" note=`Its address stays slick/${wsSlug}.`
+      Input value=sName width=260 max-width=100% id="space-rename"
+    SetRow title="What it is for" note="A line people see when they are invited."
+      Input value=sAbout placeholder="Where the shop floor and the office talk" width=320 max-width=100% id="space-about"
+    column gap=8 padding="12px 0" border-bottom="1px solid" border-color=line
+      column gap=2
+        text "Channels a new member starts in" font-size=14 font-weight=600
+        text "Besides the one everyone is in. Guests are only put where their invitation says." font-size=13 color=dim
+      row gap=6 flex-wrap=wrap id="space-defaults"
+        for c in channels.filter(c => c.kind == "channel" && !c.private && !c.archived) key=c.id
+          button type=button role=checkbox aria-checked=(c.general || sDefaults.includes(c.id) ? "true" : "false") disabled=c.general press=sDefault(c.id) display=flex align-items=center gap=4 height=28 padding="0 10px" border-radius=999 border="1px solid" border-color=(c.general || sDefaults.includes(c.id) ? "var(--accent)" : "var(--line)") background=(c.general || sDefaults.includes(c.id) ? "color-mix(in srgb, var(--accent) 14%, transparent)" : "transparent") color=fg font-size=13 cursor=pointer class="default-chan" data-name=c.name
+            disabled cursor=default
+            icon "hash" size=12
+            text c.name
+    SetRow title="Who may make channels" note="Guests never may."
+      Seg value=sCreate options=[["everyone", "Every member"], ["admins", "Admins only"]] pick=setSCreate label="Who may make channels" id="space-create-who"
+    SetRow title="Who may invite people" note="Inviting a guest is always an admin's."
+      Seg value=sInvites options=[["everyone", "Every member"], ["admins", "Admins only"]] pick=setSInvites label="Who may invite people" id="space-invite-who"
+    SetRow title="Editing messages" note="How long after saying it an author may reword a message."
+      NativeSelect value=`${sEdit}` size="sm" change={sEdit = Number(it)} id="space-edit-window"
+        for m in windowsAllowed() key=m
+          NativeSelectOption windowWords(m) value=`${m}`
+    SetRow title="Deleting messages" note="How long after saying it an author may delete a message. An admin may always take one down."
+      NativeSelect value=`${sDelete}` size="sm" change={sDelete = Number(it)} id="space-delete-window"
+        for m in windowsAllowed() key=m
+          NativeSelectOption windowWords(m) value=`${m}`
+    SetRow title="Time zone" note="For whoever has not said their own: quiet hours, digests and schedules are read by it."
+      NativeSelect value=sZone size="sm" change={sZone = it} id="space-zone"
+        NativeSelectOption "UTC (none said)" value=""
+        for z in time.zones() key=z
+          NativeSelectOption z value=z
+    row gap=10 align-items=center padding-top=14
+      Button "Save changes" press=keepSettings disabled=(pending(keepSettings) || !settingsDirty(w)) id="space-save"
+      if settingsDirty(w)
+        Button "Undo" variant="ghost" press=loadSettings
+      text (failure(keepSettings) ?? (sSaved && !settingsDirty(w) ? "Saved." : "")) color=(failure(keepSettings) == none ? "dim" : "danger") font-size=13 id="space-why"
+
+// ---- Members.
+state mQ = ""
+state mRole = "all"
+// What is being asked about one member: "" | remove | owner.
+state mAsk = ""
+state mWho = ""
+state mTyped = ""
+
+action setMRole(v: string)
+  mRole = v
+
+action askMember(what: string, id: string)
+  mAsk = what
+  mWho = id
+  mTyped = ""
+
+action memberRole(id: string, role: string)
+  adminRole(wsId, id, role)?
+  toast("Role changed", `${who(id).name} is now ${role == "admin" ? "an admin" : (role == "guest" ? "a guest" : "a member")}`)
+
+action memberActive(id: string, on: bool)
+  adminActive(wsId, id, on)?
+  toast(on ? "Reactivated" : "Deactivated", who(id).name)
+
+action memberOut
+  let name = who(mWho).name
+  removeMember(wsId, mWho)?
+  mAsk = ""
+  toast("Removed from the workspace", name)
+
+action handOver
+  let name = who(mWho).name
+  transferOwnership(wsId, mWho, mTyped)?
+  mAsk = ""
+  toast("The workspace has a new owner", name)
+
+watch failure(memberRole)
+  let f = failure(memberRole)
+  if f toast("The role did not change", f, "error")
+
+watch failure(memberActive)
+  let f = failure(memberActive)
+  if f toast("That did not change", f, "error")
+
+fn mayTouch(p: Person): bool = p.id != meId && p.role != "owner" && !p.bot && (myself.role == "owner" || p.role != "admin")
+
+component MemberAskDialog
+  let p = who(mWho)
+  Dialog open=(mAsk != "") title=(mAsk == "owner" ? `Make ${p.name} the owner?` : `Remove ${p.name}?`) width=460
+    if mAsk == "owner"
+      column gap=12 id="owner-ask"
+        text `${p.name} will own ${space?.name ?? "the workspace"}: they alone can delete it, archive it, name admins, and hand it on. You become an admin.` font-size=14 line-height=1.5
+        column gap=6
+          Label `Type the workspace's name, ${space?.name ?? ""}, to go on` for="owner-typed"
+          Input value=mTyped placeholder=(space?.name ?? "") submit=handOver id="owner-typed"
+        text (failure(handOver) ?? "") color=danger font-size=13 id="owner-why"
+        row gap=8 justify-content=flex-end
+          Button "Cancel" variant="outline" press={mAsk = ""}
+          Button "Hand it over" variant="destructive" press=handOver disabled=(pending(handOver) || mTyped.trim() != (space?.name ?? "")) id="owner-yes"
+    else
+      column gap=12 id="remove-ask"
+        text `They leave every conversation and lose their profile here. What they wrote stays, without their name. To let them back in, invite them again. (To shut someone out and keep their name on what they wrote, deactivate them instead.)` font-size=14 line-height=1.5
+        text (failure(memberOut) ?? "") color=danger font-size=13 id="remove-why"
+        row gap=8 justify-content=flex-end
+          Button "Cancel" variant="outline" press={mAsk = ""}
+          Button "Remove from the workspace" variant="destructive" press=memberOut disabled=pending(memberOut) id="remove-yes"
+
+component AdminMembers
+  let q = mQ.trim().toLowerCase()
+  let list = people.filter(p => !p.bot && (mRole == "all" || (mRole == "admins" && (p.role == "owner" || p.role == "admin")) || (mRole == "members" && p.role == "member") || (mRole == "guests" && p.guest) || (mRole == "gone" && !p.active)) && (q == "" || p.name.toLowerCase().includes(q) || p.full.toLowerCase().includes(q) || p.handle.includes(q) || (profiles.find(x => x.user == p.id)?.email ?? "").includes(q))).toSorted((a, b) => a.name.localeCompare(b.name))
+  column gap=12 id="admin-members"
+    row gap=8 align-items=center flex-wrap=wrap
+      row position=relative align-items=center flex=1 min-width=200
+        icon "search" size=15 color=dim position=absolute left=10 pointer-events=none
+        Input value=mQ placeholder="Find by name, handle or email" aria-label="Find a member" padding-left=32 id="members-find"
+      NativeSelect value=mRole change=setMRole size="sm" aria-label="Show" id="members-role"
+        NativeSelectOption "Everyone" value="all"
+        NativeSelectOption "Owner and admins" value="admins"
+        NativeSelectOption "Members" value="members"
+        NativeSelectOption "Guests" value="guests"
+        NativeSelectOption "Deactivated" value="gone"
+      text plural(list.length, "person", "people") font-size=13 color=dim id="members-shown"
+    if members.length == 0
+      column gap=8
+        for n in [1, 2, 3, 4] key=n
+          Skeleton width="100%" height="44px"
+    else if list.length == 0
+      text "Nobody matches." font-size=14 color=dim padding="12px 0" id="members-none"
+    column gap=0 border="1px solid" border-color=line border-radius=12 overflow=hidden
+      for p in list key=p.id
+        row gap=12 align-items=center padding="10px 12px" border-bottom="1px solid" border-color=line flex-wrap=wrap class="member-line" data-handle=p.handle data-role=p.role data-active=(p.active ? "yes" : "no")
+          row gap=10 align-items=center flex=1 min-width=200
+            Face p=p size=32 dot=true card=false
+            column gap=0 min-width=0
+              row gap=6 align-items=center flex-wrap=wrap
+                button p.name type=button press=showProfile(p.id) padding=0 border=none background=transparent color=fg font-size=14 font-weight=700 cursor=pointer
+                  hover text-decoration=underline
+                if p.id == meId
+                  text "you" font-size=12 color=dim
+                if !p.active
+                  Badge "deactivated" variant="outline"
+              text `@${p.handle}${(profiles.find(x => x.user == p.id)?.email ?? "") == "" ? "" : ` · ${profiles.find(x => x.user == p.id)?.email ?? ""}`}` font-size=12 color=dim overflow=hidden text-overflow=ellipsis white-space=nowrap
+          text `Joined ${dateLong(joinedAt(p.id))}` font-size=12 color=dim width=130
+            phone display=none
+          if p.role == "owner"
+            Badge "owner" variant="secondary" class="member-role-shown"
+          else if !mayTouch(p)
+            Badge p.role variant="secondary" class="member-role-shown"
+          else
+            row gap=2 padding=2 border-radius=9 background=card border="1px solid" border-color=line role=radiogroup aria-label=`Role of ${p.name}` class="member-roles"
+              for r in ["admin", "member", "guest"] key=r
+                button r type=button role=radio aria-checked=(p.role == r ? "true" : "false") press=memberRole(p.id, r) disabled=(myself.role != "owner" && r == "admin") data-role=r height=24 padding="0 9px" border=none border-radius=6 font-size=12 font-weight=600 cursor=pointer background=(p.role == r ? "var(--bg)" : "transparent") color=(p.role == r ? "var(--fg)" : "var(--dim)") box-shadow=(p.role == r ? "0 1px 3px #00000026" : "none") class="member-role"
+                  disabled opacity=0.4
+                  disabled cursor=not-allowed
+          if mayTouch(p) || (myself.role == "owner" && p.id != meId && p.active && !p.guest && !p.bot)
+            button type=button aria-label=`More for ${p.name}` display=flex align-items=center justify-content=center width=30 height=30 border=none border-radius=8 background=transparent color=dim cursor=pointer class="member-more"
+              hover background=card
+              icon "ellipsis" size=16
+              Menu
+                if mayTouch(p)
+                  MenuItem (p.active ? "Deactivate" : "Reactivate") press=memberActive(p.id, !p.active) class="member-active"
+                  MenuItem "Remove from the workspace…" danger=true press=askMember("remove", p.id) class="member-remove"
+                if myself.role == "owner" && p.active && !p.guest
+                  MenuSeparator
+                  MenuItem "Make owner…" press=askMember("owner", p.id) class="member-owner"
+          else
+            view width=30
+    text "A deactivated person stays listed, keeps their name on what they wrote, and is shut out until reactivated. Only the owner makes or unmakes an admin." font-size=12 color=dim line-height=1.45
+
+// ---- Invitations.
+live allInvites: Invite[] = Invite.find({workspace: wsId}, {order: "at desc"}) else []
+state iRole = "member"
+state iEmail = ""
+state iDays = "30"
+state iChans: string[] = []
+state iMade = ""
+
+action setIRole(v: string)
+  iRole = v
+action setIDays(v: string)
+  iDays = v
+action iChan(id: string)
+  iChans = iChans.includes(id) ? iChans.filter(x => x != id) : [...iChans, id]
+
+fn inviteLinkOf(c: string): string = `${site}/#/join/${c}`
+
+action makeAdminInvite
+  iMade = inviteAs(wsId, iRole, iEmail, iChans, parseInt(iDays))?
+  iEmail = ""
+  copy(inviteLinkOf(iMade))
+  toast("Invitation made", "Its link is copied.")
+
+action againInvite(id: string)
+  iMade = resendInvite(wsId, id)?
+  copy(inviteLinkOf(iMade))
+  toast("A new link was made", "The old one no longer works. The new one is copied.")
+
+action takeInvite(id: string)
+  revokeInvite(wsId, id)?
+  toast("Invitation taken back")
+
+watch failure(againInvite)
+  let f = failure(againInvite)
+  if f toast("No new link was made", f, "error")
+
+watch failure(takeInvite)
+  let f = failure(takeInvite)
+  if f toast("It was not taken back", f, "error")
+
+fn inviteState(i: Invite, today: number): string
+  if i.expires > 0 && i.expires < today return "ran out"
+  if i.maxUses > 0 && i.uses >= i.maxUses return "used up"
+  if i.expires == 0 return "does not run out"
+  let days = Math.round((i.expires - today) / 86400000)
+  return days <= 1 ? "runs out within a day" : `runs out in ${days} days`
+
+component AdminInvites
+  column gap=14 id="admin-invites"
+    column gap=10 padding=14 border="1px solid" border-color=line border-radius=12
+      text "A new invitation" font-size=14 font-weight=700
+      row gap=10 align-items=center flex-wrap=wrap
+        Seg value=iRole options=[["member", "A member"], ["guest", "A guest"]] pick=setIRole label="Invite as" id="invite-as"
+        Input value=iEmail type="email" placeholder="Their email (optional)" flex=1 min-width=200 aria-label="Their email" id="invite-email"
+      if iRole == "guest"
+        column gap=6
+          text "A guest sees only the channels chosen here, and the people in them." font-size=13 color=dim
+          row gap=6 flex-wrap=wrap id="invite-channels"
+            for c in channels.filter(c => c.kind == "channel" && !c.archived) key=c.id
+              button type=button role=checkbox aria-checked=(iChans.includes(c.id) ? "true" : "false") press=iChan(c.id) display=flex align-items=center gap=4 height=28 padding="0 10px" border-radius=999 border="1px solid" border-color=(iChans.includes(c.id) ? "var(--accent)" : "var(--line)") background=(iChans.includes(c.id) ? "color-mix(in srgb, var(--accent) 14%, transparent)" : "transparent") color=fg font-size=13 cursor=pointer class="invite-chan" data-name=c.name
+                if c.private
+                  icon "lock" size=12
+                else
+                  icon "hash" size=12
+                text c.name
+      row gap=10 align-items=center flex-wrap=wrap
+        text "The link works for" font-size=13
+        Seg value=iDays options=[["1", "A day"], ["7", "A week"], ["30", "30 days"], ["0", "Always"]] pick=setIDays label="How long the link works" id="invite-days"
+        view flex=1
+        Button "Make the link" press=makeAdminInvite disabled=(pending(makeAdminInvite) || (iRole == "guest" && iChans.length == 0)) id="invite-new"
+      text (failure(makeAdminInvite) ?? "") color=danger font-size=13 id="invite-new-why"
+      if iMade != ""
+        row gap=8 align-items=center padding="8px 10px" border-radius=10 background=card id="invite-made"
+          icon "link" size=15 color=dim
+          text inviteLinkOf(iMade) font-size=13 font-family="ui-monospace, monospace" flex=1 min-width=0 overflow=hidden text-overflow=ellipsis white-space=nowrap id="invite-made-link"
+          Button "Copy" variant="outline" size="sm" press={copy(inviteLinkOf(iMade)); toast("Copied")}
+      if site == ""
+        text "This site's own address is not known here (SLICK_URL is not set), so links are shown without it: pass on the code after the last slash, which “Have an invitation?” takes." font-size=12 color=dim line-height=1.45
+    column gap=6
+      text `Waiting (${allInvites.length})` font-size=12 font-weight=700 color=dim text-transform=uppercase letter-spacing="0.06em" id="invites-n"
+      if allInvites.length == 0
+        Empty
+          EmptyHeader
+            EmptyMedia variant="icon"
+              icon "mail-open" size=22
+            EmptyTitle "No invitations are waiting"
+            EmptyDescription "Make a link above and pass it on. It shows here until it runs out or is taken back."
+      column gap=0
+        for i in allInvites key=i.id
+          row gap=10 align-items=center padding="10px 0" border-bottom="1px solid" border-color=line flex-wrap=wrap class="invite-line" data-role=i.role data-code=i.code
+            column gap=1 flex=1 min-width=200
+              row gap=6 align-items=center flex-wrap=wrap
+                Badge i.role variant=(i.role == "guest" ? "outline" : "secondary")
+                text (i.email == "" ? "Anyone with the link" : i.email) font-size=14 font-weight=600
+                if i.role == "guest"
+                  text i.channels.map(id => `#${channels.find(c => c.id == id)?.name ?? "?"}`).join(" ") font-size=12 color=dim
+              text `By ${who(i.by).name}, ${whenWords(i.at, tick)} · ${inviteState(i, tick)}${i.uses > 0 ? ` · used ${i.uses} ${i.uses == 1 ? "time" : "times"}` : ""}` font-size=12 color=((i.expires > 0 && i.expires < tick) ? "danger" : "dim") class="invite-state"
+            Button "Copy link" variant="ghost" size="sm" press={copy(inviteLinkOf(i.code)); toast("Copied")} class="invite-copy"
+            Button "New link" variant="outline" size="sm" press=againInvite(i.id) class="invite-again"
+            Button "Take back" variant="outline" size="sm" press=takeInvite(i.id) class="invite-revoke"
+
+// ---- Emoji.
+state eName = ""
+state eImage = ""
+state eAlias = ""
+state eFor = ""
+
+fn emojiNameWhy(name: string): string
+  let n = name.trim().toLowerCase().split(":").join("")
+  if n == "" return ""
+  if !re.test(n, r"^[a-z0-9][a-z0-9_+-]{1,31}$") return "2 to 32 of: a to z, 0 to 9, - _ +, starting with a letter or a digit"
+  if isBuiltIn(n) return `:${n}: is one of the emoji everyone has`
+  if emojiRows.some(e => e.name == n) return `there is already an emoji :${n}:`
+  return ""
+
+action emojiFrom(f: {name: string, path: string, data: bytes})
+  let p = img.decode(f.data)?
+  eImage = `data:image/png;base64,${(img.png(img.fit(p, 64, 64)?)?).base64()}`
+  if eName.trim() == "" eName = re.replace(re.replace(f.name.toLowerCase(), r"\.[a-z0-9]+$", ""), r"[^a-z0-9_+-]+", "-").slice(0, 32)
+
+action pickEmojiImage
+  let f = fs.pick("image/png,image/jpeg,image/webp,image/gif,image/bmp")?
+  if f == none return
+  emojiFrom(f)
+
+watch failure(emojiFrom)
+  let f = failure(emojiFrom)
+  if f toast("That picture could not be read", f, "error")
+
+action keepEmoji
+  if emojiNameWhy(eName) != "" fail(emojiNameWhy(eName))?
+  addEmoji(wsId, eName, eImage)?
+  toast("Emoji added", `:${eName.trim().toLowerCase()}:`)
+  eName = ""
+  eImage = ""
+
+action keepAlias
+  if emojiNameWhy(eAlias) != "" fail(emojiNameWhy(eAlias))?
+  let to = eFor.trim().toLowerCase().split(":").join("")
+  if !isBuiltIn(to) && !emojiRows.some(e => e.name == to && !e.image.startsWith("alias:")) fail(`there is no emoji :${to}:`)?
+  aliasEmoji(wsId, eAlias, to, isBuiltIn(to))?
+  toast("Another name added", `:${eAlias.trim().toLowerCase()}:`)
+  eAlias = ""
+  eFor = ""
+
+action dropEmoji(id: string)
+  removeEmoji(wsId, id)?
+
+watch failure(dropEmoji)
+  let f = failure(dropEmoji)
+  if f toast("It was not removed", f, "error")
+
+component AdminEmoji
+  let own = emojiRows.filter(e => !e.image.startsWith("alias:"))
+  column gap=14 id="admin-emoji"
+    column gap=10 padding=14 border="1px solid" border-color=line border-radius=12
+      text "Add an emoji" font-size=14 font-weight=700
+      row gap=12 align-items=center flex-wrap=wrap
+        button type=button press=pickEmojiImage drop=emojiFrom aria-label="Choose a picture" width=56 height=56 border="1px dashed" border-color=line border-radius=12 background=card color=dim cursor=pointer display=flex align-items=center justify-content=center id="emoji-pick"
+          if eImage != ""
+            image eImage alt="" width=40 height=40 object-fit=contain id="emoji-preview"
+          else
+            icon "image-plus" size=20
+        column gap=4 flex=1 min-width=200
+          row gap=6 align-items=center
+            text ":" font-size=16 color=dim
+            Input value=eName placeholder="shipit" invalid=(emojiNameWhy(eName) != "") aria-label="The emoji's name" id="emoji-name"
+            text ":" font-size=16 color=dim
+          text (emojiNameWhy(eName) != "" ? emojiNameWhy(eName) : (eImage == "" ? "Choose a picture (or drop one on the square): it is made 64 pixels at most." : "Typed between colons in a message, and in the picker for everyone.")) font-size=12 color=(emojiNameWhy(eName) != "" ? "danger" : "dim") id="emoji-name-why"
+        Button "Add" press=keepEmoji disabled=(pending(keepEmoji) || eImage == "" || eName.trim() == "" || emojiNameWhy(eName) != "") id="emoji-add"
+      text (failure(keepEmoji) ?? "") color=danger font-size=13 id="emoji-why"
+    column gap=10 padding=14 border="1px solid" border-color=line border-radius=12
+      text "Another name for an emoji" font-size=14 font-weight=700
+      row gap=8 align-items=center flex-wrap=wrap
+        row gap=6 align-items=center
+          text ":" font-size=16 color=dim
+          Input value=eAlias placeholder="lgtm" width=150 invalid=(emojiNameWhy(eAlias) != "") aria-label="The new name" id="alias-name"
+          text ":" font-size=16 color=dim
+        text "is" font-size=13 color=dim
+        row gap=6 align-items=center
+          text ":" font-size=16 color=dim
+          Input value=eFor placeholder="thumbs-up" width=150 aria-label="The emoji it names" id="alias-for"
+          text ":" font-size=16 color=dim
+        if eFor.trim() != "" && emojis.some(e => e.n == eFor.trim().toLowerCase())
+          Emote e=(emojis.find(e => e.n == eFor.trim().toLowerCase())?.c ?? "") size=20
+        view flex=1
+        Button "Add name" variant="outline" press=keepAlias disabled=(pending(keepAlias) || eAlias.trim() == "" || eFor.trim() == "" || emojiNameWhy(eAlias) != "") id="alias-add"
+      text (failure(keepAlias) ?? (emojiNameWhy(eAlias) != "" ? emojiNameWhy(eAlias) : "")) color=danger font-size=13 id="alias-why"
+    column gap=6
+      text `This workspace's emoji (${own.length})` font-size=12 font-weight=700 color=dim text-transform=uppercase letter-spacing="0.06em" id="emoji-n"
+      if emojiRows.length == 0
+        Empty
+          EmptyHeader
+            EmptyMedia variant="icon"
+              icon "smile-plus" size=22
+            EmptyTitle "No emoji of your own yet"
+            EmptyDescription "A small picture and a name: the team's mascot, a logo, an in-joke. Everyone can then type it and react with it."
+      column gap=0
+        for e in emojiRows key=e.id
+          row gap=12 align-items=center padding="8px 0" border-bottom="1px solid" border-color=line class="emoji-line" data-name=e.name
+            view width=32 height=32 display=flex align-items=center justify-content=center flex-shrink=0
+              Emote e=`:${e.name}:` size=22
+            column gap=0 flex=1 min-width=0
+              text `:${e.name}:` font-size=14 font-weight=600 font-family="ui-monospace, monospace"
+              text (e.image.startsWith("alias:") ? `Another name for :${e.image.slice(6)}: · ${who(e.by).name}` : `Added by ${who(e.by).name}, ${whenWords(e.at, tick)}${emojiRows.some(a => a.image == `alias:${e.name}`) ? ` · also ${emojiRows.filter(a => a.image == `alias:${e.name}`).map(a => `:${a.name}:`).join(" ")}` : ""}`) font-size=12 color=dim
+            Button "Remove" variant="ghost" size="sm" press=dropEmoji(e.id) class="emoji-remove"
+
+// ---- The audit log.
+state aWho = ""
+state aAction = ""
+state aFrom = ""
+state aTo = ""
+state aPage = 1
+fn auditSize(): number = 25
+fn noAudit(): AuditPage = {rows: [], total: -1, actions: [], actors: []}
+// (A day's first and last moment, from what a date field holds.)
+fn dayStartOf(d: string): number = d == "" || isNaN(Date.parse(`${d}T00:00:00`)) ? 0 : Date.parse(`${d}T00:00:00`)
+fn dayEndOf(d: string): number = d == "" || isNaN(Date.parse(`${d}T23:59:59`)) ? 0 : Date.parse(`${d}T23:59:59`) + 999
+
+resource auditLog: AuditPage = auditPage(area == "admin" && adminTab == "audit" && amAdmin ? wsId : "", aWho, aAction, dayStartOf(aFrom), dayEndOf(aTo), aPage - 1, auditSize()) else noAudit()
+
+action setAWho(v: string)
+  aWho = v
+  aPage = 1
+action setAAction(v: string)
+  aAction = v
+  aPage = 1
+
+fn auditDetail(d: json): json = String(d) == d ? JSON.parse(d) : d
+
+// One act, in words.
+fn auditWords(a: AuditRow): string
+  let d = auditDetail(a.detail)
+  let them = who(a.target).name
+  match a.action
+    "workspace.create" return "made the workspace"
+    "workspace.demo" return "opened this demo workspace"
+    "workspace.settings" return `changed the workspace's ${(d.changed ?? []).join(", ")}`
+    "workspace.icon" return d.picture ? "gave the workspace a picture" : "took the workspace's picture away"
+    "workspace.archive" return "archived the workspace"
+    "workspace.unarchive" return "brought the workspace back from the archive"
+    "workspace.transfer" return `handed the workspace over to ${them}`
+    "invite.create" return `made an invitation for ${d.role == "guest" ? "a guest" : "a member"}${(d.email ?? "") == "" ? "" : ` (${d.email})`}`
+    "invite.resend" return `made a new link for an invitation${(d.email ?? "") == "" ? "" : ` (${d.email})`}`
+    "invite.revoke" return `took an invitation back${(d.email ?? "") == "" ? "" : ` (${d.email})`}`
+    "member.join" return `joined${d.role == "guest" ? " as a guest" : ""}`
+    "member.role" return `changed ${them} from ${d.from} to ${d.to}`
+    "member.deactivate" return `deactivated ${them}`
+    "member.reactivate" return `reactivated ${them}`
+    "member.remove" return `removed ${d.name ?? "someone"} from the workspace`
+    "channel.archived" return `${d.on ? "archived" : "brought back"} #${channels.find(c => c.id == a.target)?.name ?? "a channel"}`
+    "channel.private" return `made #${channels.find(c => c.id == a.target)?.name ?? "a channel"} ${d.on ? "private" : "public"}`
+    "channel.posting" return `${d.on ? "limited posting to admins in" : "let everyone post in"} #${channels.find(c => c.id == a.target)?.name ?? "a channel"}`
+    "message.delete" return `deleted a message by ${who(d.author ?? "").name}`
+    "group.create" return `made the group @${d.handle}`
+    "group.change" return `changed the group @${d.handle}`
+    "group.remove" return `removed the group @${d.handle}`
+    "emoji.add" return `added the emoji :${a.target}:`
+    "emoji.alias" return `named :${d.for}: also :${a.target}:`
+    "emoji.remove" return `removed the emoji :${a.target}:`
+    "export.make" return "exported the workspace's data"
+    else return a.action
+
+fn actionGroups(list: string[]): string[] = list.map(a => a.split(".")[0]).filter((a, i, all) => all.indexOf(a) == i)
+
+component AdminAudit
+  let pages = Math.max(1, Math.ceil(auditLog.total / auditSize()))
+  column gap=12 id="admin-audit"
+    row gap=8 align-items=center flex-wrap=wrap id="audit-filters"
+      NativeSelect value=aWho change=setAWho size="sm" aria-label="By whom" id="audit-who"
+        NativeSelectOption "Anyone" value=""
+        for id in auditLog.actors.toSorted((a, b) => who(a).name.localeCompare(who(b).name)) key=id
+          NativeSelectOption who(id).name value=id
+      NativeSelect value=aAction change=setAAction size="sm" aria-label="What" id="audit-action"
+        NativeSelectOption "Anything" value=""
+        for g in actionGroups(auditLog.actions) key=g
+          NativeSelectOption `${g.slice(0, 1).toUpperCase()}${g.slice(1)}: everything` value=g
+        for a in auditLog.actions key=a
+          NativeSelectOption a value=a
+      row gap=6 align-items=center
+        text "from" font-size=13 color=dim
+        input type="date" value=aFrom change={aPage = 1} aria-label="From this day" height=32 padding="0 8px" border-radius=8 border="1px solid" border-color=line background=transparent color=fg font-size=13 id="audit-from"
+        text "to" font-size=13 color=dim
+        input type="date" value=aTo change={aPage = 1} aria-label="To this day" height=32 padding="0 8px" border-radius=8 border="1px solid" border-color=line background=transparent color=fg font-size=13 id="audit-to"
+      if aWho != "" || aAction != "" || aFrom != "" || aTo != ""
+        Button "Clear" variant="ghost" size="sm" press={aWho = ""; aAction = ""; aFrom = ""; aTo = ""; aPage = 1} id="audit-clear"
+      view flex=1
+      Button variant="outline" size="sm" press={refresh(auditLog)} aria-label="Read it again" id="audit-refresh"
+        icon "refresh-cw" size=14
+    if failure(auditLog) != none
+      Alert title="The log could not be read" variant="destructive" id="audit-failed"
+        text (failure(auditLog) ?? "") font-size=13
+    else if auditLog.total < 0
+      column gap=8 id="audit-loading"
+        for n in [1, 2, 3, 4, 5] key=n
+          Skeleton width="100%" height="38px"
+    else if auditLog.total == 0
+      Empty id="audit-none"
+        EmptyHeader
+          EmptyMedia variant="icon"
+            icon "scroll-text" size=22
+          EmptyTitle "Nothing in the log for that"
+          EmptyDescription "Every change an admin makes is written here: roles, invitations, settings, channels made private or archived, messages deleted."
+    else
+      column gap=0 id="audit-rows" opacity=(pending(auditLog) ? 0.6 : 1)
+        for a in auditLog.rows key=a.id
+          row gap=10 align-items=center padding="8px 0" border-bottom="1px solid" border-color=line class="audit-line" data-action=a.action
+            Face p=who(a.who) size=26 card=false
+            column gap=0 flex=1 min-width=0
+              row gap=5 flex-wrap=wrap font-size=14
+                text who(a.who).name font-weight=700
+                text auditWords(a) class="audit-words"
+              text `${dateLong(a.at)}, ${clockOf(a.at)}` font-size=12 color=dim
+            Badge a.action variant="outline" font-family="ui-monospace, monospace" font-size=11
+              phone display=none
+      row gap=10 align-items=center justify-content=space-between flex-wrap=wrap
+        text `${auditLog.total} in all · page ${aPage} of ${pages}` font-size=13 color=dim id="audit-total"
+        if pages > 1
+          Pagination page=aPage pages=pages id="audit-pages"
+
+// ---- Export.
+state xLater = false
+state xReady = ""
+state xWaiting = ""
+state xSaved = ""
+// (Ids the back end has said are built: one can be done before the call that began it has answered.)
+state xDone: string[] = []
+// (Read by the model's own rule: admins. One with no file yet is being built.)
+live exportsAll: Export[] = Export.find({workspace: wsId}, {order: "at desc"}) else []
+derive exportsMade = exportsAll.filter(x => x.file != none)
+// Where an export is fetched: its file's own address, which asks the row's rule.
+fn exportAddress(id: string): string = `${exportsAll.find(x => x.id == id)?.file?.url ?? ""}?download`
+
+action makeExport
+  xReady = ""
+  xSaved = ""
+  let job = exportStart(wsId, xLater)?
+  if job.ready
+    xReady = job.id
+  else if !xDone.includes(job.id)
+    xWaiting = job.id
+    toast("Building your export", "You will be told when it is ready. You can go on working.")
+
+// The back end says a large one is done.
+on exported(e: {ws: string, id: string})
+  xDone = [...xDone, e.id]
+  if xWaiting == e.id xWaiting = ""
+  if e.ws == wsId xReady = e.id
+  toast("Your export is ready", "Save it from Workspace settings, under Export.")
+
+component AdminExport
+  column gap=14 id="admin-export"
+    column gap=6 font-size=14 line-height=1.5
+      text "A zip of what this workspace's admins may read, as JSON files:"
+      column gap=2 padding-left=4 color=dim font-size=13
+        text "· the workspace and its settings, its people and their roles"
+        text "· every public channel, with everything said in it, and the files sent there"
+        text "· user groups, the workspace's emoji, its apps and automation, the audit log"
+      text "Private channels and direct messages are not in it." font-size=13 font-weight=600
+    row gap=10 align-items=center flex-wrap=wrap
+      Button press=makeExport disabled=(pending(makeExport) || xWaiting != "") id="export-go"
+        icon "download" size=15
+        text (pending(makeExport) ? "Gathering…" : "Export the workspace")
+      row gap=6 align-items=center
+        Flip on=xLater press={xLater = !xLater} id="export-later"
+        text "Build it in the background and tell me" font-size=13
+    text "A workspace with more than two thousand messages in public channels is always built in the background." font-size=12 color=dim
+    text (failure(makeExport) ?? "") color=danger font-size=13 id="export-why"
+    if xWaiting != ""
+      row gap=10 align-items=center padding=12 border-radius=12 background=card id="export-waiting"
+        Spinner size=16
+        text "Building it. This page will say when it is ready; you can leave it." font-size=13
+    if xReady != ""
+      row gap=10 align-items=center padding=12 border-radius=12 background="color-mix(in srgb, var(--ok) 14%, transparent)" id="export-ready"
+        icon "circle-check" size=18 color=ok
+        text (xSaved == xReady ? "Your export was saved." : "Your export is ready.") font-size=14 font-weight=600 flex=1
+        a (xSaved == xReady ? "Save again" : "Save it") href=exportAddress(xReady) download="" press={xSaved = xReady} display=inline-flex align-items=center height=30 padding="0 12px" border-radius=8 background=accent color=#ffffff font-size=13 font-weight=600 text-decoration=none id="export-save"
+    if exportsMade.length > 0
+      column gap=4
+        text "Made lately" font-size=12 font-weight=700 color=dim text-transform=uppercase letter-spacing="0.06em"
+        for x in exportsMade key=x.id
+          row gap=10 align-items=center padding="8px 0" border-bottom="1px solid" border-color=line class="export-line" data-id=x.id
+            icon "file-archive" size=16 color=dim
+            text `${dateLong(x.at)}, ${clockOf(x.at)}` font-size=14 flex=1
+            text `${plural(x.messages, "message", "messages")}, ${sizeWords(x.file?.size ?? 0)}` font-size=12 color=dim
+            a "Save" href=exportAddress(x.id) download="" display=inline-flex align-items=center height=28 padding="0 10px" border-radius=8 border="1px solid" border-color=line color=fg font-size=13 font-weight=600 text-decoration=none class="export-take"
+        text "The five newest are kept." font-size=12 color=dim
+
+// ---- The danger zone (the owner's).
+state dTyped = ""
+state dAsk = false
+fn noSize(): SpaceSize = {channels: 0, messages: 0, people: 0, rows: 0}
+resource spaceSize: SpaceSize = workspaceSize(area == "admin" && adminTab == "danger" && myself.role == "owner" ? wsId : "") else noSize()
+
+action setArchived(on: bool)
+  archiveWorkspace(wsId, on)?
+  toast(on ? "The workspace is archived" : "The workspace is back", on ? "It can be read, not written in." : "")
+
+action removeSpace
+  let name = space?.name ?? ""
+  let gone = deleteWorkspace(wsId, dTyped)?
+  dAsk = false
+  dTyped = ""
+  go("/")
+  toast(`${name} was deleted`, `${gone.removed} rows removed, ${gone.left} left.`)
+
+component AdminDanger
+  let w = space
+  column gap=14 id="admin-danger"
+    column gap=0 border="1px solid" border-color=danger border-radius=12 padding="4px 14px"
+      SetRow title=(w && w.archived ? "This workspace is archived" : "Archive this workspace") note=(w && w.archived ? "Everything can be read; nothing can be written. Bring it back to go on." : "Everything stays readable, and nothing more can be written: for a project that is over. You can bring it back.")
+        Button (w && w.archived ? "Bring it back" : "Archive") variant="outline" press=setArchived(!(w?.archived ?? false)) disabled=pending(setArchived) id="space-archive"
+      SetRow title="Delete this workspace" note=`For good: ${plural(spaceSize.channels, "channel", "channels")}, ${plural(spaceSize.messages, "message", "messages")}, ${plural(spaceSize.people, "person's place", "people's places")} in it, and everything else it holds. Export it first if anyone may want it.`
+        Button "Delete…" variant="destructive" press={dAsk = true; dTyped = ""} id="space-delete"
+    text (failure(setArchived) ?? "") color=danger font-size=13 id="danger-why"
+    Dialog open=dAsk title=`Delete ${w?.name ?? "this workspace"}?` description="This cannot be taken back." width=460
+      column gap=12 id="delete-ask"
+        text `Every channel, message, file, profile and setting of this workspace is removed, for everyone in it.` font-size=14 line-height=1.5
+        column gap=6
+          Label `Type its name, ${w?.name ?? ""}, to go on` for="delete-typed"
+          Input value=dTyped placeholder=(w?.name ?? "") submit=removeSpace id="delete-typed"
+        text (failure(removeSpace) ?? "") color=danger font-size=13 id="delete-why"
+        row gap=8 justify-content=flex-end
+          Button "Cancel" variant="outline" press={dAsk = false}
+          Button "Delete the workspace" variant="destructive" press=removeSpace disabled=(pending(removeSpace) || dTyped.trim() != (w?.name ?? "")) id="space-delete-yes"
+
+// ---- The page.
+component AdminView
+  column flex=1 min-height=0 id="admin"
+    row align-items=center gap=10 height=52 padding="0 20px" border-bottom="1px solid" border-color=line flex-shrink=0
+      MobileBack
+      icon "shield" size=18 color=dim
+      text "Workspace settings" font-weight=800 font-size=17 flex=1
+      if amAdmin
+        Badge myself.role variant="secondary"
+    if members.length == 0
+      column flex=1 align-items=center justify-content=center
+        Spinner
+    else if amAdmin
+      row gap=20 flex=1 min-height=0 padding=20 align-items=stretch
+        phone flex-direction=column
+        phone gap=12
+        phone padding=14
+        column gap=2 width=170 flex-shrink=0 role=tablist aria-label="Workspace settings" id="admin-tabs"
+          phone flex-direction=row
+          phone width=auto
+          phone overflow-x=auto
+          for t in adminTabs(myself.role == "owner") key=t[0]
+            button t[1] type=button role=tab aria-selected=(adminTab == t[0] ? "true" : "false") press={adminTab = t[0]} data-tab=t[0] height=34 padding="0 12px" border=none border-radius=9 font-size=14 font-weight=600 text-align=left cursor=pointer white-space=nowrap background=(adminTab == t[0] ? "var(--card)" : "transparent") color=(adminTab == t[0] ? (t[0] == "danger" ? "var(--danger)" : "var(--fg)") : "var(--dim)") class="admin-tab"
+              hover background=card
+        column flex=1 min-width=0 min-height=0 overflow-y=auto padding-right=4 role=tabpanel
+          match adminTab
+            "members"
+              AdminMembers
+            "invites"
+              AdminInvites
+            "emoji"
+              AdminEmoji
+            "audit"
+              AdminAudit
+            "export"
+              AdminExport
+            "danger"
+              if myself.role == "owner"
+                AdminDanger
+              else
+                AdminSettings
+            else
+              AdminSettings
+    else
+      column flex=1 align-items=center justify-content=center padding=32 id="admin-refused"
+        Empty
+          EmptyHeader
+            EmptyMedia variant="icon"
+              icon "shield" size=22
+            EmptyTitle "For admins"
+            EmptyDescription "Only the workspace's owner and admins can change its settings."
+  MemberAskDialog
+
+// ---- The demo gets two emoji of its own, a name for one, and an
+// invitation that is waiting (seed.mote's one line: `seedAdminExtras(w.id)?`).
+fn seedSvg(body: string): string = `data:image/svg+xml;utf8,${body.split("#").join("%23").split("<").join("%3C").split(">").join("%3E").split("\"").join("'")}`
+
+fn seedAdminExtras(ws: string): number
+  let by = `${ws}:maren`
+  Emoji.add({workspace: ws, name: "paddle", by, image: seedSvg("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><path d='M14 50 46 18' stroke='#8a5a2b' stroke-width='5' stroke-linecap='round'/><ellipse cx='50' cy='14' rx='9' ry='13' transform='rotate(45 50 14)' fill='#f26a3d'/><ellipse cx='11' cy='53' rx='6' ry='9' transform='rotate(45 11 53)' fill='#f26a3d'/></svg>")})?
+  Emoji.add({workspace: ws, name: "tidewater", by, image: seedSvg("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='#0e8a78'/><path d='M8 40c8-8 16-8 24 0s16 8 24 0' fill='none' stroke='#effaf6' stroke-width='5' stroke-linecap='round'/><path d='M8 26c8-8 16-8 24 0s16 8 24 0' fill='none' stroke='#5ee0c0' stroke-width='5' stroke-linecap='round'/></svg>")})?
+  Emoji.add({workspace: ws, name: "shipped", by, image: "alias:rocket"})?
+  let support = Channel.one({workspace: ws, name: "support"})?
+  Invite.add({workspace: ws, code: code(), by, email: "freya@harbourprint.example", role: "guest", channels: support ? [support.id] : [], expires: now() + 6 * 86400000})?
+  Workspace.set(ws, {about: "Kayaks built by hand on the west coast. The whole company talks here."})?
+  return 3

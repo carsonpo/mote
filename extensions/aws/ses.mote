@@ -1,0 +1,88 @@
+// Amazon SES (v2) as a provider of the mail extension's `mailSend`, and SES's bounces and
+// complaints, as SNS posts them, into its suppression list.
+//
+//   use "pkg:mail/mail.mote"
+//   use "pkg:aws/ses.mote"          MAIL_PROVIDER=ses
+//
+// Settings: the back end's AWS keys (aws.mote), MAIL_FROM (an address or domain SES has
+// verified), SES_CONFIGURATION_SET (optional: the set whose events go to an SNS topic),
+// AWS_SNS_TOPICS (the topic's ARN, so that its subscription is confirmed).
+//
+// Events: in SES, a configuration set with an event destination of SNS (Bounce, Complaint,
+// Delivery), or the identity's own notifications to a topic; subscribe
+// `<the site>/mail/ses/events` to that topic over HTTPS, with raw message delivery off
+// (either SignatureVersion is checked). Each event is checked as SNS's (sns.mote), kept once
+// by its id, and a permanent bounce or a complaint puts the address on MailSuppressed.
+//
+// A message with attachments, or inline pictures, is sent as raw MIME (the mail extension's
+// mailMime); one without as SES's Simple content (with its headers). SES keeps no idempotency key: a send
+// is not tried again on its own (`key` names the message in its tags, to find it by).
+use "pkg:mail/mail.mote"
+use "./aws.mote"
+use "./sns.mote"
+
+wants fn mailSesHeard(e: MailEvent): bool = true
+
+fn awsSesTags(m: MailMessage): json
+  let tags: json[] = (m.tags ?? []).map(t => ({Name: t.name, Value: t.value}))
+  return tags.length == 0 ? none : tags
+
+// The body of SES v2's SendEmail for this message.
+fn awsSesBody(m: MailMessage, from: string): json
+  let destination = {ToAddresses: m.to, CcAddresses: m.cc, BccAddresses: m.bcc}
+  let set = env("SES_CONFIGURATION_SET")
+  let common = {FromEmailAddress: from, Destination: destination, ReplyToAddresses: (m.replyTo ?? "") == "" ? none : [m.replyTo], EmailTags: awsSesTags(m), ConfigurationSetName: set == "" ? none : set}
+  if (m.attachments ?? []).length > 0
+    return {...common, Content: {Raw: {Data: bytes(mailMime(m, from, uid(), now())).base64()}}}
+  let body = {Text: (m.text ?? "") == "" ? none : {Data: m.text, Charset: "UTF-8"}, Html: (m.html ?? "") == "" ? none : {Data: m.html, Charset: "UTF-8"}}
+  let headers: json[] = (m.headers ?? []).map(h => ({Name: h.name, Value: h.value}))
+  return {...common, Content: {Simple: {Subject: {Data: m.subject, Charset: "UTF-8"}, Body: body, Headers: headers.length == 0 ? none : headers}}}
+
+fn mailViaSes(m: MailMessage, suppressed: string[]): MailSent
+  if m.at != none fail("SES sends at once: a message with `at` is for Resend.", {kind: "invalid"})?
+  let from = m.from ?? env("MAIL_FROM")
+  let a = awsSend({service: "ses", method: "POST", path: "/v2/email/outbound-emails", query: [], headers: [{name: "content-type", value: "application/json"}], body: bytes(JSON.stringify(awsClean(awsSesBody(m, from)))), tries: 1})?
+  if !a.ok
+    let code = awsCode(a)
+    let kind = awsKind(a.status, code)
+    log.warn("mail: ses refused a message", {status: a.status, code})
+    fail(`The mail service did not take the message: ${code}${awsSaid(a) == "" ? "" : `, ${awsSaid(a)}`}`, {kind: kind == "aws" ? "mail" : kind == "missing" ? "invalid" : kind, data: {status: a.status, said: awsSaid(a), provider: "ses", code}})?
+  return {id: `${a.json?.MessageId ?? ""}`, provider: "ses", to: m.to, suppressed}
+
+// ---- SES's events, through SNS
+
+model MailSesSeen
+  id: string key
+  type: string
+  at: time = now
+  index at
+
+// SES's event (in an SNS message's Message) as the mail extension's MailEvent.
+fn awsSesEventOf(e: json): MailEvent
+  let type = `${e.eventType ?? e.notificationType ?? ""}`
+  let mail = e.mail ?? {}
+  let bounce = e.bounce ?? {}
+  let complaint = e.complaint ?? {}
+  let who: json[] = type == "Bounce" ? (bounce.bouncedRecipients ?? []).map(r => r.emailAddress) : type == "Complaint" ? (complaint.complainedRecipients ?? []).map(r => r.emailAddress) : mail.destination ?? []
+  let detail = type == "Bounce" ? `${bounce.bounceSubType ?? ""}${(bounce.bouncedRecipients ?? [])[0]?.diagnosticCode == none ? "" : `: ${(bounce.bouncedRecipients ?? [])[0]?.diagnosticCode}`}` : type == "Complaint" ? `${complaint.complaintFeedbackType ?? "complaint"}` : ""
+  let names = {Bounce: "email.bounced", Complaint: "email.complained", Delivery: "email.delivered", Send: "email.sent", Reject: "email.rejected", Open: "email.opened", Click: "email.clicked", DeliveryDelay: "email.delivery_delayed"}
+  return {type: `${names[type] ?? `ses.${type}`}`, email: `${mail.messageId ?? ""}`, to: who.map(t => `${t}`), subject: `${mail.commonHeaders?.subject ?? ""}`, bounce: type == "Bounce" ? `${bounce.bounceType ?? ""}` : "", detail, data: e}
+
+server route POST "/mail/ses/events"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  let m = awsSnsCheck(body) else err => none
+  if m == none
+    log.warn("mail: an SES event was refused: not SNS's")
+    return {status: 400, json: {error: "that is not a message SNS signed"}}
+  if m.type != "Notification" return {status: 200, json: {confirmed: m.confirmed}}
+  if MailSesSeen.get(m.id)? != none return {status: 200, json: {received: true, again: true}}
+  let e = awsSesEventOf(JSON.parse(m.message) else err => ({}))
+  MailSesSeen.add({id: m.id, type: e.type}) else none
+  if e.type == "email.bounced" && e.bounce == "Permanent"
+    for who in e.to
+      mailSuppress(who, "bounced", e.detail)?
+  if e.type == "email.complained"
+    for who in e.to
+      mailSuppress(who, "complained", e.detail)?
+  mailSesHeard(e) else false
+  return {status: 200, json: {received: true}}

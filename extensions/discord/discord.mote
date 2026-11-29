@@ -1,0 +1,490 @@
+// Discord: a bot's messages, embeds and buttons, channels and threads, a server's members and
+// roles, slash commands, and webhooks, over Discord's HTTP API (v10), from the back end. An
+// extension: ordinary Mote, taken with
+//
+//   use "pkg:discord/discord.mote"         the API, and the shapes of messages, embeds,
+//                                          components and commands with fns that make them
+//   use "pkg:discord/interactions.mote"    the Interactions Endpoint: slash commands, buttons,
+//                                          selects and modals, each checked (Ed25519),
+//                                          answered at once, the rest done in a job
+//
+// (A line to a channel through a webhook alone is pkg:alert's `alertSend`; `discordWebhook`
+// below is the same with embeds, components and the message given back.)
+//
+// Settings of the back end's surroundings:
+//
+//   DISCORD_BOT_TOKEN   the bot's token (Bot → Reset Token), read with `secret`: the back end
+//                       does not start without it, and it is never written to the log. Every
+//                       call takes a `token`: "" for the bot, or "Bearer …" (a person's OAuth
+//                       token, for the calls Discord lets one make).
+//   DISCORD_APP_ID      the application's id (General Information): for commands and for
+//                       answering interactions.
+//   DISCORD_API         another address for the API (a stand-in, in tests). Unset:
+//                       https://discord.com/api/v10.
+//   DISCORD_WAIT        the longest a limit is waited out, in seconds (30 unsaid): asked to
+//                       wait longer, the call fails "limited" and says how long.
+//
+// Every call can fail, with a sentence (Discord's own message: "Missing Permissions") and a
+// kind: "auth" (401), "refused" (403: the bot lacks a permission), "missing" (404), "invalid"
+// (400: `data.errors` says which field), "limited", "discord" (5xx), "offline"; with
+// `data: {status, code, errors}` (`code`: Discord's JSON error code, 50013 and the like).
+//
+// Rate limits: Discord limits each route (a method and its path, per channel, server or
+// webhook) by a bucket, and says how much is left in each answer (X-RateLimit-Remaining,
+// X-RateLimit-Reset-After); a 429 says how long to wait (retry_after) and whether the limit
+// is global (50 a second for the bot, all routes). Here a bucket that is spent, and the global
+// limit, are kept (DiscordBucket) and waited out before the route is asked again, by every
+// caller; a 429 is waited out and asked again, twice at most (it was not done, so asking again
+// is not doing it twice).
+
+fn discordOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn discordBase(): string = discordOr(env("DISCORD_API"), "https://discord.com/api/v10")
+
+fn discordMaxWait(): number = Number(env("DISCORD_WAIT")) || 30
+
+fn discordApp(): string
+  let id = env("DISCORD_APP_ID")
+  if id == "" fail("Set DISCORD_APP_ID: the application's id, from its General Information page.", {kind: "invalid", data: {status: 0, code: 0, errors: {}}})?
+  return id
+
+fn discordAuth(token: string): string
+  if token == "" return `Bot ${secret("DISCORD_BOT_TOKEN")}`
+  if token.startsWith("Bot ") || token.startsWith("Bearer ") return token
+  return `Bot ${token}`
+
+fn discordText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+fn discordNum(v: json): number = Number(v ?? 0) || 0
+
+// Drops what was left out, all the way down.
+fn discordClean(v: json): json
+  if v == none return none
+  if Array.isArray(v) return v.map(discordClean)
+  if !JSON.stringify(v).startsWith("{") return v
+  let out = {}
+  for k in Object.keys(v)
+    if v[k] != none
+      out[k] = discordClean(v[k])
+  return out
+
+// A spent bucket, or the global limit ("global"): asked again only after `until` (ms).
+model DiscordBucket
+  route: string key
+  until: number
+
+// The route a request counts against: its method and path, with the ids in it that are not
+// the channel's, the server's or the webhook's (Discord's "major parameters") made one.
+fn discordRoute(method: string, path: string): string
+  let parts = path.split("?")[0].split("/")
+  let out: string[] = []
+  for p, i in parts
+    let before = i > 0 ? parts[i - 1] : ""
+    let major = before == "channels" || before == "guilds" || before == "webhooks" || (i > 1 && parts[i - 2] == "webhooks")
+    if major
+      out.push(p)
+    else if re.test(p, r"^\d+$")
+      out.push(":id")
+    else if before == "reactions"
+      out.push(":emoji")
+    else
+      out.push(p)
+  return `${method} ${out.join("/")}`
+
+fn discordHold(route: string, seconds: number)
+  let until = now() + Math.ceil(seconds * 1000)
+  if DiscordBucket.get(route)? == none
+    DiscordBucket.add({route, until}) else none
+  else
+    DiscordBucket.set(route, {until}) else none
+
+fn discordFailLimited(route: string, wait: number)
+  fail(`Discord is limiting ${route}: try again in ${Math.ceil(wait)} s.`, {kind: "limited", data: {status: 429, code: 0, errors: {}, retryAfter: Math.ceil(wait)}})?
+
+// Waits out the global limit and the route's bucket, when either is spent.
+fn discordWaitFor(route: string)
+  for key in ["global", route]
+    let held = DiscordBucket.get(key)?
+    if held != none
+      let wait = held.until - now()
+      if wait > discordMaxWait() * 1000 discordFailLimited(key, wait / 1000)?
+      if wait > 0 time.sleep(wait)
+
+fn discordKind(status: number): string
+  if status == 401 return "auth"
+  if status == 403 return "refused"
+  if status == 404 return "missing"
+  if status == 429 return "limited"
+  if status >= 500 return "discord"
+  return "invalid"
+
+fn discordAnswer(what: string, a: json): json
+  if a.ok return a.json
+  let j = a.json ?? {}
+  let said = discordText(j.message)
+  let data = {status: a.status, code: discordNum(j.code), errors: j.errors ?? {}}
+  log.warn(`discord: ${what} was refused`, {status: a.status, code: data.code})
+  fail(`Discord refused ${what}: ${said == "" ? `${a.status}` : said}`, {kind: discordKind(a.status), data})?
+  return none
+
+// One request: `body` as JSON (none: no body), or `multipart` (files) in its place; `reason`
+// ("" for none) goes in the server's audit log.
+fn discordSend(method: string, path: string, body: json, multipart: json, token: string, reason: string): json
+  let route = discordRoute(method, path)
+  let headers = {authorization: discordAuth(token), "user-agent": "DiscordBot (https://motelang.com, 1)", "x-audit-log-reason": reason == "" ? none : url.encode(reason)}
+  let tries = 0
+  while true
+    tries += 1
+    discordWaitFor(route)?
+    let options = multipart != none ? {headers: discordClean(headers), multipart, timeout: 30000} : body != none ? {headers: discordClean(headers), body: discordClean(body), timeout: 30000} : {headers: discordClean(headers), timeout: 30000}
+    let a = net.send(method, `${discordBase()}${path}`, options) else err => fail(`Discord did not answer (${route}).`, {kind: "offline", data: {status: 0, code: 0, errors: {}}})?
+    if a.headers["x-ratelimit-remaining"] == "0"
+      discordHold(route, Number(a.headers["x-ratelimit-reset-after"] ?? 1) || 1)?
+    if a.status != 429
+      return discordAnswer(route, a)?
+    let wait = Number(a.json?.retry_after ?? a.headers["retry-after"] ?? 1) || 1
+    let global = a.json?.global == true || a.headers["x-ratelimit-global"] == "true"
+    discordHold(global ? "global" : route, wait)?
+    if tries >= 3 || wait > discordMaxWait()
+      discordFailLimited(global ? "global" : route, wait)?
+    time.sleep(Math.ceil(wait * 1000))
+  return none
+
+fn discordCall(method: string, path: string, body: json, token: string): json = discordSend(method, path, body, none, token, "")?
+
+// ---- What is sent: messages, embeds, components
+
+shape DiscordEmbedFooter
+  text: string
+  icon_url: string?
+
+shape DiscordEmbedAuthor
+  name: string
+  url: string?
+  icon_url: string?
+
+shape DiscordEmbedImage
+  url: string
+
+shape DiscordEmbedField
+  name: string
+  value: string
+  inline: bool?
+
+// An embed: a card in a message. `color` is a number (0x5865f2); `timestamp` ISO 8601.
+shape DiscordEmbed
+  title: string?
+  description: string?
+  url: string?
+  color: number?
+  timestamp: string?
+  footer: DiscordEmbedFooter?
+  author: DiscordEmbedAuthor?
+  image: DiscordEmbedImage?
+  thumbnail: DiscordEmbedImage?
+  fields: DiscordEmbedField[]?
+
+shape DiscordEmoji
+  name: string
+  id: string?
+
+shape DiscordSelectOption
+  label: string
+  value: string
+  description: string?
+  default: bool?
+
+// A component: an action row (type 1) holding up to five buttons or one select; a button (2);
+// a select (3: of options; 5 of people, 6 of roles, 8 of channels); a text input (4, in a
+// modal). `style` of a button: 1 primary, 2 secondary, 3 success, 4 danger, 5 link.
+shape DiscordComponent
+  type: number
+  components: DiscordComponent[]?
+  style: number?
+  label: string?
+  custom_id: string?
+  url: string?
+  disabled: bool?
+  emoji: DiscordEmoji?
+  options: DiscordSelectOption[]?
+  placeholder: string?
+  min_values: number?
+  max_values: number?
+  min_length: number?
+  max_length: number?
+  required: bool?
+  value: string?
+
+shape DiscordFile
+  name: string
+  data: bytes
+  type: string?
+  description: string?
+
+// A message to send. Mentions in `content` ping nobody unless `mentions` says whom may be
+// ("users", "roles", "everyone"): a bot that repeats what someone typed does not @everyone.
+shape DiscordOut
+  content: string?
+  embeds: DiscordEmbed[]?
+  components: DiscordComponent[]?
+  files: DiscordFile[]?
+  mentions: string[]?
+  // The id of the message it replies to (in the same channel).
+  reply: string?
+  // Only the person who did it sees it (an interaction's answer alone).
+  hidden: bool?
+  // No embeds of the links in it.
+  quiet: bool?
+  tts: bool?
+  // A webhook's message: the name and the picture it is said to be from.
+  username: string?
+  avatar_url: string?
+
+// A modal: a form that opens over Discord, answering a command or a button (not a job:
+// it must be the answer itself). Its rows each hold one text input.
+shape DiscordModal
+  custom_id: string
+  title: string
+  components: DiscordComponent[]
+
+fn discordOutBody(m: DiscordOut): json
+  let flags = (m.hidden == true ? 64 : 0) + (m.quiet == true ? 4 : 0)
+  return {content: m.content, embeds: m.embeds, components: m.components, tts: m.tts, allowed_mentions: {parse: m.mentions ?? [], replied_user: m.reply != none ? false : none}, message_reference: m.reply == none ? none : {message_id: m.reply, fail_if_not_exists: false}, flags: flags == 0 ? none : flags, username: m.username, avatar_url: m.avatar_url, attachments: m.files == none ? none : (m.files ?? []).map((f, i) => ({id: i, filename: f.name, description: f.description}))}
+
+// A message's body, as JSON or (with files) as parts: payload_json and files[n].
+fn discordOutSend(method: string, path: string, m: DiscordOut, token: string): json
+  let body = discordOutBody(m)
+  if (m.files ?? []).length == 0 return discordSend(method, path, body, none, token, "")?
+  let parts = {payload_json: JSON.stringify(discordClean(body))}
+  for f, i in m.files ?? []
+    parts[`files[${i}]`] = {data: f.data, name: f.name, type: f.type ?? "application/octet-stream"}
+  return discordSend(method, path, none, parts, token, "")?
+
+fn discordEmbed(title: string, description: string): DiscordEmbed = {title: title == "" ? none : title, description: description == "" ? none : description}
+
+fn discordField(name: string, value: string, inline: bool): DiscordEmbedField = {name, value, inline}
+
+// A row of buttons (five at most) or of one select.
+fn discordRow(components: DiscordComponent[]): DiscordComponent = {type: 1, components}
+
+// A button: `id` is what the program hears it as (custom_id, 100 characters); `style`
+// "primary", "secondary", "success" or "danger".
+fn discordButton(label: string, id: string, style: string): DiscordComponent = {type: 2, label, custom_id: id, style: style == "primary" ? 1 : style == "success" ? 3 : style == "danger" ? 4 : 2}
+
+fn discordLinkButton(label: string, url: string): DiscordComponent = {type: 2, label, url, style: 5}
+
+fn discordOption(label: string, value: string): DiscordSelectOption = {label, value}
+
+fn discordSelect(id: string, placeholder: string, options: DiscordSelectOption[]): DiscordComponent = {type: 3, custom_id: id, placeholder, options}
+
+// A field of a modal, in its own row: `long` is a paragraph, else one line.
+fn discordTextInput(id: string, label: string, long: bool, required: bool): DiscordComponent = {type: 1, components: [{type: 4, custom_id: id, label, style: long ? 2 : 1, required}]}
+
+fn discordModal(id: string, title: string, rows: DiscordComponent[]): DiscordModal = {custom_id: id, title, components: rows}
+
+// ---- What comes back, typed
+
+shape DiscordUser
+  id: string
+  // The name shown: the global name, else the username.
+  name: string
+  username: string
+  bot: bool
+  avatar: string
+
+shape DiscordMessage
+  id: string
+  channel: string
+  content: string
+  author: DiscordUser
+  // ISO 8601; `edited` "" if it never was.
+  at: string
+  edited: string
+  embeds: json
+  components: json
+  attachments: json
+  // The webhook it came from ("" for none).
+  webhook: string
+
+shape DiscordChannel
+  id: string
+  // 0 text, 2 voice, 4 category, 5 announcement, 11 and 12 threads, 15 forum, 1 a DM.
+  type: number
+  name: string
+  guild: string
+  parent: string
+  topic: string
+  position: number
+
+shape DiscordMember
+  user: DiscordUser
+  nick: string
+  roles: string[]
+  joined: string
+
+shape DiscordRole
+  id: string
+  name: string
+  color: number
+  position: number
+  permissions: string
+  managed: bool
+  mentionable: bool
+
+fn discordUserOf(u: json): DiscordUser
+  let global = discordText(u?.global_name)
+  return {id: discordText(u?.id), name: global != "" ? global : discordText(u?.username), username: discordText(u?.username), bot: u?.bot == true, avatar: discordText(u?.avatar)}
+
+fn discordMessageOf(m: json): DiscordMessage = {id: discordText(m.id), channel: discordText(m.channel_id), content: discordText(m.content), author: discordUserOf(m.author), at: discordText(m.timestamp), edited: discordText(m.edited_timestamp), embeds: m.embeds ?? [], components: m.components ?? [], attachments: m.attachments ?? [], webhook: discordText(m.webhook_id)}
+
+fn discordChannelOf(c: json): DiscordChannel = {id: discordText(c.id), type: discordNum(c.type), name: discordText(c.name), guild: discordText(c.guild_id), parent: discordText(c.parent_id), topic: discordText(c.topic), position: discordNum(c.position)}
+
+fn discordMemberOf(m: json): DiscordMember = {user: discordUserOf(m.user), nick: discordText(m.nick), roles: (m.roles ?? []).map(r => discordText(r)), joined: discordText(m.joined_at)}
+
+fn discordRoleOf(r: json): DiscordRole = {id: discordText(r.id), name: discordText(r.name), color: discordNum(r.color), position: discordNum(r.position), permissions: discordText(r.permissions), managed: r.managed == true, mentionable: r.mentionable == true}
+
+// ---- Messages
+
+fn discordPost(channel: string, m: DiscordOut, token: string): DiscordMessage = discordMessageOf(discordOutSend("POST", `/channels/${channel}/messages`, m, token)?)
+
+fn discordSay(channel: string, text: string, token: string): DiscordMessage = discordPost(channel, {content: text}, token)?
+
+// A reply to the message `id`, in its channel.
+fn discordReplyTo(channel: string, id: string, m: DiscordOut, token: string): DiscordMessage = discordPost(channel, {...m, reply: id}, token)?
+
+fn discordEdit(channel: string, id: string, m: DiscordOut, token: string): DiscordMessage = discordMessageOf(discordOutSend("PATCH", `/channels/${channel}/messages/${id}`, m, token)?)
+
+fn discordDelete(channel: string, id: string, token: string): bool
+  discordCall("DELETE", `/channels/${channel}/messages/${id}`, none, token)?
+  return true
+
+// A reaction of the bot's: a Unicode emoji ("👍"), or a server's own as "name:id".
+fn discordReact(channel: string, id: string, emoji: string, token: string): bool
+  discordCall("PUT", `/channels/${channel}/messages/${id}/reactions/${url.encode(emoji)}/@me`, none, token)?
+  return true
+
+// A channel's messages, the newest first: `limit` (100 at most) before the message `before`
+// ("" for the newest). The next page is before the last one's id.
+fn discordMessages(channel: string, before: string, limit: number, token: string): DiscordMessage[]
+  let q = before == "" ? `limit=${Math.min(100, limit)}` : `limit=${Math.min(100, limit)}&before=${before}`
+  let rows: json[] = discordCall("GET", `/channels/${channel}/messages?${q}`, none, token)?
+  return rows.map(discordMessageOf)
+
+// A message to a person, in their DM with the bot.
+fn discordDm(user: string, m: DiscordOut, token: string): DiscordMessage
+  let c = discordCall("POST", "/users/@me/channels", {recipient_id: user}, token)?
+  return discordPost(discordText(c.id), m, token)?
+
+// ---- Channels and threads
+
+fn discordChannel(id: string, token: string): DiscordChannel = discordChannelOf(discordCall("GET", `/channels/${id}`, none, token)?)
+
+fn discordChannels(guild: string, token: string): DiscordChannel[]
+  let rows: json[] = discordCall("GET", `/guilds/${guild}/channels`, none, token)?
+  return rows.map(discordChannelOf)
+
+// A thread begun from a message, archived after `minutes` quiet (60, 1440, 4320 or 10080).
+fn discordThread(channel: string, message: string, name: string, minutes: number, token: string): DiscordChannel = discordChannelOf(discordCall("POST", `/channels/${channel}/messages/${message}/threads`, {name: name.slice(0, 100), auto_archive_duration: minutes}, token)?)
+
+// ---- Members and roles
+
+fn discordMember(guild: string, user: string, token: string): DiscordMember = discordMemberOf(discordCall("GET", `/guilds/${guild}/members/${user}`, none, token)?)
+
+// One page of a server's members, in the order of their ids: those after the id `after`
+// ("" from the first), `limit` (1000 at most). The bot needs the Server Members intent.
+fn discordMembers(guild: string, after: string, limit: number, token: string): DiscordMember[]
+  let q = after == "" ? `limit=${Math.min(1000, limit)}` : `limit=${Math.min(1000, limit)}&after=${after}`
+  let rows: json[] = discordCall("GET", `/guilds/${guild}/members?${q}`, none, token)?
+  return rows.map(discordMemberOf)
+
+// Every member, page by page, up to `most`.
+fn discordAllMembers(guild: string, most: number, token: string): DiscordMember[]
+  let out: DiscordMember[] = []
+  let after = ""
+  while out.length < most
+    let want = Math.min(1000, most - out.length)
+    let page = discordMembers(guild, after, want, token)?
+    for m in page
+      out.push(m)
+    if page.length < want
+      break
+    after = page[page.length - 1].user.id
+  return out
+
+fn discordRoles(guild: string, token: string): DiscordRole[]
+  let rows: json[] = discordCall("GET", `/guilds/${guild}/roles`, none, token)?
+  return rows.map(discordRoleOf)
+
+// A role given to a member, and taken away; `reason` is in the server's audit log.
+fn discordAddRole(guild: string, user: string, role: string, reason: string, token: string): bool
+  discordSend("PUT", `/guilds/${guild}/members/${user}/roles/${role}`, none, none, token, reason)?
+  return true
+
+fn discordRemoveRole(guild: string, user: string, role: string, reason: string, token: string): bool
+  discordSend("DELETE", `/guilds/${guild}/members/${user}/roles/${role}`, none, none, token, reason)?
+  return true
+
+// ---- Webhooks out
+
+// A message through a channel's webhook (its whole address: https://discord.com/api/webhooks/
+// <id>/<token>), waited for, and given back. The address is its own secret.
+fn discordWebhook(address: string, m: DiscordOut): DiscordMessage
+  let body = discordClean(discordOutBody({...m, hidden: none}))
+  let tries = 0
+  while true
+    tries += 1
+    let a = net.send("POST", `${address}?wait=true`, {body, timeout: 15000}) else err => fail("Discord did not answer (webhook).", {kind: "offline", data: {status: 0, code: 0, errors: {}}})?
+    if a.status != 429 || tries >= 3
+      return discordMessageOf(discordAnswer("the webhook", a)?)
+    let wait = Number(a.json?.retry_after ?? 1) || 1
+    if wait > discordMaxWait() discordFailLimited("the webhook", wait)?
+    time.sleep(Math.ceil(wait * 1000))
+  return discordMessageOf({})
+
+// ---- Slash commands
+
+shape DiscordChoice
+  name: string
+  value: json
+
+shape DiscordCommandOption
+  // 1 subcommand, 2 group, 3 string, 4 integer, 5 boolean, 6 user, 7 channel, 8 role,
+  // 10 number, 11 attachment.
+  type: number
+  name: string
+  description: string
+  required: bool?
+  choices: DiscordChoice[]?
+  options: DiscordCommandOption[]?
+  min_value: number?
+  max_value: number?
+  autocomplete: bool?
+
+// A command: `type` 1 (a slash command; unsaid), 2 (on a person), 3 (on a message).
+shape DiscordCommand
+  name: string
+  description: string
+  type: number?
+  options: DiscordCommandOption[]?
+  // Who may use it, as a permission bit set ("0": only admins, until a server says so).
+  default_member_permissions: string?
+  nsfw: bool?
+
+// An option: `kind` "string", "integer", "number", "boolean", "user", "channel", "role",
+// "attachment", "subcommand".
+fn discordOptionOf(kind: string, name: string, description: string, required: bool): DiscordCommandOption
+  let types = {subcommand: 1, group: 2, string: 3, integer: 4, boolean: 5, user: 6, channel: 7, role: 8, number: 10, attachment: 11}
+  let type = Number(types[kind] ?? 3)
+  return {type, name, description, required: type <= 2 ? none : required}
+
+fn discordSlash(name: string, description: string, options: DiscordCommandOption[]): DiscordCommand = {name, description, type: 1, options: options.length == 0 ? none : options}
+
+// The application's commands made exactly these (Discord's bulk overwrite: those not given
+// go; safe to do at every start). `guild` "" for everywhere (an hour to show), or a server's
+// id (at once: for trying them).
+fn discordRegister(commands: DiscordCommand[], guild: string, token: string): string[]
+  let path = guild == "" ? `/applications/${discordApp()?}/commands` : `/applications/${discordApp()?}/guilds/${guild}/commands`
+  let rows: json[] = discordCall("PUT", path, commands, token)?
+  return rows.map(c => discordText(c.name))

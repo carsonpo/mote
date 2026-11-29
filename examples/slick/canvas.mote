@@ -1,0 +1,746 @@
+// Slick: what a conversation keeps at hand. The bookmarks under its header
+// (links, files, messages, folders of them), and canvases: a shared document
+// a conversation has (beside it, or full width at /<slug>/canvas/<id>), and
+// the workspace's own canvases, listed at /<slug>/canvas.
+//   canvas_doc.mote   the document itself: its blocks, writing in them, the
+//                     slash menu, who else is in it, versions, comments
+//
+// The seams: `BookmarksBar` (under a conversation's header), `CanvasPanel`
+// (beside it), `CanvasView` (the view at /<slug>/canvas), `CanvasMount`
+// (the dialogs of these files, once), `bookmarkMessage(m)` (a message's menu
+// may call it), `seedCanvas(ws, uid, t)` (the demo's bookmarks and canvases).
+//
+// Two people writing in one canvas at once. A canvas is not one text: every
+// block (a paragraph, a heading, a list item…) is a row of `CanvasBlock`,
+// read with one `live` find, and a page writes only the block it is typing
+// in (half a second after the last key). So two people in different blocks
+// never touch each other's words, a new block or a moved one changes one row
+// (its `rank`: a number between its neighbours'), and only two people in the
+// SAME block at the same moment meet: there the later save wins, for that
+// block alone, and the page says who else is in it (`CanvasSeat`) before it
+// happens. Every change is in the versions the back end keeps, so what was
+// overwritten can be had back.
+
+// ================================================================ bookmarks
+
+live bookmarks: Bookmark[] = Bookmark.find({channel: chanId == "" ? "none" : chanId}, {order: "rank"}) else []
+fn bmTop(): Bookmark[] = bookmarks.filter(b => b.folder == "" || !bookmarks.some(f => f.id == b.folder && f.kind == "folder"))
+fn bmIn(folder: string): Bookmark[] = bookmarks.filter(b => b.folder == folder)
+
+// A link's title, as its page gives it ("" when it gives none, or cannot be
+// reached): fetched by the back end with the previews' own fetcher, which
+// refuses to look inside its own network (extras_preview.mote).
+server fn bookmarkTitle(ws: string, url: string): string requires signedIn
+  if memberIn(ws, callerId()?)? == none return ""
+  let f = fetchPage(url)
+  if !f.ok return ""
+  return previewFrom(url, f)?.title ?? ""
+
+// What the page cannot be trusted to say about a bookmark.
+server before Bookmark.add(b)
+  b.title = b.title.trim().slice(0, 120)
+  if b.kind == "link"
+    b.ref = ""
+    if !(b.url.startsWith("https://") || b.url.startsWith("http://") || b.url.startsWith("mailto:")) fail("a link starts with https://")?
+  else
+    b.url = ""
+  if b.kind == "folder"
+    b.folder = ""
+    b.ref = ""
+  if b.kind == "file"
+    let u = Upload.as(me).get(b.ref)?
+    if u == none || u.channel != b.channel fail("that file is not one of this conversation's")?
+  if b.kind == "message"
+    let m = Message.as(me).get(b.ref)?
+    if m == none || m.channel != b.channel fail("that message is not one of this conversation's")?
+  if b.folder != "" && !Bookmark.has({id: b.folder, channel: b.channel, kind: "folder"})? b.folder = ""
+
+server before Bookmark.change(was, now)
+  now.title = now.title.trim().slice(0, 120)
+  if now.kind == "link" && now.url != was.url && !(now.url.startsWith("https://") || now.url.startsWith("http://") || now.url.startsWith("mailto:")) fail("a link starts with https://")?
+  if now.kind != "link" now.url = ""
+  if now.folder != was.folder && now.folder != "" && (now.kind == "folder" || !Bookmark.has({id: now.folder, channel: now.channel, kind: "folder"})?) now.folder = ""
+
+// A folder that goes leaves what was in it on the bar.
+server after Bookmark.remove(b)
+  if b.kind == "folder" Bookmark.setAll({channel: b.channel, folder: b.id}, {folder: ""})?
+
+// The rank that puts something after `after` ("" is first) among `list`.
+fn rankAfter(list: Bookmark[], after: string): number
+  let at = list.findIndex(b => b.id == after)
+  if list.length == 0 return 1
+  if at < 0 return list[0].rank - 1
+  if at == list.length - 1 return list[at].rank + 1
+  return (list[at].rank + list[at + 1].rank) / 2
+
+state bmOpen = false
+// link | file | message | folder
+state bmKind = "link"
+// The bookmark being changed ("" for a new one), and the folder a new one goes in.
+state bmEdit = ""
+state bmFolder = ""
+state bmTitle = ""
+state bmUrl = ""
+state bmEmoji = ""
+state bmRef = ""
+// (Whether saving was tried since the dialog opened: what it said last time is not shown again.)
+state bmTried = false
+state bmFileQ = ""
+state bmFetched = ""
+
+action bmNew(kind: string, folder: string)
+  bmKind = kind
+  bmEdit = ""
+  bmFolder = folder
+  bmTitle = ""
+  bmUrl = ""
+  bmEmoji = ""
+  bmRef = ""
+  bmTried = false
+  bmFileQ = ""
+  bmFetched = ""
+  bmOpen = true
+
+action bmChange(b: Bookmark)
+  bmKind = b.kind
+  bmEdit = b.id
+  bmFolder = b.folder
+  bmTitle = b.title
+  bmUrl = b.url
+  bmEmoji = b.emoji
+  bmRef = b.ref
+  bmTried = false
+  bmFetched = b.url
+  bmOpen = true
+
+// A link to a message of this workspace, as "Copy link to message" writes it: its channel and its id.
+fn messageLink(url: string): {channel: string, id: string}?
+  let m = re.find(url, r"#/[^/]+/c/([^/]+)/m/([A-Za-z0-9-]+)")
+  if m == none return none
+  let c = channels.find(x => x.id == m.groups[0] || (x.kind == "channel" && x.name == m.groups[0]))
+  return c ? {channel: c.id, id: m.groups[1]} : none
+
+fn linkOk(url: string): bool = url.startsWith("https://") || url.startsWith("http://") || url.startsWith("mailto:")
+
+// The title of the page a link leads to, asked for when the address is left.
+action bmLook
+  let url = bmUrl.trim()
+  if bmKind != "link" || url == "" || re.test(url.toLowerCase(), r"^(javascript|data|vbscript|file|blob):") return
+  if !linkOk(url)
+    bmUrl = `https://${url}`
+  if messageLink(bmUrl) != none || bmFetched == bmUrl return
+  bmFetched = bmUrl
+  let asked = bmUrl
+  let got = bookmarkTitle(wsId, asked) else ""
+  if got != "" && bmUrl == asked && bmTitle.trim() == "" bmTitle = got.slice(0, 120)
+
+action bmSave
+  bmTried = true
+  let url = bmUrl.trim()
+  let title = bmTitle.trim()
+  if re.test(url.toLowerCase(), r"^(javascript|data|vbscript|file|blob):") fail("Only web addresses (https://…) and mailto: can be kept as a link.")?
+  if bmEdit != ""
+    if title == "" fail("Give it a name.")?
+    if bmKind == "link"
+      Bookmark.set(bmEdit, {title, emoji: bmEmoji.trim(), url: linkOk(url) ? url : `https://${url}`})?
+    else
+      Bookmark.set(bmEdit, {title, emoji: bmEmoji.trim()})?
+    bmOpen = false
+    return
+  let list = bmFolder == "" ? bmTop() : bmIn(bmFolder)
+  let rank = rankAfter(list, list.at(-1)?.id ?? "")
+  if bmKind == "folder"
+    if title == "" fail("Give the folder a name.")?
+    Bookmark.add({workspace: wsId, channel: chanId, kind: "folder", title, url: "", emoji: bmEmoji.trim(), rank})?
+  else if bmKind == "file"
+    if bmRef == "" fail("Choose a file.")?
+    Bookmark.add({workspace: wsId, channel: chanId, kind: "file", ref: bmRef, title: title == "" ? "A file" : title, url: "", emoji: bmEmoji.trim(), rank, folder: bmFolder})?
+  else
+    // A link to a message of this conversation is kept as the message itself.
+    let m = messageLink(url)
+    if bmKind == "message" && m == none fail("That is not a link to a message. Use “Copy link to message” in a message's menu, and paste it here.")?
+    if m
+      if m.channel != chanId fail("That message is in another conversation. Bookmark it there, or keep its link as a link.")?
+      let said = Message.get(m.id)?
+      if said == none fail("That message is not here any more.")?
+      // (`fail(…)?` does not tell the checker `said` is there from here on.)
+      if said == none return
+      Bookmark.add({workspace: wsId, channel: chanId, kind: "message", ref: m.id, title: title == "" ? clipText(plainOf(said.text) == "" ? `From ${who(said.who).name}` : plainOf(said.text), 60) : title, url: "", emoji: bmEmoji.trim(), rank, folder: bmFolder})?
+    else
+      if url == "" fail("Paste or write an address.")?
+      let to = linkOk(url) ? url : `https://${url}`
+      Bookmark.add({workspace: wsId, channel: chanId, kind: "link", url: to, title: title == "" ? re.replace(to, r"^https?://(www\.)?", "").slice(0, 60) : title, emoji: bmEmoji.trim(), rank, folder: bmFolder})?
+  bmOpen = false
+
+// What a message's menu may call: "Bookmark in this conversation".
+action bookmarkMessage(m: Message)
+  let list = bmTop()
+  Bookmark.add({workspace: m.workspace, channel: m.channel, kind: "message", ref: m.id, title: clipText(plainOf(m.text) == "" ? `From ${who(m.who).name}` : plainOf(m.text), 60), url: "", rank: rankAfter(list, list.at(-1)?.id ?? "")})?
+  toast("Bookmarked", "It is on the bar under this conversation's name.")
+
+action bmRemove(b: Bookmark)
+  Bookmark.del(b.id)?
+  toast(b.kind == "folder" ? "Folder removed" : "Bookmark removed", b.kind == "folder" ? "What was in it is on the bar." : "")
+
+// Moves one before or after another on the bar (or in the same folder).
+action bmPlace(id: string, target: string, before: bool)
+  let b = bookmarks.find(x => x.id == id)
+  let t = bookmarks.find(x => x.id == target)
+  if b == none || t == none || b.id == t.id return
+  let folder = b.kind == "folder" ? "" : t.folder
+  let list = (folder == "" ? bmTop() : bmIn(folder)).filter(x => x.id != id)
+  let at = list.findIndex(x => x.id == target)
+  let after = before ? (at > 0 ? list[at - 1].id : "") : target
+  Bookmark.set(id, {rank: rankAfter(list, after), folder})?
+
+action bmInto(id: string, folder: string)
+  let b = bookmarks.find(x => x.id == id)
+  if b == none || b.kind == "folder" || b.id == folder return
+  let list = folder == "" ? bmTop() : bmIn(folder)
+  Bookmark.set(id, {folder, rank: rankAfter(list.filter(x => x.id != id), list.filter(x => x.id != id).at(-1)?.id ?? "")})?
+
+// Something carried is let go on a bookmark: into a folder, or beside the bookmark.
+action bmDropped(target: string, d: {value: string, x: number, width: number})
+  let t = bookmarks.find(x => x.id == target)
+  let b = bookmarks.find(x => x.id == d.value)
+  if t == none || b == none return
+  if t.kind == "folder" && b.kind != "folder" && d.x > d.width * 0.25 && d.x < d.width * 0.75
+    bmInto(d.value, t.id)
+  else
+    bmPlace(d.value, target, d.x < d.width / 2)
+
+action bmStep(b: Bookmark, by: number)
+  let list = b.folder == "" ? bmTop() : bmIn(b.folder)
+  let at = list.findIndex(x => x.id == b.id)
+  let to = at + by
+  if at < 0 || to < 0 || to >= list.length return
+  bmPlace(b.id, list[to].id, by < 0)
+
+action bmGo(b: Bookmark)
+  if b.kind == "message"
+    jumpToMessage(b.channel, b.ref)
+  else if b.kind == "file"
+    let u = Upload.get(b.ref)?
+    if u == none
+      toast("That file was removed", "The bookmark can be removed too.")
+      return
+    openFile(u)
+  else if b.kind == "link"
+    // (An action cannot open an address in a new tab.)
+    if win == none
+      copy(b.url)
+      toast("Its address is copied")
+      return
+    win.open(b.url, "_blank", "noopener,noreferrer")
+
+watch failure(bmPlace) ?? failure(bmInto) ?? failure(bmRemove) ?? failure(bookmarkMessage) ?? failure(bmGo)
+  let f = failure(bmPlace) ?? failure(bmInto) ?? failure(bmRemove) ?? failure(bookmarkMessage) ?? failure(bmGo)
+  if f toast("That did not work", f, "error")
+
+component BmIcon(b: Bookmark, size: number)
+  if b.emoji != ""
+    text b.emoji font-size=(size - 1) line-height=1 flex-shrink=0
+  else if b.kind == "folder"
+    icon "folder" size=size
+  else if b.kind == "file"
+    icon "paperclip" size=size
+  else if b.kind == "message"
+    icon "message-square-text" size=size
+  else
+    icon "link" size=size
+
+// What can be done with one bookmark.
+component BmMenu(b: Bookmark)
+  MenuItem press=bmChange(b) class="bm-edit"
+    icon "pencil" size=14
+    text (b.kind == "folder" ? "Rename folder" : "Edit")
+  if b.kind == "folder" && amIn
+    MenuItem press=bmNew("link", b.id) class="bm-add-here"
+      icon "plus" size=14
+      text "Add a link here"
+  MenuItem press=bmStep(b, -1) class="bm-left"
+    icon "chevron-left" size=14
+    text "Move left"
+  MenuItem press=bmStep(b, 1) class="bm-right"
+    icon "chevron-right" size=14
+    text "Move right"
+  if b.kind != "folder"
+    for f in bookmarks.filter(x => x.kind == "folder" && x.id != b.folder) key=f.id
+      MenuItem press=bmInto(b.id, f.id) class="bm-into" data-folder=f.title
+        icon "folder" size=14
+        text `Move into ${f.title}`
+    if b.folder != ""
+      MenuItem press=bmInto(b.id, "") class="bm-out"
+        icon "corner-up-right" size=14
+        text "Move out of the folder"
+  if b.kind == "link"
+    MenuItem press={copy(b.url); toast("Link copied")} class="bm-copy"
+      icon "copy" size=14
+      text "Copy the link"
+  MenuSeparator
+  MenuItem danger=true press=bmRemove(b) class="bm-remove"
+    icon "trash-2" size=14
+    text (b.kind == "folder" ? "Remove folder" : "Remove")
+
+// One bookmark on the bar: press it to go there; carry it to move it; its
+// menu on the other mouse button, a long press, or the small arrow.
+component BmChip(b: Bookmark)
+  let inside = bmIn(b.id)
+  row align-items=center flex-shrink=0 height=26 border-radius=8 border="1px solid transparent" class="bm" data-title=b.title data-kind=b.kind drag=(amIn ? b.id : none) kind="bookmark" dropped=bmDropped(b.id) takes="bookmark"
+    hover background=card
+    dragging opacity=0.35
+    over left box-shadow="inset 2px 0 0 var(--accent)"
+    over right box-shadow="inset -2px 0 0 var(--accent)"
+    if b.kind == "folder"
+      button type=button aria-label=`${b.title}: a folder of ${plural(inside.length, "bookmark", "bookmarks")}` display=flex align-items=center gap=6 height=26 padding="0 4px 0 8px" border=none border-radius=8 background=transparent color=fg font-size=13 cursor=pointer max-width=200 class="bm-go"
+        BmIcon b=b size=14
+        text b.title overflow=hidden text-overflow=ellipsis white-space=nowrap
+        text `${inside.length}` font-size=11 color=dim
+        icon "chevron-down" size=12 color=dim
+        Menu
+          if inside.length == 0
+            MenuLabel "Nothing in this folder yet"
+          for x in inside key=x.id
+            MenuItem press=bmGo(x) class="bm-inside" data-title=x.title
+              BmIcon b=x size=14
+              text x.title flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap max-width=220
+          if amIn
+            MenuSeparator
+            BmMenu b=b
+    else
+      button type=button press=bmGo(b) aria-label=(b.kind == "link" ? `${b.title}: opens ${b.url}` : b.title) display=flex align-items=center gap=6 height=26 padding="0 2px 0 8px" border=none border-radius=8 background=transparent color=fg font-size=13 cursor=pointer max-width=200 class="bm-go"
+        BmIcon b=b size=14
+        text b.title overflow=hidden text-overflow=ellipsis white-space=nowrap
+        if b.kind == "link"
+          tip b.url
+      if amIn
+        button type=button aria-label=`More to do with ${b.title}` display=flex align-items=center justify-content=center width=18 height=26 padding=0 border=none border-radius=6 background=transparent color=dim cursor=pointer class="bm-more"
+          hover color=fg
+          icon "chevron-down" size=12
+          Menu
+            BmMenu b=b
+
+component BookmarksBar
+  state wide = 800
+  let top = bmTop()
+  // How many fit: each is about as wide as its name, 200 at most.
+  let fits = top.reduce((a, b) => a.used + Math.min(222, 50 + b.title.length * 6.6) <= wide - 140 ? {n: a.n + 1, used: a.used + Math.min(222, 50 + b.title.length * 6.6)} : {n: a.n, used: wide}, {n: 0, used: 0}).n
+  let shown = top.slice(0, Math.max(top.length == 0 ? 0 : 1, fits))
+  let rest = top.slice(shown.length)
+  if chan && (bookmarks.length > 0 || amIn)
+    row align-items=center gap=4 height=36 padding="0 12px 0 16px" border-bottom="1px solid" border-color=line flex-shrink=0 min-width=0 resized={wide = it.width} class="bookmarks-bar" id="bookmarks" data-n=bookmarks.length dropped={bmInto(`${it.value}`, "")} takes="bookmark"
+      phone padding="0 6px 0 10px"
+      for b in shown key=b.id
+        BmChip b=b
+      if rest.length > 0
+        button type=button aria-label=`${plural(rest.length, "more bookmark", "more bookmarks")}` display=flex align-items=center gap=4 height=26 padding="0 8px" flex-shrink=0 border=none border-radius=8 background=transparent color=dim font-size=13 cursor=pointer id="bm-overflow"
+          hover background=card
+          text `${rest.length} more`
+          icon "chevron-down" size=12
+          Menu
+            for b in rest key=b.id
+              if b.kind == "folder"
+                MenuLabel
+                  text b.title
+                for x in bmIn(b.id) key=x.id
+                  MenuItem press=bmGo(x) class="bm-inside" data-title=x.title
+                    BmIcon b=x size=14
+                    text x.title flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap max-width=220
+              else
+                MenuItem press=bmGo(b) class="bm-over" data-title=b.title
+                  BmIcon b=b size=14
+                  text b.title flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap max-width=220
+      if amIn
+        button type=button aria-label="Add a bookmark" display=flex align-items=center gap=5 height=26 padding="0 8px" flex-shrink=0 border=none border-radius=8 background=transparent color=dim font-size=13 cursor=pointer id="bm-add"
+          hover background=card
+          hover color=fg
+          icon "plus" size=14
+          if bookmarks.length == 0
+            text "Add a bookmark"
+          Menu
+            MenuLabel "Keep at the top of this conversation"
+            MenuItem press=bmNew("link", "") class="bm-new-link"
+              icon "link" size=14
+              text "A link…"
+            MenuItem press=bmNew("file", "") class="bm-new-file"
+              icon "paperclip" size=14
+              text "A file of this conversation…"
+            MenuItem press=bmNew("message", "") class="bm-new-message"
+              icon "message-square-text" size=14
+              text "A message…"
+            MenuItem press=bmNew("folder", "") class="bm-new-folder"
+              icon "folder-plus" size=14
+              text "A folder…"
+
+resource bmFiles: FilePage = filesFind({ws: bmOpen && bmKind == "file" && bmEdit == "" ? wsId : "", channel: chanId == "" ? "none" : chanId, who: "", kind: "", q: bmFileQ, from: 0, to: 0, sort: "new", page: 1, size: 8, rev: filesRev}) else noFiles()
+
+component BookmarkDialog
+  Dialog open=bmOpen title=(bmEdit != "" ? (bmKind == "folder" ? "Rename this folder" : "Edit this bookmark") : (bmKind == "folder" ? "A folder of bookmarks" : (bmKind == "file" ? "Bookmark a file" : (bmKind == "message" ? "Bookmark a message" : "Bookmark a link")))) width=480
+    column gap=12 id="bookmark"
+      if bmKind == "link" || (bmKind == "message" && bmEdit == "")
+        column gap=4
+          Label (bmKind == "message" ? "The message's link" : "Address")
+          Input value=bmUrl placeholder=(bmKind == "message" ? "Paste a link from “Copy link to message”" : "https://…") change=bmLook submit=bmSave id="bm-url"
+          if bmKind == "link" && bmEdit == ""
+            text (pending(bmLook) ? "Looking for the page's title…" : (messageLink(bmUrl) ? "That is a message here: it is kept as the message itself." : "Its title is fetched when you leave this field, if the page gives one.")) font-size=12 color=dim id="bm-hint"
+      if bmKind == "file" && bmEdit == ""
+        column gap=6
+          Input value=bmFileQ placeholder="Find a file of this conversation" size="sm" id="bm-file-q"
+          column max-height=200 overflow-y=auto border="1px solid" border-color=line border-radius=10 role=listbox aria-label="This conversation's files"
+            if bmFiles.rows.length == 0
+              text (pending(bmFiles) ? "Looking…" : "No file of this conversation matches that.") color=dim padding=12 font-size=13
+            for u in bmFiles.rows key=u.id
+              button type=button role=option aria-selected=(bmRef == u.id ? "true" : "false") press={bmRef = u.id; bmTitle = bmTitle.trim() == "" || bmFiles.rows.some(x => x.name == bmTitle) ? u.name : bmTitle} display=flex align-items=center gap=8 padding="7px 10px" border=none border-bottom="1px solid" border-color=line cursor=pointer text-align=left font-size=13 color=fg background=(bmRef == u.id ? "color-mix(in srgb, var(--accent) 14%, transparent)" : "transparent") class="bm-file" data-name=u.name
+                hover background=card
+                view display=flex color=kindTint(kindOfUpload(u))
+                  KindIcon kind=kindOfUpload(u) name=u.name size=15
+                text u.name flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap
+                text sizeWords(u.size) font-size=12 color=dim
+      row gap=8 align-items=flex-end
+        column gap=4 width=70 flex-shrink=0
+          Label "Mark"
+          Input value=bmEmoji placeholder="🔖" aria-label="An emoji to show before it (optional)" id="bm-emoji"
+        column gap=4 flex=1 min-width=0
+          Label "Name"
+          Input value=bmTitle placeholder=(bmKind == "folder" ? "Brand, Suppliers, On call…" : "What it is called on the bar") submit=bmSave id="bm-title"
+      text (bmTried ? failure(bmSave) ?? "" : "") color=danger font-size=13 min-height=18 id="bm-why"
+      row gap=8 justify-content=flex-end
+        Button "Cancel" variant="outline" press={bmOpen = false}
+        Button (bmEdit != "" ? "Save" : "Add") press=bmSave disabled=pending(bmSave) id="bm-save"
+
+// ================================================================ canvases: the back end
+
+// How often a canvas that has changed is kept as a version (SLICK_SNAPSHOT_MS; two minutes unsaid).
+fn snapEvery(): number
+  let n = Number(env("SLICK_SNAPSHOT_MS"))
+  return n >= 500 ? n : 120000
+
+// Whether someone may write in a canvas: a member of its conversation, or
+// for one of the workspace's own, any member who is not a guest.
+fn canvasMay(c: Canvas, uid: string): bool
+  if c.scope == "workspace"
+    let m = memberIn(c.workspace, uid)?
+    return m != none && !m.guest
+  return ChannelMember.has({channel: c.channel ?? "", user: uid, active: true})?
+
+server before Canvas.add(c)
+  c.body = ""
+  c.title = c.title.trim()
+  if c.scope == "workspace"
+    c.channel = none
+  else
+    if c.channel == none fail("a conversation's canvas needs its conversation")?
+    if (Canvas.has({channel: c.channel})?) fail("this conversation has its canvas already")?
+
+// A canvas begins with one empty block to write in.
+server after Canvas.add(c)
+  if !CanvasBlock.has({canvas: c.id})? CanvasBlock.add({workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, kind: "p", text: "", rank: 1, by: c.by, editor: c.by})?
+
+// A block is its canvas's: its workspace, scope and channel are the
+// canvas's own whatever the page said, and who changed it last is whoever did.
+fn blockFile(ws: string, ref: string): bool
+  let u = Upload.as(me).get(ref)?
+  return u != none && u.workspace == ws && u.file != none
+
+server before CanvasBlock.add(b)
+  let c = Canvas.get(b.canvas)?
+  if c == none fail("there is no such canvas")?
+  if c
+    b.workspace = c.workspace
+    b.scope = c.scope
+    b.channel = c.channel
+  // (A page's row is always its own, `by` being who is signed in: the demo's rows, written for others, are taken as given.)
+  let uid = callerId()?
+  if uid != "" && b.by == uid
+    b.editor = uid
+    b.thread = none
+    if b.kind == "file" && !blockFile(b.workspace, b.ref)? fail("that file is not one you can put here")?
+  if b.kind != "file" b.ref = ""
+
+server before CanvasBlock.change(was, now)
+  let uid = callerId()?
+  if uid != "" now.editor = uid
+  if now.kind == "file" && now.ref != was.ref && uid != "" && !blockFile(now.workspace, now.ref)? fail("that file is not one you can put here")?
+
+// (A block that goes is a change to the canvas too: its time moves, and the next version has it.)
+server after CanvasBlock.remove(b)
+  let c = Canvas.get(b.canvas)?
+  if c Canvas.set(c.id, {title: c.title})?
+
+server before CanvasSeat.add(s)
+  let c = Canvas.get(s.canvas)?
+  if c == none fail("there is no such canvas")?
+  if c
+    s.workspace = c.workspace
+    s.scope = c.scope
+    s.channel = c.channel
+
+// What a version holds of a block.
+shape BlockCopy
+  id: string
+  kind: string
+  text: string
+  done: bool
+  lang: string
+  ref: string
+  indent: number
+  rank: number
+
+fn copyOf(b: CanvasBlock): BlockCopy = {id: b.id, kind: b.kind, text: b.text, done: b.done, lang: b.lang, ref: b.ref, indent: b.indent, rank: b.rank}
+
+// Keeps the canvas as it is now, unless it is what the newest version already holds. The fifty newest are kept.
+fn canvasKeep(c: Canvas, note: string): string
+  let rows = CanvasBlock.find({canvas: c.id}, {order: "rank"})?
+  let blocks = rows.map(b => copyOf(b))
+  let last = CanvasVersion.find({canvas: c.id}, {order: "at desc", limit: 1})?
+  if last.length > 0 && last[0].title == c.title && JSON.stringify(last[0].blocks) == JSON.stringify(blocks)
+    // (Nothing to keep; its time moves on so the timer does not ask again.)
+    if note == "" CanvasVersion.set(last[0].id, {at: now()})?
+    return ""
+  let newest = rows.toSorted((a, b) => b.at - a.at).at(0)
+  let v = CanvasVersion.add({workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, by: newest?.editor ?? c.by, title: c.title, blocks, note, size: rows.length})?
+  let all = CanvasVersion.find({canvas: c.id}, {order: "at desc"})?
+  for old in all.slice(50)
+    CanvasVersion.del(old.id)?
+  return v.id
+
+// The timer: every canvas that has changed since its newest version, once that version is old enough.
+server every 2000
+  let since = now() - snapEvery()
+  let due: {id: string}[] = sql.run(sql.open("app")?, "select c.id id from Canvas c where max(c.at, coalesce((select max(b.at) from CanvasBlock b where b.canvas = c.id), 0)) > coalesce((select max(v.at) from CanvasVersion v where v.canvas = c.id), 0) and coalesce((select max(v.at) from CanvasVersion v where v.canvas = c.id), 0) < ? limit 20", [since])?
+  for d in due
+    let c = Canvas.get(d.id)?
+    if c canvasKeep(c, "")?
+
+server fn canvasKeepNow(canvas: string): string requires signedIn
+  let c = Canvas.get(canvas)?
+  if c == none || !canvasMay(c, callerId()?)? fail("you may not write in that canvas")?
+  if c == none return ""
+  let id = canvasKeep(c, "kept by hand")?
+  if id == "" fail("nothing has changed since the last version")?
+  return id
+
+// Puts a canvas back as a version has it. What it is now is kept first, so
+// a restore can itself be undone. Blocks keep their ids, so what was said
+// about them stays with them.
+server fn canvasRestore(version: string): number requires signedIn
+  let uid = callerId()?
+  let v = CanvasVersion.get(version)?
+  let c = Canvas.get(v?.canvas ?? "")?
+  if v == none || c == none || !canvasMay(c, uid)? fail("you may not write in that canvas")?
+  if v == none || c == none return 0
+  canvasKeep(c, "before a restore")?
+  let want: BlockCopy[] = v.blocks
+  atomic
+    let have = CanvasBlock.find({canvas: c.id})?
+    for b in have
+      if !want.some(w => w.id == b.id) CanvasBlock.del(b.id)?
+    for w in want
+      if have.some(b => b.id == w.id)
+        CanvasBlock.set(w.id, {kind: w.kind, text: w.text, done: w.done, lang: w.lang, ref: w.ref, indent: w.indent, rank: w.rank, editor: uid})?
+      else
+        CanvasBlock.add({id: w.id, workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, kind: w.kind, text: w.text, done: w.done, lang: w.lang, ref: w.ref, indent: w.indent, rank: w.rank, by: uid, editor: uid})?
+    Canvas.set(c.id, {title: v.title})?
+  canvasKeep(c, "restored")?
+  return want.length
+
+// What is said about a block is a thread in the canvas's conversation: its
+// first message quotes the block, and is made the first time someone comments.
+server fn canvasComment(block: string): string requires signedIn
+  let uid = callerId()?
+  let b = CanvasBlock.get(block)?
+  let c = Canvas.get(b?.canvas ?? "")?
+  if b == none || c == none || !canvasMay(c, uid)? fail("you may not comment in that canvas")?
+  if b == none || c == none return ""
+  let channel = c.channel
+  if c.scope != "channel" || channel == none fail("this canvas belongs to no conversation: there is nowhere for comments to be said")?
+  if channel == none return ""
+  let had = b.thread
+  if had && Message.has({id: had, deleted: false})? return had
+  let w = Workspace.get(c.workspace)?
+  let words = b.kind == "file" ? "a file" : (b.kind == "divider" ? "a divider" : clip(b.text.trim() == "" ? "an empty block" : b.text.trim()))
+  let m = Message.add({workspace: c.workspace, channel, who: uid, text: `> ${words.split("\n").join(" ")}\nA comment on [${c.title.trim() == "" ? "the canvas" : c.title.trim()}](${route.origin}/#/${w?.slug ?? ""}/canvas/${c.id}/b/${b.id}).`, data: {canvas: c.id, block: b.id}, sys: true})?
+  CanvasBlock.set(b.id, {thread: m.id})?
+  return m.id
+
+// ================================================================ canvases: finding them
+
+// The canvas the address names (/<slug>/canvas/<id>), and the block (/b/<block>).
+derive canvasAt = area == "canvas" ? seg : ""
+derive canvasBlockAt = area == "canvas" && sub == "b" ? subId : ""
+// The open conversation's canvas, for the panel beside it.
+live chanCanvases: Canvas[] = Canvas.find({channel: panel == "canvas" && chanId != "" ? chanId : "none"}) else []
+// Every canvas of the workspace this person can read.
+live canvases: Canvas[] = Canvas.find({workspace: area == "canvas" ? wsId : "none"}, {order: "at desc"}) else []
+derive canvasOpen = canvases.find(c => c.id == canvasAt)
+
+fn canvasName(c: Canvas): string
+  if c.title.trim() != "" return c.title.trim()
+  let ch = channels.find(x => x.id == c.channel)
+  return ch ? `${placeName(ch)}'s canvas` : "Untitled canvas"
+
+action canvasStart(channel: string)
+  let ch = channels.find(x => x.id == channel)
+  if ch == none return
+  Canvas.add({workspace: ch.workspace, channel, scope: "channel", title: ""})?
+
+action canvasNew
+  let c = Canvas.add({workspace: wsId, scope: "workspace", title: ""})?
+  go(`/${wsSlug}/canvas/${c.id}`)
+
+state askCanvasGone = false
+state goneCanvas: Canvas? = none
+
+action canvasRemove
+  let c = goneCanvas
+  askCanvasGone = false
+  if c == none return
+  Canvas.del(c.id)?
+  toast("Canvas deleted")
+  if canvasAt == c.id go(`/${wsSlug}/canvas`)
+
+watch failure(canvasStart) ?? failure(canvasNew) ?? failure(canvasRemove)
+  let f = failure(canvasStart) ?? failure(canvasNew) ?? failure(canvasRemove)
+  if f toast("That did not work", f, "error")
+
+// Beside a conversation: its canvas, or the way to begin one.
+component CanvasPanel
+  let c = chanCanvases.at(0)
+  column flex=1 min-height=0 min-width=0 id="canvas"
+    row align-items=center gap=4 height=52 padding="0 8px 0 18px" border-bottom="1px solid" border-color=line flex-shrink=0
+      if screen.phone
+        button type=button aria-label="Back" press={panel = ""} display=flex border=none background=transparent color=dim cursor=pointer padding=6
+          icon "arrow-left" size=18
+      text "Canvas" font-weight=800 font-size=17 flex=1
+      if c
+        CanvasTools c=c wide=false
+      button type=button aria-label="Close" press={panel = ""} display=flex border=none background=transparent color=dim cursor=pointer padding=6 border-radius=8 id="canvas-close"
+        hover background=card
+        icon "x" size=18
+    if c
+      for one in [c.id] key=one
+        CanvasDoc c=c wide=false
+    else if pending(chanCanvases)
+      column gap=10 padding=20
+        Skeleton width="60%" height="20px"
+        Skeleton width="90%" height="12px"
+        Skeleton width="75%" height="12px"
+    else
+      column flex=1 align-items=center justify-content=center padding=24
+        Empty
+          EmptyHeader
+            EmptyMedia variant="icon"
+              icon "file-text" size=22
+            EmptyTitle "No canvas here yet"
+            EmptyDescription (amIn ? "A page this conversation shares: the plan, the checklist, the links everyone asks for. Everyone in it can write at once." : "Join this conversation to begin its canvas.")
+          if amIn && chan
+            EmptyContent
+              Button press=canvasStart(chanId) disabled=pending(canvasStart) id="canvas-start"
+                icon "plus" size=15
+                text "Start the canvas"
+
+component CanvasCard(c: Canvas)
+  let ch = channels.find(x => x.id == c.channel)
+  button type=button press={go(`/${wsSlug}/canvas/${c.id}`)} display=flex flex-direction=column gap=6 align-items=flex-start padding=14 border="1px solid" border-color=line border-radius=12 background=bg color=fg cursor=pointer text-align=left min-width=0 class="canvas-card" data-title=canvasName(c) data-scope=c.scope
+    hover border-color=accent
+    row gap=8 align-items=center width=100% min-width=0
+      if c.emoji != ""
+        text c.emoji font-size=18
+      else
+        icon "file-text" size=17 color=accent
+      text canvasName(c) font-weight=700 font-size=15 flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap
+    row gap=6 align-items=center font-size=12 color=dim flex-wrap=wrap
+      if ch
+        if ch.private
+          icon "lock" size=12
+        else if ch.kind == "channel"
+          icon "hash" size=12
+        text (ch.kind == "channel" ? ch.name : titleOf(ch))
+        text "·"
+      else
+        text "Everyone in the workspace ·"
+      text `changed ${ago(c.at, tick)}`
+
+// /<slug>/canvas: every canvas this person can read; /<slug>/canvas/<id>: one, full width.
+component CanvasView
+  let own = canvases.filter(c => c.scope == "workspace")
+  let theirs = canvases.filter(c => c.scope == "channel")
+  let c = canvasOpen
+  column flex=1 min-height=0 id="canvases"
+    if canvasAt != ""
+      row align-items=center gap=6 height=52 padding="0 12px 0 14px" border-bottom="1px solid" border-color=line flex-shrink=0
+        button type=button aria-label="All canvases" press={go(`/${wsSlug}/canvas`)} display=flex align-items=center gap=6 height=32 padding="0 8px" border=none border-radius=8 background=transparent color=dim cursor=pointer font-size=13 id="canvas-all"
+          hover background=card
+          icon "arrow-left" size=16
+          text "Canvases"
+            phone display=none
+        text (c ? canvasName(c) : "") font-weight=800 font-size=16 flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap id="canvas-name"
+        if c
+          CanvasTools c=c wide=true
+      if c
+        for one in [c.id] key=one
+          CanvasDoc c=c wide=true
+      else if pending(canvases)
+        column gap=10 padding=32 max-width=760
+          Skeleton width="50%" height="26px"
+          Skeleton width="90%" height="12px"
+          Skeleton width="70%" height="12px"
+      else
+        column flex=1 align-items=center justify-content=center padding=32 id="canvas-none"
+          Empty
+            EmptyHeader
+              EmptyMedia variant="icon"
+                icon "ghost" size=22
+              EmptyTitle "No such canvas"
+              EmptyDescription "It was deleted, or it belongs to a conversation you are not in."
+            EmptyContent
+              Button "All canvases" variant="outline" press={go(`/${wsSlug}/canvas`)}
+    else
+      row align-items=center gap=10 height=52 padding="0 20px" border-bottom="1px solid" border-color=line flex-shrink=0
+        phone padding="0 12px"
+        MobileBack
+        icon "file-text" size=18 color=dim
+        text "Canvases" font-weight=800 font-size=17 flex=1
+        if !amGuest
+          Button size="sm" press=canvasNew disabled=pending(canvasNew) id="canvas-new"
+            icon "plus" size=15
+            text "New canvas"
+      column flex=1 min-height=0 overflow-y=auto gap=22 padding=20
+        phone padding=12
+        if canvases.length == 0
+          if pending(canvases)
+            grid gap=12 grid-template-columns="repeat(auto-fill, minmax(240px, 1fr))"
+              for n in [1, 2, 3]
+                Skeleton width="100%" height="74px"
+          else
+            Empty
+              EmptyHeader
+                EmptyMedia variant="icon"
+                  icon "file-text" size=22
+                EmptyTitle "No canvases yet"
+                EmptyDescription "A canvas is a page people write together: a plan, a handbook, meeting notes. A conversation can have one of its own (the page button in its header), and the workspace any number."
+        if own.length > 0
+          column gap=10
+            SetHead title="The workspace's" note="Every member who is not a guest reads and writes these."
+            grid gap=12 grid-template-columns="repeat(auto-fill, minmax(240px, 1fr))" id="canvas-own"
+              for c in own key=c.id
+                CanvasCard c=c
+        if theirs.length > 0
+          column gap=10
+            SetHead title="Conversations'" note="Each is read and written by the people of its conversation."
+            grid gap=12 grid-template-columns="repeat(auto-fill, minmax(240px, 1fr))" id="canvas-theirs"
+              for c in theirs key=c.id
+                CanvasCard c=c
+
+// Every dialog of these files. Mounted once, by the frame.
+component CanvasMount
+  BookmarkDialog
+  CanvasDialogs
+  AlertDialog open=askCanvasGone
+    AlertDialogContent size="sm"
+      AlertDialogHeader
+        AlertDialogTitle "Delete this canvas?"
+        AlertDialogDescription `${goneCanvas ? canvasName(goneCanvas) : "It"} and every version of it are removed for everyone. This cannot be undone.`
+      AlertDialogFooter
+        AlertDialogCancel "Keep it" press={askCanvasGone = false}
+        AlertDialogAction "Delete" variant="destructive" press=canvasRemove id="canvas-delete-yes"

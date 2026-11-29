@@ -1,0 +1,729 @@
+// The catalogue: one SQLite database in the page (`sql`), the originals as
+// private files (`fs`). Every change is written through as it is made.
+
+fn schema(): string = "create table if not exists photo(id integer primary key, file integer, name text, folder text, kind text, w integer, h integer, size integer, added integer, taken integer, batch integer, rating integer, flag integer, label text, title text, caption text, creator text, copyright text, keywords text, exif text, dev text, edited integer, thumb blob, proxy blob, stack integer, stackpos integer, master integer, copyname text, orient integer, quick integer); create table if not exists history(photo integer, n integer, label text, dev text); create table if not exists snapshot(id integer primary key, photo integer, name text, dev text); create table if not exists coll(id integer primary key, name text, kind text, parent integer, anyof integer, rules text, photos text); create table if not exists preset(id integer primary key, grp text, name text, dev text); create table if not exists setting(k text primary key, v text)"
+
+fn rowPhoto(r: json): Photo = {id: r.id, file: r.file, name: r.name, folder: r.folder, kind: r.kind, w: r.w, h: r.h, size: r.size, added: r.added, taken: r.taken, batch: r.batch, rating: r.rating, flag: r.flag, label: r.label, title: r.title, caption: r.caption, creator: r.creator, copyright: r.copyright, keywords: JSON.parse(r.keywords), exif: {...exifNew(), ...JSON.parse(r.exif)}, dev: devRead(r.dev), edited: r.edited > 0, thumb: r.thumb, stack: r.stack, stackPos: r.stackpos, master: r.master, copyName: r.copyname, orient: r.orient, quick: r.quick > 0}
+
+fn rowColl(r: json): Coll = {id: r.id, name: r.name, kind: r.kind, parent: r.parent, any: r.anyof > 0, rules: JSON.parse(r.rules), photos: JSON.parse(r.photos)}
+
+task boot
+  let d = sql.open("lights")?
+  sql.run(d, schema())?
+  let rows: json[] = sql.run(d, "select id, file, name, folder, kind, w, h, size, added, taken, batch, rating, flag, label, title, caption, creator, copyright, keywords, exif, dev, edited, thumb, stack, stackpos, master, copyname, orient, quick from photo order by id")?
+  photos = rows.map(r => rowPhoto(r))
+  let cs: json[] = sql.run(d, "select * from coll order by name")?
+  colls = cs.map(r => rowColl(r))
+  let ps: json[] = sql.run(d, "select * from preset order by grp, name")?
+  userPresets = ps.map(r => ({id: r.id, grp: r.grp, name: r.name, dev: r.dev, own: true}))
+  let ss: json[] = sql.run(d, "select k, v from setting")?
+  for s in ss
+    if s.k == "folders" folders = JSON.parse(s.v)
+    if s.k == "keywords" extraKw = JSON.parse(s.v)
+    if s.k == "batch" lastBatch = Number(s.v)
+    if s.k == "target" targetColl = Number(s.v)
+  for p in photos
+    if p.id >= nextId nextId = p.id + 1
+    if !folders.includes(p.folder) folders.push(p.folder)
+  db = d
+  ready = true
+  ixDue = true
+  if photos.length > 0 activate(photos[0].id)
+
+action setting(k: string, v: string)
+  let d = db
+  if d == none return
+  sql.run(d, "insert into setting(k, v) values (?, ?) on conflict(k) do update set v = excluded.v", [k, v])?
+
+// A photo's facts (not its pictures), written to the catalogue.
+action savePhoto(p: Photo)
+  let d = db
+  if d == none return
+  sql.run(d, "update photo set name = ?, folder = ?, rating = ?, flag = ?, label = ?, title = ?, caption = ?, creator = ?, copyright = ?, keywords = ?, dev = ?, edited = ?, stack = ?, stackpos = ?, copyname = ?, quick = ? where id = ?", [p.name, p.folder, p.rating, p.flag, p.label, p.title, p.caption, p.creator, p.copyright, JSON.stringify(p.keywords), devText(p.dev), p.edited ? 1 : 0, p.stack, p.stackPos, p.copyName, p.quick ? 1 : 0, p.id])?
+  ixDue = true
+
+action saveCur
+  let p = photos.find(p => p.id == active)
+  if p == none return
+  savePhoto(p)
+
+action saveColl(c: Coll)
+  let d = db
+  if d == none return
+  sql.run(d, "insert into coll(id, name, kind, parent, anyof, rules, photos) values (?, ?, ?, ?, ?, ?, ?) on conflict(id) do update set name = excluded.name, kind = excluded.kind, parent = excluded.parent, anyof = excluded.anyof, rules = excluded.rules, photos = excluded.photos", [c.id, c.name, c.kind, c.parent, c.any ? 1 : 0, JSON.stringify(c.rules), JSON.stringify(c.photos)])?
+
+// ---- which photos are listed
+
+// What a text search looks through.
+fn hay(p: Photo, field: string): string
+  match field
+    "title" return p.title
+    "caption" return p.caption
+    "keywords" return p.keywords.join(" ")
+    "name" return p.name
+    "camera" return `${p.exif.make} ${p.exif.model} ${p.exif.lens}`
+  return `${p.name} ${p.copyName} ${p.title} ${p.caption} ${p.keywords.join(" ")} ${p.folder} ${p.creator} ${p.copyright} ${p.exif.make} ${p.exif.model} ${p.exif.lens}`
+
+fn textHit(p: Photo, q: string, field: string, rule: string): bool
+  let h = hay(p, field).toLowerCase()
+  let words = q.toLowerCase().split(" ").filter(w => w != "")
+  if words.length == 0 return true
+  match rule
+    "any" return words.some(w => h.includes(w))
+    "not" return !words.some(w => h.includes(w))
+    "starts" return words.some(w => h.split(" ").some(x => x.startsWith(w)))
+  return words.every(w => h.includes(w))
+
+fn ruleHit(p: Photo, r: Rule): bool
+  let v = r.value.toLowerCase()
+  let n = Number(r.value)
+  match r.field
+    "rating" return r.op == ">=" ? p.rating >= n : (r.op == "<=" ? p.rating <= n : p.rating == n)
+    "flag" return (v == "picked" ? 1 : (v == "rejected" ? -1 : 0)) == p.flag
+    "label" return r.op == "is not" ? p.label != v : p.label == v
+    "keywords" return r.op == "has not" ? !p.keywords.some(k => k.toLowerCase().includes(v)) : p.keywords.some(k => k.toLowerCase().includes(v))
+    "text" return r.op == "has not" ? !hay(p, "any").toLowerCase().includes(v) : hay(p, "any").toLowerCase().includes(v)
+    "title" return p.title.toLowerCase().includes(v)
+    "caption" return p.caption.toLowerCase().includes(v)
+    "name" return p.name.toLowerCase().includes(v)
+    "folder" return p.folder.toLowerCase() == v
+    "camera" return `${p.exif.make} ${p.exif.model}`.toLowerCase().includes(v)
+    "lens" return p.exif.lens.toLowerCase().includes(v)
+    "iso" return r.op == ">=" ? p.exif.iso >= n : (r.op == "<=" ? p.exif.iso <= n : p.exif.iso == n)
+    "edited" return p.edited == (v != "no" && v != "false")
+    "copy" return (p.master != 0) == (v != "no" && v != "false")
+    "day" return r.op == ">=" ? dayOf(p.taken > 0 ? p.taken : p.added) >= r.value : (r.op == "<=" ? dayOf(p.taken > 0 ? p.taken : p.added) <= r.value : dayOf(p.taken > 0 ? p.taken : p.added) == r.value)
+  return true
+
+fn smartHit(p: Photo, c: Coll): bool
+  if c.rules.length == 0 return true
+  return c.any ? c.rules.some(r => ruleHit(p, r)) : c.rules.every(r => ruleHit(p, r))
+
+fn collHas(p: Photo, c: Coll, all: Coll[]): bool
+  if c.kind == "smart" return smartHit(p, c)
+  if c.kind == "set" return all.some(k => k.parent == c.id && collHas(p, k, all))
+  return c.photos.includes(p.id)
+
+fn inSource(p: Photo, source: string, all: Coll[], batch: number): bool
+  if source == "all" return true
+  if source == "quick" return p.quick
+  if source == "last" return p.batch == batch
+  if source.startsWith("folder:") return p.folder == source.slice(7)
+  if source.startsWith("kw:") return p.keywords.includes(source.slice(3))
+  if source.startsWith("coll:")
+    let c = all.find(c => `coll:${c.id}` == source)
+    if c == none return false
+    return collHas(p, c, all)
+  return true
+
+fn camOf(p: Photo): string = p.exif.model == "" ? "Unknown camera" : p.exif.model
+fn lensOf(p: Photo): string = p.exif.lens == "" ? "Unknown lens" : p.exif.lens
+fn dayOfPhoto(p: Photo): string = dayOf(p.taken > 0 ? p.taken : p.added)
+fn labelOf(p: Photo): string = p.label == "" ? "No label" : p.label
+
+fn sortKey(p: Photo, by: string): number
+  match by
+    "taken" return p.taken > 0 ? p.taken : p.added
+    "rating" return p.rating
+    "flag" return p.flag
+    "edited" return p.edited ? 1 : 0
+    "aspect" return p.w / Math.max(1, p.h)
+    "size" return p.size
+    "pixels" return p.w * p.h
+  return p.id
+
+// The best matches of a ranked text search, by id, best first.
+fn findIds(index: bytes?, q: string): number[]
+  if index == none || q.trim() == "" return []
+  let r = search.find(index, q, {limit: 5000, prefix: true})?
+  return r.map(x => Number(x.id))
+
+resource hits: number[] = findIds(ix, fText) else []
+
+derive ranked = fBar != "none" && fText.trim() != "" && fField == "any" && fRule == "best"
+
+// In the source, before the filter bar: what the metadata columns count.
+derive inPlace = photos.filter(p => inSource(p, source, colls, lastBatch))
+
+// A collection's own order (the one its photos were dragged into), when it is the source.
+derive collOrder = colls.find(c => `coll:${c.id}` == source && c.kind == "plain")?.photos ?? []
+derive shown = listShown(inPlace, hits, ranked, fBar, fText, fField, fRule, fPick, fNone, fRej, fStars, fStarOp, fLabels, fEdit, fCopy, fDay, fCam, fLens, fLab, expanded, sortBy, sortUp, collOrder)
+
+main fn listShown(all: Photo[], found: number[], ranked: bool, bar: string, text: string, field: string, rule: string, pick: bool, unflag: bool, rej: bool, stars: number, starOp: string, labels: string[], edit: string, copy: string, day: string, cam: string, lens: string, lab: string, open: number[], by: string, up: bool, order: number[]): Photo[]
+  let out: Photo[] = []
+  for p in all
+    if bar != "none"
+      if text.trim() != ""
+        if ranked
+          if !found.includes(p.id) continue
+        else if !textHit(p, text, field, rule) continue
+      if (pick || unflag || rej) && !((pick && p.flag == 1) || (unflag && p.flag == 0) || (rej && p.flag == -1)) continue
+      if stars > 0 || starOp == "="
+        if starOp == ">=" && p.rating < stars continue
+        if starOp == "<=" && p.rating > stars continue
+        if starOp == "=" && p.rating != stars continue
+      if labels.length > 0 && !labels.includes(p.label == "" ? "none" : p.label) continue
+      if edit == "yes" && !p.edited continue
+      if edit == "no" && p.edited continue
+      if copy == "master" && p.master != 0 continue
+      if copy == "copy" && p.master == 0 continue
+      if day != "" && dayOfPhoto(p) != day continue
+      if cam != "" && camOf(p) != cam continue
+      if lens != "" && lensOf(p) != lens continue
+      if lab != "" && labelOf(p) != lab continue
+    if p.stack > 0 && p.stackPos > 0 && !open.includes(p.stack) continue
+    out.push(p)
+  let dir = up ? 1 : -1
+  if by == "name"
+    out.sort((a, b) => a.name.localeCompare(b.name) * dir)
+  else if by == "kind"
+    out.sort((a, b) => a.kind.localeCompare(b.kind) * dir || a.id - b.id)
+  else if by == "label"
+    out.sort((a, b) => a.label.localeCompare(b.label) * dir || a.id - b.id)
+  else if by == "relevance" && ranked
+    out.sort((a, b) => found.indexOf(a.id) - found.indexOf(b.id))
+  else if by == "custom" && order.length > 0
+    out.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id))
+  else
+    out.sort((a, b) => (sortKey(a, by) - sortKey(b, by)) * dir || (a.stack - b.stack) || (a.stackPos - b.stackPos) || (a.id - b.id))
+  return out
+
+derive selPhotos = photos.filter(p => sel.includes(p.id))
+
+// Distinct values with their counts, for the keyword list and the metadata columns.
+shape Count
+  name: string
+  n: number
+
+main fn tally(names: string[]): Count[]
+  let m: Count[] = []
+  for s in names
+    let c = m.find(c => c.name == s)
+    if c
+      c.n += 1
+    else
+      m.push({name: s, n: 1})
+  return m.toSorted((a, b) => a.name.localeCompare(b.name))
+
+derive kwAll = tally(photos.flatMap(p => p.keywords)).concat(extraKw.filter(k => !photos.some(p => p.keywords.includes(k))).map(k => ({name: k, n: 0}))).toSorted((a, b) => a.name.localeCompare(b.name))
+derive days = tally(inPlace.map(p => dayOfPhoto(p)))
+derive cams = tally(inPlace.map(p => camOf(p)))
+derive lenses = tally(inPlace.map(p => lensOf(p)))
+derive labs = tally(inPlace.map(p => labelOf(p)))
+
+action reindex
+  ixDue = false
+  if photos.length == 0
+    ix = none
+    return
+  ix = search.index(photos.map(p => ({id: `${p.id}`, text: hay(p, "any")})))?
+
+// ---- the active photo and the selection
+
+fn wantBig(mod: string, lview: string): bool = mod == "develop" || (mod == "library" && (lview == "loupe" || lview == "compare")) || mod == "slideshow"
+
+// Upright, whatever way up the camera was held.
+// The picture the GPU works from: the original, at most 2560 on its long side.
+action loadWork(id: number)
+  let p = photos.find(p => p.id == id)
+  if p == none return
+  let b = fs.bytes(`lights/o${p.file}`)?
+  let im = img.fit(img.decode(b)?, 2560, 2560)?
+  if active == id
+    work = im
+    workId = id
+  else if other == id
+    workB = im
+    workBId = id
+
+action loadOther(id: number)
+  other = id
+  if id == 0 || workBId == id return
+  let p = photos.find(p => p.id == id)
+  if p == none return
+  let b = fs.bytes(`lights/o${p.file}`)?
+  let im = img.fit(img.decode(b)?, 2560, 2560)?
+  if other == id
+    workB = im
+    workBId = id
+
+// Make a photo the active one: its settings go on the bench, its history is read.
+action activate(id: number)
+  if id == 0
+    active = 0
+    return
+  let p = photos.find(p => p.id == id)
+  if p == none return
+  let same = active == id
+  active = id
+  dv = devCopy(p.dev)
+  if !same
+    tool = ""
+    maskSel = ""
+    spotSel = -1
+    making = ""
+    zoom = 0
+    panX = 0
+    panY = 0
+    steps = []
+    stepAt = -1
+    snaps = []
+  let d = db
+  if d == none return
+  let rows: json[] = sql.run(d, "select label, dev from history where photo = ? order by n", [id])?
+  if active != id return
+  steps = rows.map(r => ({label: r.label, dev: r.dev}))
+  stepAt = steps.length - 1
+  let sn: json[] = sql.run(d, "select id, name, dev from snapshot where photo = ? order by id", [id])?
+  if active != id return
+  snaps = sn.map(r => ({id: r.id, name: r.name, dev: r.dev}))
+  if smallId != id
+    let pr: json[] = sql.run(d, "select proxy from photo where id = ?", [id])?
+    if pr.length > 0
+      let im = img.decode(pr[0].proxy)?
+      if active == id
+        small = im
+        smallId = id
+  if wantBig(mod, lview) && workId != id loadWork(id)
+
+fn rangeIds(list: Photo[], a: number, b: number): number[]
+  let i = list.findIndex(p => p.id == a)
+  let j = list.findIndex(p => p.id == b)
+  if i < 0 || j < 0 return [b]
+  return list.slice(Math.min(i, j), Math.max(i, j) + 1).map(p => p.id)
+
+// A press on a photo: alone, with Shift (a run) or with Ctrl / Cmd (one more or one fewer).
+action pick(id: number)
+  if mods.shift && anchor != 0
+    sel = rangeIds(shown, anchor, id)
+  else if mods.meta
+    if sel.includes(id) && sel.length > 1
+      sel = sel.filter(x => x != id)
+      if active == id activate(sel[0])
+      return
+    if !sel.includes(id) sel.push(id)
+    anchor = id
+  else
+    if !(sel.includes(id) && sel.length > 1) || lview != "grid"
+      sel = [id]
+    anchor = id
+  activate(id)
+
+action only(id: number)
+  sel = [id]
+  anchor = id
+  activate(id)
+
+action step(by: number)
+  if shown.length == 0 return
+  let i = shown.findIndex(p => p.id == active)
+  let j = clamp(i + by, 0, shown.length - 1)
+  if i < 0 j = 0
+  let id = shown[j].id
+  if mods.shift
+    if !sel.includes(id) sel.push(id)
+  else
+    sel = [id]
+    anchor = id
+  activate(id)
+  scroll("grid", `cell${id}`)
+  scroll("film", `film${id}`)
+
+action selectAll
+  sel = shown.map(p => p.id)
+  if sel.length > 0 && !sel.includes(active) activate(sel[0])
+
+action selectNone
+  sel = active == 0 ? [] : [active]
+
+action setView(v: string)
+  mod = "library"
+  lview = v
+  if v == "compare" && sel.length > 1 && other == 0
+    loadOther(sel.find(x => x != active) ?? 0)
+  if v == "compare" && other == 0 && shown.length > 1
+    let i = shown.findIndex(p => p.id == active)
+    loadOther(shown[i + 1 < shown.length ? i + 1 : Math.max(0, i - 1)].id)
+  if wantBig(mod, lview) && workId != active && active != 0 loadWork(active)
+
+action setMod(m: string)
+  mod = m
+  tool = ""
+  making = ""
+  if wantBig(mod, lview) && workId != active && active != 0 loadWork(active)
+
+action setSource(s: string)
+  source = s
+  expanded = []
+
+// ---- ratings, flags, labels: on everything selected (or just the active photo outside the grid)
+
+fn targets(sel: number[], active: number, mod: string, lview: string): number[] = mod == "library" && (lview == "grid" || lview == "survey") ? (sel.length > 0 ? sel : [active]) : [active]
+
+action rate(n: number)
+  for id in targets(sel, active, mod, lview)
+    let p = photos.find(p => p.id == id)
+    if p
+      p.rating = clamp(n, 0, 5)
+      savePhoto(p)
+  say(n == 0 ? "Rating cleared" : `Rated ${"★".repeat(clamp(n, 0, 5))}`, "", false)
+
+action rateBy(by: number)
+  let p = photos.find(p => p.id == active)
+  if p rate(p.rating + by)
+
+action rateOne(id: number, n: number)
+  let p = photos.find(p => p.id == id)
+  if p == none return
+  p.rating = p.rating == n ? 0 : n
+  savePhoto(p)
+
+action flag(n: number)
+  for id in targets(sel, active, mod, lview)
+    let p = photos.find(p => p.id == id)
+    if p
+      p.flag = n
+      savePhoto(p)
+  say(n == 1 ? "Flagged as a pick" : (n == -1 ? "Marked as rejected" : "Flag removed"), "", false)
+
+action flagOne(id: number)
+  let p = photos.find(p => p.id == id)
+  if p == none return
+  p.flag = p.flag == 1 ? 0 : 1
+  savePhoto(p)
+
+action setLabel(name: string)
+  let ids = targets(sel, active, mod, lview)
+  let first = photos.find(p => p.id == active)
+  let off = first != none && first.label == name
+  for id in ids
+    let p = photos.find(p => p.id == id)
+    if p
+      p.label = off ? "" : name
+      savePhoto(p)
+
+action toQuick
+  let ids = targets(sel, active, mod, lview)
+  let t = colls.find(c => c.id == targetColl && c.kind == "plain")
+  if t
+    let had = ids.every(id => t.photos.includes(id))
+    if had
+      t.photos = t.photos.filter(x => !ids.includes(x))
+    else
+      for id in ids
+        if !t.photos.includes(id) t.photos.push(id)
+    saveColl(t)
+    say(had ? `Removed from ${t.name}` : `Added to ${t.name}`, "", false)
+    return
+  let first = photos.find(p => p.id == active)
+  let on = !(first != none && first.quick)
+  for id in ids
+    let p = photos.find(p => p.id == id)
+    if p
+      p.quick = on
+      savePhoto(p)
+  say(on ? "Added to the quick collection" : "Removed from the quick collection", "", false)
+
+// ---- keywords
+
+action addKeywords(text: string)
+  let words = text.split(",").map(w => w.trim()).filter(w => w != "")
+  if words.length == 0 return
+  for id in targets(sel, active, mod, lview)
+    let p = photos.find(p => p.id == id)
+    if p
+      for w in words
+        if !p.keywords.includes(w) p.keywords.push(w)
+      p.keywords.sort()
+      savePhoto(p)
+  kwDraft = ""
+
+action dropKeyword(w: string)
+  for id in targets(sel, active, mod, lview)
+    let p = photos.find(p => p.id == id)
+    if p && p.keywords.includes(w)
+      p.keywords = p.keywords.filter(k => k != w)
+      savePhoto(p)
+
+action toggleKeyword(w: string)
+  let first = photos.find(p => p.id == active)
+  if first != none && first.keywords.includes(w)
+    dropKeyword(w)
+  else
+    addKeywords(w)
+
+action newKeyword(w: string)
+  let k = w.trim()
+  if k == "" || extraKw.includes(k) return
+  extraKw.push(k)
+  setting("keywords", JSON.stringify(extraKw))
+  kwFind = ""
+
+// A keyword taken off every photo, and off the list.
+action killKeyword(w: string)
+  for p in photos
+    if p.keywords.includes(w)
+      p.keywords = p.keywords.filter(k => k != w)
+      savePhoto(p)
+  extraKw = extraKw.filter(k => k != w)
+  setting("keywords", JSON.stringify(extraKw))
+  if source == `kw:${w}` source = "all"
+
+action renameKeyword(from: string, to: string)
+  let k = to.trim()
+  if k == "" || k == from return
+  for p in photos
+    if p.keywords.includes(from)
+      p.keywords = p.keywords.filter(x => x != from && x != k).concat([k]).toSorted()
+      savePhoto(p)
+  extraKw = extraKw.map(x => x == from ? k : x)
+  setting("keywords", JSON.stringify(extraKw))
+  if source == `kw:${from}` source = `kw:${k}`
+
+// ---- folders
+
+action addFolder(name: string)
+  let n = name.trim()
+  if n == "" || folders.includes(n) return
+  folders.push(n)
+  folders.sort()
+  setting("folders", JSON.stringify(folders))
+
+action moveTo(folder: string)
+  let n = 0
+  for id in sel
+    let p = photos.find(p => p.id == id)
+    if p && p.folder != folder
+      p.folder = folder
+      savePhoto(p)
+      n += 1
+  say(`${n} moved to ${folder}`, "", false)
+
+action renameFolder(from: string, to: string)
+  let n = to.trim()
+  if n == "" || n == from || folders.includes(n) return
+  for p in photos
+    if p.folder == from
+      p.folder = n
+      savePhoto(p)
+  folders = folders.map(f => f == from ? n : f).toSorted()
+  setting("folders", JSON.stringify(folders))
+  if source == `folder:${from}` source = `folder:${n}`
+
+action dropFolder(name: string)
+  if photos.some(p => p.folder == name)
+    say("That folder still holds photos", "Move or remove them first.", true)
+    return
+  folders = folders.filter(f => f != name)
+  setting("folders", JSON.stringify(folders))
+  if source == `folder:${name}` source = "all"
+
+// ---- collections
+
+action addColl(name: string, kind: string, parent: number, withSel: bool)
+  let n = name.trim()
+  if n == "" return
+  let id = colls.reduce((m, c) => Math.max(m, c.id), 0) + 1
+  let c: Coll = {id, name: n, kind, parent, any: false, rules: kind == "smart" ? [{field: "rating", op: ">=", value: "3"}] : [], photos: withSel && kind == "plain" ? sel.slice() : []}
+  colls.push(c)
+  colls.sort((a, b) => a.name.localeCompare(b.name))
+  saveColl(c)
+  if kind == "smart"
+    smartEdit = {...c, rules: c.rules.map(r => ({...r}))}
+    smartOpen = true
+  source = `coll:${id}`
+
+action toColl(id: number)
+  let c = colls.find(c => c.id == id)
+  if c == none || c.kind != "plain" return
+  let n = 0
+  for x in sel
+    if !c.photos.includes(x)
+      c.photos.push(x)
+      n += 1
+  saveColl(c)
+  say(`${n} added to ${c.name}`, "", false)
+
+// Photos carried onto another in the grid: in a collection, they are put before or after it
+// (by the half they were let go over), and the collection is shown in that order from then on.
+action placeAt(to: number, d: {x: number, width: number})
+  let c = colls.find(c => `coll:${c.id}` == source)
+  if c == none || c.kind != "plain"
+    say("Custom order is for a collection", "Open a collection, then drag its photos into the order you want.", false)
+    return
+  let moved = sel.filter(x => x != to && c.photos.includes(x))
+  if moved.length == 0 return
+  // (Sorted some other way until now: what is on show becomes the order to start from.)
+  let before = sortBy == "custom" ? c.photos : shown.map(p => p.id).filter(x => c.photos.includes(x)).concat(c.photos.filter(x => !shown.some(p => p.id == x)))
+  let rest = before.filter(x => !moved.includes(x))
+  let at = rest.indexOf(to) + (d.x < d.width / 2 ? 0 : 1)
+  c.photos = [...rest.slice(0, at), ...moved, ...rest.slice(at)]
+  sortBy = "custom"
+  saveColl(c)
+
+action offColl
+  let c = colls.find(c => `coll:${c.id}` == source)
+  if c == none || c.kind != "plain" return
+  c.photos = c.photos.filter(x => !sel.includes(x))
+  saveColl(c)
+
+action dropColl(id: number)
+  let d = db
+  if d == none return
+  colls = colls.filter(c => c.id != id).map(c => c.parent == id ? {...c, parent: 0} : c)
+  sql.run(d, "delete from coll where id = ?", [id])?
+  sql.run(d, "update coll set parent = 0 where parent = ?", [id])?
+  if source == `coll:${id}` source = "all"
+  if targetColl == id targetColl = 0
+
+action renameColl(id: number, name: string)
+  let c = colls.find(c => c.id == id)
+  if c == none || name.trim() == "" return
+  c.name = name.trim()
+  saveColl(c)
+
+action setTarget(id: number)
+  targetColl = targetColl == id ? 0 : id
+  setting("target", `${targetColl}`)
+
+action saveSmart
+  let c = smartEdit
+  if c == none return
+  let k = colls.find(x => x.id == c.id)
+  if k
+    k.rules = c.rules.filter(r => r.value.trim() != "" || r.field == "edited" || r.field == "copy")
+    k.any = c.any
+    k.name = c.name.trim() == "" ? k.name : c.name.trim()
+    saveColl(k)
+  smartEdit = none
+  smartOpen = false
+
+// The one text box that names things: a folder, a collection, a keyword, a snapshot, a preset…
+action askName(what: string, id: number, text: string)
+  naming = what
+  nameId = id
+  nameText = text
+  nameWas = text
+  nameOpen = true
+
+// ---- stacks, copies, removal
+
+action stackUp
+  if sel.length < 2 return
+  let ids = shown.filter(p => sel.includes(p.id)).map(p => p.id)
+  let top = active != 0 && ids.includes(active) ? active : ids[0]
+  let order = [top].concat(ids.filter(x => x != top))
+  let n = 0
+  for id in order
+    let p = photos.find(p => p.id == id)
+    if p
+      p.stack = top
+      p.stackPos = n
+      savePhoto(p)
+      n += 1
+  sel = [top]
+  say(`${n} photos stacked`, "", false)
+
+action unstack
+  let stacks = selPhotos.map(p => p.stack).filter(s => s > 0)
+  for p in photos
+    if p.stack > 0 && stacks.includes(p.stack)
+      p.stack = 0
+      p.stackPos = 0
+      savePhoto(p)
+
+action toggleStack(id: number)
+  if expanded.includes(id)
+    expanded = expanded.filter(x => x != id)
+  else
+    expanded.push(id)
+
+action toggleStackOfActive
+  let p = photos.find(p => p.id == active)
+  if p != none && p.stack > 0 toggleStack(p.stack)
+
+// The active photo to the top of its stack.
+action stackTop
+  let p = photos.find(p => p.id == active)
+  if p == none || p.stack == 0 return
+  let s = p.stack
+  let n = 1
+  for q in photos
+    if q.stack == s && q.id != p.id
+      q.stackPos = n
+      n += 1
+      savePhoto(q)
+  p.stackPos = 0
+  savePhoto(p)
+
+// A second set of settings on the same file.
+action virtualCopy
+  let d = db
+  if d == none return
+  let made: number[] = []
+  for id in targets(sel, active, mod, lview)
+    let p = photos.find(p => p.id == id)
+    if p
+      let nid = nextId
+      nextId += 1
+      let master = p.master == 0 ? p.id : p.master
+      let n = photos.filter(q => q.master == master).length + 1
+      let c: Photo = {...p, id: nid, master, copyName: `Copy ${n}`, dev: devCopy(p.dev), keywords: p.keywords.slice(), stack: 0, stackPos: 0, quick: false}
+      sql.run(d, "insert into photo(id, file, name, folder, kind, w, h, size, added, taken, batch, rating, flag, label, title, caption, creator, copyright, keywords, exif, dev, edited, thumb, proxy, stack, stackpos, master, copyname, orient, quick) select ?, file, name, folder, kind, w, h, size, added, taken, batch, rating, flag, label, title, caption, creator, copyright, keywords, exif, dev, edited, thumb, proxy, 0, 0, ?, ?, orient, 0 from photo where id = ?", [nid, master, c.copyName, p.id])?
+      sql.run(d, "insert into history(photo, n, label, dev) values (?, 0, ?, ?)", [nid, "Virtual copy made", devText(c.dev)])?
+      photos.splice(photos.findIndex(q => q.id == p.id) + 1, 0, c)
+      made.push(nid)
+  if made.length > 0
+    sel = made
+    activate(made[0])
+    say(made.length == 1 ? "Virtual copy made" : `${made.length} virtual copies made`, "", false)
+  ixDue = true
+
+action removeIds(ids: number[])
+  let d = db
+  if d == none || ids.length == 0 return
+  let next = shown.find(p => !ids.includes(p.id))
+  for id in ids
+    let p = photos.find(p => p.id == id)
+    if p
+      sql.run(d, "delete from photo where id = ?", [id])?
+      sql.run(d, "delete from history where photo = ?", [id])?
+      sql.run(d, "delete from snapshot where photo = ?", [id])?
+      let file = p.file
+      photos = photos.filter(q => q.id != id)
+      if !photos.some(q => q.file == file)
+        fs.del(`lights/o${file}`) else none
+  for c in colls
+    if c.photos.some(x => ids.includes(x))
+      c.photos = c.photos.filter(x => !ids.includes(x))
+      saveColl(c)
+  sel = next ? [next.id] : []
+  activate(next ? next.id : 0)
+  if next == none
+    work = none
+    workId = 0
+    small = none
+    smallId = 0
+  ixDue = true
+  say(ids.length == 1 ? "Photo removed" : `${ids.length} photos removed`, "", false)
+
+action removeSel
+  removeIds(targets(sel, active, mod, lview))
+
+action removeRejected
+  removeIds(photos.filter(p => p.flag == -1).map(p => p.id))
+
+// Turn the photo itself a quarter (its develop settings carry the turn, and everything placed on it turns too).
+action turnPhotos(by: number)
+  for id in targets(sel, active, mod, lview)
+    let p = photos.find(p => p.id == id)
+    if p
+      let d0 = id == active ? dv : p.dev
+      let fa = d0.turns % 2 == 1 ? p.h / Math.max(1, p.w) : p.w / Math.max(1, p.h)
+      applyDev(id, turnedDev(d0, by, fa), by == 1 ? "Turn right" : "Turn left")
+
+action editSmart(id: number)
+  let c = colls.find(c => c.id == id)
+  if c == none return
+  smartEdit = {...c, rules: c.rules.map(r => ({...r}))}
+  smartOpen = true

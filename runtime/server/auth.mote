@@ -1,0 +1,765 @@
+// `auth`: accounts and sessions. An account is an email and a password
+// (kept as Bun's argon2id hash); a session is a random id in a cookie the
+// page's scripts cannot read, good for thirty days. Both are rows in
+// mote_auth.sqlite, in the data folder or, when MOTE_ACCOUNTS names a folder,
+// there: several apps given the same folder share one set of accounts and
+// sessions, so a person signed in to one is signed in to all of them.
+//
+// Acting as someone (`auth.as`): a second cookie (`mote_as`) names a row of the
+// table `acting`, which says who the caller is to be taken for, by whom, until
+// when, whether only to look, and in which app. It counts only beside the
+// session that began it (the row names that session), so it is nothing
+// without the real person's own cookie, and it ends when that session does.
+// While it holds, `me` is the other person everywhere; the real one is
+// `auth.actor()`. The caller's own session is never touched: ending the
+// acting is taking the second cookie back.
+//
+// A second factor (a TOTP code, a passkey: extensions/totp, extensions/passkey): an account
+// the program marked as having one (`auth.secondFactor(userId, true)`, table `factor`) is not
+// signed in by its password alone. `auth.signIn` then makes a session that owes it (column
+// `owed`): it is nobody's at every call (`auth.me()` is none) but `auth.owed()`, until the
+// program has checked the factor and said so (`auth.secondPassed()`). The session's `second` is
+// when a factor was last shown in it: `requires secondFactor(10)` asks that it was in the last
+// ten minutes.
+//
+// API keys and tokens, for a program's public API: `auth.keyMake(userId, {name, scopes})` is a
+// key shown once (`mk_<prefix>_<secret>`, kept as its SHA-256), `auth.token(userId, {scopes})`
+// a token this back end signs (ES256, by keys kept in table `tokenkey`, published by
+// `auth.jwks()`, turned over by `auth.rotateKeys()`). Either, as `Authorization: Bearer …`, is
+// the key's or the token's person, with its scopes, at a call whose `requires` names `scope(…)`
+// or `apiCall` (part AUB; at any other call a bearer is nobody).
+//
+// Tries are limited (guard.mote): signing in, signing up and changing a
+// password, by address and by email. MOTE_AUTH_LIMIT is how many a minute for
+// one email (10 unset; three times that from one address); `off` is no limit.
+
+host Bun, crypto, require, process, Buffer
+
+part AUTH needs DATA DBS CTX CLK LOG LIM SIG CEQ
+  let authDb as audb = undefined
+  // The acting's id in a request's cookies; and what this program is called (an acting
+  // holds only in the app that began it: build.rs gives the name).
+  let actingCookie as auax = new RegExp(r"(?:^|;\s*)mote_as=([0-9a-f]{64})")
+  let appName as auapn = ""
+  // How many tries a minute one email has (0: no limit).
+  let authTries as aulm = ["off", "0", "false", "none"].includes(String(process.env.MOTE_AUTH_LIMIT ?? "").toLowerCase()) ? 0 : Math.max(1, Math.floor(+(process.env.MOTE_AUTH_LIMIT || 0)) || 10)
+
+  fn setApp(name) as AUAP
+    appName = String(name ?? "")
+  // The session's id in a request's cookies: 64 hex digits, as `startSession` makes them.
+  let sessionCookie as aurx = new RegExp(r"(?:^|;\s*)mote_sid=([0-9a-f]{64})")
+  // MOTE_COOKIE_DOMAIN: the Domain the cookie is given (`.example.com`, so that
+  // apps on sibling subdomains are all sent it). Anything but a domain's name
+  // stops the back end: it would be written into a header as it is.
+  let cookieDomain as aucd = process.env.MOTE_COOKIE_DOMAIN ?? ""
+  if cookieDomain && !new RegExp(r"^\.?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$", "i").test(cookieDomain)
+    console.error("mote: MOTE_COOKIE_DOMAIN is a domain's name, like .example.com, not " + JSON.stringify(cookieDomain))
+    process.exit(1)
+
+  // The database is closed: the back end is stopping.
+  fn closeAuth() as AUZZ
+    authDb?.close()
+    authDb = undefined
+
+  // The database, opened (and its tables made) on first use. (`proven`: whose address has
+  // been shown to be theirs, a row a person. A table of its own, so that a build from before
+  // there was one, at the same accounts, still writes its rows as it did.) Other back
+  // ends may have the same file open: it is kept as every database is (part
+  // DBS: a write waits up to five seconds for theirs, and reading does not
+  // wait for writing). Two that start at once on an empty folder both make
+  // the tables; whichever loses a race tries again.
+  fn db() as aud
+    if !authDb
+      let opened = undefined
+      for attempt in 0..40
+        try
+          opened = openKept(accountsFolder() + "/mote_auth.sqlite")
+          opened.exec("create table if not exists user(id text primary key, email text unique, hash text, made integer); create table if not exists session(id text primary key, user text, made integer); create table if not exists acting(id text primary key, user text, actor text, back text, look integer, until integer, app text, made integer); create table if not exists proven(user text primary key, at integer); create table if not exists factor(user text, kind text, at integer, primary key (user, kind)); create table if not exists apikey(id text primary key, user text, prefix text unique, hash text, name text, scopes text, made integer, last integer, until integer, app text); create table if not exists tokenkey(kid text primary key, private text, public text, made integer, retired integer)")
+          // (A session table from before second factors: the two columns are added. Another back
+          // end at the same file may have added them a moment ago.)
+          for column in ["second", "owed"]
+            try
+              opened.exec("alter table session add column " + column + " integer default 0")
+            catch
+              none
+          break
+        catch e
+          if opened
+            closeKept(opened)
+          opened = undefined
+          if attempt == 39
+            throw e
+          Bun.sleepSync(25)
+      authDb = opened
+    return authDb
+
+  // A failure that is an answer to the page (status 422), not a fault: the
+  // server tells the two apart by `said`.
+  fn said(message) as said = Object.assign(Error(message), {said: 1})
+
+  // The cookie a call's answer sets: the session's id for thirty days (in
+  // seconds), or nothing for none, which takes it back. `Secure` when the call
+  // came over https, so that it is never then sent in the clear.
+  fn cookieOf(ctx, id, domain = cookieDomain) as auck
+    return `mote_sid=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${id ? 2592000 : 0}` + (domain ? `; Domain=${domain}` : "") + (ctx.secure ? "; Secure" : "")
+
+  // The two cookies of an acting: its id, which scripts cannot read, and a mark they can
+  // (`mote_acting=1`: it says only "ask the back end", so that a page nobody acts in asks nothing).
+  fn actingCookies(ctx, id, seconds) as auack
+    let tail = `; Path=/; SameSite=Lax; Max-Age=${id ? seconds : 0}` + (cookieDomain ? `; Domain=${cookieDomain}` : "") + (ctx.secure ? "; Secure" : "")
+    return [`mote_as=${id}; HttpOnly` + tail, `mote_acting=${id ? 1 : ""}` + tail]
+
+  // One more cookie for the call's answer to set.
+  fn alsoCookie(ctx, cookies) as auadd
+    ctx.cookie = [].concat(ctx.cookie ?? [], cookies)
+
+  // Takes the cookie back. (With a Domain, the cookie of that name the host
+  // may have set by itself before it was given one is taken back too.)
+  // An acting the session held goes with it.
+  fn clearCookie(ctx) as aucc
+    let acted = ctx.user?.acting
+    ctx.user = none
+    ctx.cookie = cookieDomain ? [cookieOf(ctx, ""), cookieOf(ctx, "", "")] : cookieOf(ctx, "")
+    if acted
+      alsoCookie(ctx, actingCookies(ctx, "", 0))
+
+  // What is never done in someone else's name, whichever way they are acted as.
+  fn never(what) as AUNV
+    let user = context.getStore()?.user
+    if user?.acting
+      logLine("info", "acting: refused", none, {what, as: user.id, by: user.acting.by.id})
+      throw Object.assign(Error(`${what} is not done while acting as someone: end it first`), {said: 1, status: 403, sort: "refused"})
+
+  // What changes something is refused to someone who is only looking (`auth.as(id)`,
+  // unless it said `{look: false}`): the model engine asks here before every write, and
+  // so do the file door, `notify.send` and the runtime's own calls that write.
+  fn looking(what) as AULK
+    let user = context.getStore()?.user
+    if user?.acting?.look
+      logLine("info", "acting: refused", none, {what, as: user.id, by: user.acting.by.id})
+      throw Object.assign(Error(`looking only: nothing is changed while acting as ${user.email} (${what})`), {said: 1, status: 403, sort: "refused"})
+
+  // A try at signing in, signing up or changing a password is counted, by the caller's
+  // address and by the email it is for: more than there may be in a minute is refused
+  // (429, kind `limited`) before any password is looked at, and said in the log.
+  fn authGate(what, email) as aulg
+    if !authTries
+      return
+    let address = context.getStore()?.ip
+    let seconds = address ? limitTake(`auth|${what}|ip|${limitAddress(address)}`, authTries * 3, 60) : 0
+    if email
+      seconds = Math.max(seconds, limitTake(`auth|${what}|to|${email}`, authTries, 60))
+    if seconds
+      logLine("warn", "auth limited", none, {what, email: maskEmail(email), address})
+      throw limited(seconds)
+
+  // An email as a log line may show it: its first letter and where it is (`a…@example.com`).
+  fn maskEmail(email) as aumk
+    let text = String(email ?? "")
+    let at = text.lastIndexOf("@")
+    return at < 1 ? (text ? "…" : "") : text[0] + "…" + text.slice(at)
+
+  // Signs `user` in: a new session row, and, when this is a call from a page,
+  // the cookie its answer will set.
+  // (`second`: this sign-in was itself two factors, a passkey: nothing is owed. Otherwise an
+  // account with a second factor gets a session that owes it, and the call is told so.)
+  fn startSession(user, second) as aus
+    let id = [...crypto.getRandomValues(new Uint8Array(32))].map(byte => byte.toString(16).padStart(2, "0")).join("")
+    let ctx = context.getStore()
+    // (Whoever acts as someone has a session of their own to come back to: it is not replaced.)
+    never("signing in")
+    let owed = !second && !!db().query("select 1 from factor where user = ?").get(user.id)
+    db().query("insert into session (id, user, made, second, owed) values (?, ?, ?, ?, ?)").run(id, user.id, NOW(), second ? NOW() : 0, owed ? 1 : 0)
+    if ctx
+      ctx.cookie = cookieOf(ctx, id)
+      if owed
+        ctx.user = none
+        ctx.owed = {id: user.id, email: user.email, sid: id}
+      else
+        ctx.user = {id: user.id, email: user.email, sid: id, second: second ? NOW() : 0}
+    if owed
+      logLine("info", "signed in: a second factor is owed", none, {user: user.id})
+      throw Object.assign(Error("a second factor is asked for: the code from your app, or your passkey"), {said: 1, sort: "second"})
+    return user
+
+  // An email address as it is kept: trimmed, in lower case.
+  fn cleanEmail(email) as aue
+    let address = String(email ?? "").trim().toLowerCase()
+    if !address.includes("@") || address.length < 3 || address.length > 254
+      throw said("that is not an email address")
+    return address
+
+  // A password that may be kept.
+  fn cleanPassword(password) as aupw
+    if String(password ?? "").length < 8
+      throw said("a password is at least 8 characters")
+    return String(password)
+
+  // The account with this id: {id, email}.
+  fn account(userId) as auid
+    let row = db().query("select id, email from user where id = ?").get(String(userId ?? ""))
+    if !row
+      throw said("there is no such account")
+    return {id: row.id, email: row.email}
+
+  // Ends a person's sessions, but for one (their own on this call, when they are who asked).
+  // Whoever was acting as them, and whoever they were acting as, is no longer.
+  fn endSessions(userId, keep) as auend
+    db().query("delete from session where user = ? and id != ?").run(userId, keep ?? "")
+    actingGone(db().query("delete from acting where user = ? or (actor = ? and back != ?)").run(userId, userId, keep ?? "").changes, userId)
+
+  // (An acting that ended because one of its two people's sessions were ended is said too.)
+  fn actingGone(count, userId) as auag
+    if count > 0
+      logLine("info", "acting ended", none, {how: "sessions ended", of: userId, count})
+
+  // Who a request is from: {id, email, sid} if its cookie names a session
+  // made less than thirty days (2592000000 ms) ago, else none.
+  // With a second cookie that names an acting this session began, in this app, that has
+  // not run out: the person acted as, {id, email, sid, acting: {by, look, until, aid}}.
+  fn whoIs(req, ctx) as AUC
+    let cookies = req.headers.get("cookie") ?? ""
+    let found = sessionCookie.exec(cookies)
+    if !found
+      return none
+    let row = db().query("select u.id, u.email, s.made, s.second, s.owed from session s join user u on u.id = s.user where s.id = ?").get(found[1])
+    if !row || NOW() - row.made >= 2592000000
+      return none
+    // (A session that owes its second factor is nobody's, but for `auth.owed()`.)
+    if row.owed
+      if ctx
+        ctx.owed = {id: row.id, email: row.email, sid: found[1]}
+      return none
+    let user = {id: row.id, email: row.email, sid: found[1], second: row.second ?? 0}
+    let acted = actingCookie.exec(cookies)
+    return acted ? actingOf(user, acted[1]) : user
+
+  // Who `user` is to be taken for under the acting `id`: the other person, or `user` when
+  // the acting is not theirs, not this app's, or over (one that has run out is taken
+  // away, and said in the log once).
+  fn actingOf(user, id) as auof
+    let row = db().query("select a.user, a.look, a.until, u.email from acting a join user u on u.id = a.user where a.id = ? and a.back = ? and a.actor = ? and a.app = ?").get(id, user.sid, user.id, appName)
+    if !row
+      return user
+    if NOW() >= row.until
+      if db().query("delete from acting where id = ?").run(id).changes > 0
+        logLine("info", "acting expired", none, {as: row.user, by: user.id})
+      return user
+    return {id: row.user, email: row.email, sid: user.sid, second: 0, acting: {by: {id: user.id, email: user.email}, look: !!row.look, until: row.until, aid: id}}
+
+  // Whether someone known earlier (an open line's person) is signed in still:
+  // their session may have been ended since, here or by another app; and an
+  // acting may have ended or run out.
+  fn still(user) as AUK
+    let row = user && db().query("select made from session where id = ?").get(user.sid ?? "")
+    if !row || NOW() - row.made >= 2592000000
+      return none
+    if user.acting
+      let acted = db().query("select until from acting where id = ? and back = ?").get(user.acting.aid, user.sid)
+      if !acted || NOW() >= acted.until
+        return none
+    return user
+
+  // `auth.me()`: who is signed in, without the session's id. (While acting: who is acted as.)
+  fn me() as AUM
+    let user = context.getStore()?.user
+    return wait (user ? {id: user.id, email: user.email} : none)
+
+  // `auth.actor()`: the real person, while they act as someone; none otherwise.
+  fn actor() as AUAC
+    let by = context.getStore()?.user?.acting?.by
+    return wait (by ? {id: by.id, email: by.email} : none)
+
+  // `auth.acting`, as a page asks for it: none, or who is acted as, by whom, whether only
+  // to look, and until when.
+  fn actingNow() as auan
+    let user = context.getStore()?.user
+    return wait (user?.acting ? {"as": {id: user.id, email: user.email}, by: user.acting.by, look: user.acting.look, until: user.acting.until} : none)
+
+  // `auth.as(userId, {look, minutes})`: whoever made this call is taken for that person
+  // from now on, in this app, until they end it or the time runs out (30 minutes unless
+  // said; MOTE_AS_MINUTES is the most, 240 unset). Only to look, unless `{look: false}`.
+  // Their own session stays as it is. It asks nothing of who is calling: the `server fn`
+  // that calls it says who may (the compiler refuses one that does not).
+  fn actAs(userId, options) as AUAS
+    let ctx = context.getStore()
+    let mine = ctx?.user
+    if !mine?.sid
+      throw Object.assign(Error("sign in first"), {said: 1, status: 401, sort: "signin"})
+    never("acting as someone else")
+    let target = account(userId)
+    if target.id == mine.id
+      throw said("that is you already")
+    let most = Math.max(1, +(process.env.MOTE_AS_MINUTES || 0) || 240)
+    let minutes = Math.min(most, Math.max(1, +(options?.minutes ?? 30) || 30))
+    let look = options?.look != false
+    let id = [...crypto.getRandomValues(new Uint8Array(32))].map(byte => byte.toString(16).padStart(2, "0")).join("")
+    let until = Date.now() + Math.round(minutes * 60000)
+    db().query("delete from acting where back = ?").run(mine.sid)
+    db().query("insert into acting values (?, ?, ?, ?, ?, ?, ?, ?)").run(id, target.id, mine.id, mine.sid, look ? 1 : 0, until, appName, Date.now())
+    ctx.user = {id: target.id, email: target.email, sid: mine.sid, acting: {by: {id: mine.id, email: mine.email}, look, until, aid: id}}
+    alsoCookie(ctx, actingCookies(ctx, id, Math.ceil(minutes * 60)))
+    logLine("info", "acting began", none, {as: target.id, by: mine.id, look, minutes})
+    return target
+
+  // `auth.asEnd()`: back to one's own session. A page may call it.
+  fn actEnd() as AUAE
+    let ctx = context.getStore()
+    let user = ctx?.user
+    if user?.acting
+      db().query("delete from acting where id = ?").run(user.acting.aid)
+      // (Said as who was acted as, like every line of the acting; then the caller is themselves again.)
+      logLine("info", "acting ended", none, {as: user.id, by: user.acting.by.id})
+      ctx.user = {id: user.acting.by.id, email: user.acting.by.email, sid: user.sid}
+    if ctx
+      alsoCookie(ctx, actingCookies(ctx, "", 0))
+    return wait none
+
+  // `auth.signUp(email, password)`: a new account, signed in at once.
+  fn signUp(email, password) as AUN
+    let address = cleanEmail(email)
+    authGate("signUp", address)
+    let kept = cleanPassword(password)
+    if db().query("select 1 from user where email = ?").get(address)
+      throw said("there is already an account for that email")
+    let user = {id: crypto.randomUUID(), email: address}
+    db().query("insert into user values (?, ?, ?, ?)").run(user.id, address, wait Bun.password.hash(kept), NOW())
+    return startSession(user, false)
+
+  // `auth.signIn(email, password)`. No account and a wrong password are told the same way.
+  fn signIn(email, password) as AUI
+    let address = String(email ?? "").trim().toLowerCase().slice(0, 254)
+    authGate("signIn", address)
+    let row = db().query("select id, email, hash from user where email = ?").get(address)
+    if !row || !(wait passwordHolds(String(password ?? ""), row))
+      // (A try that failed is said, the address in part: many of them for one email, or from one place, is someone guessing.)
+      logLine("warn", "sign-in failed", none, {email: maskEmail(address), address: context.getStore()?.ip})
+      throw said("that email and password do not match")
+    return startSession({id: row.id, email: row.email}, false)
+
+  // Whether a password is the account's. One kept in another system's form (imported:
+  // bcrypt, Django's PBKDF2, Firebase's scrypt) is checked as that system did, and on the first
+  // sign-in that holds, kept again as argon2id: the other form is gone from then on.
+  fn passwordHolds(password, row) as aupv
+    let hash = String(row.hash ?? "")
+    let good = false
+    if hash.startsWith("mote-import:")
+      good = wait importedHolds(password, JSON.parse(hash.slice(12)))
+    else if hash.startsWith("$2")
+      // (Bun's own takes bcrypt's $2a$, $2b$ and $2y$.)
+      good = wait Bun.password.verify(password, hash)
+    else
+      return wait Bun.password.verify(password, hash)
+    if good
+      db().query("update user set hash = ? where id = ?").run(wait Bun.password.hash(password), row.id)
+      logLine("info", "an imported password is kept as argon2id now", none, {user: row.id})
+    return good
+
+  // An imported password's own check.
+  fn importedHolds(password, spec) as auih
+    let node = require("node:crypto")
+    let given = Buffer.from(password, "utf8")
+    if spec.kind == "pbkdf2"
+      let made = node.pbkdf2Sync(given, Buffer.from(spec.salt, "utf8"), spec.iterations, spec.length, spec.digest)
+      return CEQ(new Uint8Array(made), Uint8Array.from(Buffer.from(spec.hash, "base64")))
+    if spec.kind == "firebase"
+      // (Firebase's scrypt: the key from scrypt of the password and the salt with its separator,
+      // then the project's signer key encrypted with it by AES-256-CTR, from a counter of zeros.)
+      let key = node.scryptSync(given, Buffer.concat([Buffer.from(spec.salt, "base64"), Buffer.from(spec.separator, "base64")]), 32, {N: 2 ** spec.memCost, r: spec.rounds, p: 1, maxmem: 512 * 1024 * 1024})
+      let cipher = node.createCipheriv("aes-256-ctr", key, Buffer.alloc(16))
+      let made = Buffer.concat([cipher.update(Buffer.from(spec.signer, "base64")), cipher.final()])
+      return CEQ(new Uint8Array(made), Uint8Array.from(Buffer.from(spec.hash, "base64")))
+    return false
+
+  // One imported hash, as it is kept: bcrypt as it is; Django's `pbkdf2_sha256$…`; Firebase's
+  // (with the project's parameters). None for a form that is not taken.
+  fn importedHash(given, firebase) as auim
+    let hash = String(given?.hash ?? "")
+    if new RegExp(r"^\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}$").test(hash) || hash.startsWith("$argon2")
+      return hash
+    let dj = new RegExp(r"^pbkdf2_(sha256|sha1)\$(\d{1,7})\$([^$]{1,128})\$([A-Za-z0-9+/=]{20,})$").exec(hash)
+    if dj
+      let digest = dj[1]
+      return "mote-import:" + JSON.stringify({kind: "pbkdf2", digest, iterations: +dj[2], salt: dj[3], hash: dj[4], length: digest == "sha256" ? 32 : 20})
+    if firebase && given?.salt
+      return "mote-import:" + JSON.stringify({kind: "firebase", hash, salt: String(given.salt), separator: String(firebase.saltSeparator ?? ""), signer: String(firebase.signerKey ?? ""), rounds: +(firebase.rounds ?? 8), memCost: +(firebase.memCost ?? 14)})
+    return none
+
+  // `auth.importUsers(people, {firebase, verified})`: accounts from another system, each
+  // `{email, hash, salt}` with its password's hash in that system's form (bcrypt; Django's
+  // PBKDF2; Firebase's scrypt, with `firebase: {signerKey, saltSeparator, rounds, memCost}` as
+  // its console gives them). Each signs in with the password it had; that first sign-in keeps
+  // it as argon2id. `verified`: their addresses were shown to be theirs there. An address
+  // that has an account here already, or a hash in no form taken, is left out, with why.
+  // Gives {made, left: [{email, why}]}.
+  fn importUsers(people, options) as AUIM
+    looking("importing accounts")
+    let made = 0
+    let left = []
+    for one in people ?? []
+      let address = ""
+      try
+        address = cleanEmail(one?.email)
+      catch
+        left.push({email: String(one?.email ?? ""), why: "not an email address"})
+        continue
+      let kept = importedHash(one, options?.firebase)
+      if !kept
+        left.push({email: address, why: "a hash in a form that is not taken"})
+        continue
+      if db().query("select 1 from user where email = ?").get(address)
+        left.push({email: address, why: "there is an account for it already"})
+        continue
+      let id = crypto.randomUUID()
+      db().query("insert into user values (?, ?, ?, ?)").run(id, address, kept, NOW())
+      if options?.verified
+        db().query("insert or ignore into proven values (?, ?)").run(id, NOW())
+      made += 1
+    logLine("info", "accounts imported", none, {made, left: left.length})
+    return wait {made, left}
+
+  // `auth.signOut()`: the session's row goes, and the cookie is taken back.
+  // (Whoever was acting as someone signs out as themselves: the acting ends with their session.)
+  fn signOut() as AUO
+    let ctx = context.getStore()
+    if ctx?.user?.sid
+      if ctx.user.acting
+        logLine("info", "acting ended", none, {as: ctx.user.id, by: ctx.user.acting.by.id, how: "signed out"})
+      db().query("delete from acting where back = ?").run(ctx.user.sid)
+      db().query("delete from session where id = ?").run(ctx.user.sid)
+    if ctx
+      clearCookie(ctx)
+    return wait none
+
+  // `auth.changePassword(old, new)`: the signed-in person's own. Their other
+  // sessions end; the one that asked goes on.
+  fn changePassword(old, password) as AUW
+    let mine = context.getStore()?.user
+    if !mine
+      throw said("sign in first")
+    never("changing a password")
+    authGate("changePassword", mine.id)
+    let kept = cleanPassword(password)
+    let row = db().query("select hash from user where id = ?").get(mine.id)
+    if !row || !(wait Bun.password.verify(String(old ?? ""), row.hash))
+      throw said("that password does not match")
+    db().query("update user set hash = ? where id = ?").run(wait Bun.password.hash(kept), mine.id)
+    endSessions(mine.id, mine.sid)
+    return none
+
+  // What follows is the back end's alone: none of it asks who is calling, so
+  // the `server fn` that calls it is where that is checked.
+
+  // `auth.find(email)`: the account for an address, {id, email}, or none.
+  fn find(email) as AUQ
+    let row = db().query("select id, email from user where email = ?").get(String(email ?? "").trim().toLowerCase())
+    return wait (row ? {id: row.id, email: row.email} : none)
+
+  // `auth.setPassword(userId, password, {keepSessions})`: a new password for
+  // someone, whose sessions end with the old one unless the option keeps them
+  // (the session of this call, if it is theirs, goes on either way).
+  fn setPassword(userId, password, options) as AUP
+    let kept = cleanPassword(password)
+    let user = account(userId)
+    // (Never for the person acted as; and for nobody, by someone who is only looking.)
+    if context.getStore()?.user?.id == user.id
+      never("setting their password")
+    looking("setting a password")
+    db().query("update user set hash = ? where id = ?").run(wait Bun.password.hash(kept), user.id)
+    if !options?.keepSessions
+      let mine = context.getStore()?.user
+      endSessions(user.id, mine?.id == user.id ? mine.sid : none)
+    return none
+
+  // `auth.signInAs(userId)`: this call's page is signed in as that person.
+  // (`{second: true}`: the way they came in was two factors itself, a passkey.)
+  fn signInAs(userId, options) as AUA
+    let user = wait startSession(account(userId), options?.second == true)
+    // (Someone this very call made the account of has signed up, as `auth.signUp` is one thing and not two.)
+    if context.getStore()?.made != user.id
+      signTold("signin", user)
+    return user
+
+  // Who hears of a sign-in or an account the program's own code made (usage.mote, when
+  // usage is on): each is called with "signin" or "signup" and the person.
+  let signHearers as AUH = []
+
+  fn signTold(kind, user) as ausl
+    for hear in signHearers
+      hear(kind, user)
+
+  // `auth.create(email)`: an account with no password, {id, email}; nobody is signed in by
+  // it. What is kept as its hash is that of 32 random bytes nobody has: `signIn` fails for
+  // it exactly as it does for a wrong password, and takes as long, until a password is set
+  // (`auth.setPassword`). For a program that lets people in another way (an identity
+  // provider's word, an invitation).
+  fn create(email) as AUCR
+    let address = cleanEmail(email)
+    looking("making an account")
+    if db().query("select 1 from user where email = ?").get(address)
+      throw said("there is already an account for that email")
+    let user = {id: crypto.randomUUID(), email: address}
+    let nobodys = [...crypto.getRandomValues(new Uint8Array(32))].map(byte => byte.toString(16).padStart(2, "0")).join("")
+    let hash = wait Bun.password.hash(nobodys)
+    try
+      db().query("insert into user values (?, ?, ?, ?)").run(user.id, address, hash, NOW())
+    catch
+      // (Two at once for one address: the second is told what it would have been told a moment later.)
+      throw said("there is already an account for that email")
+    let ctx = context.getStore()
+    if ctx
+      ctx.made = user.id
+    signTold("signup", user)
+    return user
+
+  // `auth.setEmail(userId, email)`: another address for an account. Refused when another
+  // account has it. A new address has not been shown to be theirs: the mark goes.
+  fn setEmail(userId, email) as AUSE
+    let address = cleanEmail(email)
+    let user = account(userId)
+    looking("changing an email")
+    if address == user.email
+      return none
+    if db().query("select 1 from user where email = ? and id != ?").get(address, user.id)
+      throw said("there is already an account for that email")
+    try
+      db().query("update user set email = ? where id = ?").run(address, user.id)
+    catch
+      throw said("there is already an account for that email")
+    db().query("delete from proven where user = ?").run(user.id)
+    let mine = context.getStore()?.user
+    if mine && mine.id == user.id
+      mine.email = address
+    return wait none
+
+  // `auth.verified(userId)`: whether the account's address has been shown to be that
+  // person's (the program said so with `auth.setVerified`: a link sent there was opened, an
+  // identity provider vouched for it). Mote itself never says so: signing up proves nothing.
+  fn verified(userId) as AUVQ
+    account(userId)
+    return wait !!db().query("select 1 from proven where user = ?").get(String(userId))
+
+  // `auth.setVerified(userId, yes?)`: says so, for every app at these accounts (`false` takes it back).
+  fn setVerified(userId, yes) as AUVS
+    let user = account(userId)
+    looking("marking an address as theirs")
+    if yes == false
+      db().query("delete from proven where user = ?").run(user.id)
+    else
+      db().query("insert or ignore into proven values (?, ?)").run(user.id, NOW())
+    return wait none
+
+  // `auth.signOutAll(userId)`: every session of theirs ends, in every app.
+  fn signOutAll(userId) as AUX
+    let ctx = context.getStore()
+    never("signing someone out everywhere")
+    actingGone(db().query("delete from acting where user = ? or actor = ?").run(String(userId ?? ""), String(userId ?? "")).changes, String(userId ?? ""))
+    db().query("delete from session where user = ?").run(String(userId ?? ""))
+    if ctx?.user && ctx.user.id == userId
+      clearCookie(ctx)
+    return wait none
+
+  // ---- Second factors
+
+  // `auth.secondFactor(userId, kind, on)`: whether the account has a second factor of this
+  // kind ("totp", "passkey": a word of the program's), as the program that keeps it says
+  // (extensions/totp and extensions/passkey say so as one is added and the last taken away).
+  // While it has one of any kind, a password alone signs nobody in to it. Sessions it has
+  // already are left as they are.
+  fn setSecondFactor(userId, kind, on) as AUFS
+    let user = account(userId)
+    let word = String(kind ?? "")
+    if !new RegExp("^[a-z0-9_-]{1,32}$").test(word)
+      throw said("a second factor's kind is a word, like totp or passkey")
+    looking("a second factor")
+    if on == false
+      db().query("delete from factor where user = ? and kind = ?").run(user.id, word)
+    else
+      db().query("insert or ignore into factor values (?, ?, ?)").run(user.id, word, NOW())
+    return wait none
+
+  // `auth.hasSecondFactor(userId)`.
+  fn hasSecondFactor(userId) as AUFH
+    account(userId)
+    return wait !!db().query("select 1 from factor where user = ?").get(String(userId))
+
+  // `auth.owed()`: who signed in with their password and owes their second factor, in this
+  // call's session: {id, email}, or none. A page may ask it (to show the field for the code).
+  fn owed() as AUOW
+    let o = context.getStore()?.owed
+    return wait (o ? {id: o.id, email: o.email} : none)
+
+  // `auth.secondPassed()`: the program has checked a second factor of this call's person (the
+  // one owed, or the one signed in): their session now has it, as of now. Back end only: what
+  // calls it is the check. Gives who it was, {id, email}.
+  fn secondPassed() as AUSP
+    let ctx = context.getStore()
+    let o = ctx?.owed
+    if o
+      db().query("update session set owed = 0, second = ? where id = ?").run(NOW(), o.sid)
+      ctx.user = {id: o.id, email: o.email, sid: o.sid, second: NOW()}
+      ctx.owed = none
+      // (The page is told, as for a sign-in, to open its line again as them.)
+      ctx.cookie = cookieOf(ctx, o.sid)
+      logLine("info", "second factor shown", none, {user: o.id})
+      signTold("signin", ctx.user)
+      return {id: o.id, email: o.email}
+    let mine = ctx?.user
+    if !mine?.sid
+      throw Object.assign(Error("sign in first"), {said: 1, status: 401, sort: "signin"})
+    never("a second factor")
+    db().query("update session set second = ? where id = ?").run(NOW(), mine.sid)
+    mine.second = NOW()
+    return wait {id: mine.id, email: mine.email}
+
+  // `auth.secondAt()`: when this call's session last showed a second factor (ms), 0 for never.
+  fn secondAt() as AUSA = wait (context.getStore()?.user?.second ?? 0)
+
+  // ---- API keys
+
+  fn hexBytes(n) as auhx = [...crypto.getRandomValues(new Uint8Array(n))].map(byte => byte.toString(16).padStart(2, "0")).join("")
+
+  fn shaHex(text) as aush
+    let h = new Bun.CryptoHasher("sha256")
+    h.update(text)
+    return h.digest("hex")
+
+  // Scopes as given: a list of words, or a text of them with spaces or commas between.
+  fn scopesOf(given) as ausc
+    let list = Array.isArray(given) ? given : String(given ?? "").split(new RegExp(r"[\s,]+"))
+    let out = list.map(s => String(s).trim()).filter(s => s != "")
+    for one in out
+      if !new RegExp(r"^[A-Za-z0-9_.:*/-]{1,64}$").test(one)
+        throw said("a scope is a word of letters, digits and _ . : * / -, like orders:read; and this is " + JSON.stringify(one))
+    return [...new Set(out)]
+
+  fn keyShown(row) as aukr = {id: row.id, name: row.name, prefix: row.prefix, scopes: row.scopes ? row.scopes.split(" ") : [], made: row.made, last: row.last || 0, until: row.until || 0}
+
+  // `auth.keyMake(userId, {name, scopes, days})`: a new API key for that person, in this app:
+  // {id, key, prefix, name, scopes, made, last, until}. `key` is the whole key, `mk_<prefix>_<secret>`,
+  // and is never had again: only its SHA-256 is kept. The prefix is what a list shows of it.
+  fn keyMake(userId, options) as AUKM
+    let user = account(userId)
+    never("making an API key")
+    looking("making an API key")
+    let prefix = hexBytes(6)
+    let key = "mk_" + prefix + "_" + hexBytes(32)
+    let name = String(options?.name ?? "").slice(0, 100)
+    let scopes = scopesOf(options?.scopes)
+    let days = +(options?.days ?? 0) || 0
+    let until = days > 0 ? NOW() + days * 86400000 : 0
+    let id = crypto.randomUUID()
+    db().query("insert into apikey values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, user.id, prefix, shaHex(key), name, scopes.join(" "), NOW(), 0, until, appName)
+    logLine("info", "API key made", none, {user: user.id, prefix, scopes: scopes.join(" ")})
+    return wait {...keyShown({id, name, prefix, scopes: scopes.join(" "), made: NOW(), last: 0, until}), key}
+
+  // `auth.keys(userId)`: that person's keys in this app, newest first, without their secrets.
+  fn keyList(userId) as AUKL
+    return wait db().query("select * from apikey where user = ? and app = ? order by made desc").all(String(userId ?? ""), appName).map(keyShown)
+
+  // `auth.keyRevoke(userId, id)`: the key is no longer good, from the next call on. Whether there was one.
+  fn keyRevoke(userId, id) as AUKR
+    looking("taking an API key back")
+    let gone = db().query("delete from apikey where id = ? and user = ?").run(String(id ?? ""), String(userId ?? "")).changes > 0
+    if gone
+      logLine("info", "API key taken back", none, {user: userId, key: id})
+    return wait gone
+
+  // ---- Tokens this back end signs
+
+  // The key tokens are signed with now: made the first time, and after `auth.rotateKeys()`.
+  fn tokenKey() as autk
+    let row = db().query("select * from tokenkey where retired = 0 order by made desc").get()
+    if row
+      return {kid: row.kid, private: JSON.parse(row.private)}
+    let pair = wait KEYP("ES256")
+    db().query("insert or ignore into tokenkey values (?, ?, ?, ?, 0)").run(pair.kid, JSON.stringify(pair.private), JSON.stringify(pair.public), NOW())
+    logLine("info", "token key made", none, {kid: pair.kid})
+    return {kid: pair.kid, private: pair.private}
+
+  // Who tokens say issued them: MOTE_TOKEN_ISSUER, or this app's name.
+  fn tokenIssuer() as auti = process.env.MOTE_TOKEN_ISSUER || "mote:" + appName
+
+  // `auth.token(userId, {scopes, minutes, aud})`: a token for that person (ES256, `sub` their
+  // id, `scope` the scopes with spaces between), good for `minutes` (60 unsaid, a day at most),
+  // for `aud` (this app unsaid). Nothing is kept of it: it cannot be taken back, only end. For
+  // what must be taken back at once, an API key.
+  fn token(userId, options) as AUTK
+    let user = account(userId)
+    never("making a token")
+    let scopes = scopesOf(options?.scopes)
+    let minutes = Math.min(1440, Math.max(1, +(options?.minutes ?? 60) || 60))
+    let key = wait tokenKey()
+    let at = Math.floor(NOW() / 1000)
+    return wait JWTS(key.private, {iss: tokenIssuer(), sub: user.id, aud: String(options?.aud ?? appName), scope: scopes.join(" "), iat: at, exp: at + minutes * 60, jti: hexBytes(12)}, {alg: "ES256", kid: key.kid})
+
+  // `auth.jwks()`: the public keys tokens are checked with, as a JWKS ({keys}), for
+  // /.well-known/jwks.json: the one signing now and those retired less than two days ago.
+  fn jwks() as AUJW
+    wait tokenKey()
+    let rows = db().query("select public from tokenkey where retired = 0 or retired > ? order by made desc").all(NOW() - 172800000)
+    return {keys: rows.map(r => JSON.parse(r.public))}
+
+  // `auth.rotateKeys()`: a new key signs from now on; the old one still checks for two days
+  // (the longest a token lives is one), then goes. Gives the new key's id.
+  fn rotateKeys() as AURK
+    looking("turning the token keys over")
+    db().query("update tokenkey set retired = ? where retired = 0").run(NOW())
+    db().query("delete from tokenkey where retired > 0 and retired < ?").run(NOW() - 172800000)
+    let key = wait tokenKey()
+    logLine("info", "token keys turned over", none, {kid: key.kid})
+    return key.kid
+
+  // Who a call's `Authorization: Bearer …` is: an API key of this app's, or a token this back
+  // end signed, of an account that is there. Sets the call's user, with its scopes
+  // ({key: {id, scopes}}); none for anything else (and a line at debug, as anyone can send one).
+  fn bearerOf(req, ctx) as AUB
+    let said = req.headers.get("authorization") ?? ""
+    let found = new RegExp(r"^Bearer\s+(\S{10,4096})$", "i").exec(said)
+    if !found
+      return none
+    let given = found[1]
+    let no = why =>
+      logLine("debug", "bearer refused", none, {why})
+      return none
+    let key = new RegExp(r"^mk_([0-9a-f]{12})_[0-9a-f]{64}$").exec(given)
+    if key
+      let row = db().query("select k.*, u.email from apikey k join user u on u.id = k.user where k.prefix = ? and k.app = ?").get(key[1], appName)
+      if !row || !CEQ(row.hash, shaHex(given))
+        return no("no such key")
+      if row.until && NOW() >= row.until
+        return no("the key has ended")
+      // (When it was last used, to the minute: not a write at every call.)
+      if NOW() - (row.last || 0) > 60000
+        db().query("update apikey set last = ? where id = ?").run(NOW(), row.id)
+      return {id: row.user, email: row.email, sid: none, second: 0, key: {id: row.id, scopes: row.scopes ? row.scopes.split(" ") : []}}
+    if given.split(".").length == 3
+      let claims = none
+      try
+        claims = wait JWTV(given, wait jwks(), {iss: tokenIssuer(), aud: appName, algs: ["ES256"], leeway: 30})
+      catch e
+        return no(e.message)
+      let row = db().query("select id, email from user where id = ?").get(String(claims.sub ?? ""))
+      if !row
+        return no("no such account")
+      return {id: row.id, email: row.email, sid: none, second: 0, key: {token: String(claims.jti ?? ""), scopes: String(claims.scope ?? "").split(" ").filter(s => s != "")}}
+    return no("neither a key nor a token")
+
+  // `auth.bearer()`: how this call's person came, when it was by a bearer: {key, token, scopes}
+  // (`key`: the API key's id; `token`: the token's jti); none for a session.
+  fn bearerNow() as AUBN
+    let k = context.getStore()?.user?.key
+    return wait (k ? {key: k.id ?? "", token: k.token ?? "", scopes: k.scopes} : none)
+
+  // The calls a page makes for these, as the server's table has them:
+  // [fn, [type of each parameter], [their names], who may call].
+  let calls as AUF = {
+    "auth.signUp": [signUp, ["s", "s"], ["email", "password"]]
+    "auth.signIn": [signIn, ["s", "s"], ["email", "password"]]
+    "auth.signOut": [signOut, [], []]
+    "auth.me": [me, [], []]
+    "auth.changePassword": [changePassword, ["s", "s"], ["old", "new"], "signedIn"]
+    "auth.acting": [actingNow, [], []]
+    "auth.asEnd": [actEnd, [], []]
+    "auth.owed": [owed, [], []]
+  }

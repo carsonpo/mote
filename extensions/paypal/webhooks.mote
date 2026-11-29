@@ -1,0 +1,205 @@
+// PayPal's events, done right: a route PayPal posts each event to, which
+//
+//   1. checks that PayPal sent it: PayPal's own verify-webhook-signature call is asked, with
+//      the five `paypal-*` headers, the webhook's id and the event; it answers SUCCESS or not.
+//      Or, with PAYPAL_VERIFY=cert, the signature is checked here against PayPal's
+//      certificate (fetched from PayPal's own hosts and read by crypto.cert), with no call.
+//   2. keeps the event by its id, once (PaypalEvent): one PayPal sends again is answered
+//      and not done again;
+//   3. answers at once, and hands the event to a job, kept across a restart and tried again
+//      if a hook fails;
+//   4. in that job, keeps PaypalSubscriptionKept current (from the subscription read again
+//      from PayPal, never from the event's copy: events come in any order), captures an
+//      approved order whose buyer never came back, and calls the program's hooks.
+//
+//   use "pkg:paypal/webhooks.mote"          (beside pkg:paypal/paypal.mote)
+//
+// Settings: PAYPAL_WEBHOOK_ID (the id PayPal gave the webhook: Developer Dashboard → the
+// app → Webhooks), PAYPAL_VERIFY ("cert": check here, by the certificate; unset: ask PayPal),
+// PAYPAL_CAPTURE_ON_APPROVAL ("0": an approved order is left for the page
+// to capture).
+//
+// The hooks, each optional (false or a failure is not a no to PayPal, but a job that fails
+// and is tried again: make each safe to run twice):
+//
+//   fn paypalPaid(c: PaypalCapture): bool                       money was captured: give what was bought
+//   fn paypalNotPaid(c: PaypalCapture): bool                    a capture was declined, or reversed
+//   fn paypalRefunded(r: PaypalRefund): bool                    a capture was refunded (in part or all)
+//   fn paypalSubscriptionChanged(s: PaypalSubscriptionKept): bool   began, renewed, was suspended, cancelled, expired
+//   fn paypalPaymentFailed(s: PaypalSubscriptionKept): bool     a subscription's payment failed
+//   fn paypalEvent(e: PaypalEventSeen): bool                    every event, after the above
+use "./paypal.mote"
+
+wants fn paypalPaid(c: PaypalCapture): bool = true
+wants fn paypalNotPaid(c: PaypalCapture): bool = true
+wants fn paypalRefunded(r: PaypalRefund): bool = true
+wants fn paypalSubscriptionChanged(s: PaypalSubscriptionKept): bool = true
+wants fn paypalPaymentFailed(s: PaypalSubscriptionKept): bool = true
+wants fn paypalEvent(e: PaypalEventSeen): bool = true
+
+// Each event PayPal sent, once, by its id ("WH-…"). Kept for a month.
+model PaypalEvent
+  id: string key
+  type: string
+  created: number
+  resource: json
+  state: string = "waiting"
+  at: time = now
+  index at
+
+// The app's side of a PayPal subscription, kept current by the events.
+model PaypalSubscriptionKept
+  id: string key
+  user: string = ""
+  plan: string = ""
+  status: string
+  email: string = ""
+  nextBilling: number = 0
+  failedPayments: number = 0
+  updated: time = now
+  index user
+
+shape PaypalEventSeen
+  id: string
+  type: string
+  created: number
+  // The event's `resource`, as PayPal sent it.
+  resource: json
+
+shape PaypalVerdict
+  ok: bool
+  why: string
+
+// The `paypal-*` headers of a request, as a record.
+shape PaypalHeaders
+  id: string
+  time: string
+  sig: string
+  certUrl: string
+  algo: string
+
+// ---- The certificate check (PAYPAL_VERIFY=cert): PayPal signs `<transmission id>|<transmission
+// time>|<webhook id>|<CRC-32 of the body as sent, in decimal>` with SHA256withRSA
+// (`paypal-auth-algo`), the signature in `paypal-transmission-sig` (base64), under the key of
+// the certificate at `paypal-cert-url`, which is taken only from PayPal's own API hosts:
+// whoever posts an event picks the address.
+
+// Whether a certificate's address is one of PayPal's (HTTPS, its API hosts), or the stand-in's.
+fn paypalCertHost(address: string): bool
+  let ours = ["https://api.paypal.com/", "https://api.sandbox.paypal.com/", "https://api-m.paypal.com/", "https://api-m.sandbox.paypal.com/"]
+  let stand = env("PAYPAL_API")
+  if stand != "" && address.startsWith(`${stand}/`) return true
+  return ours.some(h => address.startsWith(h)) && !address.includes("@") && !address.includes("..")
+
+fn paypalSigned(h: PaypalHeaders, webhook: string, body: string): string = `${h.id}|${h.time}|${webhook}|${crypto.crc32(body)}`
+
+// The signature checked here, against the certificate: the body as it came, no call to PayPal
+// but the certificate's fetch. The check itself (the alg, the certificate good now and made
+// out to messageverificationcerts.…, the signature) is webhook.check's "paypal"; the address
+// rule and the fetch are here.
+fn paypalVerifyCert(h: PaypalHeaders, body: string, webhook: string): PaypalVerdict
+  if h.id == "" || h.time == "" || h.sig == "" || h.certUrl == "" return {ok: false, why: "the paypal-transmission-id, -time, -sig and paypal-cert-url headers are all needed"}
+  if h.algo != "SHA256withRSA" return {ok: false, why: `PayPal signs with SHA256withRSA, and this says "${h.algo}"`}
+  if !paypalCertHost(h.certUrl) return {ok: false, why: "the certificate's address is not PayPal's"}
+  let got = net.send("GET", h.certUrl, {timeout: 10000, max: 20000, redirect: "error"}) else err => none
+  if got == none || !got.ok || !got.text.includes("-----BEGIN CERTIFICATE-----") return {ok: false, why: "PayPal's certificate could not be fetched"}
+  let sent = {body, headers: {"paypal-transmission-id": h.id, "paypal-transmission-time": h.time, "paypal-transmission-sig": h.sig, "paypal-cert-url": h.certUrl, "paypal-auth-algo": h.algo}}
+  let why = paypalRefusal(sent, webhook, got.text) else err => err.words
+  return why == "" ? {ok: true, why: ""} : {ok: false, why}
+
+// "" when webhook.check takes it; else its failure, whose words say why.
+fn paypalRefusal(sent: json, hook: string, cert: string): string
+  webhook.check(sent, "paypal", hook, {cert})?
+  return ""
+
+// PayPal is asked. (It is sent the event as parsed and written again: PayPal checks the
+// CRC-32 of that, so a body whose JSON does not come back byte for byte, as with a number
+// written 1.50, can be refused here though PayPal sent it. The certificate check has no such
+// edge.)
+fn paypalVerifyApi(h: PaypalHeaders, event: json, webhook: string): PaypalVerdict
+  let body = {auth_algo: h.algo, cert_url: h.certUrl, transmission_id: h.id, transmission_sig: h.sig, transmission_time: h.time, webhook_id: webhook, webhook_event: event}
+  let j = paypalCall("POST", "/v1/notifications/verify-webhook-signature", body, "") else err => {verification_status: `not asked: ${err}`}
+  let said = paypalText(j.verification_status)
+  return said == "SUCCESS" ? {ok: true, why: ""} : {ok: false, why: `PayPal says the signature is not its own (${said})`}
+
+fn paypalHeadersOf(req: json): PaypalHeaders
+  return {id: req.header("paypal-transmission-id") ?? "", time: req.header("paypal-transmission-time") ?? "", sig: req.header("paypal-transmission-sig") ?? "", certUrl: req.header("paypal-cert-url") ?? "", algo: req.header("paypal-auth-algo") ?? ""}
+
+// What the route does, as a fn (a test can hand it a body and its headers).
+fn paypalReceive(h: PaypalHeaders, body: string): json
+  let webhook = env("PAYPAL_WEBHOOK_ID")
+  if webhook == ""
+    log.error("paypal: an event came, and PAYPAL_WEBHOOK_ID is not set: nothing can be checked")
+    return {status: 500, json: {error: "this site cannot check PayPal's events yet"}}
+  let how = env("PAYPAL_VERIFY")
+  if how != "" && how != "cert"
+    log.error("paypal: PAYPAL_VERIFY is \"cert\" or unset", {said: how})
+    return {status: 500, json: {error: "PAYPAL_VERIFY is \"cert\" (check by the certificate) or unset (ask PayPal)"}}
+  let event: json = JSON.parse(body) else err => none
+  if event == none || paypalText(event.id) == "" return {status: 400, json: {error: "that is not an event"}}
+  let verdict = how == "cert" ? paypalVerifyCert(h, body, webhook) : paypalVerifyApi(h, event, webhook)
+  if !verdict.ok
+    log.warn("paypal: an event was refused", {why: verdict.why})
+    return {status: 400, json: {error: verdict.why}}
+  let id = paypalText(event.id)
+  let kept = false
+  atomic
+    if PaypalEvent.get(id)? == none
+      PaypalEvent.add({id, type: paypalText(event.event_type), created: paypalTime(event.create_time), resource: event.resource ?? {}})?
+      paypalDeliver(id)
+      kept = true
+  return {status: 200, json: {received: true, again: !kept}}
+
+// PayPal posts here. Nothing is believed before the signature is.
+server route POST "/paypal/webhook"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  return paypalReceive(paypalHeadersOf(req), body)?
+
+// One event, done. Tried again (1 s, 4 s, 16 s, …) if a hook fails or a call to PayPal does.
+job fn paypalDeliver(id: string) retries=8
+  let e = PaypalEvent.get(id)?
+  if e == none || e.state == "done" return
+  let o = e.resource
+  let type = e.type
+  if type == "CHECKOUT.ORDER.APPROVED" && paypalText(o.intent) == "CAPTURE" && env("PAYPAL_CAPTURE_ON_APPROVAL") != "0"
+    // (The buyer approved and never came back to the page that captures: capture here. The
+    // request id is the one the page's capture uses, so the two are one capture.)
+    paypalCapture(paypalText(o.id))?
+  if type == "PAYMENT.CAPTURE.COMPLETED"
+    paypalPaid(paypalCaptureOf(o, ""))?
+  if type == "PAYMENT.CAPTURE.DENIED" || type == "PAYMENT.CAPTURE.DECLINED" || type == "PAYMENT.CAPTURE.REVERSED"
+    paypalNotPaid(paypalCaptureOf(o, ""))?
+  if type == "PAYMENT.CAPTURE.REFUNDED"
+    // (The resource is the refund; its "up" link is the capture it was of.)
+    let up = paypalLink(o, "up").split("/")
+    paypalRefunded(paypalRefundOf(o, up[up.length - 1]))?
+  let sub = type.startsWith("BILLING.SUBSCRIPTION.") ? paypalText(o.id) : (type == "PAYMENT.SALE.COMPLETED" ? paypalText(o.billing_agreement_id) : "")
+  if sub != ""
+    let row = paypalKeep(paypalSubscriptionGet(sub)?)?
+    if type == "BILLING.SUBSCRIPTION.PAYMENT.FAILED"
+      paypalPaymentFailed(row)?
+    else
+      paypalSubscriptionChanged(row)?
+  paypalEvent({id, type, created: e.created, resource: o})?
+  PaypalEvent.set(id, {state: "done"})?
+
+// The row, as PayPal says the subscription is now.
+// (A cancelled subscription may no longer say when it would have been billed: what was kept is kept.)
+fn paypalKeep(s: PaypalSubscription): PaypalSubscriptionKept
+  let kept = PaypalSubscriptionKept.get(s.id)?
+  let next = s.nextBilling > 0 ? s.nextBilling : (kept?.nextBilling ?? 0)
+  let row = {user: s.user != "" ? s.user : (kept?.user ?? ""), plan: s.plan, status: s.status, email: s.email, nextBilling: next, failedPayments: s.failedPayments, updated: now()}
+  return PaypalSubscriptionKept.put({id: s.id, ...row}, row)?
+
+// Whether an account has an ACTIVE subscription (to `plan`, unless ""). A cancelled one is
+// still had until what was paid for runs out (`nextBilling`), as PayPal does not say so itself.
+fn paypalActive(user: string, plan: string): bool
+  let rows = PaypalSubscriptionKept.find({user})?
+  return rows.some(s => (plan == "" || s.plan == plan) && (s.status == "ACTIVE" || (s.status == "CANCELLED" && s.nextBilling > now())))
+
+server fn paypalMine(): PaypalSubscriptionKept[] requires signedIn
+  let me = auth.me()?
+  return PaypalSubscriptionKept.find({user: me?.id ?? ""}, {order: "updated desc"})?
+
+server every 86400000
+  PaypalEvent.del({at: before(now() - 30 * 86400000)})?

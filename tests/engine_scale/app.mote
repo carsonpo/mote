@@ -1,0 +1,240 @@
+// What a large chat app asked of the model engine, third batch: reads that do
+// not wait for another call's `atomic` block, a row taken by one caller only
+// (`T.take`), and a hook that is told whether the page is writing
+// (`caller.page`). Nobody signs in: the driver (tests/engine_scale.real.mjs)
+// asks the back end directly, as several callers at once.
+app "Scale"
+
+// ---- A. Reads while a block waits
+
+model Entry
+  name: string
+  index name fulltext
+  read anyone
+  add anyone
+
+// Two rows that always hold 100 between them.
+model Account
+  id: string key
+  amount: int
+  read anyone
+
+model Owner
+  name: string
+  read anyone
+
+model Pet
+  owner: Owner cascade
+  name: string
+  read anyone
+
+// Writes a row, reads it back inside the block, then waits on the network.
+server fn slow(name: string, url: string, fails: bool): number
+  atomic
+    Entry.add({name})?
+    let inside = Entry.count({})?
+    net.text(url)?
+    if fails
+      fail("the block was told to fail")?
+    return inside
+
+server fn names(): string[]
+  let all = Entry.find({}, {order: "name"})?
+  return all.map(e => e.name)
+
+// (Its own write, read back at once outside any block.)
+server fn echo(name: string): number
+  Entry.add({name})?
+  return Entry.count({name})?
+
+server fn seed(): number
+  if Account.count({})? == 0
+    Account.addAll([{id: "a", amount: 100}, {id: "b", amount: 0}])?
+  return Account.count({})?
+
+// Half of it is written before a wait, half after.
+server fn move(k: int, url: string): number
+  atomic
+    let a = Account.get("a")?
+    let b = Account.get("b")?
+    if a == none || b == none
+      return 0
+    Account.set("a", {amount: a.amount - k})?
+    net.text(url)?
+    Account.set("b", {amount: b.amount + k})?
+  return k
+
+server fn total(): number
+  let all = Account.find({})?
+  return all.reduce((sum, a) => sum + a.amount, 0)
+
+server fn family(name: string, url: string): string
+  atomic
+    let o = Owner.add({name})?
+    net.text(url)?
+    Pet.add({owner: o.id, name: `${name}'s cat`})?
+    Pet.add({owner: o.id, name: `${name}'s dog`})?
+    return o.id
+
+server fn gone(owner: string): number
+  return Owner.del(owner)?
+
+// Pets whose owner is not there: none, ever, if a find and what it follows are one moment.
+server fn strays(): number
+  let pets = Pet.find({}, {with: ["owner"]})?
+  return pets.filter(p => p.owner == none).length
+
+// The models' tables through `sql`, and the database as bytes, opened again.
+server fn bySql(): number
+  let db = sql.open("app")?
+  let rows: {n: number}[] = sql.run(db, "select count(*) as n from Entry")?
+  return rows[0].n
+
+server fn copied(): number
+  let copy = sql.load(sql.bytes(sql.open("app")?)?)?
+  let rows: {n: number}[] = sql.run(copy, "select count(*) as n from Entry")?
+  sql.close(copy)?
+  return rows[0].n
+
+// ---- B. A queue the page never sees
+
+model Job
+  kind: string
+  payload: json
+  state: string = "waiting"
+  tries: int = 0
+  due: time = now
+  by: string = ""
+  index state, due
+
+// One the page may take from, under its `change` rule.
+model Ticket
+  title: string
+  state: string = "open"
+  holder: string = ""
+  secret: string = "" hidden
+  read anyone
+  change state, holder if state == "open" then state == "held"
+
+server fn enqueue(dues: number[]): number
+  atomic
+    for due in dues
+      Job.add({kind: "mail", payload: {n: due}, due})?
+  return Job.count({state: "waiting"})?
+
+// Takes jobs, the one due first each time, until there is none; a job's work is a
+// call to somewhere else.
+server fn drain(who: string, url: string): number[]
+  let took: number[] = []
+  while true
+    let j = Job.take({state: "waiting"}, {state: "running", by: who}, {order: "due"})?
+    if j == none
+      break
+    took.push(j.due)
+    net.text(url)?
+    Job.set(j.id, {state: "done", tries: j.tries + 1})?
+  return took
+
+server fn jobs(): string[]
+  let all = Job.find({}, {order: "due"})?
+  return all.map(j => `${j.due} ${j.state} ${j.tries}`)
+
+// A job taken in a block that then fails is not taken.
+server fn fumble(): string
+  atomic
+    let j = Job.take({state: "waiting"}, {state: "running"})?
+    fail(`took ${j?.due ?? 0} and dropped it`)?
+  return ""
+
+server fn tickets(titles: string[]): number
+  Ticket.del({})?
+  for title in titles
+    Ticket.add({title, secret: "s"})?
+  return Ticket.count({})?
+
+// ---- C. A hook is told who writes, and when it runs
+
+model Step
+  name: string
+  kind: string = "plain"
+  n: int = 0
+  saw: string = ""
+  owner: Owner?
+  unique name
+  check n < 10 else "n is under ten"
+  read anyone
+  add if kind == "hooked"
+  change n if kind != "locked" then kind in ["hooked", "seven"]
+  remove anyone
+
+model Part
+  step: Step cascade
+  name: string
+
+model Trail
+  what: string
+
+// (A name that starts "plain" is left as the page gave it; "boom" fails; "big" is given too large an n.)
+server before Step.add(s)
+  s.saw = `kind=${s.kind} kept=${Step.has({id: s.id})?} page=${caller.page}`
+  if s.name == "boom"
+    fail("the hook said no")?
+  if s.name.startsWith("big")
+    s.n = 20
+  if !s.name.startsWith("plain")
+    s.kind = "hooked"
+
+server after Step.add(s)
+  Trail.add({what: `after add ${s.name}: kept=${Step.has({id: s.id})?} page=${caller.page}`})?
+
+server before Step.change(was, now)
+  if now.n == 7
+    now.kind = "seven"
+  if now.n == 8
+    now.kind = "eight"
+
+server after Step.change(was, now)
+  Trail.add({what: `after change ${now.name}: ${was.n} to ${now.n} page=${caller.page}`})?
+
+server before Step.remove(s)
+  Trail.add({what: `before remove ${s.name}: page=${caller.page}`})?
+
+server before Part.remove(p)
+  Trail.add({what: `before remove ${p.name}: page=${caller.page}`})?
+
+server after Part.remove(p)
+  Trail.add({what: `after remove ${p.name}: page=${caller.page}`})?
+
+// (What a hook writes is the back end's own writing, whoever began it.)
+server before Trail.add(t)
+  t.what = `${t.what} [trail written by ${caller.page ? "the page" : "the back end"}]`
+
+server fn step(name: string, n: int, owner: string?): string
+  let s = Step.add({name, n, owner})?
+  return s.saw
+
+server fn stepAsPage(name: string): string
+  let s = Step.as(me).add({name})?
+  return s.saw
+
+// One written by the back end and one as the page, in one block: each `after` hook is told its own.
+server fn both(a: string, b: string): number
+  atomic
+    Step.add({name: a})?
+    Step.as(me).add({name: b})?
+  return Step.count({})?
+
+server fn parts(step: string, names: string[]): number
+  for name in names
+    Part.add({step, name})?
+  return Part.count({step})?
+
+server fn unstep(id: string): number
+  return Step.del(id)?
+
+server fn trail(): string[]
+  let all = Trail.find({})?
+  Trail.del({})?
+  return all.map(t => t.what)
+
+text "Scale"

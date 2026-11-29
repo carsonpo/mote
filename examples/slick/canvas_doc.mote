@@ -1,0 +1,922 @@
+// Slick: a canvas, the document itself. Its blocks drawn and written in,
+// the slash menu, shortcuts typed at a block's start, completion of
+// @people, blocks carried to another place, files and pictures put in, who
+// else is in the document and where, versions (seen, and put back), what
+// is said about a block, a link to a block, and the whole as Markdown.
+// Uses: Canvas, CanvasBlock, CanvasSeat, CanvasVersion (models.mote); the
+// hooks and server fns in canvas.mote; fmt.mote's `Rich` for a block's
+// words, extras.mote's `CodeBox` for code, files.mote for what is put in.
+//
+// One block is written in at a time: it is a `textarea` (so the caret,
+// selection and undo are the browser's own; `el.selection` and `el.replace`
+// place what the menus insert), every other block is drawn. Its words are
+// saved half a second after the last key, to its own row only.
+
+// ---- The canvas on show: the one the address names, or the open conversation's.
+derive cvId = area == "canvas" ? canvasAt : (area == "c" && panel == "canvas" && threadId == "" ? (chanCanvases.at(0)?.id ?? "") : "")
+derive cvCanvas = area == "canvas" ? canvasOpen : chanCanvases.at(0)
+live cvBlocks: CanvasBlock[] = CanvasBlock.find({canvas: cvId == "" ? "none" : cvId}, {order: "rank"}) else []
+live cvSeats: CanvasSeat[] = CanvasSeat.find({canvas: cvId == "" ? "none" : cvId}) else []
+// The first messages of the threads its blocks have (for how many replies each has).
+live cvThreads: Message[] = Message.find({id: cvBlocks.filter(b => b.thread != none).map(b => b.thread ?? "").slice(0, 200)}) else []
+derive cvMay = cvCanvas != none && (cvCanvas.scope == "workspace" ? !amGuest && myself.active : inChannel(cvCanvas.channel ?? ""))
+// Who else is here: a seat stamped in the last minute and a half.
+derive cvOthers = cvSeats.filter(s => s.user != meId && s.at > tick - 90000)
+
+// ---- The block being written in.
+state cvFocus = ""
+state cvDraft = ""
+state cvDirty = false
+// Where the caret goes when the field arrives (-1: its end).
+state cvCaretTo = -1
+state cvField: element? = none
+// Someone else's save arrived in this block while it had unsaved words.
+state cvClash = ""
+// The block the address names: lit until something else is pressed.
+state cvLit = ""
+derive cvLive = cvBlocks.find(b => b.id == cvFocus)
+
+// What the menu under the caret offers: "" | slash | name
+state cvMenu = ""
+state cvMenuSel = 0
+state cvMenuAt = {x: 0, y: 0, height: 0}
+
+shape SlashItem
+  key: string
+  label: string
+  note: string
+  find: string
+
+fn slashItems(): SlashItem[] = [
+  {key: "p", label: "Text", note: "Plain words", find: "text paragraph plain"},
+  {key: "h1", label: "Heading 1", note: "A section's title", find: "heading 1 title h1"},
+  {key: "h2", label: "Heading 2", note: "A smaller heading", find: "heading 2 h2"},
+  {key: "h3", label: "Heading 3", note: "The smallest heading", find: "heading 3 h3"},
+  {key: "bullet", label: "Bulleted list", note: "A plain list", find: "bullet list unordered"},
+  {key: "number", label: "Numbered list", note: "A list that counts", find: "number list ordered"},
+  {key: "todo", label: "Check list", note: "Things to tick off", find: "check todo task list"},
+  {key: "quote", label: "Quote", note: "Someone's words, set apart", find: "quote"},
+  {key: "code", label: "Code", note: "Kept as written, coloured", find: "code snippet"},
+  {key: "divider", label: "Divider", note: "A line between parts", find: "divider line rule"},
+  {key: "upload", label: "Picture or file", note: "From this device", find: "picture image file upload attach"},
+  {key: "existing", label: "A file already here", note: "One sent in a conversation", find: "file existing picture"}
+]
+
+derive cvSlashQ = cvMenu == "slash" && cvDraft.startsWith("/") ? cvDraft.slice(1).toLowerCase() : ""
+derive cvSlash = slashItems().filter(i => cvMenu == "slash" && (i.key != "upload" || (cvCanvas?.scope ?? "") == "channel") && (cvSlashQ == "" || i.label.toLowerCase().includes(cvSlashQ) || i.find.split(" ").some(w => w.startsWith(cvSlashQ))))
+state cvTok: Tok? = none
+fn cvNameList(menu: string, t: Tok?): Offer[]
+  if menu != "name" || t == none return []
+  return offersFor(t, none)
+derive cvNames = cvNameList(cvMenu, cvTok)
+
+fn cvTexty(kind: string): bool = kind != "divider" && kind != "file"
+fn cvListy(kind: string): bool = kind == "bullet" || kind == "number" || kind == "todo"
+
+// The rank of a new block after `after` ("" is first).
+fn cvRankAfter(list: CanvasBlock[], after: string): number
+  let at = list.findIndex(b => b.id == after)
+  if list.length == 0 return 1
+  if at < 0 return list[0].rank - 1
+  if at == list.length - 1 return list[at].rank + 1
+  return (list[at].rank + list[at + 1].rank) / 2
+
+// Which number a numbered block is: one more than the numbered block before it at its depth.
+main fn cvNumber(list: BlockCopy[], id: string): number
+  let n = 0
+  for b in list
+    if b.kind == "number"
+      n += 1
+    else if b.indent == 0 || !cvListy(b.kind)
+      n = 0
+    if b.id == id return n
+  return 1
+
+// ---- Saving. Only the block being written in, only its words.
+action cvSave
+  if !cvDirty || cvFocus == "" return
+  let id = cvFocus
+  let text = cvDraft
+  cvDirty = false
+  cvClash = ""
+  CanvasBlock.set(id, {text})?
+
+every 500
+  if cvDirty && cvFocus != "" && cvMenu == "" cvSave()
+
+watch failure(cvSave)
+  let f = failure(cvSave)
+  if f toast("That block was not saved", f, "error")
+
+// Someone else's words arrive in the block being written in: taken as they
+// are while nothing here is unsaved; otherwise the later save wins, and the
+// page says so.
+watch cvLive?.text ?? ""
+  let b = cvLive
+  if b && b.editor != meId && b.text != cvDraft
+    if cvDirty
+      cvClash = who(b.editor).name
+    else
+      cvDraft = b.text
+
+// ---- Being in the document: a seat, moved with the caret and stamped again while here.
+action cvSit
+  let c = cvCanvas
+  if c == none || cvId == "" || !cvMay return
+  let mine = cvSeats.find(s => s.user == meId)
+  if mine
+    CanvasSeat.set(mine.id, {block: cvFocus})?
+  else
+    CanvasSeat.add({workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, block: cvFocus}) else none
+
+every 20000
+  if cvId != "" cvSit()
+
+watch cvFocus
+  if cvId != "" cvSit()
+
+watch cvId
+  cvFocus = ""
+  cvDraft = ""
+  cvDirty = false
+  cvMenu = ""
+  cvClash = ""
+  cvLit = canvasBlockAt
+  if cvId == ""
+    let gone = CanvasSeat.del({user: meId}) else 0
+  else
+    cvSit()
+
+// The block the address names comes into view once the blocks are here.
+watch cvBlocks.length
+  if cvLit != "" && cvBlocks.some(b => b.id == cvLit) scroll(`cb-${cvLit}`, {inside: "canvas-doc", block: "center"})
+
+// ---- Moving between blocks.
+action cvEdit(id: string, caret: number)
+  if !cvMay return
+  let b = cvBlocks.find(x => x.id == id)
+  if b == none return
+  if cvFocus != id cvSave()
+  cvLit = ""
+  cvMenu = ""
+  cvClash = ""
+  cvCaretTo = caret
+  cvFocus = id
+  if cvTexty(b.kind)
+    cvDraft = b.text
+    focus("cv-field")
+    if cvField el.select(cvField, caret < 0 ? b.text.length : caret)
+
+// (The field has just arrived: the caret goes where it was asked to.)
+watch cvField
+  if cvField && cvFocus != ""
+    el.focus(cvField)
+    el.select(cvField, cvCaretTo < 0 ? cvDraft.length : cvCaretTo)
+
+action cvLeave
+  cvSave()
+  cvMenu = ""
+  cvFocus = ""
+
+fn cvAdd(after: string, kind: string, text: string, indent: number): string
+  let c = cvCanvas
+  if c == none return ""
+  let b = CanvasBlock.add({workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, kind, text, indent, rank: cvRankAfter(cvBlocks, after)})?
+  return b.id
+
+// A new block under this one, to write in.
+action cvBelow(id: string)
+  cvSave()
+  let b = cvBlocks.find(x => x.id == id)
+  let made = cvAdd(id, b && cvListy(b.kind) ? b.kind : "p", "", b && cvListy(b.kind) ? b.indent : 0)?
+  cvDraft = ""
+  cvCaretTo = 0
+  cvFocus = made
+  focus("cv-field")
+
+action cvAtEnd
+  let last = cvBlocks.at(-1)
+  if last && last.kind == "p" && last.text == ""
+    cvEdit(last.id, 0)
+  else
+    cvBelow(last?.id ?? "")
+
+// Enter: the block is cut at the caret; what follows it is a new block.
+action cvSplit
+  let b = cvLive
+  if b == none return
+  let s = el.selection(cvField)
+  let head = cvDraft.slice(0, s.start)
+  let tail = cvDraft.slice(s.end)
+  // (An empty list item ends the list.)
+  if cvListy(b.kind) && cvDraft.trim() == ""
+    if b.indent > 0
+      CanvasBlock.set(b.id, {indent: b.indent - 1})?
+    else
+      CanvasBlock.set(b.id, {kind: "p"})?
+    return
+  cvDraft = head
+  cvDirty = false
+  CanvasBlock.set(b.id, {text: head})?
+  let made = cvAdd(b.id, cvListy(b.kind) ? b.kind : "p", tail, cvListy(b.kind) ? b.indent : 0)?
+  cvDraft = tail
+  cvCaretTo = 0
+  cvFocus = made
+  focus("cv-field")
+
+// Backspace at the very start: a list item or a heading becomes text; an
+// empty block goes; a block joins the one above it.
+action cvBack
+  let b = cvLive
+  if b == none return
+  let at = cvBlocks.findIndex(x => x.id == b.id)
+  let prev = at > 0 ? cvBlocks[at - 1] : none
+  if b.kind != "p"
+    CanvasBlock.set(b.id, {kind: "p", indent: 0})?
+    return
+  if prev == none || cvBlocks.length < 2 return
+  let mine = cvDraft
+  if !cvTexty(prev.kind)
+    if mine == ""
+      cvFocus = ""
+      CanvasBlock.del(b.id)?
+    return
+  let join = prev.text.length
+  cvDirty = false
+  cvDraft = prev.text + mine
+  cvCaretTo = join
+  cvFocus = prev.id
+  focus("cv-field")
+  atomic0(prev.id, prev.text + mine, b.id)?
+
+// (Two writes that belong together: the block above takes the words, this one goes.)
+fn atomic0(keep: string, text: string, gone: string): number
+  CanvasBlock.set(keep, {text})?
+  return CanvasBlock.del(gone)?
+
+action cvStep(by: number)
+  let at = cvBlocks.findIndex(x => x.id == cvFocus)
+  let to = at + by
+  while to >= 0 && to < cvBlocks.length && !cvTexty(cvBlocks[to].kind)
+    to += by
+  if at < 0 || to < 0 || to >= cvBlocks.length return
+  cvEdit(cvBlocks[to].id, by < 0 ? -1 : 0)
+
+action cvIndent(by: number)
+  let b = cvLive
+  if b == none || !cvListy(b.kind) return
+  let to = Math.max(0, Math.min(4, b.indent + by))
+  if to != b.indent CanvasBlock.set(b.id, {indent: to})?
+
+action cvTurn(id: string, kind: string)
+  let b = cvBlocks.find(x => x.id == id)
+  if b == none return
+  if kind == "divider"
+    if id == cvFocus
+      cvDirty = false
+      cvFocus = ""
+    CanvasBlock.set(id, {kind: "divider", text: "", indent: 0})?
+    cvBelow(id)
+    return
+  CanvasBlock.set(id, {kind, indent: cvListy(kind) ? b.indent : 0})?
+  if id == cvFocus focus("cv-field")
+
+action cvToggle(id: string, on: bool)
+  CanvasBlock.set(id, {done: on})?
+
+action cvLang(id: string, lang: string)
+  CanvasBlock.set(id, {lang})?
+
+action cvRemove(id: string)
+  if cvBlocks.length < 2
+    // (The last block is emptied, not removed: a canvas always has somewhere to write.)
+    if id == cvFocus
+      cvDraft = ""
+      cvDirty = false
+    CanvasBlock.set(id, {kind: "p", text: "", ref: "", indent: 0, done: false})?
+    return
+  if id == cvFocus
+    cvDirty = false
+    cvFocus = ""
+  CanvasBlock.del(id)?
+
+action cvCopyBlock(id: string)
+  let b = cvBlocks.find(x => x.id == id)
+  if b == none return
+  let c = cvCanvas
+  if c == none return
+  CanvasBlock.add({workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, kind: b.kind, text: b.text, done: b.done, lang: b.lang, ref: b.ref, indent: b.indent, rank: cvRankAfter(cvBlocks, id)})?
+
+// A block carried and let go on another: above it or below it.
+action cvDropped(target: string, d: {value: string, y: number, height: number})
+  if d.value == target return
+  let list = cvBlocks.filter(b => b.id != d.value)
+  let at = list.findIndex(b => b.id == target)
+  if at < 0 return
+  let after = d.y < d.height / 2 ? (at > 0 ? list[at - 1].id : "") : target
+  CanvasBlock.set(d.value, {rank: cvRankAfter(list, after)})?
+
+action cvNudge(id: string, by: number)
+  let at = cvBlocks.findIndex(b => b.id == id)
+  let to = at + by
+  if at < 0 || to < 0 || to >= cvBlocks.length return
+  let list = cvBlocks.filter(b => b.id != id)
+  CanvasBlock.set(id, {rank: cvRankAfter(list, by < 0 ? (to > 0 ? list[to - 1].id : "") : list[to - 1].id)})?
+
+watch failure(cvSplit) ?? failure(cvBack) ?? failure(cvBelow) ?? failure(cvTurn) ?? failure(cvRemove) ?? failure(cvDropped) ?? failure(cvNudge) ?? failure(cvCopyBlock) ?? failure(cvToggle) ?? failure(cvIndent)
+  let f = failure(cvSplit) ?? failure(cvBack) ?? failure(cvBelow) ?? failure(cvTurn) ?? failure(cvRemove) ?? failure(cvDropped) ?? failure(cvNudge) ?? failure(cvCopyBlock) ?? failure(cvToggle) ?? failure(cvIndent)
+  if f toast("That did not change", f, "error")
+
+// ---- Typing. What is typed at a block's start can make it another kind;
+// "/" alone opens the list of blocks; "@" a list of people.
+fn cvStarts(): string[][] = [["# ", "h1"], ["## ", "h2"], ["### ", "h3"], ["- ", "bullet"], ["* ", "bullet"], ["1. ", "number"], ["[] ", "todo"], ["[ ] ", "todo"], ["> ", "quote"], ["``` ", "code"], ["--- ", "divider"]]
+
+action cvTyped(v: string)
+  cvDirty = true
+  let b = cvLive
+  if b == none return
+  if b.kind == "p"
+    let hit = cvStarts().find(s => v.startsWith(s[0]) || (s[1] == "code" && v == "```") || (s[1] == "divider" && v == "---"))
+    if hit
+      cvDraft = v.slice(hit[0].length)
+      cvMenu = ""
+      cvTurn(b.id, hit[1])
+      return
+  if v.startsWith("/") && !v.includes(" ") && b.kind != "code"
+    if cvMenu != "slash"
+      cvMenu = "slash"
+      cvMenuSel = 0
+      cvMenuAt = el.caret(cvField, 0)
+    return
+  let s = el.selection(cvField)
+  let t = b.kind == "code" ? none : tokAt(v, s.start)
+  if t && t.mark == "@"
+    cvTok = t
+    if cvMenu != "name"
+      cvMenu = "name"
+      cvMenuSel = 0
+    cvMenuAt = el.caret(cvField, t.at)
+    return
+  cvMenu = ""
+
+action cvPick(key: string)
+  let id = cvFocus
+  cvMenu = ""
+  cvDraft = ""
+  cvDirty = false
+  if key == "upload"
+    CanvasBlock.set(id, {text: ""})?
+    cvAttach(id)
+  else if key == "existing"
+    CanvasBlock.set(id, {text: ""})?
+    cvChoose(id)
+  else if key == "divider"
+    cvTurn(id, "divider")
+  else
+    CanvasBlock.set(id, {kind: key, text: "", indent: 0})?
+    focus("cv-field")
+
+action cvName(o: Offer)
+  let t = cvTok
+  let s = el.selection(cvField)
+  cvMenu = ""
+  if t == none return
+  el.replace(cvField, t.at, s.start, o.put)
+
+action cvKey(k: string)
+  let b = cvLive
+  if b == none return
+  let n = cvMenu == "slash" ? cvSlash.length : (cvMenu == "name" ? cvNames.length : 0)
+  if cvMenu != "" && n > 0
+    if k == "ArrowDown" cvMenuSel = (cvMenuSel + 1) % n
+    if k == "ArrowUp" cvMenuSel = (cvMenuSel + n - 1) % n
+    if k == "Enter" || k == "Tab"
+      if cvMenu == "slash" cvPick(cvSlash[Math.min(cvMenuSel, n - 1)].key) else cvName(cvNames[Math.min(cvMenuSel, n - 1)])
+    if k == "Escape" cvMenu = ""
+    return
+  if k == "Escape"
+    cvLeave()
+    return
+  let s = el.selection(cvField)
+  if b.kind == "code"
+    if k == "Enter" && keys.mod cvBelow(b.id)
+    if k == "Tab" el.replace(cvField, s.start, s.end, "  ")
+    if k == "Backspace" && cvDraft == "" cvBack()
+    return
+  if k == "Enter" && !keys.shift cvSplit()
+  if k == "Tab" cvIndent(keys.shift ? -1 : 1)
+  if k == "Backspace" && s.start == 0 && s.end == 0 cvBack()
+  if k == "ArrowUp" && s.start == 0 && s.end == 0 cvStep(-1)
+  if k == "ArrowDown" && s.start == cvDraft.length && s.end == cvDraft.length cvStep(1)
+
+// ---- Files and pictures in a canvas.
+state cvChooseFor = ""
+state cvChooseOpen = false
+state cvChooseQ = ""
+resource cvChoices: FilePage = filesFind({ws: cvChooseOpen ? wsId : "", channel: "", who: "", kind: "", q: cvChooseQ, from: 0, to: 0, sort: "new", page: 1, size: 12, rev: filesRev}) else noFiles()
+
+// Puts a file in a block: the block itself if it is empty text, else a new one under it.
+action cvPlace(id: string, ref: string)
+  let b = cvBlocks.find(x => x.id == id)
+  if b && cvTexty(b.kind) && b.text == ""
+    if id == cvFocus
+      cvDirty = false
+      cvFocus = ""
+    CanvasBlock.set(id, {kind: "file", ref, indent: 0, done: false})?
+  else
+    let c = cvCanvas
+    if c == none return
+    CanvasBlock.add({workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, kind: "file", ref, rank: cvRankAfter(cvBlocks, id)})?
+
+// From this device: kept as a file of the canvas's conversation (so its members, and nobody else, can fetch it).
+action cvAttach(id: string)
+  let c = cvCanvas
+  let channel = c?.channel
+  if c == none || channel == none return
+  let f = fs.pick()?
+  if f == none return
+  if f.data.length > storage.cap
+    toast("That file is too large", `${sizeWords(f.data.length)} is over the ${sizeWords(storage.cap)} a file may be here.`, "error")
+    return
+  let name = cleanName(f.name)
+  let m = measure(kindGuess(name), f.data) else nothingMeasured()
+  let k = keepFile(c.workspace, channel, "canvas", name, f.data, m, "") else err => notKept(err)
+  if !k.ok
+    toast("That file was not added", k.why, "error")
+    return
+  cvPlace(id, k.id)
+
+action cvChoose(id: string)
+  cvChooseFor = id
+  cvChooseQ = ""
+  cvChooseOpen = true
+
+action cvChosen(u: Upload)
+  cvChooseOpen = false
+  cvPlace(cvChooseFor, u.id)
+
+watch failure(cvAttach) ?? failure(cvChosen) ?? failure(cvPick) ?? failure(cvPlace)
+  let f = failure(cvAttach) ?? failure(cvChosen) ?? failure(cvPick) ?? failure(cvPlace)
+  if f toast("That was not added", f, "error")
+
+// ---- What is said about a block: a thread in the canvas's conversation.
+action cvComment(id: string)
+  let c = cvCanvas
+  let ch = channels.find(x => x.id == (c?.channel ?? ""))
+  if c == none || ch == none
+    toast("Comments need a conversation", "This canvas belongs to none: say it in a channel, with a link to the block.")
+    return
+  let thread = canvasComment(id)?
+  go(`${hrefOf(ch)}/t/${thread}`)
+
+action cvLink(id: string)
+  let c = cvCanvas
+  if c == none return
+  copy(route.link(`/${wsSlug}/canvas/${c.id}/b/${id}`))
+  toast("Link to this block copied")
+
+watch failure(cvComment)
+  let f = failure(cvComment)
+  if f toast("No comment was begun", f, "error")
+
+// ---- As Markdown.
+main fn canvasMd(title: string, blocks: BlockCopy[], names: {id: string, name: string, url: string, picture: bool}[]): string
+  let out: string[] = title.trim() == "" ? [] : [`# ${title.trim()}`, ""]
+  let n = 0
+  let prev = ""
+  for b in blocks
+    let pad = "  ".repeat(b.indent)
+    if b.kind == "number"
+      n += 1
+    else if b.indent == 0 || !cvListy(b.kind)
+      n = 0
+    if out.length > 0 && !(cvListy(b.kind) && cvListy(prev)) && out[out.length - 1] != "" out.push("")
+    match b.kind
+      "h1" out.push(`# ${b.text}`)
+      "h2" out.push(`## ${b.text}`)
+      "h3" out.push(`### ${b.text}`)
+      "bullet" out.push(`${pad}- ${b.text}`)
+      "number" out.push(`${pad}${n}. ${b.text}`)
+      "todo" out.push(`${pad}- [${b.done ? "x" : " "}] ${b.text}`)
+      "quote" out.push(b.text.split("\n").map(l => `> ${l}`).join("\n"))
+      "code" out.push(`\`\`\`${b.lang == "text" ? "" : b.lang}\n${b.text}\n\`\`\``)
+      "divider" out.push("---")
+      "file"
+        let f = names.find(x => x.id == b.ref)
+        out.push(f ? `${f.picture ? "!" : ""}[${f.name}](${f.url})` : "_(a file that was removed)_")
+      else out.push(b.text)
+    prev = b.kind
+  return `${out.join("\n").trim()}\n`
+
+fn cvMarkdown(): string
+  let c = cvCanvas
+  if c == none return ""
+  let refs = cvBlocks.filter(b => b.kind == "file").map(b => b.ref)
+  let ups = refs.length == 0 ? [] : Upload.find({id: refs})?
+  return canvasMd(canvasName(c), cvBlocks.map(b => copyOf(b)), ups.map(u => ({id: u.id, name: u.name, url: route.link(urlOf(u)), picture: kindOfUpload(u) == "image"})))
+
+action cvExport
+  let c = cvCanvas
+  if c == none return
+  cvSave()
+  let md = cvMarkdown()?
+  fs.save(md, `${re.replace(canvasName(c).toLowerCase(), r"[^a-z0-9]+", "-")}.md`)?
+
+action cvCopyMd
+  cvSave()
+  let md = cvMarkdown()?
+  copy(md)
+  toast("Copied as Markdown", plural(md.trim().split("\n").length, "line", "lines"))
+
+// ---- Versions.
+state cvHistory = false
+state cvSeen = ""
+live cvVersions: CanvasVersion[] = CanvasVersion.find({canvas: cvHistory && cvId != "" ? cvId : "none"}, {order: "at desc", limit: 50}) else []
+derive cvVersion = cvVersions.find(v => v.id == cvSeen) ?? cvVersions.at(0)
+
+action cvKeepNow
+  cvSave()
+  canvasKeepNow(cvId)?
+  toast("A version is kept")
+
+action cvRestore(id: string)
+  cvFocus = ""
+  cvDirty = false
+  let n = canvasRestore(id)?
+  cvHistory = false
+  toast("Restored", `The canvas is as it was then (${plural(n, "block", "blocks")}). What it was a moment ago is kept as a version too.`)
+
+watch failure(cvKeepNow) ?? failure(cvRestore) ?? failure(cvExport) ?? failure(cvCopyMd)
+  let f = failure(cvKeepNow) ?? failure(cvRestore) ?? failure(cvExport) ?? failure(cvCopyMd)
+  if f toast("That did not work", f, "error")
+
+fn versionBlocks(v: CanvasVersion): BlockCopy[] = v.blocks
+
+// ================================================================ drawn
+
+fn cvSize(kind: string): number = kind == "h1" ? 26 : (kind == "h2" ? 21 : (kind == "h3" ? 17 : (kind == "code" ? 13 : 15)))
+fn cvWeight(kind: string): number = kind == "h1" || kind == "h2" || kind == "h3" ? 800 : 400
+
+// What stands before a block's words: a dot, its number, a box to tick, a quote's bar.
+component CvLead(kind: string, id: string, done: bool, n: number, live: bool)
+  if kind == "bullet"
+    text "•" width=18 flex-shrink=0 text-align=center color=dim line-height=1.55 font-size=15
+  else if kind == "number"
+    text `${n}.` min-width=18 flex-shrink=0 text-align=right color=dim line-height=1.55 font-size=15 font-variant-numeric=tabular-nums
+  else if kind == "todo"
+    view padding-top=3 flex-shrink=0
+      Checkbox value=done change={cvToggle(id, it)} disabled=(!live) aria-label=(done ? "Done: untick" : "Tick when done") class="cv-check"
+  else if kind == "quote"
+    view width=3 align-self=stretch flex-shrink=0 border-radius=2 background=line
+
+// A file put in a canvas: read by the reader's own rights.
+component CvFile(ref: string)
+  live got: Upload[] = Upload.find({id: ref}) else []
+  resource there: bool = Upload.has({id: ref}) else false
+  let u = got.at(0)
+  if u
+    FileOne u=u
+  else if pending(there)
+    Skeleton width="240px" height="120px"
+  else
+    row gap=8 align-items=center padding="8px 10px" border="1px dashed" border-color=line border-radius=10 color=dim font-size=13 class="cv-file-gone"
+      icon "file-x" size=15
+      text "A file that was removed, or one from a conversation you are not in."
+
+// A block as it reads (not being written in). Also how a version shows its blocks.
+component CvBody(kind: string, text: string, done: bool, lang: string, ref: string)
+  if kind == "divider"
+    view height=1 margin="10px 0" background=line width=100% role=separator class="cv-rule"
+  else if kind == "file"
+    CvFile ref=ref
+  else if kind == "code"
+    CodeBox code=text lang=(lang == "" ? "text" : lang) title=""
+  else if text == ""
+    text " " white-space=pre font-size=cvSize(kind) line-height=1.55
+  else
+    // (fmt.mote's marks, a line at a time: the block's kind, not its first letters, says what it is.)
+    view font-size=cvSize(kind) font-weight=cvWeight(kind) line-height=(kind == "h1" || kind == "h2" ? 1.3 : 1.55) color=(done ? "dim" : (kind == "quote" ? "dim" : "fg")) text-decoration=(done ? "line-through" : "none") min-width=0 white-space=pre-wrap overflow-wrap=anywhere class="cv-words" data-size=cvSize(kind)
+      for line, n in text.split("\n")
+        if n > 0
+          br
+        Spans spans=spansOf(line)
+
+component CvRow(b: CanvasBlock)
+  let on = cvFocus == b.id
+  let here = cvOthers.filter(s => s.block == b.id)
+  let said = cvThreads.find(m => m.id == b.thread)
+  row group position=relative gap=4 align-items=flex-start padding="1px 8px 1px 2px" border-radius=8 transition="background 300ms" class="cv-block" id=`cb-${b.id}` data-id=b.id data-kind=b.kind data-on=(on ? "yes" : "no") data-here=here.length dropped=cvDropped(b.id) takes="cblock" background=(cvLit == b.id ? "color-mix(in srgb, #f2a23d 26%, transparent)" : (here.length > 0 ? `color-mix(in srgb, ${who(here[0].user).tint} 9%, transparent)` : "transparent")) box-shadow=(here.length > 0 ? `inset 3px 0 0 ${who(here[0].user).tint}` : "none")
+    over top box-shadow="inset 0 2px 0 var(--accent)"
+    over bottom box-shadow="inset 0 -2px 0 var(--accent)"
+    // What can be done with the block: shown while the pointer or the caret is on it.
+    row gap=0 width=44 flex-shrink=0 padding-top=(b.kind == "h1" ? 8 : (b.kind == "h2" ? 4 : 1)) opacity=(on ? 1 : 0) class="cv-gutter"
+      in hover opacity=1
+      phone width=24
+      if cvMay
+        button type=button aria-label="Add a block below" press=cvBelow(b.id) display=flex align-items=center justify-content=center width=20 height=24 padding=0 border=none border-radius=6 background=transparent color=dim cursor=pointer class="cv-plus"
+          phone display=none
+          hover background=card
+          hover color=fg
+          icon "plus" size=14
+        button type=button aria-label="Move this block, or more to do with it" drag=b.id kind="cblock" display=flex align-items=center justify-content=center width=20 height=24 padding=0 border=none border-radius=6 background=transparent color=dim cursor=grab class="cv-grip"
+          hover background=card
+          hover color=fg
+          dragging opacity=0.4
+          icon "grip-vertical" size=14
+          Menu
+            MenuLabel "Turn into"
+            for i in slashItems().filter(x => x.key != "upload" && x.key != "existing" && x.key != "divider") key=i.key
+              MenuItem press=cvTurn(b.id, i.key) disabled=(!cvTexty(b.kind)) class="cv-turn" data-kind=i.key
+                text i.label flex=1
+                if b.kind == i.key
+                  icon "check" size=14 color=accent
+            MenuSeparator
+            MenuItem press=cvComment(b.id) class="cv-comment"
+              icon "message-square-text" size=14
+              text (b.thread == none ? "Comment" : "Comments")
+            MenuItem press=cvLink(b.id) class="cv-link"
+              icon "link" size=14
+              text "Copy link to block"
+            MenuItem press=cvCopyBlock(b.id) class="cv-dup"
+              icon "copy" size=14
+              text "Duplicate"
+            MenuItem press=cvNudge(b.id, -1) class="cv-up"
+              icon "chevron-up" size=14
+              text "Move up"
+            MenuItem press=cvNudge(b.id, 1) class="cv-down"
+              icon "chevron-down" size=14
+              text "Move down"
+            MenuSeparator
+            MenuItem danger=true press=cvRemove(b.id) class="cv-delete"
+              icon "trash-2" size=14
+              text "Delete block"
+    row gap=8 flex=1 min-width=0 align-items=flex-start padding-left=(b.indent * 22)
+      CvLead kind=b.kind id=b.id done=b.done n=cvNumber(cvBlocks, b.id) live=cvMay
+      if on && cvTexty(b.kind)
+        column flex=1 min-width=0 gap=4
+          if b.kind == "code"
+            row gap=8 align-items=center
+              NativeSelect value=(b.lang == "" ? "text" : b.lang) change={cvLang(b.id, it)} size="sm" aria-label="The code's language" class="cv-lang"
+                for l in codeLangs() key=l
+                  NativeSelectOption l value=l
+              text "⌘↵ leaves the code" font-size=11 color=dim
+          grid min-width=0 grid-template-columns="minmax(0, 1fr)" font-size=cvSize(b.kind) font-weight=cvWeight(b.kind) line-height=(b.kind == "h1" || b.kind == "h2" ? 1.3 : 1.55) font-family=(b.kind == "code" ? "ui-monospace, 'SF Mono', Menlo, monospace" : "inherit") padding=(b.kind == "code" ? "8px 12px" : "0") border-radius=(b.kind == "code" ? 10 : 0) background=(b.kind == "code" ? "var(--card)" : "transparent")
+            view aria-hidden="true" grid-area="1 / 1" visibility=hidden pointer-events=none white-space=pre-wrap overflow-wrap=anywhere min-height="1.55em"
+              text `${cvDraft} `
+            textarea ref=cvField value=cvDraft input=cvTyped key=cvKey keys=(b.kind == "code" ? "mod+enter tab escape" : (cvListy(b.kind) || cvMenu != "" ? "enter tab shift+tab escape" : "enter escape")) blur=cvSave rows=1 spellcheck=(b.kind == "code" ? "false" : "true") placeholder=(b.kind == "p" ? "Write, or type / for headings, lists, code…" : (b.kind == "code" ? "Code" : (cvListy(b.kind) ? "List item" : (b.kind == "quote" ? "A quote" : "Heading")))) aria-label="This block's words" grid-area="1 / 1" width=100% height=100% min-width=0 box-sizing=border-box margin=0 padding=0 border=none outline=none resize=none overflow=hidden background=transparent color=(b.kind == "quote" ? "dim" : "fg") font=inherit white-space=pre-wrap overflow-wrap=anywhere id="cv-field"
+          if cvClash != ""
+            text `${cvClash} is writing in this block too: the later save wins.` font-size=12 color=warn class="cv-clash"
+      else
+        view flex=1 min-width=0 press=cvEdit(b.id, -1) key={if it == "Enter" cvEdit(b.id, -1)} tabindex=(cvMay && cvTexty(b.kind) ? 0 : -1) border-radius=6 outline-offset=2 cursor=(cvMay && cvTexty(b.kind) ? "text" : "default") class="cv-read"
+          CvBody kind=b.kind text=b.text done=b.done lang=b.lang ref=b.ref
+    // Who else is in this block, and what has been said about it.
+    row gap=4 align-items=center flex-shrink=0 padding-top=3
+      for s in here key=s.id
+        view class="cv-seat" data-user=s.user
+          Face p=who(s.user) size=20 card=false
+          tip `${who(s.user).name} is here`
+      if b.thread != none
+        button type=button press=cvComment(b.id) aria-label="Comments on this block" display=flex align-items=center gap=4 height=22 padding="0 7px" border="1px solid" border-color=line border-radius=11 background=bg color=dim font-size=12 font-weight=600 cursor=pointer class="cv-said"
+          hover border-color=accent
+          hover color=accent
+          icon "message-square-text" size=12
+          text `${said?.replies ?? 0}`
+
+// The buttons a canvas has in its header.
+component CanvasTools(c: Canvas, wide: bool)
+  row gap=2 align-items=center flex-shrink=0 class="canvas-tools"
+    if cvOthers.length > 0
+      row align-items=center padding-right=6 class="cv-here" data-n=cvOthers.length
+        for s in cvOthers.slice(0, 4) key=s.id
+          view margin-left=-4 border-radius=8 box-shadow="0 0 0 2px var(--bg)"
+            Face p=who(s.user) size=24 card=false
+            tip `${who(s.user).name} is in this canvas`
+        if cvOthers.length > 4
+          text `+${cvOthers.length - 4}` font-size=12 color=dim padding-left=6
+    if !wide
+      button type=button aria-label="Open full width" press={go(`/${wsSlug}/canvas/${c.id}`)} display=flex border=none background=transparent color=dim cursor=pointer padding=6 border-radius=8 id="canvas-wide"
+        hover background=card
+        icon "maximize-2" size=16
+        tip "Open full width"
+    button type=button aria-label="Versions" press={cvSeen = ""; cvHistory = true} display=flex border=none background=transparent color=dim cursor=pointer padding=6 border-radius=8 id="canvas-history"
+      hover background=card
+      icon "history" size=16
+      tip "Versions: see and restore"
+    button type=button aria-label="More to do with this canvas" display=flex border=none background=transparent color=dim cursor=pointer padding=6 border-radius=8 id="canvas-more"
+      hover background=card
+      icon "ellipsis" size=16
+      Menu
+        MenuItem press=cvExport class="cv-export"
+          icon "download" size=14
+          text "Export as Markdown"
+        MenuItem press=cvCopyMd class="cv-copy-md"
+          icon "copy" size=14
+          text "Copy as Markdown"
+        MenuItem press={copy(route.link(`/${wsSlug}/canvas/${c.id}`)); toast("Link to this canvas copied")} class="cv-copy-link"
+          icon "link" size=14
+          text "Copy link to canvas"
+        if cvMay
+          MenuItem press=cvKeepNow class="cv-keep"
+            icon "save" size=14
+            text "Keep a version now"
+        if wide && c.scope == "workspace" && (c.by == meId || amAdmin)
+          MenuSeparator
+          MenuItem danger=true press={goneCanvas = c; askCanvasGone = true} class="cv-delete-canvas"
+            icon "trash-2" size=14
+            text "Delete canvas"
+
+// The document: its title, its blocks, and room to go on under them.
+component CanvasDoc(c: Canvas, wide: bool)
+  state title = ""
+  state titled = false
+  task
+    title = c.title
+  watch c.title
+    if !titled title = c.title
+  action saveTitle
+    titled = false
+    if title.trim() != c.title Canvas.set(c.id, {title: title.trim()})?
+  column flex=1 min-height=0 overflow-y=auto id="canvas-doc" data-canvas=c.id data-blocks=cvBlocks.length
+    column gap=2 width=100% max-width=(wide ? "820px" : "none") margin="0 auto" box-sizing=border-box padding=(wide ? "28px 24px 12px" : "16px 8px 8px")
+      phone padding="14px 4px 8px"
+      row gap=8 align-items=center padding-left=46 padding-bottom=6
+        phone padding-left=26
+        input value=title placeholder=(c.scope == "channel" && chan ? `${placeName(chan)}'s canvas` : "Untitled canvas") disabled=(!cvMay) focus={titled = true} blur=saveTitle submit=saveTitle aria-label="The canvas's title" flex=1 min-width=0 border=none outline=none background=transparent color=fg font=inherit font-size=(wide ? 32 : 24) font-weight=800 id="canvas-title"
+      if cvBlocks.length == 0
+        column gap=10 padding="8px 46px"
+          Skeleton width="80%" height="13px"
+          Skeleton width="60%" height="13px"
+          Skeleton width="70%" height="13px"
+      for b in cvBlocks key=b.id
+        CvRow b=b
+      if !cvMay
+        row gap=8 align-items=center margin="14px 46px 0" padding="10px 12px" border-radius=10 border="1px solid" border-color=line background=card color=dim font-size=13 id="canvas-readonly"
+          icon "lock" size=14
+          text (c.scope == "channel" ? "You can read this canvas. Join its conversation to write in it." : "You can read this canvas, not write in it.")
+    if cvMay
+      button type=button aria-label="Write at the end" press=cvAtEnd flex=1 min-height=120 width=100% border=none background=transparent cursor=text id="canvas-end"
+  // The list under the caret: blocks after "/", people after "@".
+  if cvMenu != "" && cvFocus != "" && (cvSlash.length > 0 || cvNames.length > 0)
+    column glass=14 position=fixed z-index=30 left=(Math.max(8, Math.min(cvMenuAt.x, screen.width - 300))) top=(cvMenuAt.y + cvMenuAt.height + 4) width=280 max-height=300 overflow-y=auto padding=4 border-radius=12 role=listbox aria-label=(cvMenu == "slash" ? "Blocks" : "People") id="cv-menu" data-kind=cvMenu
+      if cvMenu == "slash"
+        for i, n in cvSlash key=i.key
+          button type=button role=option aria-selected=(n == cvMenuSel ? "true" : "false") press=cvPick(i.key) display=flex align-items=center gap=10 padding="6px 8px" border=none border-radius=8 cursor=pointer text-align=left color=fg background=(n == cvMenuSel ? "color-mix(in srgb, var(--accent) 18%, transparent)" : "transparent") class="cv-slash" data-key=i.key
+            column gap=0 min-width=0
+              text i.label font-size=14 font-weight=600
+              text i.note font-size=12 color=dim
+      else
+        for o, n in cvNames key=o.key
+          button type=button role=option aria-selected=(n == cvMenuSel ? "true" : "false") press=cvName(o) display=flex align-items=center gap=10 padding="6px 8px" border=none border-radius=8 cursor=pointer text-align=left color=fg background=(n == cvMenuSel ? "color-mix(in srgb, var(--accent) 18%, transparent)" : "transparent") class="cv-name" data-key=o.key
+            if o.face != ""
+              Face p=who(o.face) size=22 card=false
+            else
+              text o.glyph width=22 text-align=center
+            text o.label font-size=14 font-weight=600 white-space=nowrap
+            text o.note font-size=12 color=dim overflow=hidden text-overflow=ellipsis white-space=nowrap
+
+component CanvasDialogs
+  let v = cvVersion
+  Dialog open=cvHistory title="Versions" description="This canvas as it was. A version is kept when it has changed, every couple of minutes, and before every restore." width=860
+    row gap=14 align-items=stretch min-height=320 id="cv-history"
+      phone flex-direction=column
+      column gap=4 width=250 flex-shrink=0 max-height="60vh" overflow-y=auto
+        phone width=100%
+        phone max-height=180
+        if cvVersions.length == 0
+          text (pending(cvVersions) ? "Looking…" : "No version has been kept yet. One is, a couple of minutes after the canvas changes; or keep one now.") font-size=13 color=dim padding=8 id="cv-no-versions"
+        for x, n in cvVersions key=x.id
+          button type=button press={cvSeen = x.id} aria-pressed=(v && v.id == x.id ? "true" : "false") display=flex flex-direction=column gap=2 align-items=flex-start padding="8px 10px" border="1px solid" border-radius=10 cursor=pointer text-align=left color=fg border-color=(v && v.id == x.id ? "accent" : "line") background=(v && v.id == x.id ? "color-mix(in srgb, var(--accent) 10%, transparent)" : "transparent") class="cv-version" data-note=x.note data-size=x.size
+            text `${dayLabel(x.at, tick)}, ${clockOf(x.at)}` font-size=13 font-weight=700
+            text `${who(x.by).name} · ${plural(x.size, "block", "blocks")}${x.note == "" ? "" : ` · ${x.note}`}${n == 0 ? " · newest" : ""}` font-size=12 color=dim
+      column gap=10 flex=1 min-width=0
+        if v
+          column gap=4 flex=1 min-height=0 max-height="52vh" overflow-y=auto padding=14 border="1px solid" border-color=line border-radius=12 background=bg id="cv-version-view"
+            text (v.title == "" ? "Untitled canvas" : v.title) font-size=22 font-weight=800 padding-bottom=4
+            for b in versionBlocks(v) key=b.id
+              row gap=8 align-items=flex-start padding-left=(b.indent * 22) class="cv-old" data-kind=b.kind
+                CvLead kind=b.kind id=b.id done=b.done n=cvNumber(versionBlocks(v), b.id) live=false
+                view flex=1 min-width=0
+                  CvBody kind=b.kind text=b.text done=b.done lang=b.lang ref=b.ref
+          row gap=8 align-items=center justify-content=flex-end flex-wrap=wrap
+            text "Restoring keeps today's canvas as a version first." font-size=12 color=dim flex=1 min-width=160
+            if cvMay
+              Button variant="outline" size="sm" press=cvKeepNow disabled=pending(cvKeepNow) id="cv-keep-now"
+                text "Keep a version now"
+              Button size="sm" press=cvRestore(v.id) disabled=pending(cvRestore) id="cv-restore"
+                icon "rotate-ccw" size=14
+                text "Restore this version"
+        else if cvMay
+          Button variant="outline" size="sm" press=cvKeepNow disabled=pending(cvKeepNow) align-self=flex-start id="cv-keep-first"
+            text "Keep a version now"
+  Dialog open=cvChooseOpen title="Put a file in the canvas" description="One that was sent in a conversation you can see. Each reader sees it only if they can see it there." width=520
+    column gap=10 id="cv-choose"
+      Input value=cvChooseQ placeholder="Find a file by name" id="cv-choose-q"
+      column max-height=300 overflow-y=auto border="1px solid" border-color=line border-radius=10 role=listbox aria-label="Files"
+        if cvChoices.rows.length == 0
+          text (pending(cvChoices) ? "Looking…" : "No file matches that.") color=dim padding=12 font-size=13
+        for u in cvChoices.rows key=u.id
+          button type=button role=option press=cvChosen(u) display=flex align-items=center gap=8 padding="7px 10px" border=none border-bottom="1px solid" border-color=line background=transparent cursor=pointer text-align=left font-size=13 color=fg class="cv-choice" data-name=u.name
+            hover background=card
+            view display=flex color=kindTint(kindOfUpload(u))
+              KindIcon kind=kindOfUpload(u) name=u.name size=15
+            text u.name flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap
+            text `${firstName(who(u.who).name)} · ${sizeWords(u.size)}` font-size=12 color=dim white-space=nowrap
+
+// ================================================================ the demo
+
+// The demo's bookmarks and canvases:
+//     seedCanvas(w.id, uid, t)?
+// is the one line seed.mote calls (after `seedFiles`, whose pictures it
+// uses).
+shape SeedBlock
+  kind: string
+  text: string
+  done: bool?
+  lang: string?
+  ref: string?
+  indent: number?
+
+fn seedBlocks(c: Canvas, by: string, rows: SeedBlock[]): number
+  // (The first block is the empty one every canvas begins with: it is written over.)
+  let first = CanvasBlock.one({canvas: c.id})?
+  let n = 0
+  for r in rows
+    n += 1
+    if n == 1 && first
+      CanvasBlock.set(first.id, {kind: r.kind, text: r.text, done: r.done ?? false, lang: r.lang ?? "", ref: r.ref ?? "", indent: r.indent ?? 0, rank: 1, editor: by})?
+    else
+      CanvasBlock.add({workspace: c.workspace, canvas: c.id, scope: c.scope, channel: c.channel, kind: r.kind, text: r.text, done: r.done ?? false, lang: r.lang ?? "", ref: r.ref ?? "", indent: r.indent ?? 0, rank: n, by, editor: by})?
+  return n
+
+fn seedCanvas(ws: string, uid: string, t: number): number
+  if (Audit.has({workspace: ws, action: "workspace.demo.canvas"})?) return 0
+  audit(ws, uid, "workspace.demo.canvas", ws, {})?
+  let launch = Channel.one({workspace: ws, name: "launch-spring"})?
+  let design = Channel.one({workspace: ws, name: "design"})?
+  let lucia = `${ws}:lucia`
+  let priya = `${ws}:priya`
+  if launch
+    let cards = Upload.one({workspace: ws, name: "colour-cards.png"})?
+    let prices = Upload.one({workspace: ws, channel: launch.id, name: "spring-price-list.pdf"})?
+    let code = Message.find({channel: launch.id, who: `${ws}:maren`}, {order: "at"})?.find(m => m.text.includes("SPRING-EARLY"))
+    Bookmark.add({workspace: ws, channel: launch.id, by: lucia, kind: "link", title: "Shop, on staging", url: "https://example.com/staging/shop", emoji: "🛒", rank: 1})?
+    if prices Bookmark.add({workspace: ws, channel: launch.id, by: `${ws}:theo`, kind: "file", ref: prices.id, title: "Price list (draft 2)", url: "", rank: 2})?
+    if code Bookmark.add({workspace: ws, channel: launch.id, by: `${ws}:maren`, kind: "message", ref: code.id, title: "Early orders: the code", url: "", emoji: "🏷️", rank: 3})?
+    let brand = Bookmark.add({workspace: ws, channel: launch.id, by: priya, kind: "folder", title: "Brand", url: "", rank: 4})?
+    Bookmark.add({workspace: ws, channel: launch.id, by: priya, kind: "link", title: "Catalogue, draft 3", url: "https://example.com/catalogue", rank: 1, folder: brand.id})?
+    Bookmark.add({workspace: ws, channel: launch.id, by: priya, kind: "link", title: "Photo finals", url: "https://example.com/photos/spring", rank: 2, folder: brand.id})?
+    let c = Canvas.add({workspace: ws, channel: launch.id, scope: "channel", title: "Spring launch: the plan", by: lucia})?
+    let plan: SeedBlock[] = [
+      {kind: "p", text: "Everything that has to be true on **14 April**. Tick things here, argue in the channel. @maren owns the dates; I own this page."},
+      {kind: "h2", text: "Before the 10th"},
+      {kind: "todo", text: "Hulls: 30 finished and cured (25 by Thursday, says @tobias)", done: false},
+      {kind: "todo", text: "Hero shots picked: the second one for the front page", done: true},
+      {kind: "todo", text: "Shop pages read by someone who has not seen them forty times", done: false},
+      {kind: "todo", text: "Size chart checked against the bench (the 4.9 is 20 kg)", done: true, indent: 1},
+      {kind: "todo", text: "Retail packs: colour cards printed and in the post", done: false},
+      {kind: "h2", text: "On the day"},
+      {kind: "number", text: "09:00 the shop pages go live (@yuki)"},
+      {kind: "number", text: "09:30 the mail to people who asked to be told (@imogen wrote it)"},
+      {kind: "number", text: "All day: @dante on support, with answers ready for delivery times, colours and _will it fit on my car_"},
+      {kind: "quote", text: "Yes for orders, no for delivery dates before the 14th."},
+      {kind: "p", text: "That is the rule for the two shops in the north. Their order forms take this code:"},
+      {kind: "code", text: "SPRING-EARLY", lang: "text"},
+      {kind: "divider", text: ""},
+      {kind: "h3", text: "The four colours"}
+    ]
+    if cards plan.push({kind: "file", text: "", ref: cards.id})
+    plan.push({kind: "bullet", text: "**Kelp**: the green everyone asks for"})
+    plan.push({kind: "bullet", text: "**Slate Tide** and **Heron**: the quiet ones"})
+    plan.push({kind: "bullet", text: "**Low Sun**: it photographs like its name. Keep it."})
+    plan.push({kind: "p", text: "Prices are in the list on the bar above; photos are in #design."})
+    seedBlocks(c, lucia, plan)?
+    canvasKeep(c, "")?
+  let notes = Canvas.add({workspace: ws, scope: "workspace", title: "How we name colours", emoji: "🎨", by: priya})?
+  seedBlocks(notes, priya, [
+    {kind: "p", text: "A colour's name is what a paddler says when they point at the boat. If they would not say it out loud, it is not the name."},
+    {kind: "h2", text: "Rules of thumb"},
+    {kind: "bullet", text: "Two words at most"},
+    {kind: "bullet", text: "Something you can see from a kayak: water, weather, birds, light"},
+    {kind: "bullet", text: "Never a number, never the paint supplier's code"},
+    {kind: "h2", text: "Names we have used"},
+    {kind: "todo", text: "Kelp", done: true},
+    {kind: "todo", text: "Slate Tide", done: true},
+    {kind: "todo", text: "Heron", done: true},
+    {kind: "todo", text: "Low Sun", done: true},
+    {kind: "todo", text: "Something for the autumn 5.5: ideas below", done: false},
+    {kind: "quote", text: "Keep it. It photographs like its name."},
+    {kind: "p", text: "Ideas for autumn: _First Frost_, _Rowan_, _Wet Slate_ (too close to Slate Tide?)."}
+  ])?
+  canvasKeep(notes, "")?
+  if design
+    let dc = Canvas.add({workspace: ws, channel: design.id, scope: "channel", title: "Catalogue, page by page", by: priya})?
+    seedBlocks(dc, priya, [
+      {kind: "p", text: "Draft 3. Pages 4 to 7 are new this week."},
+      {kind: "number", text: "Cover: the second hero shot"},
+      {kind: "number", text: "The idea of the boat, in sixty words"},
+      {kind: "number", text: "The three lengths, side by side"},
+      {kind: "number", text: "Colours, on cards"},
+      {kind: "todo", text: "Deck fittings close-up for the retail pack", done: false}
+    ])?
+  return 1
+

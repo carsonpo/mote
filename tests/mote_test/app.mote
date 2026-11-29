@@ -1,0 +1,367 @@
+app "Mill"
+
+// A small shop's back end, written to be tested by `mote test`: rules, hooks,
+// a server fn, jobs, a schedule, and requests to another service.
+
+model Person
+  id: id = me
+  name: string
+  muted: bool = false
+  joined: time = now
+  read anyone
+  add if me != none
+  change name if id == me
+
+model Channel
+  name: string unique
+  owner: id = me
+  read if me != none
+  add if me != none
+
+model Message
+  channel: Channel cascade
+  text: string
+  by: id = me
+  at: time = now
+  check text.length > 0 else "say something"
+  // (From the page a message waits for the back end's word; a channel, below, shows at once.)
+  confirmed
+  read if me != none
+  add if me != none
+  remove if by == me
+
+model Digest
+  day: string key
+  messages: int
+
+// What no page may read: the back end's own tally.
+model Sent
+  to: string
+  what: string
+  at: time = now
+
+server before Message.add(m)
+  let who = Person.get(m.by)?
+  if who?.muted == true fail("you are muted here")?
+
+job fn welcome(user: id) retries=2
+  let p = Person.get(user)?
+  let answer = net.send("POST", "https://mail.example/send", {body: {to: user, text: `Welcome, ${p?.name ?? "you"}`}})?
+  if answer.status != 200 fail(`the mail service said ${answer.status}`)?
+  Sent.add({to: user, what: "welcome"})?
+
+job fn tidy(channel: id) unique
+  Message.del({channel, at: before(now() - 86400000)})?
+
+job fn whoami() as me
+  let u = auth.me()?
+  Sent.add({to: u?.id ?? "nobody", what: "whoami"})?
+
+server after Person.add(p)
+  welcome(p.id)
+
+server fn join(name: string): Person requires signedIn
+  return Person.add({name})?
+
+server fn mute(who: id): number
+  Person.set(who, {muted: true})?
+  return 1
+
+server fn post(channel: id, text: string): Message requires signedIn
+  let m = Message.add({channel, text})?
+  emit("posted", {channel, text})
+  tidy(channel)
+  return m
+
+server fn remindLater(channel: id, ms: number): string requires signedIn
+  return tidy.in(ms, channel)
+
+server fn cancel(job: string): bool requires signedIn
+  return jobs.cancel(job)?
+
+server fn asMe(): string requires signedIn
+  return whoami()
+
+server fn both(name: string): number requires signedIn
+  atomic
+    Person.add({name})?
+    fail("no, after all")?
+  return 1
+
+server fn tell(who: id, words: string): number
+  notify.send(who, {title: "Mill", body: words, url: "/"})?
+  return 1
+
+server fn version(): string
+  let out = proc.run(["git", "describe"])?
+  return out.out.trim()
+
+// Each night at three, yesterday's messages are counted.
+server at "03:00"
+  let day = time.stamp(now() - 3600000, "UTC").slice(0, 10)
+  let from = time.startOf(now() - 3600000, "day", {zone: "UTC"})
+  Digest.add({day, messages: Message.count({at: between(from, from + 86400000)})?})?
+
+server every 3600000
+  Sent.add({to: "everyone", what: "tick"})?
+
+server on jobFailed(j)
+  Sent.add({to: `${j.args[0]}`, what: `gave up on ${j.name} after ${j.tries}: ${j.words}`})?
+
+test "a person who joins is sent a welcome, once the job runs"
+  given net "https://mail.example/*" answers {status: 200, json: {ok: true}}
+  as "ada@example.com"
+  let ada = join("Ada")?
+  expect queued(welcome).length == 1
+  expect queued(welcome)[0].args[0] == ada.id
+  expect sent(net).length == 0
+  run jobs
+  expect sent(net).length == 1
+  expect sent(net)[0].url.startsWith("https://mail.")
+  expect sent(net)[0].body.text == "Welcome, Ada"
+  expect queued(welcome).length == 0
+  trusted
+    expect Sent.count({what: "welcome"}) == 1
+
+test "a muted person cannot post"
+  given net "https://mail.example/*" answers {status: 200}
+  as "ada@example.com"
+  let ada = join("Ada")?
+  let c = Channel.add({name: "general"})?
+  expect post(c.id, "hello").text == "hello"
+  mute(ada.id)?
+  expect post(c.id, "again") fails "you are muted here"
+  expect Message.add({channel: c.id, text: "and again"}) fails "you are muted here"
+  expect Message.count({channel: c.id}) == 1
+
+test "nobody signed in reads nothing, and cannot join"
+  as none
+  expect Channel.find({}).length == 0
+  expect join("Nobody") fails kind "signin"
+  expect join("Nobody") fails "sign in first"
+  expect Sent.find({}) fails "no such call"
+  expect Channel.add({name: "x"}) fails "sign in first"
+
+test "a rule is the page's: the back end's own code is past it"
+  as "ada@example.com"
+  expect Sent.add({to: "x", what: "y"}) fails kind "invalid"
+  trusted
+    Sent.add({to: "x", what: "y"})?
+    expect Sent.count({}) == 1
+
+test "a welcome the mail service refuses is tried again, then given up on"
+  given net "https://mail.example/*" answers {status: 503}
+  clock "2026-03-01T09:00"
+  as "bob@example.com"
+  let bob = join("Bob")?
+  run jobs
+  expect queued(welcome).length == 1
+  expect queued(welcome)[0].tries == 1
+  expect queued(welcome)[0].words == "the mail service said 503"
+  run jobs
+  expect sent(net).length == 1
+  clock +1 second
+  run jobs
+  expect sent(net).length == 2
+  clock +4 seconds
+  run jobs
+  expect sent(net).length == 3
+  trusted
+    expect jobs.list({state: "failed"}).length == 1
+    expect Sent.one({to: bob.id})?.what == "gave up on welcome after 3: the mail service said 503"
+
+test "what is queued in a block that fails is not queued"
+  given net "https://mail.example/*" answers {status: 200}
+  as "cy@example.com"
+  expect both("Cy") fails "no, after all"
+  expect queued(welcome).length == 0
+  expect Person.count({}) == 0
+
+test "a unique job is queued once while it waits, and can be cancelled"
+  given net "https://mail.example/*" answers {status: 200}
+  as "dee@example.com"
+  join("Dee")?
+  let c = Channel.add({name: "general"})?
+  post(c.id, "one")?
+  post(c.id, "two")?
+  expect queued(tidy).length == 1
+  expect sent(emit).length == 2
+  expect sent(emit)[1].value.text == "two"
+  run jobs
+  expect queued(tidy).length == 0
+  let later = remindLater(c.id, 60000)?
+  run jobs
+  expect queued(tidy).length == 1
+  expect cancel(later) == true
+  expect cancel(later) == false
+  expect queued(tidy).length == 0
+
+test "the clock is the test's: defaults, schedules, old messages"
+  given net "https://mail.example/*" answers {status: 200}
+  clock "2026-03-01T23:42"
+  as "eve@example.com"
+  let eve = join("Eve")?
+  expect time.stamp(eve.joined, "UTC") == "2026-03-01T23:42"
+  let c = Channel.add({name: "general"})?
+  post(c.id, "late")?
+  clock +30 minutes
+  expect time.stamp(now(), "UTC") == "2026-03-02T00:12"
+  post(c.id, "after midnight")?
+  trusted
+    expect Sent.count({what: "tick"}) == 0
+    expect Digest.count({}) == 0
+  clock +3 hours
+  trusted
+    expect Sent.count({what: "tick"}) == 3
+    expect Digest.get("2026-03-02")?.messages == 1
+    expect Digest.get("2026-03-01") == none
+  clock +2 days
+  run jobs
+  expect Message.count({channel: c.id}) == 0
+  trusted
+    expect Digest.count({}) == 3
+
+test "a session runs out with the clock"
+  given net "https://mail.example/*" answers {status: 200}
+  clock "2026-03-01T09:00"
+  as "fay@example.com"
+  join("Fay")?
+  clock +29 days
+  expect Channel.add({name: "still"}).name == "still"
+  clock +2 days
+  expect Channel.add({name: "gone"}) fails "sign in first"
+
+test "a job declared `as me` runs as who queued it"
+  given net "https://mail.example/*" answers {status: 200}
+  as "gus@example.com"
+  let gus = join("Gus")?
+  asMe()?
+  run jobs
+  trusted
+    expect Sent.one({what: "whoami"})?.to == gus.id
+
+test "a notification and a program are stood in for"
+  given proc "git *" answers {code: 0, out: "v1.2\n"}
+  as "hal@example.com"
+  expect version() == "v1.2"
+  expect sent(proc)[0].cmd[1] == "describe"
+  tell("someone", "the oak is in")?
+  expect sent(notify).length == 1
+  expect sent(notify)[0].body == "the oak is in"
+
+// Many writes, each of which tells the pages that keep a list by its rows (there is one below)
+// and wakes the jobs' worker: with the clock held still none of it waits, and the test ends.
+test "four hundred messages with the clock held still, then two days on"
+  given net "https://mail.example/*" answers {status: 200}
+  clock "2026-03-01T09:00"
+  as "ivy@example.com"
+  join("Ivy")?
+  let c = Channel.add({name: "busy"})?
+  let i = 0
+  while i < 400
+    post(c.id, `line ${i}`)?
+    i += 1
+  expect Message.count({channel: c.id}) == 400
+  expect queued(tidy).length == 1
+  clock +2 days
+  post(c.id, "after")?
+  run jobs
+  expect Message.count({channel: c.id}) == 1
+
+// A test has no page: what it writes goes to the back end and is answered, as a `confirmed`
+// write is, whichever the model says a page does. A refusal is there in the same line.
+test "a write that is refused is refused there and then, whether or not a page would show it at once"
+  given net "https://mail.example/*" answers {status: 200}
+  as "jo@example.com"
+  join("Jo")?
+  let c = Channel.add({name: "quiet"})?
+  expect Message.add({channel: c.id, text: ""}) fails "say something"
+  expect Message.count({channel: c.id}) == 0
+  expect Channel.add({name: "quiet"}) fails kind "said"
+  expect Channel.count({name: "quiet"}) == 1
+  expect Message.add({channel: c.id, text: "kept"}).text == "kept"
+
+// What stands at a call's door is asked of a test's calls too: a rule, a limit (whose
+// bucket fills by the test's clock), and whom the caller is acting as.
+rule keeper = exists(Channel, {owner: me, name: "keepers"})
+
+server fn sweep(channel: id): number requires keeper
+  return Message.del({channel})?
+
+server fn knock(): number requires anyone limit 3 per minute
+  return 1
+
+server fn charge(): number requires keeper
+  let sent = net.send("POST", "https://pay.example/charge", {headers: {authorization: `Bearer ${secret("PAY_KEY")}`}})?
+  return sent.status
+
+server fn lookAs(email: string): string requires keeper
+  let them = auth.find(email)?
+  if them == none return fail("no such account")?
+  return (auth.as(them.id)?).email
+
+server fn whoIsHere(): string requires signedIn
+  let me = auth.me()?
+  let real = auth.actor()?
+  return `${me?.email ?? "nobody"}, really ${real?.email ?? "themselves"}`
+
+test "a rule at the door: refused, admitted, and signed out"
+  given net "https://mail.example/*" answers {status: 200}
+  given net "https://pay.example/*" answers {status: 200}
+  as "kit@example.com"
+  join("Kit")?
+  let c = Channel.add({name: "general"})?
+  post(c.id, "to be swept")?
+  expect sweep(c.id) fails kind "refused"
+  expect sweep(c.id) fails "you may not do that"
+  Channel.add({name: "keepers"})?
+  expect sweep(c.id) == 1
+  // (A secret that is not set where the test runs is a word of the test's own.)
+  expect charge() == 200
+  expect sent(net)[0].headers.authorization == "Bearer test secret PAY_KEY"
+  as none
+  expect sweep(c.id) fails kind "signin"
+
+test "a limit fills again by the clock"
+  clock "2026-03-01T09:00"
+  as none
+  expect knock() == 1
+  expect knock() == 1
+  expect knock() == 1
+  expect knock() fails kind "limited"
+  clock +20 seconds
+  expect knock() == 1
+  expect knock() fails kind "limited"
+
+test "acting as someone, to look: their rows, and nothing changed"
+  given net "https://mail.example/*" answers {status: 200}
+  as "lee@example.com"
+  join("Lee")?
+  Channel.add({name: "lee's"})?
+  as "kit@example.com"
+  join("Kit")?
+  Channel.add({name: "keepers"})?
+  expect lookAs("lee@example.com") == "lee@example.com"
+  expect whoIsHere() == "lee@example.com, really kit@example.com"
+  expect Channel.add({name: "not while looking"}) fails kind "refused"
+  expect remindLater(Channel.one({name: "lee's"})?.id ?? "", 1000) fails kind "refused"
+  expect auth.asEnd() == none
+  expect whoIsHere() == "kit@example.com, really themselves"
+  expect Channel.count({name: "not while looking"}) == 0
+
+// A list the page keeps by its rows.
+live latest: Message[] = Message.find({}, {order: "at", last: 20}) else []
+
+// What the page writes itself: a channel shows at once, a message (`confirmed`) when it is kept.
+action open
+  Channel.add({name: "new"})?
+action say
+  let c = Channel.one({})?
+  if c != none Message.add({channel: c.id, text: "hello"})?
+
+column
+  text "Mill"
+  button "Open a channel" press=open
+  button "Say hello" press=say
+  for m in latest
+    text m.text

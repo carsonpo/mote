@@ -1,0 +1,75 @@
+// SCRAM (RFC 5802; with SHA-256, RFC 7677): how Postgres asks for a password without the
+// password crossing the wire, and proves to the client that it knew it too. Nothing here
+// knows Postgres: the client's two messages, from the server's first, and the check of the
+// server's last. tests.mote holds the RFCs' own exchanges, byte for byte.
+//
+//   client-first   n,,n=<user>,r=<client nonce>
+//   server-first   r=<client nonce + server's>,s=<salt, base64>,i=<iterations>
+//   client-final   c=biws,r=<nonce>,p=<proof, base64>
+//   server-final   v=<server signature, base64>
+//
+//   SaltedPassword  = PBKDF2(HMAC, password, salt, i)
+//   ClientKey       = HMAC(SaltedPassword, "Client Key")    StoredKey = H(ClientKey)
+//   AuthMessage     = client-first-bare + "," + server-first + "," + client-final-without-proof
+//   proof           = ClientKey XOR HMAC(StoredKey, AuthMessage)
+//   ServerSignature = HMAC(HMAC(SaltedPassword, "Server Key"), AuthMessage)
+
+// What the client sends second, and what it expects the server to say last.
+shape PgScram
+  final: string
+  serverSignature: string
+
+// The bare part of the client's first message (what goes in AuthMessage). Postgres takes the
+// user from the startup message and sends `n=` with nothing.
+fn pgScramFirst(user: string, nonce: string): string = `n=${pgScramName(user)},r=${nonce}`
+
+// A name as SCRAM writes it: `=` and `,` stand for themselves nowhere.
+fn pgScramName(user: string): string = user.replaceAll("=", "=3D").replaceAll(",", "=2C")
+
+// The server's first message, by its letters; it fails on one that is not SCRAM's.
+fn pgScramRead(message: string): json
+  let out: json = {r: "", s: "", i: ""}
+  let parts = message.split(",")
+  let nonce = parts.find(p => p.startsWith("r="))
+  let salt = parts.find(p => p.startsWith("s="))
+  let rounds = parts.find(p => p.startsWith("i="))
+  if parts.some(p => p.startsWith("m=")) fail("SCRAM: the server asks for an extension this client does not have (m=)", {kind: "auth"})?
+  if nonce == none || salt == none || rounds == none fail("SCRAM: the server's first message is not SCRAM's (it lacks r=, s= or i=)", {kind: "auth"})?
+  return {r: nonce.slice(2), s: salt.slice(2), i: rounds.slice(2)}
+
+// XOR of two runs of bytes of one length.
+fn pgScramXor(a: bytes, b: bytes): bytes
+  let out = bytes.new(a.length)
+  let i = 0
+  while i < a.length
+    out[i] = a[i] ^ b[i]
+    i += 1
+  return out
+
+// The client's final message, from the server's first. `kind` is "sha256" (SCRAM-SHA-256,
+// what Postgres asks for) or "sha1" (RFC 5802's own examples).
+fn pgScramFinal(user: string, password: string, nonce: string, serverFirst: string, kind: string): PgScram
+  let s = pgScramRead(serverFirst)?
+  if !`${s.r}`.startsWith(nonce) || `${s.r}`.length <= nonce.length fail("SCRAM: the server's nonce does not begin with the client's", {kind: "auth"})?
+  let rounds = Number(s.i)
+  if !Number.isSafeInteger(rounds) || rounds < 1 fail(`SCRAM: ${s.i} is not a number of iterations`, {kind: "auth"})?
+  let salt = bytes.base64(`${s.s}`) else fail("SCRAM: the server's salt is not base64", {kind: "auth"})?
+  let size = kind == "sha1" ? 20 : 32
+  // (RFC 4013's SASLprep, as far as Postgres needs it: a password in NFKC.)
+  let salted = crypto.pbkdf2(password.normalize("NFKC"), salt, {iterations: rounds, length: size, kind})?
+  let clientKey = crypto.hmac(salted, "Client Key", kind)?
+  let storedKey = bytes.hex(crypto.hash(clientKey, kind)?)?
+  let withoutProof = `c=biws,r=${s.r}`
+  let auth = `${pgScramFirst(user, nonce)},${serverFirst},${withoutProof}`
+  let signature = crypto.hmac(storedKey, auth, kind)?
+  let proof = pgScramXor(clientKey, signature).base64()
+  let serverKey = crypto.hmac(salted, "Server Key", kind)?
+  let serverSignature = crypto.hmac(serverKey, auth, kind)?.base64()
+  return {final: `${withoutProof},p=${proof}`, serverSignature}
+
+// Whether the server's last message proves it knew the password; it fails if not.
+fn pgScramCheck(scram: PgScram, serverFinal: string): bool
+  if serverFinal.startsWith("e=") fail(`SCRAM: the server refused: ${serverFinal.slice(2)}`, {kind: "auth"})?
+  let said = serverFinal.split(",").find(p => p.startsWith("v="))
+  if said == none || !crypto.equal(said.slice(2), scram.serverSignature) fail("SCRAM: the server's signature is not the one the password makes: this is not the server that holds the password", {kind: "auth"})?
+  return true

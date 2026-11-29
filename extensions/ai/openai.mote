@@ -1,0 +1,306 @@
+// OpenAI, for ai.mote: Chat Completions (OpenAI's, and any service that speaks it: provider
+// "openai") and the Responses API (provider "responses"), each plain and streamed; and
+// OpenAI's own calls beside them. Taken with ai.mote.
+//
+//   aiImage(prompt, size)              pictures made (gpt-image-1): their bytes, PNG
+//   aiImageEdit(image, prompt, mask)   a picture changed where `mask` is clear
+//   aiTranscribe(audio, name, type)    speech to text
+//   aiSpeak(text, voice)               text to speech: MP3 bytes
+//   aiModerate(text)                   whether a text is flagged, and for what
+//   aiFileUpload(provider, …)          a file kept at OpenAI, Anthropic or Google (its id or
+//                                      address, for AiPart `file:`)
+//   aiOpenAiBatch(items, endpoint)     a batch of asks (half the price, within a day)
+//   aiOpenAiBatchGet(id), aiOpenAiBatchResults(batch)
+//
+// The models of these when unsaid are in each fn's settings (AI_IMAGE_MODEL, AI_SPEECH_MODEL,
+// AI_TRANSCRIBE_MODEL), defaults as of what this was written knowing: check them against
+// OpenAI's list. The Realtime API (speech both ways over a WebSocket) is not here: the back
+// end has no WebSocket client yet.
+
+// ---- Chat Completions
+
+fn aiOpenAiPart(p: AiPart): json
+  if p.kind == "image" return {type: "image_url", image_url: {url: aiDataUrl(p)}}
+  if p.kind == "document" return p.file != none ? {type: "file", file: {file_id: p.file}} : {type: "file", file: {filename: p.name ?? "document.pdf", file_data: aiDataUrl(p)}}
+  return {type: "text", text: p.text ?? ""}
+
+fn aiOpenAiMessages(ask: AiAsk): json[]
+  let out: json[] = (ask.system ?? "") == "" ? [] : [{role: "system", content: ask.system}]
+  for m in ask.messages
+    if m.role == "tool"
+      out.push({role: "tool", tool_call_id: m.callId ?? "", content: m.text})
+    else if m.role == "assistant"
+      let calls = (m.calls ?? []).map(c => ({id: c.id, type: "function", function: {name: c.name, arguments: JSON.stringify(c.input)}}))
+      out.push({role: "assistant", content: m.text == "" ? none : m.text, tool_calls: calls.length > 0 ? calls : none})
+    else if (m.parts ?? []).length > 0
+      out.push({role: "user", content: [...(m.text == "" ? [] : [{type: "text", text: m.text}]), ...(m.parts ?? []).map(aiOpenAiPart)]})
+    else
+      out.push({role: "user", content: m.text})
+  return out
+
+fn aiOpenAiTool(t: AiTool): json
+  let strict = t.strict == true && !aiLoose(t.schema)
+  return {type: "function", function: {name: t.name, description: t.description, parameters: strict ? aiStrict(t.schema) : t.schema, strict: strict ? true : none}}
+
+fn aiOpenAiChoice(choice: string): json
+  if choice == "" return none
+  if choice == "auto" || choice == "none" || choice == "required" return choice
+  return {type: "function", function: {name: choice}}
+
+fn aiOpenAiFormat(ask: AiAsk): json
+  if ask.schema == none return none
+  let strict = !aiLoose(ask.schema)
+  return {type: "json_schema", json_schema: {name: ask.schemaName ?? "answer", schema: strict ? aiStrict(ask.schema) : ask.schema, strict}}
+
+fn aiOpenAiBody(ask: AiAsk, stream: bool): json
+  let tools = ask.tools?.map(aiOpenAiTool)
+  return aiClean({model: ask.model ?? aiModel()?, messages: aiOpenAiMessages(ask), tools, tool_choice: aiOpenAiChoice(ask.toolChoice ?? ""), response_format: aiOpenAiFormat(ask), reasoning_effort: ask.effort, temperature: ask.temperature, stop: ask.stop, max_completion_tokens: ask.maxTokens, stream: stream ? true : none, stream_options: stream ? {include_usage: true} : none})
+
+fn aiOpenAiUsage(u: json): AiUsage = {input: aiNum(u?.prompt_tokens), output: aiNum(u?.completion_tokens), cacheRead: aiNum(u?.prompt_tokens_details?.cached_tokens), cacheWrite: 0}
+
+fn aiOpenAiReply(j: json): AiReply
+  let choice = (j.choices ?? [])[0]
+  let msg = choice?.message ?? {}
+  let raw: json[] = msg.tool_calls ?? []
+  let calls: AiCall[] = raw.map(c => ({id: aiText(c.id), name: aiText(c.function?.name), input: aiArgs(aiText(c.function?.arguments))}))
+  let text = aiText(msg.content)
+  let stop = msg.refusal != none ? "refusal" : aiStop(aiText(choice?.finish_reason))
+  return {text: stop == "refusal" && text == "" ? aiText(msg.refusal) : text, calls, stop, model: aiText(j.model), usage: aiOpenAiUsage(j.usage), message: {role: "assistant", text, calls}}
+
+fn aiOpenAiStream(s: stream, tell: (piece: string) => bool): AiReply
+  let text = ""
+  let stop = "other"
+  let model = ""
+  let usage: AiUsage = {input: 0, output: 0}
+  let calls: json[] = []
+  let args: string[] = []
+  while true
+    let e = s.event()?
+    if e == none break
+    if e.data == "[DONE]" break
+    let d = (JSON.parse(e.data) else err => none)
+    if d == none continue
+    model = aiText(d.model) == "" ? model : aiText(d.model)
+    if d.usage != none
+      usage = aiOpenAiUsage(d.usage)
+    let choice = (d.choices ?? [])[0]
+    if choice == none continue
+    let piece = aiText(choice.delta?.content)
+    if piece != ""
+      text += piece
+      if !tell(piece)
+        s.stop()
+        break
+    for c in choice.delta?.tool_calls ?? []
+      let i = Number(c.index ?? 0)
+      while calls.length <= i
+        calls.push({id: "", name: ""})
+        args.push("")
+      if aiText(c.id) != ""
+        calls[i].id = aiText(c.id)
+      if aiText(c.function?.name) != ""
+        calls[i].name = aiText(c.function?.name)
+      args[i] += aiText(c.function?.arguments)
+    if aiText(choice.finish_reason) != ""
+      stop = aiStop(aiText(choice.finish_reason))
+  s.stop()
+  let made: AiCall[] = calls.map((b, i) => ({id: aiText(b.id), name: aiText(b.name), input: aiArgs(args[i])}))
+  return {text, calls: made, stop, model, usage, message: {role: "assistant", text, calls: made}}
+
+// ---- The Responses API
+
+fn aiResponsesPart(p: AiPart): json
+  if p.kind == "image" return p.file != none ? {type: "input_image", file_id: p.file} : {type: "input_image", image_url: aiDataUrl(p)}
+  if p.kind == "document" return p.file != none ? {type: "input_file", file_id: p.file} : p.url != none && p.data == none ? {type: "input_file", file_url: p.url} : {type: "input_file", filename: p.name ?? "document.pdf", file_data: aiDataUrl(p)}
+  return {type: "input_text", text: p.text ?? ""}
+
+fn aiResponsesInput(ms: AiMessage[]): json[]
+  let out: json[] = []
+  for m in ms
+    if m.role == "tool"
+      out.push({type: "function_call_output", call_id: m.callId ?? "", output: m.text})
+    else if m.role == "assistant"
+      if (m.raw ?? "") != ""
+        let items: json[] = JSON.parse(m.raw ?? "[]")
+        for it in items
+          out.push(it)
+      else
+        if m.text != ""
+          out.push({role: "assistant", content: [{type: "output_text", text: m.text}]})
+        for c in m.calls ?? []
+          out.push({type: "function_call", call_id: c.id, name: c.name, arguments: JSON.stringify(c.input)})
+    else
+      out.push({role: "user", content: [...(m.text == "" ? [] : [{type: "input_text", text: m.text}]), ...(m.parts ?? []).map(aiResponsesPart)]})
+  return out
+
+fn aiResponsesBody(ask: AiAsk, stream: bool): json
+  let tools = ask.tools?.map(t => ({type: "function", name: t.name, description: t.description, parameters: t.strict == true && !aiLoose(t.schema) ? aiStrict(t.schema) : t.schema, strict: t.strict == true && !aiLoose(t.schema)}))
+  let choice = ask.toolChoice == none ? none : ask.toolChoice == "auto" || ask.toolChoice == "none" || ask.toolChoice == "required" ? ask.toolChoice : {type: "function", name: ask.toolChoice}
+  let strict = ask.schema != none && !aiLoose(ask.schema)
+  let format = ask.schema == none ? none : {format: {type: "json_schema", name: ask.schemaName ?? "answer", schema: strict ? aiStrict(ask.schema) : ask.schema, strict}}
+  let reasoning = ask.effort == none && ask.thinking == none ? none : {effort: ask.effort, summary: ask.thinking == "summarized" ? "auto" : none}
+  return aiClean({model: ask.model ?? aiModel()?, instructions: ask.system, input: aiResponsesInput(ask.messages), tools, tool_choice: choice, text: format, reasoning, temperature: ask.temperature, max_output_tokens: ask.maxTokens, stream: stream ? true : none})
+
+fn aiResponsesReply(j: json): AiReply
+  let items: json[] = j.output ?? []
+  let text = ""
+  let thinking = ""
+  let refusal = ""
+  for it in items
+    if it.type == "message"
+      for c in it.content ?? []
+        if c.type == "output_text"
+          text += aiText(c.text)
+        if c.type == "refusal"
+          refusal += aiText(c.refusal)
+    if it.type == "reasoning"
+      for s in it.summary ?? []
+        thinking += aiText(s.text)
+  let calls: AiCall[] = items.filter(it => it.type == "function_call").map(it => ({id: aiText(it.call_id), name: aiText(it.name), input: aiArgs(aiText(it.arguments))}))
+  let status = aiText(j.status)
+  let stop = refusal != "" ? "refusal" : calls.length > 0 ? "tool" : status == "incomplete" ? aiStop(aiText(j.incomplete_details?.reason)) : aiStop(status)
+  let u = j.usage ?? {}
+  return {text: refusal != "" && text == "" ? refusal : text, calls, stop, model: aiText(j.model), usage: {input: aiNum(u.input_tokens), output: aiNum(u.output_tokens), cacheRead: aiNum(u.input_tokens_details?.cached_tokens), cacheWrite: 0}, message: {role: "assistant", text, calls, raw: JSON.stringify(items)}, thinking: thinking == "" ? none : thinking}
+
+// The Responses stream: each piece of text as it is written; the whole response, with its
+// calls and usage, in its last event (`response.completed`, or `.incomplete`).
+fn aiResponsesStream(s: stream, tell: (piece: string) => bool): AiReply
+  let whole: json = none
+  let text = ""
+  while true
+    let e = s.event()?
+    if e == none break
+    let d = (JSON.parse(e.data) else err => none)
+    if d == none continue
+    let type = aiText(d.type)
+    if type == "response.output_text.delta"
+      let piece = aiText(d.delta)
+      text += piece
+      if !tell(piece)
+        s.stop()
+        break
+    if type == "response.completed" || type == "response.incomplete" || type == "response.failed"
+      whole = d.response
+    if type == "error"
+      fail(`The model's service broke off: ${aiText(d.message)}`, {kind: "ai"})?
+  s.stop()
+  if whole == none fail("The model's service broke off before its answer was whole.", {kind: "ai"})?
+  if aiText(whole.status) == "failed" fail(`The model's service failed: ${aiText(whole.error?.message)}`, {kind: "ai"})?
+  return aiResponsesReply(whole)
+
+// ---- Pictures, speech, moderation
+
+fn aiOpenAiCall(path: string, body: json, timeout: number): json
+  let a = aiSend("POST", `${aiBase("openai")}${path}`, {authorization: `Bearer ${aiKey("openai")}`}, body, timeout)?
+  if !a.ok aiRefused(a)?
+  return a.json
+
+fn aiImageModel(): string = aiOr(env("AI_IMAGE_MODEL"), "gpt-image-1")
+
+// Pictures made from words: each as PNG bytes. `size`: "1024x1024", "1536x1024", "1024x1536"
+// or "auto".
+fn aiImage(prompt: string, size: string, n: number): bytes[]
+  let j = aiOpenAiCall("/images/generations", {model: aiImageModel(), prompt, size: aiOr(size, "1024x1024"), n: n > 0 ? n : 1}, 300000)?
+  let rows: json[] = j.data ?? []
+  return rows.map(r => bytes.base64(aiText(r.b64_json)) else bytes(""))
+
+// A picture changed as the words say, where `mask` (a PNG of the same size, clear where it may
+// change) allows; `mask` none: anywhere.
+fn aiImageEdit(image: bytes, prompt: string, mask: bytes?): bytes
+  let parts = {model: aiImageModel(), prompt, image: {data: image, name: "image.png", type: "image/png"}, mask: mask == none ? none : {data: mask, name: "mask.png", type: "image/png"}}
+  let a = net.send("POST", `${aiBase("openai")}/images/edits`, {auth: {bearer: aiKey("openai")}, multipart: aiClean(parts), timeout: 300000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  if !a.ok aiRefused(a)?
+  let rows: json[] = a.json?.data ?? []
+  return bytes.base64(aiText(rows[0]?.b64_json)) else bytes("")
+
+// Speech to text: `audio` the recording's bytes, `name` with its ending (OpenAI goes by it:
+// "talk.webm", "a.mp3"), `type` its media type.
+fn aiTranscribe(audio: bytes, name: string, type: string): string
+  let model = aiOr(env("AI_TRANSCRIBE_MODEL"), "gpt-4o-transcribe")
+  let a = net.send("POST", `${aiBase("openai")}/audio/transcriptions`, {auth: {bearer: aiKey("openai")}, multipart: {model, file: {data: audio, name, type}}, timeout: 300000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  if !a.ok aiRefused(a)?
+  return aiText(a.json?.text)
+
+// Text to speech, as MP3 bytes. `voice`: "alloy", "ash", "coral", "sage", … ("alloy" unsaid).
+fn aiSpeak(text: string, voice: string): bytes
+  let model = aiOr(env("AI_SPEECH_MODEL"), "gpt-4o-mini-tts")
+  let a = net.send("POST", `${aiBase("openai")}/audio/speech`, {auth: {bearer: aiKey("openai")}, body: {model, input: text, voice: aiOr(voice, "alloy"), response_format: "mp3"}, bytes: true, timeout: 300000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  if !a.ok
+    aiRefused({status: a.status, json: (JSON.parse(a.bytes?.text() ?? "") else err => none), headers: a.headers})?
+  return a.bytes ?? bytes("")
+
+shape AiModeration
+  flagged: bool
+  // The categories it was flagged for ("harassment", "violence", …).
+  categories: string[]
+
+// Whether a text is one OpenAI's moderation flags, and for what. Free at OpenAI.
+fn aiModerate(text: string): AiModeration
+  let j = aiOpenAiCall("/moderations", {model: aiOr(env("AI_MODERATION_MODEL"), "omni-moderation-latest"), input: text}, 60000)?
+  let r = (j.results ?? [])[0] ?? {}
+  let cats = r.categories ?? {}
+  return {flagged: r.flagged == true, categories: Object.keys(cats).filter(k => cats[k] == true)}
+
+// ---- Files
+
+shape AiFile
+  // What AiPart's `file:` takes: an id at OpenAI and Anthropic, the file's address at Google.
+  id: string
+  provider: string
+  name: string
+  type: string
+  size: number
+
+// A file kept at a provider, for asks to name instead of sending its bytes each time: at
+// "openai" (`purpose`: "user_data" for a model to read, "batch" for aiOpenAiBatch), at
+// "anthropic", or at "gemini" (kept for two days there).
+fn aiFileUpload(provider: string, data: bytes, name: string, type: string, purpose: string): AiFile
+  if provider == "gemini" return aiGeminiUpload(data, name, type)?
+  if provider == "anthropic"
+    let a = net.send("POST", `${aiBase("anthropic")}/v1/files`, {headers: aiAnthropicHeaders(), multipart: {file: {data, name, type}}, timeout: 300000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+    if !a.ok aiRefused(a)?
+    return {id: aiText(a.json?.id), provider, name: aiText(a.json?.filename), type: aiText(a.json?.mime_type), size: aiNum(a.json?.size_bytes)}
+  let a = net.send("POST", `${aiBase("openai")}/files`, {auth: {bearer: aiKey("openai")}, multipart: {purpose: aiOr(purpose, "user_data"), file: {data, name, type}}, timeout: 300000, retries: aiTries(), retryOn: [429, 529]}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  if !a.ok aiRefused(a)?
+  return {id: aiText(a.json?.id), provider: "openai", name: aiText(a.json?.filename), type, size: aiNum(a.json?.bytes)}
+
+// ---- Batches
+
+fn aiOpenAiBatchOf(j: json): AiBatch
+  let st = aiText(j.status)
+  let counts = j.request_counts ?? {}
+  let status = st == "completed" ? "ended" : st == "failed" || st == "expired" ? "failed" : st == "cancelled" || st == "cancelling" ? "canceled" : "working"
+  return {id: aiText(j.id), provider: "openai", status, results: aiText(j.output_file_id), done: aiNum(counts.completed), failed: aiNum(counts.failed)}
+
+// A batch of asks to OpenAI: written as a file of requests, kept there, and begun. `endpoint`:
+// "/v1/chat/completions" (provider "openai", unsaid) or "/v1/responses".
+fn aiOpenAiBatch(items: AiBatchItem[], endpoint: string): AiBatch
+  let to = aiOr(endpoint, "/v1/chat/completions")
+  let lines: string[] = []
+  for it in items
+    let ask = {...it.ask, model: aiModelOf(it.ask)?}
+    let body = to == "/v1/responses" ? aiResponsesBody(ask, false)? : aiOpenAiBody(ask, false)?
+    lines.push(JSON.stringify({custom_id: it.id, method: "POST", url: to, body}))
+  let file = aiFileUpload("openai", bytes(lines.join("\n")), "batch.jsonl", "application/jsonl", "batch")?
+  let j = aiOpenAiCall("/batches", {input_file_id: file.id, endpoint: to, completion_window: "24h"}, 120000)?
+  return aiOpenAiBatchOf(j)
+
+fn aiOpenAiBatchGet(id: string): AiBatch
+  let a = aiSend("GET", `${aiBase("openai")}/batches/${id}`, {authorization: `Bearer ${aiKey("openai")}`}, none, 60000)?
+  if !a.ok aiRefused(a)?
+  return aiOpenAiBatchOf(a.json)
+
+fn aiOpenAiBatchResults(b: AiBatch): AiBatchResult[]
+  if b.results == "" fail("The batch has not ended yet: ask aiOpenAiBatchGet until its status is \"ended\".", {kind: "invalid"})?
+  let a = aiSend("GET", `${aiBase("openai")}/files/${b.results}/content`, {authorization: `Bearer ${aiKey("openai")}`}, none, 300000)?
+  if !a.ok aiRefused(a)?
+  let out: AiBatchResult[] = []
+  for line in a.text.split("\n")
+    if line.trim() == "" continue
+    let j = (JSON.parse(line) else err => none)
+    if j == none continue
+    let body = j.response?.body
+    let ok = aiNum(j.response?.status_code) == 200 && body != none
+    let reply = !ok ? none : body.object == "response" ? aiResponsesReply(body) : aiOpenAiReply(body)
+    out.push({id: aiText(j.custom_id), ok, reply: reply == none ? none : {...reply, provider: "openai", from: "provider"}, error: ok ? "" : aiText(j.error?.message) == "" ? aiText(body?.error?.message) : aiText(j.error?.message)})
+  return out

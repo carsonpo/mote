@@ -1,0 +1,450 @@
+// A long list a window at a time, on the back end: `live xs = T.find(filter, {order, window: n})`
+// (docs/models.md#a-long-list-a-window-at-a-time). The page asks for it as a `sub` of `T.find`
+// whose options say `window` (and `wanted`: the places it wants, [[from, to)…]), and says which
+// places it wants as it scrolls ({t: "want", id, w}). It is sent the count and the rows of those
+// places, and after that the steps that keep them (runtime/shared/window.mote): never the list.
+//
+// What is held for each such value (`socket.data.wins`, by the id the page gave), W: the read
+// (its model, filter, order), the places held and the count (`held`, `n`, as the page holds
+// them: both do the same steps), the places wanted, and its own line of work (`tail`): its reads
+// and what each turn changed in it go out one after another, in the order they happened.
+//
+// - **A read** is made in a turn of its own (`modelTake(false)`): no write is kept while it reads,
+//   and every write kept before it has been told here, so what it read is the data at one clock
+//   (`at`, the commits there had been). A turn told later that was kept before that clock is in
+//   the read already, and is passed over.
+// - **A turn** that touches the read is done to what is held from its rows, as they were and as
+//   they are: a row out where it stood (a held place goes; one in a run not held, a place of that
+//   run), a row in where it now stands (between two places held side by side: held there; else a
+//   place of the run not held where it falls); a row whose order is as it was and that is held:
+//   put again where it is. A row that moved is one out and one in. Where the rows do not say it
+//   (a filter `rowMatches` cannot answer as SQL does, a `read` rule that looks beyond the row, a
+//   row of another model the rule reads, a turn of many rows, a write told without its rows,
+//   another back end at the same database), every window is read again, the count with them.
+// - **Wanted places** that are not held (asked for, or left by a row that went out of a window)
+//   are read in a turn too: from the held row beside them, by its order and key (`after`, as a
+//   window is "the rows after this one"), else from the place, by offset. Places held that are no
+//   longer wanted are let go of, and no longer followed.
+//
+// None of this touches a program that keeps no window: what it wraps (the server's line, the
+// model's telling of a turn, `changed`) it wraps only where `WINS()` is called, which a build
+// writes only for a page that keeps a window.
+
+host Bun, process
+
+// (`tag` is what LIVE calls `kind`: the name a model's field takes is `kind` here.)
+short tag t, fnName n, args a, result v, why e
+
+part WIN needs LIVE MX MD MDM WINM VAL LOG CTX CID DATA
+  // Places one value may hold at most, in all its windows.
+  let windowMost as winmo = 10000
+
+  fn windowStart() as WINS
+    // (Once: in a test build the back end is made again for each test.)
+    if typeof Bun != "undefined" && Bun.serve && !Bun.serve.windows
+      let made = Bun.serve
+      let serving = options => made.call(Bun, windowServing(options))
+      serving.windows = 1
+      Bun.serve = serving
+    let told = modelTell
+    modelTell = (schema, changes, far) =>
+      told(schema, changes, far)
+      windowTell(schema, changes, far)
+    // (`changed("T")`: a write made around the model, whose rows are not known; and every value
+    // worked out again, after another back end may have been missed.)
+    let here = changedHere
+    changedHere = (name, ...first) =>
+      here(name, ...first)
+      if !first.length
+        windowAgain(W => W.name == name)
+    let all = changedAll
+    changedAll = () =>
+      all()
+      windowAgain(W => true)
+
+  // What Bun.serve is given, with this part in front of the line's messages and its closing.
+  fn windowServing(options) as winsv
+    let ws = options.websocket
+    if !ws
+      return options
+    let heard = ws.message
+    let shut = ws.close
+    return {...options, websocket: {...ws, message: (socket, raw) =>
+      if !windowHeard(socket, raw)
+        return heard(socket, raw)
+    , close: (socket, ...more) =>
+      let out = shut?.(socket, ...more)
+      for W in socket.data.wins?.values() ?? []
+        W.gone = 1
+      socket.data.wins?.clear()
+      return out
+    }}
+
+  // A message of the line that is this part's: a `sub` that keeps a window, a `want`, the
+  // `unsub` of a window. True when it was (and so is not LIVE's to hear).
+  fn windowHeard(socket, raw) as winhd
+    let mine = socket.data.wins
+    if typeof raw != "string" || raw.length > liveBounds.size || (!mine?.size && !raw.includes("\"window\""))
+      return false
+    let message = none
+    try
+      message = JSON.parse(raw)
+    catch
+      return false
+    let tag = message?.tag
+    if loose(tag, "want")
+      if !liveTooMuch(socket, raw)
+        let W = mine?.get(message.id)
+        if W
+          W.want = windowRanges(message.wanted, Infinity, windowMost)
+          windowQueue(W, () => windowFill(W))
+      return true
+    if loose(tag, "unsub")
+      if !mine?.has(message.id)
+        return false
+      if !liveTooMuch(socket, raw)
+        windowDrop(socket, message.id)
+      return true
+    if !loose(tag, "sub")
+      return false
+    let o = Array.isArray(message.args) ? message.args[1] : none
+    if o == none || typeof o != "object" || !Object.hasOwn(o, "window")
+      // (The id is a plain value's now.)
+      windowDrop(socket, message.id)
+      return false
+    if !liveTooMuch(socket, raw)
+      windowSub(socket, message)
+    return true
+
+  fn windowDrop(socket, id) as windr
+    let W = socket.data.wins?.get(id)
+    if W
+      W.gone = 1
+      socket.data.wins.delete(id)
+
+  // What is wrong with a window asked for, in words; none where nothing is.
+  fn windowRefusal(m, entry, args) as winrf
+    if !Array.isArray(args) || args.length > 2
+      return "the arguments are a filter and the options"
+    try
+      check(entry[1][0], args[0] ?? none, "filter", {})
+    catch e
+      return e.message
+    let o = args[1]
+    for key name in o
+      if name == "limit" || name == "last" || name == "with"
+        return "a list kept a window at a time has no " + name + ": its windows are its limit, and each reads its own rows"
+      if name != "order" && name != "window" && name != "after" && name != "wanted"
+        return "find has no option " + name
+    if typeof o.order != "string"
+      return "a list kept a window at a time is kept in an order: say it, order: \"at desc\""
+    try
+      orderOf(m, o.order, 1)
+    catch e
+      return e.message
+    if !Number.isSafeInteger(o.window) || o.window < 10 || o.window > 1000
+      return "window is how many rows a window holds: a whole number from 10 to 1000"
+    let key = m.fields[m.key]
+    if key.hide || key.priv || (key.kind != "s" && key.kind != "n" && key.kind != "i")
+      return "a window is kept in its order and then by its key, and " + m.name + "'s key cannot order it"
+    return none
+
+  fn windowSub(socket, message) as winsb
+    let refuse = (why, k = "invalid") =>
+      if socket.readyState == 1
+        socket.send(JSON.stringify({tag: "err", id: message.id, why, k}))
+    let name = String(message.fnName)
+    let model = name.endsWith(".find") ? name.slice(0, -5) : ""
+    let entry = liveFns[name]
+    if !entry || entry[3] == "peer" || !Object.hasOwn(modelTable, model)
+      return refuse(`${name}: no such call`)
+    if entry[3] == "signedIn" && !whoOn(socket)
+      return refuse(`${name}: sign in first`, "signin")
+    let m = modelTable[model]
+    let why = windowRefusal(m, entry, message.args)
+    if why
+      return refuse(`${name}: ${why}`)
+    socket.data.wins ??= new Map()
+    let wins = socket.data.wins
+    if socket.data.subs.size + wins.size >= liveBounds.subs && !wins.has(message.id)
+      return refuse(`${name}: this page keeps too many live values (${liveBounds.subs})`, "limited")
+    // (A plain value of this id, or a window it was, is given up for this one.)
+    socket.data.subs.delete(message.id)
+    windowDrop(socket, message.id)
+    let [filter, o] = message.args
+    let [by, down, field] = orderOf(m, o.order, 1)
+    rowsPersonal(m)
+    let W = {
+      id: message.id, socket, m, name: model, filter: filter ?? none, by, field, down, keyName: m.key, size: o.window
+      want: windowRanges(o.wanted ?? [[0, o.window]], Infinity, windowMost)
+      held: [], n: 0, at: -1, pending: 0, tail: Promise.resolve(), gone: 0
+      // (Whether a turn's rows can say what it did: the filter is one `rowMatches` answers as the
+      // SQL does, the rule does not look into its own model, and no other process writes too.)
+      plain: plainFilter(m, filter ?? none, false) && !m.near.some(one => one[0] == m.name) && !sharedSetting()
+    }
+    wins.set(message.id, W)
+    windowQueue(W, () => windowWhole(W))
+
+  // A job in the value's own line. One that goes wrong reads the value again; if that goes wrong
+  // too, the page is told as for any `live` value (a fault, with its id in the log).
+  fn windowQueue(W, job) as winq
+    W.tail = W.tail.then(() => W.gone ? none : job()).catch(e =>
+      if W.gone
+        return
+      logLine("debug", "rows", none, {call: W.name + ".find", words: "a window could not be kept by its rows, and is read again: " + String(e?.message ?? e)})
+      return windowWhole(W).catch(again => windowFault(W, again))
+    )
+
+  fn windowFault(W, e) as winft
+    let user = whoOn(W.socket)
+    let call = W.name + ".find"
+    let problem = {tag: "err", id: W.id, why: `${call}: ${e?.message ?? e}`, k: e?.sort ?? "said", d: e?.more}
+    if !e?.said
+      let ref = context.run({user, cookie: none, name: call, id: callId()}, () => fault("live", e))
+      problem = {tag: "err", id: W.id, why: process.env.MOTE_DEV ? problem.why : `${call} could not be done (id ${ref})`, k: "fault", i: ref}
+    if W.socket.readyState == 1
+      W.socket.send(JSON.stringify(problem))
+
+  fn windowSend(W, steps) as winsd
+    if steps.length && !W.gone && W.socket.readyState == 1
+      W.socket.send(JSON.stringify({tag: "val", id: W.id, result: {"~": [W.n, ...steps]}}))
+
+  // Every value `test` picks, read again.
+  fn windowAgain(test) as winag
+    for socket in sockets
+      for W in socket.data.wins?.values() ?? []
+        if test(W)
+          windowQueue(W, () => windowWhole(W))
+
+  // A turn was kept: each window it touches is brought up to date in its own line, from the
+  // turn's rows (taken down now, before a hook can change the rows it is handed).
+  fn windowTell(schema, changes, far) as wintl
+    let clock = commitClock()
+    let few = !rowsOff && changes.length <= rowsMostChanges && !changes.some(change => change.wide)
+    // (Each model's rows of the turn, taken down once.)
+    let turns = new Map()
+    for socket in sockets
+      let mine = socket.data.wins
+      if !mine?.size
+        continue
+      let me = socket.data.user?.id ?? none
+      for W in mine.values()
+        let touching = changes.filter(change => change.wide ? change.model == W.name || W.m.near.some(one => one[0] == change.model) : modelTouches(schema, W.name, "find", [W.filter], change, me))
+        if !touching.length
+          continue
+        let rows = none
+        if few && !far && W.plain && touching.every(change => change.model == W.name)
+          if !turns.has(W.name)
+            turns.set(W.name, rowsOfTurn(W.m, changes.filter(change => change.model == W.name)))
+          rows = turns.get(W.name).filter(row => touching.some(change => (change.before ?? change.after)[W.m.key] == row[0]))
+        W.pending += 1
+        windowQueue(W, () =>
+          W.pending -= 1
+          return windowTurn(W, clock, rows)
+        )
+
+  // Whether a row is one this reader's read finds: 1, 0, or undefined where that is not to be
+  // told from the row (the rule looks beyond it, or at a value SQLite may see otherwise).
+  fn windowMember(W, row, me, email) as winmb
+    if row == none || !rowMatches(W.filter, row)
+      return 0
+    if !Object.keys(W.m.fields).every(name => plainText(row[name]))
+      return undefined
+    let holds = ruleHolds(W.m, W.m.rules.read, row, me, email)
+    if holds == undefined
+      return undefined
+    return holds == 1 ? 1 : 0
+
+  fn windowTurn(W, clock, rows) as wintn
+    // (The read the value holds was made after this turn was kept.)
+    if clock <= W.at
+      return
+    if rows == none
+      return wait windowWhole(W)
+    let user = whoOn(W.socket)
+    let me = user?.id ?? none
+    let email = user?.email ?? none
+    let steps = []
+    fn take(step, ords)
+      windowStep(W, step, ords)
+      steps.push(step)
+    for [key, before, after] in rows
+      let was = windowMember(W, before, me, email)
+      let now = windowMember(W, after, me, email)
+      if was == undefined || now == undefined
+        return wait windowWhole(W)
+      let row = none
+      let ord = none
+      if now
+        ord = windowOrd(W, after)
+        // (A row with bytes or files is read again for what the page is given of it; where it
+        // stands is the turn's.)
+        row = W.m.rich ? wait context.run({user, cookie: none, origin: W.socket.data.origin}, () => modelOp(W.name, "get", [key], 1)) : shownRow(W.m, after, 1, {me, email})
+        if row == none
+          return wait windowWhole(W)
+      let at = windowFind(W, key)
+      if now && was && at >= 0 && windowCompare(W, W.held[at].ord, ord) == 0
+        take([1, W.held[at].i, [row]], [ord])
+        continue
+      if was || at >= 0
+        let out = windowRemoving(W, windowOrd(W, before ?? after), key)
+        if out == none
+          return wait windowWhole(W)
+        take(out)
+      if now
+        take(windowInserting(W, ord, key, row), [ord])
+    W.at = clock
+    windowSend(W, steps)
+    // (A window a row went out of holds a place fewer than was wanted: it is filled again.)
+    let target = windowRanges(W.want, W.n, windowMost)
+    if windowGaps(target, new Set(W.held.map(one => one.i))).length
+      windowQueue(W, () => windowFill(W))
+
+  // The places of `ranges` not held, as runs.
+  fn windowGaps(ranges, have) as wingp
+    let out = []
+    for [a, b] in ranges
+      let i = a
+      while i < b
+        if have.has(i)
+          i += 1
+          continue
+        let from = i
+        while i < b && !have.has(i)
+          i += 1
+        out.push([from, i])
+    return out
+
+  // A read, in a turn of its own: no write is kept while it reads, and each kept before it has
+  // been told here, so what it read is the data at the clock it gives.
+  fn windowRead(work) as winrd
+    wait modelOpened()
+    let token = wait modelTake(false)
+    try
+      return wait work(commitClock())
+    finally
+      wait modelGive(token, false)
+
+  fn windowEnv(W) as winev
+    let user = whoOn(W.socket)
+    return {me: user?.id ?? none, email: user?.email ?? none}
+
+  // The rows this reader's read finds, as the page may have them: `count` of them from place `at`
+  // (by offset), or, with `from` ({ord, ahead}), those just after that row in the list's order
+  // (`ahead`) or just before it.
+  fn windowRows(W, env, from, at, count) as winrw
+    let m = W.m
+    let table = quoted(W.name)
+    let params = []
+    let where = filterSql(m, W.filter, 1, params, false, env) + " AND " + readSql(m, env, params)
+    let ahead = from == none || from.ahead
+    if from != none
+      where += " AND " + windowBeyond(W, from.ord, W.down != ahead, params)
+    let way = W.down == ahead ? " DESC" : " ASC"
+    let sql = "SELECT " + columns(m, 1) + " FROM " + table + " WHERE " + where + " ORDER BY " + W.by + way + ", " + table + "." + quoted(m.key) + way + " LIMIT ?"
+    params.push(count)
+    if from == none
+      sql += " OFFSET ?"
+      params.push(at)
+    let rows = (wait modelRun(sql, params)).map(raw => fromRow(m, raw, 1, env))
+    if !ahead
+      rows.reverse()
+    return rows
+
+  // The rows past [value, key] in SQLite's own order of the column and then the key (`up`: those
+  // above it, else those below it), none standing first, as it does there.
+  fn windowBeyond(W, ord, up, params) as winby
+    let f = W.m.fields[W.field]
+    let key = quoted(W.name) + "." + quoted(W.m.key)
+    let v = toColumn(f, ord[0])
+    if up
+      if v == none
+        params.push(ord[1])
+        return "(" + W.by + " IS NOT NULL OR (" + W.by + " IS NULL AND " + key + " > ?))"
+      params.push(v, v, ord[1])
+      return "(" + W.by + " > ? OR (" + W.by + " = ? AND " + key + " > ?))"
+    if v == none
+      params.push(ord[1])
+      return "(" + W.by + " IS NULL AND " + key + " < ?)"
+    params.push(v, v, ord[1])
+    return "(" + W.by + " < ? OR " + W.by + " IS NULL OR (" + W.by + " = ? AND " + key + " < ?))"
+
+  // The value read whole: the count, and the rows of the places wanted.
+  fn windowWhole(W) as winwh
+    let env = windowEnv(W)
+    let read = wait windowRead(async clock =>
+      let params = []
+      let where = filterSql(W.m, W.filter, 1, params, false, env) + " AND " + readSql(W.m, env, params)
+      let n = (wait modelRun("SELECT count(*) AS n FROM " + quoted(W.name) + " WHERE " + where, params))[0].n
+      let got = []
+      for [a, b] in windowRanges(W.want, n, windowMost)
+        got.push([a, wait windowRows(W, env, none, a, b - a)])
+      return {clock, n, got}
+    )
+    if W.gone
+      return
+    W.at = read.clock
+    let steps = [[0, read.n, W.keyName]]
+    windowStep(W, steps[0])
+    for [a, rows] in read.got
+      if rows.length
+        let step = [1, a, rows]
+        windowStep(W, step)
+        steps.push(step)
+    windowSend(W, steps)
+
+  // The places wanted that are not held are read, and those held that are not wanted let go of.
+  fn windowFill(W) as winfl
+    if W.at < 0
+      return
+    let target = windowRanges(W.want, W.n, windowMost)
+    let wanted = new Set()
+    for [a, b] in target
+      for i in a..b
+        wanted.add(i)
+    let steps = []
+    for [a, b] in windowRuns(W)
+      let i = a
+      while i < b
+        if wanted.has(i)
+          i += 1
+          continue
+        let from = i
+        while i < b && !wanted.has(i)
+          i += 1
+        let step = [4, from, i - from]
+        windowStep(W, step)
+        steps.push(step)
+    let have = new Set(W.held.map(one => one.i))
+    let missing = windowGaps(target, have)
+    if !missing.length
+      return windowSend(W, steps)
+    let env = windowEnv(W)
+    let read = wait windowRead(async clock =>
+      // (A turn that touches it was kept and is still to be done here: what is held is not yet
+      // the data this would read. The turns go first, then this again.)
+      if W.pending
+        return none
+      let out = []
+      for [a, b] in missing
+        let before = W.held.find(one => one.i == a - 1)
+        let after = W.held.find(one => one.i == b)
+        let from = before ? {ord: before.ord, ahead: true} : (after ? {ord: after.ord, ahead: false} : none)
+        out.push([a, b, wait windowRows(W, env, from, a, b - a)])
+      return {clock, out}
+    )
+    if W.gone
+      return
+    if read == none
+      windowSend(W, steps)
+      windowQueue(W, () => windowFill(W))
+      return
+    for [a, b, rows] in read.out
+      // (Fewer rows than places: the count held is not what the database has.)
+      if rows.length != b - a
+        return wait windowWhole(W)
+      let step = [1, a, rows]
+      windowStep(W, step)
+      steps.push(step)
+    W.at = Math.max(W.at, read.clock)
+    windowSend(W, steps)

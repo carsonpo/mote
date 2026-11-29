@@ -1,0 +1,311 @@
+// Payments beyond Checkout, over stripe.mote:
+//
+//   use "pkg:stripe/payments.mote"
+//
+//   saved ways of paying    a card saved for later (Checkout in setup mode, no script; or a
+//                           setup intent for elements.mote), listed, made the default, detached
+//   charges off-session     a saved card charged when the person is not there; when their bank
+//                           wants them: kind "authenticate", and a page of Stripe's to send them
+//                           to (an invoice's) that needs no script
+//   payment links           a lasting address that sells a price: for a mail, a QR code, a bio
+//   disputes                read, evidence given (files uploaded to Stripe), submitted, or accepted
+//   the balance, payouts    what the account holds and what was paid out to the bank
+use "./stripe.mote"
+
+// ---- Saved ways of paying
+
+shape StripeCard
+  id: string
+  // "card", "us_bank_account", "sepa_debit", "link", …
+  type: string
+  // For a card: "visa", "mastercard", "amex", …; its last four; when it ends.
+  brand: string
+  last4: string
+  expMonth: number
+  expYear: number
+  // A wallet it was saved from: "apple_pay", "google_pay", "" for none.
+  wallet: string
+  // The customer's default for invoices and subscriptions.
+  isDefault: bool
+  customer: string
+
+fn stripeCardOf(j: json, defaultId: string): StripeCard
+  let card = j.card
+  let bank = j.us_bank_account ?? j.sepa_debit
+  return {id: stripeText(j.id), type: stripeText(j.type), brand: stripeText(card?.brand ?? bank?.bank_name), last4: stripeText(card?.last4 ?? bank?.last4), expMonth: stripeNum(card?.exp_month), expYear: stripeNum(card?.exp_year), wallet: stripeText(card?.wallet?.type), isDefault: stripeText(j.id) == defaultId, customer: stripeId(j.customer)}
+
+shape StripeSetup
+  id: string
+  // "requires_payment_method", "requires_confirmation", "requires_action", "processing",
+  // "canceled", "succeeded".
+  status: string
+  customer: string
+  paymentMethod: string
+  // For elements.mote: this setup's, for the one person's page.
+  clientSecret: string
+
+fn stripeSetupOf(j: json): StripeSetup = {id: stripeText(j.id), status: stripeText(j.status), customer: stripeId(j.customer), paymentMethod: stripeId(j.payment_method), clientSecret: stripeText(j.client_secret)}
+
+// Saves a way of paying for later, with no script: Stripe's Checkout in setup mode. Send the
+// person to `.url`; `setup_intent.succeeded` (and the checkout's completion) say it is saved.
+fn stripeSaveCard(customer: string, currency: string, success: string, cancel: string): StripeCheckout
+  return stripeCheckout({mode: "setup", items: [], customer, currency, success, cancel})?
+
+// A setup intent, for a page that takes the card itself (elements.mote): `.clientSecret`.
+// `usage`: "off_session" (charged when the person is not there) or "on_session".
+fn stripeSetupMake(customer: string, usage: string, key: string): StripeSetup
+  return stripeSetupOf(stripeCall("POST", "/v1/setup_intents", {customer, usage, automatic_payment_methods: {enabled: true}}, key)?)
+
+fn stripeSetupGet(id: string): StripeSetup = stripeSetupOf(stripeCall("GET", `/v1/setup_intents/${url.encode(id)}`, none, "")?)
+
+// A customer's saved ways of paying, the default first.
+fn stripeCards(customer: string): StripeCard[]
+  let c = stripeCustomerGet(customer)?
+  let rows = stripeAll(`/v1/customers/${url.encode(customer)}/payment_methods`, {}, 100)?
+  let cards = rows.map(r => stripeCardOf(r, c.defaultPayment))
+  return [...cards.filter(x => x.isDefault), ...cards.filter(x => !x.isDefault)]
+
+// Makes a saved way of paying the one invoices and subscriptions are charged to.
+fn stripeCardDefault(customer: string, paymentMethod: string): StripeCustomer
+  return stripeCustomerSet(customer, {invoice_settings: {default_payment_method: paymentMethod}})?
+
+// Forgets a saved way of paying (it can no longer be charged).
+fn stripeCardRemove(paymentMethod: string): bool
+  stripeCall("POST", `/v1/payment_methods/${url.encode(paymentMethod)}/detach`, {}, `mote-detach-${paymentMethod}`)?
+  return true
+
+// Whether a saved card belongs to the customer: check before charging one a page named.
+fn stripeCardBelongs(customer: string, paymentMethod: string): bool
+  let pm = stripeCall("GET", `/v1/payment_methods/${url.encode(paymentMethod)}`, none, "") else none
+  return pm != none && stripeId(pm.customer) == customer
+
+// ---- Charges when the person is not there
+
+shape StripeChargeAsk
+  customer: string
+  amount: number
+  currency: string
+  // The saved way of paying ("": the customer's default).
+  paymentMethod: string?
+  description: string?
+  user: string?
+  order: string?
+  // Connect: a destination charge (`destination`, `fee` in cents), the seller of record, a
+  // transfer group; `account` makes it on the connected account (a direct charge).
+  destination: string?
+  fee: number?
+  onBehalfOf: string?
+  group: string?
+  account: string?
+  // Names this charge: asked twice, it is one.
+  key: string
+
+// Charges a saved way of paying now (a top-up, an order for later, a fee). A card refused is
+// kind "card"; one whose bank wants the person to confirm is kind "authenticate", with
+// `data.payment` and `data.clientSecret`: bring them back to the site, then send them to
+// stripeConfirmPage (Stripe's invoice page) or confirm in elements.mote.
+fn stripeCharge(ask: StripeChargeAsk): StripePayment
+  let method = ask.paymentMethod ?? ""
+  let pm = method != "" ? method : stripeCustomerGet(ask.customer)?.defaultPayment
+  if pm == "" fail("that customer has no saved way of paying: save one first (stripeSaveCard)", {kind: "invalid", data: {status: 0, param: "payment_method"}})?
+  let user = ask.user ?? ""
+  let order = ask.order ?? ""
+  let meta = user == "" && order == "" ? none : {user: user == "" ? none : user, order: order == "" ? none : order}
+  let fields = {amount: ask.amount, currency: ask.currency, customer: ask.customer, payment_method: pm, off_session: true, confirm: true, description: ask.description, metadata: meta, application_fee_amount: ask.fee, transfer_data: ask.destination != none ? {destination: ask.destination} : none, on_behalf_of: ask.onBehalfOf, transfer_group: ask.group}
+  return stripePaymentOf(stripeCallOn("POST", "/v1/payment_intents", fields, ask.key, ask.account ?? "")?)
+
+// A charge the person must confirm, as a page of Stripe's: an invoice for the amount,
+// finalized, whose page asks for the confirmation (3-D Secure) with no script on the site.
+// For a charge that came back kind "authenticate": cancel that payment, then send them here.
+fn stripeConfirmPage(customer: string, amount: number, currency: string, description: string, key: string): string
+  let inv = stripeCall("POST", "/v1/invoices", {customer, currency, collection_method: "send_invoice", days_until_due: 1, auto_advance: false, pending_invoice_items_behavior: "exclude"}, `${key}-invoice`)?
+  let id = stripeText(inv.id)
+  stripeCall("POST", "/v1/invoiceitems", {customer, invoice: id, amount, currency, description}, `${key}-item`)?
+  let done = stripeCall("POST", `/v1/invoices/${url.encode(id)}/finalize`, {auto_advance: false}, `${key}-finalize`)?
+  return stripeText(done.hosted_invoice_url)
+
+// ---- Payment links
+
+shape StripePayLink
+  id: string
+  url: string
+  active: bool
+
+shape StripePayLinkAsk
+  items: StripeItem[]
+  // Where the person goes after paying ("": Stripe's own page that says thanks).
+  after: string?
+  promotionCodes: bool?
+  tax: bool?
+  // The program's own: on the payment or subscription it makes.
+  order: string?
+  // Connect: a destination and the platform's fee (cents, or percent for a subscription).
+  destination: string?
+  fee: number?
+  feePercent: number?
+  key: string?
+
+// A lasting address that sells: each person who pays is a checkout of its own
+// (checkout.session.completed, with the link's id as `payment_link`).
+fn stripePayLinkMake(ask: StripePayLinkAsk): StripePayLink
+  let items: json[] = []
+  for i in ask.items
+    let line = stripeLine(i, "")?
+    items.push({price: line.price, quantity: line.quantity, adjustable_quantity: line.adjustable_quantity})
+  if items.some(i => i.price == none) fail("a payment link sells prices of Stripe's: give each item a `price` or a `plan`", {kind: "invalid"})?
+  let after = ask.after ?? ""
+  let order = ask.order ?? ""
+  let fields = {line_items: items, after_completion: after != "" ? {type: "redirect", redirect: {url: after}} : none, allow_promotion_codes: ask.promotionCodes, automatic_tax: stripeTaxAuto(ask.tax) ? {enabled: true} : none, metadata: order != "" ? {order} : none, application_fee_amount: ask.fee, application_fee_percent: ask.feePercent, transfer_data: ask.destination != none ? {destination: ask.destination} : none}
+  let j = stripeCall("POST", "/v1/payment_links", fields, ask.key ?? "")?
+  return {id: stripeText(j.id), url: stripeText(j.url), active: j.active == true}
+
+// Stops (or starts again) a link: its address then says it is no longer on sale.
+fn stripePayLinkActive(id: string, active: bool): StripePayLink
+  let j = stripeCall("POST", `/v1/payment_links/${url.encode(id)}`, {active}, "")?
+  return {id: stripeText(j.id), url: stripeText(j.url), active: j.active == true}
+
+fn stripePayLinks(): StripePayLink[] = stripeAll("/v1/payment_links", {active: true}, 1000)?.map(j => ({id: stripeText(j.id), url: stripeText(j.url), active: j.active == true}))
+
+// ---- Disputes
+
+shape StripeDispute
+  id: string
+  charge: string
+  payment: string
+  amount: number
+  currency: string
+  // "warning_needs_response", "warning_under_review", "warning_closed", "needs_response",
+  // "under_review", "won", "lost".
+  status: string
+  // "fraudulent", "product_not_received", "duplicate", "subscription_canceled", …
+  reason: string
+  // When evidence must be in by, in milliseconds; whether it has been submitted.
+  dueBy: number
+  submitted: bool
+  customer: string
+  user: string
+  created: number
+
+fn stripeDisputeOf(j: json): StripeDispute
+  let charge = j.charge
+  let customer = stripeId(charge?.customer)
+  return {id: stripeText(j.id), charge: stripeId(charge), payment: stripeId(j.payment_intent), amount: stripeNum(j.amount), currency: stripeText(j.currency), status: stripeText(j.status), reason: stripeText(j.reason), dueBy: stripeMs(j.evidence_details?.due_by), submitted: j.evidence_details?.submission_count != none && stripeNum(j.evidence_details?.submission_count) > 0, customer, user: customer == "" ? "" : stripeUserOf(customer) else "", created: stripeMs(j.created)}
+
+// The disputes that want an answer first (needs_response), then the rest, newest first.
+fn stripeDisputes(after: string): StripeDispute[]
+  let page = stripePageOf("/v1/disputes", {expand: ["data.charge"]}, 50, after, "")?
+  let all = page.rows.map(stripeDisputeOf)
+  return [...all.filter(d => d.status.includes("needs_response")), ...all.filter(d => !d.status.includes("needs_response"))]
+
+fn stripeDisputeGet(id: string): StripeDispute = stripeDisputeOf(stripeCall("GET", `/v1/disputes/${url.encode(id)}`, {expand: ["charge"]}, "")?)
+
+// What the program says to the card's bank. Files (a receipt, the messages, a log that the
+// person used what they bought) are uploaded first with stripeFileUpload, purpose
+// "dispute_evidence", and named by their id.
+shape StripeEvidence
+  customerName: string?
+  customerEmail: string?
+  productDescription: string?
+  // The texts: what happened, in the program's words; the refund policy and how it was shown.
+  explanation: string?
+  refundPolicy: string?
+  refundPolicyDisclosure: string?
+  cancellationPolicy: string?
+  // When and where it was used or delivered.
+  serviceDate: string?
+  accessLog: string?
+  shippingTracking: string?
+  shippingCarrier: string?
+  // Files (file_…).
+  receipt: string?
+  communication: string?
+  serviceDocumentation: string?
+  uncategorizedFile: string?
+
+// Gives evidence; `submit`: sent to the bank now (it cannot be changed after), else kept as
+// a draft at Stripe until submitted (Stripe submits a draft by itself at its due time).
+fn stripeDisputeAnswer(id: string, e: StripeEvidence, submit: bool): StripeDispute
+  let evidence = {customer_name: e.customerName, customer_email_address: e.customerEmail, product_description: e.productDescription, uncategorized_text: e.explanation, refund_policy: e.refundPolicy, refund_policy_disclosure: e.refundPolicyDisclosure, cancellation_policy: e.cancellationPolicy, service_date: e.serviceDate, access_activity_log: e.accessLog, shipping_tracking_number: e.shippingTracking, shipping_carrier: e.shippingCarrier, receipt: e.receipt, customer_communication: e.communication, service_documentation: e.serviceDocumentation, uncategorized_file: e.uncategorizedFile}
+  return stripeDisputeOf(stripeCall("POST", `/v1/disputes/${url.encode(id)}`, {evidence, submit, expand: ["charge"]}, "")?)
+
+// Accepts a dispute: the money stays with the person's bank, and it is closed as lost.
+fn stripeDisputeAccept(id: string): StripeDispute = stripeDisputeOf(stripeCall("POST", `/v1/disputes/${url.encode(id)}/close`, {expand: ["charge"]}, `mote-dispute-close-${id}`)?)
+
+// A file uploaded to Stripe (files.stripe.com): `purpose` "dispute_evidence",
+// "identity_document" (Connect), "business_logo", …; its id (file_…).
+fn stripeFileUpload(data: bytes, name: string, type: string, purpose: string): string
+  let a = net.send("POST", `${stripeFilesBase()}/v1/files`, {auth: {bearer: secret("STRIPE_KEY")}, headers: {"stripe-version": stripeVersion()}, multipart: {purpose, file: {data, name, type}}, idempotency: uid(), retries: 2, timeout: 60000}) else err => fail("Stripe did not answer (POST /v1/files)", {kind: "offline", data: {status: 0}})?
+  return stripeText(stripeAnswer("POST /v1/files", a)?.id)
+
+// ---- The balance and payouts
+
+shape StripeMoney
+  // By currency: [{currency, amount}].
+  available: StripeAmount[]
+  pending: StripeAmount[]
+  // What may be paid out at once (instant payouts), where the account has it.
+  instant: StripeAmount[]
+
+fn stripeAmountsOf(v: json): StripeAmount[]
+  let rows: json[] = v ?? []
+  return rows.map(r => ({currency: stripeText(r.currency), amount: stripeNum(r.amount)}))
+
+// What the account (or a connected account: `account`) holds.
+fn stripeBalance(account: string): StripeMoney
+  let j = stripeCallOn("GET", "/v1/balance", none, "", account)?
+  return {available: stripeAmountsOf(j.available), pending: stripeAmountsOf(j.pending), instant: stripeAmountsOf(j.instant_available)}
+
+shape StripePayout
+  id: string
+  amount: number
+  currency: string
+  // "paid", "pending", "in_transit", "canceled", "failed".
+  status: string
+  // When it is expected at the bank, in milliseconds.
+  arrival: number
+  // "standard" or "instant".
+  method: string
+  // Why it failed ("account_closed", "insufficient_funds", …) and in words.
+  failure: string
+  failureWords: string
+  // The connected account it is of ("" for the platform's own).
+  account: string
+  created: number
+
+fn stripePayoutOf(j: json, account: string): StripePayout
+  return {id: stripeText(j.id), amount: stripeNum(j.amount), currency: stripeText(j.currency), status: stripeText(j.status), arrival: stripeMs(j.arrival_date), method: stripeText(j.method), failure: stripeText(j.failure_code), failureWords: stripeText(j.failure_message), account, created: stripeMs(j.created)}
+
+// Payouts, newest first, a page at a time (of a connected account, with `account`).
+fn stripePayouts(account: string, after: string): StripePayout[]
+  let page = stripePageOf("/v1/payouts", {}, 50, after, account)?
+  return page.rows.map(r => stripePayoutOf(r, account))
+
+fn stripePayoutGet(id: string, account: string): StripePayout = stripePayoutOf(stripeCallOn("GET", `/v1/payouts/${url.encode(id)}`, none, "", account)?, account)
+
+// A payout of the balance to the bank, on a manual schedule: `method` "standard" or
+// "instant"; `key` names it.
+fn stripePayoutMake(amount: number, currency: string, method: string, account: string, key: string): StripePayout
+  return stripePayoutOf(stripeCallOn("POST", "/v1/payouts", {amount, currency, method: method == "" ? none : method}, key, account)?, account)
+
+shape StripeMovement
+  id: string
+  // Gross, fee and what is left (net), in the smallest unit.
+  amount: number
+  fee: number
+  net: number
+  currency: string
+  // "charge", "refund", "payout", "transfer", "application_fee", "adjustment", …
+  type: string
+  description: string
+  // The charge, refund, transfer… it is of.
+  source: string
+  available: number
+  created: number
+
+fn stripeMovementOf(j: json): StripeMovement
+  return {id: stripeText(j.id), amount: stripeNum(j.amount), fee: stripeNum(j.fee), net: stripeNum(j.net), currency: stripeText(j.currency), type: stripeText(j.type), description: stripeText(j.description), source: stripeId(j.source), available: stripeMs(j.available_on), created: stripeMs(j.created)}
+
+// What a payout was made of ("": every movement of the balance), a page at a time.
+fn stripeMovements(payout: string, account: string, after: string): StripeMovement[]
+  let page = stripePageOf("/v1/balance_transactions", {payout: payout == "" ? none : payout}, 100, after, account)?
+  return page.rows.map(stripeMovementOf)

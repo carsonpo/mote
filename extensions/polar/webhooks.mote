@@ -1,0 +1,148 @@
+// Polar's events, done right: a route Polar posts each one to, which
+//
+//   1. checks the signature as Standard Webhooks sign (Polar's way): `webhook-signature`
+//      holds `v1,<base64>` signatures, each an HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.
+//      <the body as sent>`; the key is the endpoint's secret as Polar shows it, taken as its
+//      UTF-8 bytes. Checked by the runtime's `webhook.check(…, "polar", …)`, the one copy of
+//      that scheme;
+//   2. keeps the event by its `webhook-id`, once (PolarEvent);
+//   3. answers at once, and hands it to a job, kept across a restart and tried again if a
+//      hook fails;
+//   4. in that job, keeps PolarSubscriptionKept current from the subscription read again from
+//      Polar, and an account's granted benefits (PolarGrant) from its customer state read
+//      again (events come in any order), then calls the program's hooks.
+//
+//   use "pkg:polar/webhooks.mote"          (beside pkg:polar/polar.mote)
+//
+// Settings: POLAR_WEBHOOK_SECRET (the endpoint's secret), read with `secret`.
+//
+// The hooks, each optional (make each safe to run twice):
+//
+//   fn polarPaid(o: PolarOrder): bool                          an order was paid (order.paid): give what was bought
+//   fn polarRefunded(o: PolarOrder): bool                      an order was refunded, in part or all
+//   fn polarSubscriptionChanged(s: PolarSubscriptionKept): bool began, renewed, was cancelled, uncancelled, revoked
+//   fn polarGrantsChanged(user: string): bool                  what an account is granted changed: PolarGrant is current
+//   fn polarEvent(e: PolarEventSeen): bool                     every event, after the above
+use "./polar.mote"
+
+wants fn polarPaid(o: PolarOrder): bool = true
+wants fn polarRefunded(o: PolarOrder): bool = true
+wants fn polarSubscriptionChanged(s: PolarSubscriptionKept): bool = true
+wants fn polarGrantsChanged(user: string): bool = true
+wants fn polarEvent(e: PolarEventSeen): bool = true
+
+model PolarEvent
+  id: string key
+  type: string
+  created: number
+  data: json
+  state: string = "waiting"
+  at: time = now
+  index at
+
+model PolarSubscriptionKept
+  id: string key
+  customer: string
+  user: string = ""
+  status: string
+  product: string = ""
+  periodEnd: number = 0
+  cancelAtPeriodEnd: bool = false
+  updated: time = now
+  index user
+
+// A benefit an account is granted now, as Polar last said.
+model PolarGrant
+  user: string
+  benefit: string
+  type: string = ""
+  description: string = ""
+  at: time = now
+  unique user, benefit
+
+shape PolarEventSeen
+  id: string
+  type: string
+  created: number
+  data: json
+
+// The key `webhook.check` takes, from Polar's secret: Polar signs under the secret's own UTF-8
+// bytes, and Standard Webhooks' `whsec_<base64>` is how those bytes are said.
+fn polarKey(secret: string): string = `whsec_${bytes(secret).base64()}`
+
+// "" when what was sent is Polar's; else webhook.check's failure, whose words say why.
+fn polarRefusal(sent: json): string
+  webhook.check(sent, "polar", polarKey(secret("POLAR_WEBHOOK_SECRET")))?
+  return ""
+
+// What the route does, as a fn (a test can hand it a body and its headers).
+fn polarReceive(id: string, stamp: string, signature: string, body: string): json
+  if id == "" || stamp == "" || signature == "" return {status: 400, json: {error: "the webhook-id, webhook-timestamp and webhook-signature headers are all needed"}}
+  let sent = {body, headers: {"webhook-id": id, "webhook-timestamp": stamp, "webhook-signature": signature}}
+  let refused = polarRefusal(sent) else err => err.words
+  if refused != ""
+    log.warn("polar: an event was refused", {why: refused})
+    return {status: 400, json: {error: refused}}
+  let event: json = JSON.parse(body) else none
+  let type = polarText(event.type)
+  if type == "" return {status: 400, json: {error: "that is not an event"}}
+  let kept = false
+  atomic
+    if PolarEvent.get(id)? == none
+      PolarEvent.add({id, type, created: polarTime(event.timestamp), data: event.data ?? {}})?
+      polarDeliver(id)
+      kept = true
+  return {status: 200, json: {received: true, again: !kept}}
+
+server route POST "/polar/webhook"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  return polarReceive(req.header("webhook-id") ?? "", req.header("webhook-timestamp") ?? "", req.header("webhook-signature") ?? "", body)?
+
+job fn polarDeliver(id: string) retries=8
+  let e = PolarEvent.get(id)?
+  if e == none || e.state == "done" return
+  let o = e.data
+  let type = e.type
+  if type == "order.paid"
+    polarPaid(polarOrderOf(o))?
+  if type == "order.refunded"
+    polarRefunded(polarOrderOf(o))?
+  if type.startsWith("subscription.")
+    let row = polarKeepRow(polarSubscriptionGet(polarText(o.id))?)?
+    polarSubscriptionChanged(row)?
+  // (A grant's event, or the customer's whole state: what is granted is read again.)
+  let user = type.startsWith("benefit_grant.") ? polarText(o.customer?.external_id) : (type == "customer.state_changed" ? polarText(o.external_id) : "")
+  if user != ""
+    polarGrantsFrom(user)?
+    polarGrantsChanged(user)?
+  polarEvent({id, type, created: e.created, data: o})?
+  PolarEvent.set(id, {state: "done"})?
+
+fn polarKeepRow(s: PolarSubscription): PolarSubscriptionKept
+  let kept = PolarSubscriptionKept.get(s.id)?
+  let row = {customer: s.customer, user: s.user != "" ? s.user : (kept?.user ?? ""), status: s.status, product: s.product, periodEnd: s.periodEnd, cancelAtPeriodEnd: s.cancelAtPeriodEnd, updated: now()}
+  return PolarSubscriptionKept.put({id: s.id, ...row}, row)?
+
+// The account's grants, as Polar says them now: the rows are replaced.
+fn polarGrantsFrom(user: string)
+  let granted = polarGranted(user)?
+  atomic
+    PolarGrant.del({user})?
+    for b in granted
+      PolarGrant.add({user, benefit: b.id, type: b.type, description: b.description})?
+
+// Whether an account has what it pays for (of `product`, unless ""): active or trialing; past
+// due while Polar still tries the card.
+fn polarActive(user: string, product: string): bool
+  let rows = PolarSubscriptionKept.find({user})?
+  return rows.some(s => (product == "" || s.product == product) && ["active", "trialing", "past_due"].includes(s.status))
+
+// Whether an account is granted a benefit now (its id): read from the rows, kept by the events.
+fn polarCan(user: string, benefit: string): bool = PolarGrant.has({user, benefit})?
+
+server fn polarMine(): PolarSubscriptionKept[] requires signedIn
+  let me = auth.me()?
+  return PolarSubscriptionKept.find({user: me?.id ?? ""}, {order: "updated desc"})?
+
+server every 86400000
+  PolarEvent.del({at: before(now() - 30 * 86400000)})?

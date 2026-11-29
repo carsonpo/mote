@@ -1,0 +1,144 @@
+// A base's changes, told to the program: Airtable's webhooks. Airtable does not post the
+// change itself: it pings the program's address that something changed, signed, and the
+// program reads the changes (payloads) from the webhook, from where it last was. So:
+//
+//   1. `airtableWatch(base, table, address, token)` makes a webhook at Airtable for a table's
+//      records (the program's address is `<the site>/airtable/webhook`) and keeps it
+//      (AirtableHook), with the secret Airtable gives once to check its pings by;
+//   2. each ping is checked (`X-Airtable-Content-MAC`: `hmac-sha256=` and the hex of an
+//      HMAC-SHA256 of the body, under that secret, read from base64), answered at once, and
+//      the reading handed to a job;
+//   3. the job reads every payload after the webhook's cursor, tells the program each table's
+//      change once (by the base's transaction number, AirtableSeen), and moves the cursor;
+//   4. each day, a webhook that would lapse within two days is refreshed (Airtable lets one go
+//      seven days after it was made or last refreshed).
+//
+//   use "pkg:airtable/webhooks.mote"          (it takes airtable.mote)
+//
+// The program's hook, optional (false or a failure is not a no to Airtable, but a job that
+// fails and is tried again from the same payload: make it safe to run twice):
+//
+//   fn airtableChanged(c: AirtableChanged): bool      records of a table were made, changed
+//                                                     or deleted
+use "./airtable.mote"
+
+shape AirtableChanged
+  base: string
+  table: string
+  // The ids of the records made, changed, and deleted.
+  created: string[]
+  changed: string[]
+  destroyed: string[]
+  // The cells of those made and changed, now: by record id, then by field id.
+  cells: json
+  // What made the change: "client" (a person in Airtable), "publicApi", "formSubmission",
+  // "automation", "system", …
+  source: string
+  // When (ISO 8601), and the base's transaction it was.
+  at: string
+  transaction: number
+
+wants fn airtableChanged(c: AirtableChanged): bool = true
+
+// A webhook of Airtable's that this program made. `mac` is the secret its pings are signed
+// with, as Airtable gave it (base64): Airtable shows it once, when the webhook is made.
+model AirtableHook
+  id: string key
+  base: string
+  table: string
+  mac: string
+  // The next payload to read (Airtable counts from 1).
+  cursor: number = 1
+  // When Airtable will let it go (ISO 8601).
+  expires: string = ""
+  at: time = now
+
+// Each change told, once: `<base>:<transaction>`.
+model AirtableSeen
+  key: string key
+  at: time = now
+  index at
+
+// A webhook for the changes to a table's records, pinging `address`.
+fn airtableWatch(base: string, table: string, address: string, token: string): AirtableHook
+  let j = airtableCall("POST", base, `/v0/bases/${url.encode(base)}/webhooks`, {notificationUrl: address, specification: {options: {filters: {dataTypes: ["tableData"], recordChangeScope: table}}}}, token, 0)?
+  let id = airtableText(j.id)
+  return AirtableHook.add({id, base, table, mac: airtableText(j.macSecretBase64), expires: airtableText(j.expirationTime)})?
+
+// A webhook let go, at Airtable and here.
+fn airtableUnwatch(id: string, token: string)
+  let h = AirtableHook.get(id)?
+  if h == none return
+  airtableCall("DELETE", h.base, `/v0/bases/${url.encode(h.base)}/webhooks/${url.encode(id)}`, none, token, 0)?
+  AirtableHook.del({id})?
+
+// Whether a ping's `X-Airtable-Content-MAC` is the one for this body under the webhook's
+// secret (as Airtable gives it, in base64).
+// (webhook.check, with a scheme of Airtable's: hex HMAC-SHA256 of the body, under the
+// secret's base64, after `hmac-sha256=`.)
+fn airtableSigned(header: string, body: string, mac: string): bool = airtableChecked(header, body, mac) else err => false
+
+fn airtableChecked(header: string, body: string, mac: string): bool
+  webhook.check({body, headers: {"x-airtable-content-mac": header}}, {hmac: "sha256", over: ["body"], encoding: "hex", header: "x-airtable-content-mac", prefix: "hmac-sha256=", key: "base64"}, mac)?
+  return true
+
+// Airtable pings here. Nothing is believed before the signature is: the body names its
+// webhook, whose secret checks it.
+server route POST "/airtable/webhook"(req) requires anyone limit 600 per minute by ip
+  let body = req.text()?
+  let ping = (JSON.parse(body) else err => none)
+  let id = airtableText(ping?.webhook?.id)
+  let hook = id == "" ? none : AirtableHook.get(id)?
+  if hook == none || !airtableSigned(req.header("x-airtable-content-mac") ?? "", body, hook.mac)
+    log.warn("airtable: a ping was refused", {webhook: id})
+    return {status: 401, json: {error: "that ping is not signed by a webhook of this program's"}}
+  airtablePull(id)
+  return {status: 200, json: {received: true}}
+
+fn airtableIds(v: json): string[]
+  if v == none return []
+  return Object.keys(v)
+
+// A payload's change to each table it names.
+fn airtableChangesOf(base: string, p: json): AirtableChanged[]
+  let out: AirtableChanged[] = []
+  let tables = p.changedTablesById ?? {}
+  for table in Object.keys(tables)
+    let t = tables[table]
+    let cells = {}
+    for id in airtableIds(t.createdRecordsById)
+      cells[id] = t.createdRecordsById[id]?.cellValuesByFieldId ?? {}
+    for id in airtableIds(t.changedRecordsById)
+      cells[id] = t.changedRecordsById[id]?.current?.cellValuesByFieldId ?? {}
+    out.push({base, table, created: airtableIds(t.createdRecordsById), changed: airtableIds(t.changedRecordsById), destroyed: airtableArr(t.destroyedRecordIds).map(x => airtableText(x)), cells, source: airtableText(p.actionMetadata?.source), at: airtableText(p.timestamp), transaction: Number(p.baseTransactionNumber ?? 0) || 0})
+  return out
+
+// Every payload after the webhook's cursor, each told once, the cursor moved after each page.
+job fn airtablePull(id: string) unique retries=8
+  let h = AirtableHook.get(id)?
+  if h == none return
+  let cursor = h.cursor
+  while true
+    let j = airtableCall("GET", h.base, `/v0/bases/${url.encode(h.base)}/webhooks/${url.encode(id)}/payloads?cursor=${cursor}`, none, "", 0)?
+    for p in airtableArr(j.payloads)
+      let key = `${h.base}:${p.baseTransactionNumber ?? ""}:${airtableText(p.timestamp)}`
+      if AirtableSeen.get(key)? != none
+        continue
+      for c in airtableChangesOf(h.base, p)
+        airtableChanged(c)?
+      AirtableSeen.add({key}) else none
+    let next = Number(j.cursor ?? cursor) || cursor
+    AirtableHook.set(id, {cursor: next})?
+    if j.mightHaveMore != true || next == cursor
+      break
+    cursor = next
+
+// Each day: a webhook that would lapse within two days is refreshed; what is kept of changes
+// told goes after a month.
+server every 86400000
+  for h in AirtableHook.find({})?
+    if h.expires != "" && Date.parse(h.expires) - now() < 2 * 86400000
+      let j = airtableCall("POST", h.base, `/v0/bases/${url.encode(h.base)}/webhooks/${url.encode(h.id)}/refresh`, {}, "", 0) else err => none
+      if j != none
+        AirtableHook.set(h.id, {expires: airtableText(j.expirationTime)}) else none
+  AirtableSeen.del({at: before(now() - 30 * 86400000)})?

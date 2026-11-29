@@ -1,0 +1,324 @@
+// AWS: the core every service of this extension is over. Who the back end is (keys of its
+// own, or a role's keys lent for a while and fetched again before they end), where each
+// service is, a request signed with SigV4 (sigv4.mote), and the four ways AWS's services
+// speak: JSON (1.0 and 1.1, an `X-Amz-Target` naming the call), the query API (a form, and
+// XML back), and REST with JSON or XML. Each service is a file of its own beside this one:
+//
+//   use "pkg:aws/sqs.mote"        (each takes this file itself)
+//
+// Settings of the back end's surroundings, as AWS's own tools read them:
+//
+//   AWS_REGION                  the region (AWS_DEFAULT_REGION too); us-east-1 unsaid
+//   AWS_ACCESS_KEY_ID           an access key's id, for keys of the back end's own
+//   AWS_SECRET_ACCESS_KEY       its secret: read with `secret(…, "")`, so it may be unset (a
+//                               back end on AWS has a role, not keys), never logged
+//   AWS_SESSION_TOKEN           with keys lent for a while (also a secret that may be unset)
+//   AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN (AWS_ROLE_SESSION_NAME): a role taken with
+//                               a token in a file (EKS's IAM roles for service accounts):
+//                               STS AssumeRoleWithWebIdentity
+//   AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, or _FULL_URI with AWS_CONTAINER_AUTHORIZATION_TOKEN
+//                               (or _TOKEN_FILE): a task's role in ECS, EKS Pod Identity
+//   (none of those)             the instance's role, from its metadata service (IMDSv2);
+//                               AWS_EC2_METADATA_DISABLED=true to not ask
+//   AWS_ENDPOINT_URL            another address for every service (a stand-in, LocalStack);
+//   AWS_ENDPOINT_URL_<SERVICE>  for one: AWS_ENDPOINT_URL_SQS, _DYNAMODB, _BEDROCK_RUNTIME, …
+//
+// Keys that are lent (by STS, a container, an instance) are kept in AwsLent until five
+// minutes before they end, and fetched again then; a request refused because its token
+// ended (ExpiredToken) drops them and is signed again once.
+//
+// Every call can fail, with a sentence and a kind: "auth" (refused: the keys, the
+// signature, a policy), "missing" (no such queue, table, function, …), "conflict" (a
+// condition did not hold), "limited" (throttled, after the tries), "invalid", "aws" (5xx),
+// "offline". `data` has {status, code, said, request}: AWS's own code and words.
+use "./sigv4.mote"
+
+fn awsOr(said: string, unset: string): string = said == "" ? unset : said
+
+// An address with no / at its end.
+fn awsBare(address: string): string
+  let out = address
+  while out.endsWith("/")
+    out = out.slice(0, -1)
+  return out
+
+fn awsRegion(): string = awsOr(env("AWS_REGION"), awsOr(env("AWS_DEFAULT_REGION"), "us-east-1"))
+
+// ---- Who the back end is
+
+// Keys lent for a while, kept until a little before they end. (Hidden: not on the admin page.)
+model AwsLent
+  source: string key
+  id: string
+  secret: string hidden
+  token: string hidden
+  until: number
+
+shape AwsCreds
+  keys: AwsKeys
+  // When they end, in milliseconds (0: they do not).
+  until: number
+  source: string
+
+// The keys of the back end's own, if it was given some.
+fn awsStatic(): AwsKeys?
+  let id = env("AWS_ACCESS_KEY_ID")
+  if id == "" return none
+  return {id, secret: secret("AWS_SECRET_ACCESS_KEY", ""), token: secret("AWS_SESSION_TOKEN", "")}
+
+// Which way the back end is given its keys, as the settings say.
+fn awsSource(): string
+  if env("AWS_ACCESS_KEY_ID") != "" return "static"
+  if env("AWS_WEB_IDENTITY_TOKEN_FILE") != "" && env("AWS_ROLE_ARN") != "" return "web-identity"
+  if env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") != "" || env("AWS_CONTAINER_CREDENTIALS_FULL_URI") != "" return "container"
+  if env("AWS_EC2_METADATA_DISABLED").toLowerCase() == "true" return "none"
+  return "instance"
+
+// A text file anywhere on the machine (a token a container was given).
+fn awsReadFile(path: string): string
+  let slash = path.lastIndexOf("/")
+  let folder = fs.folder(slash <= 0 ? "/" : path.slice(0, slash)) else err => fail(`The file ${path} is not there.`, {kind: "auth"})?
+  return (folder.text(path.slice(slash + 1)) else err => fail(`The file ${path} cannot be read.`, {kind: "auth"})?).trim()
+
+// "2026-03-01T09:00:00Z" (or "…T09:00:00.000Z"), as milliseconds.
+fn awsWhen(text: string): number
+  let at = Date.parse(text)
+  return at > 0 ? at : 0
+
+// From the container's endpoint: ECS's (169.254.170.2 and a path), or one given whole, with
+// the token it asks for.
+fn awsFromContainer(): AwsCreds
+  let relative = env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+  let address = relative != "" ? `http://169.254.170.2${relative}` : env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+  let tokenFile = env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+  let token = tokenFile != "" ? awsReadFile(tokenFile)? : secret("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
+  let headers = token == "" ? {} : {authorization: token}
+  let a = net.send("GET", address, {headers, retries: 2, timeout: 5000}) else err => fail("The container's credentials endpoint did not answer.", {kind: "offline"})?
+  if !a.ok fail(`The container's credentials endpoint refused: ${a.status} ${a.text.slice(0, 200)}`, {kind: "auth", data: {status: a.status}})?
+  let j = a.json ?? {}
+  return {keys: {id: `${j.AccessKeyId ?? ""}`, secret: `${j.SecretAccessKey ?? ""}`, token: `${j.Token ?? ""}`}, until: awsWhen(`${j.Expiration ?? ""}`), source: "container"}
+
+// From the instance's metadata service, IMDSv2: a token first (PUT, for six hours), then the
+// role's name, then its keys.
+fn awsFromInstance(): AwsCreds
+  let base = awsBare(awsOr(env("AWS_EC2_METADATA_SERVICE_ENDPOINT"), "http://169.254.169.254"))
+  let t = net.send("PUT", `${base}/latest/api/token`, {headers: {"x-aws-ec2-metadata-token-ttl-seconds": "21600"}, timeout: 2000}) else err => fail("This is not an EC2 instance (its metadata service did not answer), and no other AWS keys were given: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or run it with a role.", {kind: "auth"})?
+  if !t.ok fail(`The instance's metadata service gave no token: ${t.status}.`, {kind: "auth"})?
+  let headers = {"x-aws-ec2-metadata-token": t.text}
+  let r = net.send("GET", `${base}/latest/meta-data/iam/security-credentials/`, {headers, retries: 2, timeout: 2000}) else err => fail("The instance's metadata service did not answer.", {kind: "offline"})?
+  if !r.ok fail("This instance has no role (iam/security-credentials is empty): give it an instance profile.", {kind: "auth"})?
+  let role = r.text.trim().split("\n")[0]
+  let k = net.send("GET", `${base}/latest/meta-data/iam/security-credentials/${url.encode(role)}`, {headers, retries: 2, timeout: 2000}) else err => fail("The instance's metadata service did not answer.", {kind: "offline"})?
+  let j = k.json ?? {}
+  if !k.ok || `${j.Code ?? "Success"}` != "Success" fail(`The instance's role gave no keys: ${j.Code ?? k.status}.`, {kind: "auth"})?
+  return {keys: {id: `${j.AccessKeyId ?? ""}`, secret: `${j.SecretAccessKey ?? ""}`, token: `${j.Token ?? ""}`}, until: awsWhen(`${j.Expiration ?? ""}`), source: "instance"}
+
+// A role taken with a token in a file: STS's AssumeRoleWithWebIdentity, which is not signed
+// (the token is who is asking).
+fn awsFromWebIdentity(): AwsCreds
+  let token = awsReadFile(env("AWS_WEB_IDENTITY_TOKEN_FILE"))?
+  let session = awsOr(env("AWS_ROLE_SESSION_NAME"), `mote-${now()}`)
+  let base = awsEndpoint("sts")
+  let form = {Action: "AssumeRoleWithWebIdentity", Version: "2011-06-15", RoleArn: env("AWS_ROLE_ARN"), RoleSessionName: session, WebIdentityToken: token, DurationSeconds: "3600"}
+  let a = net.send("POST", `${base}/`, {form, timeout: 10000}) else err => fail("STS did not answer.", {kind: "offline"})?
+  if !a.ok awsXmlRefused("take the role", a)?
+  let doc = xml.parse(a.text)?
+  let c = xml.find(doc, "AssumeRoleWithWebIdentityResult/Credentials")
+  if c == none fail("STS gave no credentials.", {kind: "aws"})?
+  return {keys: {id: xml.text(c, "AccessKeyId"), secret: xml.text(c, "SecretAccessKey"), token: xml.text(c, "SessionToken")}, until: awsWhen(xml.text(c, "Expiration")), source: "web-identity"}
+
+// The back end's keys now: its own, or those lent and kept, or lent again.
+fn awsCredentials(): AwsCreds
+  let own = awsStatic()
+  if own != none return {keys: own, until: 0, source: "static"}
+  let source = awsSource()
+  if source == "none" fail("There are no AWS keys: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or run with a role (AWS_EC2_METADATA_DISABLED is true, so the instance is not asked).", {kind: "auth"})?
+  let kept = AwsLent.get(source)?
+  if kept != none && kept.until - now() > 300000
+    return {keys: {id: kept.id, secret: kept.secret ?? "", token: kept.token ?? ""}, until: kept.until, source}
+  let fresh = source == "web-identity" ? awsFromWebIdentity()? : source == "container" ? awsFromContainer()? : awsFromInstance()?
+  if fresh.keys.id == "" || fresh.keys.secret == "" fail(`The ${source} credentials came back without keys.`, {kind: "auth"})?
+  // (Keys that do not say when they end are kept for an hour.)
+  let until = fresh.until > 0 ? fresh.until : now() + 3600000
+  if kept == none
+    AwsLent.add({source, id: fresh.keys.id, secret: fresh.keys.secret, token: fresh.keys.token, until}) else none
+  else
+    AwsLent.set(source, {id: fresh.keys.id, secret: fresh.keys.secret, token: fresh.keys.token, until}) else none
+  return {keys: fresh.keys, until, source}
+
+// Lent keys AWS said had ended: forgotten, so that the next request fetches new ones.
+fn awsForget()
+  for source in ["web-identity", "container", "instance"]
+    if AwsLent.get(source)? != none
+      AwsLent.del(source) else false
+
+// ---- Where each service is
+
+// A service's name as its address begins and as it is signed for, and as its setting is
+// named (AWS_ENDPOINT_URL_<ID>).
+shape AwsService
+  host: string
+  signing: string
+  id: string
+
+fn awsService(name: string): AwsService
+  if name == "ses" return {host: "email", signing: "ses", id: "SESV2"}
+  if name == "bedrock" return {host: "bedrock-runtime", signing: "bedrock", id: "BEDROCK_RUNTIME"}
+  if name == "events" return {host: "events", signing: "events", id: "EVENTBRIDGE"}
+  if name == "secrets" return {host: "secretsmanager", signing: "secretsmanager", id: "SECRETS_MANAGER"}
+  return {host: name, signing: name, id: name.toUpperCase().replaceAll("-", "_")}
+
+// The address of a service: its setting, else AWS_ENDPOINT_URL, else AWS's, in the region.
+fn awsEndpoint(name: string): string
+  let s = awsService(name)
+  let one = env(`AWS_ENDPOINT_URL_${s.id}`)
+  if one != "" return awsBare(one)
+  let all = env("AWS_ENDPOINT_URL")
+  if all != "" return awsBare(all)
+  return `https://${s.host}.${awsRegion()}.amazonaws.com`
+
+// ---- A request
+
+// A request to a service. `path` as it is (encoded when sent); `query` and `headers` as
+// pairs; `body` bytes ("" for none); `tries`: how many times in all, for a call that may be
+// asked again (1 for one that must not be).
+shape AwsRequest
+  service: string
+  method: string
+  path: string
+  query: AwsPair[]
+  headers: AwsPair[]
+  body: bytes
+  tries: number
+  // Read the answer as bytes (`a.bytes`), not text.
+  bytes: bool?
+
+// What AWS answered: as net.send gives it.
+shape AwsAnswer
+  status: number
+  ok: bool
+  headers: json
+  text: string
+  json: json
+  bytes: bytes
+
+fn awsKind(status: number, code: string): string
+  let c = code.toLowerCase()
+  if c.includes("throttl") || c.includes("toomanyrequests") || c.includes("limitexceeded") || c == "slowdown" || c == "provisionedthroughputexceededexception" || c == "requestlimitexceeded" || status == 429 return "limited"
+  if c.includes("conditionalcheckfailed") || c.includes("transactioncanceled") || c.includes("transactionconflict") || c == "preconditionfailed" || status == 409 || status == 412 return "conflict"
+  if c.includes("notfound") || c.startsWith("nosuch") || c.includes("nonexistent") || c.includes("doesnotexist") || status == 404 return "missing"
+  if status == 401 || status == 403 || c.includes("accessdenied") || c.includes("unrecognizedclient") || c.includes("signature") || c.includes("expiredtoken") || c.includes("invalidclienttokenid") || c.includes("notauthorized") return "auth"
+  if status >= 500 return "aws"
+  return "invalid"
+
+// Whether a refusal is worth asking again: throttled, or AWS broke.
+fn awsAgain(status: number, code: string): bool = status >= 500 || awsKind(status, code) == "limited"
+
+// AWS's code in an answer of any of its ways: JSON's `__type` (after any `#`), the
+// x-amzn-errortype header, XML's <Code>.
+fn awsCode(a: AwsAnswer): string
+  let said = `${a.json?.__type ?? a.json?.code ?? a.json?.Code ?? a.headers["x-amzn-errortype"] ?? ""}`
+  if said != ""
+    let hash = said.lastIndexOf("#")
+    return (hash >= 0 ? said.slice(hash + 1) : said).split(":")[0]
+  let doc = xml.parse(a.text) else err => none
+  if doc != none
+    return doc.local == "Code" ? doc.text : (xml.find(doc, "Error/Code") ?? xml.find(doc, "Code"))?.text ?? ""
+  return ""
+
+fn awsSaid(a: AwsAnswer): string
+  let said = `${a.json?.message ?? a.json?.Message ?? ""}`
+  if said != "" return said
+  let doc = xml.parse(a.text) else err => none
+  if doc != none
+    return (xml.find(doc, "Error/Message") ?? xml.find(doc, "Message"))?.text ?? ""
+  return ""
+
+// A refusal, as a failure with AWS's own code and words.
+fn awsRefused(what: string, a: AwsAnswer)
+  let code = awsCode(a)
+  let said = awsSaid(a)
+  let request = `${a.headers["x-amzn-requestid"] ?? a.headers["x-amz-request-id"] ?? ""}`
+  log.warn(`aws: ${what} was refused`, {status: a.status, code, request})
+  fail(`AWS refused to ${what}: ${code == "" ? a.status : code}${said == "" ? "" : `, ${said}`}`, {kind: awsKind(a.status, code), data: {status: a.status, code, said, request}})?
+
+fn awsXmlRefused(what: string, a: json)
+  awsRefused(what, {status: a.status, ok: a.ok, headers: a.headers, text: a.text, json: none, bytes: bytes("")})?
+
+// One request, signed, sent, and asked again (signed again) while AWS is busy or broke, up to
+// its tries, after half a second, a second, two…; once more with new keys if the keys it was
+// signed with had ended.
+fn awsSend(r: AwsRequest): AwsAnswer
+  let base = awsEndpoint(r.service)
+  let s = awsService(r.service)
+  let scheme = base.slice(0, base.indexOf("://") + 3)
+  let rest = base.slice(scheme.length)
+  let slash = rest.indexOf("/")
+  let host = slash < 0 ? rest : rest.slice(0, slash)
+  let prefix = slash < 0 ? "" : rest.slice(slash)
+  let payload = crypto.hash(r.body)?
+  let n = 0
+  let renewed = false
+  while true
+    n += 1
+    let creds = awsCredentials()?
+    let signed = awsSign(creds.keys, {method: r.method, host, path: `${prefix}${r.path}`, query: r.query, headers: r.headers, payload}, awsHeader(awsRegion(), s.signing), now())?
+    let sending = {}
+    for h in signed.headers
+      sending[h.name] = h.value
+    let address = `${scheme}${host}${signed.path}${signed.query == "" ? "" : `?${signed.query}`}`
+    let a = net.send(r.method, address, {headers: sending, body: r.body.length > 0 ? r.body : none, bytes: r.bytes == true, timeout: 60000}) else err => none
+    if a == none
+      if n < r.tries
+        time.sleep(500 * Math.pow(2, n - 1))
+        continue
+      fail(`AWS (${r.service}) did not answer.`, {kind: "offline"})?
+    let answer: AwsAnswer = {status: a.status, ok: a.ok, headers: a.headers, text: a.text, json: a.json, bytes: a.bytes}
+    if a.ok return answer
+    let code = r.bytes == true ? "" : awsCode(answer)
+    if (code == "ExpiredToken" || code == "ExpiredTokenException" || code == "RequestExpired") && !renewed && creds.source != "static"
+      renewed = true
+      awsForget()?
+      continue
+    if n < r.tries && awsAgain(a.status, code)
+      let after = Number(a.headers["retry-after"] ?? 0) || 0
+      time.sleep(after > 0 ? Math.min(after * 1000, 20000) : Math.min(500 * Math.pow(2, n - 1), 8000))
+      continue
+    return answer
+  return {status: 0, ok: false, headers: {}, text: "", json: none, bytes: bytes("")}
+
+// A JSON request's body: what was not said left out (a field unsaid is not sent as null).
+fn awsClean(v: json): json
+  if v == none return none
+  if Array.isArray(v) return v.map(awsClean)
+  if !JSON.stringify(v).startsWith("{") return v
+  let out = {}
+  for k in Object.keys(v)
+    if v[k] != none
+      out[k] = awsClean(v[k])
+  return out
+
+// ---- The four ways
+
+// JSON 1.0 (DynamoDB, SQS) or 1.1 (Secrets Manager, SSM, EventBridge, …): a POST to /, the
+// call named in X-Amz-Target ("DynamoDB_20120810.GetItem").
+fn awsJson(service: string, version: string, target: string, body: json, tries: number, what: string): json
+  let a = awsSend({service, method: "POST", path: "/", query: [], headers: [{name: "content-type", value: `application/x-amz-json-${version}`}, {name: "x-amz-target", value: target}], body: bytes(JSON.stringify(awsClean(body))), tries})?
+  if !a.ok awsRefused(what, a)?
+  return a.json ?? {}
+
+// The query API (SNS, STS, SES classic): a form with Action and Version and the call's own
+// fields (already flat: "Attributes.entry.1.key"), and XML back: the element `<Action>Result`.
+fn awsQueryCall(service: string, version: string, action: string, fields: AwsPair[], tries: number, what: string): json
+  let form = [{name: "Action", value: action}, {name: "Version", value: version}, ...fields].map(p => `${awsEncode(p.name, false)}=${awsEncode(p.value, false)}`).join("&")
+  let a = awsSend({service, method: "POST", path: "/", query: [], headers: [{name: "content-type", value: "application/x-www-form-urlencoded; charset=utf-8"}], body: bytes(form), tries})?
+  if !a.ok awsRefused(what, a)?
+  let doc = xml.parse(a.text)?
+  return xml.find(doc, `${action}Result`) ?? doc
+
+// REST with JSON (Lambda, SES v2, Bedrock): a method and a path, JSON each way.
+fn awsRest(service: string, method: string, path: string, query: AwsPair[], body: json, tries: number, what: string): json
+  let headers: AwsPair[] = body == none ? [] : [{name: "content-type", value: "application/json"}]
+  let a = awsSend({service, method, path, query, headers, body: body == none ? bytes("") : bytes(JSON.stringify(awsClean(body))), tries})?
+  if !a.ok awsRefused(what, a)?
+  return a.json ?? {}

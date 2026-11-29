@@ -1,0 +1,172 @@
+// A provider's tokens, kept for calls to its API in a person's name: the Slack, GitHub or
+// Google extension a program writes asks `oauthToken(githubProvider(), user)` for an
+// access token that is good now, and this file refreshes it when it has ended. Taken with
+//
+//   use "pkg:oauth/tokens.mote"
+//
+// beside a provider whose `keep` is on (GITHUB_KEEP=1, GOOGLE_KEEP=1, …), and one secret:
+//
+//   OAUTH_TOKEN_KEY   what the tokens are sealed with (AES-256-GCM: crypto.seal). 32 random
+//                     bytes as hex (`openssl rand -hex 32`). Whoever reads the database
+//                     without it reads nothing of the tokens.
+//
+// A token is kept in OauthGrant, sealed and bound to its row (`aad`: provider and person),
+// so that a sealed token copied into another person's row does not open. A refresh token
+// the provider turns over at each use (rotation) is kept as the new one; a refresh the
+// provider refuses (`invalid_grant`: the person took the access back, or the token ended)
+// takes the row away, and the call fails with the kind "connect": the person connects again.
+use "./oauth.mote"
+
+// Told when a person's grant is gone: they disconnected, the program revoked it, or the
+// provider refused its refresh token (`why`: "revoked" or "refused"). For a program that
+// keeps something of its own beside it (a GitHub repository chosen, a Slack channel).
+wants fn oauthRevoked(provider: string, user: string, why: string): bool = true
+
+model OauthGrant
+  provider: string
+  // An account's id, or "app" (and `client:<scope>`, machine.mote) for the back end's own.
+  user: string
+  sub: string = ""
+  access: bytes
+  refresh: bytes? = none
+  // When the access token ends (none said: an hour after it was given).
+  until: time
+  scope: string = ""
+  // Counted up by whoever refreshes, so that two at once do not both spend a refresh token.
+  turn: number = 0
+  at: time = now
+  unique provider, user
+
+// What a page may be told of a grant: nothing that is a token.
+shape OauthConnected
+  provider: string
+  scope: string
+  until: time
+  refreshes: bool
+  at: time
+
+fn oauthSealWith(): string = secret("OAUTH_TOKEN_KEY")
+
+fn oauthAad(provider: string, user: string): string = `oauth grant|${provider}|${user}`
+
+fn oauthSealed(provider: string, user: string, token: string): bytes = crypto.seal(oauthSealWith(), token, {aad: oauthAad(provider, user)})?
+
+fn oauthOpened(provider: string, user: string, sealed: bytes): string = (crypto.open(oauthSealWith(), sealed, {aad: oauthAad(provider, user)})?).text()
+
+// When an answer's access token ends: `expires_in` seconds from now; an hour if it does
+// not say; a long time for one that never ends (GitHub's OAuth apps').
+fn oauthUntil(p: OauthProvider, tokens: json): number
+  let seconds = Number(tokens.expires_in)
+  if seconds > 0 return now() + seconds * 1000
+  return now() + (p.kind == "github" ? 3650 * 86400000 : 3600000)
+
+// Keeps what the provider gave for a person: the access token, and the refresh token if
+// it gave one (Google gives one only when consent is asked: the one kept stays).
+fn oauthKeepGrant(p: OauthProvider, user: string, sub: string, tokens: json)
+  let access = oauthText(tokens.access_token)
+  if access == "" return
+  let refresh = oauthText(tokens.refresh_token)
+  let sealedAccess = oauthSealed(p.name, user, access)?
+  let sealedRefresh = refresh == "" ? none : oauthSealed(p.name, user, refresh)?
+  let scope = oauthText(tokens.scope).slice(0, 2000)
+  let row = OauthGrant.one({provider: p.name, user})?
+  if row == none
+    OauthGrant.add({provider: p.name, user, sub, access: sealedAccess, refresh: sealedRefresh, until: oauthUntil(p, tokens), scope})?
+  else
+    OauthGrant.set(row.id, {sub: sub == "" ? row.sub : sub, access: sealedAccess, refresh: sealedRefresh ?? row.refresh, until: oauthUntil(p, tokens), scope: scope == "" ? row.scope : scope, at: now()})?
+
+// What oauth.mote asks of this file after a sign-in or a connect of a provider that keeps.
+fn oauthKeep(p: OauthProvider, user: string, sub: string, tokens: json): bool
+  oauthKeepGrant(p, user, sub, tokens)?
+  return true
+
+// The token endpoint, with the client's own word (its id and secret in the body).
+fn oauthPost(p: OauthProvider, fields: json): json
+  let all: json = {...fields, client_id: p.client, client_secret: p.secret}
+  let answer = net.send("POST", p.token, {headers: {"content-type": "application/x-www-form-urlencoded", accept: "application/json"}, body: url.form(all), timeout: 10000, redirect: "error", max: 262144}) else none
+  if answer == none fail(`${p.label} could not be reached.`, {kind: "offline"})?
+  return {status: answer.status, json: answer.json ?? {}}
+
+// An access token for that person at that provider, good for a minute more at least:
+// the one kept, or a new one by the refresh token. Fails with the kind "connect" when
+// there is none and the person is to connect the provider again; "offline" when the
+// provider cannot be reached; "provider" when it said no for another reason.
+fn oauthToken(given: OauthProvider, user: string): string
+  let row = OauthGrant.one({provider: given.name, user})?
+  if row == none fail(`${given.label} is not connected to this account.`, {kind: "connect"})?
+  if row.until > now() + 60000 return oauthOpened(given.name, user, row.access)?
+  if row.refresh == none
+    fail(`${given.label}'s access has ended: connect ${given.label} again.`, {kind: "connect"})?
+  // (One refreshes; another who asks at the same moment waits for what it gets.)
+  let took = OauthGrant.setAll({id: row.id, turn: row.turn}, {turn: row.turn + 1})?
+  if took != 1
+    let tries = 0
+    while tries < 25
+      tries += 1
+      time.sleep(200)
+      let now2 = OauthGrant.get(row.id)?
+      if now2 == none fail(`${given.label}'s access has ended: connect ${given.label} again.`, {kind: "connect"})?
+      if now2.until > now() + 60000 return oauthOpened(given.name, user, now2.access)?
+    fail(`${given.label} did not give a new token in time.`, {kind: "offline"})?
+  let p = oauthResolved(given)?
+  let answer = oauthPost(p, {grant_type: "refresh_token", refresh_token: oauthOpened(p.name, user, row.refresh ?? bytes(""))?})?
+  let error = oauthText(answer.json.error)
+  if error == "invalid_grant" || error == "unauthorized_client" || answer.status == 401
+    OauthGrant.del(row.id)?
+    log.warn(`${p.name}: a refresh token was refused, and is let go`, {user, error})
+    oauthRevoked(p.name, user, "refused")?
+    fail(`${p.label}'s access was taken back or has ended: connect ${p.label} again.`, {kind: "connect"})?
+  if answer.status >= 500 || answer.status == 429 fail(`${p.label} could not give a new token now.`, {kind: "offline"})?
+  if error != "" || oauthText(answer.json.access_token) == "" fail(`${p.label} did not give a new token (${error.slice(0, 40)}).`, {kind: "provider"})?
+  oauthKeepGrant(p, user, row.sub, answer.json)?
+  return oauthText(answer.json.access_token)
+
+// GET (or another method) at the provider's API, in that person's name: the answer, as
+// `net.send` gives it. A 401 is the token's end: once, a new one is got and it is asked again.
+fn oauthCall(p: OauthProvider, user: string, method: string, address: string, body: json): json
+  let token = oauthToken(p, user)?
+  let options: json = {headers: {authorization: `Bearer ${token}`, accept: "application/json", "user-agent": "mote-oauth"}, timeout: 15000}
+  if body != none options.body = body
+  let answer = net.send(method, address, options)?
+  if answer.status != 401 return answer
+  let row = OauthGrant.one({provider: p.name, user})?
+  if row != none OauthGrant.set(row.id, {until: now()})?
+  let again = oauthToken(p, user)?
+  return net.send(method, address, {...options, headers: {...options.headers, authorization: `Bearer ${again}`}})?
+
+// What an OpenID provider's userinfo endpoint says of that person.
+fn oauthUserinfo(given: OauthProvider, user: string): json
+  let p = oauthResolved(given)?
+  if p.userinfo == "" fail(`${p.label} has no userinfo endpoint.`)?
+  let answer = oauthCall(p, user, "GET", p.userinfo, none)?
+  if !answer.ok fail(`${p.label} did not say (${answer.status}).`, {kind: "provider"})?
+  return answer.json
+
+// Whether, and for what, that person has the provider connected; none if not.
+fn oauthConnected(p: OauthProvider, user: string): OauthConnected?
+  let row = OauthGrant.one({provider: p.name, user})?
+  return row == none ? none : {provider: p.name, scope: row.scope, until: row.until, refreshes: row.refresh != none, at: row.at}
+
+// Takes the access back at the provider (RFC 7009: the refresh token, which takes the
+// access tokens with it, or the access token) and forgets the tokens here. The person's
+// link stays: they still sign in with the provider. GitHub has an API of its own for it.
+fn oauthRevoke(given: OauthProvider, user: string): bool
+  let row = OauthGrant.one({provider: given.name, user})?
+  if row == none return false
+  let p = oauthResolved(given)?
+  let token = oauthOpened(p.name, user, row.refresh ?? row.access)?
+  let hint = row.refresh != none ? "refresh_token" : "access_token"
+  let said = 0
+  if p.kind == "github"
+    let a = net.send("DELETE", `https://api.github.com/applications/${url.encode(p.client)}/grant`, {auth: {user: p.client, password: p.secret}, headers: {accept: "application/vnd.github+json", "user-agent": "mote-oauth"}, body: {access_token: oauthOpened(p.name, user, row.access)?}, timeout: 10000}) else none
+    said = a?.status ?? 0
+  else if p.revoke != ""
+    let a = net.send("POST", p.revoke, {headers: {"content-type": "application/x-www-form-urlencoded"}, body: url.form({token, token_type_hint: hint, client_id: p.client, client_secret: p.secret}), timeout: 10000}) else none
+    said = a?.status ?? 0
+  OauthGrant.del(row.id)?
+  oauthRevoked(p.name, user, "revoked")?
+  if said < 200 || said >= 300 log.warn(`${p.name}: the provider did not say the access was taken back; it is forgotten here`, {status: said})
+  return said >= 200 && said < 300
+
+// What oauth.mote asks of this file when someone disconnects a provider.
+fn oauthForget(p: OauthProvider, user: string): bool = oauthRevoke(p, user)?

@@ -1,0 +1,142 @@
+// The mail extension's own tests: what each provider is sent (`sent(net)`), what is made of
+// its answers, the suppression list, Markdown, and Resend's signatures. Run them from a
+// program that takes the extension:
+//
+//   use "pkg:mail/mail.mote"
+//   use "pkg:mail/webhooks.mote"
+//   use "pkg:mail/tests.mote"
+//
+// and `mote test app.mote` (tests/svc_mail/unit.mote in Mote's repository). The route, with
+// stand-ins of both services, is the run: tests/all.sh real_svc_mail.
+
+// A Svix signature, as Resend's webhooks carry one, for a body under a secret.
+fn mailTestSign(id: string, stamp: string, body: string, key: string): string
+  let raw = bytes.base64(key.slice(6))?
+  return `v1,${crypto.hmac(raw, `${id}.${stamp}.${body}`)?.base64()}`
+
+test "mail: Resend is sent JSON with the key as a bearer, every field it takes, and an idempotency key"
+  given secret "MAIL_KEY" is "re_test_0123456789"
+  given env "MAIL_FROM" is "Shop <hello@shop.test>"
+  given net "https://api.resend.com/emails" answers {status: 200, json: {id: "49a3999c"}}
+  trusted
+    let out = mailSend({to: ["Ada <ada@shop.test>"], cc: ["bo@shop.test"], bcc: ["audit@shop.test"], replyTo: "help@shop.test", subject: "Your order", html: "<p>Hi</p>", text: "Hi", attachments: [{name: "receipt.txt", data: bytes("paid"), type: "text/plain"}], tags: [{name: "kind", value: "receipt"}], headers: [{name: "List-Unsubscribe", value: "<https://shop.test/u/1>"}], key: "receipt-17"})?
+    expect [out.id, out.provider, out.to.join(","), out.suppressed.length] == ["49a3999c", "resend", "Ada <ada@shop.test>", 0]
+    let s = sent(net)[0]
+    expect s.headers["authorization"] == "Bearer re_test_0123456789"
+    expect s.headers["idempotency-key"] == "receipt-17"
+    expect s.headers["content-type"] == "application/json"
+    let b = s.body
+    expect [b.from, b.to[0], b.cc[0], b.bcc[0], b.reply_to, b.subject, b.html, b.text] == ["Shop <hello@shop.test>", "Ada <ada@shop.test>", "bo@shop.test", "audit@shop.test", "help@shop.test", "Your order", "<p>Hi</p>", "Hi"]
+    expect [b.attachments[0].filename, b.attachments[0].content, b.attachments[0].content_type] == ["receipt.txt", "cGFpZA==", "text/plain"]
+    expect [b.tags[0].name, b.tags[0].value, b.headers["List-Unsubscribe"]] == ["kind", "receipt", "<https://shop.test/u/1>"]
+    // (What was not said is not sent.)
+    expect JSON.stringify(b).includes("scheduled_at") == false
+
+test "mail: a message for later says when, in UTC; and is taken back"
+  given secret "MAIL_KEY" is "re_test_0123456789"
+  given env "MAIL_FROM" is "hello@shop.test"
+  given net "https://api.resend.com/emails" answers {status: 200, json: {id: "later-1"}}
+  given net "https://api.resend.com/emails/later-1/cancel" answers {status: 200, json: {object: "email", id: "later-1"}}
+  clock "2026-03-01T09:00"
+  trusted
+    mailSend({to: ["ada@shop.test"], subject: "Tomorrow", text: "See you", at: now() + 86400000})?
+    expect sent(net)[0].body.scheduled_at == "2026-03-02T09:00:00Z"
+    expect mailCancel("later-1")
+    expect sent(net)[1].method == "POST"
+
+test "mail: a message that is not whole is refused before anything is sent"
+  given secret "MAIL_KEY" is "re_test_0123456789"
+  given env "MAIL_FROM" is "hello@shop.test"
+  trusted
+    expect mailSend({to: [], subject: "x", text: "y"}) fails kind "invalid"
+    expect mailSend({to: ["not an address"], subject: "x", text: "y"}) fails "That is not an address: not an address"
+    expect mailSend({to: ["ada@shop.test\r\nBcc: all@shop.test"], subject: "x", text: "y"}) fails kind "invalid"
+    expect mailSend({to: ["ada@shop.test"], subject: "x"}) fails "A message says something: give it html or text."
+    expect sent(net).length == 0
+
+test "mail: what the service refuses is its words, with a kind"
+  given secret "MAIL_KEY" is "re_test_0123456789"
+  given env "MAIL_FROM" is "hello@shop.test"
+  given net "https://api.resend.com/emails" answers {status: 422, json: {statusCode: 422, name: "validation_error", message: "The shop.test domain is not verified."}}
+  trusted
+    expect mailSend({to: ["ada@shop.test"], subject: "x", text: "y"}) fails "The mail service did not take the message: The shop.test domain is not verified."
+    expect mailSend({to: ["ada@shop.test"], subject: "x", text: "y"}) fails kind "invalid"
+  given net "https://api.resend.com/emails" answers {status: 429, json: {name: "daily_quota_exceeded", message: "You have reached your daily email sending quota."}}
+  trusted
+    expect mailSend({to: ["ada@shop.test"], subject: "x", text: "y"}) fails kind "limited"
+
+test "mail: an address on the suppression list is left out, and a message only for them is not sent"
+  given secret "MAIL_KEY" is "re_test_0123456789"
+  given env "MAIL_FROM" is "hello@shop.test"
+  given net "https://api.resend.com/emails" answers {status: 200, json: {id: "m1"}}
+  trusted
+    mailSuppress("Bo <BO@shop.test>", "bounced", "550 no such user")?
+    expect mailIsSuppressed("bo@shop.test")
+    expect mailSend({to: ["bo@shop.test"], subject: "x", text: "y"}) fails kind "suppressed"
+    expect sent(net).length == 0
+    let out = mailSend({to: ["ada@shop.test", "bo@shop.test"], cc: ["Bo <bo@shop.test>"], subject: "x", text: "y"})?
+    expect [out.to.join(","), out.suppressed.join(",")] == ["ada@shop.test", "bo@shop.test,Bo <bo@shop.test>"]
+    expect sent(net)[0].body.to == ["ada@shop.test"]
+    expect sent(net)[0].body.cc == []
+    expect mailUnsuppress("bo@shop.test")
+    expect mailIsSuppressed("bo@shop.test") == false
+
+test "mail: a batch is one request to Resend, and leaves out who is suppressed"
+  given secret "MAIL_KEY" is "re_test_0123456789"
+  given env "MAIL_FROM" is "hello@shop.test"
+  given net "https://api.resend.com/emails/batch" answers {status: 200, json: {data: [{id: "b1"}, {id: "b3"}]}}
+  trusted
+    mailSuppress("two@shop.test", "complained", "")?
+    let out = mailBatch([{to: ["one@shop.test"], subject: "1", text: "a"}, {to: ["two@shop.test"], subject: "2", text: "b"}, {to: ["three@shop.test"], subject: "3", text: "c"}])?
+    expect out.map(o => o.id) == ["b1", "", "b3"]
+    expect sent(net).length == 1
+    expect sent(net)[0].body.length == 2
+
+test "mail: the same message over Cloudflare Email Service, chosen by a setting"
+  given secret "MAIL_KEY" is "cf_token_0123456789"
+  given env "MAIL_PROVIDER" is "cloudflare"
+  given env "MAIL_ACCOUNT" is "acc123"
+  given env "MAIL_FROM" is "hello@shop.test"
+  given net "https://api.cloudflare.com/client/v4/accounts/acc123/email/sending/send" answers {status: 200, json: {success: true, errors: [], messages: [], result: {delivered: ["ada@shop.test"], queued: [], permanent_bounces: ["gone@shop.test"], suppressed_recipients: [], message_id: "cf-1"}}}
+  trusted
+    let out = mailSend({to: ["ada@shop.test", "gone@shop.test"], subject: "Hi", html: "<p>Hi</p>", attachments: [{name: "a.pdf", data: bytes("%PDF"), type: "application/pdf"}], key: "k1"})?
+    expect [out.id, out.provider, out.to.join(","), out.suppressed.join(",")] == ["cf-1", "cloudflare", "ada@shop.test", "gone@shop.test"]
+    let s = sent(net)[0]
+    expect s.headers["authorization"] == "Bearer cf_token_0123456789"
+    expect [s.body.from, s.body.to.length, s.body.subject, s.body.attachments[0].filename, s.body.attachments[0].type, s.body.attachments[0].disposition, s.body.attachments[0].content] == ["hello@shop.test", 2, "Hi", "a.pdf", "application/pdf", "attachment", "JVBERg=="]
+    // A permanent bounce at the send is on the list from then on.
+    expect mailIsSuppressed("gone@shop.test")
+    expect mailSend({to: ["ada@shop.test"], subject: "x", text: "y", at: now() + 1000}) fails kind "invalid"
+
+test "mail: Cloudflare's refusal is its errors' words"
+  given secret "MAIL_KEY" is "cf_token_0123456789"
+  given env "MAIL_PROVIDER" is "cloudflare"
+  given env "MAIL_ACCOUNT" is "acc123"
+  given env "MAIL_FROM" is "hello@shop.test"
+  given net "https://api.cloudflare.com/client/v4/*" answers {status: 400, json: {success: false, errors: [{code: 10001, message: "email.sending.error.invalid_request_schema"}], messages: [], result: none}}
+  trusted
+    expect mailSend({to: ["ada@shop.test"], subject: "x", text: "y"}) fails "The mail service did not take the message: email.sending.error.invalid_request_schema (10001)"
+
+test "mail: Markdown is HTML with its styles in place, and plain text beside it"
+  let b = mailMarkdown("# Your order\n\nThanks, **Ada**. See [the order](https://shop.test/o/1).\n\n- a lamp\n- a <b>shade</b>\n\n```\ncode & more\n```")?
+  expect b.html.includes("<h1 style=\"margin:0 0 12px;font-size:24px;line-height:1.3\">Your order</h1>")
+  expect b.html.includes("<strong>Ada</strong>")
+  expect b.html.includes("<a href=\"https://shop.test/o/1\" style=\"color:#2563eb\">the order</a>")
+  expect b.html.includes("a &lt;b&gt;shade&lt;/b&gt;")
+  expect b.html.includes("<code>code &amp; more")
+  expect b.text == "Your order\n\nThanks, Ada. See the order (https://shop.test/o/1).\n\n- a lamp\n- a <b>shade</b>\n\ncode & more\n"
+
+test "mail: a Resend signature is Svix's: the id, the time and the body under the secret's bytes"
+  clock "2026-03-01T09:00"
+  let key = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+  let stamp = `${Math.floor(now() / 1000)}`
+  let body = "{\"type\":\"email.delivered\",\"data\":{\"email_id\":\"m1\",\"to\":[\"ada@shop.test\"]}}"
+  let sig = mailTestSign("msg_1", stamp, body, key)?
+  let signed = (id: string, signature: string, text: string) => ({body: text, headers: {"svix-id": id, "svix-timestamp": stamp, "svix-signature": signature}})
+  expect webhook.check(signed("msg_1", sig, body), "resend", key)?.type == "email.delivered"
+  expect webhook.check(signed("msg_1", `v1,bm90IGl0 ${sig}`, body), "resend", key)?.type == "email.delivered"
+  expect webhook.check(signed("msg_2", sig, body), "resend", key) fails kind "refused"
+  expect webhook.check(signed("msg_1", sig, body + " "), "resend", key) fails "no signature in the webhook-signature header is this body's under the signing secret"
+  expect webhook.check(signed("", sig, body), "resend", key) fails "the webhook-id, webhook-timestamp and webhook-signature headers (or svix-…) are all needed"
+  clock +400 seconds
+  expect webhook.check(signed("msg_1", sig, body), "resend", key) fails "the signature is more than 300 seconds from now: a replay is refused"

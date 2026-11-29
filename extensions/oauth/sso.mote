@@ -1,0 +1,128 @@
+// Single sign-on for each customer of a B2B product, by their own OpenID Connect provider's
+// issuer address (Okta, Auth0, Keycloak, Cognito, Entra for one tenant, Google Workspace, a
+// company's own): what such customers ask for ("we sign in with our Okta"). Taken with
+//
+//   use "pkg:oauth/sso.mote"
+//
+// (One provider by settings, at /auth/oidc/start, is issuer.mote.) A connection for each
+// customer: rows of OauthIssuer that the program's admins add
+//   (`ssoAdd`), at /auth/sso/<name>/start. Their client secrets are sealed (tokens.mote's
+//   OAUTH_TOKEN_KEY). `ssoFor(email)` finds the connection of an address's domain, for a
+//   sign-in page that asks the address first ("home realm discovery").
+//
+// Everything is read from the issuer's discovery document (<issuer>/.well-known/
+// openid-configuration), once a day. The id token is checked as for any OpenID provider.
+//
+// `domains`: the mail domains the customer owns (acme.com, acme.co.uk). With them, the
+// customer's provider signs in people of those domains only (its admin could make an
+// account there with anyone's address, and that is not the customer's to vouch for), and an
+// account already here with such an address is joined on its word. Without them, nobody's
+// account here is joined on its word: a new account is made, or the person is asked to sign
+// in the way they did and connect it. The program says its customers own their domains
+// (a DNS record checked, a contract): this file takes its word.
+use "./tokens.mote"
+
+model OauthIssuer
+  // In the address: /auth/sso/<name>/start. Small letters, digits and `-`.
+  name: string key
+  label: string
+  issuer: string
+  client: string
+  secret: bytes
+  domains: string = ""
+  scope: string = "openid email profile"
+  on: bool = true
+  made: time = now
+
+// A connection as it may be shown: no secret.
+shape SsoConnection
+  name: string
+  label: string
+  issuer: string
+  client: string
+  domains: string[]
+  on: bool
+
+// What an admin gives to add (or change) a connection.
+shape SsoGiven
+  name: string
+  label: string
+  issuer: string
+  client: string
+  secret: string
+  domains: string
+
+// A connection's provider, by its name; none for one there is not, or that is off.
+fn ssoOf(name: string): OauthProvider?
+  if !re.test(name, r"^[a-z0-9][a-z0-9-]{0,39}$") return none
+  let row = OauthIssuer.get(name)?
+  if row == none || !row.on return none
+  let opened = oauthOpened("sso", name, row.secret)?
+  return oauthIssuerProvider(`sso/${name}`, row.label, row.issuer, row.client, opened, oauthList(row.domains), row.scope, env("SSO_REDIRECT") == "" ? "" : `${env("SSO_REDIRECT")}/${name}/callback`, "")
+
+fn ssoShown(row: OauthIssuer): SsoConnection = {name: row.name, label: row.label, issuer: row.issuer, client: row.client, domains: oauthList(row.domains), on: row.on}
+
+// Adds a connection, or changes the one of that name (an empty `secret`: the one kept stays).
+// The issuer is asked for its discovery document first: a connection that cannot work is
+// refused, with why. The program's `server fn` that calls it says who may (its admins).
+fn ssoAdd(given: SsoGiven): SsoConnection
+  if !re.test(given.name, r"^[a-z0-9][a-z0-9-]{0,39}$") fail("A connection's name is small letters, digits and -, up to 40.")?
+  if !given.issuer.startsWith("https://") fail("The issuer is an https address.")?
+  if given.client == "" fail("Say the client's id.")?
+  let domains = oauthList(given.domains.toLowerCase())
+  for d in domains
+    if !re.test(d, r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$") fail(`${d} is not a domain's name.`)?
+    let taken = OauthIssuer.find({})?.find(r => r.name != given.name && oauthList(r.domains).includes(d))
+    if taken != none fail(`${d} is the connection ${taken.name}'s already.`)?
+  let answer = net.send("GET", oauthDiscoveryOf(given.issuer), {timeout: 10000, redirect: "error", max: 262144}) else none
+  let said = answer?.ok == true ? answer?.json : none
+  if said == none || oauthText(said.issuer) == "" fail(`${given.issuer} has no discovery document (${oauthDiscoveryOf(given.issuer)}).`)?
+  if oauthText(said.issuer) != given.issuer fail(`That document says its issuer is ${oauthText(said.issuer)}: give that address.`)?
+  let row = OauthIssuer.get(given.name)?
+  let label = given.label == "" ? given.name : given.label
+  if row == none
+    if given.secret == "" fail("Say the client's secret.")?
+    let added = OauthIssuer.add({name: given.name, label, issuer: given.issuer, client: given.client, secret: oauthSealed("sso", given.name, given.secret)?, domains: domains.join(",")})?
+    return ssoShown(added)
+  let changed = OauthIssuer.set(given.name, {label, issuer: given.issuer, client: given.client, secret: given.secret == "" ? row.secret : oauthSealed("sso", given.name, given.secret)?, domains: domains.join(",")})?
+  // (What was read of the old issuer is read again.)
+  OidcCache.del({slug: `sso/${given.name}|meta`})?
+  OidcCache.del({slug: `sso/${given.name}|keys`})?
+  return ssoShown(changed)
+
+fn ssoList(): SsoConnection[] = (OauthIssuer.find({}, {order: "name"})?).map(r => ssoShown(r))
+
+fn ssoSwitch(name: string, on: bool): bool = OauthIssuer.setAll({name}, {on})? == 1
+
+// A connection goes; its people's links stay, and come back with a connection of that name.
+fn ssoRemove(name: string): bool = OauthIssuer.del({name})? == 1
+
+// The connection an address's domain signs in by: its name, or "".
+fn ssoFor(email: string): string
+  let at = email.lastIndexOf("@")
+  if at < 1 return ""
+  let domain = email.slice(at + 1).trim().toLowerCase()
+  let row = (OauthIssuer.find({on: true})?).find(r => oauthList(r.domains).includes(domain))
+  return row == none ? "" : row.name
+
+// The page that says a connection is not known.
+fn ssoNone(): json = oauthPage(oauthBase("sso", "your organization"), 404, "There is no such sign-in here.", "")
+
+// To a connection's provider; and back.
+server route GET "/auth/sso/:name/start"(req) requires anyone limit 30 per minute by ip
+  let p = ssoOf(req.params.name)?
+  return p == none ? ssoNone() : oauthStartRoute(p, req)?
+
+server route GET "/auth/sso/:name/callback"(req) requires anyone limit 30 per minute by ip
+  let p = ssoOf(req.params.name)?
+  return p == none ? ssoNone() : oauthCallbackRoute(p, req)?
+
+// For a sign-in page that asks the address first: the connection to send it to, or "".
+server fn ssoWhere(email: string): string requires anyone limit 20 per minute by ip
+  return ssoFor(email)?
+
+// Signs in by the connection of the address given, or says there is none.
+action ssoSignIn(email: string)
+  let name = ssoWhere(email)?
+  if name == "" fail("Your organization does not sign in here that way: use your password.")?
+  go(`${route.origin}/auth/sso/${name}/start?hint=${url.encode(email)}`)

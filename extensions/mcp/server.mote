@@ -1,0 +1,228 @@
+// The program as an MCP server: its own typed fns as tools a model can call, its rows and files
+// as resources, its prompts, over Streamable HTTP at `/mcp` (one address: a POST for each
+// message, its answer JSON or a stream of events). Taken with
+//
+//   use "pkg:mcp/server.mote"
+//
+// What the server offers, and to whom, is the program's to say, each optional:
+//
+//   fn mcpTools(who: string): McpTool[]                 the tools, made from the program's fns
+//                                                       (`mcpToolFor("weather", schema(weatherIn))`)
+//   fn mcpCall(call: McpCall, tell: …): McpResult       a tool called: a `match` on the name into
+//                                                       the program's own fns; `tell(done, total,
+//                                                       words)` says how far it is
+//   fn mcpResources(who: string): McpResource[]         what may be read
+//   fn mcpRead(uri: string, who: string): McpRead[]     one read
+//   fn mcpPrompts(who: string): McpPrompt[]             the prompts
+//   fn mcpPrompt(name: string, args: json, who: string): McpMessage[]
+//   fn mcpWho(token: string): string                    who a bearer token is ("" for nobody).
+//                                                       Unsaid: MCP_TOKEN, a secret, is the one
+//                                                       token, and its holder is "token".
+//   fn mcpOriginOk(origin: string): bool                a browser's Origin that may (unsaid: those
+//                                                       MCP_ORIGINS lists, with commas between)
+//   fn mcpName(): string, fn mcpInstructions(): string  what initialize says of the server
+//
+// Settings: MCP_TOKEN (above), MCP_ORIGINS, MCP_RESOURCE_METADATA (the address of the protected
+// resource's metadata, RFC 9728, said in a 401's WWW-Authenticate for a client that signs in by
+// OAuth: for when there is an authorization server; see docs/mcp.md).
+use "./mcp.mote"
+
+wants fn mcpName(): string = "mote"
+wants fn mcpInstructions(): string = ""
+wants fn mcpWho(token: string): string = mcpTokenWho(token)
+wants fn mcpOriginOk(origin: string): bool = mcpOriginListed(origin)
+wants fn mcpTools(who: string): McpTool[] = []
+wants fn mcpCall(call: McpCall, tell: (done: number, total: number, words: string) => bool): McpResult = fail(`There is no tool named ${call.name} here.`)?
+wants fn mcpResources(who: string): McpResource[] = []
+wants fn mcpRead(uri: string, who: string): McpRead[] = fail(`There is no resource ${uri} here.`)?
+wants fn mcpPrompts(who: string): McpPrompt[] = []
+wants fn mcpPrompt(name: string, args: json, who: string): McpMessage[] = fail(`There is no prompt named ${name} here.`)?
+
+// A tool's call, as mcpCall is given it: which tool, its input (checked against its
+// inputSchema already), who is calling (what mcpWho said of their token), and their session.
+shape McpCall
+  name: string
+  input: json
+  user: string
+  session: string
+
+// A session, begun by initialize: who began it (a request of the same session with another's
+// token is refused), the version agreed. Kept a day after it was last used.
+model McpSession
+  id: string key
+  user: string
+  version: string
+  client: string = ""
+  seen: time = now
+  index seen
+
+// The one token MCP_TOKEN, compared in constant time.
+fn mcpTokenWho(token: string): string = token != "" && crypto.equal(token, secret("MCP_TOKEN")) ? "token" : ""
+
+fn mcpOriginListed(origin: string): bool = env("MCP_ORIGINS").split(",").map(o => o.trim()).filter(o => o != "").includes(origin)
+
+fn mcpBearer(header: string): string = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : ""
+
+// What a 401 says: a bearer is wanted, and where to read how to get one, when that is said.
+fn mcpChallenge(): string
+  let meta = env("MCP_RESOURCE_METADATA")
+  return meta == "" ? "Bearer realm=\"mcp\"" : `Bearer realm="mcp", resource_metadata="${meta}"`
+
+// ---- One message, answered
+
+// The answer to one request of a session (none for a notification or a response, which are only
+// taken). A request the server cannot do is a JSON-RPC error; a tool that fails is a result that
+// says so (isError), for the model to read.
+fn mcpHandle(m: json, s: McpSession, tell: (done: number, total: number, words: string) => bool): json
+  let method = mcpWords(m?.method)
+  if m?.id == none return none
+  if method == "" return mcpErrorOf(m.id, -32600, "Invalid request: a request has a method")
+  let result = mcpDo(method, m.params ?? {}, s, tell) else err => mcpErrorOf(m.id, Number(err.data?.code) || -32603, `${err}`)
+  if result?.jsonrpc == "2.0" return result
+  return mcpAnswer(m.id, result)
+
+fn mcpRpc(code: number, words: string) = fail(words, {kind: "rpc", data: {code}})?
+
+fn mcpDo(method: string, p: json, s: McpSession, tell: (done: number, total: number, words: string) => bool): json
+  if method == "ping" return {}
+  if method == "tools/list"
+    let offered = mcpTools(s.user)?
+    let tools: json[] = offered.map(t => mcpClean({name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, outputSchema: t.outputSchema, annotations: t.annotations}))
+    return {tools}
+  if method == "tools/call" return mcpToolCall(p, s, tell)?
+  if method == "resources/list"
+    let offered = mcpResources(s.user)?
+    let resources: json[] = offered.map(r => mcpClean({uri: r.uri, name: r.name, title: r.title, description: r.description, mimeType: r.mimeType, size: r.size}))
+    return {resources}
+  if method == "resources/templates/list" return {resourceTemplates: []}
+  if method == "resources/read"
+    let uri = mcpWords(p.uri)
+    if uri == "" mcpRpc(-32602, "Invalid params: resources/read takes a uri")?
+    let read = mcpRead(uri, s.user) else err => mcpRpc(-32002, `Resource not found: ${err}`)?
+    let contents: json[] = read.map(r => mcpClean({uri: r.uri, mimeType: r.mimeType, text: r.data == none ? r.text ?? "" : none, blob: r.data == none ? none : (r.data ?? bytes("")).base64()}))
+    return {contents}
+  if method == "prompts/list"
+    let offered = mcpPrompts(s.user)?
+    let prompts: json[] = offered.map(q => mcpClean({name: q.name, title: q.title, description: q.description, arguments: q.arguments?.map(a => mcpClean({name: a.name, description: a.description, required: a.required}))}))
+    return {prompts}
+  if method == "prompts/get"
+    let name = mcpWords(p.name)
+    let known = mcpPrompts(s.user)?.find(q => q.name == name)
+    if known == none mcpRpc(-32602, `Invalid params: there is no prompt named ${name}`)?
+    for a in known?.arguments ?? []
+      if a.required == true && mcpWords((p.arguments ?? {})[a.name]) == "" mcpRpc(-32602, `Invalid params: the prompt ${name} needs ${a.name}`)?
+    let said = mcpPrompt(name, p.arguments ?? {}, s.user)?
+    let messages: json[] = said.map(x => ({role: x.role, content: mcpContentOut(x.content)}))
+    return mcpClean({description: known?.description, messages})
+  if method == "logging/setLevel" return {}
+  if method == "completion/complete" return {completion: {values: [], hasMore: false}}
+  if method == "initialize" mcpRpc(-32600, "Invalid request: this session has begun already")?
+  mcpRpc(-32601, `Method not found: ${method}`)?
+  return none
+
+fn mcpToolCall(p: json, s: McpSession, tell: (done: number, total: number, words: string) => bool): json
+  let name = mcpWords(p.name)
+  let tool = mcpTools(s.user)?.find(t => t.name == name)
+  if tool == none mcpRpc(-32602, `Unknown tool: ${name}`)?
+  let input = p.arguments ?? {}
+  // (An input that does not hold to the schema is the tool's failure, for the model to put right.)
+  let why = mcpCheck(tool?.inputSchema, input, "the input")
+  let r: McpResult = why != "" ? mcpFailed(`${why}: call ${name} again with input that holds to its schema`) : mcpCall({name, input, user: s.user, session: s.id}, tell) else err => mcpFailed(`${err}`)
+  if tool?.outputSchema != none && r.isError != true
+    let wrong = r.structured == none ? "the tool gave no value" : mcpCheck(tool?.outputSchema, r.structured, "the value")
+    if wrong != ""
+      log.warn("mcp: a tool's value does not hold to its outputSchema", {tool: name, why: wrong})
+      r = mcpFailed(`${name} gave what its outputSchema does not allow: ${wrong}`)
+  let content: json[] = r.content.map(mcpContentOut)
+  return mcpClean({content, structuredContent: r.structured, isError: r.isError == true ? true : none})
+
+// The answer to initialize: the version (the one asked for, if it is one this server speaks;
+// else its own), what it can do, and who it is.
+fn mcpWelcome(p: json): json
+  let asked = mcpWords(p?.protocolVersion)
+  let version = mcpVersions().includes(asked) ? asked : mcpVersion()
+  let capabilities: json = {tools: {listChanged: false}, resources: {subscribe: false, listChanged: false}, prompts: {listChanged: false}, logging: {}}
+  let words = mcpInstructions()
+  return mcpClean({protocolVersion: version, capabilities, serverInfo: {name: mcpName(), version: "1.0.0"}, instructions: words == "" ? none : words})
+
+// ---- The address
+
+fn mcpRefusal(status: number, code: number, words: string): json = {status, json: mcpErrorOf(none, code, words)}
+
+// What stands at the door of every request: the Origin (against a page elsewhere that points a
+// browser here: DNS rebinding), then the token. `{status, …}` to answer, or {who}.
+fn mcpDoor(req: request): json
+  let origin = req.header("origin") ?? ""
+  if origin != "" && !mcpOriginOk(origin)
+    log.warn("mcp: a request from another origin was refused", {origin})
+    return {refused: mcpRefusal(403, -32600, "Forbidden: this MCP server does not take requests from that origin")}
+  let token = mcpBearer(req.header("authorization") ?? "")
+  let who = token == "" ? "" : mcpWho(token) else ""
+  if who == ""
+    return {refused: {status: 401, headers: {"www-authenticate": mcpChallenge()}, json: mcpErrorOf(none, -32001, token == "" ? "Unauthorized: send a bearer token" : "Unauthorized: that token is not one this server takes")}}
+  return {who}
+
+server route POST "/mcp"(req) requires anyone limit 1200 per minute by ip
+  let door = mcpDoor(req)
+  if door.refused != none return door.refused
+  let who = mcpWords(door.who)
+  let asked = req.header("mcp-protocol-version") ?? ""
+  if asked != "" && !mcpVersions().includes(asked)
+    return mcpRefusal(400, -32600, `Bad request: protocol version ${asked} is not one this server speaks (${mcpVersions().join(", ")})`)
+  let text = req.text()?
+  let parsed = (JSON.parse(text) else err => none)
+  if parsed == none || !JSON.stringify(parsed).startsWith("{") && !Array.isArray(parsed)
+    return mcpRefusal(400, -32700, "Parse error: the body is not a JSON-RPC message")
+  let messages: json[] = Array.isArray(parsed) ? parsed : [parsed]
+  // initialize begins a session, and is a message alone.
+  if messages.some(m => m?.method == "initialize")
+    if messages.length != 1 return mcpRefusal(400, -32600, "Invalid request: initialize is sent alone")
+    let m = messages[0]
+    if m.id == none return mcpRefusal(400, -32600, "Invalid request: initialize is a request, with an id")
+    let welcome = mcpWelcome(m.params)
+    let id = crypto.random(24)
+    McpSession.add({id, user: who, version: mcpWords(welcome.protocolVersion), client: mcpWords(m.params?.clientInfo?.name)})?
+    return {headers: {"mcp-session-id": id}, json: mcpAnswer(m.id, welcome)}
+  let sid = req.header("mcp-session-id") ?? ""
+  if sid == "" return mcpRefusal(400, -32600, "Bad request: no Mcp-Session-Id (send initialize first)")
+  let s = McpSession.get(sid)?
+  // (A session that is over, or another's: the client begins again, as the protocol says for a 404.)
+  if s == none return mcpRefusal(404, -32001, "Session not found: send initialize again")
+  if !crypto.equal(s.user, who) return mcpRefusal(404, -32001, "Session not found: send initialize again")
+  if now() - s.seen > 60000
+    McpSession.set(sid, {seen: now()})?
+  let session: McpSession = s
+  let requests = messages.filter(m => m?.id != none && m?.method != none)
+  for m in messages
+    if m?.method == "notifications/cancelled"
+      log.info("mcp: the client cancelled a request", {request: `${m.params?.requestId ?? ""}`})
+  // Only notifications and responses: taken, with nothing to say.
+  if requests.length == 0 return {status: 202}
+  // A tool's call that asks to be told how far it is (a progressToken), from a client that
+  // reads events: the answer is a stream, its progress first and its result last.
+  let token = requests.length == 1 && requests[0].method == "tools/call" ? requests[0].params?._meta?.progressToken : none
+  if token != none && (req.header("accept") ?? "").includes("text/event-stream")
+    let answer = mcpHandle(requests[0], session, (done, total, words) => req.event({jsonrpc: "2.0", method: "notifications/progress", params: mcpClean({progressToken: token, progress: done, total: total > 0 ? total : none, message: words == "" ? none : words})}))
+    req.event(answer)
+    return
+  let answers: json[] = []
+  for m in requests
+    answers.push(mcpHandle(m, session, (done, total, words) => true))
+  return {json: Array.isArray(parsed) ? answers : answers[0]}
+
+// No stream of the server's own: it says nothing to a client unasked.
+server route GET "/mcp"(req) requires anyone
+  return {status: 405, headers: {allow: "POST, DELETE"}, json: mcpErrorOf(none, -32000, "This MCP server sends nothing unasked: POST each message")}
+
+// The client is done with its session.
+server route DELETE "/mcp"(req) requires anyone
+  let door = mcpDoor(req)
+  if door.refused != none return door.refused
+  let s = McpSession.get(req.header("mcp-session-id") ?? "")?
+  if s == none || !crypto.equal(s?.user ?? "", mcpWords(door.who)) return mcpRefusal(404, -32001, "Session not found")
+  McpSession.del(s?.id ?? "")?
+  return {status: 204}
+
+// Sessions not used for a day go.
+server every 3600000
+  McpSession.del({seen: before(now() - 86400000)})?

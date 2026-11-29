@@ -1,0 +1,500 @@
+// What a page keeps on the machine: `db`, `fs` and `sql`.
+
+host indexedDB, location, navigator, document, URL, Blob, Worker, Response, DecompressionStream, atob, BroadcastChannel
+host window, onmessage, postMessage, addEventListener, removeEventListener
+host SQG     // the glue of batteries/sqlite, which is in the worker with `SQD`
+
+// `db`: one IndexedDB store of keys and values, named for the page's path.
+part DB needs FULL
+  // The open database, as a promise, once it has been asked for.
+  let dbOpened as dbp = undefined
+
+  // One call of the store (`method`, with `args`), in a transaction that
+  // writes if `writes`. A write is done when its transaction is (a disk may
+  // be found full only then), and is told to end at once rather than when
+  // the page next turns round: a phone may stop the page before that.
+  fn dbStore(writes, method, args, again) as DB
+    dbOpened ??= new Promise((ok, no) =>
+      let request = indexedDB.open("mote:" + location.pathname, 1)
+      request.onupgradeneeded = () => request.result.createObjectStore("kv")
+      request.onsuccess = () => ok(request.result)
+      request.onerror = () => no(request.error)
+    )
+    try
+      let db = wait dbOpened
+      return wait new Promise((ok, no) =>
+        let turn = db.transaction("kv", writes ? "readwrite" : "readonly")
+        let request = turn.objectStore("kv")[method](...args)
+        fn failed() = no(request.error ?? turn.error)
+        request.onerror = failed
+        if writes
+          turn.oncomplete = () => ok(request.result ?? none)
+          turn.onabort = failed
+          turn.commit?.()
+        else
+          request.onsuccess = () => ok(request.result ?? none)
+      )
+    catch e
+      // (A phone that had the page in the background may have closed the database: it is opened again, once.)
+      if !again && (e?.name == "InvalidStateError" || e?.name == "UnknownError")
+        dbOpened = undefined
+        return dbStore(writes, method, args, 1)
+      throw noRoom(e, "db")
+
+  // `db.all()`: every {key, value}.
+  fn dbAll() as DBA = Promise.all([dbStore(0, "getAllKeys", []), dbStore(0, "getAll", [])]).then(([keys, values]) => keys.map((key, i) => ({key, value: values[i]})))
+
+  // `db.persist()`: asks the browser to keep the page's data; false if it
+  // will not, or has not said within three seconds.
+  fn dbPersist() as DBP = Promise.race([
+    Promise.resolve(navigator.storage?.persist?.()).then(v => !!v)
+    new Promise(ok => setTimeout(ok, 3000, false))
+  ])
+
+// A write that found the disk full, or the site's share of it, fails with a
+// kind of its own: "full". Any other failure is as it was.
+part FULL
+  fn noRoom(e, what)
+    if e?.name != "QuotaExceededError"
+      return e
+    return Object.assign(Error(what + ": there is no room left for this on the device"), {sort: "full"})
+
+// `db.persisted()` and `db.room()`: whether the site's data is safe from
+// being cleared, asked of nobody; and how much room there is, in bytes (both
+// as the browser says, which rounds).
+part ROOM
+  fn dbPersisted() as DBK
+    return !!(wait navigator.storage?.persisted?.())
+
+  fn dbRoom() as DBM
+    if !navigator.storage?.estimate
+      throw Error("db.room: this browser does not say how much room there is")
+    let {usage, quota} = wait navigator.storage.estimate()
+    return {used: usage ?? 0, left: Math.max(0, (quota ?? 0) - (usage ?? 0))}
+
+// `fs`: the origin's private file system.
+part FS needs FULL
+  // The folder a path's file is in, and the file's name. With `create`, the
+  // folders on the way are made.
+  fn fsPlace(path, create) as FSP
+    let names = path.split("/").filter(Boolean)
+    let name = names.pop()
+    let dir = wait navigator.storage.getDirectory()
+    for folder in names
+      dir = wait dir.getDirectoryHandle(folder, {create})
+    return [dir, name]
+
+  // The file at a path; or the one that was picked and not read (`FSK`).
+  fn fsFile(path)
+    if typeof path != "string"
+      return path.file
+    let [dir, name] = wait fsPlace(path)
+    return (wait dir.getFileHandle(name)).getFile()
+
+  // (A picked file may be gone, or changed, by the time it is read: it says which it was.)
+  fn fsRead(path, how)
+    let file = wait fsFile(path)
+    if typeof path == "string"
+      return file[how]()
+    try
+      return wait file[how]()
+    catch
+      throw Error("fs: `" + path.name + "` could not be read")
+
+  fn fsReadText(path) as FSR = fsRead(path, "text")
+
+  fn fsReadBytes(path) as FSB
+    return new Uint8Array(wait fsRead(path, "arrayBuffer"))
+
+  // (A file is written whole or not at all: one that there was no room for is
+  // what it was before, and is not there if it was not.)
+  fn fsWrite(path, content) as FSW
+    let [dir, name] = wait fsPlace(path, 1)
+    let there = wait dir.getFileHandle(name).then(() => 1, () => 0)
+    let writable
+    try
+      writable = wait (wait dir.getFileHandle(name, {create: 1})).createWritable()
+      wait writable.write(content)
+      wait writable.close()
+    catch e
+      wait writable?.abort().catch(() => 0)
+      if !there
+        wait dir.removeEntry(name).catch(() => 0)
+      throw noRoom(e, "fs.write")
+
+  fn fsRemove(path) as FSD
+    let [dir, name] = wait fsPlace(path)
+    wait dir.removeEntry(name, {recursive: 1})
+
+  // The names in a folder, in order.
+  fn fsList(path) as FSL
+    let [dir] = wait fsPlace((path || "") + "/.")
+    let names = []
+    for wait name in dir.keys()
+      names.push(name)
+    return names.sort()
+
+  // `fs.save(content, name)`: hands the reader a file to keep.
+  fn fsSave(content, name) as FSS
+    let link = document.createElement("a")
+    link.href = URL.createObjectURL(content instanceof Blob ? content : new Blob([content]))
+    link.download = name
+    link.click()
+    URL.revokeObjectURL(link.href)
+
+// The file chooser.
+part FSK
+  // Ends the pick that is under way, with nothing chosen.
+  let giveUp as fsg = none
+
+  // `fs.pick(accept)`: a file of the reader's choosing as {name, path, data},
+  // or none. `many` 1 (`fs.pickMany`): several, as a list; 2 (`fs.pickFolder`):
+  // every file in a folder and the folders inside it, each with its path from
+  // the folder ("trip/day1/a.jpg"), in the order of their paths. A folder has
+  // no filter of its own in the browser, so `accept` is applied here: a kind
+  // ("image/png", "image/*") or an ending (".raw").
+  // `camera` ("environment" or "user") opens a phone's camera. `unread`: the
+  // files as {name, path, size, type, modified, file}, none of them read
+  // (`FSB` and the batteries read `file`, the browser's own hold on it).
+  // The file field is put in the page while the dialog is open: a field that
+  // nothing holds can be collected before the choice is made, and then no
+  // answer ever comes.
+  // A pick ends with a choice, with the browser's `cancel`, or with the next
+  // pick. A camera may be left with no word of any: that pick also ends ten
+  // seconds after the page is back in front, or is touched again. (Not at
+  // once: the photo may arrive well after the page does, while it is made
+  // ready, and must not be taken for none.)
+  fn fsPick(accept, many, camera, unread) as FSK = new Promise((ok, no) =>
+    giveUp?.()
+    let field = document.createElement("input")
+    field.type = "file"
+    field.hidden = 1
+    field.multiple = !!many
+    if many == 2
+      field.webkitdirectory = 1
+    else if accept
+      field.accept = accept
+    if camera
+      field.setAttribute("capture", camera)
+    let left = false
+    let timer = 0
+    // The page is left for the camera, come back to, or touched (which it
+    // cannot be while the camera is over it). A field's own focus says nothing.
+    let signs = camera ? ["blur", "focus", "visibilitychange", "pointerdown", "keydown"] : []
+    fn seen(e)
+      let front = e.type == "focus" || e.type == "blur"
+      if front && e.target != window
+        return
+      if e.type == "blur" || document.hidden
+        left = true
+        clearTimeout(timer)
+        timer = 0
+      else if left || !front
+        timer ||= setTimeout(() => field.files.length ? chosen() : giveUp(), 10000)
+    for sign in signs
+      addEventListener(sign, seen, true)
+    fn end()
+      giveUp = none
+      clearTimeout(timer)
+      for sign in signs
+        removeEventListener(sign, seen, true)
+      field.onchange = none
+      field.oncancel = none
+      field.remove()
+    giveUp = () =>
+      end()
+      ok(many ? [] : none)
+    fn chosen()
+      let files = [...field.files]
+      end()
+      if many == 2
+        let wanted = (accept || "").toLowerCase().split(",").map(kind => kind.trim()).filter(Boolean)
+        fn fits(file, kind)
+          if kind[0] == "."
+            return file.name.toLowerCase().endsWith(kind)
+          return kind.endsWith("/*") ? file.type.startsWith(kind.slice(0, -1)) : file.type == kind
+        files = files.filter(file => !wanted.length || wanted.some(kind => fits(file, kind)))
+        files.sort((a, b) => a.webkitRelativePath < b.webkitRelativePath ? -1 : 1)
+      let read = files.map(file =>
+        let path = file.webkitRelativePath || file.name
+        if unread
+          return {name: file.name, path, size: file.size, type: file.type, modified: file.lastModified, file}
+        return file.arrayBuffer().then(buffer => ({name: file.name, path, data: new Uint8Array(buffer)}))
+      )
+      Promise.all(read).then(list => ok(many ? list : list[0] ?? none), () => no(Error("fs.pick: the file could not be read")))
+    field.onchange = chosen
+    field.oncancel = giveUp
+    document.body.append(field)
+    field.click()
+  )
+
+// `sql`: SQLite (batteries/sqlite), in a worker of its own, which holds every
+// open database. A named one is read from the site's private files when
+// opened and written back after any statement that changed it, before the
+// answer is given: only the 4 KiB pages that differ from what the file holds.
+// The file is one window's at a time, and the windows of an origin take it by
+// turns (see `take` below): each sees what the others wrote.
+part SQ
+  let sqlWorker as sqw = undefined
+  // What the worker is made of: the glue's text, and the wasm deflated, as base64.
+  let sqlParts as sqs = undefined
+  let lastSqlCall as sqn = 0
+  // The calls now in the worker, by number: [ok, no].
+  let sqlCalls as sqc = new Map()
+
+  // The compiled page hands over the glue and the wasm when it starts.
+  fn sqlGiven(glue, packed) as SQI
+    sqlParts = [glue, packed]
+
+  // What the worker runs. (This fn's text is sent to the worker, after the
+  // glue and a `sqs` of its own: it uses only those, its locals and the host.)
+  // A call comes as [number, op, arguments] and is answered with [number,
+  // result], or [number, 0, the failure's message, its kind].
+  fn sqlServe() as SQD
+    fn start()
+      let [glue, packed] = sqlParts
+      let deflated = new Blob([Uint8Array.from(atob(packed), c => c.charCodeAt(0))])
+      let inflated = deflated.stream().pipeThrough(new DecompressionStream("deflate-raw"))
+      let sqlite = wait SQG(wait new Response(inflated).arrayBuffer())
+      // Every open database, by the number the page holds for it: {id, db (SQLite's
+      // own number for it), state}. A named one has a state: {name, id, file (the
+      // handle on its file, while this window has it), saved (what SQLite last gave
+      // as the whole file), disk (what the file held when this window last read or
+      // wrote it), unlock, wanted}.
+      let ids = new Map()
+      let named = new Map()
+      let lastId = 0
+      // Those in a transaction of several calls (`begin` … `end`), which are not
+      // written out, nor let go of, until it ends.
+      let held = new Set()
+      // The windows of one origin share a named database by turns. Its file is one
+      // window's at a time (a lock by the file's name says whose); a window that
+      // wants it says so here, and the one that has it writes back what it changed,
+      // closes the file and lets go as soon as it is between calls. A window with no
+      // other beside it keeps the file, and pays nothing for any of this.
+      let asks = typeof BroadcastChannel != "undefined" ? new BroadcastChannel("mote-sql") : none
+      fn same(a, b)
+        if !a || !b || a.length != b.length
+          return false
+        for i in 0..a.length
+          if a[i] != b[i]
+            return false
+        return true
+      fn letGo(state)
+        if state.file
+          state.file.close()
+          state.file = none
+        if state.unlock
+          state.unlock()
+          state.unlock = none
+        state.wanted = false
+      // Takes the file, if this window has not got it: asks for it, waits for its
+      // turn, and reads it again if another window wrote to it meanwhile.
+      fn take(entry)
+        let state = entry.state
+        if !state || state.file
+          return
+        if navigator.locks
+          asks?.postMessage(state.name)
+          wait new Promise(granted =>
+            navigator.locks.request("mote-sql:" + state.name, () =>
+              granted()
+              return new Promise(done => state.unlock = done)
+            )
+          )
+          // (A window that asked before this one could hear it is waiting in the lock's own line.)
+          let line = wait navigator.locks.query()
+          if (line.pending ?? []).some(one => one.name == "mote-sql:" + state.name)
+            state.wanted = true
+        try
+          state.file = wait (wait (wait navigator.storage.getDirectory()).getFileHandle(state.name + ".sqlite", {create: true})).createSyncAccessHandle()
+        catch e
+          letGo(state)
+          throw Error("sql: " + (e.name == "NoModificationAllowedError" ? "`" + state.name + "` is open in another window" : "this browser gives no private files here (" + e.message + ")"))
+        let size = state.file.getSize()
+        let bytes = new Uint8Array(size)
+        if size
+          state.file.read(bytes, {at: 0})
+        if entry.db != undefined && same(bytes, state.disk)
+          return
+        try
+          let fresh = size ? sqlite.load(bytes) : sqlite.open()
+          if entry.db != undefined
+            sqlite.close(entry.db)
+          entry.db = fresh
+        catch e
+          letGo(state)
+          throw e
+        state.disk = bytes
+        state.saved = size ? sqlite.save(entry.db) : none
+        sqlite.dirty = false
+      // The database a call is for, with its file in hand.
+      fn use(db)
+        let entry = ids.get(db.id)
+        if !entry
+          throw Error("sql: this database is not open")
+        wait take(entry)
+        return entry
+      // Writes a database back to its file, if a statement changed it: only the
+      // 4 KiB pages that differ.
+      fn keep(entry)
+        if held.has(entry.id)
+          return
+        let file = entry.state && entry.state.file
+        if file && sqlite.dirty
+          let now = sqlite.save(entry.db)
+          let before = entry.state.saved
+          let page = 4096
+          fn write(bytes, at)
+            if file.write(bytes, {at}) < bytes.length
+              throw {name: "QuotaExceededError"}
+          try
+            if !before
+              file.truncate(0)
+              write(now, 0)
+            else
+              for from in 0..now.length by page
+                let to = Math.min(now.length, from + page)
+                let equal = to <= before.length
+                let i = from
+                while equal && i < to
+                  equal = now[i] == before[i]
+                  i += 1
+                if !equal
+                  write(now.subarray(from, to), from)
+              if now.length != before.length
+                file.truncate(now.length)
+            file.flush()
+          catch e
+            // No room: the file is what it was, and so is the database, as if the statement had not been.
+            sqlite.dirty = false
+            file.truncate(before ? before.length : 0)
+            if before
+              file.write(before, {at: 0})
+            file.flush()
+            sqlite.close(entry.db)
+            entry.db = before ? sqlite.load(before) : sqlite.open()
+            throw e.name == "QuotaExceededError" ? Object.assign(Error("sql: there is no room left for this on the device"), {sort: "full"}) : e
+          entry.state.saved = now
+          entry.state.disk = now
+        sqlite.dirty = false
+      // After a call: what it changed is written back, and the file let go if another window asked.
+      fn rest(entry)
+        keep(entry)
+        if entry.state && entry.state.wanted && !held.has(entry.id)
+          letGo(entry.state)
+      if asks
+        asks.onmessage = e =>
+          let state = named.get(e.data)
+          // (Also when this window is only now taking the file: it lets go after the call it took it for.)
+          if state
+            state.wanted = true
+            // (Between calls: after the one now running, if one is.)
+            last = last.then(() =>
+              let entry = ids.get(state.id)
+              try
+                if entry
+                  rest(entry)
+              catch
+                letGo(state)
+            )
+      // The ops, by the names the page calls them.
+      fn open(name)
+        // (A name that is open already is the same database: models and `sql` share `app`.)
+        if !named.has(name)
+          lastId += 1
+          let state = {name, id: lastId, file: none, saved: none, disk: none, unlock: none, wanted: false}
+          let entry = {id: lastId, db: undefined, state}
+          // (It is known by its name before it is taken, so that another window's asking is heard meanwhile.)
+          ids.set(entry.id, entry)
+          named.set(name, state)
+          try
+            wait take(entry)
+          catch e
+            ids.delete(entry.id)
+            named.delete(name)
+            throw e
+        return {id: named.get(name).id}
+      // A transaction over several calls (a model's `atomic`): nothing reaches the file until it ends.
+      fn begin(db)
+        let entry = wait use(db)
+        sqlite.run(entry.db, "BEGIN IMMEDIATE", [])
+        held.add(entry.id)
+      fn end(db, commit)
+        let entry = wait use(db)
+        try
+          sqlite.run(entry.db, commit ? "COMMIT" : "ROLLBACK", [])
+        finally
+          held.delete(entry.id)
+          sqlite.dirty = true
+          rest(entry)
+      fn load(bytes)
+        lastId += 1
+        ids.set(lastId, {id: lastId, db: sqlite.load(bytes), state: none})
+        sqlite.dirty = false
+        return {id: lastId}
+      fn run(db, statement, values)
+        let entry = wait use(db)
+        try
+          return sqlite.run(entry.db, statement, values ?? [])
+        finally
+          rest(entry)
+      // (A statement of a batch is a text, or [text, values].)
+      fn batch(db, statements)
+        let entry = wait use(db)
+        try
+          return sqlite.batch(entry.db, statements.map(s => typeof s == "string" ? [s, []] : [s[0], s[1] ?? []]))
+        finally
+          rest(entry)
+      fn bytes(db)
+        let entry = wait use(db)
+        try
+          return sqlite.save(entry.db)
+        finally
+          rest(entry)
+      fn close(db)
+        let entry = ids.get(db.id)
+        if !entry
+          return
+        held.delete(entry.id)
+        if entry.state
+          keep(entry)
+          letGo(entry.state)
+          named.delete(entry.state.name)
+        ids.delete(entry.id)
+        sqlite.close(entry.db)
+      fn version() = sqlite.version()
+      return {open, load, run, batch, bytes, close, version, begin, end}
+    // One call at a time, in the order they came.
+    let last = Promise.resolve()
+    let ops = start()
+    onmessage = e =>
+      let [number, op, args] = e.data
+      last = last.then(() =>
+        try
+          let result = wait (wait ops)[op](...args)
+          postMessage([number, result])
+        catch x
+          postMessage([number, 0, x?.message ?? "" + x, x?.sort])
+      )
+
+  // A call to the worker, which is started on the first one.
+  fn sql(op, ...args) as SQ = new Promise((ok, no) =>
+    if !sqlWorker
+      sqlWorker = new Worker(URL.createObjectURL(new Blob([sqlParts[0] + ";let sqs=" + JSON.stringify(sqlParts) + ";(" + sqlServe + ")()"])))
+      sqlWorker.onmessage = e =>
+        let [number, result, failure, kind] = e.data
+        let [answered, failed] = sqlCalls.get(number)
+        sqlCalls.delete(number)
+        if failure != undefined
+          failed(Object.assign(Error(failure), kind ? {sort: kind} : {}))
+        else
+          answered(result)
+      sqlWorker.onerror = e =>
+        for call in sqlCalls.values()
+          call[1](Error("sql: its worker failed: " + e.message))
+        sqlCalls.clear()
+    lastSqlCall += 1
+    sqlCalls.set(lastSqlCall, [ok, no])
+    sqlWorker.postMessage([lastSqlCall, op, args])
+  )

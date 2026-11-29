@@ -1,0 +1,469 @@
+// Notion: a workspace's databases, pages and their content, over Notion's own HTTP API, from
+// the back end. An extension: ordinary Mote, taken with
+//
+//   use "pkg:notion/notion.mote"        databases (their data sources) queried page by page,
+//                                       rows read into plain values, pages made and changed,
+//                                       search; and (markdown.mote, taken with it) a page's
+//                                       content read as Markdown and written from Markdown
+//
+// Settings of the back end's surroundings:
+//
+//   NOTION_TOKEN      an internal integration's secret (ntn_… or secret_…), read with `secret`:
+//                     the back end does not start without it, and it is never written to the
+//                     log. Every call takes a `token`: "" for this one, or another (a person's
+//                     token from a public integration's OAuth, to act for their workspace).
+//                     A page or database is only seen once it is shared with the integration
+//                     (its ••• menu → Connections).
+//   NOTION_VERSION    the API version asked for (Notion-Version). Unset: 2025-09-03, the one
+//                     the shapes below were written against: the one in which a database holds
+//                     data sources, and rows are queried and made in a data source.
+//   NOTION_API        another address for the API (a stand-in, in tests). Unset:
+//                     https://api.notion.com.
+//   NOTION_RATE       requests a second at most, from this back end (3 unsaid, Notion's average).
+//
+// Every call can fail, with a sentence (Notion's own message in it) and a kind:
+//
+//   "auth"       the token is wrong, or the integration may not do this (a capability unsaid)
+//   "missing"    no such page, block or data source, or it is not shared with the integration
+//   "invalid"    Notion did not take what was asked (`data.code`: validation_error, …)
+//   "conflict"   the same thing was being changed at once: ask again
+//   "limited"    Notion is limiting this integration, after the waits the call makes
+//   "notion"     Notion broke (5xx)
+//   "offline"    Notion did not answer
+//
+// with `data: {status, code, request}` (`request`: Notion's request id, for their support).
+//
+// Rate limits: about three requests a second for each integration, averaged, with bursts let
+// through; past that, 429 and `Retry-After` in seconds. Every request here is spaced to
+// NOTION_RATE, and a 429 is waited out (twice at most) by `net.send`: a 429 means nothing was
+// done, so asking a write again is not doing it twice.
+use "./markdown.mote"
+
+fn notionOr(said: string, unset: string): string = said == "" ? unset : said
+
+fn notionBase(): string = notionOr(env("NOTION_API"), "https://api.notion.com")
+
+fn notionVersion(): string = notionOr(env("NOTION_VERSION"), "2025-09-03")
+
+fn notionToken(token: string): string = token == "" ? secret("NOTION_TOKEN") : token
+
+// A value of Notion's as text: itself when it is a text, "" for none and anything else.
+fn notionText(v: json): string
+  let t = `${v}`
+  return v == none ? "" : v == t ? t : ""
+
+// An id as Notion's addresses take it, from an id with or without its dashes, or a page's
+// whole address (https://www.notion.so/Title-1c2f…): its last 32 hex digits.
+fn notionId(said: string): string
+  let bare = said.split("?")[0].split("#")[0].replaceAll("-", "")
+  let found = re.find(bare, r"[0-9a-fA-F]{32}$")
+  return found == none ? said : found.text.toLowerCase()
+
+// A request's JSON with the fields it did not say left out (`start_cursor`, `filter`, …). Only
+// its own: inside it, none is sent as null, which is how a property is emptied.
+fn notionClean(v: json): json
+  let out = {}
+  for k in Object.keys(v)
+    if v[k] != none
+      out[k] = v[k]
+  return out
+
+fn notionKind(status: number, code: string): string
+  if status == 401 || status == 403 || code == "unauthorized" || code == "restricted_resource" return "auth"
+  if status == 404 || code == "object_not_found" return "missing"
+  if status == 409 || code == "conflict_error" return "conflict"
+  if status == 429 || code == "rate_limited" return "limited"
+  if status >= 500 return "notion"
+  return "invalid"
+
+// What Notion answered, or the failure it is.
+fn notionAnswer(what: string, a: json): json
+  if a.ok return a.json
+  let code = notionText(a.json?.code)
+  let said = notionText(a.json?.message)
+  let data = {status: a.status, code, request: notionText(a.json?.request_id)}
+  log.warn(`notion: ${what} was refused`, data)
+  let kind = notionKind(a.status, code)
+  let more = kind == "missing" && !said.includes("shared") ? " (is it shared with the integration? its ••• menu → Connections)" : ""
+  fail(`Notion: ${said == "" ? `${what} answered ${a.status}` : said}${more}`, {kind, data})?
+  return none
+
+// Until it is said for every host (net.send's own pacing, which is not on main yet): each
+// request of this back end's to Notion is given a moment of its own, NOTION_RATE a second, and
+// waits for it. The moments are a row, so every fn and job of the back end shares them.
+model NotionPace
+  key: string key
+  next: number
+
+fn notionPace()
+  let gap = 1000 / (Number(env("NOTION_RATE")) || 3)
+  let wait = 0
+  atomic
+    let p = NotionPace.get("api")?
+    let at = now()
+    let slot = p == none ? at : Math.max(at, p.next)
+    if p == none
+      NotionPace.add({key: "api", next: slot + gap})?
+    else
+      NotionPace.set("api", {next: slot + gap})?
+    wait = slot - at
+  if wait > 0
+    time.sleep(wait)
+
+// After a request that `net.send` asked again (after a 429's Retry-After): the next moment is
+// counted from its last try.
+fn notionPaced(tries: number)
+  if tries <= 1 return
+  let gap = 1000 / (Number(env("NOTION_RATE")) || 3)
+  NotionPace.set("api", {next: now() + gap}) else none
+
+// One request to Notion: the token as a bearer, the version said, JSON in and out. A GET or a
+// DELETE is asked again on 429 and 5xx; a write on 429 alone (which says nothing was done).
+fn notionCall(method: string, path: string, body: json, token: string): json
+  notionPace() else none
+  let url = `${notionBase()}${path}`
+  let headers = {"notion-version": notionVersion()}
+  let auth = {bearer: notionToken(token)}
+  let what = `${method} ${path.split("?")[0]}`
+  if method == "GET" || method == "DELETE"
+    let a = net.send(method, url, {auth, headers, retries: 2, timeout: 30000}) else err => fail(`Notion did not answer (${what}).`, {kind: "offline", data: {status: 0, code: "", request: ""}})?
+    notionPaced(a.tries)
+    return notionAnswer(what, a)?
+  let a = net.send(method, url, {auth, headers, body: notionClean(body ?? {}), retries: 2, retryOn: [429], timeout: 30000}) else err => fail(`Notion did not answer (${what}).`, {kind: "offline", data: {status: 0, code: "", request: ""}})?
+  notionPaced(a.tries)
+  return notionAnswer(what, a)?
+
+// ---- Rows: the pages of a data source, their properties read as plain values
+
+shape NotionRow
+  id: string
+  url: string
+  // When it was made and last changed (ISO 8601, as Notion says them).
+  created: string
+  edited: string
+  trashed: bool
+  // Each property's value by its name, as a plain one: a text for title, rich_text, select,
+  // status, url, email, phone_number, unique_id ("TASK-12"), created_time and the like; a
+  // number or none for number; a bool for checkbox; a date's start (its end: `notionDateOf`);
+  // a list of texts for multi_select, people (their ids), relation (the pages' ids) and
+  // files (their addresses); a formula's or a rollup's result as whichever of those it is.
+  values: json
+  // The properties as Notion sent them, for what the plain values leave out.
+  properties: json
+
+// One page of rows, and the cursor of the next ("" at the end).
+shape NotionRows
+  rows: NotionRow[]
+  next: string
+
+shape NotionDate
+  start: string
+  // "" for a single day or moment.
+  end: string
+  zone: string
+
+// A list of Notion's, or [] for none.
+fn notionArr(v: json): json[]
+  if v == none return []
+  return v
+
+fn notionPlainText(rt: json): string = notionArr(rt).map(t => notionText(t.plain_text)).join("")
+
+// One property's value, plain.
+fn notionPlain(p: json): json
+  if p == none return none
+  let t = notionText(p.type)
+  let v = p[t]
+  if t == "title" || t == "rich_text" return notionPlainText(v)
+  if t == "number" return v
+  if t == "checkbox" return v == true
+  if t == "select" || t == "status" return notionText(v?.name)
+  if t == "multi_select" return notionArr(v).map(o => notionText(o.name))
+  if t == "date" return notionText(v?.start)
+  if t == "people" return notionArr(v).map(o => notionText(o.id))
+  if t == "relation" return notionArr(v).map(o => notionText(o.id))
+  if t == "files" return notionArr(v).map(f => notionText(f.type == "external" ? f.external?.url : f.file?.url))
+  if t == "url" || t == "email" || t == "phone_number" || t == "created_time" || t == "last_edited_time" return notionText(v)
+  if t == "created_by" || t == "last_edited_by" return notionText(v?.id)
+  if t == "unique_id"
+    let prefix = notionText(v?.prefix)
+    return prefix == "" ? `${v?.number ?? ""}` : `${prefix}-${v?.number ?? ""}`
+  if t == "formula"
+    let ft = notionText(v?.type)
+    return v == none ? none : ft == "date" ? notionText(v.date?.start) : v[ft]
+  if t == "rollup"
+    let rt = notionText(v?.type)
+    if rt == "array" return notionArr(v?.array).map(notionPlain)
+    return v == none ? none : rt == "date" ? notionText(v.date?.start) : v[rt]
+  if t == "verification" return notionText(v?.state)
+  return none
+
+fn notionRowOf(j: json): NotionRow
+  let props = j.properties ?? {}
+  let values = {}
+  for name in Object.keys(props)
+    values[name] = notionPlain(props[name])
+  return {id: notionText(j.id), url: notionText(j.url), created: notionText(j.created_time), edited: notionText(j.last_edited_time), trashed: j.in_trash == true || j.archived == true, values, properties: props}
+
+// A row's property as each kind of value: "" / 0 / false / [] when it is not there or not one.
+fn notionTextOf(r: NotionRow, name: string): string
+  let v = r.values[name]
+  if v == none return ""
+  if Array.isArray(v) return v.map(x => `${x}`).join(", ")
+  return `${v}`
+
+fn notionNumberOf(r: NotionRow, name: string): number = Number(r.values[name] ?? 0) || 0
+
+fn notionBoolOf(r: NotionRow, name: string): bool = r.values[name] == true
+
+fn notionListOf(r: NotionRow, name: string): string[]
+  let v = r.values[name]
+  if v == none return []
+  if Array.isArray(v) return v.map(x => `${x}`)
+  return [`${v}`]
+
+fn notionDateOf(r: NotionRow, name: string): NotionDate
+  let p = r.properties[name]
+  let d = p?.type == "formula" ? p?.formula?.date : p?.date
+  return {start: notionText(d?.start), end: notionText(d?.end), zone: notionText(d?.time_zone)}
+
+// ---- Properties to write: each a record Notion takes as that property's new value
+
+fn notionRichOf(text: string): json[]
+  let out: json[] = []
+  let i = 0
+  // (Notion takes 2000 characters in one piece of text at most.)
+  while i < text.length
+    out.push({type: "text", text: {content: text.slice(i, i + 2000)}})
+    i += 2000
+  return out
+
+fn notionTitle(text: string): json = {title: notionRichOf(text)}
+fn notionRichText(text: string): json = {rich_text: notionRichOf(text)}
+fn notionNumber(n: number?): json = {number: n}
+fn notionSelect(name: string): json = {select: name == "" ? none : {name}}
+fn notionMultiSelect(names: string[]): json = {multi_select: names.map(name => ({name}))}
+fn notionStatus(name: string): json = {status: {name}}
+// `end` "" for a single day ("2026-11-27") or moment ("2026-11-27T09:00:00Z").
+fn notionDate(start: string, end: string): json = {date: start == "" ? none : {start, end: end == "" ? none : end}}
+fn notionCheckbox(on: bool): json = {checkbox: on}
+fn notionUrl(url: string): json = {url: url == "" ? none : url}
+fn notionEmail(email: string): json = {email: email == "" ? none : email}
+fn notionPhone(phone: string): json = {phone_number: phone == "" ? none : phone}
+fn notionPeople(ids: string[]): json = {people: ids.map(id => ({object: "user", id}))}
+fn notionRelation(ids: string[]): json = {relation: ids.map(id => ({id: notionId(id)}))}
+
+// ---- Filters and sorts, as Notion writes them (any of Notion's own records may be given too)
+
+// One condition: `notionWhere("Status", "status", "equals", "Done")`,
+// `notionWhere("Due", "date", "on_or_before", "2026-12-01")`, `notionWhere("Done", "checkbox",
+// "equals", true)`. The second is the property's type; the third Notion's word for the test.
+fn notionWhere(property: string, type: string, test: string, value: json): json
+  let cond = {}
+  cond[test] = value
+  let f = {property}
+  f[type] = cond
+  return f
+
+fn notionAllOf(filters: json[]): json = {and: filters}
+fn notionAnyOf(filters: json[]): json = {or: filters}
+
+// `"ascending"` or `"descending"`; a property's name, or "created_time" / "last_edited_time".
+fn notionSort(property: string, direction: string): json = property == "created_time" || property == "last_edited_time" ? {timestamp: property, direction} : {property, direction}
+
+shape NotionQuery
+  filter: json?
+  sorts: json[]?
+  // Rows a page, 100 at most (100 unsaid).
+  size: number?
+
+// One page of a data source's rows.
+fn notionQuery(source: string, q: NotionQuery, cursor: string, token: string): NotionRows
+  let j = notionCall("POST", `/v1/data_sources/${notionId(source)}/query`, {filter: q.filter, sorts: q.sorts, start_cursor: cursor == "" ? none : cursor, page_size: Math.min(100, q.size ?? 100)}, token)?
+  let results: json[] = j.results ?? []
+  return {rows: results.filter(r => r.object == "page").map(notionRowOf), next: j.has_more == true ? notionText(j.next_cursor) : ""}
+
+// Every page of them, up to `most` rows.
+fn notionAll(source: string, q: NotionQuery, most: number, token: string): NotionRow[]
+  let out: NotionRow[] = []
+  let cursor = ""
+  while out.length < most
+    let page = notionQuery(source, {...q, size: Math.min(q.size ?? 100, most - out.length)}, cursor, token)?
+    for r in page.rows
+      out.push(r)
+    if page.next == "" || page.rows.length == 0
+      break
+    cursor = page.next
+  return out.slice(0, most)
+
+// ---- Databases and their data sources
+
+shape NotionSource
+  id: string
+  name: string
+  // Each property's type, by its name: {Name: "title", Status: "status", …}.
+  properties: json
+  // The database it is in.
+  database: string
+
+// The data sources of a database (one, unless it was given more): their ids and names.
+// A database's id is in its address; a data source's is under its ••• menu → Manage data
+// sources → Copy data source ID, or here.
+fn notionSources(database: string, token: string): NotionSource[]
+  let j = notionCall("GET", `/v1/databases/${notionId(database)}`, none, token)?
+  let ds: json[] = j.data_sources ?? []
+  return ds.map(d => ({id: notionText(d.id), name: notionText(d.name), properties: {}, database: notionText(j.id)}))
+
+// A data source, with its properties' types.
+fn notionSource(source: string, token: string): NotionSource
+  let j = notionCall("GET", `/v1/data_sources/${notionId(source)}`, none, token)?
+  let props = j.properties ?? {}
+  let types = {}
+  for name in Object.keys(props)
+    types[name] = notionText(props[name]?.type)
+  let parent = j.database_parent ?? j.parent ?? {}
+  return {id: notionText(j.id), name: notionPlainText(j.title), properties: types, database: notionText(parent.database_id)}
+
+// ---- Pages
+
+fn notionPage(page: string, token: string): NotionRow = notionRowOf(notionCall("GET", `/v1/pages/${notionId(page)}`, none, token)?)
+
+// Whether a block may be sent with its children, in one request: they are a hundred at most
+// and have none of their own (Notion takes two levels of nesting in a request).
+fn notionKidsInline(b: json): bool
+  let kids = notionKids(b)
+  return kids.length <= 100 && kids.every(k => notionKids(k).length == 0)
+
+// Whether blocks may be sent with the page that holds them, in its one request: a hundred at
+// most, and a block's children only when they have none of their own.
+fn notionInlineOk(blocks: json[]): bool = blocks.length <= 100 && blocks.every(b => notionKids(b).every(k => notionKids(k).length == 0))
+
+// A row of a data source, with its properties (`{Name: notionTitle("…"), Status:
+// notionStatus("To do")}`) and its content from Markdown ("" for none).
+fn notionCreate(source: string, properties: json, markdown: string, token: string): NotionRow
+  let blocks = markdown == "" ? [] : notionBlocksOf(markdown)?
+  let inline = notionInlineOk(blocks)
+  let j = notionCall("POST", "/v1/pages", {parent: {type: "data_source_id", data_source_id: notionId(source)}, properties, children: inline && blocks.length > 0 ? blocks : none}, token)?
+  let row = notionRowOf(j)
+  if !inline
+    notionAppendBlocks(row.id, blocks, token)?
+  return row
+
+// A page inside another page, with a title and its content from Markdown.
+fn notionSubpage(parent: string, title: string, markdown: string, token: string): NotionRow
+  let blocks = markdown == "" ? [] : notionBlocksOf(markdown)?
+  let inline = notionInlineOk(blocks)
+  let j = notionCall("POST", "/v1/pages", {parent: {type: "page_id", page_id: notionId(parent)}, properties: {title: notionTitle(title)}, children: inline && blocks.length > 0 ? blocks : none}, token)?
+  let row = notionRowOf(j)
+  if !inline
+    notionAppendBlocks(row.id, blocks, token)?
+  return row
+
+// Some of a page's properties set; the others are left as they are.
+fn notionUpdate(page: string, properties: json, token: string): NotionRow = notionRowOf(notionCall("PATCH", `/v1/pages/${notionId(page)}`, {properties}, token)?)
+
+// A page to the trash (`false`: back out of it).
+fn notionTrash(page: string, trashed: bool, token: string): NotionRow = notionRowOf(notionCall("PATCH", `/v1/pages/${notionId(page)}`, {in_trash: trashed}, token)?)
+
+// ---- Content: blocks
+
+// A block's children as Notion sends them, under the block's own type.
+fn notionKids(b: json): json[]
+  let t = notionText(b.type)
+  let c = b.children ?? b[t]?.children
+  return c ?? []
+
+// A block's own children, every page of them (100 a page), and theirs below them (each block's
+// `children`), `depth` levels down at most. A child page or database is not gone into.
+fn notionBlocks(block: string, depth: number, token: string): json[]
+  let out: json[] = []
+  let cursor = ""
+  while true
+    let q = cursor == "" ? "page_size=100" : `page_size=100&start_cursor=${cursor}`
+    let j = notionCall("GET", `/v1/blocks/${notionId(block)}/children?${q}`, none, token)?
+    let results: json[] = j.results ?? []
+    for b in results
+      if b.has_children == true && depth > 1 && b.type != "child_page" && b.type != "child_database"
+        out.push({...b, children: notionBlocks(notionText(b.id), depth - 1, token)?})
+      else
+        out.push(b)
+    if j.has_more != true || results.length == 0
+      break
+    cursor = notionText(j.next_cursor)
+  return out
+
+// A page's content as Markdown (eight levels of nesting at most).
+fn notionRead(page: string, token: string): string = notionMarkdown(notionBlocks(page, 8, token)?)
+
+// Blocks put after a block's (or a page's) last child: a hundred a request, a block's children
+// in the same request when they have none of their own, else put in after it, under it. The number of
+// blocks made, all levels.
+fn notionAppendBlocks(parent: string, blocks: json[], token: string): number
+  let made = 0
+  let i = 0
+  while i < blocks.length
+    let batch = blocks.slice(i, i + 100)
+    let sent = batch.map(b => notionKidsInline(b) ? b : notionWithoutKids(b))
+    let j = notionCall("PATCH", `/v1/blocks/${notionId(parent)}/children`, {children: sent}, token)?
+    let results: json[] = j.results ?? []
+    for b, n in batch
+      let kids = notionKids(b)
+      made += 1
+      if kids.length == 0
+        continue
+      if notionKidsInline(b)
+        made += kids.length
+      else
+        made += notionAppendBlocks(notionText(results[n]?.id), kids, token)?
+    i += 100
+  return made
+
+fn notionWithoutKids(b: json): json
+  let t = notionText(b.type)
+  let inner = {}
+  for k in Object.keys(b[t] ?? {})
+    if k != "children"
+      inner[k] = b[t][k]
+  let out = {type: t}
+  out[t] = inner
+  return out
+
+// Markdown put at the end of a page.
+fn notionAppend(page: string, markdown: string, token: string): number = notionAppendBlocks(page, notionBlocksOf(markdown)?, token)?
+
+// A page's content made this Markdown: what was there goes to the trash, block by block, then
+// the new is put in. (Notion has no one request for this.)
+fn notionReplace(page: string, markdown: string, token: string): number
+  let blocks = notionBlocksOf(markdown)?
+  for b in notionBlocks(page, 1, token)?
+    if b.type != "child_page" && b.type != "child_database"
+      notionCall("DELETE", `/v1/blocks/${notionId(notionText(b.id))}`, none, token)?
+  return notionAppendBlocks(page, blocks, token)?
+
+// ---- Search
+
+shape NotionFound
+  id: string
+  // "page" or "data_source".
+  kind: string
+  title: string
+  url: string
+  edited: string
+
+shape NotionFinds
+  found: NotionFound[]
+  next: string
+
+fn notionTitleIn(j: json): string
+  if j.object == "data_source" || j.object == "database" return notionPlainText(j.title)
+  let props = j.properties ?? {}
+  for name in Object.keys(props)
+    if props[name]?.type == "title" return notionPlainText(props[name].title)
+  return ""
+
+// What the integration can see whose title has `words` ("" for all), of a kind ("page",
+// "data_source", or "" for both), the latest changed first.
+fn notionSearch(words: string, kind: string, cursor: string, token: string): NotionFinds
+  let j = notionCall("POST", "/v1/search", {query: words == "" ? none : words, filter: kind == "" ? none : {property: "object", value: kind}, sort: {timestamp: "last_edited_time", direction: "descending"}, start_cursor: cursor == "" ? none : cursor, page_size: 100}, token)?
+  let results: json[] = j.results ?? []
+  return {found: results.map(r => ({id: notionText(r.id), kind: notionText(r.object), title: notionTitleIn(r), url: notionText(r.url), edited: notionText(r.last_edited_time)})), next: j.has_more == true ? notionText(j.next_cursor) : ""}

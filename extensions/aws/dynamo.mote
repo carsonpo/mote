@@ -1,0 +1,254 @@
+// Amazon DynamoDB, over its JSON protocol (DynamoDB_20120810.*, JSON 1.0): items got, put,
+// updated and deleted (each with a condition), queried and scanned page by page, in batches,
+// and in transactions. Items are plain records here and DynamoDB's typed values on the wire
+// ({"S": "…"}, {"N": "12"}, {"M": {…}}): `awsDynamoTo` and `awsDynamoFrom` turn one into
+// the other, so that what comes back takes the type its `let` says:
+//
+//   use "pkg:aws/dynamo.mote"
+//
+//   shape Order
+//     pk: string
+//     sk: string
+//     total: number
+//   let o: Order? = awsDynamoGet("shop", {pk: "user#7", sk: "order#17"})?
+//
+// Expressions are DynamoDB's own ("SET #s = :s, total = total + :n"); `names` are the
+// "#name"s and `values` the ":value"s, as plain values (they are typed here).
+//
+// What is typed how: a text is S, a number N (as text: a number past 2^53 loses digits when
+// read back, keep such a one as a text), true and false BOOL, none NULL, a list L, a record
+// M; bytes are said with `awsDynamoBytes(b)` (B). A set (SS, NS, BS) is said with `awsDynamoSet("SS", ["a", "b"])`, and read
+// back as a list. A failed condition fails with kind "conflict".
+use "./aws.mote"
+
+fn awsDynamoCall(action: string, body: json, tries: number, what: string): json = awsJson("dynamodb", "1.0", `DynamoDB_20120810.${action}`, body, tries, what)?
+
+// Bytes, to write (B): read back as their base64.
+fn awsDynamoBytes(b: bytes): json = {"__dynamo_bytes": b.base64()}
+
+// A set, to write: kind "SS", "NS" or "BS" (BS of base64 texts).
+fn awsDynamoSet(kind: string, values: json[]): json = {"__dynamo_set": kind, values}
+
+// A plain value as DynamoDB's typed one.
+fn awsDynamoTo(v: json): json
+  if v == none return {NULL: true}
+  if v == true || v == false return {BOOL: v}
+  if Array.isArray(v) return {L: v.map(awsDynamoTo)}
+  let text = JSON.stringify(v)
+  if text.startsWith("{")
+    if v["__dynamo_bytes"] != none return {B: v["__dynamo_bytes"]}
+    if v["__dynamo_set"] != none
+      let kind = `${v["__dynamo_set"]}`
+      let values: json[] = v.values ?? []
+      let out = {}
+      out[kind] = values.map(x => `${x}`)
+      return out
+    let m = {}
+    for k in Object.keys(v)
+      m[k] = awsDynamoTo(v[k])
+    return {M: m}
+  if text.startsWith("\"") return {S: v}
+  return {N: `${v}`}
+
+// A typed value read back as a plain one.
+fn awsDynamoFrom(t: json): json
+  if t == none return none
+  if t.S != none return t.S
+  if t.N != none return Number(t.N)
+  if t.BOOL != none return t.BOOL
+  if t.NULL != none return none
+  if t.B != none return t.B
+  if t.L != none
+    let l: json[] = t.L
+    return l.map(awsDynamoFrom)
+  if t.M != none
+    let out = {}
+    for k in Object.keys(t.M)
+      out[k] = awsDynamoFrom(t.M[k])
+    return out
+  if t.SS != none return t.SS
+  if t.NS != none
+    let ns: json[] = t.NS
+    return ns.map(n => Number(n))
+  if t.BS != none return t.BS
+  return none
+
+// A record's every field typed (an item, a key, the values of an expression).
+fn awsDynamoItem(record: json): json
+  if record == none return none
+  let out = {}
+  for k in Object.keys(record)
+    out[k] = awsDynamoTo(record[k])
+  return out
+
+fn awsDynamoPlain(item: json): json
+  if item == none return none
+  let out = {}
+  for k in Object.keys(item)
+    out[k] = awsDynamoFrom(item[k])
+  return out
+
+// A condition or an update's words, with their names and values.
+shape AwsDynamoIf
+  condition: string?
+  names: json?
+  values: json?
+
+fn awsDynamoExpr(e: AwsDynamoIf): json = {ConditionExpression: e.condition, ExpressionAttributeNames: e.names, ExpressionAttributeValues: awsDynamoItem(e.values)}
+
+// The item with this key, or none. `consistent`: a strongly consistent read.
+fn awsDynamoGet(table: string, key: json, consistent: bool): json
+  let j = awsDynamoCall("GetItem", {TableName: table, Key: awsDynamoItem(key), ConsistentRead: consistent ? true : none}, 3, `read an item of ${table}`)?
+  return awsDynamoPlain(j.Item)
+
+// Writes the item whole (in place of any with its key), if the condition holds:
+// {condition: "attribute_not_exists(pk)"} writes it only where there is none.
+fn awsDynamoPut(table: string, item: json, e: AwsDynamoIf): bool
+  awsDynamoCall("PutItem", {TableName: table, Item: awsDynamoItem(item), ...awsDynamoExpr(e)}, 3, `write an item of ${table}`)?
+  return true
+
+// Changes the item with this key by an update expression ("SET #s = :s ADD visits :one"),
+// if the condition holds; the item as it is afterwards. (Not tried again on its own: an
+// ADD done twice is two.)
+fn awsDynamoUpdate(table: string, key: json, update: string, e: AwsDynamoIf): json
+  let j = awsDynamoCall("UpdateItem", {TableName: table, Key: awsDynamoItem(key), UpdateExpression: update, ReturnValues: "ALL_NEW", ...awsDynamoExpr(e)}, 1, `change an item of ${table}`)?
+  return awsDynamoPlain(j.Attributes)
+
+fn awsDynamoDelete(table: string, key: json, e: AwsDynamoIf): bool
+  awsDynamoCall("DeleteItem", {TableName: table, Key: awsDynamoItem(key), ...awsDynamoExpr(e)}, 3, `delete an item of ${table}`)?
+  return true
+
+// A page of items, and where the next begins (none: there is no more). Pass `next` back as
+// the `after` of the next call.
+shape AwsDynamoPage
+  items: json[]
+  next: json
+
+// How a query or a scan is asked. `key`: the key condition ("pk = :pk AND begins_with(sk,
+// :p)"; a query's); `filter`: what of what is read is kept; `index`: a secondary index;
+// `most`: items a page; `after`: where a page begins (a page's `next`); `backward`: newest
+// first by the sort key.
+shape AwsDynamoAsk
+  key: string?
+  filter: string?
+  names: json?
+  values: json?
+  index: string?
+  most: number?
+  after: json?
+  backward: bool?
+  consistent: bool?
+
+fn awsDynamoAskBody(table: string, a: AwsDynamoAsk): json = {TableName: table, IndexName: a.index, KeyConditionExpression: a.key, FilterExpression: a.filter, ExpressionAttributeNames: a.names, ExpressionAttributeValues: awsDynamoItem(a.values), Limit: a.most, ExclusiveStartKey: a.after, ScanIndexForward: a.backward == true ? false : none, ConsistentRead: a.consistent == true ? true : none}
+
+fn awsDynamoPageOf(j: json): AwsDynamoPage
+  let items: json[] = j.Items ?? []
+  return {items: items.map(awsDynamoPlain), next: j.LastEvaluatedKey}
+
+fn awsDynamoQuery(table: string, a: AwsDynamoAsk): AwsDynamoPage
+  if (a.key ?? "") == "" fail("A query says which key: give it `key` (\"pk = :pk\").", {kind: "invalid"})?
+  return awsDynamoPageOf(awsDynamoCall("Query", awsDynamoAskBody(table, a), 3, `query ${table}`)?)
+
+fn awsDynamoScan(table: string, a: AwsDynamoAsk): AwsDynamoPage = awsDynamoPageOf(awsDynamoCall("Scan", awsDynamoAskBody(table, {...a, key: none}), 3, `scan ${table}`)?)
+
+// Every item a query finds, page after page, `most` at most in all.
+fn awsDynamoQueryAll(table: string, a: AwsDynamoAsk, most: number): json[]
+  let out: json[] = []
+  let after: json = a.after
+  while out.length < most
+    let page = awsDynamoQuery(table, {...a, after})?
+    for item in page.items
+      if out.length < most
+        out.push(item)
+    if page.next == none break
+    after = page.next
+  return out
+
+// The items of these keys (in no order; those that are not there left out), a hundred a
+// request, asking again for what DynamoDB left unread.
+fn awsDynamoBatchGet(table: string, keys: json[]): json[]
+  let out: json[] = []
+  let i = 0
+  while i < keys.length
+    let ask = {}
+    ask[table] = {Keys: keys.slice(i, i + 100).map(awsDynamoItem)}
+    let turns = 0
+    while ask[table] != none && turns < 8
+      let j = awsDynamoCall("BatchGetItem", {RequestItems: ask}, 3, `read items of ${table}`)?
+      let got: json[] = (j.Responses ?? {})[table] ?? []
+      for item in got
+        out.push(awsDynamoPlain(item))
+      ask = j.UnprocessedKeys ?? {}
+      turns += 1
+      if ask[table] != none
+        time.sleep(Math.min(100 * Math.pow(2, turns), 5000))
+    if ask[table] != none fail(`DynamoDB left keys of ${table} unread after eight tries.`, {kind: "limited"})?
+    i += 100
+  return out
+
+// Writes and deletes, twenty-five a request, asking again for what DynamoDB left undone.
+// (No conditions in a batch: for those, a transaction.)
+fn awsDynamoBatchWrite(table: string, puts: json[], deletes: json[]): bool
+  let all: json[] = [...puts.map(p => ({PutRequest: {Item: awsDynamoItem(p)}})), ...deletes.map(k => ({DeleteRequest: {Key: awsDynamoItem(k)}}))]
+  let i = 0
+  while i < all.length
+    let ask = {}
+    ask[table] = all.slice(i, i + 25)
+    let turns = 0
+    while ask[table] != none && turns < 8
+      let j = awsDynamoCall("BatchWriteItem", {RequestItems: ask}, 3, `write items of ${table}`)?
+      ask = j.UnprocessedItems ?? {}
+      turns += 1
+      if ask[table] != none
+        time.sleep(Math.min(100 * Math.pow(2, turns), 5000))
+    if ask[table] != none fail(`DynamoDB left writes to ${table} undone after eight tries.`, {kind: "limited"})?
+    i += 25
+  return true
+
+// One write of a transaction: "put" (item), "update" (key, update), "delete" (key), or
+// "check" (key, and a condition that must hold for any of it to be done).
+shape AwsDynamoWrite
+  kind: string
+  table: string
+  item: json?
+  key: json?
+  update: string?
+  condition: string?
+  names: json?
+  values: json?
+
+// All of them, or none (up to a hundred). `token` names the transaction, so that sending it
+// again in ten minutes does it once; a condition that does not hold fails with kind
+// "conflict", and `data.reasons` says which ("ConditionalCheckFailed" in its place).
+fn awsDynamoTransact(writes: AwsDynamoWrite[], token: string): bool
+  let items: json[] = []
+  for w in writes
+    let e = {TableName: w.table, ConditionExpression: w.condition, ExpressionAttributeNames: w.names, ExpressionAttributeValues: awsDynamoItem(w.values)}
+    if w.kind == "put"
+      items.push({Put: {...e, Item: awsDynamoItem(w.item)}})
+    else if w.kind == "update"
+      items.push({Update: {...e, Key: awsDynamoItem(w.key), UpdateExpression: w.update}})
+    else if w.kind == "delete"
+      items.push({Delete: {...e, Key: awsDynamoItem(w.key)}})
+    else if w.kind == "check"
+      items.push({ConditionCheck: {...e, Key: awsDynamoItem(w.key)}})
+    else
+      fail(`A transaction's write is "put", "update", "delete" or "check", not "${w.kind}".`, {kind: "invalid"})?
+  let a = awsSend({service: "dynamodb", method: "POST", path: "/", query: [], headers: [{name: "content-type", value: "application/x-amz-json-1.0"}, {name: "x-amz-target", value: "DynamoDB_20120810.TransactWriteItems"}], body: bytes(JSON.stringify(awsClean({TransactItems: items, ClientRequestToken: token == "" ? none : token}))), tries: token == "" ? 1 : 3})?
+  if !a.ok
+    let reasons: json[] = a.json?.CancellationReasons ?? []
+    if reasons.length > 0
+      fail(`DynamoDB did none of the transaction: ${reasons.map(r => `${r.Code ?? "None"}`).join(", ")}`, {kind: "conflict", data: {status: a.status, code: awsCode(a), reasons: reasons.map(r => `${r.Code ?? "None"}`)}})?
+    awsRefused("do the transaction", a)?
+  return true
+
+// The items of these keys, read together as of one moment (a hundred at most); none where
+// there is no item.
+shape AwsDynamoKey
+  table: string
+  key: json
+
+fn awsDynamoTransactGet(keys: AwsDynamoKey[]): json[]
+  let j = awsDynamoCall("TransactGetItems", {TransactItems: keys.map(k => ({Get: {TableName: k.table, Key: awsDynamoItem(k.key)}}))}, 3, "read the items together")?
+  let got: json[] = j.Responses ?? []
+  return got.map(r => awsDynamoPlain(r.Item))

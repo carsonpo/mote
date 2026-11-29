@@ -1,0 +1,339 @@
+// Polar (polar.sh): a merchant of record for software, with benefits (what a purchase grants:
+// a license key, a file, access to a repository, a feature flag of the program's own). Polar
+// sells to the buyer, owes and remits the tax, and pays the business out. Over Polar's own
+// HTTP API. Taken with
+//
+//   use "pkg:polar/polar.mote"            the API
+//   use "pkg:polar/webhooks.mote"         Polar's events (Standard Webhooks), checked and
+//                                         kept, into the program's hooks and the models
+//
+// Settings of the back end's surroundings:
+//
+//   POLAR_TOKEN       an organization access token (polar_oat_…), read with `secret`.
+//   POLAR_LIVE        "1" for the live API (api.polar.sh). Unset: the sandbox
+//                     (sandbox-api.polar.sh), so that nothing is charged by mistake.
+//   POLAR_API         another address for the API (a stand-in, in tests).
+//   POLAR_PRODUCTS    the products a person may buy with `polarBuy` / PolarButton, with commas
+//                     between (their ids); or the program's own `fn polarSells`.
+//
+// Every call can fail, with a sentence (Polar's own `detail`) and a kind: "invalid" (a field:
+// `data.field`), "auth", "missing" (no such thing), "conflict", "limited", "polar" (5xx),
+// "offline"; `data: {status, error, field}`.
+//
+// Polar keeps no idempotency key: a write is made once (never tried again by itself), and what
+// it makes is kept by the program (a customer by its `external_id`, the program's account).
+wants fn polarSells(product: string): bool = polarListed(product)
+
+fn polarListed(product: string): bool = env("POLAR_PRODUCTS").split(",").map(p => p.trim()).includes(product)
+
+fn polarBase(): string
+  if env("POLAR_API") != "" return env("POLAR_API")
+  return env("POLAR_LIVE") == "1" ? "https://api.polar.sh" : "https://sandbox-api.polar.sh"
+
+fn polarText(v: json): string
+  let t = `${v}`
+  return v == t ? t : ""
+
+fn polarNum(v: json): number = Number(v ?? 0) || 0
+
+// A moment Polar writes (RFC 3339, "2026-11-27T10:00:00.123456Z"), in milliseconds: 0 for none.
+fn polarTime(v: json): number
+  let m = re.find(polarText(v), r"^(?<y>\d{4})-(?<mo>\d\d)-(?<d>\d\d)T(?<h>\d\d):(?<mi>\d\d):(?<s>\d\d)(?<f>\.\d+)?(?<z>Z|[+-]\d\d:\d\d)$")
+  if m == none return 0
+  let n = m.named
+  let at = time.of({year: Number(n.y), month: Number(n.mo), day: Number(n.d), hour: Number(n.h), minute: Number(n.mi), second: Number(n.s)}, "UTC")
+  let part = n.f == "" ? 0 : Math.floor(Number(`0${n.f}`) * 1000)
+  let shift = n.z == "Z" ? 0 : (n.z.startsWith("-") ? -1 : 1) * (Number(n.z.slice(1, 3)) * 60 + Number(n.z.slice(4, 6))) * 60000
+  return at + part - shift
+
+fn polarKind(status: number): string
+  if status == 401 || status == 403 return "auth"
+  if status == 404 return "missing"
+  if status == 409 return "conflict"
+  if status == 429 return "limited"
+  if status >= 500 return "polar"
+  return "invalid"
+
+// What Polar answered, or the failure it is. A 422's `detail` is a list of fields and why;
+// any other's is a sentence.
+fn polarAnswer(what: string, a: json): json
+  if a.ok return a.json ?? {}
+  let d = a.json?.detail
+  let said = polarText(d)
+  let fields: json[] = said == "" && d != none ? d : []
+  let first = fields.length > 0 ? fields[0] : none
+  let loc: json[] = first?.loc ?? []
+  let field = loc.filter(x => polarText(x) != "body").map(x => `${x}`).join(".")
+  let words = said != "" ? said : (first != none ? `${field}: ${polarText(first.msg)}` : `Polar could not ${what} (${a.status})`)
+  let data = {status: a.status, error: polarText(a.json?.error), field}
+  log.warn(`polar: ${what} was refused`, data)
+  fail(words, {kind: polarKind(a.status), data})?
+  return none
+
+// One request to Polar: the token as a bearer, JSON. A GET is tried again on 429 and 5xx
+// (after what Retry-After says); a write is made once.
+fn polarCall(method: string, path: string, body: json): json
+  let url = `${polarBase()}${path}`
+  let what = `${method} ${path.split("?")[0]}`
+  let auth = {bearer: secret("POLAR_TOKEN")}
+  if method == "GET"
+    let a = net.send("GET", url, {auth, retries: 2, timeout: 30000}) else err => fail(`Polar did not answer (${what})`, {kind: "offline", data: {status: 0}})?
+    return polarAnswer(what, a)?
+  if method == "DELETE"
+    let a = net.send("DELETE", url, {auth, timeout: 30000}) else err => fail(`Polar did not answer (${what}): whether it was done is not known, so look before asking again`, {kind: "offline", data: {status: 0}})?
+    return polarAnswer(what, a)?
+  let a = net.send(method, url, {auth, body: body ?? {}, timeout: 30000}) else err => fail(`Polar did not answer (${what}): whether it was done is not known, so look before asking again`, {kind: "offline", data: {status: 0}})?
+  return polarAnswer(what, a)?
+
+// Every page of a list (`page`, `limit`, `pagination.max_page`), up to `most` rows.
+fn polarAll(path: string, query: json, most: number): json[]
+  let out: json[] = []
+  let page = 1
+  while out.length < most && page <= 100
+    let j = polarCall("GET", `${path}?${net.form({...query, page, limit: 100})}`, none)?
+    let rows: json[] = j.items ?? []
+    for r in rows
+      out.push(r)
+    if rows.length == 0 || page >= polarNum(j.pagination?.max_page)
+      break
+    page += 1
+  return out
+
+// ---- What comes back, typed
+
+shape PolarProduct
+  id: string
+  name: string
+  description: string
+  recurring: bool
+  // "month" or "year" for a recurring one.
+  interval: string
+  // The first price's amount, in the currency's smallest unit, and its currency ("" for free or pay-what-you-want).
+  amount: number
+  currency: string
+  archived: bool
+
+shape PolarCheckout
+  id: string
+  // Where the buyer pays: Polar's own page.
+  url: string
+  // "open", "expired", "confirmed", "succeeded", "failed".
+  status: string
+  product: string
+  customer: string
+  user: string
+  // In the currency's smallest unit, tax in, once Polar knows the buyer's address.
+  total: number
+  currency: string
+  metadata: json
+
+shape PolarLink
+  id: string
+  url: string
+  label: string
+
+shape PolarCustomer
+  id: string
+  email: string
+  name: string
+  // The program's account (external_id).
+  user: string
+
+shape PolarSubscription
+  id: string
+  // "incomplete", "incomplete_expired", "trialing", "active", "past_due", "canceled", "unpaid".
+  status: string
+  customer: string
+  user: string
+  product: string
+  amount: number
+  currency: string
+  interval: string
+  // Moments, in milliseconds (0: none).
+  periodEnd: number
+  cancelAtPeriodEnd: bool
+  canceledAt: number
+  endedAt: number
+  metadata: json
+
+shape PolarOrder
+  id: string
+  // "pending", "paid", "refunded", "partially_refunded".
+  status: string
+  customer: string
+  user: string
+  product: string
+  subscription: string
+  // "purchase", "subscription_create", "subscription_cycle", "subscription_update".
+  reason: string
+  // In the currency's smallest unit: what was paid (tax in), the tax, what was given back.
+  total: number
+  tax: number
+  refunded: number
+  currency: string
+  metadata: json
+
+shape PolarRefund
+  id: string
+  // "pending", "succeeded", "failed", "canceled".
+  status: string
+  order: string
+  amount: number
+  currency: string
+
+shape PolarBenefit
+  id: string
+  // "custom", "license_keys", "downloadables", "github_repository", "discord", "meter_credit", …
+  type: string
+  description: string
+
+fn polarProductOf(j: json): PolarProduct
+  let prices: json[] = j.prices ?? []
+  let first = prices.length > 0 ? prices[0] : none
+  return {id: polarText(j.id), name: polarText(j.name), description: polarText(j.description), recurring: j.is_recurring == true, interval: polarText(j.recurring_interval), amount: polarNum(first?.price_amount), currency: polarText(first?.price_currency), archived: j.is_archived == true}
+
+fn polarCheckoutOf(j: json): PolarCheckout
+  return {id: polarText(j.id), url: polarText(j.url), status: polarText(j.status), product: polarText(j.product_id), customer: polarText(j.customer_id), user: polarText(j.customer_external_id ?? j.external_customer_id), total: polarNum(j.total_amount), currency: polarText(j.currency), metadata: j.metadata ?? {}}
+
+fn polarCustomerOf(j: json): PolarCustomer
+  return {id: polarText(j.id), email: polarText(j.email), name: polarText(j.name), user: polarText(j.external_id)}
+
+fn polarSubscriptionOf(j: json): PolarSubscription
+  return {id: polarText(j.id), status: polarText(j.status), customer: polarText(j.customer_id), user: polarText(j.customer?.external_id), product: polarText(j.product_id), amount: polarNum(j.amount), currency: polarText(j.currency), interval: polarText(j.recurring_interval), periodEnd: polarTime(j.current_period_end), cancelAtPeriodEnd: j.cancel_at_period_end == true, canceledAt: polarTime(j.canceled_at), endedAt: polarTime(j.ended_at), metadata: j.metadata ?? {}}
+
+fn polarOrderOf(j: json): PolarOrder
+  return {id: polarText(j.id), status: polarText(j.status), customer: polarText(j.customer_id), user: polarText(j.customer?.external_id), product: polarText(j.product_id), subscription: polarText(j.subscription_id), reason: polarText(j.billing_reason), total: polarNum(j.total_amount), tax: polarNum(j.tax_amount), refunded: polarNum(j.refunded_amount), currency: polarText(j.currency), metadata: j.metadata ?? {}}
+
+fn polarRefundOf(j: json): PolarRefund
+  return {id: polarText(j.id), status: polarText(j.status), order: polarText(j.order_id), amount: polarNum(j.amount), currency: polarText(j.currency)}
+
+// ---- Products (made in Polar's dashboard, or its API)
+
+fn polarProducts(): PolarProduct[] = polarAll("/v1/products/", {is_archived: false}, 1000)?.map(polarProductOf)
+
+fn polarProductGet(id: string): PolarProduct = polarProductOf(polarCall("GET", `/v1/products/${url.encode(id)}`, none)?)
+
+// ---- Customers: one for each account of the program's, by its external_id.
+
+fn polarCustomerByUser(user: string): PolarCustomer?
+  let j = polarCall("GET", `/v1/customers/external/${url.encode(user)}`, none) else err => ({moteFailed: true, kind: err.kind, words: `${err}`, data: err.data})
+  if j?.moteFailed == true
+    if j.kind == "missing" return none
+    fail(`${j.words}`, {kind: `${j.kind}`, data: j.data})?
+  return polarCustomerOf(j)
+
+// The customer of an account: the one Polar has by its external_id, else one made.
+fn polarCustomerFor(user: string, email: string): PolarCustomer
+  let had = polarCustomerByUser(user)?
+  if had != none return had
+  return polarCustomerOf(polarCall("POST", "/v1/customers/", {email, external_id: user})?)
+
+// ---- Checkouts: Polar's page, where the buyer pays.
+
+shape PolarCheckoutAsk
+  // The products offered (the buyer picks one, where there are several).
+  products: string[]
+  // The program's account it is for (customer_external_id: the customer Polar makes, or finds, carries it).
+  user: string?
+  email: string?
+  // Where Polar sends the buyer after: `{CHECKOUT_ID}` in it is the checkout's id.
+  success: string
+  discount: string?
+  metadata: json?
+
+fn polarCheckout(ask: PolarCheckoutAsk): PolarCheckout
+  if ask.products.length == 0 fail("a checkout sells something: give it products", {kind: "invalid"})?
+  let body = {products: ask.products, customer_external_id: ask.user, customer_email: ask.email, success_url: ask.success, discount_id: ask.discount, metadata: ask.metadata}
+  return polarCheckoutOf(polarCall("POST", "/v1/checkouts/", body)?)
+
+fn polarCheckoutGet(id: string): PolarCheckout = polarCheckoutOf(polarCall("GET", `/v1/checkouts/${url.encode(id)}`, none)?)
+
+// A checkout link: an address that stays (on a pricing page, in a mail), each visit a checkout of its own.
+fn polarCheckoutLink(products: string[], success: string, label: string): PolarLink
+  let j = polarCall("POST", "/v1/checkout-links/", {products, success_url: success, label: label == "" ? none : label})?
+  return {id: polarText(j.id), url: polarText(j.url), label: polarText(j.label)}
+
+// ---- Subscriptions
+
+fn polarSubscriptionGet(id: string): PolarSubscription = polarSubscriptionOf(polarCall("GET", `/v1/subscriptions/${url.encode(id)}`, none)?)
+
+// A customer's subscriptions (active ones, unless `all`).
+fn polarSubscriptions(customer: string, all: bool): PolarSubscription[] = polarAll("/v1/subscriptions/", {customer_id: customer, active: all ? none : true}, 200)?.map(polarSubscriptionOf)
+
+// Another product for it. `proration`: "prorate" (the difference on the next invoice) or "invoice" (now).
+fn polarChange(id: string, product: string, proration: string): PolarSubscription
+  if proration != "prorate" && proration != "invoice" fail(`a change is billed "prorate" (on the next invoice) or "invoice" (now), not "${proration}"`, {kind: "invalid"})?
+  return polarSubscriptionOf(polarCall("PATCH", `/v1/subscriptions/${url.encode(id)}`, {product_id: product, proration_behavior: proration})?)
+
+// Cancels at the end of the period that is paid for; `polarKeep` takes that back.
+fn polarCancel(id: string): PolarSubscription = polarSubscriptionOf(polarCall("PATCH", `/v1/subscriptions/${url.encode(id)}`, {cancel_at_period_end: true})?)
+
+fn polarKeep(id: string): PolarSubscription = polarSubscriptionOf(polarCall("PATCH", `/v1/subscriptions/${url.encode(id)}`, {cancel_at_period_end: false})?)
+
+// Ends it now, and its benefits with it (no refund is made by this).
+fn polarRevoke(id: string): PolarSubscription = polarSubscriptionOf(polarCall("DELETE", `/v1/subscriptions/${url.encode(id)}`, none)?)
+
+// ---- Orders and refunds
+
+fn polarOrderGet(id: string): PolarOrder = polarOrderOf(polarCall("GET", `/v1/orders/${url.encode(id)}`, none)?)
+
+fn polarOrders(customer: string): PolarOrder[] = polarAll("/v1/orders/", {customer_id: customer}, 1000)?.map(polarOrderOf)
+
+// The address of an order's invoice (Polar's).
+fn polarInvoice(order: string): string = polarText(polarCall("GET", `/v1/orders/${url.encode(order)}/invoice`, none)?.url)
+
+// Gives back that many cents of a paid order (`amount` 0: what is left of it). `revoke`:
+// its benefits go too. `reason`: "customer_request", "duplicate", "fraudulent",
+// "service_disruption", "satisfaction_guarantee" or "other".
+fn polarRefund(order: string, amount: number, reason: string, revoke: bool): PolarRefund
+  let left = amount
+  if left <= 0
+    let o = polarOrderGet(order)?
+    left = o.total - o.refunded
+  return polarRefundOf(polarCall("POST", "/v1/refunds/", {order_id: order, amount: left, reason: reason == "" ? "customer_request" : reason, revoke_benefits: revoke})?)
+
+// ---- The customer portal: Polar's pages where a customer sees orders, invoices and
+// subscriptions, changes the card, cancels.
+
+fn polarPortal(user: string): string
+  let j = polarCall("POST", "/v1/customer-sessions/", {external_customer_id: user})?
+  return polarText(j.customer_portal_url)
+
+// ---- Benefits: what an account has been granted now, as Polar says (its customer state).
+
+fn polarGranted(user: string): PolarBenefit[]
+  let j = polarCall("GET", `/v1/customers/external/${url.encode(user)}/state`, none)?
+  let rows: json[] = j.granted_benefits ?? []
+  return rows.map(b => ({id: polarText(b.benefit_id), type: polarText(b.benefit_type), description: polarText(b.benefit_metadata?.description ?? b.description)}))
+
+// ---- For a page: buying and managing, for whoever is signed in
+
+server fn polarBuy(product: string, back: string): string requires signedIn limit 20 per minute
+  if !polarSells(product) fail("That is not for sale here.", {kind: "refused"})?
+  let me = auth.me()?
+  let home = polarBack(back)
+  let made = polarCheckout({products: [product], user: me?.id ?? "", email: me?.email, success: `${home}${home.includes("?") ? "&" : "?"}checkout={CHECKOUT_ID}`, metadata: {}})?
+  return made.url
+
+// The portal for whoever is signed in: "" for someone Polar has no customer for.
+server fn polarManage(): string requires signedIn limit 20 per minute
+  let me = auth.me()?
+  let had = polarCustomerByUser(me?.id ?? "")?
+  if had == none return ""
+  return polarPortal(me?.id ?? "")?
+
+fn polarBack(back: string): string
+  let home = route.origin
+  return back.startsWith(`${home}/`) || back == home ? back : `${home}/`
+
+action polarGo(product: string)
+  let to = polarBuy(product, route.url)?
+  go(to)
+
+action polarManageGo
+  let to = polarManage()?
+  if to != "" go(to)
+
+component PolarButton(product: string, label: string?)
+  button (label ?? "Buy") press=polarGo(product) disabled=pending(polarGo)
+  text (failure(polarGo) ?? "") color=danger font-size=13

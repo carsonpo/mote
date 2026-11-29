@@ -1,0 +1,175 @@
+// Calls between back ends. One program writes `server fn price(job: Job): Quote
+// requires peer`; another declares it, `extern server fn price(job: Job): Quote
+// at env("PRICING_URL")`, and calls it like any fn of its own.
+//
+// The two share a secret (MOTE_PEER_SECRET), and it never travels. The caller
+// signs each request with it and the other side checks the signature:
+//
+//   x-mote-peer: v1;t=<when, ms>;n=<16 random hex digits>;u=<who, or nothing>;s=<signature, hex>
+//
+// The signature is the HMAC-SHA256, under the secret, of these lines joined by
+// "\n": "v1", "POST", the path ("/rpc/<name>"), t, n, u, the call's id (the
+// `x-mote-call` header, "" when there is none) and the SHA-256 of the body in
+// hex. So a request cannot be changed, sent to another fn, or kept and sent
+// again later: one more than five minutes old or new is refused, and so is one
+// this process has already taken.
+//
+// MOTE_PEER_SECRET may hold several, separated by commas: the first signs, any
+// of them is accepted. To change the secret, give every back end `new,old`,
+// then, when all have it, `new` alone.
+
+host Bun, process, crypto
+
+// The two fields of an answer, as a call's are (serve.mote).
+short result v, why e
+// (A failure's kind and data, as serve.mote answers them.)
+
+part PEER needs CTX CID VAL SHA HMAC CEQ CLK uses WB AUTH
+  // What was said before a request is refused or made: nothing of the secret itself.
+  let peerSecrets as prk = String(process.env.MOTE_PEER_SECRET ?? "").split(",").map(secret => secret.trim()).filter(secret => secret)
+  // (Under `mote dev` there is one that every `mote dev` has, so two programs being written talk to each other.)
+  if !peerSecrets.length && process.env.MOTE_DEV
+    peerSecrets = ["mote dev: two programs on one desk, and no secret at all"]
+  if !peerSecrets.length
+    console.error("mote: this program calls another back end, or is called by one (`extern server fn`, `requires peer`), and MOTE_PEER_SECRET is not set. Give both back ends the same long random value, for instance the output of `openssl rand -hex 32`.")
+    process.exit(1)
+  if peerSecrets.some(secret => secret.length < 16)
+    console.error("mote: MOTE_PEER_SECRET is at least 16 characters (each of them, when there are several): a short one can be guessed. `openssl rand -hex 32` makes a good one.")
+    process.exit(1)
+
+  // The program's shapes, for checking what another back end answered (given by the server as it starts).
+  let peerShapes as prsh = {}
+  // The signatures taken in the last ten minutes, and when each was made: none is taken twice.
+  let peerSeen as prsn = new Map()
+  let peerSlashes as prsl = new RegExp("/+$")
+  let peerHex as prhx = new RegExp("^[0-9a-f]{1,64}$")
+
+  fn peerKnow(shapes) as PEERK
+    peerShapes = shapes
+
+  fn hexOf(bytes) as prh = [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("")
+
+  // The signature of one request under one secret, in hex.
+  fn peerSign(secret, path, when, nonce, user, callId, body) as prsg
+    let lines = ["v1", "POST", path, when, nonce, user, callId, wait sha256(body)]
+    return hexOf(wait hmac(secret, lines.join("\n")))
+
+  // A call to another back end: `name` at `base`, with `args`. What it gives is
+  // checked against `type` (the declared return type) before the program sees
+  // it. `ms`: how long it may take (30 seconds when 0). `asMe`: whoever is
+  // signed in here is named to the other side, inside what is signed.
+  // What the other program refused with `fail` is a failure with the same
+  // words, kind and data, and an answer to this one's page too (422); anything
+  // else is a fault that names the call and where it went.
+  // Every failure says what kind it is (`err.kind`, shared/failure.mote): the
+  // other program's own, or "said"; "offline" when nothing answered; "timeout"
+  // when it gave up waiting; what the status says ("invalid", "signin",
+  // "refused", "toobig"); "fault" for anything else. `err.id` is the call's id,
+  // which both back ends' logs have it under.
+  // (The call goes under the id of the call being answered here, so that the
+  // two logs tell one story; work that is nobody's call is given one.)
+  let peerKinds as prkd = {400: "invalid", 401: "signin", 403: "refused", 404: "invalid", 413: "toobig"}
+  fn peerCall(name, base, args, type, ms, asMe) as PEER
+    let where = String(base ?? "").trim().replace(peerSlashes, "")
+    if !where
+      throw Error(`${name}: where the other back end is has not been set (the address after \`at\` is empty)`)
+    let store = context.getStore()
+    // (`as me` while acting as someone: the call is made as that person, and the other back
+    // end is not told that someone else is really there. So one who is only looking makes no
+    // such call: the other side could not know to refuse its writes.)
+    if asMe && store?.user?.acting?.look && typeof AULK != "undefined"
+      AULK("a call to another back end as them, " + name)
+    let user = asMe ? String(store?.user?.id ?? "") : ""
+    let under = String(store?.id ?? callId())
+    let packed = typeof WBP != "undefined" ? WBP(args) : none
+    let body = packed ?? new TextEncoder().encode(JSON.stringify(args))
+    let when = String(NOW())
+    let nonce = hexOf(crypto.getRandomValues(new Uint8Array(8)))
+    let signature = wait peerSign(peerSecrets[0], "/rpc/" + name, when, nonce, user, under, body)
+    let headers = {
+      "content-type": packed ? "application/x-mote-bytes" : "application/json"
+      "x-mote-peer": `v1;t=${when};n=${nonce};u=${encodeURIComponent(user)};s=${signature}`
+      "x-mote-call": under
+    }
+    // (Its own limit, said with `timeout=` or 30 seconds: not `net`'s, and MOTE_NET_TIMEOUT is not asked.)
+    let limit = +ms > 0 ? +ms : 30000
+    let stopper = new AbortController()
+    let timer = setTimeout(() => stopper.abort(), limit)
+    let said = `${name} at ${where}`
+    let status = 0
+    let reply = none
+    // A failure of this call: its words, what kind it is, and the id it went under.
+    let failed = (words, kind, more) => Object.assign(Error(words), {sort: kind, ref: under, from: name}, more)
+    try
+      let answer = wait fetch(where + "/rpc/" + name, {method: "POST", headers, body, signal: stopper.signal, redirect: "error"})
+      status = answer.status
+      let binary = (answer.headers.get("content-type") ?? "").startsWith("application/x-mote-bytes")
+      let got = new Uint8Array(wait answer.arrayBuffer())
+      try
+        reply = binary && typeof WBU != "undefined" ? WBU(got) : JSON.parse(new TextDecoder().decode(got))
+      catch
+        reply = none
+    catch x
+      throw stopper.signal.aborted ? failed(`${said}: no answer in ${limit} ms`, "timeout") : failed(`${said}: no answer (${x?.message ?? x})`, "offline")
+    finally
+      clearTimeout(timer)
+    // (What the other program said itself, with `fail` or a model's rule: the same words, the
+    // kind and the data it gave, and an answer here too.)
+    if status == 422 && typeof reply?.why == "string"
+      throw failed(reply.why, typeof reply.k == "string" ? reply.k : undefined, {said: 1, more: reply.d ?? undefined})
+    if status == 404
+      throw failed(`${said}: no such call there (404). Either it has no \`server fn ${name} … requires peer\`, or its MOTE_PEER_SECRET is not this back end's, or the two clocks are more than five minutes apart` + (body.length > 1000000 ? `, or the ${body.length} bytes sent are more than it takes (its MOTE_MAX_BODY)` : ""), "invalid")
+    if status != 200 || reply == none || typeof reply != "object"
+      throw failed(`${said}: it answered ${status}` + (typeof reply?.why == "string" ? `: ${reply.why}` : ""), peerKinds[status] ?? "fault")
+    let value = reply.result ?? none
+    try
+      check(type, value, "what it gave", peerShapes)
+    catch x
+      throw failed(`${said}: it did not give what is declared here: ${x.message}`, "fault")
+    return value
+
+  // Whether a request to a `requires peer` fn is another back end's: what it
+  // sent (its body, read here) and who it is made as, or none. Nothing says
+  // why not: to anyone else the fn is not there.
+  // (`asked`: the path it came to, "/rpc/<name>".)
+  fn peerCheck(req, asked) as PEERV
+    let fields = {}
+    for piece in (req.headers.get("x-mote-peer") ?? "").split(";")
+      let cut = piece.indexOf("=")
+      if cut > 0
+        fields[piece.slice(0, cut)] = piece.slice(cut + 1)
+    let when = +fields.t
+    let given = String(fields.s ?? "")
+    if !Number.isSafeInteger(when) || Math.abs(NOW() - when) > 300000 || !peerHex.test(given) || !peerHex.test(fields.n ?? "")
+      return none
+    let user = ""
+    let sent = none
+    try
+      user = decodeURIComponent(fields.u ?? "")
+      sent = wait bodyBytes(req, maxBody())
+    catch
+      return none
+    let under = req.headers.get("x-mote-call") ?? ""
+    // (Every secret is tried, whichever fits: how long this takes says nothing of which did.)
+    let fits = false
+    for secret in peerSecrets
+      let ours = wait peerSign(secret, asked, fields.t, fields.n, user, under, sent)
+      fits = sameBytes(ours, given) || fits
+    if !fits
+      return none
+    // One request, once.
+    let now = NOW()
+    if peerSeen.has(given)
+      return none
+    if peerSeen.size > 4096
+      for [old, made] in [...peerSeen]
+        if now - made > 600000
+          peerSeen.delete(old)
+    peerSeen.set(given, when)
+    // Who it is made as: someone the caller named, when this back end keeps the same accounts
+    // (MOTE_ACCOUNTS) and has one with that id. Otherwise nobody is signed in.
+    let person = none
+    if user && process.env.MOTE_ACCOUNTS && typeof aud != "undefined"
+      let row = aud().query("select id, email from user where id = ?").get(user)
+      person = row ? {id: row.id, email: row.email} : none
+    return {sent, user: person}

@@ -1,0 +1,824 @@
+// Billing in depth, over stripe.mote:
+//
+//   use "pkg:stripe/billing.mote"
+//
+//   the plans kept at Stripe   stripeSync(apply): the program's `stripePlans` and `stripeMeters`,
+//                              made or changed at Stripe, by product id and lookup key, the same
+//                              however often it runs
+//   subscriptions              stripeSubscribe (trials, coupons, tax, several per customer),
+//                              stripeChangePlan (now, charged now, or at the period's end) and
+//                              stripePreviewChange, stripeSeats, stripePause / stripeUnpause,
+//                              stripeCancelWith (why), discounts
+//   invoices                   list, read, the next one, finalize, pay, void, uncollectible,
+//                              send, one made here; credit notes
+//   tax                        tax ids, the address (stripe.mote), automatic tax (STRIPE_TAX=auto)
+//   the customer's balance     credit given, its transactions
+//   usage                      stripeUse: counted on a meter, kept here, sent in batches, once
+//                              each (by its identifier), late ones with their own time
+//   test clocks                stripeClockMake / Advance / Wait (test mode only)
+//
+// Settings: STRIPE_TAX ("auto": automatic tax on every checkout, subscription and invoice made
+// here), STRIPE_METER_BATCH (how many usage events one run sends: 500), STRIPE_SYNC ("start":
+// stripeSync(true) is queued when the back end starts).
+use "./stripe.mote"
+
+// ---- Invoices, typed
+
+shape StripeInvoiceLine
+  id: string
+  description: string
+  // In the smallest unit; below 0 for a credit (an unused part of a plan).
+  amount: number
+  currency: string
+  price: string
+  quantity: number
+  // A line for part of a period, after a change of plan.
+  proration: bool
+  periodStart: number
+  periodEnd: number
+
+shape StripeInvoice
+  id: string
+  number: string
+  customer: string
+  user: string
+  subscription: string
+  // "draft", "open", "paid", "uncollectible", "void".
+  status: string
+  // Why it was made: "subscription_create", "subscription_cycle", "subscription_update",
+  // "manual", "upcoming", …
+  reason: string
+  total: number
+  subtotal: number
+  tax: number
+  amountDue: number
+  amountPaid: number
+  amountRemaining: number
+  currency: string
+  attempts: number
+  // When Stripe tries again (Smart Retries), in milliseconds: 0 for no more tries.
+  nextAttempt: number
+  // Stripe's page for the invoice, where it is paid (and a card confirmed), and its PDF.
+  url: string
+  pdf: string
+  payment: string
+  created: number
+  due: number
+  periodStart: number
+  periodEnd: number
+  lines: StripeInvoiceLine[]
+
+fn stripeInvoiceLineOf(l: json): StripeInvoiceLine
+  // (To 2025-03-31: price and proration on the line; after, under pricing and parent.)
+  let proration = l.proration == true || l.parent?.subscription_item_details?.proration == true || l.parent?.invoice_item_details?.proration == true
+  let price = stripeId(l.price ?? l.pricing?.price_details?.price)
+  return {id: stripeText(l.id), description: stripeText(l.description), amount: stripeNum(l.amount), currency: stripeText(l.currency), price, quantity: stripeNum(l.quantity), proration, periodStart: stripeMs(l.period?.start), periodEnd: stripeMs(l.period?.end)}
+
+fn stripeInvoiceOf(j: json): StripeInvoice
+  let customer = stripeId(j.customer)
+  let pays: json[] = j.payments?.data ?? []
+  let paidBy = pays.length > 0 ? stripeId(pays[0].payment?.payment_intent) : ""
+  let taxes: json[] = j.total_taxes ?? []
+  let tax = j.tax != none ? stripeNum(j.tax) : taxes.reduce((n, t) => n + stripeNum(t.amount), 0)
+  let lines: json[] = j.lines?.data ?? []
+  return {id: stripeText(j.id), number: stripeText(j.number), customer, user: stripeUserOf(customer) else "", subscription: stripeId(j.subscription ?? j.parent?.subscription_details?.subscription), status: stripeText(j.status), reason: stripeText(j.billing_reason), total: stripeNum(j.total), subtotal: stripeNum(j.subtotal), tax, amountDue: stripeNum(j.amount_due), amountPaid: stripeNum(j.amount_paid), amountRemaining: stripeNum(j.amount_remaining), currency: stripeText(j.currency), attempts: stripeNum(j.attempt_count), nextAttempt: stripeMs(j.next_payment_attempt), url: stripeText(j.hosted_invoice_url), pdf: stripeText(j.invoice_pdf), payment: paidBy != "" ? paidBy : stripeId(j.payment_intent), created: stripeMs(j.created), due: stripeMs(j.due_date), periodStart: stripeMs(j.period_start), periodEnd: stripeMs(j.period_end), lines: lines.map(stripeInvoiceLineOf)}
+
+// ---- The plans, kept at Stripe from the code
+
+// One thing stripeSync did, or would do.
+shape StripeSyncStep
+  // "make product", "change product", "archive product", "make price", "replace price",
+  // "change price", "make meter", "change meter".
+  what: string
+  // The plan's key, the lookup key, or the meter's event.
+  name: string
+  // What differs, in words: "amount 1000 → 1200".
+  why: string
+  // The id at Stripe (made, changed or archived; "" until made).
+  id: string
+  done: bool
+
+// An idempotency key of what is asked: the same ask, from two back ends starting at once or
+// one tried again, is one thing at Stripe.
+fn stripeSyncKey(what: string, fields: json): string
+  let h = crypto.hash(`${what} ${JSON.stringify(fields)}`) else ""
+  return h == "" ? "" : `mote-sync-${h.slice(0, 40)}`
+
+// The meters at Stripe, by event name.
+fn stripeMetersAt(): json
+  let out: json = {}
+  for m in stripeAll("/v1/billing/meters", {status: "active"}, 1000)?
+    out[stripeText(m.event_name)] = m
+  return out
+
+// The meter of an event name: kept, else asked of Stripe.
+model StripeMeterKept
+  event: string key
+  meter: string
+  at: time = now
+
+fn stripeMeterOf(event: string): string
+  if event.startsWith("mtr_") return event
+  let kept = StripeMeterKept.get(event)?
+  if kept != none return kept.meter
+  let at = stripeMetersAt()?
+  let m = at[event]
+  if m == none fail(`no meter at Stripe counts the event "${event}": add it to stripeMeters and run stripeSync`, {kind: "invalid", data: {status: 0, param: "event_name"}})?
+  StripeMeterKept.add({event, meter: stripeText(m.id)}) else none
+  return stripeText(m.id)
+
+fn stripeFeatureWords(fs: string[]?): string = (fs ?? []).join(",")
+
+// What a price of the code is, as Stripe would say it, for comparing.
+fn stripeSpecWords(p: StripePriceSpec, meter: string): string
+  let every = p.every ?? 1
+  let others = (p.currencies ?? []).map(c => `${c.currency.toLowerCase()}:${c.amount}`).sort().join(" ")
+  return `${p.amount} ${(p.currency ?? "usd").toLowerCase()}${p.interval != none ? ` every ${every} ${p.interval}` : ""}${meter != "" ? ` metered ${meter}` : ""}${others != "" ? ` and ${others}` : ""}`
+
+fn stripePriceWords(j: json): string
+  let r = j.recurring
+  let opts: json = stripeCurrenciesOf(j)
+  let others = Object.keys(opts).map(c => `${c}:${opts[c]}`).sort().join(" ")
+  let meter = stripeText(r?.meter)
+  return `${stripeNum(j.unit_amount)} ${stripeText(j.currency)}${r != none ? ` every ${stripeNum(r.interval_count)} ${stripeText(r.interval)}` : ""}${meter != "" ? ` metered ${meter}` : ""}${others != "" ? ` and ${others}` : ""}`
+
+fn stripePriceFields(plan: StripePlanSpec, p: StripePriceSpec, meter: string): json
+  let options: json = {}
+  for c in p.currencies ?? []
+    options[c.currency.toLowerCase()] = {unit_amount: c.amount}
+  let recurring = p.interval != none ? {interval: p.interval, interval_count: p.every ?? 1, usage_type: meter != "" ? "metered" : none, meter: meter != "" ? meter : none} : none
+  return {product: plan.key, currency: (p.currency ?? "usd").toLowerCase(), unit_amount: p.amount, recurring, currency_options: Object.keys(options).length > 0 ? options : none, tax_behavior: p.taxBehavior, nickname: p.nickname, lookup_key: p.key, metadata: {mote_plan: plan.key}}
+
+// Makes Stripe's catalog what the program's `stripePlans` and `stripeMeters` say: each plan a
+// product whose id is its key (made, or its name, description, tax code and features
+// changed), each price found by its lookup key (made; or, when its amount, currency or
+// interval changed, which Stripe does not allow on a price, a new one that takes the key
+// over, and the old one archived); each meter by its event name; a product the code no
+// longer has (made here: metadata mote_plan) archived. Nothing is deleted, and no
+// subscription is moved. `apply: false` only says what it would do. The same however often
+// it runs: each write has an idempotency key of what it asks.
+fn stripeSync(apply: bool): StripeSyncStep[]
+  let steps: StripeSyncStep[] = []
+  // Meters first: a metered price names one.
+  let meters = stripeMetersAt()?
+  for m in stripeMeters()
+    let at = meters[m.event]
+    let formula = m.sum ?? "sum"
+    if at == none
+      let fields = {display_name: m.name, event_name: m.event, default_aggregation: {formula}, customer_mapping: {type: "by_id", event_payload_key: "stripe_customer_id"}, value_settings: {event_payload_key: "value"}}
+      let id = ""
+      if apply
+        let made = stripeCall("POST", "/v1/billing/meters", fields, stripeSyncKey("meter", fields))?
+        id = stripeText(made.id)
+        meters[m.event] = made
+      steps.push({what: "make meter", name: m.event, why: `${formula} of "value"`, id, done: apply})
+    else if stripeText(at.display_name) != m.name
+      if apply
+        stripeCall("POST", `/v1/billing/meters/${url.encode(stripeText(at.id))}`, {display_name: m.name}, stripeSyncKey("meter name", {id: at.id, name: m.name}))?
+      steps.push({what: "change meter", name: m.event, why: `name "${stripeText(at.display_name)}" → "${m.name}"`, id: stripeText(at.id), done: apply})
+    if at != none && stripeText(at.default_aggregation?.formula) != formula
+      steps.push({what: "change meter", name: m.event, why: `it sums by ${stripeText(at.default_aggregation?.formula)} at Stripe and ${formula} here: a meter's formula cannot change, make another meter`, id: stripeText(at.id), done: false})
+  for m in Object.keys(meters)
+    let id = stripeText(meters[m]?.id)
+    if id != "" && StripeMeterKept.get(m)? == none
+      StripeMeterKept.add({event: m, meter: id}) else none
+  let keys: string[] = []
+  for plan in stripePlans()
+    keys.push(plan.key)
+    let features = stripeFeatureWords(plan.features)
+    let meta = {mote_plan: plan.key, mote_features: features}
+    let had = stripeCall("GET", `/v1/products/${url.encode(plan.key)}`, none, "") else err => (err.data?.code == "resource_missing" ? none : fail(`${err}`, {kind: err.kind, data: err.data})?)
+    if had == none
+      let fields = {id: plan.key, name: plan.name, description: plan.description, tax_code: plan.taxCode, metadata: meta}
+      if apply
+        stripeCall("POST", "/v1/products", fields, stripeSyncKey("product", fields))?
+      steps.push({what: "make product", name: plan.key, why: plan.name, id: apply ? plan.key : "", done: apply})
+    else
+      let differs: string[] = []
+      if stripeText(had.name) != plan.name differs.push(`name "${stripeText(had.name)}" → "${plan.name}"`)
+      if stripeText(had.description) != (plan.description ?? "") differs.push("description")
+      if stripeText(had.metadata?.mote_features) != features differs.push(`features "${stripeText(had.metadata?.mote_features)}" → "${features}"`)
+      if plan.taxCode != none && stripeId(had.tax_code) != plan.taxCode differs.push(`tax code → ${plan.taxCode}`)
+      if had.active != true differs.push("archived → on sale")
+      if differs.length > 0
+        let fields = {name: plan.name, description: plan.description ?? "", tax_code: plan.taxCode, metadata: meta, active: true}
+        if apply
+          stripeCall("POST", `/v1/products/${url.encode(plan.key)}`, fields, stripeSyncKey("product change", {key: plan.key, ...fields}))?
+        steps.push({what: "change product", name: plan.key, why: differs.join("; "), id: plan.key, done: apply})
+    // Its prices, by lookup key (ten at a time, as Stripe takes them).
+    let found: json = {}
+    let lookups = plan.prices.map(p => p.key)
+    let i = 0
+    while i < lookups.length
+      for row in stripeAll("/v1/prices", {lookup_keys: lookups.slice(i, i + 10), expand: ["data.currency_options"]}, 100)?
+        found[stripeText(row.lookup_key)] = row
+      i += 10
+    for p in plan.prices
+      let meterEvent = p.meter ?? ""
+      let meter = meterEvent == "" ? "" : stripeText(meters[meterEvent]?.id)
+      if meterEvent != "" && meter == "" && apply
+        fail(`the price ${p.key} counts the meter "${meterEvent}", which stripeMeters does not have`, {kind: "invalid"})?
+      let want = stripeSpecWords(p, meter == "" && meterEvent != "" ? "(to be made)" : meter)
+      let fields = stripePriceFields(plan, p, meter)
+      let at = found[p.key]
+      if at == none
+        let id = ""
+        if apply
+          id = stripeText(stripeCall("POST", "/v1/prices", fields, stripeSyncKey("price", fields))?.id)
+        steps.push({what: "make price", name: p.key, why: want, id, done: apply})
+        continue
+      let have = stripePriceWords(at)
+      let old = stripeText(at.id)
+      if have != want || stripeId(at.product) != plan.key
+        let id = ""
+        if apply
+          id = stripeText(stripeCall("POST", "/v1/prices", {...fields, transfer_lookup_key: true}, stripeSyncKey("price", {...fields, replaces: old}))?.id)
+          stripeCall("POST", `/v1/prices/${url.encode(old)}`, {active: false}, stripeSyncKey("archive price", {old}))?
+        steps.push({what: "replace price", name: p.key, why: `${have}${stripeId(at.product) != plan.key ? ` of ${stripeId(at.product)}` : ""} → ${want}; ${old} archived`, id, done: apply})
+        continue
+      if at.active != true || stripeText(at.nickname) != (p.nickname ?? "")
+        if apply
+          stripeCall("POST", `/v1/prices/${url.encode(old)}`, {active: true, nickname: p.nickname ?? ""}, stripeSyncKey("price change", {old, nick: p.nickname ?? ""}))?
+        steps.push({what: "change price", name: p.key, why: at.active != true ? "archived → on sale" : "nickname", id: old, done: apply})
+  // A product made from the code that the code no longer has.
+  for row in stripeAll("/v1/products", {active: true}, 1000)?
+    let plan = stripeText(row.metadata?.mote_plan)
+    if plan != "" && !keys.includes(plan)
+      if apply
+        stripeCall("POST", `/v1/products/${url.encode(stripeText(row.id))}`, {active: false}, stripeSyncKey("archive product", {id: row.id}))?
+      steps.push({what: "archive product", name: plan, why: "not among stripePlans; its subscriptions go on as they are", id: stripeText(row.id), done: apply})
+  if apply
+    stripeCatalogRead()?
+  return steps
+
+// The catalog kept here (StripeCatalog), read again from Stripe for the program's plans.
+fn stripeCatalogRead()
+  let lookups: string[] = []
+  for plan in stripePlans()
+    for p in plan.prices
+      lookups.push(p.key)
+  let i = 0
+  while i < lookups.length
+    for row in stripeAll("/v1/prices", {lookup_keys: lookups.slice(i, i + 10), active: true, expand: ["data.product"]}, 100)?
+      let p = stripePriceOf(row)
+      let said = stripeFeaturesOf(p.product, p.id, p.lookupKey)?
+      stripeCatalogKeep(p, said.length > 0 ? said.join(",") : stripeText(row.product?.metadata?.mote_features))?
+    i += 10
+
+job fn stripeSyncJob() unique retries=5
+  let steps = stripeSync(true)?
+  let did = steps.filter(s => s.done)
+  log.info("stripe: the plans are kept at Stripe", {changes: did.length, steps: did.map(s => `${s.what} ${s.name}`)})
+
+server start
+  if env("STRIPE_SYNC") == "start"
+    stripeSyncJob()
+
+// ---- Subscriptions
+
+shape StripeSubscribeAsk
+  customer: string
+  items: StripeItem[]
+  // The program's account: metadata.user.
+  user: string?
+  order: string?
+  // A trial: so many days, or to a moment (milliseconds); with no card, what happens at its
+  // end: "cancel", "pause" or "create_invoice".
+  trialDays: number?
+  trialEnd: number?
+  trialEndsWithout: string?
+  coupon: string?
+  promotion: string?
+  // The saved payment method to charge ("": the customer's default).
+  paymentMethod: string?
+  tax: bool?
+  currency: string?
+  // Connect: the account the money goes to, the platform's share, the seller of record;
+  // `account`: made on the connected account itself.
+  destination: string?
+  feePercent: number?
+  onBehalfOf: string?
+  account: string?
+  key: string?
+
+fn stripeSubItems(items: StripeItem[], currency: string): json[]
+  let out: json[] = []
+  for i in items
+    let line = stripeLine(i, currency)?
+    // (A metered price takes no quantity: its usage is what is counted.)
+    out.push({price: line.price, price_data: line.price_data, quantity: i.quantity})
+  return out
+
+// A subscription made from the back end, for a customer who has a payment method saved
+// (or a trial that needs none). It is `incomplete` until its first invoice is paid: when the
+// bank asks the person to confirm, `.invoiceUrl` is Stripe's page where they do (no script
+// needed), or `.clientSecret` is for elements.mote. Most products begin a subscription with
+// stripeCheckout instead; this is for an upgrade from a trial, a second subscription, a plan
+// begun by staff.
+fn stripeSubscribe(ask: StripeSubscribeAsk): StripeSubscription
+  if ask.items.length == 0 fail("a subscription is to something: give it items", {kind: "invalid"})?
+  let user = ask.user ?? ""
+  let order = ask.order ?? ""
+  let meta = user == "" && order == "" ? none : {user: user == "" ? none : user, order: order == "" ? none : order}
+  let discounts = ask.promotion != none ? [{promotion_code: ask.promotion}] : (ask.coupon != none ? [{coupon: ask.coupon}] : none)
+  let trialEnd = ask.trialEnd ?? 0
+  let fields = {customer: ask.customer, items: stripeSubItems(ask.items, ask.currency ?? "")?, metadata: meta, trial_period_days: ask.trialDays, trial_end: trialEnd > 0 ? Math.floor(trialEnd / 1000) : none, trial_settings: ask.trialEndsWithout != none ? {end_behavior: {missing_payment_method: ask.trialEndsWithout}} : none, discounts, default_payment_method: ask.paymentMethod, automatic_tax: stripeTaxAuto(ask.tax) ? {enabled: true} : none, currency: ask.currency, payment_behavior: "default_incomplete", payment_settings: {save_default_payment_method: "on_subscription"}, transfer_data: ask.destination != none ? {destination: ask.destination} : none, application_fee_percent: ask.feePercent, on_behalf_of: ask.onBehalfOf, expand: ["latest_invoice.payment_intent"]}
+  return stripeSubscriptionOf(stripeCallOn("POST", "/v1/subscriptions", fields, ask.key ?? "", ask.account ?? "")?)
+
+shape StripeChangeAsk
+  subscription: string
+  // The new price: an id or a lookup key ("" keeps the price: a change of quantity).
+  price: string
+  quantity: number?
+  // Which item ("": the first).
+  item: string?
+  // How the rest of the period is settled: "next" (credited and charged on the next
+  // invoice: Stripe's own way), "now" (an invoice now, and the change waits until it is
+  // paid), "none" (no proration).
+  prorate: string?
+  // "now", or "period_end" (a downgrade that begins when what is paid for ends; a schedule).
+  at: string?
+  // The moment the preview was worked out for (stripePreviewChange's `prorationDate`): the
+  // change is then charged what the person was shown.
+  prorationDate: number?
+  promotion: string?
+  key: string?
+
+fn stripeProrationOf(how: string): string
+  if how == "now" return "always_invoice"
+  if how == "none" return "none"
+  return "create_prorations"
+
+fn stripeItemOf(s: StripeSubscription, item: string): StripeSubItem?
+  if item == "" return s.items.at(0)
+  return s.items.find(i => i.id == item)
+
+// Another plan, or another quantity, for a subscription: the upgrade and the downgrade.
+fn stripeChangePlan(ask: StripeChangeAsk): StripeSubscription
+  let was = stripeSubscriptionGet(ask.subscription)?
+  let it = stripeItemOf(was, ask.item ?? "")
+  if it == none fail("that subscription has no such item to change", {kind: "invalid"})?
+  let price = ask.price == "" ? it.price : stripePriceFor(ask.price)?
+  let quantity = ask.quantity ?? it.quantity
+  let how = ask.prorate ?? "next"
+  if how != "next" && how != "now" && how != "none" fail(`prorate is "next", "now" or "none", not "${how}"`, {kind: "invalid"})?
+  if (ask.at ?? "now") == "period_end"
+    return stripeChangeAtEnd(was, it.id, price, quantity, ask.key ?? "")?
+  let at = ask.prorationDate ?? 0
+  let pending = how == "now"
+  let fields = {items: [{id: it.id, price, quantity: it.usage == "metered" ? none : quantity}], proration_behavior: stripeProrationOf(how), proration_date: at > 0 ? Math.floor(at / 1000) : none, payment_behavior: pending ? "pending_if_incomplete" : none, cancel_at_period_end: pending ? none : false, discounts: ask.promotion != none ? [{promotion_code: ask.promotion}] : none, expand: ["latest_invoice"]}
+  return stripeSubscriptionOf(stripeCall("POST", `/v1/subscriptions/${url.encode(ask.subscription)}`, fields, ask.key ?? "")?)
+
+// A change that begins at the end of the period paid for: a subscription schedule of two
+// phases, what it is now until then, the new price after; the schedule lets go of the
+// subscription once it is on the new price.
+fn stripeChangeAtEnd(s: StripeSubscription, item: string, price: string, quantity: number, key: string): StripeSubscription
+  let schedule = s.schedule
+  if schedule == ""
+    schedule = stripeText(stripeCall("POST", "/v1/subscription_schedules", {from_subscription: s.id}, key == "" ? `mote-schedule-${s.id}` : `${key}-schedule`)?.id)
+  let sch = stripeCall("GET", `/v1/subscription_schedules/${url.encode(schedule)}`, none, "")?
+  let phases: json[] = sch.phases ?? []
+  let current = phases.length > 0 ? phases[phases.length - 1] : none
+  let start = stripeNum(current?.start_date ?? sch.current_phase?.start_date)
+  let end = stripeNum(current?.end_date ?? sch.current_phase?.end_date)
+  let now = s.items.map(i => ({price: i.price, quantity: i.usage == "metered" ? none : i.quantity}))
+  let next = s.items.map(i => i.id == item ? {price, quantity: i.usage == "metered" ? none : quantity} : {price: i.price, quantity: i.usage == "metered" ? none : i.quantity})
+  let fields = {end_behavior: "release", phases: [{items: now, start_date: start, end_date: end}, {items: next, iterations: 1, proration_behavior: "none"}]}
+  stripeCall("POST", `/v1/subscription_schedules/${url.encode(schedule)}`, fields, key == "" ? "" : `${key}-phases`)?
+  return stripeSubscriptionGet(s.id)?
+
+// Takes back a change waiting for the period's end (the schedule let go of, the
+// subscription left as it is now).
+fn stripeChangeUndo(subscription: string): StripeSubscription
+  let s = stripeSubscriptionGet(subscription)?
+  if s.schedule == "" return s
+  stripeCall("POST", `/v1/subscription_schedules/${url.encode(s.schedule)}/release`, {}, `mote-release-${s.schedule}`)?
+  return stripeSubscriptionGet(subscription)?
+
+shape StripeChangePreview
+  // Pass this to stripeChangePlan as `prorationDate`, so that what is charged is what was shown.
+  prorationDate: number
+  // What the change itself comes to (the proration lines: below 0 a credit).
+  change: number
+  // The whole of the invoice it previews: now (prorate "now") or the next one.
+  total: number
+  tax: number
+  currency: string
+  lines: StripeInvoiceLine[]
+
+// What a change would cost, before it is made: the invoice it would make, at this moment.
+fn stripePreviewChange(ask: StripeChangeAsk): StripeChangePreview
+  let was = stripeSubscriptionGet(ask.subscription)?
+  let it = stripeItemOf(was, ask.item ?? "")
+  if it == none fail("that subscription has no such item to change", {kind: "invalid"})?
+  let price = ask.price == "" ? it.price : stripePriceFor(ask.price)?
+  let at = ask.prorationDate ?? now()
+  let when = Math.floor(at / 1000)
+  let fields = {customer: was.customer, subscription: was.id, subscription_details: {items: [{id: it.id, price, quantity: it.usage == "metered" ? none : ask.quantity ?? it.quantity}], proration_behavior: stripeProrationOf(ask.prorate ?? "next"), proration_date: when}, discounts: ask.promotion != none ? [{promotion_code: ask.promotion}] : none}
+  let inv = stripeInvoiceOf(stripeCall("POST", "/v1/invoices/create_preview", fields, "")?)
+  let change = inv.lines.filter(l => l.proration).reduce((n, l) => n + l.amount, 0)
+  return {prorationDate: when * 1000, change, total: inv.total, tax: inv.tax, currency: inv.currency, lines: inv.lines}
+
+// Seats: the quantity of the subscription's (first, or named) item, charged or credited for
+// the rest of the period on the next invoice (`prorate` true) or not.
+fn stripeSeats(subscription: string, quantity: number, prorate: bool): StripeSubscription
+  if quantity < 1 fail("a subscription has one seat at least: cancel it to have none", {kind: "invalid"})?
+  return stripeChangePlan({subscription, price: "", quantity, prorate: prorate ? "next" : "none"})?
+
+// Pauses collection: the subscription stays, its invoices are "void" (given free),
+// "keep_as_draft" (kept to charge later) or "mark_uncollectible"; until `resumesAt`
+// (milliseconds; 0: until stripeUnpause).
+fn stripePause(subscription: string, behavior: string, resumesAt: number): StripeSubscription
+  if behavior != "void" && behavior != "keep_as_draft" && behavior != "mark_uncollectible"
+    fail(`a pause's behavior is "void", "keep_as_draft" or "mark_uncollectible", not "${behavior}"`, {kind: "invalid"})?
+  let fields = {pause_collection: {behavior, resumes_at: resumesAt > 0 ? Math.floor(resumesAt / 1000) : none}}
+  return stripeSubscriptionOf(stripeCall("POST", `/v1/subscriptions/${url.encode(subscription)}`, fields, "")?)
+
+// Takes a pause back: collection again; or, for a subscription Stripe paused (a trial that
+// ended with no card: status "paused"), resumed with a new period from now.
+fn stripeUnpause(subscription: string): StripeSubscription
+  let s = stripeSubscriptionGet(subscription)?
+  if s.status == "paused"
+    return stripeSubscriptionOf(stripeCall("POST", `/v1/subscriptions/${url.encode(subscription)}/resume`, {billing_cycle_anchor: "now", proration_behavior: "none"}, `mote-resume-${subscription}-${s.periodEnd}`)?)
+  return stripeSubscriptionOf(stripeCall("POST", `/v1/subscriptions/${url.encode(subscription)}`, {pause_collection: ""}, "")?)
+
+shape StripeCancelAsk
+  subscription: string
+  // At the end of the period paid for (true), or now.
+  atEnd: bool
+  // Why, as the person said it: "too_expensive", "missing_features", "switched_service",
+  // "unused", "customer_service", "too_complex", "low_quality", "other"; and in words.
+  feedback: string?
+  comment: string?
+  // Cancelled now: a last invoice for usage not yet billed, and a credit for the unused time.
+  invoiceNow: bool?
+  prorate: bool?
+
+fn stripeCancelWith(ask: StripeCancelAsk): StripeSubscription
+  let why = ask.feedback != none || ask.comment != none ? {feedback: ask.feedback, comment: ask.comment} : none
+  if ask.atEnd
+    return stripeSubscriptionOf(stripeCall("POST", `/v1/subscriptions/${url.encode(ask.subscription)}`, {cancel_at_period_end: true, cancellation_details: why}, "")?)
+  return stripeSubscriptionOf(stripeCall("DELETE", `/v1/subscriptions/${url.encode(ask.subscription)}`, {cancellation_details: why, invoice_now: ask.invoiceNow, prorate: ask.prorate}, "")?)
+
+// ---- Coupons and promotion codes
+
+shape StripeCouponAsk
+  // An id of the program's own ("LAUNCH20"), or "" for Stripe's.
+  id: string?
+  name: string?
+  // Off: a percent, or an amount in a currency.
+  percent: number?
+  amount: number?
+  currency: string?
+  // "once", "repeating" (for `months`), or "forever".
+  duration: string
+  months: number?
+  // Only for these products (the plans' keys).
+  products: string[]?
+  most: number?
+  until: number?
+
+shape StripeCoupon
+  id: string
+  name: string
+  percent: number
+  amount: number
+  currency: string
+  duration: string
+  months: number
+  valid: bool
+  used: number
+
+fn stripeCouponOf(j: json): StripeCoupon
+  return {id: stripeText(j.id), name: stripeText(j.name), percent: stripeNum(j.percent_off), amount: stripeNum(j.amount_off), currency: stripeText(j.currency), duration: stripeText(j.duration), months: stripeNum(j.duration_in_months), valid: j.valid == true, used: stripeNum(j.times_redeemed)}
+
+fn stripeCouponMake(ask: StripeCouponAsk): StripeCoupon
+  if (ask.percent == none) == (ask.amount == none) fail("a coupon takes off a percent or an amount: one of them", {kind: "invalid"})?
+  let until = ask.until ?? 0
+  let products = ask.products ?? []
+  let fields = {id: ask.id, name: ask.name, percent_off: ask.percent, amount_off: ask.amount, currency: ask.amount != none ? ask.currency ?? "usd" : none, duration: ask.duration, duration_in_months: ask.months, applies_to: products.length > 0 ? {products} : none, max_redemptions: ask.most, redeem_by: until > 0 ? Math.floor(until / 1000) : none}
+  return stripeCouponOf(stripeCall("POST", "/v1/coupons", fields, ask.id != none ? `mote-coupon-${ask.id}` : "")?)
+
+fn stripeCouponGet(id: string): StripeCoupon = stripeCouponOf(stripeCall("GET", `/v1/coupons/${url.encode(id)}`, none, "")?)
+
+shape StripePromotion
+  id: string
+  // What the person types: "SPRING".
+  code: string
+  coupon: StripeCoupon
+  active: bool
+  used: number
+  most: number
+  expires: number
+
+fn stripePromotionOf(j: json): StripePromotion
+  // (The coupon on the code; from 2025 versions under `promotion.coupon`.)
+  let c = j.coupon ?? j.promotion?.coupon
+  return {id: stripeText(j.id), code: stripeText(j.code), coupon: stripeCouponOf(c ?? {}), active: j.active == true, used: stripeNum(j.times_redeemed), most: stripeNum(j.max_redemptions), expires: stripeMs(j.expires_at)}
+
+shape StripePromotionAsk
+  coupon: string
+  code: string
+  most: number?
+  expires: number?
+  // Only a first purchase; only an order of at least so much.
+  firstTime: bool?
+  minimum: number?
+  minimumCurrency: string?
+  // Only this customer.
+  customer: string?
+
+fn stripePromotionMake(ask: StripePromotionAsk): StripePromotion
+  let exp = ask.expires ?? 0
+  let rules = ask.firstTime == true || ask.minimum != none ? {first_time_transaction: ask.firstTime, minimum_amount: ask.minimum, minimum_amount_currency: ask.minimum != none ? ask.minimumCurrency ?? "usd" : none} : none
+  let fields = {coupon: ask.coupon, code: ask.code, max_redemptions: ask.most, expires_at: exp > 0 ? Math.floor(exp / 1000) : none, restrictions: rules, customer: ask.customer}
+  return stripePromotionOf(stripeCall("POST", "/v1/promotion_codes", fields, `mote-promotion-${ask.code}`)?)
+
+// The code a person typed, if it is one that is good now: none otherwise.
+fn stripePromotionFind(code: string): StripePromotion?
+  let rows = stripeAll("/v1/promotion_codes", {code, active: true}, 1)?
+  if rows.length == 0 return none
+  return stripePromotionOf(rows[0])
+
+// A promotion code (promo_…) or a coupon given to a subscription, from its next invoice.
+fn stripeDiscountGive(subscription: string, promotion: string, coupon: string): StripeSubscription
+  let d = promotion != "" ? {promotion_code: promotion} : {coupon}
+  return stripeSubscriptionOf(stripeCall("POST", `/v1/subscriptions/${url.encode(subscription)}`, {discounts: [d]}, "")?)
+
+fn stripeDiscountRemove(subscription: string): bool
+  stripeCall("DELETE", `/v1/subscriptions/${url.encode(subscription)}/discount`, none, "")?
+  return true
+
+// ---- Invoices
+
+// A customer's invoices, newest first, a page at a time ("" for every status).
+fn stripeInvoices(customer: string, status: string, after: string): StripeInvoice[]
+  let page = stripePageOf("/v1/invoices", {customer, status: status == "" ? none : status}, 20, after, "")?
+  return page.rows.map(stripeInvoiceOf)
+
+fn stripeInvoiceGet(id: string): StripeInvoice = stripeInvoiceOf(stripeCall("GET", `/v1/invoices/${url.encode(id)}`, none, "")?)
+
+// The next invoice of a customer's subscription ("" for all of the customer's), as it would
+// be made now: what the person will be charged, and when.
+fn stripeUpcoming(customer: string, subscription: string): StripeInvoice
+  return stripeInvoiceOf(stripeCall("POST", "/v1/invoices/create_preview", {customer, subscription: subscription == "" ? none : subscription}, "")?)
+
+fn stripeInvoiceFinalize(id: string): StripeInvoice = stripeInvoiceOf(stripeCall("POST", `/v1/invoices/${url.encode(id)}/finalize`, {auto_advance: true}, `mote-finalize-${id}`)?)
+
+// Charges an open invoice now: to its customer's default way of paying, or `paymentMethod`.
+// A card that needs the person: kind "authenticate", and the invoice's `url` is the page
+// where they confirm it.
+fn stripeInvoicePay(id: string, paymentMethod: string): StripeInvoice
+  return stripeInvoiceOf(stripeCall("POST", `/v1/invoices/${url.encode(id)}/pay`, {payment_method: paymentMethod == "" ? none : paymentMethod, off_session: true}, `mote-pay-${id}-${paymentMethod}`)?)
+
+fn stripeInvoiceVoid(id: string): StripeInvoice = stripeInvoiceOf(stripeCall("POST", `/v1/invoices/${url.encode(id)}/void`, {}, `mote-void-${id}`)?)
+
+fn stripeInvoiceUncollectible(id: string): StripeInvoice = stripeInvoiceOf(stripeCall("POST", `/v1/invoices/${url.encode(id)}/mark_uncollectible`, {}, `mote-uncollectible-${id}`)?)
+
+// Mails the invoice to its customer (an invoice to be paid by them: `daysDue`).
+fn stripeInvoiceSend(id: string): StripeInvoice = stripeInvoiceOf(stripeCall("POST", `/v1/invoices/${url.encode(id)}/send`, {}, `mote-send-${id}`)?)
+
+shape StripeInvoiceItem
+  // A price (id or lookup key), or an amount in cents with what it is for.
+  price: string?
+  amount: number?
+  description: string?
+  quantity: number?
+
+shape StripeInvoiceAsk
+  customer: string
+  items: StripeInvoiceItem[]
+  currency: string?
+  // Paid by the customer within so many days (mailed, with its page); unsaid: charged to
+  // their default way of paying when it is finalized.
+  daysDue: number?
+  memo: string?
+  tax: bool?
+  // Finalized at once (and so mailed or charged); else left a draft.
+  finalize: bool?
+  // Names this invoice: each of its writes has a key made from it.
+  key: string
+
+// An invoice of the program's own: a one-off for work done, a setup fee, a top-up.
+fn stripeInvoiceMake(ask: StripeInvoiceAsk): StripeInvoice
+  if ask.items.length == 0 fail("an invoice is for something: give it items", {kind: "invalid"})?
+  let due = ask.daysDue ?? 0
+  let fields = {customer: ask.customer, currency: ask.currency, collection_method: due > 0 ? "send_invoice" : "charge_automatically", days_until_due: due > 0 ? due : none, auto_advance: false, description: ask.memo, automatic_tax: stripeTaxAuto(ask.tax) ? {enabled: true} : none, pending_invoice_items_behavior: "exclude"}
+  let inv = stripeCall("POST", "/v1/invoices", fields, `${ask.key}-invoice`)?
+  let id = stripeText(inv.id)
+  let n = 0
+  for it in ask.items
+    let price = it.price
+    let line = price != none ? {price: stripePriceFor(price)?} : {amount: it.amount ?? 0, currency: ask.currency ?? "usd", description: it.description ?? "Item"}
+    stripeCall("POST", "/v1/invoiceitems", {customer: ask.customer, invoice: id, quantity: it.quantity, ...line}, `${ask.key}-item-${n}`)?
+    n += 1
+  if ask.finalize == true
+    return stripeInvoiceFinalize(id)?
+  return stripeInvoiceGet(id)?
+
+// ---- Credit notes
+
+shape StripeCreditNote
+  id: string
+  number: string
+  invoice: string
+  amount: number
+  currency: string
+  // "issued" or "void".
+  status: string
+  reason: string
+  // Given back to the card, kept as the customer's credit.
+  refunded: number
+  credited: number
+  pdf: string
+
+fn stripeCreditNoteOf(j: json): StripeCreditNote
+  let refunds: json[] = j.refunds ?? []
+  let back = j.refund != none ? 1 : 0
+  return {id: stripeText(j.id), number: stripeText(j.number), invoice: stripeId(j.invoice), amount: stripeNum(j.amount), currency: stripeText(j.currency), status: stripeText(j.status), reason: stripeText(j.reason), refunded: refunds.length > 0 ? refunds.reduce((n, r) => n + stripeNum(r.amount_refunded), 0) : (back > 0 ? stripeNum(j.amount) - stripeNum(j.credit_amount ?? 0) : 0), credited: stripeNum(j.credit_amount ?? j.customer_balance_transaction?.amount), pdf: stripeText(j.pdf)}
+
+shape StripeCreditAsk
+  invoice: string
+  // Cents of the invoice taken back.
+  amount: number
+  // Of that, so much given back to the card (`refund`), so much kept as the customer's
+  // credit (`credit`); for an open invoice, neither (its amount due goes down).
+  refund: number?
+  credit: number?
+  // "duplicate", "fraudulent", "order_change", "product_unsatisfactory".
+  reason: string?
+  memo: string?
+  key: string
+
+fn stripeCreditFields(ask: StripeCreditAsk): json = {invoice: ask.invoice, amount: ask.amount, refund_amount: ask.refund, credit_amount: ask.credit, reason: ask.reason, memo: ask.memo}
+
+fn stripeCreditNote(ask: StripeCreditAsk): StripeCreditNote = stripeCreditNoteOf(stripeCall("POST", "/v1/credit_notes", stripeCreditFields(ask), ask.key)?)
+
+// What it would be, before it is made.
+fn stripeCreditPreview(ask: StripeCreditAsk): StripeCreditNote = stripeCreditNoteOf(stripeCall("GET", "/v1/credit_notes/preview", stripeCreditFields(ask), "")?)
+
+fn stripeCreditNotes(invoice: string): StripeCreditNote[] = stripeAll("/v1/credit_notes", {invoice}, 100)?.map(stripeCreditNoteOf)
+
+// ---- Tax ids
+
+shape StripeTaxId
+  id: string
+  // "eu_vat", "gb_vat", "us_ein", "au_abn", … (Stripe's list).
+  type: string
+  value: string
+  country: string
+  // "pending", "verified", "unverified", "unavailable".
+  verified: string
+
+fn stripeTaxIdOf(j: json): StripeTaxId
+  return {id: stripeText(j.id), type: stripeText(j.type), value: stripeText(j.value), country: stripeText(j.country), verified: stripeText(j.verification?.status)}
+
+fn stripeTaxIdAdd(customer: string, type: string, value: string): StripeTaxId
+  return stripeTaxIdOf(stripeCall("POST", `/v1/customers/${url.encode(customer)}/tax_ids`, {type, value}, `mote-taxid-${customer}-${type}-${value}`)?)
+
+fn stripeTaxIds(customer: string): StripeTaxId[] = stripeAll(`/v1/customers/${url.encode(customer)}/tax_ids`, {}, 100)?.map(stripeTaxIdOf)
+
+fn stripeTaxIdRemove(customer: string, id: string): bool
+  stripeCall("DELETE", `/v1/customers/${url.encode(customer)}/tax_ids/${url.encode(id)}`, none, "")?
+  return true
+
+// ---- The customer's balance
+
+shape StripeBalanceEntry
+  id: string
+  // Below 0: credit given to the customer; above 0: what they owe.
+  amount: number
+  currency: string
+  description: string
+  // The balance after it.
+  ending: number
+  // "adjustment", "applied_to_invoice", "credit_note", "invoice_overpaid", …
+  type: string
+  created: number
+
+fn stripeBalanceEntryOf(j: json): StripeBalanceEntry
+  return {id: stripeText(j.id), amount: stripeNum(j.amount), currency: stripeText(j.currency), description: stripeText(j.description), ending: stripeNum(j.ending_balance), type: stripeText(j.type), created: stripeMs(j.created)}
+
+// Credit for a customer, taken off their next invoices: `amount` cents (a positive number;
+// a negative one is a debit). `key` names it.
+fn stripeCredit(customer: string, amount: number, currency: string, why: string, key: string): StripeBalanceEntry
+  return stripeBalanceEntryOf(stripeCall("POST", `/v1/customers/${url.encode(customer)}/balance_transactions`, {amount: -amount, currency, description: why}, key)?)
+
+fn stripeBalanceEntries(customer: string): StripeBalanceEntry[] = stripeAll(`/v1/customers/${url.encode(customer)}/balance_transactions`, {}, 100)?.map(stripeBalanceEntryOf)
+
+// ---- Usage: meters and their events
+
+// Each use counted, kept here until Stripe has it: `id` is its identifier at Stripe (the
+// same use sent twice is counted once), `at` when it happened (a late one keeps its moment).
+model StripeUsage
+  id: string key
+  event: string
+  customer: string
+  value: number
+  at: number
+  // "waiting", "sent", "late" (older than Stripe takes: 35 days), "refused".
+  state: string = "waiting"
+  words: string = ""
+  kept: time = now
+  index state
+  index kept
+
+// The longest ago a use may be, at Stripe: 35 days; and five minutes ahead at most.
+fn stripeUsageOldest(): number = now() - 35 * 86400000 + 60000
+
+// Counts a use: `value` of the meter's `event`, for a customer (cus_…) or an account of the
+// program's (its customer kept in StripeLink), now. `id` names the use (the request it was,
+// "" for a fresh one): counting the same id again counts it once. Kept at once; sent in
+// batches by a job, and tried again until Stripe has it.
+fn stripeUse(who: string, event: string, value: number, id: string): string = stripeUseAt(who, event, value, id, now())?
+
+// The same, for a use that happened at `at` (milliseconds): one reported late.
+fn stripeUseAt(who: string, event: string, value: number, id: string, at: number): string
+  let customer = who.startsWith("cus_") ? who : StripeLink.get(who)?.customer ?? ""
+  if customer == "" fail(`${who} has no Stripe customer yet: usage is counted for a customer`, {kind: "invalid"})?
+  if at > now() + 300000 fail("a use is counted when it happened, not more than five minutes ahead", {kind: "invalid"})?
+  let name = id == "" ? uid() : id
+  let late = at < stripeUsageOldest()
+  if StripeUsage.get(name)? != none return name
+  StripeUsage.add({id: name, event, customer, value, at, state: late ? "late" : "waiting", words: late ? "older than the 35 days Stripe takes a use for" : ""}) else none
+  if late
+    log.warn("stripe: a use too old for Stripe was kept and not sent", {id: name, event})
+  else
+    stripeUsageSend()
+  return name
+
+fn stripeUsageBatch(): number = Number(env("STRIPE_METER_BATCH")) || 500
+
+// Sends what is waiting, oldest first, a batch at a time: each use one meter event, its
+// identifier its id (and its idempotency key too). A use Stripe refuses is kept "refused"
+// with Stripe's words; one Stripe could not be reached for is left waiting, and the job
+// tried again.
+job fn stripeUsageSend() unique retries=8
+  let rows = StripeUsage.find({state: "waiting"}, {order: "at", limit: stripeUsageBatch()})?
+  for u in rows
+    if u.at < stripeUsageOldest()
+      StripeUsage.set(u.id, {state: "late", words: "older than the 35 days Stripe takes a use for"})?
+      continue
+    let fields = {event_name: u.event, identifier: u.id, timestamp: Math.floor(u.at / 1000), payload: {stripe_customer_id: u.customer, value: `${u.value}`}}
+    let said = stripeCall("POST", "/v1/billing/meter_events", fields, `mote-meter-${u.id}`) else err => (err.kind == "invalid" ? {refused: `${err}`} : fail(`${err}`, {kind: err.kind, data: err.data})?)
+    let refused = stripeText(said?.refused)
+    // (An identifier Stripe already has is a use already counted.)
+    if refused != "" && !refused.toLowerCase().includes("identifier")
+      StripeUsage.set(u.id, {state: "refused", words: refused})?
+      log.warn("stripe: a use was refused", {id: u.id, event: u.event, why: refused})
+    else
+      StripeUsage.set(u.id, {state: "sent", words: ""})?
+  if rows.length >= stripeUsageBatch()
+    stripeUsageSend.in(1000)
+
+// Whatever is left waiting (a job given up on, a back end that stopped) is sent again; what
+// was sent goes after 40 days.
+server every 300000
+  if StripeUsage.count({state: "waiting"})? > 0
+    stripeUsageSend()
+  StripeUsage.del({state: "sent", kept: before(now() - 40 * 86400000)})?
+
+// How much of a meter a customer used between two moments, as Stripe has counted it.
+fn stripeUsageSum(event: string, customer: string, from: number, to: number): number
+  let meter = stripeMeterOf(event)?
+  let minute = 60000
+  let rows = stripeAll(`/v1/billing/meters/${url.encode(meter)}/event_summaries`, {customer, start_time: Math.floor(from / minute) * 60, end_time: Math.ceil(to / minute) * 60}, 1000)?
+  return rows.reduce((n, r) => n + stripeNum(r.aggregated_value), 0)
+
+// ---- Test clocks (test mode only): a customer whose time is moved on, to see a trial end,
+// a renewal, a failed payment and its retries, without waiting for them.
+
+shape StripeClock
+  id: string
+  // "ready", "advancing", "internal_failure".
+  status: string
+  // Its time, in milliseconds.
+  at: number
+  name: string
+
+fn stripeClockOf(j: json): StripeClock = {id: stripeText(j.id), status: stripeText(j.status), at: stripeMs(j.frozen_time), name: stripeText(j.name)}
+
+fn stripeClockMake(name: string, at: number): StripeClock = stripeClockOf(stripeCall("POST", "/v1/test_helpers/test_clocks", {name, frozen_time: Math.floor(at / 1000)}, "")?)
+
+fn stripeClockGet(id: string): StripeClock = stripeClockOf(stripeCall("GET", `/v1/test_helpers/test_clocks/${url.encode(id)}`, none, "")?)
+
+// Moves the clock on to `to`; Stripe then does what that time brings (renewals, retries) and
+// sends their events. stripeClockWait waits until it has.
+fn stripeClockAdvance(id: string, to: number): StripeClock = stripeClockOf(stripeCall("POST", `/v1/test_helpers/test_clocks/${url.encode(id)}/advance`, {frozen_time: Math.floor(to / 1000)}, "")?)
+
+fn stripeClockWait(id: string, most: number): StripeClock
+  let began = now()
+  let c = stripeClockGet(id)?
+  while c.status == "advancing" && now() - began < most
+    time.sleep(1000)
+    c = stripeClockGet(id)?
+  if c.status == "internal_failure" fail("Stripe could not move that test clock on", {kind: "stripe"})?
+  return c
+
+fn stripeClockDelete(id: string): bool
+  stripeCall("DELETE", `/v1/test_helpers/test_clocks/${url.encode(id)}`, none, "")?
+  return true
+
+// A customer on a test clock (everything of theirs follows its time).
+fn stripeCustomerOnClock(email: string, user: string, clock: string): StripeCustomer
+  return stripeCustomerOf(stripeCall("POST", "/v1/customers", {email, metadata: user == "" ? none : {user}, test_clock: clock}, "")?)

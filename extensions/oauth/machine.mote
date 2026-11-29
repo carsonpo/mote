@@ -1,0 +1,110 @@
+// The flows with no browser coming back: a back end that calls another's API as itself
+// (client credentials, RFC 6749 4.4), and a sign-in finished on another device (the
+// device authorization grant, RFC 8628), for a person or for the back end's own account
+// at a service. Taken with
+//
+//   use "pkg:oauth/machine.mote"
+//
+// which takes tokens.mote with it (and so the secret OAUTH_TOKEN_KEY): what these get is
+// kept sealed, as a person's tokens are.
+use "./tokens.mote"
+
+// A device sign-in that was begun and is waited for. `handle` is the hash of what the
+// page that began it holds; the device code is the provider's, sealed.
+model OauthDevice
+  handle: string key
+  provider: string
+  user: string
+  code: bytes
+  // How long to wait between asks (seconds), as the provider said; more after a `slow_down`.
+  every: number = 5
+  next: time = now
+  until: time
+  index until
+
+// What a person is shown to finish a device sign-in: the code, and where to type it.
+shape OauthDeviceStart
+  handle: string
+  code: string
+  uri: string
+  complete: string
+  every: number
+  until: time
+
+// "waiting", "done", "denied" or "expired".
+shape OauthDeviceState
+  state: string
+  words: string
+
+// An access token for the back end itself (client credentials): the one kept while it is
+// good, else a new one. `scope` and `audience` as the provider wants them ("" for none;
+// Auth0 wants an audience, Entra a scope like `api://…/.default`).
+fn oauthClientToken(given: OauthProvider, scope: string, audience: string): string
+  let user = `client:${scope}|${audience}`
+  let row = OauthGrant.one({provider: given.name, user})?
+  if row != none && row.until > now() + 60000 return oauthOpened(given.name, user, row.access)?
+  let p = oauthResolved(given)?
+  let fields: json = {grant_type: "client_credentials"}
+  if scope != "" fields.scope = scope
+  if audience != "" fields.audience = audience
+  let answer = oauthPost(p, fields)?
+  if answer.status >= 500 || answer.status == 429 fail(`${p.label} could not give a token now.`, {kind: "offline"})?
+  let token = oauthText(answer.json.access_token)
+  if token == "" fail(`${p.label} gave no token (${oauthText(answer.json.error).slice(0, 40)}).`, {kind: answer.status == 401 || oauthText(answer.json.error) == "invalid_client" ? "auth" : "provider"})?
+  oauthKeepGrant(p, user, "", answer.json)?
+  return token
+
+// Begins a device sign-in for `user` (an account's id, or "app"): the code to show, and
+// where the person types it. The handle is the page's to ask `oauthDevicePoll` with.
+fn oauthDeviceBegin(given: OauthProvider, user: string): OauthDeviceStart
+  let p = oauthResolved(given)?
+  if p.device == "" fail(`${p.label} has no device sign-in.`)?
+  let answer = net.send("POST", p.device, {headers: {"content-type": "application/x-www-form-urlencoded", accept: "application/json"}, body: url.form({client_id: p.client, scope: p.scope}), timeout: 10000}) else none
+  if answer == none fail(`${p.label} could not be reached.`, {kind: "offline"})?
+  let j = answer.json ?? {}
+  let code = oauthText(j.device_code)
+  let shown = oauthText(j.user_code)
+  // (Google says `verification_url`; the RFC, `verification_uri`.)
+  let uri = oauthOr(oauthText(j.verification_uri), oauthText(j.verification_url))
+  if !answer.ok || code == "" || shown == "" || !uri.startsWith("https://") fail(`${p.label} did not begin a device sign-in (${oauthText(j.error).slice(0, 40)}).`, {kind: "provider"})?
+  let every = Math.max(5, Number(j.interval) || 5)
+  let until = now() + Math.min(1800, Math.max(60, Number(j.expires_in) || 900)) * 1000
+  let handle = crypto.random(32)
+  OauthDevice.add({handle: crypto.hash(handle)?, provider: p.name, user, code: oauthSealed(p.name, `device|${user}`, code)?, every, until})?
+  let complete = oauthText(j.verification_uri_complete)
+  return {handle, code: shown, uri, complete: complete.startsWith("https://") ? complete : "", every, until}
+
+// Asks the provider once whether the person has finished: "waiting" (ask again after
+// `every` seconds; asking sooner is answered "waiting" without asking the provider),
+// "done" (the tokens are kept for the user), "denied", "expired".
+fn oauthDevicePoll(given: OauthProvider, handle: string): OauthDeviceState
+  if !re.test(handle, r"^[0-9a-f]{64}$") return {state: "expired", words: "That sign-in is not known here."}
+  let row = OauthDevice.get(crypto.hash(handle)?)?
+  if row == none || row.provider != given.name return {state: "expired", words: "That sign-in is not known here."}
+  if row.until < now()
+    OauthDevice.del(row.handle)?
+    return {state: "expired", words: "The code has ended. Begin again."}
+  if row.next > now() return {state: "waiting", words: ""}
+  OauthDevice.set(row.handle, {next: now() + row.every * 1000})?
+  let p = oauthResolved(given)?
+  let answer = oauthPost(p, {grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: oauthOpened(p.name, `device|${row.user}`, row.code)?})?
+  // (GitHub says "authorization_pending" with a 200; the RFC, with a 400.)
+  let error = oauthText(answer.json.error)
+  if error == "authorization_pending" return {state: "waiting", words: ""}
+  if error == "slow_down"
+    OauthDevice.set(row.handle, {every: row.every + 5, next: now() + (row.every + 5) * 1000})?
+    return {state: "waiting", words: ""}
+  if error == "access_denied"
+    OauthDevice.del(row.handle)?
+    return {state: "denied", words: `You did not let this in at ${p.label}.`}
+  if error == "expired_token"
+    OauthDevice.del(row.handle)?
+    return {state: "expired", words: "The code has ended. Begin again."}
+  if error != "" || oauthText(answer.json.access_token) == "" fail(`${p.label} did not finish the sign-in (${error.slice(0, 40)}).`, {kind: "provider"})?
+  OauthDevice.del(row.handle)?
+  oauthKeepGrant(p, row.user, "", answer.json)?
+  return {state: "done", words: ""}
+
+// Device sign-ins that were never finished go after their time.
+server every 900000 once
+  OauthDevice.del({until: before(now())})?

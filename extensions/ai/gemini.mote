@@ -1,0 +1,98 @@
+// Google's Gemini API (generativelanguage.googleapis.com, v1beta), for ai.mote: generateContent
+// and its stream, function calling, structured output, and files. Taken with ai.mote; the key
+// is sent as `x-goog-api-key`.
+//
+// What the neutral ask becomes here: the conversation is `contents` (the model's turns are
+// role "model", a tool's result a `functionResponse` by the tool's name); a part's bytes are
+// `inlineData`, a kept file `fileData`; `schema` is responseJsonSchema with JSON as the answer's
+// type; `effort` is thinkingConfig's thinkingLevel ("low", "high") and `thinking: "summarized"`
+// asks for thought summaries. Unsure as of writing: thinkingLevel is the newer models' (Gemini 3);
+// the 2.5 models take thinkingBudget, a number of tokens, which is not said here.
+
+fn aiGeminiPart(p: AiPart): json
+  if p.kind == "text" return {text: p.text ?? ""}
+  if p.file != none return {fileData: {mimeType: p.type ?? "application/pdf", fileUri: p.file}}
+  if p.data != none return {inlineData: {mimeType: p.type ?? "application/octet-stream", data: p.data?.base64()}}
+  return {fileData: {mimeType: p.type ?? "application/pdf", fileUri: p.url ?? ""}}
+
+fn aiGeminiContents(ms: AiMessage[]): json[]
+  let out: json[] = []
+  for m in ms
+    if m.role == "tool"
+      let part = {functionResponse: aiClean({id: (m.callId ?? "").startsWith("gemini:") ? none : m.callId, name: m.name ?? "", response: m.failed == true ? {error: m.text} : {result: m.text}})}
+      let last = out.length > 0 ? out[out.length - 1] : none
+      if last != none && last.role == "user" && last.parts.every(p => p.functionResponse != none)
+        last.parts.push(part)
+      else
+        out.push({role: "user", parts: [part]})
+    else if m.role == "assistant"
+      if (m.raw ?? "") != ""
+        out.push({role: "model", parts: JSON.parse(m.raw ?? "[]")})
+      else
+        let parts: json[] = m.text == "" ? [] : [{text: m.text}]
+        for c in m.calls ?? []
+          parts.push({functionCall: {name: c.name, args: c.input}})
+        out.push({role: "model", parts})
+    else
+      out.push({role: "user", parts: [...(m.parts ?? []).map(aiGeminiPart), ...(m.text == "" ? [] : [{text: m.text}])]})
+  return out
+
+fn aiGeminiBody(ask: AiAsk): json
+  let tools = ask.tools == none ? none : [{functionDeclarations: (ask.tools ?? []).map(t => ({name: t.name, description: t.description, parametersJsonSchema: t.schema}))}]
+  let choice = ask.toolChoice ?? ""
+  let mode = choice == "" ? none : choice == "auto" ? "AUTO" : choice == "none" ? "NONE" : "ANY"
+  let toolConfig = mode == none ? none : {functionCallingConfig: {mode, allowedFunctionNames: mode == "ANY" && choice != "required" ? [choice] : none}}
+  let thinking = ask.effort == none && ask.thinking == none ? none : {thinkingLevel: ask.effort == "low" || ask.effort == "high" ? ask.effort : none, includeThoughts: ask.thinking == "summarized" ? true : none}
+  let generation = {maxOutputTokens: ask.maxTokens, temperature: ask.temperature, stopSequences: ask.stop, responseMimeType: ask.schema == none ? none : "application/json", responseJsonSchema: ask.schema, thinkingConfig: thinking}
+  return aiClean({systemInstruction: (ask.system ?? "") == "" ? none : {parts: [{text: ask.system}]}, contents: aiGeminiContents(ask.messages), tools, toolConfig, generationConfig: generation})
+
+fn aiGeminiUsage(u: json): AiUsage = {input: aiNum(u?.promptTokenCount), output: aiNum(u?.candidatesTokenCount) + aiNum(u?.thoughtsTokenCount), cacheRead: aiNum(u?.cachedContentTokenCount), cacheWrite: 0}
+
+fn aiGeminiReply(j: json): AiReply
+  let cand = (j.candidates ?? [])[0] ?? {}
+  let parts: json[] = cand.content?.parts ?? []
+  let text = parts.filter(p => p.text != none && p.thought != true).map(p => aiText(p.text)).join("")
+  let thinking = parts.filter(p => p.thought == true).map(p => aiText(p.text)).join("")
+  let calls: AiCall[] = parts.filter(p => p.functionCall != none).map((p, i) => ({id: aiText(p.functionCall.id) == "" ? `gemini:${i}` : aiText(p.functionCall.id), name: aiText(p.functionCall.name), input: p.functionCall.args ?? {}}))
+  let blocked = aiText(j.promptFeedback?.blockReason) != ""
+  let stop = blocked ? "refusal" : calls.length > 0 ? "tool" : aiStop(aiText(cand.finishReason))
+  return {text, calls, stop, model: aiText(j.modelVersion), usage: aiGeminiUsage(j.usageMetadata), message: {role: "assistant", text, calls, raw: JSON.stringify(parts)}, thinking: thinking == "" ? none : thinking}
+
+// The stream (`:streamGenerateContent?alt=sse`): each event a whole response of its own, of the
+// parts written since the last; put together here.
+fn aiGeminiStream(s: stream, tell: (piece: string) => bool): AiReply
+  let parts: json[] = []
+  let last: json = {}
+  while true
+    let e = s.event()?
+    if e == none break
+    let d = (JSON.parse(e.data) else err => none)
+    if d == none continue
+    last = d
+    let cand = (d.candidates ?? [])[0] ?? {}
+    for p in cand.content?.parts ?? []
+      if p.text != none && p.thought != true && !tell(aiText(p.text))
+        s.stop()
+        break
+      // (Text written in pieces is one part again.)
+      let prev = parts.length > 0 ? parts[parts.length - 1] : none
+      if prev != none && p.text != none && prev.text != none && p.thought == prev.thought && p.thoughtSignature == none
+        prev.text = `${aiText(prev.text)}${aiText(p.text)}`
+      else
+        parts.push(p)
+  s.stop()
+  let cand = (last.candidates ?? [])[0] ?? {}
+  return aiGeminiReply({...last, candidates: [{...cand, content: {role: "model", parts}}]})
+
+// A file kept at Google for two days, to name in asks by its address (AiPart `file:`): sent by
+// the resumable upload, begun and then given whole.
+fn aiGeminiUpload(data: bytes, name: string, type: string): AiFile
+  let base = aiBase("gemini")
+  let begin = net.send("POST", `${base}/upload/v1beta/files`, {headers: {"x-goog-api-key": aiKey("gemini"), "x-goog-upload-protocol": "resumable", "x-goog-upload-command": "start", "x-goog-upload-header-content-length": `${data.length}`, "x-goog-upload-header-content-type": type}, body: {file: {display_name: name}}, timeout: 60000}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  if !begin.ok aiRefused(begin)?
+  let at = aiText(begin.headers["x-goog-upload-url"])
+  if at == "" fail("Google did not say where to send the file.", {kind: "ai"})?
+  let a = net.send("POST", at, {headers: {"x-goog-upload-offset": "0", "x-goog-upload-command": "upload, finalize"}, body: data, timeout: 300000}) else err => fail("The model's service did not answer.", {kind: "offline"})?
+  if !a.ok aiRefused(a)?
+  let f = a.json?.file ?? {}
+  return {id: aiText(f.uri), provider: "gemini", name: aiText(f.displayName), type: aiText(f.mimeType), size: aiNum(f.sizeBytes)}

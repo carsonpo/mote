@@ -1,0 +1,1347 @@
+// Models: one engine for both placements. An operation on a model (its name,
+// `find`, a filter, options) is turned here into SQL with parameters, and run
+// by whichever side this is: the page's own SQLite, in its worker, or the back
+// end's (part MX, which each side has its own of). Nothing a caller gives is
+// ever part of the SQL's text: every name in it is the schema's own, looked up
+// there, and every value is a parameter.
+//
+// The schema is data the compiler wrote (`MDS`): for each model its key, its
+// fields ({kind, opt, def, fill, always, hide, priv, ref, gone, file}), the sets that may
+// not repeat, whether this program only reads it (`ro`), its checks ([test, what to say, the fields it reads]), and its
+// rules, which are small trees that become SQL: ["and", a, b], ["or", a, b],
+// ["not", a], ["==", x, y], ["!=", x, y], ["in", x, [y…]],
+// ["exists", Model, [[field, x]…]], and for x: ["f", field], ["me"], ["email"], ["set", KEY], ["v", value],
+// ["r", reference, field] (a field of the row that reference points at).
+//
+// Kinds: s text, n number, i whole number (a time), b bool (kept 1 or 0),
+// j anything, kept as JSON, y bytes.
+
+host crypto, structuredClone
+
+// Whether a row is one a filter asks for, worked out here and not by SQLite:
+// for telling which kept values a write could have changed.
+part MDM
+  // The rows a find that names no limit gives the page at most (the engine's
+  // own limit, and the page's when it keeps such a list by its rows).
+  let modelMostRows as MDMR = 1000
+
+  // The settings a rule reads (`setting("KEY")`), as they were when the back end
+  // started: kept for the process, so that a rule is the same test from its first
+  // call to its last (a change is a restart). The page has none.
+  let ruleEnv as mdsen = {...(globalThis.process?.env ?? {})}
+
+  // `inc(n)` in a change, as it is sent: `{"$inc": n}`, for a number field.
+  fn isInc(v) as MDIN = v != none && typeof v == "object" && !Array.isArray(v) && Object.keys(v).length == 1 && Object.hasOwn(v, "$inc")
+
+  // A rule's setting as one value: `["set", KEY, lower]`.
+  fn ruleSetting(x) as MDSV
+    let text = String(ruleEnv[x[1]] ?? "")
+    return x[2] ? text.toLowerCase() : text
+
+  // `setting.list(KEY)` after `in`: its items, split at commas, trimmed, the empty ones left out.
+  fn ruleItems(items) as MDSI
+    if items[0] != "setl"
+      return items
+    return ruleSetting(["set", items[1], items[2]]).split(",").map(one => one.trim()).filter(one => one != "").map(one => ["v", one])
+
+  // Two texts as SQLite orders them: by the bytes of their UTF-8, which is by
+  // their letters' numbers. (JavaScript's own `<` goes by UTF-16, and puts a
+  // letter beyond U+FFFF, kept as two halves, before one from U+E000 on.)
+  fn textOrder(a, b) as mdmx
+    let most = Math.min(a.length, b.length)
+    for i in 0..most
+      let x = a.charCodeAt(i)
+      let y = b.charCodeAt(i)
+      if x != y
+        let xHalf = x >= 0xd800 && x <= 0xdfff
+        let yHalf = y >= 0xd800 && y <= 0xdfff
+        if xHalf != yHalf
+          return xHalf ? 1 : -1
+        return x < y ? -1 : 1
+    return a.length == b.length ? 0 : (a.length < b.length ? -1 : 1)
+
+  // Two values of one field in the order SQLite gives rows by it: none first,
+  // then numbers (yes or no is kept 1 or 0), then text. Below 0, 0, above 0.
+  fn valueOrder(a, b) as MDMO
+    if a == none || b == none
+      return a == none ? (b == none ? 0 : -1) : 1
+    if typeof a == "string" && typeof b == "string"
+      return textOrder(a, b)
+    if typeof a == "string" || typeof b == "string"
+      return typeof a == "string" ? 1 : -1
+    return a < b ? -1 : (a > b ? 1 : 0)
+
+  // A short number for a text (FNV-1a, 32 bits): for comparing what two sides
+  // hold without sending it. Not for anything that must be hard to forge.
+  fn textHash(text) as MDMH
+    let h = 0x811c9dc5
+    for i in 0..text.length
+      h = Math.imul(h ^ text.charCodeAt(i), 0x01000193)
+    return h >>> 0
+
+  // One value of a filter against the row's.
+  fn passes(want, have) as mdmp
+    if want == none
+      return have == none
+    if Array.isArray(want)
+      return want.includes(have)
+    if typeof want == "object"
+      if have == none
+        return false
+      if "after" in want
+        return valueOrder(have, want.after) > 0
+      if "before" in want
+        return valueOrder(have, want.before) < 0
+      if "between" in want
+        return valueOrder(have, want.between[0]) >= 0 && valueOrder(have, want.between[1]) <= 0
+      if "startsWith" in want
+        return String(have).startsWith(want.startsWith)
+      return false
+    return have == want
+
+  // (`any: [filter…]`: one of them. A row has all its model's fields, so the
+  // word is a field's name only where the row has one called so.)
+  fn rowMatches(filter, row) as MDM
+    if row == none
+      return false
+    for key name in (filter ?? {})
+      if name == "any" && !("any" in row)
+        if !Array.isArray(filter.any) || !filter.any.some(one => rowMatches(one, row))
+          return false
+      else if !passes(filter[name], row[name])
+        return false
+    return true
+
+  // Whether `change` ({model, before, after}: a row as it was and as it is) could alter
+  // what `op` with `args` on the model `name` gave.
+  // (`me`: who the value is kept for, on the back end.)
+  fn modelTouches(schema, name, op, args, change, me) as MDT
+    let m = schema[name]
+    if change.model == name
+      if op == "get"
+        return (change.before ?? change.after)[m.key] == args[0]
+      // (A search's filter is its second argument. Which rows hold its words is not
+      // worked out here: any row that passes the filter may have come or gone.)
+      let filter = op == "search" || op == "searchCount" ? args[1] : args[0]
+      return rowMatches(filter, change.before) || rowMatches(filter, change.after)
+    // A row of another model: one this model's `read` rule looks into, or one `with` follows.
+    // Where the rule only ever asks for the caller's own rows of it (`exists(Seat,
+    // {…, who: me})`, told as [model, field]), a row that names someone else, before
+    // and after, changes nothing for this person.
+    for [other, pin] in m.near
+      if other == change.model && (!pin || (change.before && change.before[pin] == me) || (change.after && change.after[pin] == me))
+        return true
+    let followed = (op == "find" && args[1] && args[1].with) || []
+    return followed.some(field => m.fields[field] && m.fields[field].ref == change.model)
+
+// A model's checks, in the page, before a row is sent to the back end: so a
+// form can say what is wrong at once. Only the checks whose fields the row
+// gives are run; the back end runs them all, always.
+part MDK
+  let pageChecks as mdkc = {}
+
+  fn setPageChecks(table) as MDKS
+    pageChecks = table
+
+  // (What it is given comes back: a row, or a list of rows.)
+  fn checkedInPage(name, given) as MDK
+    for row in (Array.isArray(given) ? given : [given])
+      for [test, why, reads] in (pageChecks[name] ?? [])
+        // (A field given as `inc(n)` is not known here: what it comes to is the back end's to say.)
+        if row && reads.every(field => row[field] != none && !Object.hasOwn(Object(row[field]), "$inc")) && !test(row)
+          throw Object.assign(Error(why), {said: 1})
+    return given
+
+// A search as a person types it, made into what the full-text index is asked.
+// What was typed is read and written out again, never passed on: words (all of
+// them must be there), "a phrase", -word and -"a phrase" (must not be there),
+// and begin* (words that begin so). Every term goes to the index between double
+// quotes, where nothing is syntax; the only operators in what is asked (AND,
+// NOT, OR, the brackets, the star after a quote) are the ones written here.
+// So `text: x`, `NEAR(a b)`, `a OR b`, `^a` are words like any others.
+part MDQ
+  let searchLetter as mdql = new RegExp(r"[\p{L}\p{N}]", "gu")
+  // What stands between terms: space of any kind, and what cannot be shown (a
+  // NUL would end what the index reads).
+  let searchGap as mdqg = new RegExp(r"[\s\u0000-\u001f\u007f]")
+  let searchUnshown as mdqu = new RegExp(r"[\u0000-\u001f\u007f]", "g")
+  let searchStars as mdqs = new RegExp(r"\*+$")
+
+  // `most`: [the letters a search may have, the terms]. Gives "" for a search
+  // that names nothing to find (no word with a letter or a digit that is not an
+  // exclusion): the answer to that is nothing, with no question asked.
+  fn searchQuery(text, most) as MDQ
+    fn said(why) = Object.assign(Error(why), {said: 1})
+    if typeof text != "string"
+      throw said("a search is text")
+    if text.length > most[0]
+      throw said("a search is " + most[0] + " letters at most")
+    let wants = []
+    let nots = []
+    let i = 0
+    while i < text.length
+      if searchGap.test(text[i])
+        i += 1
+        continue
+      let minus = text[i] == "-" && i + 1 < text.length && !searchGap.test(text[i + 1])
+      if minus
+        i += 1
+      let body = ""
+      let prefix = false
+      if text[i] == "\""
+        // (A quote that is never closed takes the rest.)
+        let end = text.indexOf("\"", i + 1)
+        if end < 0
+          end = text.length
+        body = text.slice(i + 1, end).replace(searchUnshown, " ")
+        i = end + 1
+      else
+        let start = i
+        while i < text.length && !searchGap.test(text[i]) && text[i] != "\""
+          i += 1
+        body = text.slice(start, i)
+        prefix = body.endsWith("*")
+        body = body.replace(searchStars, "")
+      // (The index holds letters and digits: a term with neither could find nothing.)
+      let letters = (body.match(searchLetter) ?? []).length
+      if !letters
+        continue
+      if prefix && letters < 2
+        throw said("a word that ends in * needs two letters before it")
+      let term = "\"" + body + "\"" + (prefix ? "*" : "")
+      if minus
+        nots.push(term)
+      else
+        wants.push(term)
+      if wants.length + nots.length > most[1]
+        throw said("a search is " + most[1] + " words at most")
+    if !wants.length
+      return ""
+    let all = wants.join(" AND ")
+    return nots.length ? "(" + all + ") NOT (" + nots.join(" OR ") + ")" : all
+
+part MD needs MX MDM MDQ CLK MDL
+  // The schema, by model; who points at each model: [[model, field, gone]…]; and
+  // the steps that bring a database to this schema ({version, create, steps}).
+  let modelTable as mds = {}
+  let modelPointers as mdpt = {}
+  let modelPlan as mdpl = none
+  let modelName as mdnm = new RegExp("^[A-Za-z_][A-Za-z0-9_]*$")
+  let modelSpaces as mdsp = new RegExp(r"\s+")
+  // What the page is given at most: the rows of a find that names no limit, the
+  // rows of one that does, and the values in a filter's list.
+  let modelMost as mdmo = {rows: modelMostRows, asked: 10000, list: 1000, any: 20}
+  // One operation, or one `atomic` block, at a time: each waits for the one before.
+  let modelTail as mdq = Promise.resolve()
+  // The database, opened and brought to this schema: a promise, once asked for.
+  let modelReady as mdo = undefined
+
+  // A failure that is an answer (422 from the back end), not a fault.
+  fn modelSaid(message) as mdsd = Object.assign(Error(message), {said: 1})
+
+  fn modelRefusal(m, op) as mdno = "you may not " + op + " this " + m.name
+
+  // `readonly T`: a model this program reads and another app writes. No write
+  // of it is made here, whoever asks and however it comes about.
+  fn modelWritable(m) as mdwr
+    if m.ro
+      throw modelSaid("this app only reads " + m.name)
+
+  // The schema is given once, when the page or the back end starts.
+  fn modelSchema(schema, plan) as MDS
+    modelTable = schema
+    modelPlan = plan
+    for key name in schema
+      let m = schema[name]
+      m.name = name
+      modelPointers[name] = []
+      // (Names go into SQL between quotes; they are the compiler's, and still looked at.)
+      for word in [name, ...Object.keys(m.fields)]
+        if !modelName.test(word)
+          throw Error("mote: `" + word + "` cannot name a model or a field")
+    for key name in schema
+      for key field in schema[name].fields
+        let f = schema[name].fields[field]
+        if f.ref && modelPointers[f.ref]
+          modelPointers[f.ref].push([name, field, f.gone])
+    modelStart(modelOpened)
+
+  // Opens the database and takes it to this build's schema: all of it where
+  // there is none, else the steps since the one it has, as one transaction.
+  // A database at a newer schema than this build's is used as it is where every
+  // step since this build's only added to it (`reads`, which the newer build kept
+  // there, is this one's version or older); otherwise it is refused.
+  fn modelMigrate() as mdmg
+    wait modelOpen()
+    // (A back end whose database other apps keep their models in too brings it to
+    // this schema its own way: runtime/server/shared.mote.)
+    if wait modelShared(modelTable, modelPlan)
+      return
+    wait modelRun("CREATE TABLE IF NOT EXISTS mote_schema (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER, at INTEGER)", [])
+    wait modelFiles()
+    // (A database a build before `reads` kept has no such column: it is added.)
+    let told = wait modelRun("SELECT name FROM pragma_table_info('mote_schema') WHERE name = 'reads'", [])
+    if !told.length
+      try
+        wait modelRun("ALTER TABLE mote_schema ADD COLUMN reads INTEGER", [])
+      catch e
+        // (Another process starting at the same moment added it.)
+        if !String(e?.message).includes("duplicate column")
+          throw e
+    let rows = wait modelRun("SELECT version, reads FROM mote_schema", [])
+    let have = rows.length ? rows[0].version : 0
+    let reads = modelPlan.reads ?? 1
+    if have > modelPlan.version
+      if rows[0].reads != none && rows[0].reads <= modelPlan.version
+        return
+      throw Error(modelOlder())
+    if have == modelPlan.version
+      if rows[0].reads != reads
+        wait modelRun("UPDATE mote_schema SET reads = ?", [reads])
+      return
+    let steps = have == 0 ? modelPlan.create : modelPlan.steps.filter(step => step[0] > have).flatMap(step => step[1])
+    wait modelBegin()
+    try
+      for statement in steps
+        wait modelRun(statement, [])
+      wait modelRun("INSERT INTO mote_schema (id, version, at, reads) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, at = excluded.at, reads = excluded.reads", [modelPlan.version, NOW(), reads])
+    catch e
+      wait modelEnd(false)
+      throw Error("the data could not be brought to schema " + modelPlan.version + " (it is at " + have + "): " + e.message)
+    wait modelEnd(true)
+
+  fn modelOpened() as mdop
+    // (A `migrate` block is the last part of opening: for it alone the database is open already.)
+    if openPast && openPast()
+      return
+    if !modelReady
+      modelReady = modelMigrate().then(() => openLast ? openLast() : none)
+      // (One that failed is tried again by the next call.)
+      modelReady.catch(() => modelReady = undefined)
+    return modelReady
+
+  fn quoted(name) as mdqn = "\"" + name + "\""
+
+  fn modelOf(name) as mdm
+    if !Object.hasOwn(modelTable, name)
+      throw Error("there is no model " + name)
+    return modelTable[name]
+
+  // A field by a name that a caller gave: only one the schema has.
+  fn fieldOf(m, name) as mdf = Object.hasOwn(m.fields, name) ? m.fields[name] : none
+
+  fn kindWords(f) as mdkw
+    if f.kind == "s"
+      return "text"
+    if f.kind == "n" || f.kind == "i"
+      return "a number"
+    return f.kind == "b" ? "yes or no" : "bytes"
+
+  fn fitsKind(f, v) as mdfi
+    if f.kind == "s"
+      return typeof v == "string"
+    if f.kind == "n" || f.kind == "i"
+      return typeof v == "number" && Number.isFinite(v)
+    if f.kind == "b"
+      return typeof v == "boolean"
+    if f.kind == "y"
+      return v instanceof Uint8Array
+    return true
+
+  // A value as its column keeps it, and a row as the program has it.
+  fn toColumn(f, v) as mdtc
+    if v == none
+      return none
+    if f.kind == "b"
+      return v ? 1 : 0
+    // (Of a file, what is kept: where it is served from is worked out when a row is read.)
+    if f.file
+      return JSON.stringify({id: v.id, name: v.name, type: v.type, size: v.size})
+    return f.kind == "j" ? JSON.stringify(v) : v
+
+  // A row's files, each with where it is served from: through this row, so by
+  // this row's `read` rule.
+  fn withUrls(m, row) as mdwu
+    for key name in m.fields
+      if m.fields[name].file && row[name]
+        row[name] = {...row[name], url: "/file/" + m.name + "/" + encodeURIComponent(row[m.key]) + "/" + name + "/" + encodeURIComponent(row[name].name)}
+    return row
+
+  // (`priv`: a field that says whose the row is, kept from everyone else: the page
+  // of the person it names is given it, any other page none.)
+  fn fromRow(m, raw, door, env) as mdfr
+    let row = {}
+    for key name in m.fields
+      let f = m.fields[name]
+      if door && f.hide
+        continue
+      let v = raw[name] ?? none
+      if door && f.priv && v != (env?.me ?? none)
+        v = none
+      if v != none && f.kind == "b"
+        v = !!v
+      else if v != none && f.kind == "j"
+        v = JSON.parse(v)
+      row[name] = v
+    return withUrls(m, row)
+
+  // A whole row as the page may have it: without what is hidden, and with what is
+  // private only where it names who is asking.
+  fn shownRow(m, row, door, env) as mdsh
+    if !door
+      return row
+    let out = {}
+    for key name in m.fields
+      let f = m.fields[name]
+      if !f.hide
+        out[name] = f.priv && row[name] != (env?.me ?? none) ? none : row[name]
+    return out
+
+  fn columns(m, door) as mdcl
+    let table = quoted(m.name)
+    return Object.keys(m.fields).filter(name => !(door && m.fields[name].hide)).map(name => table + "." + quoted(name)).join(", ")
+
+  // One value a filter compares a field with, as a parameter.
+  fn filterValue(m, name, f, v) as mdfv
+    if !fitsKind(f, v)
+      throw modelSaid(m.name + "." + name + " is compared with " + kindWords(f))
+    return toColumn(f, v)
+
+  // A filter as the test of a WHERE; its values go on `params`, in order.
+  // (`inner`: this is one of an `any`'s filters, which holds no `any` of its own.)
+  // (For the page, a test of a private field passes only on rows that name who is
+  // asking, whatever is asked: so neither a find, a count, a has, nor a change by
+  // filter can tell whose a row is.)
+  fn filterSql(m, filter, door, params, inner, env) as mdfs
+    if filter != none && (typeof filter != "object" || Array.isArray(filter))
+      throw modelSaid("a filter is a record of " + m.name + "'s fields")
+    let parts = []
+    for key name in (filter ?? {})
+      let f = fieldOf(m, name)
+      // `any: [filter, filter]`: the rows that pass one of them, as one test in brackets.
+      if !f && name == "any"
+        let any = filter.any
+        if inner || !Array.isArray(any) || (door && any.length > modelMost.any)
+          throw modelSaid("any is a list of filters (" + modelMost.any + " at most), none with an any of its own")
+        parts.push(any.length ? "(" + any.map(one => "(" + filterSql(m, one ?? {}, door, params, true, env) + ")").join(" OR ") + ")" : "0")
+        continue
+      if !f || (door && f.hide) || f.kind == "j" || f.kind == "y"
+        throw modelSaid(m.name + " has no field " + name + " to filter on")
+      let column = quoted(m.name) + "." + quoted(name)
+      let v = filter[name]
+      if v == none
+        parts.push(column + " IS NULL")
+      else if Array.isArray(v)
+        if door && v.length > modelMost.list
+          throw modelSaid(m.name + "." + name + " is filtered by " + modelMost.list + " values at most")
+        if v.length
+          parts.push(column + " IN (" + v.map(() => "?").join(", ") + ")")
+          v.forEach(one => params.push(filterValue(m, name, f, one)))
+        else
+          parts.push("0")
+      else if typeof v == "object"
+        let orders = f.kind == "s" || f.kind == "n" || f.kind == "i"
+        let words = Object.keys(v)
+        if words.length == 1 && orders && (words[0] == "after" || words[0] == "before")
+          parts.push(column + (words[0] == "after" ? " > ?" : " < ?"))
+          params.push(filterValue(m, name, f, v[words[0]]))
+        else if words.length == 1 && orders && words[0] == "between" && Array.isArray(v.between) && v.between.length == 2
+          parts.push(column + " BETWEEN ? AND ?")
+          params.push(filterValue(m, name, f, v.between[0]), filterValue(m, name, f, v.between[1]))
+        else if words.length == 1 && f.kind == "s" && words[0] == "startsWith"
+          let start = filterValue(m, name, f, v.startsWith)
+          parts.push("substr(" + column + ", 1, length(?)) = ?")
+          params.push(start, start)
+        else
+          throw modelSaid(m.name + "." + name + " is filtered by a value, a list of values, none, or one of after, before, between, startsWith")
+      else
+        parts.push(column + " IS ?")
+        params.push(filterValue(m, name, f, v))
+      // (Their own rows, and of those the ones that pass. With nobody signed in, none.)
+      if door && f.priv
+        parts[parts.length - 1] = "(" + parts[parts.length - 1] + " AND " + column + " IS ?)"
+        params.push(env?.me ?? "\u0000nobody")
+    return parts.length ? parts.join(" AND ") : "1"
+
+  // A rule as SQL. `row`, when there is one, is a row that is not kept yet (one
+  // being added, or as a change would leave it): its fields are parameters.
+  // Without it, the rule reads the table's own columns, row by row.
+  fn ruleSql(m, rule, env, row, params) as mdrs
+    fn value(x)
+      if x[0] == "f"
+        if !row
+          return quoted(m.name) + "." + quoted(x[1])
+        params.push(toColumn(m.fields[x[1]], row[x[1]]) ?? none)
+        return "?"
+      if x[0] == "me"
+        params.push(env.me ?? none)
+        return "?"
+      // (`me.email`, and a setting: each one value for the whole statement.)
+      if x[0] == "email"
+        params.push(env.email ?? none)
+        return "?"
+      if x[0] == "set"
+        params.push(ruleSetting(x))
+        return "?"
+      // A field of the row a reference points at: looked up by that row's key.
+      if x[0] == "r"
+        let other = modelTable[m.fields[x[1]].ref]
+        let key = "?"
+        if row
+          params.push(toColumn(m.fields[x[1]], row[x[1]]) ?? none)
+        else
+          key = quoted(m.name) + "." + quoted(x[1])
+        return "(SELECT mote_r." + quoted(x[2]) + " FROM " + quoted(other.name) + " AS mote_r WHERE mote_r." + quoted(other.key) + " IS " + key + ")"
+      params.push(typeof x[1] == "boolean" ? (x[1] ? 1 : 0) : x[1] ?? none)
+      return "?"
+    let kind = rule[0]
+    if kind == "and" || kind == "or"
+      return "(" + ruleSql(m, rule[1], env, row, params) + (kind == "and" ? " AND " : " OR ") + ruleSql(m, rule[2], env, row, params) + ")"
+    if kind == "not"
+      return "(NOT " + ruleSql(m, rule[1], env, row, params) + ")"
+    // (`IS` is equality that also holds between two nones.)
+    if kind == "==" || kind == "!="
+      let left = value(rule[1])
+      return "(" + left + (kind == "==" ? " IS " : " IS NOT ") + value(rule[2]) + ")"
+    // (An empty list is no: nothing of either side is a parameter then.)
+    if kind == "in"
+      let items = ruleItems(rule[2])
+      if !items.length
+        return "0"
+      let left = value(rule[1])
+      return "(" + left + " IN (" + items.map(value).join(", ") + "))"
+    if kind == "exists"
+      let other = quoted(rule[1])
+      let tests = rule[2].map(pair => "mote_e." + quoted(pair[0]) + " IS " + value(pair[1]))
+      return "EXISTS (SELECT 1 FROM " + other + " AS mote_e" + (tests.length ? " WHERE " + tests.join(" AND ") : "") + ")"
+    // A bool field, or a value, on its own.
+    return "(" + value(rule) + " IS 1)"
+
+  // Whether the `change` rules let this person change the fields `names` of a row,
+  // as SQL over the row as it is. A model's `change` rules are a list, each
+  // [the fields it is for (0: any), its test, its `then` test (0: none)]: every
+  // field given needs a rule that names it and holds. With `row` (the row as it
+  // would become) a rule's `then` is tested too, on that row.
+  fn changeSql(m, names, env, row, params) as mdcs
+    fn holds(rule)
+      let test = ruleSql(m, rule[1], env, none, params)
+      return row && rule[2] ? "(" + test + " AND " + ruleSql(m, rule[2], env, row, params) + ")" : test
+    fn any(rules) = "(" + rules.map(holds).join(" OR ") + ")"
+    let parts = []
+    for name in names
+      let rules = m.rules.change.filter(rule => !rule[0] || rule[0].includes(name))
+      if !rules.length
+        throw modelSaid("the page may not change " + m.name + "." + name)
+      parts.push(any(rules))
+    // (No field given: any rule that holds will do.)
+    return parts.length ? parts.join(" AND ") : any(m.rules.change)
+
+  // The `read` rule of a model, for the page: a model without one gives it nothing.
+  fn readSql(m, env, params) as mdrd
+    if !m.rules.read
+      throw modelSaid(modelRefusal(m, "read"))
+    return ruleSql(m, m.rules.read, env, none, params)
+
+  // `order: "at desc"` as [the column, whether downwards, the field]; with no
+  // order, rows come as they were added.
+  fn orderOf(m, order, door) as mdor
+    if order == none
+      return [quoted(m.name) + ".rowid", false, none]
+    let [name, way, more] = String(order).trim().split(modelSpaces)
+    let f = fieldOf(m, name)
+    if !f || (door && (f.hide || f.priv)) || f.kind == "j" || f.kind == "y" || more != undefined || (way != undefined && way != "asc" && way != "desc")
+      throw modelSaid(m.name + " is not ordered by \"" + order + "\": name a field, then desc if wanted")
+    return [quoted(m.name) + "." + quoted(name), way == "desc", name]
+
+  // `after: row or key`: the rows that come after that one, in the order asked
+  // for. Rows that are equal in that order come as they were added. (Where the
+  // row is looked up, the page's `read` rule goes with it: paging past a row it
+  // may not read is paging past one that is not there.)
+  fn afterSql(m, by, down, field, after, door, env, params) as mdaf
+    let table = quoted(m.name)
+    let isRow = typeof after == "object"
+    let k = isRow ? after[m.key] : after
+    if k == none || !fitsKind(m.fields[m.key], k)
+      throw modelSaid("after is the last row you have, or its key")
+    let op = down ? " < " : " > "
+    fn its(column)
+      params.push(k)
+      let found = "(SELECT " + column + " FROM " + table + " WHERE " + quoted(m.key) + " IS ?"
+      if door
+        found += " AND " + readSql(m, env, params)
+      return found + ")"
+    if !field
+      return table + ".rowid" + op + its("rowid")
+    if isRow && Object.hasOwn(after, field) && (after[field] == none || fitsKind(m.fields[field], after[field]))
+      let v = toColumn(m.fields[field], after[field])
+      params.push(v, v)
+      return "(" + by + op + "? OR (" + by + " IS ? AND " + table + ".rowid" + op + its("rowid") + "))"
+    // (Each part is made, and its parameters given, in the order it stands in the text.)
+    let first = by + op + its(quoted(field))
+    let same = by + " IS " + its(quoted(field))
+    return "(" + first + " OR (" + same + " AND " + table + ".rowid" + op + its("rowid") + "))"
+
+  // `with: ["from"]`: each row's reference becomes the row it points at, as far as it may be read.
+  fn follow(m, rows, names, door, env) as mdfw
+    if !Array.isArray(names)
+      throw modelSaid("with is a list of field names")
+    for name in names
+      let f = fieldOf(m, name)
+      if !f || !f.ref || (door && (f.hide || f.priv))
+        throw modelSaid(m.name + " has no reference " + name + " to follow")
+      let other = modelTable[f.ref]
+      let keys = [...new Set(rows.map(row => row[name]).filter(key => key != none))]
+      let found = new Map()
+      if keys.length && !(door && !other.rules.read)
+        let params = [...keys]
+        let sql = "SELECT " + columns(other, door) + " FROM " + quoted(other.name) + " WHERE " + quoted(other.name) + "." + quoted(other.key) + " IN (" + keys.map(() => "?").join(", ") + ")"
+        if door
+          sql += " AND " + readSql(other, env, params)
+        let raws = wait modelRun(sql, params, env.aside)
+        for raw in raws
+          let row = fromRow(other, raw, door, env)
+          found.set(row[other.key], row)
+      for row in rows
+        row[name] = found.get(row[name]) ?? none
+
+  fn select(m, filter, options, door, env) as mdse
+    let o = options ?? {}
+    if typeof o != "object" || Array.isArray(o)
+      throw modelSaid("the options of find are a record")
+    for key name in o
+      if !["order", "limit", "last", "after", "with"].includes(name)
+        throw modelSaid("find has no option " + name + " (it has order, limit, last, after, with)")
+    let params = []
+    let table = quoted(m.name)
+    let where = filterSql(m, filter, door, params, false, env)
+    if door
+      where += " AND " + readSql(m, env, params)
+    let [by, down, field] = orderOf(m, o.order, door)
+    if o.after != none
+      where += " AND " + afterSql(m, by, down, field, o.after, door, env, params)
+    // `last: n` is the newest n in the order: read from the far end, then turned round.
+    let flip = o.last != none
+    let way = down != flip ? " DESC" : " ASC"
+    let sql = "SELECT " + columns(m, door) + " FROM " + table + " WHERE " + where + " ORDER BY " + by + way
+    if field
+      sql += ", " + table + ".rowid" + way
+    let limit = flip ? o.last : o.limit
+    // (The page is given so many rows at most; the back end's own code, all it asks for.)
+    if door && limit == none
+      limit = modelMost.rows
+    else if door && limit > modelMost.asked
+      throw modelSaid(m.name + ".find gives the page " + modelMost.asked + " rows at most at a time: ask for the rest with `after`")
+    if limit != none
+      if !Number.isSafeInteger(limit) || limit < 0
+        throw modelSaid("limit and last are whole numbers")
+      sql += " LIMIT ?"
+      params.push(limit)
+    let raws = wait modelRun(sql, params, env.aside)
+    let rows = raws.map(raw => fromRow(m, raw, door, env))
+    if flip
+      rows.reverse()
+    if o.with != none
+      wait follow(m, rows, o.with, door, env)
+    return rows
+
+  // How many rows a filter finds (`count`), or whether any (`has`).
+  fn counted(m, filter, door, env, any) as mdct
+    let params = []
+    let where = filterSql(m, filter, door, params, false, env)
+    if door
+      where += " AND " + readSql(m, env, params)
+    let rows = wait modelRun("SELECT " + (any ? "1" : "count(*)") + " AS n FROM " + quoted(m.name) + " WHERE " + where + (any ? " LIMIT 1" : ""), params, env.aside)
+    return any ? rows.length > 0 : rows[0].n
+
+  // ---- Rows taken together: `T.count(filter, {by: ["kind"]})`, `T.sum(filter, "ms", {by})`,
+  // `T.min`, `T.max`. One statement: the filter (and for whoever is not the back end's own
+  // code, the `read` rule) in its WHERE, GROUP BY the fields named. A group a row the reader
+  // may not read would be in is not there; what is hidden or private is neither grouped by
+  // nor added up for them. At most 1000 groups unless `limit` says (10000 at most).
+  let groupMost as mdgm = {rows: 1000, limit: 10000, by: 8}
+
+  fn grouped(m, op, args, door, env) as mdgp
+    let counting = op == "count"
+    let o = (counting ? args[1] : args[2]) ?? {}
+    if typeof o != "object" || Array.isArray(o) || Object.keys(o).some(name => name != "by" && name != "limit" && name != "order")
+      throw modelSaid("the options of " + m.name + "." + op + " are a record: it has by, order and limit")
+    let by = o.by ?? []
+    if !Array.isArray(by) || by.length > groupMost.by || by.some(name => typeof name != "string")
+      throw modelSaid(m.name + "." + op + " groups by a list of fields' names, " + groupMost.by + " at most")
+    let taken = counting ? [] : (Array.isArray(args[1]) ? args[1] : [args[1]])
+    if !counting && (!taken.length || taken.some(name => typeof name != "string"))
+      throw modelSaid(m.name + "." + op + " takes the name of a field, or a list of them")
+    // (What a reader is not given of a row, they are not given of a group either.)
+    fn plain(name, what)
+      let f = fieldOf(m, name)
+      if !f || f.kind == "j" || f.kind == "y" || (door && (f.hide || f.priv))
+        throw modelSaid(m.name + " has no field " + name + " to " + what)
+      return f
+    by.forEach(name => plain(name, "group by"))
+    for name in taken
+      let f = plain(name, op == "sum" ? "add up" : "compare")
+      if (op == "sum" && f.kind != "n" && f.kind != "i") || f.kind == "b"
+        throw modelSaid(m.name + "." + name + " is not a number: " + op + " is of numbers" + (op == "sum" ? "" : " and texts"))
+    let names = counting ? [...by, "count"] : [...by, ...taken]
+    if new Set(names).size != names.length
+      throw modelSaid(m.name + "." + op + ": a field is named twice" + (counting ? " (`count` is the number of rows)" : ""))
+    let limit = o.limit ?? groupMost.rows
+    if typeof limit != "number" || !Number.isInteger(limit) || limit < 1 || limit > groupMost.limit
+      throw modelSaid(m.name + "." + op + " gives " + groupMost.limit + " groups at most: limit is a whole number up to that")
+    let params = []
+    let where = filterSql(m, args[0], door, params, false, env)
+    if door
+      where += " AND " + readSql(m, env, params)
+    let table = quoted(m.name)
+    let word = op == "sum" ? "coalesce(sum(" : op + "("
+    let parts = by.map((name, i) => table + "." + quoted(name) + " AS mote_g" + i)
+    if counting
+      parts.push("count(*) AS mote_n")
+    else
+      taken.forEach((name, i) => parts.push(word + table + "." + quoted(name) + (op == "sum" ? "), 0)" : ")") + " AS mote_v" + i))
+    // `order: "count desc"`: by a field it groups by, or by what it gives; unsaid, by the groups.
+    let order = by.map((name, i) => "mote_g" + i)
+    if o.order != none
+      let [what, way] = String(o.order).trim().split(new RegExp(r"\s+"))
+      let at = names.indexOf(what)
+      if at < 0 || (way != undefined && way != "asc" && way != "desc")
+        throw modelSaid(m.name + "." + op + " is ordered by one of " + names.join(", ") + ", then asc or desc")
+      let column = at < by.length ? "mote_g" + at : (counting ? "mote_n" : "mote_v" + (at - by.length))
+      order = [column + (way == "desc" ? " DESC" : ""), ...order]
+    let sql = "SELECT " + parts.join(", ") + " FROM " + table + " WHERE " + where + (by.length ? " GROUP BY " + by.map((name, i) => "mote_g" + i).join(", ") : "")
+    if order.length
+      sql += " ORDER BY " + order.join(", ")
+    let raws = wait modelRun(sql + " LIMIT " + limit, params, env.aside)
+    return raws.map(raw =>
+      let row = {}
+      by.forEach((name, i) => row[name] = m.fields[name].kind == "b" && raw["mote_g" + i] != none ? !!raw["mote_g" + i] : raw["mote_g" + i] ?? none)
+      if counting
+        row.count = raw.mote_n
+      else
+        taken.forEach((name, i) => row[name] = raw["mote_v" + i] ?? none)
+      return row
+    )
+
+  // ---- Full-text search: `index text, title fulltext` in a model. The index is an
+  // FTS5 table `T_fts` that SQLite keeps current itself (triggers on `T`, made with
+  // the schema); it holds only fields every reader of a row may read. A search is
+  // the index joined to its table, with the filter and (for the page) the `read`
+  // rule in the same WHERE as a find has them: so what is found, counted, limited
+  // and paged is only ever rows this person may read.
+
+  // What a search may ask: the page [letters, terms], the back end's own code
+  // [letters, terms]; the rows given when no limit is named, and the most the page
+  // may name; the words a snippet may be asked to have, and the letters of its mark.
+  let searchMost as mdxm = {door: [500, 16], own: [4000, 64], limit: 50, rows: 200, around: 64, mark: 32}
+  // (Stands before each hit while they are counted: a letter no text is written with.)
+  let searchHit as mdxh = String.fromCharCode(57344)
+
+  fn searchIndex(m) as mdxi
+    if !m.fts
+      throw modelSaid(m.name + " has no full-text index to search")
+    return quoted(m.name + "_fts")
+
+  // How well a row matches, as SQL: its hits (h) against its length in letters (l),
+  // 1 / (1 + (1 + l / 100) / h). More hits is more, a longer text is less; between
+  // 0 and 1. It is worked out from the row and the words alone: FTS5's own bm25
+  // also weighs how many rows hold each word, rows this person may not read among
+  // them, and so would say something of those.
+  fn searchRank(m, params) as mdxr
+    let table = quoted(m.name)
+    let index = quoted(m.name + "_fts")
+    let sizes = m.fts.map(name => "coalesce(length(" + table + "." + quoted(name) + "), 0)")
+    let hits = m.fts.map((name, i) =>
+      params.push(searchHit)
+      return "length(coalesce(highlight(" + index + ", " + i + ", ?, ''), '')) - " + sizes[i]
+    )
+    return "coalesce(1.0 / (1 + (1 + (" + sizes.join(" + ") + ") / 100.0) / (" + hits.join(" + ") + ")), 0)"
+
+  // FROM and WHERE of a search: the rows that hold the words and pass the filter,
+  // and that this person may read.
+  fn searchFrom(m, match, filter, door, env, params) as mdxf
+    let table = quoted(m.name)
+    let index = searchIndex(m)
+    params.push(match)
+    let where = index + " MATCH ? AND " + filterSql(m, filter, door, params, false, env)
+    if door
+      where += " AND " + readSql(m, env, params)
+    return " FROM " + index + " JOIN " + table + " ON " + table + ".rowid = " + index + ".rowid WHERE " + where
+
+  fn searchWords(words, door) as mdxw = MDQ(words, door ? searchMost.door : searchMost.own)
+
+  // `searchCount`: how many rows a search finds.
+  fn searchCounted(m, words, filter, door, env) as mdxc
+    let match = searchWords(words, door)
+    let params = []
+    // (Made also for a search of no words, so that what is wrong with it is said either way.)
+    let from = searchFrom(m, match, filter, door, env, params)
+    if match == ""
+      return 0
+    let rows = wait modelRun("SELECT count(*) AS n" + from, params, env.aside)
+    return rows[0].n
+
+  // `search`: the rows, each with its `rank` and a `snippet`. In two steps: which
+  // rows (the page asked for, in its order), then those rows with their snippets,
+  // so that no text is cut for a row that is not given.
+  fn searched(m, words, filter, options, door, env) as mdxs
+    let o = options ?? {}
+    if typeof o != "object" || Array.isArray(o)
+      throw modelSaid("the options of search are a record")
+    for key name in o
+      if !["order", "limit", "after", "snippet"].includes(name)
+        throw modelSaid("search has no option " + name + " (it has order, limit, after, snippet)")
+    let match = searchWords(words, door)
+    let table = quoted(m.name)
+    let index = searchIndex(m)
+    let limit = o.limit ?? searchMost.limit
+    if !Number.isSafeInteger(limit) || limit < 0
+      throw modelSaid("limit is a whole number")
+    if door && limit > searchMost.rows
+      throw modelSaid(m.name + ".search gives the page " + searchMost.rows + " rows at most at a time: ask for the rest with `after`")
+    let snip = o.snippet ?? {}
+    if typeof snip != "object" || Array.isArray(snip)
+      throw modelSaid("snippet is a record: field, around, mark")
+    for key name in snip
+      if !["field", "around", "mark"].includes(name)
+        throw modelSaid("snippet has no " + name + " (it has field, around, mark)")
+    // (Only a field of the index: nothing else of a row is ever quoted.)
+    let field = snip.field ?? m.fts[0]
+    if !m.fts.includes(field)
+      throw modelSaid("a snippet is of a field in " + m.name + "'s full-text index: " + m.fts.join(", "))
+    let around = snip.around ?? 12
+    if !Number.isSafeInteger(around) || around < 1 || around > searchMost.around
+      throw modelSaid("snippet.around is a number of words from 1 to " + searchMost.around)
+    let mark = snip.mark ?? ""
+    if typeof mark != "string" || mark.length > searchMost.mark
+      throw modelSaid("snippet.mark is text, " + searchMost.mark + " letters at most")
+    let ranked = o.order == none || String(o.order).trim() == "rank"
+    let params = []
+    let sql = ""
+    if ranked
+      // Best first, and of equals the newest. Each row's rank is worked out once.
+      let rank = searchRank(m, params)
+      sql = "WITH mote_s AS MATERIALIZED (SELECT " + table + ".rowid AS mote_i, " + rank + " AS mote_k" + searchFrom(m, match, filter, door, env, params) + ") SELECT mote_i FROM mote_s"
+      if o.after != none
+        // The row it goes on from, as this search ranks it: one this person may not
+        // read, or that the words do not find, is a row that is not there.
+        let k = typeof o.after == "object" ? o.after[m.key] : o.after
+        if k == none || !fitsKind(m.fields[m.key], k)
+          throw modelSaid("after is the last row you have, or its key")
+        let found = []
+        if match != ""
+          let its = []
+          let rankOf = searchRank(m, its)
+          let from = searchFrom(m, match, none, door, env, its)
+          its.push(k)
+          found = wait modelRun("SELECT " + table + ".rowid AS mote_i, " + rankOf + " AS mote_k" + from + " AND " + table + "." + quoted(m.key) + " IS ?", its, env.aside)
+        if !found.length
+          return []
+        sql += " WHERE mote_k < ? OR (mote_k = ? AND mote_i < ?)"
+        params.push(found[0].mote_k, found[0].mote_k, found[0].mote_i)
+      sql += " ORDER BY mote_k DESC, mote_i DESC"
+    else
+      let [by, down, ordered] = orderOf(m, o.order, door)
+      sql = "SELECT " + table + ".rowid AS mote_i" + searchFrom(m, match, filter, door, env, params)
+      if o.after != none
+        sql += " AND " + afterSql(m, by, down, ordered, o.after, door, env, params)
+      let way = down ? " DESC" : " ASC"
+      sql += " ORDER BY " + by + way + (ordered ? ", " + table + ".rowid" + way : "")
+    if match == ""
+      return []
+    params.push(limit)
+    let page = wait modelRun(sql + " LIMIT ?", params, env.aside)
+    if !page.length
+      return []
+    // Those rows, each with its snippet and its rank; asked under the same filter
+    // and rule, so that a row which went meanwhile is not given.
+    let its = [mark, mark, around]
+    let select = "SELECT " + columns(m, door) + ", " + table + ".rowid AS mote_i, coalesce(snippet(" + index + ", " + m.fts.indexOf(field) + ", ?, ?, '\u2026', ?), '') AS mote_s, "
+    select += searchRank(m, its) + " AS mote_k" + searchFrom(m, match, filter, door, env, its)
+    let byId = new Map()
+    // (Some hundreds at a time: a statement takes only so many values.)
+    let from = 0
+    while from < page.length
+      let some = page.slice(from, from + 500)
+      let raws = wait modelRun(select + " AND " + index + ".rowid IN (" + some.map(() => "?").join(", ") + ")", [...its, ...some.map(one => one.mote_i)], env.aside)
+      for raw in raws
+        byId.set(raw.mote_i, {...fromRow(m, raw, door, env), rank: raw.mote_k, snippet: raw.mote_s})
+      from += 500
+    return page.map(one => byId.get(one.mote_i)).filter(row => row)
+
+  // Whole rows, for the engine itself: nothing hidden, no rule.
+  fn rowsWhere(m, where, params) as mdrw
+    let raws = wait modelRun("SELECT " + columns(m, false) + " FROM " + quoted(m.name) + " WHERE " + where, params)
+    return raws.map(raw => fromRow(m, raw, false))
+
+  fn runChecks(m, row) as mdck
+    for [test, why] in m.checks
+      if !test(row)
+        throw modelSaid(why)
+
+  // Whether the rule `name` lets this person have `row` be kept so; `op` is the word for the refusal.
+  fn allowed(m, name, op, row, env) as mdal
+    if !m.rules[name]
+      throw modelSaid(modelRefusal(m, op))
+    let params = []
+    let sql = "SELECT " + ruleSql(m, m.rules[name], env, row, params) + " AS ok"
+    let rows = wait modelRun(sql, params)
+    if !rows[0].ok
+      throw modelSaid(modelRefusal(m, op))
+
+  // Every reference of `row` (those in `changed`, if given) points at a row that is
+  // there; and, when the page gave it, at one the page may read: else a refusal
+  // would say whether a row it may not see exists.
+  fn pointsAtRows(m, row, changed, door, env, op) as mdpr
+    for key name in m.fields
+      let f = m.fields[name]
+      if !f.ref || row[name] == none || (changed && !changed.includes(name))
+        continue
+      let other = modelTable[f.ref]
+      let pages = door && f.fill != "me"
+      if pages && !other.rules.read
+        throw modelSaid(modelRefusal(m, op))
+      let params = [row[name]]
+      let sql = "SELECT 1 AS n FROM " + quoted(other.name) + " WHERE " + quoted(other.name) + "." + quoted(other.key) + " IS ?"
+      if pages
+        sql += " AND " + readSql(other, env, params)
+      let rows = wait modelRun(sql + " LIMIT 1", params)
+      if !rows.length
+        throw modelSaid(pages ? modelRefusal(m, op) : "there is no such " + other.name + " for " + m.name + "." + name)
+
+  // No other row has this row's key, or the same values in a set that may not repeat.
+  // A clash with a row the page may not read is told as a plain refusal.
+  fn noRepeat(m, row, old, door, env, op) as mdnr
+    for fields in [[m.key], ...m.unique]
+      if fields.some(name => row[name] == none) || (old && fields.every(name => row[name] == old[name]))
+        continue
+      let params = []
+      let seen = !door ? "1" : (m.rules.read ? ruleSql(m, m.rules.read, env, none, params) : "0")
+      fields.forEach(name => params.push(toColumn(m.fields[name], row[name])))
+      let rows = wait modelRun("SELECT " + seen + " AS seen FROM " + quoted(m.name) + " WHERE " + fields.map(name => quoted(m.name) + "." + quoted(name) + " IS ?").join(" AND ") + " LIMIT 1", params)
+      if rows.length
+        if door && !rows[0].seen
+          throw modelSaid(modelRefusal(m, op))
+        throw modelSaid(fields.length == 1 && fields[0] == m.key ? "there is already a " + m.name + " with that " + m.key : fields.join(" and ") + " is taken")
+
+  fn addRow(m, given, door, env, token) as mdad
+    modelWritable(m)
+    if given == none || typeof given != "object" || Array.isArray(given)
+      throw modelSaid(m.name + ".add takes a row")
+    for key name in given
+      let f = fieldOf(m, name)
+      if !f
+        throw modelSaid(m.name + " has no field " + name)
+      if door && (f.hide || f.fill == "me")
+        throw modelSaid(m.name + "." + name + " is not the page's to give")
+    let row = {}
+    for key name in m.fields
+      let f = m.fields[name]
+      let v = Object.hasOwn(given, name) ? given[name] : undefined
+      // Left out (or none where none cannot be): the default, if there is one.
+      if v == undefined || (v == none && !f.opt)
+        if f.fill == "uid"
+          v = crypto.randomUUID()
+        else if f.fill == "now"
+          v = NOW()
+        else if f.fill == "me"
+          v = env.me
+        else if f.def != undefined
+          v = structuredClone(f.def)
+      if door && f.fill == "me"
+        v = env.me
+      if v == none && !f.opt
+        throw modelSaid(f.fill == "me" ? "sign in first" : m.name + ".add needs " + name)
+      row[name] = v ?? none
+    for hook in modelHooks(m.name, "before add")
+      wait hook(row, {page: !!door})
+    // (A hook may have changed the row, so its values are looked at after it.)
+    for key name in m.fields
+      let f = m.fields[name]
+      if row[name] == none ? !f.opt : !fitsKind(f, row[name])
+        throw modelSaid(m.name + "." + name + " is to be " + kindWords(f))
+    runChecks(m, row)
+    if door
+      wait allowed(m, "add", "add", row, env)
+    wait pointsAtRows(m, row, none, door, env, "add")
+    wait noRepeat(m, row, none, door, env, "add")
+    // (Last, when nothing else can refuse the row: a file it names becomes its own.)
+    for key name in m.fields
+      if m.fields[name].file && row[name] != none
+        row[name] = wait modelAttach(m, name, row[name], none, door, env)
+    let names = Object.keys(m.fields)
+    wait modelRun("INSERT INTO " + quoted(m.name) + " (" + names.map(name => quoted(name)).join(", ") + ") VALUES (" + names.map(() => "?").join(", ") + ")", names.map(name => toColumn(m.fields[name], row[name])))
+    withUrls(m, row)
+    token.changes.push({model: m.name, before: none, after: row, page: door})
+    return row
+
+  // `put(row, changes)`: the row there is by its key (or by a set of fields that may not
+  // repeat, all given), changed by `changes` (unsaid: the row's other fields); none there,
+  // `row` is added. One turn: nothing comes between the look and the write. What happened
+  // is what it is to the rules, the hooks and the pages: an add, or a change.
+  fn putRow(m, given, changes, door, env, token) as mdpu
+    modelWritable(m)
+    if given == none || typeof given != "object" || Array.isArray(given)
+      throw modelSaid(m.name + ".put takes a row, and the changes to make if it is there already")
+    if changes != none && (typeof changes != "object" || Array.isArray(changes))
+      throw modelSaid(m.name + ".put takes the changes as a record")
+    // (A field the row is to be given by the engine counts as given: `= me`, a default.)
+    fn value(name)
+      let f = m.fields[name]
+      if (door && f.fill == "me") || (given[name] == none && f.fill == "me")
+        return env.me
+      return given[name] ?? (f.def != undefined && name != m.key ? f.def : none)
+    let by = given[m.key] != none ? [m.key] : m.unique.find(fields => fields.every(name => value(name) != none))
+    if !by
+      throw modelSaid(m.name + ".put names its row by " + [[m.key], ...m.unique].map(fields => fields.join(" and ")).join(", or by ") + ": give " + (m.unique.length ? "one of them" : "it"))
+    // The back end's own counters: every change adds to a number, and nothing is to see the
+    // row before it is changed (no `change` hook, no check). Where the row is there, one
+    // statement changes it and gives it back; where it is not, it is added as any row is.
+    fn adds(name)
+      let f = fieldOf(m, name)
+      let n = changes[name]
+      return !!f && isInc(n) && typeof n["$inc"] == "number" && Number.isFinite(n["$inc"]) && !f.ref && name != m.key && (f.kind == "n" || (f.kind == "i" && Number.isInteger(n["$inc"])))
+    let plain = !door && changes != none && Object.keys(changes).length > 0 && !m.checks.length
+    if plain && !modelHooks(m.name, "before change").length && !modelHooks(m.name, "after change").length && Object.keys(changes).every(adds)
+      let names = Object.keys(changes)
+      let always = Object.keys(m.fields).filter(name => m.fields[name].always)
+      let sets = [...names.map(name => quoted(name) + " = coalesce(" + quoted(name) + ", 0) + ?"), ...always.map(name => quoted(name) + " = ?")]
+      let params = [...names.map(name => changes[name]["$inc"]), ...always.map(() => NOW()), ...by.map(name => toColumn(m.fields[name], value(name)))]
+      let raws = wait modelRun("UPDATE " + quoted(m.name) + " SET " + sets.join(", ") + " WHERE " + by.map(name => quoted(name) + " IS ?").join(" AND ") + " RETURNING " + Object.keys(m.fields).map(name => quoted(name)).join(", "), params)
+      if !raws.length
+        return wait addRow(m, given, door, env, token)
+      let row = fromRow(m, raws[0], false)
+      let before = {...row}
+      for name in names
+        before[name] = row[name] - changes[name]["$inc"]
+      withUrls(m, row)
+      token.changes.push({model: m.name, before, after: row, page: door})
+      return row
+    let found = (wait rowsWhere(m, by.map(name => quoted(m.name) + "." + quoted(name) + " IS ?").join(" AND ") + " LIMIT 1", by.map(name => toColumn(m.fields[name], value(name)))))[0]
+    if !found
+      return wait addRow(m, given, door, env, token)
+    let change = changes
+    if change == none
+      change = {}
+      // (Unsaid, the change is what the row gives that is not so already.)
+      for key name in given
+        if !by.includes(name) && name != m.key && JSON.stringify(given[name] ?? none) != JSON.stringify(found[name] ?? none)
+          change[name] = given[name]
+    if door
+      // (A row there that the page may not read is refused as an add of it would be.)
+      let old = wait target(m, found[m.key], "change", door, env, changeNames(m, change))
+      if !old
+        throw modelSaid(modelRefusal(m, "change"))
+      found = old
+    return wait changeRow(m, found, change, door, env, token)
+
+  // The row a `set` or a `del` names by its key: none if there is no such row,
+  // or the page may not read it (to the page the two are the same).
+  // (`names`: for a change, the fields it gives.)
+  fn target(m, key, rule, door, env, names) as mdtg
+    if door && !m.rules.read
+      return none
+    let params = []
+    let tests = ""
+    if door
+      if !m.rules[rule]
+        throw modelSaid(modelRefusal(m, rule))
+      tests = ", " + ruleSql(m, m.rules.read, env, none, params) + " AS mote_r, "
+      tests += (rule == "change" ? changeSql(m, names, env, none, params) : ruleSql(m, m.rules[rule], env, none, params)) + " AS mote_c"
+    params.push(key)
+    let rows = wait modelRun("SELECT " + columns(m, false) + tests + " FROM " + quoted(m.name) + " WHERE " + quoted(m.name) + "." + quoted(m.key) + " IS ?", params)
+    if !rows.length || (door && !rows[0].mote_r)
+      return none
+    if door && !rows[0].mote_c
+      throw modelSaid(modelRefusal(m, rule))
+    return fromRow(m, rows[0], false)
+
+  fn changeRow(m, old, changes, door, env, token) as mdch
+    modelWritable(m)
+    if changes == none || typeof changes != "object" || Array.isArray(changes)
+      throw modelSaid(m.name + ".set takes the key and a record of changes")
+    let row = {...old}
+    let changed = new Set()
+    // (`inc(n)`: what each such field is added, written `n = n + ?` where a hook did not change it.)
+    let incs = {}
+    for key name in changes
+      let f = fieldOf(m, name)
+      if !f
+        throw modelSaid(m.name + " has no field " + name)
+      if name == m.key
+        throw modelSaid("the key of a row does not change")
+      if door && (f.hide || f.fill == "me")
+        throw modelSaid(m.name + "." + name + " is not the page's to give")
+      let v = changes[name] ?? none
+      if isInc(v)
+        if (f.kind != "n" && f.kind != "i") || f.ref
+          throw modelSaid(m.name + "." + name + " is not a number: inc(n) adds to a number field")
+        if typeof v["$inc"] != "number" || !Number.isFinite(v["$inc"])
+          throw modelSaid("inc takes a number")
+        incs[name] = v["$inc"]
+        v = (old[name] ?? 0) + v["$inc"]
+      if v == none ? !f.opt : !fitsKind(f, v)
+        throw modelSaid(m.name + "." + name + " is to be " + kindWords(f))
+      row[name] = v
+      changed.add(name)
+    let given = [...changed]
+    for key name in m.fields
+      if m.fields[name].always
+        row[name] = NOW()
+        changed.add(name)
+    // (A hook may change the row as it will be, so its values are looked at after it.)
+    let hooks = modelHooks(m.name, "before change")
+    for hook in hooks
+      wait hook({...old}, row, {page: !!door})
+    if hooks.length
+      if row[m.key] != old[m.key]
+        throw modelSaid("the key of a row does not change")
+      for key name in m.fields
+        let f = m.fields[name]
+        if row[name] == none ? !f.opt : !fitsKind(f, row[name])
+          throw modelSaid(m.name + "." + name + " is to be " + kindWords(f))
+        if JSON.stringify(row[name] ?? none) != JSON.stringify(old[name] ?? none)
+          changed.add(name)
+    runChecks(m, row)
+    // What a rule's `then` says of the row as it would be kept.
+    if door && m.rules.change.some(rule => rule[2])
+      let params = []
+      let test = changeSql(m, given, env, row, params)
+      params.push(old[m.key])
+      let rows = wait modelRun("SELECT " + test + " AS ok FROM " + quoted(m.name) + " WHERE " + quoted(m.name) + "." + quoted(m.key) + " IS ?", params)
+      if !rows.length || !rows[0].ok
+        throw modelSaid(modelRefusal(m, "change"))
+    let names = [...changed]
+    wait pointsAtRows(m, row, names, door, env, "change")
+    wait noRepeat(m, row, old, door, env, "change")
+    // A file the row is given becomes its own; the one it held before is let go.
+    for name in names
+      if m.fields[name].file
+        if row[name] != none
+          row[name] = wait modelAttach(m, name, row[name], old[name], door, env)
+        if old[name] && old[name].id != (row[name] && row[name].id)
+          wait modelDrop(old[name])
+    if names.length
+      let added = name => incs[name] != undefined && row[name] == (old[name] ?? 0) + incs[name]
+      let sets = names.map(name => added(name) ? quoted(name) + " = coalesce(" + quoted(name) + ", 0) + ?" : quoted(name) + " = ?")
+      let values = names.map(name => added(name) ? incs[name] : toColumn(m.fields[name], row[name]))
+      wait modelRun("UPDATE " + quoted(m.name) + " SET " + sets.join(", ") + " WHERE " + quoted(m.key) + " IS ?", [...values, old[m.key]])
+      withUrls(m, row)
+      token.changes.push({model: m.name, before: old, after: row, page: door})
+    return row
+
+  // Takes a row out, and does what each model that points at it says: its rows
+  // go too (`cascade`), let go (`clear`), or stand in the way (`restrict`).
+  // (`page`: whether the page asked for the removal this one is part of: a row a
+  // `cascade` takes is told to its hooks as its first row was.)
+  fn removeRow(m, row, door, token, page) as mdrm
+    let mark = m.name + " " + row[m.key]
+    if token.going.has(mark)
+      return
+    modelWritable(m)
+    token.going.add(mark)
+    for hook in modelHooks(m.name, "before remove")
+      wait hook({...row}, {page: !!page})
+    for [otherName, field, gone] in modelPointers[m.name]
+      let other = modelTable[otherName]
+      let theirs = wait rowsWhere(other, quoted(otherName) + "." + quoted(field) + " IS ?", [row[m.key]])
+      if !theirs.length
+        continue
+      if gone == "cascade"
+        for one in theirs
+          wait removeRow(other, one, false, token, page)
+      else if gone == "clear"
+        modelWritable(other)
+        for one in theirs
+          wait modelRun("UPDATE " + quoted(otherName) + " SET " + quoted(field) + " = NULL WHERE " + quoted(other.key) + " IS ?", [one[other.key]])
+          token.changes.push({model: otherName, before: one, after: {...one, [field]: none}})
+      else
+        throw modelSaid(door ? modelRefusal(m, "remove") : "this " + m.name + " cannot go while " + otherName + "." + field + " points at it (" + theirs.length + " do)")
+    wait modelRun("DELETE FROM " + quoted(m.name) + " WHERE " + quoted(m.key) + " IS ?", [row[m.key]])
+    for key name in m.fields
+      if m.fields[name].file && row[name]
+        wait modelDrop(row[name])
+    token.changes.push({model: m.name, before: row, after: none, page})
+
+  // The rows a filter finds that this person may read and also `rule` (change or remove) lets them touch.
+  // (`tail`: an order and a limit, for `take`.)
+  fn rowsFor(m, filter, rule, door, env, names, tail) as mdrf
+    let params = []
+    let where = filterSql(m, filter, door, params, false, env)
+    if door
+      if !m.rules[rule]
+        throw modelSaid(modelRefusal(m, rule))
+      where += " AND " + readSql(m, env, params) + " AND "
+      where += rule == "change" ? changeSql(m, names, env, none, params) : ruleSql(m, m.rules[rule], env, none, params)
+    return wait rowsWhere(m, where + (tail ?? ""), params)
+
+  // The fields a change gives, for the rules (what is not a record is refused further on).
+  fn changeNames(m, changes) as mdcn = changes != none && typeof changes == "object" && !Array.isArray(changes) ? Object.keys(changes) : []
+
+  // (`aside`: a read that stands in no turn, which the back end runs on its
+  // reading connection: `select`, `counted` and `follow` hand it to `modelRun`.)
+  fn act(m, op, args, door, token, aside) as mdac
+    // (A write is refused to whoever is only looking, acting as someone: the back end's `auth.as`.)
+    if op == "add" || op == "addAll" || op == "set" || op == "setAll" || op == "take" || op == "del" || op == "put"
+      modelLooking(m.name + "." + op)
+    let env = {me: modelMe(), email: modelEmail(), aside}
+    if op == "get"
+      let rows = wait select(m, {[m.key]: args[0]}, {limit: 1}, door, env)
+      return args[0] == none ? none : rows[0] ?? none
+    if op == "one"
+      let rows = wait select(m, args[0], {limit: 1}, door, env)
+      return rows[0] ?? none
+    if op == "find"
+      return wait select(m, args[0], args[1], door, env)
+    // (With `{by}`, or of a field: rows taken together. Unsaid, `count` and `sum` are one number.)
+    if (op == "count" && args[1] != none) || op == "sum" || op == "min" || op == "max"
+      let groups = wait grouped(m, op, args, door, env)
+      if op == "count" || Array.isArray(args[1]) || (args[2] ?? {}).by != none
+        return groups
+      return groups[0]?.[args[1]] ?? (op == "sum" ? 0 : none)
+    if op == "count" || op == "has"
+      return wait counted(m, args[0], door, env, op == "has")
+    if op == "search"
+      return wait searched(m, args[0], args[1], args[2], door, env)
+    if op == "searchCount"
+      return wait searchCounted(m, args[0], args[1], door, env)
+    if op == "add"
+      return shownRow(m, wait addRow(m, args[0], door, env, token), door, env)
+    if op == "addAll"
+      if !Array.isArray(args[0])
+        throw modelSaid(m.name + ".addAll takes a list of rows")
+      let out = []
+      for given in args[0]
+        out.push(shownRow(m, wait addRow(m, given, door, env, token), door, env))
+      return out
+    if op == "put"
+      return shownRow(m, wait putRow(m, args[0], args[1], door, env, token), door, env)
+    if op == "set"
+      let old = wait target(m, args[0], "change", door, env, changeNames(m, args[1]))
+      if !old
+        throw modelSaid("there is no such " + m.name)
+      return shownRow(m, wait changeRow(m, old, args[1], door, env, token), door, env)
+    if op == "setAll"
+      let rows = wait rowsFor(m, args[0], "change", door, env, changeNames(m, args[1]))
+      for old in rows
+        wait changeRow(m, old, args[1], door, env, token)
+      return rows.length
+    // `take`: the first row a filter finds (in the order asked for, else as added) is
+    // changed, and given as it now is; none if there is no such row. One turn, like
+    // any write: of two callers, the second finds what the first left.
+    if op == "take"
+      let o = args[2] ?? {}
+      if typeof o != "object" || Array.isArray(o) || Object.keys(o).some(name => name != "order")
+        throw modelSaid("the options of take are a record: it has order")
+      let [by, down, field] = orderOf(m, o.order, door)
+      let way = down ? " DESC" : " ASC"
+      let tail = " ORDER BY " + by + way + (field ? ", " + quoted(m.name) + ".rowid" + way : "") + " LIMIT 1"
+      let rows = wait rowsFor(m, args[0], "change", door, env, changeNames(m, args[1]), tail)
+      return rows.length ? shownRow(m, wait changeRow(m, rows[0], args[1], door, env, token), door, env) : none
+    if op == "del"
+      let what = args[0]
+      let rows = []
+      if what != none && typeof what == "object" && !Array.isArray(what)
+        rows = wait rowsFor(m, what, "remove", door, env)
+      else
+        let row = wait target(m, what, "remove", door, env)
+        if row
+          rows = [row]
+      for row in rows
+        wait removeRow(m, row, door, token, door)
+      return rows.length
+    throw Error("a model has no " + op)
+
+  // Takes the turn: waits for whatever holds it, and (for writes) begins a
+  // transaction. What comes back is the turn's token: what was changed in it is
+  // gathered there, and told (kept values, hooks) once it has been kept.
+  fn modelTake(writes) as mdtk
+    let release = undefined
+    let before = modelTail
+    modelTail = new Promise(ok => release = ok)
+    wait before
+    let token = {release, writes, changes: [], going: new Set(), depth: 0}
+    try
+      if writes
+        wait modelBegin()
+    catch e
+      release()
+      throw e
+    modelEnter(token)
+    return token
+
+  fn modelGive(token, kept) as mdgv
+    // (What the turn changed is told to the other back ends at this database,
+    // if there are any, while it is still the turn: kept with it, or not at all.)
+    let failed = none
+    if kept && token.writes && token.changes.length
+      try
+        wait modelNote(modelTable, token.changes)
+      catch e
+        kept = false
+        failed = e
+    modelLeave(token)
+    try
+      if token.writes
+        wait modelEnd(kept)
+    finally
+      token.release()
+    if failed
+      throw failed
+    // (What waited on the turn being kept, `token.after`: a worker told of a job queued in
+    // it. Where the turn changed rows, the pages are told of them first, and the `after`
+    // hooks run last: `modelDone` does the three in that order.)
+    if kept && token.changes.length
+      wait modelDone(modelTable, token.changes, token.after)
+    else if kept && token.after
+      for run in token.after
+        run()
+
+  // `atomic`: its block begins with `MDB()` and ends with `MDE(token, whether it got to its end)`.
+  // A block inside another (or in a fn called from one) is part of the outer one.
+  fn modelBeginAtomic(tx) as MDB
+    wait modelOpened()
+    let held = modelHolding(tx)
+    if held
+      held.depth += 1
+      return held
+    return wait modelTake(true)
+
+  fn modelEndAtomic(token, kept) as MDE
+    if token.depth > 0
+      token.depth -= 1
+      return
+    wait modelGive(token, kept)
+
+  // An operation: `door` says the page is asking (the rules apply, and what is
+  // hidden stays so); `tx` is the `atomic` block this stands in, if any.
+  fn modelOp(name, op, args, door, tx) as MD
+    let m = modelOf(name)
+    let reads = op == "get" || op == "one" || op == "find" || op == "count" || op == "has" || op == "search" || op == "searchCount" || op == "sum" || op == "min" || op == "max"
+    // (Before the first wait: a resource that reads follows the rows it asked for.)
+    if reads
+      modelWatch(modelTable, name, op, args)
+    wait modelOpened()
+    let held = modelHolding(tx)
+    if held
+      return wait act(m, op, args, door, held)
+    // A read that stands in no turn waits for no write, where this side has a
+    // connection for reading (the back end): it is given `[the answer]`.
+    if reads
+      let apart = wait modelApart(() => act(m, op, args, door, none, 1))
+      if apart
+        return apart[0]
+    let token = wait modelTake(!reads)
+    let kept = false
+    try
+      // (A write the page asked for under an id that was answered before is not made again; one
+      // that is made is remembered in this turn: runtime/server/once.mote.)
+      let once = door && !reads ? wait modelAnswered(m, token) : none
+      if once?.answer
+        return once.answer[0]
+      let out = wait act(m, op, args, door, token)
+      if once
+        wait once.keep(out)
+      kept = true
+      return out
+    finally
+      wait modelGive(token, kept)

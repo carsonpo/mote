@@ -1,0 +1,835 @@
+// Slick: search. Full text over messages, and by name over files, people
+// and channels; the modifiers in: from: before: after: on: during: has: is:,
+// "quoted phrases" and -exclusions; tabs with counts, two orders, pages, the
+// searches made lately (`local model RecentSearch`), the words lit in each
+// result, and a press that opens the message where it was said.
+//
+// How it is kept. Messages are in an FTS5 table (`SearchIx`, with `SearchDoc`
+// naming each row's message) in the same database as the models, so one
+// statement can join it to Message and to who may read what. The hooks in
+// server.mote keep it current (`searchPut`, `searchDrop`); `server start`
+// makes it, and builds it again if it does not hold what Message holds.
+//
+// Who sees what. `searchFor` never gives, counts or quotes a message the
+// caller could not read with `Message.find`: the statement carries the read
+// rule itself (`visibleSql`, the same test as models.mote's `read` on
+// Message), and every row it gives is then wanted for again through
+// `Message.as(me)`, so the model's own rule has the last word. Files, people
+// and channels are read through `.as(me)` and filtered here.
+//
+// The seams: `SearchField` is the top bar's field (shell.mote `TopBar`), it
+// writes `searchQ` and Enter goes to /<slug>/search; `SearchView` is that view.
+
+// ---- A query, as the page reads it out of what was typed and the back end takes it.
+shape Query
+  // Words on their own (each also finds what starts with it), "phrases", and -exclusions.
+  words: string[]
+  phrases: string[]
+  minus: string[]
+  // in:#channel (names) and in:@person (handles: the conversation with them).
+  inChannels: string[]
+  inPeople: string[]
+  // from:@person (handles, or "me").
+  from: string[]
+  // Times; 0 is unsaid. `after` is included, `before` is not.
+  after: number
+  before: number
+  // link | file | reaction | pin, and thread | saved | dm.
+  has: string[]
+  is: string[]
+
+// One thing the reader wrote, for the chips above the results.
+shape Chip
+  label: string
+  // The typed text it came from (taken out again by its ✕).
+  raw: string
+  kind: string
+
+shape Parsed
+  q: Query
+  chips: Chip[]
+  errors: string[]
+  // Nothing to look for.
+  empty: bool
+
+fn noQuery(): Query = {words: [], phrases: [], minus: [], inChannels: [], inPeople: [], from: [], after: 0, before: 0, has: [], is: []}
+
+// ---- Dates, in the reader's own time. A day is "2026-11-03", a month
+// "2026-11" or its name, a year "2026"; also today, yesterday, week, month, year.
+shape Span2
+  from: number
+  to: number
+
+fn monthNames(): string[] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+// The first moment of a day of the reader's calendar.
+fn ymdAt(y: number, m: number, d: number): number = time.of({year: y, month: m, day: d})
+fn monthSpan(y: number, m: number): Span2 = {from: ymdAt(y, m, 1), to: time.add(ymdAt(y, m, 1), {months: 1})}
+
+// What a date word covers, or none if it is not one.
+main fn spanOf(word: string, today: number): Span2?
+  let w = word.toLowerCase()
+  let t = time.parts(today)
+  let day = time.startOf(today, "day")
+  let next = time.add(day, {days: 1})
+  if w == "today" return {from: day, to: next}
+  if w == "yesterday" return {from: time.add(day, {days: -1}), to: day}
+  if w == "week" return {from: time.add(day, {days: -6}), to: next}
+  if w == "month" return monthSpan(t.year, t.month)
+  if w == "year" return {from: ymdAt(t.year, 1, 1), to: ymdAt(t.year + 1, 1, 1)}
+  let named = monthNames().findIndex(n => n == w || (w.length >= 3 && n.startsWith(w)))
+  // (The month of that name that has begun: this year's, or last year's.)
+  if named >= 0 return monthSpan(named + 1 > t.month ? t.year - 1 : t.year, named + 1)
+  let full = re.find(w, r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+  if full
+    let fm = Number(full.groups[1])
+    let fd = Number(full.groups[2])
+    let from = ymdAt(Number(full.groups[0]), fm, fd)
+    // (A day its month does not have would be read as one of the next.)
+    if fm < 1 || fm > 12 || fd < 1 || time.parts(from).day != fd return none
+    return {from, to: time.add(from, {days: 1})}
+  let ym = re.find(w, r"^(\d{4})-(\d{1,2})$")
+  if ym
+    let mm = Number(ym.groups[1])
+    if mm < 1 || mm > 12 return none
+    return monthSpan(Number(ym.groups[0]), mm)
+  let yr = re.find(w, r"^(\d{4})$")
+  if yr return {from: ymdAt(Number(yr.groups[0]), 1, 1), to: ymdAt(Number(yr.groups[0]) + 1, 1, 1)}
+  return none
+
+fn modifierNames(): string[] = ["in", "from", "before", "after", "on", "during", "has", "is"]
+fn hasWords(): string[] = ["link", "file", "reaction", "pin"]
+fn isWords(): string[] = ["thread", "saved", "dm"]
+fn singular(w: string): string = w.endsWith("s") ? w.slice(0, -1) : w
+
+// What was typed, read. Nothing here asks the back end: a name that is not
+// there is the back end's to say (it alone knows what the reader may see).
+main fn parseQuery(text: string, today: number): Parsed
+  let q = noQuery()
+  let chips: Chip[] = []
+  let errors: string[] = []
+  for tok in re.all(text, r"-?\x22[^\x22]*\x22?|\S+")
+    let raw = tok.text
+    let neg = raw.startsWith("-") && raw.length > 1
+    let body = neg ? raw.slice(1) : raw
+    if body.startsWith("\"")
+      let phrase = body.split("\"").join("").trim()
+      if phrase == "" continue
+      if neg
+        q.minus.push(phrase)
+        chips.push({label: `not "${phrase}"`, raw, kind: "minus"})
+      else
+        q.phrases.push(phrase)
+        chips.push({label: `"${phrase}"`, raw, kind: "phrase"})
+      continue
+    let mod = re.find(body, r"^([A-Za-z]+):(.*)$")
+    if mod && !neg && modifierNames().includes(mod.groups[0].toLowerCase())
+      let name = mod.groups[0].toLowerCase()
+      let value = mod.groups[1]
+      if value == ""
+        errors.push(name == "in" ? "in: needs a channel or a person, as in in:#general or in:@maren" : (name == "from" ? "from: needs a person, as in from:@maren or from:me" : (name == "has" ? "has: takes link, file, reaction or pin" : (name == "is" ? "is: takes thread, saved or dm" : `${name}: needs a date, as in ${name}:2026-03-14, ${name}:yesterday or ${name}:march`))))
+        continue
+      if name == "in"
+        if value.startsWith("@")
+          q.inPeople.push(value.slice(1).toLowerCase())
+        else
+          q.inChannels.push((value.startsWith("#") ? value.slice(1) : value).toLowerCase())
+        chips.push({label: `in ${value.startsWith("@") || value.startsWith("#") ? value : `#${value}`}`, raw, kind: "in"})
+      else if name == "from"
+        let h = (value.startsWith("@") ? value.slice(1) : value).toLowerCase()
+        q.from.push(h)
+        chips.push({label: h == "me" ? "from you" : `from @${h}`, raw, kind: "from"})
+      else if name == "has"
+        let v = singular(value.toLowerCase())
+        if hasWords().includes(v)
+          if !q.has.includes(v) q.has.push(v)
+          chips.push({label: `has a ${v}`, raw, kind: "has"})
+        else
+          errors.push(`has:${value} is not something to look for. has: takes link, file, reaction or pin.`)
+      else if name == "is"
+        let v = singular(value.toLowerCase())
+        if isWords().includes(v)
+          if !q.is.includes(v) q.is.push(v)
+          chips.push({label: v == "thread" ? "in a thread" : (v == "saved" ? "saved by you" : "in a direct message"), raw, kind: "is"})
+        else
+          errors.push(`is:${value} is not something to look for. is: takes thread, saved or dm.`)
+      else
+        let span = spanOf(value, today)
+        if span == none
+          errors.push(`${name}:${value} is not a date. Try ${name}:2026-03-14, ${name}:yesterday or ${name}:march.`)
+        else
+          if name == "before"
+            q.before = q.before == 0 ? span.from : Math.min(q.before, span.from)
+          else if name == "after"
+            q.after = Math.max(q.after, span.to)
+          else
+            q.after = Math.max(q.after, span.from)
+            q.before = q.before == 0 ? span.to : Math.min(q.before, span.to)
+          chips.push({label: `${name} ${value.toLowerCase()}`, raw, kind: "date"})
+      continue
+    if neg
+      q.minus.push(body)
+      chips.push({label: `not ${body}`, raw, kind: "minus"})
+    else
+      q.words.push(raw)
+  if q.after > 0 && q.before > 0 && q.after >= q.before errors.push("Those dates leave no days between them.")
+  let empty = q.words.length == 0 && q.phrases.length == 0 && q.inChannels.length == 0 && q.inPeople.length == 0 && q.from.length == 0 && q.after == 0 && q.before == 0 && q.has.length == 0 && q.is.length == 0
+  if empty && q.minus.length > 0 errors.push("Say what to look for as well as what to leave out.")
+  return {q, chips, errors, empty}
+
+// ---- The back end: the index. Two tables beside the models' own, made by
+// hand: nothing in Mote gives a model a full-text index, and the `search`
+// battery builds its whole index again for every document added. So
+// these are SQLite's own (FTS5), kept by searchPut and searchDrop.
+fn searchSetup(): number
+  let d = sql.open("app")?
+  sql.run(d, "create table if not exists SearchDoc(n integer primary key, ref text unique)")?
+  sql.run(d, "create virtual table if not exists SearchIx using fts5(body, tokenize = 'unicode61 remove_diacritics 2')")?
+  return 1
+
+// A message is put in the index, or what it holds of it is replaced; one
+// that is deleted, or a system line, is taken out.
+fn searchPut(m: Message): number
+  if m.deleted || m.kind == "system" return searchDrop(m.id)?
+  let d = sql.open("app")?
+  let had: {n: number}[] = sql.run(d, "select n from SearchDoc where ref = ?", [m.id])?
+  if had.length > 0
+    sql.run(d, "update SearchIx set body = ? where rowid = ?", [m.text, had[0].n])?
+  else
+    sql.batch(d, [["insert into SearchDoc(ref) values (?)", [m.id]], ["insert into SearchIx(rowid, body) select n, ? from SearchDoc where ref = ?", [m.text, m.id]]])?
+  return 1
+
+fn searchDrop(id: string): number
+  let d = sql.open("app")?
+  sql.batch(d, [["delete from SearchIx where rowid in (select n from SearchDoc where ref = ?)", [id]], ["delete from SearchDoc where ref = ?", [id]]])?
+  return 1
+
+// The whole index again, from what Message holds.
+fn searchRebuild(): number
+  let d = sql.open("app")?
+  sql.batch(d, [["delete from SearchIx", []], ["delete from SearchDoc", []], ["insert into SearchDoc(ref) select id from Message where deleted = 0 and kind != 'system'", []], ["insert into SearchIx(rowid, body) select d.n, m.text from SearchDoc d join Message m on m.id = d.ref", []]])?
+  let n: {n: number}[] = sql.run(d, "select count(*) n from SearchDoc")?
+  return n[0].n
+
+// When the back end starts: the index is made, and built again if it is
+// missing or does not hold what Message holds (a back end that was stopped
+// between a write and its hook, a database brought from elsewhere).
+fn searchStart(): number
+  searchSetup()?
+  let d = sql.open("app")?
+  let have: {n: number}[] = sql.run(d, "select count(*) n from SearchDoc")?
+  let want: {n: number}[] = sql.run(d, "select count(*) n from Message where deleted = 0 and kind != 'system'")?
+  if have[0].n != want[0].n
+    log(`search: the index holds ${have[0].n} of ${want[0].n} messages; building it again`)
+    return searchRebuild()?
+  return have[0].n
+
+// An admin builds it again by hand (Preferences, later; the test does).
+server fn reindex(ws: string): number requires signedIn
+  if !isAdmin(memberIn(ws, callerId()?)?) fail("only an admin may rebuild the search index")?
+  return searchRebuild()?
+
+// ---- The back end: who may read a message, as SQL. The same test as the
+// `read` rule of Message in models.mote, on the row named `a` (written out
+// a second time, since a rule cannot be asked for as SQL).
+// Takes two values: the caller's id, twice.
+fn visibleSql(a: string): string = `(exists(select 1 from ChannelMember vcm where vcm.channel = ${a}.channel and vcm.user = ? and vcm.active = 1) or (exists(select 1 from Channel vc where vc.id = ${a}.channel and vc.private = 0) and exists(select 1 from Member vmb where vmb.workspace = ${a}.workspace and vmb.user = ? and vmb.active = 1 and vmb.guest = 0)))`
+
+// ---- The back end: asking.
+shape Hit
+  id: string
+  channel: string
+  who: string
+  at: number
+  // The first message of its thread, if it is a reply ("" otherwise).
+  parent: string
+  replies: number
+  // A piece of the text around what matched; what matched stands between \u0001 and \u0002.
+  snippet: string
+
+shape FileHit
+  id: string
+  name: string
+  type: string
+  size: number
+  channel: string
+  message: string
+  who: string
+  at: number
+
+shape Found
+  // What is wrong with what was wanted ("" if nothing).
+  error: string
+  messages: number
+  files: number
+  people: number
+  channels: number
+  hits: Hit[]
+  fileHits: FileHit[]
+  personIds: string[]
+  channelIds: string[]
+
+fn noFound(): Found = {error: "", messages: 0, files: 0, people: 0, channels: 0, hits: [], fileHits: [], personIds: [], channelIds: []}
+fn foundError(why: string): Found = {error: why, messages: 0, files: 0, people: 0, channels: 0, hits: [], fileHits: [], personIds: [], channelIds: []}
+fn pageSize(): number = 20
+
+// A word as the index's tokens: letters and digits, lower case.
+fn tokensOf(w: string): string[] = re.split(re.replace(w.toLowerCase(), r"[^\p{L}\p{N}]+", " ", "u").trim(), r"\s+").filter(x => x != "")
+
+// What FTS5 is asked: every word (and what starts with it, from four
+// letters on) and every phrase. Nothing typed is ever part of the syntax:
+// each token is letters and digits inside quotes.
+fn matchOf(q: Query): string
+  let parts: string[] = []
+  for w in q.words
+    for t in tokensOf(w)
+      parts.push(t.length >= 4 ? `"${t}"*` : `"${t}"`)
+  for p in q.phrases
+    let ts = tokensOf(p)
+    if ts.length > 0 parts.push(`"${ts.join(" ")}"`)
+  return parts.join(" ")
+
+fn minusOf(q: Query): string = q.minus.map(w => tokensOf(w)).filter(ts => ts.length > 0).map(ts => `"${ts.join(" ")}"`).join(" OR ")
+
+fn marks(n: number): string = Array(n).fill("?").join(", ")
+
+server fn searchFor(ws: string, q: Query, tab: string, sort: string, page: number): Found requires signedIn
+  let uid = callerId()?
+  let asker = memberIn(ws, uid)?
+  // (Someone who is not in the workspace is told what an empty one would say.)
+  if asker == none return noFound()
+  // Names to ids, among what the caller may see. A channel they may not see
+  // is, to them, a channel that is not there.
+  let seen = Channel.as(me).find({workspace: ws})?
+  let folk = Profile.as(me).find({workspace: ws})?
+  let chanIds: string[] = []
+  let anyPlace = q.inChannels.length > 0 || q.inPeople.length > 0
+  for name in q.inChannels
+    let c = seen.find(x => x.kind == "channel" && x.name == name) ?? seen.find(x => x.id == name)
+    if c == none return foundError(`There is no channel called #${name} that you can see. Check the name, or leave in: out.`)
+    chanIds.push(c.id)
+  for h in q.inPeople
+    let p = folk.find(x => x.handle == h)
+    if p == none return foundError(`Nobody here goes by @${h}.`)
+    let pair = [uid, p.user].filter((x, i, a) => a.indexOf(x) == i).toSorted().join(",")
+    let dm = seen.find(x => x.kind == "dm" && x.people.split(",").toSorted().join(",") == pair)
+    // (No conversation with them yet: nothing can be in it.)
+    chanIds.push(dm?.id ?? "-")
+  let fromIds: string[] = []
+  for h in q.from
+    if h == "me"
+      fromIds.push(uid)
+    else
+      let p = folk.find(x => x.handle == h)
+      if p == none return foundError(`Nobody here goes by @${h}.`)
+      fromIds.push(p.user)
+  for h in q.has
+    if !hasWords().includes(h) return foundError("has: takes link, file, reaction or pin.")
+  for h in q.is
+    if !isWords().includes(h) return foundError("is: takes thread, saved or dm.")
+  let fts = matchOf(q)
+  let not = minusOf(q)
+  let worded = q.words.length > 0 || q.phrases.length > 0
+  if worded && fts == "" return foundError("Search for letters or numbers: there is nothing else in the index.")
+  let narrowed = anyPlace || fromIds.length > 0 || q.after > 0 || q.before > 0 || q.has.length > 0 || q.is.length > 0
+  if fts == "" && !narrowed return noFound()
+  let dmIds = seen.filter(x => x.kind != "channel").map(x => x.id)
+
+  // ---- Messages.
+  let where: string[] = []
+  let args: json[] = []
+  if fts != ""
+    where.push("SearchIx match ?")
+    args.push(fts)
+  where.push("m.workspace = ?")
+  args.push(ws)
+  where.push("m.deleted = 0 and m.kind != 'system'")
+  where.push(visibleSql("m"))
+  args.push(uid)
+  args.push(uid)
+  if not != ""
+    where.push("m.id not in (select xd.ref from SearchIx join SearchDoc xd on xd.n = SearchIx.rowid where SearchIx match ?)")
+    args.push(not)
+  if anyPlace
+    where.push(`m.channel in (${marks(chanIds.length)})`)
+    for id in chanIds
+      args.push(id)
+  if fromIds.length > 0
+    where.push(`m.who in (${marks(fromIds.length)})`)
+    for id in fromIds
+      args.push(id)
+  if q.after > 0
+    where.push("m.at >= ?")
+    args.push(q.after)
+  if q.before > 0
+    where.push("m.at < ?")
+    args.push(q.before)
+  if q.has.includes("link") where.push("(m.text like '%http://%' or m.text like '%https://%')")
+  if q.has.includes("file") where.push("(m.files != '[]' or exists(select 1 from Upload hu where hu.message = m.id))")
+  if q.has.includes("reaction") where.push("m.reacts != ''")
+  if q.has.includes("pin") where.push("exists(select 1 from Pin hp where hp.message = m.id)")
+  if q.is.includes("thread") where.push("(m.parent is not null or m.replies > 0)")
+  if q.is.includes("saved")
+    where.push("exists(select 1 from Saved hs where hs.message = m.id and hs.user = ?)")
+    args.push(uid)
+  if q.is.includes("dm") where.push("exists(select 1 from Channel hc where hc.id = m.channel and hc.kind != 'channel')")
+  let source = fts != "" ? "SearchIx join SearchDoc d on d.n = SearchIx.rowid join Message m on m.id = d.ref" : "Message m"
+  let d = sql.open("app")?
+  let total: {n: number}[] = sql.run(d, `select count(*) n from ${source} where ${where.join(" and ")}`, args)?
+  let hits: Hit[] = []
+  if tab == "messages" && total[0].n > 0
+    let piece = fts != "" ? "snippet(SearchIx, 0, char(1), char(2), '…', 26)" : "substr(m.text, 1, 220)"
+    let order = fts != "" && sort != "newest" ? "bm25(SearchIx), m.at desc" : "m.at desc"
+    let rows: Hit[] = sql.run(d, `select m.id id, m.channel channel, m.who who, m.at at, coalesce(m.parent, '') parent, m.replies replies, ${piece} snippet from ${source} where ${where.join(" and ")} order by ${order} limit ? offset ?`, [...args, pageSize(), Math.max(0, Math.floor(page) - 1) * pageSize()])?
+    // The model's own rule has the last word on every row.
+    let may = Message.as(me).find({id: rows.map(r => r.id)})?
+    hits = rows.filter(r => may.some(m => m.id == r.id && !m.deleted))
+
+  // ---- Files, people and channels: read as the caller, matched by name here.
+  let words = [...q.words.map(w => w.toLowerCase()), ...q.phrases.map(p => p.toLowerCase())]
+  let minus = q.minus.map(w => w.toLowerCase())
+  let files = Upload.as(me).find({workspace: ws, scope: "channel"}, {order: "at desc", limit: 2000})?
+  // (A file that is in no message yet waits above its sender's composer: it is not found. A row with no file is not one.)
+  let fileHits = files.filter(f => f.file != none && f.message != none && words.every(w => f.name.toLowerCase().includes(w)) && !minus.some(w => f.name.toLowerCase().includes(w)) && (!anyPlace || chanIds.includes(f.channel ?? "")) && (fromIds.length == 0 || fromIds.includes(f.who)) && (q.after == 0 || f.at >= q.after) && (q.before == 0 || f.at < q.before) && (!q.is.includes("dm") || dmIds.includes(f.channel ?? "")) && q.has.every(h => h == "file") && q.is.every(h => h == "dm"))
+  let personIds: string[] = []
+  let channelIds: string[] = []
+  if worded && !narrowed
+    let members = Member.as(me).find({workspace: ws, active: true})?
+    personIds = folk.filter(p => members.some(m => m.user == p.user) && words.every(w => `${p.name} ${p.handle} ${p.title} ${p.email}`.toLowerCase().includes(w.startsWith("@") ? w.slice(1) : w)) && !minus.some(w => `${p.name} ${p.handle} ${p.title}`.toLowerCase().includes(w))).map(p => p.user).slice(0, 60)
+    channelIds = seen.filter(c => c.kind == "channel" && words.every(w => `${c.name} ${c.topic} ${c.about}`.toLowerCase().includes(w.startsWith("#") ? w.slice(1) : w)) && !minus.some(w => `${c.name} ${c.topic} ${c.about}`.toLowerCase().includes(w))).map(c => c.id).slice(0, 60)
+  let from = Math.max(0, Math.floor(page) - 1) * pageSize()
+  return {error: "", messages: total[0].n, files: fileHits.length, people: personIds.length, channels: channelIds.length, hits, fileHits: tab == "files" ? fileHits.slice(from, from + pageSize()).map(f => ({id: f.id, name: f.name, type: f.type, size: f.size, channel: f.channel ?? "", message: f.message ?? "", who: f.who, at: f.at})) : [], personIds, channelIds}
+
+// ---- The page: what was wanted, and what came back.
+// `searchQ` (shell.mote) is what stands in the field; `searchRan` is what
+// was last wanted for (Enter, a recent search, a chip taken off).
+state searchRan = ""
+state searchTab = "messages"
+state searchSort = "relevance"
+state searchPage = 1
+// When it was wanted: "today" in a date is read by this, not by a clock that moves.
+state searchAt = 0
+state found: Found = noFound()
+// The key of what `found` answers ("" until something has).
+state foundFor = ""
+state searchEl: element? = none
+derive wanted = parseQuery(searchRan, searchAt)
+derive searchKey = `${wsId}\n${searchRan}\n${searchTab}\n${searchSort}\n${searchPage}`
+resource recentSearches: RecentSearch[] = RecentSearch.find({workspace: wsId}, {order: "at desc", limit: 8}) else []
+
+action search
+  let key = searchKey
+  if wsId == "" || wanted.empty || wanted.errors.length > 0
+    found = noFound()
+    foundFor = wanted.empty ? "" : key
+    return
+  let got = searchFor(wsId, wanted.q, searchTab, searchSort, searchPage)?
+  // (Asked again meanwhile: this answer is to an older question.)
+  if key != searchKey return
+  found = got
+  foundFor = key
+
+watch searchKey
+  search()
+
+// A search is made: kept among the recent ones, and shown.
+action ask(text: string)
+  let words = text.trim()
+  searchQ = words
+  searchAt = now()
+  searchPage = 1
+  searchRan = words
+  if area != "search" goArea("search")
+  if words == "" || parseQuery(words, searchAt).errors.length > 0 return
+  let had = RecentSearch.one({workspace: wsId, words}) else none
+  if had
+    RecentSearch.set(had.id, {words}) else had
+  else
+    RecentSearch.add({workspace: wsId, words}) else none
+
+action forget(id: string)
+  RecentSearch.del(id) else 0
+
+action forgetAll
+  RecentSearch.del({workspace: wsId}) else 0
+
+// One of the chips is taken off: the words it came from leave the search.
+action dropChip(raw: string)
+  ask(searchRan.split(raw).join(" ").split(" ").filter(x => x != "").join(" "))
+
+// A modifier is put at the end of what is typed, and the field takes the keyboard.
+action addWord(word: string)
+  searchQ = searchQ.trim() == "" ? word : `${searchQ.trim()} ${word}`
+  el.focus(searchEl)
+
+// ---- The field's suggestions: a modifier being typed is completed (its
+// name, then what it takes); otherwise channels and people by name, and
+// the searches made lately.
+shape Suggest
+  key: string
+  // put (the text becomes `put`) | channel | person | recent
+  kind: string
+  label: string
+  note: string
+  put: string
+  ref: string
+
+fn modifierNotes(): string[][] = [["in:", "a channel or a person: in:#general, in:@maren"], ["from:", "who wrote it: from:@maren, from:me"], ["has:", "link, file, reaction or pin"], ["is:", "thread, saved or dm"], ["before:", "a day: before:2026-03-14, before:yesterday"], ["after:", "a day: after:2026-03-14, after:yesterday"], ["on:", "one day: on:today, on:2026-03-14"], ["during:", "a month or a year: during:march, during:2026"]]
+
+fn suggestFor(text: string, recents: RecentSearch[]): Suggest[]
+  let out: Suggest[] = []
+  let last = text.endsWith(" ") ? "" : (text.split(" ").at(-1) ?? "")
+  let head = text.slice(0, text.length - last.length)
+  let mod = re.find(last, r"^([A-Za-z]+):(.*)$")
+  if mod && modifierNames().includes(mod.groups[0].toLowerCase())
+    let name = mod.groups[0].toLowerCase()
+    let v = mod.groups[1].toLowerCase()
+    let bare = v.startsWith("#") || v.startsWith("@") ? v.slice(1) : v
+    if name == "in" && !v.startsWith("@")
+      for c in channels.filter(c => c.kind == "channel" && c.name.includes(bare)).slice(0, 6)
+        out.push({key: `in-${c.id}`, kind: "put", label: `in:#${c.name}`, note: c.topic == "" ? c.about : c.topic, put: `${head}in:#${c.name} `, ref: ""})
+    if (name == "in" && !v.startsWith("#")) || name == "from"
+      if name == "from" && "me".startsWith(bare) out.push({key: "from-me", kind: "put", label: "from:me", note: "What you wrote", put: `${head}from:me `, ref: ""})
+      for p in people.filter(p => p.active && p.id != meId && (p.handle.startsWith(bare) || p.name.toLowerCase().split(" ").some(w => w.startsWith(bare)))).slice(0, 6)
+        out.push({key: `${name}-${p.id}`, kind: "put", label: `${name}:@${p.handle}`, note: name == "in" ? `Your conversation with ${p.name}` : p.name, put: `${head}${name}:@${p.handle} `, ref: p.id})
+    if name == "has"
+      for w in hasWords().filter(w => w.startsWith(v))
+        out.push({key: `has-${w}`, kind: "put", label: `has:${w}`, note: w == "link" ? "Messages with a link in them" : (w == "file" ? "Messages with a file" : (w == "reaction" ? "Messages someone reacted to" : "Messages pinned to their conversation")), put: `${head}has:${w} `, ref: ""})
+    if name == "is"
+      for w in isWords().filter(w => w.startsWith(v))
+        out.push({key: `is-${w}`, kind: "put", label: `is:${w}`, note: w == "thread" ? "In a thread, or the start of one" : (w == "saved" ? "Saved by you for later" : "In a direct message"), put: `${head}is:${w} `, ref: ""})
+    if ["before", "after", "on", "during"].includes(name)
+      for w in (name == "during" ? ["today", "week", "month", "year", ...monthNames()] : ["today", "yesterday", "week", "month"]).filter(w => w.startsWith(v)).slice(0, 6)
+        out.push({key: `${name}-${w}`, kind: "put", label: `${name}:${w}`, note: w == "week" ? "The last seven days" : (w == "month" ? "This month" : (w == "year" ? "This year" : "")), put: `${head}${name}:${w} `, ref: ""})
+    return out
+  if last != ""
+    for m in modifierNotes().filter(m => m[0].startsWith(last.toLowerCase()))
+      out.push({key: `mod-${m[0]}`, kind: "put", label: m[0], note: m[1], put: `${head}${m[0]}`, ref: ""})
+  let all = text.trim().toLowerCase()
+  if all != "" && !all.includes(":")
+    let name = all.startsWith("#") || all.startsWith("@") ? all.slice(1) : all
+    if !all.startsWith("@")
+      for c in channels.filter(c => c.kind == "channel" && !c.archived && c.name.includes(name)).slice(0, 4)
+        out.push({key: `c-${c.id}`, kind: "channel", label: c.name, note: c.topic == "" ? c.about : c.topic, put: "", ref: c.id})
+    if !all.startsWith("#")
+      for p in people.filter(p => p.active && !p.bot && (p.handle.includes(name) || p.name.toLowerCase().includes(name))).slice(0, 4)
+        out.push({key: `p-${p.id}`, kind: "person", label: p.name, note: `@${p.handle}${p.title == "" ? "" : ` · ${p.title}`}`, put: "", ref: p.id})
+  for r in recents.filter(r => r.words.toLowerCase() != all && r.words.toLowerCase().includes(all)).slice(0, all == "" ? 6 : 3)
+    out.push({key: `r-${r.id}`, kind: "recent", label: r.words, note: "", put: r.words, ref: r.id})
+  return out
+
+// The field itself: in the top bar on a desk (`where="top"`), and at the
+// head of the search view on a phone (`where="view"`), never both at once.
+component SearchField(where: string)
+  state open = false
+  state sel = -1
+  // (The text as it was when Escape closed the list: it stays closed for it.)
+  state shut = "\n"
+  // The keyboard left the field, and when: the list closes a moment later,
+  // unless a press on one of its lines brought the keyboard back.
+  state left = false
+  state leftAt = 0
+  derive offers = open && searchQ != shut ? suggestFor(searchQ, recentSearches) : []
+  action take(s: Suggest)
+    sel = -1
+    if s.kind == "channel"
+      open = false
+      openChannel(s.ref)
+    else if s.kind == "person"
+      open = false
+      showProfile(s.ref)
+    else if s.kind == "recent"
+      open = false
+      ask(s.put)
+    else
+      searchQ = s.put
+      el.focus(searchEl)
+  // (Escape is the field's own only while its list shows: with nothing of its
+  // own to close, the frame hears it, as from any other field.)
+  action keyed(k: string)
+    if k == "Escape"
+      shut = searchQ
+      sel = -1
+      return
+    if offers.length > 0
+      if k == "ArrowDown" sel = sel + 1 >= offers.length ? -1 : sel + 1
+      if k == "ArrowUp" sel = sel < 0 ? offers.length - 1 : sel - 1
+      if k == "Tab" take(offers[Math.max(0, sel)])
+    if k == "Enter"
+      if sel >= 0 && sel < offers.length
+        take(offers[sel])
+      else
+        open = false
+        ask(searchQ)
+  if (where == "top") != screen.phone
+    view position=relative width=(where == "top" ? "46%" : "100%") max-width=(where == "top" ? "640px" : "none") min-width=200 class="search-field" data-where=where
+      row align-items=center gap=8 height=(where == "top" ? 30 : 40) padding="0 10px" border-radius=9 border=(where == "top" ? "1px solid transparent" : "1px solid var(--line)") background=(where == "top" ? "var(--side-hover)" : "var(--card)") color=(where == "top" ? "var(--side-dim)" : "var(--dim)") position=relative z-index=(open ? 31 : "auto")
+        icon "search" size=14
+        input ref=searchEl value=searchQ placeholder=`Search ${space?.name ?? "Slick"}` aria-label="Search" role=combobox aria-expanded=(offers.length > 0 ? "true" : "false") aria-controls="search-offers" autocomplete=off input={sel = -1; shut = "\n"; open = true} focus={open = true; left = false} blur={left = true; leftAt = now()} key=keyed keys=(offers.length > 0 ? "enter arrowdown arrowup escape tab" : (open && searchQ.trim() != "" && searchQ != shut ? "enter escape" : "enter")) flex=1 min-width=0 height=28 border=none outline=none background=transparent color=(where == "top" ? "var(--side-fg)" : "var(--fg)") font-size=(where == "top" ? 13 : 15) id="search"
+        if searchQ != ""
+          button type=button aria-label="Clear the search" press={searchQ = ""; sel = -1; el.focus(searchEl)} display=flex align-items=center justify-content=center width=22 height=22 border=none border-radius=6 background=transparent color=inherit cursor=pointer id="search-clear"
+            hover background=#8080802e
+            icon "x" size=13
+      if open
+        every 120
+          if left && now() - leftAt > 160
+            open = false
+            sel = -1
+      if offers.length > 0 || (open && searchQ.trim() != "" && searchQ != shut)
+        column position=absolute top="calc(100% + 6px)" left=0 right=0 min-width=280 max-height=420 overflow-y=auto padding=4 border-radius=12 border="1px solid" border-color=line background=bg box-shadow="0 12px 34px #00000033" z-index=32 color=fg role=listbox id="search-offers"
+          if searchQ.trim() != ""
+            button type=button role=option aria-selected=(sel < 0 ? "true" : "false") press={open = false; ask(searchQ)} display=flex align-items=center gap=10 padding="7px 8px" border=none border-radius=8 cursor=pointer text-align=left color=fg background=(sel < 0 ? "color-mix(in srgb, var(--accent) 18%, transparent)" : "transparent") class="suggest" data-kind="search"
+              icon "search" size=15 color=dim
+              row flex=1 min-width=0 justify-content=flex-start
+                text `Search for “${searchQ.trim()}”` font-size=14 font-weight=600 min-width=0 overflow=hidden text-overflow=ellipsis white-space=nowrap
+              Kbd "↵"
+          for s, n in offers key=s.key
+            button type=button role=option aria-selected=(n == sel ? "true" : "false") press=take(s) display=flex align-items=center gap=10 padding="6px 8px" border=none border-radius=8 cursor=pointer text-align=left color=fg background=(n == sel ? "color-mix(in srgb, var(--accent) 18%, transparent)" : "transparent") class="suggest" data-kind=s.kind data-label=s.label
+              hover background="color-mix(in srgb, var(--accent) 10%, transparent)"
+              if s.kind == "person" || (s.kind == "put" && s.ref != "")
+                Face p=who(s.ref) size=20
+              else if s.kind == "channel"
+                icon "hash" size=15 color=dim
+              else if s.kind == "recent"
+                icon "history" size=15 color=dim
+              else
+                icon "filter" size=15 color=dim
+              text s.label font-size=14 font-weight=600 white-space=nowrap text-align=left font-family=(s.kind == "put" ? "ui-monospace, SFMono-Regular, Menlo, monospace" : "inherit")
+              row flex=1 min-width=0 justify-content=flex-start
+                text s.note font-size=12 color=dim min-width=0 overflow=hidden text-overflow=ellipsis white-space=nowrap
+              if s.kind == "channel" || s.kind == "person"
+                text "Open" font-size=11 color=dim
+          row gap=12 padding="6px 8px 2px" font-size=11 color=dim flex-wrap=wrap
+            text "↑↓ to choose"
+            text "Tab to complete"
+            text "Enter to search"
+            text "Esc to close"
+
+// ---- Results.
+shape Lit
+  text: string
+  on: bool
+
+// A snippet as the index gives it: what matched stands between two marks.
+main fn litOf(snippet: string): Lit[]
+  let out: Lit[] = []
+  // (\x60 is a backtick: one written in a raw string ends the parse.)
+  let clean = re.replace(re.replace(snippet, r"\*\*|~~|\x60", ""), r"\s+", " ")
+  let first = true
+  for part in clean.split(String.fromCharCode(1))
+    if first
+      if part != "" out.push({text: part, on: false})
+      first = false
+    else
+      let two = part.split(String.fromCharCode(2))
+      if two[0] != "" out.push({text: two[0], on: true})
+      if two.length > 1 && two[1] != "" out.push({text: two.slice(1).join(""), on: false})
+  return out
+
+// A name with the words that were wanted for lit in it.
+main fn litWords(text: string, words: string[]): Lit[]
+  let ws = words.map(w => re.escape(w.startsWith("#") || w.startsWith("@") ? w.slice(1) : w)).filter(w => w != "")
+  if ws.length == 0 return [{text, on: false}]
+  let out: Lit[] = []
+  let at = 0
+  for m in re.all(text, ws.join("|"), "i")
+    if m.at > at out.push({text: text.slice(at, m.at), on: false})
+    if m.text != "" out.push({text: m.text, on: true})
+    at = m.end
+  if at < text.length out.push({text: text.slice(at), on: false})
+  return out
+
+component LitText(parts: Lit[])
+  text
+    for p, i in parts key=i
+      if p.on
+        mark p.text background="color-mix(in srgb, #f2c744 55%, transparent)" color=inherit border-radius=3 padding="0 1px" font-weight=700 class="lit"
+      else
+        text p.text
+
+fn sizeOf(n: number): string = n < 1024 ? `${n} B` : (n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`)
+fn stampOf(at: number, today: number): string = dayOf(at) == dayOf(today) ? clockOf(at) : `${dayOf(at)}, ${clockOf(at)}`
+fn placeLabel(id: string): string
+  let c = channels.find(x => x.id == id)
+  if c == none return "a conversation"
+  return c.kind == "channel" ? `#${c.name}` : titleOf(c)
+
+// Where a message is: its thread if it is a reply; else the message itself
+// in its conversation.
+// (messages.mote's `jumpToMessage` opens the conversation at a message, at
+// /<slug>/c/<channel>/m/<message>, with what stands either side of it.)
+action openMessage(channel: string, message: string, thread: string)
+  let c = channels.find(x => x.id == channel)
+  if c == none
+    toast("That conversation is not here any more")
+    return
+  if thread == "" && message != ""
+    jumpToMessage(channel, message)
+    return
+  go(thread != "" ? `${hrefOf(c)}/t/${thread}` : hrefOf(c))
+
+component SearchTab(name: string, label: string, n: number)
+  button type=button role=tab aria-selected=(searchTab == name ? "true" : "false") press={searchPage = 1; searchTab = name} display=flex align-items=center gap=6 height=32 padding="0 12px" border=none border-radius=8 cursor=pointer font-size=13 font-weight=600 white-space=nowrap background=(searchTab == name ? "color-mix(in srgb, var(--accent) 14%, transparent)" : "transparent") color=(searchTab == name ? "accent" : "dim") class="search-tab" data-tab=name
+    hover background="color-mix(in srgb, var(--accent) 8%, transparent)"
+    focus outline="2px solid" outline-offset=-2
+    text label
+    text `${n}` min-width=18 padding="0 6px" height=18 border-radius=9 display=inline-flex align-items=center justify-content=center font-size=11 font-weight=700 background=(searchTab == name ? "accent" : "var(--card)") color=(searchTab == name ? "#ffffff" : "var(--dim)") class="search-n"
+
+component SearchView
+  let words = [...wanted.q.words, ...wanted.q.phrases]
+  let fresh = foundFor == searchKey
+  let total = searchTab == "messages" ? found.messages : (searchTab == "files" ? found.files : (searchTab == "people" ? found.people : found.channels))
+  let pages = Math.max(1, Math.ceil(total / pageSize()))
+  column flex=1 min-height=0 id="search-view"
+    row align-items=center gap=10 min-height=52 padding="0 20px" border-bottom="1px solid" border-color=line flex-shrink=0
+      phone padding="0 12px"
+      MobileBack
+      icon "search" size=18 color=dim
+      text (searchRan == "" ? "Search" : "Search results") font-weight=800 font-size=17 flex=1 id="search-title"
+      if searchRan != "" && searchTab == "messages"
+        row gap=2 padding=3 border-radius=10 background=card role=radiogroup aria-label="Order" flex-shrink=0 id="search-sort" data-value=searchSort
+          for o in [["relevance", "Most relevant"], ["newest", "Newest"]] key=o[0]
+            button o[1] type=button role=radio aria-checked=(searchSort == o[0] ? "true" : "false") press={searchPage = 1; searchSort = o[0]} height=26 padding="0 10px" border=none border-radius=7 cursor=pointer font-size=12 font-weight=600 white-space=nowrap background=(searchSort == o[0] ? "var(--bg)" : "transparent") color=(searchSort == o[0] ? "fg" : "dim") box-shadow=(searchSort == o[0] ? "0 1px 2px #0000001a" : "none") class="sort" data-value=o[0]
+              focus outline="2px solid" outline-offset=-2
+    if screen.phone
+      row padding="10px 12px 0" flex-shrink=0
+        SearchField where="view"
+    if searchRan == ""
+      // Nothing wanted yet: what was wanted lately, and how to narrow a search.
+      column flex=1 min-height=0 overflow-y=auto padding=20 gap=22 id="search-start"
+        phone padding=14
+        if recentSearches.length > 0
+          column gap=6
+            row align-items=center gap=8
+              text "Recent searches" font-weight=700 font-size=14 flex=1
+              Button "Clear" variant="ghost" size="sm" press=forgetAll id="recent-clear"
+            for r in recentSearches key=r.id
+              row align-items=center gap=4 class="recent" data-words=r.words
+                button type=button press=ask(r.words) display=flex align-items=center gap=10 flex=1 min-width=0 padding="8px 10px" border=none border-radius=10 background=transparent color=fg cursor=pointer text-align=left font-size=14 class="recent-go"
+                  hover background=card
+                  icon "history" size=15 color=dim
+                  text r.words flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap
+                  text ago(r.at, tick) font-size=12 color=dim
+                button type=button aria-label=`Forget “${r.words}”` press=forget(r.id) display=flex border=none background=transparent color=dim cursor=pointer padding=6 border-radius=8 class="recent-drop"
+                  hover background=card
+                  icon "x" size=14
+        column gap=10
+          text "Narrow it down" font-weight=700 font-size=14
+          text "Type words to find them in messages, and in the names of files, people and channels. Put a phrase in \"quotes\", leave a word out with a minus (-draft), and add any of these:" font-size=14 color=dim max-width=640
+          grid grid-template-columns="repeat(auto-fill, minmax(260px, 1fr))" gap=8
+            for m in modifierNotes() key=m[0]
+              button type=button press=addWord(m[0]) display=flex flex-direction=column align-items=flex-start gap=2 padding="10px 12px" border="1px solid" border-color=line border-radius=12 background=transparent color=fg cursor=pointer text-align=left class="modifier" data-mod=m[0]
+                hover background=card
+                text m[0] font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight=700 font-size=13 color=accent
+                text m[1] font-size=12 color=dim
+    else
+      column flex-shrink=0 gap=8 padding="10px 20px 0"
+        phone padding="10px 12px 0"
+        if wanted.chips.length > 0
+          row gap=6 flex-wrap=wrap align-items=center id="search-chips"
+            for c in wanted.chips key=c.raw
+              row align-items=center gap=4 height=26 padding="0 4px 0 10px" border-radius=13 border="1px solid" border-color=line background=card font-size=12 font-weight=600 class="chip" data-kind=c.kind
+                text c.label
+                button type=button aria-label=`Take “${c.label}” off the search` press=dropChip(c.raw) display=flex align-items=center justify-content=center width=18 height=18 border=none border-radius=50% background=transparent color=dim cursor=pointer class="chip-drop"
+                  hover background=line
+                  icon "x" size=11
+        if wanted.errors.length > 0
+          Alert title="That search needs a second look" variant="destructive" id="search-errors"
+            column gap=2
+              for e in wanted.errors key=e
+                text e font-size=13
+        else if found.error != "" && fresh
+          Alert title="Nothing to search there" id="search-told"
+            text found.error font-size=13
+        else if failed(search)
+          Alert title="The search did not come back" variant="destructive" id="search-failed"
+            row gap=10 align-items=center
+              text (failure(search) ?? "") font-size=13 flex=1
+              Button "Try again" size="sm" variant="outline" press=search
+        if wanted.errors.length == 0
+          row gap=4 align-items=center overflow-x=auto role=tablist border-bottom="1px solid" border-color=line padding-bottom=8 id="search-tabs"
+            SearchTab name="messages" label="Messages" n=found.messages
+            SearchTab name="files" label="Files" n=found.files
+            SearchTab name="people" label="People" n=found.people
+            SearchTab name="channels" label="Channels" n=found.channels
+      column flex=1 min-height=0 overflow-y=auto padding="8px 12px 20px" gap=2 id="search-results" data-for=(fresh ? searchRan : "") data-tab=searchTab aria-busy=(pending(search) ? "true" : "false")
+        phone padding="8px 4px 16px"
+        if !fresh && wanted.errors.length == 0 && !failed(search)
+          column gap=14 padding="12px 8px" id="search-loading"
+            for n in [1, 2, 3, 4]
+              row gap=10
+                Skeleton width="36px" height="36px"
+                column gap=6 flex=1
+                  Skeleton width="180px" height="12px"
+                  Skeleton width=(n % 2 == 0 ? "75%" : "50%") height="12px"
+        else if wanted.errors.length == 0 && total == 0 && found.error == ""
+          Empty id="search-empty"
+            EmptyHeader
+              EmptyMedia variant="icon"
+                icon "search-x" size=22
+              EmptyTitle `No ${searchTab} for that`
+              EmptyDescription (found.messages + found.files + found.people + found.channels > 0 ? `There is something under ${[found.messages > 0 ? "Messages" : "", found.files > 0 ? "Files" : "", found.people > 0 ? "People" : "", found.channels > 0 ? "Channels" : ""].filter(x => x != "").join(", ")}.` : "Try fewer words, another spelling, or take a filter off. Search looks through every conversation you can read, and nothing else.")
+        else if searchTab == "messages"
+          for h in found.hits key=h.id
+            button type=button press=openMessage(h.channel, h.id, h.parent) display=flex gap=10 align-items=flex-start padding="10px 8px" border=none border-radius=12 background=transparent color=fg cursor=pointer text-align=left width=100% class="hit" data-id=h.id data-channel=placeLabel(h.channel)
+              hover background=card
+              focus outline="2px solid" outline-offset=-2
+              Face p=who(h.who) size=36
+              column gap=2 flex=1 min-width=0
+                row gap=8 align-items=baseline flex-wrap=wrap
+                  text who(h.who).name font-weight=800 font-size=14 class="hit-who"
+                  text placeLabel(h.channel) font-size=12 font-weight=600 color=accent class="hit-where"
+                  if h.parent != ""
+                    text "in a thread" font-size=12 color=dim class="hit-thread"
+                  else if h.replies > 0
+                    text plural(h.replies, "reply", "replies") font-size=12 color=dim
+                  text stampOf(h.at, tick) font-size=12 color=dim
+                view font-size=14 line-height=1.45 overflow-wrap=anywhere class="hit-text"
+                  LitText parts=litOf(h.snippet)
+        else if searchTab == "files"
+          for f in found.fileHits key=f.id
+            button type=button press=openMessage(f.channel, f.message, "") display=flex gap=12 align-items=center padding="10px 8px" border=none border-radius=12 background=transparent color=fg cursor=pointer text-align=left width=100% class="hit-file" data-id=f.id
+              hover background=card
+              view width=36 height=36 border-radius=10 background=card color=dim display=flex align-items=center justify-content=center flex-shrink=0
+                if f.type.startsWith("image/")
+                  icon "image" size=18
+                else
+                  icon "file" size=18
+              column gap=2 flex=1 min-width=0
+                view font-weight=700 font-size=14 overflow-wrap=anywhere
+                  LitText parts=litWords(f.name, words)
+                text `${who(f.who).name} · ${placeLabel(f.channel)} · ${sizeOf(f.size)} · ${stampOf(f.at, tick)}` font-size=12 color=dim
+        else if searchTab == "people"
+          for id in found.personIds.slice((searchPage - 1) * pageSize(), searchPage * pageSize()) key=id
+            row gap=12 align-items=center padding="8px" border-radius=12 class="hit-person" data-id=id
+              hover background=card
+              Face p=who(id) size=36 dot=true
+              column gap=0 flex=1 min-width=0
+                view font-weight=700 font-size=14
+                  LitText parts=litWords(who(id).name, words)
+                text `@${who(id).handle}${who(id).title == "" ? "" : ` · ${who(id).title}`}` font-size=12 color=dim overflow=hidden text-overflow=ellipsis white-space=nowrap
+              Button "Profile" variant="outline" size="sm" press=showProfile(id) class="hit-profile"
+              if id != meId && !who(id).bot
+                Button "Message" size="sm" press=startDm([id]) class="hit-dm"
+        else
+          for id in found.channelIds.slice((searchPage - 1) * pageSize(), searchPage * pageSize()) key=id
+            let c = channels.find(x => x.id == id)
+            if c
+              button type=button press=openChannel(c.id) display=flex gap=12 align-items=center padding="10px 8px" border=none border-radius=12 background=transparent color=fg cursor=pointer text-align=left width=100% class="hit-channel" data-name=c.name
+                hover background=card
+                view width=36 height=36 border-radius=10 background=card color=dim display=flex align-items=center justify-content=center flex-shrink=0
+                  if c.private
+                    icon "lock" size=17
+                  else
+                    icon "hash" size=18
+                column gap=0 flex=1 min-width=0
+                  view font-weight=700 font-size=14
+                    LitText parts=litWords(c.name, words)
+                  view font-size=12 color=dim overflow=hidden text-overflow=ellipsis white-space=nowrap
+                    LitText parts=litWords(c.topic == "" ? c.about : c.topic, words)
+                if c.archived
+                  Badge "Archived" variant="outline"
+                else if !inChannel(c.id)
+                  Badge "Not joined" variant="outline"
+        if fresh && pages > 1
+          row justify-content=center padding="14px 0 4px" id="search-pages"
+            Pagination page=searchPage pages=pages

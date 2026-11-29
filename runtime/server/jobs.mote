@@ -1,0 +1,321 @@
+// `job fn`: work that is done later, at least once, and outlives a restart.
+//
+// Calling a `job fn` writes a row and comes back with the row's id. The rows
+// are a table of the runtime's own (`mote_jobs`) in the models' database, so:
+//
+// - a job queued inside `atomic` is queued only if the block is kept (the row
+//   is written in the block's turn);
+// - with several back ends at one database (MOTE_SQL), any back end of the
+//   same program may run it, and one does: a job is taken by one statement in
+//   a write turn, as `T.take` takes a row, and whoever took it holds it until a
+//   deadline. A worker that dies mid-job stops holding it when the deadline
+//   passes, and the job is taken again;
+// - a program of another name at the same database neither runs nor lists it.
+//
+// A run that fails (a `fail`, or a fault) is tried again after 1 s, 4 s, 16 s,
+// … (an hour at most, each wait lengthened by a random part), `retries` times;
+// then the row is kept as failed, with its last failure, and `server on
+// jobFailed` is told. So a job may run more than once: it is written to be
+// safe to.
+//
+// A state is one of: waiting, running, done, failed, cancelled.
+
+host process, require, crypto, TESTM
+
+part JOB needs MD MX MSH CTX LOG STOP BUS CID CLK VAL uses AUTH TEST
+  // {name: [fn, [type of each parameter], [their names], {retries, timeout, unique, me}]}, and the shapes those types name.
+  let jobTable as jbt = {}
+  let jobShapes as jbs = {}
+  // Whether the table is known to be there, and whether this process takes jobs.
+  let jobMade as jbm = false
+  let jobOn as jbo = false
+  // The jobs this process is running now, by id; whether it is looking for more.
+  let jobRunning as jbr = new Map()
+  let jobLooking as jbl = false
+  let jobAgain as jba = false
+  let jobTimer as jbi = none
+  // In a test: the table's making, which the test waits for before its lines (a test whose
+  // lines never wait would otherwise end, and its database close, before it is done).
+  let jobBegun as jbb = none
+  let jobPruned as jbp = 0
+  // The `server on jobFailed` blocks, in the order written.
+  let jobHearers as jbh = []
+  // How many this process runs at once: MOTE_JOBS, 4 if unset; 0 is none at all.
+  let jobMost as jbx = process.env.MOTE_JOBS == undefined || process.env.MOTE_JOBS == "" ? 4 : Math.max(0, Math.floor(+process.env.MOTE_JOBS) || 0)
+  let jobSpan as jbsp = new RegExp(r"^(\d+)([smhd])$")
+
+  // How long a finished job's row is kept (MOTE_JOBS_DONE, a day if unset) and a
+  // failed or cancelled one's (MOTE_JOBS_FAILED, thirty days): `90m`, `24h`, `30d`.
+  fn jobKept(said, unset) as jbk
+    let found = jobSpan.exec(String(said ?? "").trim())
+    return found ? +found[1] * {s: 1000, m: 60000, h: 3600000, d: 86400000}[found[2]] : unset
+
+  fn jobMake() as jbmk
+    modelDb.run("CREATE TABLE IF NOT EXISTS mote_jobs (id TEXT PRIMARY KEY, app TEXT, name TEXT, args TEXT, state TEXT, due INTEGER, tries INTEGER, retries INTEGER, ms INTEGER, holder TEXT, until INTEGER, user TEXT, origin TEXT, words TEXT, kind TEXT, at INTEGER, ended INTEGER)")
+    modelDb.run("CREATE INDEX IF NOT EXISTS mote_jobs_due ON mote_jobs (app, state, due)")
+
+  // In a write turn, with the table there. (Made in a turn another holds, the
+  // table is undone with that turn if it fails: so it is only known to be
+  // there once a turn of this fn's own has made it.)
+  fn jobTurn(run) as jbtn
+    let held = modelHolding()
+    return inTurn(() =>
+      if !jobMade
+        jobMake()
+        jobMade = !held
+      return run()
+    )
+
+  // A row as the program is given it.
+  fn jobShown(row) as jbsh
+    let args = []
+    try
+      args = JSON.parse(row.args)
+    catch
+      args = []
+    return {id: row.id, name: row.name, args, state: row.state, due: row.due, tries: row.tries, words: row.words ?? "", kind: row.kind ?? "", at: row.at}
+
+  // Calling a `job fn`: the row is written, in the turn the caller holds if it
+  // holds one, and the row's id comes back. `when`: the moment it is due (unsaid: now).
+  // With `unique`, a job of this name and these arguments that is still waiting
+  // is the one: nothing is added, and its id is what comes back.
+  fn jobQueue(name, args, when) as JOBQ
+    let entry = jobTable[name]
+    let options = entry[3]
+    let store = context.getStore()
+    // (Work to be done later is something changed: whoever is only looking, acting as another,
+    // queues none. A job queued while acting to write runs, `as me`, as the person acted as; who
+    // was really there is on the line of the call that queued it, whose id the job's lines carry.)
+    if store?.user?.acting?.look && typeof AULK != "undefined"
+      AULK("a job queued, " + name)
+    let text = JSON.stringify(args.slice(0, entry[1].length).map(value => value ?? none))
+    let id = crypto.randomUUID()
+    let now = NOW()
+    let due = Number.isFinite(when) ? Math.floor(when) : now
+    let held = modelHolding()
+    let got = wait jobTurn(() =>
+      if options.unique
+        let had = modelDb.query("SELECT id FROM mote_jobs WHERE app = ? AND state = 'waiting' AND name = ? AND args = ?").get(sharedApp, name, text)
+        if had
+          return had.id
+      modelDb.query("INSERT INTO mote_jobs (id, app, name, args, state, due, tries, retries, ms, user, origin, at) VALUES (?, ?, ?, ?, 'waiting', ?, 0, ?, ?, ?, ?, ?)").run(id, sharedApp, name, text, due, options.retries, options.timeout, options.me ? store?.user?.id ?? none : none, store?.id ?? none, now)
+      // (The other back ends of this program are told, in this turn: kept with the row, or not at all.)
+      publish("j", name, true)
+      return id
+    )
+    // (A row written in a turn the caller holds is there for a worker once that turn is kept.)
+    if held
+      held.after ??= []
+      held.after.push(jobWake)
+    else
+      jobWake()
+    return got
+
+  // The oldest job that is due (or whose worker stopped holding it), taken for
+  // this process: one statement in a write turn, so of two that look at once
+  // one gets it. It is held for as long as it may run, and five seconds.
+  fn jobTake() as jbtk
+    let now = NOW()
+    let names = Object.keys(jobTable)
+    let marks = names.map(() => "?").join(",")
+    let rows = modelDb.query("UPDATE mote_jobs SET state = 'running', holder = ?1, until = ?2 + ms + 5000, tries = tries + 1 WHERE id = (SELECT id FROM mote_jobs WHERE app = ?3 AND ((state = 'waiting' AND due <= ?2) OR (state = 'running' AND until < ?2)) AND name IN (" + marks + ") ORDER BY due, at LIMIT 1) RETURNING *").all(sharedMe, now, sharedApp, ...names)
+    return rows[0] ?? none
+
+  // Whether there is anything to take: asked without a turn, before one is taken for it.
+  fn jobDue() as jbdu
+    if !jobMade
+      return false
+    let now = NOW()
+    return !!modelDb.query("SELECT 1 FROM mote_jobs WHERE app = ? AND ((state = 'waiting' AND due <= ?) OR (state = 'running' AND until < ?)) LIMIT 1").get(sharedApp, now, now)
+
+  // How long before a job that failed its `tries`th run is tried again: 1 s,
+  // 4 s, 16 s, …, an hour at most, and up to a fifth more (so that many that
+  // failed together do not all come back together).
+  fn jobWait(tries) as jbw
+    let base = Math.min(3600000, 1000 * 4 ** Math.max(0, tries - 1))
+    return Math.floor(base * (1 + (typeof TESTM == "undefined" ? Math.random() * 0.2 : 0)))
+
+  // Who a job runs as: nobody, unless it is declared `as me` and was queued in
+  // a call someone was signed in on, and their account is still there.
+  fn jobUser(row) as jbu
+    if !jobTable[row.name][3].me || !row.user || typeof auid == "undefined"
+      return none
+    try
+      return auid(row.user)
+    catch
+      return none
+
+  // One run of one job, and what becomes of its row.
+  fn jobRun(row) as jbrn
+    let entry = jobTable[row.name]
+    let began = Date.now()
+    let ctx = {user: jobUser(row), cookie: none, block: "job " + row.name, id: callId(), job: row.id}
+    let failure = none
+    let timer = none
+    try
+      let args = JSON.parse(row.args)
+      try
+        entry[1].forEach((type, i) => check(type, args[i] ?? none, entry[2][i], jobShapes))
+      catch e
+        // (Queued by a build that declared it otherwise: trying again would not help.)
+        throw Object.assign(Error("its arguments are not what `" + row.name + "` takes now: " + e.message), {said: 1, sort: "invalid", last: 1})
+      let late = new Promise((_, no) => timer = setTimeout(() => no(Object.assign(Error("`" + row.name + "` ran for more than " + row.ms + " ms"), {said: 1, sort: "timeout"})), Math.max(1, row.ms)))
+      wait Promise.race([context.run(ctx, () => entry[0](...args)), late])
+    catch e
+      failure = e ?? Error("failed")
+    finally
+      clearTimeout(timer)
+    let ms = Date.now() - began
+    let line = {job: row.name, tries: row.tries, ms}
+    if row.origin
+      line.from = row.origin
+    if !failure
+      wait jobTurn(() => modelDb.query("UPDATE mote_jobs SET state = 'done', holder = NULL, words = NULL, kind = NULL, ended = ? WHERE id = ? AND holder = ? AND state = 'running'").run(NOW(), row.id, sharedMe))
+      context.run(ctx, () => logLine("info", "job", none, {...line, status: "ok"}))
+      return
+    let words = String(failure?.message ?? failure)
+    let kind = failure?.said ? failure.sort ?? "said" : "fault"
+    // (A fault is written with its stack, and `server on failure` hears it, each time.)
+    if !failure?.said
+      context.run(ctx, () => fault("job", failure, {block: ctx.block, id: ctx.id}))
+    let last = !!failure?.last || row.tries > row.retries
+    let now = NOW()
+    if last
+      wait jobTurn(() => modelDb.query("UPDATE mote_jobs SET state = 'failed', holder = NULL, words = ?, kind = ?, ended = ? WHERE id = ? AND holder = ? AND state = 'running'").run(words, kind, now, row.id, sharedMe))
+    else
+      wait jobTurn(() => modelDb.query("UPDATE mote_jobs SET state = 'waiting', holder = NULL, words = ?, kind = ?, due = ? WHERE id = ? AND holder = ? AND state = 'running'").run(words, kind, now + jobWait(row.tries), row.id, sharedMe))
+    context.run(ctx, () => logLine(last ? "error" : "warn", last ? "job failed" : "job", none, {...line, status: kind == "fault" || kind == "timeout" ? kind : "said", words}))
+    if last
+      let told = {...jobShown(row), state: "failed", words, kind}
+      for hear in jobHearers
+        context.run({user: none, cookie: none, block: "server on jobFailed", id: ctx.id}, async () => hear(told)).catch(e => logFailure("jobFailed", "server on jobFailed", e))
+
+  // Looks for work, up to what this process runs at once; each job that ends looks again.
+  fn jobLook() as jblk
+    if jobLooking
+      jobAgain = true
+      return
+    jobLooking = true
+    try
+      while jobOn && !stopState.on && jobRunning.size < jobMost && jobDue()
+        let row = wait jobTurn(jobTake)
+        if !row
+          break
+        let run = jobRun(row).catch(e => fault("jobs", e, {block: "jobs"})).finally(() =>
+          jobRunning.delete(row.id)
+          jobWake()
+        )
+        jobRunning.set(row.id, run)
+      // (Now and then, the rows that have been kept long enough go.)
+      if jobOn && Date.now() - jobPruned > 600000
+        jobPruned = Date.now()
+        let now = NOW()
+        wait jobTurn(() => modelDb.query("DELETE FROM mote_jobs WHERE app = ? AND ((state = 'done' AND ended < ?) OR (state IN ('failed', 'cancelled') AND ended < ?))").run(sharedApp, now - jobKept(process.env.MOTE_JOBS_DONE, 86400000), now - jobKept(process.env.MOTE_JOBS_FAILED, 2592000000)))
+    catch e
+      if !isBusy(e) && !e?.busy
+        fault("jobs", e, {block: "jobs"})
+    finally
+      jobLooking = false
+      if jobAgain
+        jobAgain = false
+        jobWake()
+
+  // A worker is woken: at once, and as nobody's call (whoever queued the job
+  // may hold a turn of their own, which is not the worker's).
+  fn jobWake() as JOBW
+    if jobOn
+      setTimeout(() => context.run({user: none, cookie: none, block: "jobs"}, jobLook), 0)
+
+  // `server on jobFailed(j)`: a block that hears every job given up on.
+  fn jobHear(run) as JOBH
+    jobHearers.push(run)
+
+  // `jobs.list({name, state})`: this program's jobs, the newest first (a thousand at most).
+  fn jobList(filter) as JOBL
+    let f = filter ?? {}
+    return wait jobTurn(() =>
+      let where = "app = ?"
+      let params = [sharedApp]
+      if f.name != none
+        where += " AND name = ?"
+        params.push(String(f.name))
+      if f.state != none
+        where += " AND state = ?"
+        params.push(String(f.state))
+      return modelDb.query("SELECT * FROM mote_jobs WHERE " + where + " ORDER BY at DESC, rowid DESC LIMIT 1000").all(...params).map(jobShown)
+    )
+
+  // `jobs.cancel(id)`: a job that is still waiting will not run. True if it was.
+  // (Like queueing one, it is something changed: not for whoever is only looking, acting as another.)
+  fn jobCancel(id) as JOBC
+    if typeof AULK != "undefined"
+      AULK("jobs.cancel")
+    return wait jobTurn(() => modelDb.query("UPDATE mote_jobs SET state = 'cancelled', ended = ? WHERE id = ? AND app = ? AND state = 'waiting' RETURNING id").all(NOW(), String(id), sharedApp).length > 0)
+
+  // `jobs.retry(id)`: a job that failed (or was cancelled) waits again, from its first try. True if it was one.
+  fn jobRetry(id) as JOBR
+    if typeof AULK != "undefined"
+      AULK("jobs.retry")
+    let now = NOW()
+    let did = wait jobTurn(() => modelDb.query("UPDATE mote_jobs SET state = 'waiting', due = ?, tries = 0, words = NULL, kind = NULL, ended = NULL WHERE id = ? AND app = ? AND state IN ('failed', 'cancelled') RETURNING id").all(now, String(id), sharedApp).length > 0)
+    if did
+      jobWake()
+    return did
+
+  // Every job that is due now is run, one after another, until none is: what
+  // `run jobs` does in a test. Gives how many ran.
+  fn jobDrain() as JOBD
+    let ran = 0
+    while jobDue() && ran < 10000
+      let row = wait jobTurn(jobTake)
+      if !row
+        break
+      wait context.run({user: none, cookie: none, block: "jobs"}, () => jobRun(row))
+      ran += 1
+    return ran
+
+  // The program's jobs, given once as the back end starts: the table is made,
+  // and (unless MOTE_JOBS is 0, or this is a test, which runs them when it says)
+  // this process begins to look for work: each second, and at once when a job
+  // is queued here or another back end of this program says it queued one.
+  fn jobStart(table, shapes) as JOBS
+    jobTable = table
+    jobShapes = shapes
+    let begun = modelOpened().then(() => jobTurn(() => true))
+    if typeof TESTM != "undefined"
+      jobBegun = begun
+      return begun
+    begun.then(() =>
+      if jobMost <= 0 || stopState.on
+        return
+      jobOn = true
+      subscribe((kind, payload, from) =>
+        if kind == "j" && from.app == sharedApp
+          jobWake()
+      )
+      jobTimer = setInterval(jobWake, 1000)
+      jobWake()
+    ).catch(e => fault("jobs", e, {block: "jobs"}))
+
+  // Stopping: no more are taken; those running are let finish, for as long as
+  // stopping may wait; and what is still running then is let go, to wait again
+  // (the try does not count), so that another back end takes it at once.
+  onStop(15, () =>
+    jobOn = false
+    clearInterval(jobTimer)
+  )
+  onStop(25, async until =>
+    if jobRunning.size
+      wait Promise.race([Promise.all([...jobRunning.values()]), new Promise(ok => setTimeout(ok, Math.max(0, until - Date.now())))])
+  )
+  onStop(34, async until =>
+    if !jobRunning.size
+      return
+    let ids = [...jobRunning.keys()]
+    try
+      wait Promise.race([jobTurn(() => modelDb.query("UPDATE mote_jobs SET state = 'waiting', holder = NULL, tries = max(0, tries - 1) WHERE holder = ? AND state = 'running' AND id IN (" + ids.map(() => "?").join(",") + ")").run(sharedMe, ...ids)), new Promise(ok => setTimeout(ok, Math.max(0, until - Date.now())))])
+      logLine("warn", "jobs let go", none, {jobs: ids.length, words: "still running when the back end stopped: they wait again, and may run twice"})
+    catch e
+      if !isBusy(e)
+        fault("jobs", e, {block: "jobs"})
+  )

@@ -1,0 +1,146 @@
+// GitHub's webhooks, done right: a route GitHub posts each event to (a repository's, an
+// organisation's or an App's webhook), which
+//
+//   1. checks X-Hub-Signature-256: `sha256=` and the HMAC-SHA256, under the webhook's secret,
+//      of the body as it was sent, compared in constant time (GitHub signs no time: a delivery
+//      is told apart by its X-GitHub-Delivery id, kept below, and an old one sent again
+//      ("Redeliver") is answered and not done twice);
+//   2. keeps each delivery once by that id (GithubDelivery);
+//   3. answers at once (GitHub gives ten seconds), and hands the event to a job: kept across a
+//      restart, tried again if the program's hook fails;
+//   4. in that job, calls the program's hooks with typed values.
+//
+//   use "pkg:github/webhooks.mote"          (it takes github.mote itself)
+//
+//   POST /github/webhook        the webhook's Payload URL (content type application/json;
+//                               application/x-www-form-urlencoded is read too)
+//
+// Settings: GITHUB_WEBHOOK_SECRET, the webhook's secret, read with `secret`.
+//
+// The hooks, each optional (each in a job: make it safe to run twice):
+//
+//   fn githubPushed(p: GithubPush): bool                         a push to a branch or a tag
+//   fn githubIssueChanged(action: string, repo: string, i: GithubIssue): bool
+//                                                                issues: opened, edited,
+//                                                                closed, reopened, labeled, …
+//   fn githubPullChanged(action: string, repo: string, p: GithubPull): bool
+//                                                                pull_request: opened,
+//                                                                synchronize, closed, …
+//   fn githubCommented(repo: string, number: number, c: GithubComment, pull: bool): bool
+//                                                                issue_comment created
+//   fn githubInstalled(action: string, installation: string, account: string): bool
+//                                                                installation: created,
+//                                                                deleted, suspend, …
+//   fn githubEvent(e: GithubEventIn): bool                       every event, after the above
+use "./github.mote"
+
+wants fn githubPushed(p: GithubPush): bool = true
+wants fn githubIssueChanged(action: string, repo: string, i: GithubIssue): bool = true
+wants fn githubPullChanged(action: string, repo: string, p: GithubPull): bool = true
+wants fn githubCommented(repo: string, number: number, c: GithubComment, pull: bool): bool = true
+wants fn githubInstalled(action: string, installation: string, account: string): bool = true
+wants fn githubEvent(e: GithubEventIn): bool = true
+
+// Each delivery GitHub made, once, by its id: "waiting" until its job has run, then "done".
+// Kept for a month.
+model GithubDelivery
+  id: string key
+  type: string
+  payload: json
+  state: string = "waiting"
+  at: time = now
+  index at
+
+shape GithubEventIn
+  // X-GitHub-Delivery: the same when GitHub delivers it again.
+  id: string
+  // X-GitHub-Event: "push", "issues", "pull_request", "ping", …
+  type: string
+  action: string
+  // "owner/name", "" for an event of no repository.
+  repo: string
+  // The App's installation it came through ("" for a plain webhook): the token to answer
+  // with is "installation:<this>".
+  installation: string
+  sender: string
+  payload: json
+
+shape GithubPush
+  repo: string
+  // "refs/heads/main"; `branch` "main" ("" for a tag, then `tag` is it).
+  ref: string
+  branch: string
+  tag: string
+  before: string
+  after: string
+  // [{id, message, author, url}], twenty at most (GitHub's own cut).
+  commits: json[]
+  pusher: string
+  installation: string
+  // The branch or tag was made, or deleted.
+  created: bool
+  deleted: bool
+
+// Whether X-Hub-Signature-256 is GitHub's for this body under this secret (webhook.check's
+// "github").
+fn githubVerify(header: string, body: string, key: string): bool = githubSigned(header, body, key) else err => false
+
+fn githubSigned(header: string, body: string, key: string): bool
+  webhook.check({body, headers: {"x-hub-signature-256": header}}, "github", key)?
+  return true
+
+// GitHub posts here. Nothing is believed before the signature is.
+server route POST "/github/webhook"(req) requires anyone limit 1200 per minute by ip
+  let body = req.text()?
+  if !githubVerify(req.header("x-hub-signature-256") ?? "", body, secret("GITHUB_WEBHOOK_SECRET"))
+    log.warn("github: a delivery was refused", {why: "its signature is not this secret's"})
+    return {status: 401, json: {error: "X-Hub-Signature-256 is not this body's under the webhook's secret"}}
+  let id = req.header("x-github-delivery") ?? ""
+  let type = req.header("x-github-event") ?? ""
+  if id == "" || type == "" return {status: 400, json: {error: "a delivery says X-GitHub-Delivery and X-GitHub-Event"}}
+  let text = body.startsWith("payload=") ? `${url.query(body).payload ?? ""}` : body
+  let payload: json = JSON.parse(text) else err => none
+  if payload == none return {status: 400, json: {error: "the body is not JSON"}}
+  if type == "ping" return {status: 200, json: {pong: true}}
+  let kept = false
+  atomic
+    if GithubDelivery.get(id)? == none
+      GithubDelivery.add({id, type, payload})?
+      githubDeliver(id)
+      kept = true
+  return {status: 202, json: {received: true, again: !kept}}
+
+fn githubPushOf(p: json): GithubPush
+  let ref = githubText(p.ref)
+  return {repo: githubText(p.repository?.full_name), ref, branch: ref.startsWith("refs/heads/") ? ref.slice(11) : "", tag: ref.startsWith("refs/tags/") ? ref.slice(10) : "", before: githubText(p.before), after: githubText(p.after), commits: githubArr(p.commits).map(c => ({id: githubText(c.id), message: githubText(c.message), author: githubText(c.author?.username) != "" ? githubText(c.author?.username) : githubText(c.author?.name), url: githubText(c.url)})), pusher: githubText(p.pusher?.name), installation: p.installation?.id == none ? "" : `${p.installation.id}`, created: p.created == true, deleted: p.deleted == true}
+
+// One delivery, done: the program's hooks with typed values.
+job fn githubDeliver(id: string) retries=8
+  let d = GithubDelivery.get(id)?
+  if d == none || d.state == "done" return
+  let p = d.payload
+  let repo = githubText(p.repository?.full_name)
+  let action = githubText(p.action)
+  let installation = p.installation?.id == none ? "" : `${p.installation.id}`
+  if d.type == "push"
+    githubPushed(githubPushOf(p))?
+  if d.type == "issues"
+    githubIssueChanged(action, repo, githubIssueOf(p.issue ?? {}))?
+  if d.type == "pull_request"
+    githubPullChanged(action, repo, githubPullOf(p.pull_request ?? {}))?
+  if d.type == "issue_comment" && action == "created"
+    githubCommented(repo, githubNum(p.issue?.number), githubCommentOf(p.comment ?? {}), p.issue?.pull_request != none)?
+  if d.type == "installation"
+    // (A token kept for an installation that is gone is let go of.)
+    if action == "deleted" || action == "suspend"
+      githubForget(installation)?
+    githubInstalled(action, installation, githubText(p.installation?.account?.login))?
+  githubEvent({id, type: d.type, action, repo, installation, sender: githubText(p.sender?.login), payload: p})?
+  GithubDelivery.set(id, {state: "done"})?
+
+// Whether app.mote keeps a token for an installation: let it go. (Without app.mote: nothing.)
+wants fn githubForget(installation: string): bool = true
+
+// What is kept of deliveries goes after a month.
+server every 86400000
+  GithubDelivery.del({at: before(now() - 30 * 86400000)})?

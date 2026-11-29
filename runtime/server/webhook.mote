@@ -1,0 +1,473 @@
+// Webhooks: `webhook.check(req, scheme, secret, {tolerance, url, header})` and `webhook.once(id)`.
+//
+// `webhook.check` is whether a request is the service's own: its signature
+// worked out again over the bytes as they were sent (never over a body read
+// as JSON and written out again), compared in constant time with each one
+// the request carries, and its moment (where the scheme signs one) within
+// `tolerance` seconds of now (300 unsaid). Then the body is given back: JSON
+// read, a form's fields as a record, else the text. A request that is not the
+// service's fails as "refused" (status 400 in a route), with a sentence that
+// says what was wrong and never what was expected or what the secret is.
+//
+// The schemes (`hookSchemes`) are a few forms with each service's header names:
+//   t,v1      `t=<seconds>,v1=<hex>`: HMAC-SHA256 of `<t>.<body>` (Stripe, WorkOS, Mux, …)
+//   standard  Standard Webhooks (Svix): `webhook-id`, `webhook-timestamp`, `webhook-signature`
+//             (`v1,<base64>` …), HMAC-SHA256 of `<id>.<ts>.<body>` under the base64 of a
+//             `whsec_…` secret; `v1a,<base64>` Ed25519 under a `whpk_…` public key
+//   mac       an HMAC of the body alone, in hex or base64, in a header (GitHub, Shopify, …)
+//   v0        `v0=<hex>`: HMAC-SHA256 of `v0:<ts>:<body>` (Slack, Zoom)
+//   twilio    base64 HMAC-SHA1 of the address and the form's fields, sorted
+//   paddle    `ts=<s>;h1=<hex>`: HMAC-SHA256 of `<ts>:<body>`
+//   token     the header is the secret itself (Telegram, GitLab)
+//   ed25519   Ed25519 over `<timestamp><body>`, the key in hex (Discord)
+//   custom    a record: {hmac, over, encoding, header, prefix, timestamp, id, key}
+//   ecdsa     ECDSA P-256 over `<timestamp><body>`, the signature base64 DER, under the
+//             public key the service shows (SendGrid's Event Webhook)
+//   sns       Amazon SNS: the message's own fields, signed with SHA-1 (SignatureVersion 1)
+//             or SHA-256 (2) by the key of the certificate it names: `{cert}` is that
+//             certificate, fetched by the caller from the address (only an
+//             sns.<region>.amazonaws.com one), as the aws extension's awsSnsCheck does
+//   paypal    PayPal: `<transmission id>|<time>|<webhook id>|<CRC-32 of the body>`,
+//             SHA256withRSA, by the key of the certificate at paypal-cert-url: the secret is
+//             the webhook's id, `{cert}` the certificate (fetched from PayPal's own hosts by
+//             the caller, as the paypal extension does)
+// and Plaid, whose JWT's key is asked of Plaid, which fails with how to check it.
+//
+// `webhook.once(id)`, with a block, runs the block only the first time an id
+// is seen: the id is written in `mote_webhooks` (the models' database) in the
+// same turn as what the block writes, so the two are kept together or not at
+// all, and a service that sends an event again (or twice at once) is answered
+// and nothing is done twice. Ids are kept for thirty days (MOTE_WEBHOOK_KEEP:
+// `90m`, `24h`, `30d`).
+
+host crypto, TextEncoder, TextDecoder, URLSearchParams, URL, process
+
+part WHK needs HMAC CEQ BY CLK SHA SIG CRC uses LOG
+  fn hookTv1(header, who) as whtv = ({form: "t,v1", header, who})
+  fn hookMac(header, encoding, prefix, who) as whmc = ({form: "mac", header, encoding, prefix, who})
+  let hookStd as whst = {form: "standard"}
+  let hookSchemes as whs = {
+    stripe: hookTv1("stripe-signature", "Stripe")
+    workos: hookTv1("workos-signature", "WorkOS")
+    mux: hookTv1("mux-signature", "Mux")
+    persona: hookTv1("persona-signature", "Persona")
+    calendly: hookTv1("calendly-webhook-signature", "Calendly")
+    standard: hookStd
+    svix: hookStd
+    resend: hookStd
+    clerk: hookStd
+    polar: hookStd
+    loops: hookStd
+    supabase: hookStd
+    openai: hookStd
+    replicate: hookStd
+    github: hookMac("x-hub-signature-256", "hex", "sha256=", "GitHub")
+    lemonsqueezy: hookMac("x-signature", "hex", "", "Lemon Squeezy")
+    razorpay: hookMac("x-razorpay-signature", "hex", "", "Razorpay")
+    linear: hookMac("linear-signature", "hex", "", "Linear")
+    notion: hookMac("x-notion-signature", "hex", "sha256=", "Notion")
+    calcom: hookMac("x-cal-signature-256", "hex", "", "Cal.com")
+    hex: hookMac(none, "hex", "", "the service")
+    shopify: hookMac("x-shopify-hmac-sha256", "base64", "", "Shopify")
+    docusign: hookMac("x-docusign-signature-1", "base64", "", "DocuSign")
+    square: {form: "mac", header: "x-square-hmacsha256-signature", encoding: "base64", prefix: "", url: true, who: "Square"}
+    base64: hookMac(none, "base64", "", "the service")
+    slack: {form: "v0", header: "x-slack-signature", time: "x-slack-request-timestamp", who: "Slack"}
+    zoom: {form: "v0", header: "x-zm-signature", time: "x-zm-request-timestamp", who: "Zoom"}
+    twilio: {form: "twilio", header: "x-twilio-signature", who: "Twilio"}
+    paddle: {form: "paddle", header: "paddle-signature", who: "Paddle"}
+    token: {form: "token", who: "the service"}
+    telegram: {form: "token", header: "x-telegram-bot-api-secret-token", who: "Telegram"}
+    gitlab: {form: "token", header: "x-gitlab-token", who: "GitLab"}
+    discord: {form: "ed25519", header: "x-signature-ed25519", time: "x-signature-timestamp", who: "Discord"}
+    sendgrid: {form: "ecdsa", header: "x-twilio-email-event-webhook-signature", time: "x-twilio-email-event-webhook-timestamp", who: "SendGrid"}
+    sns: {form: "sns", who: "Amazon SNS"}
+    paypal: {form: "paypal", header: "paypal-transmission-sig", who: "PayPal"}
+    plaid: {waits: "Plaid signs a JWT whose key is asked of Plaid by its id: read it with crypto.jwt.read, ask /webhook_verification_key/get for the key, then crypto.jwt.verify, and compare the body's SHA-256 with request_body_sha256"}
+  }
+
+  // The request was not the service's: a sentence, and nothing of the secret or of what was expected.
+  fn hookNo(words) as whno = Object.assign(Error(words), {said: 1, sort: "refused", status: 400})
+
+  // The program asked something that cannot be: said as "invalid", in its own words.
+  fn hookBad(words) as whbd = Object.assign(Error("webhook.check: " + words), {said: 1, sort: "invalid"})
+
+  // What was sent: the route's request, or a record {body, headers, url} (a test, a queue).
+  fn hookRequest(req) as whrq
+    if req?.header && req?.bytes
+      return {header: name => req.header(name), bytes: () => req.bytes(), url: req.url ?? ""}
+    if req == none || typeof req != "object"
+      throw hookBad("its first value is the route's request, or {body, headers, url}")
+    let heads = {}
+    for key name in (req.headers ?? {})
+      heads[name.toLowerCase()] = String(req.headers[name])
+    let data = typeof req.body == "string" ? new TextEncoder().encode(req.body) : req.body instanceof Uint8Array ? req.body : new TextEncoder().encode(req.body == none ? "" : JSON.stringify(req.body))
+    return {header: name => heads[String(name).toLowerCase()] ?? none, bytes: async () => data, url: String(req.url ?? "")}
+
+  // The body, given back: JSON read, a form's fields, else the text.
+  fn hookBody(data, type) as whbo
+    let text = new TextDecoder().decode(data)
+    if String(type ?? "").toLowerCase().includes("application/x-www-form-urlencoded")
+      return hookFields(text)
+    let first = text.trimStart()[0]
+    if first == "{" || first == "["
+      try
+        return JSON.parse(text)
+      catch
+        throw hookNo("the body is signed, and is not JSON")
+    return text
+
+  // A form's text as a record: a name sent twice is a list.
+  fn hookFields(text) as whfd
+    let out = {}
+    for [name, value] in new URLSearchParams(text)
+      if Object.hasOwn(out, name)
+        out[name] = [].concat(out[name], value)
+      else
+        out[name] = value
+    return out
+
+  // A moment the service wrote: seconds, or milliseconds where it is that large.
+  fn hookMoment(said, words, tolerance) as whmo
+    if !new RegExp(r"^\d{1,16}$").test(String(said ?? ""))
+      throw hookNo(words + "'s moment is not a number of seconds")
+    let at = +said
+    let ms = at > 100000000000 ? at : at * 1000
+    if Math.abs(NOW() - ms) > tolerance * 1000
+      throw hookNo("the signature is more than " + tolerance + " seconds from now: a replay is refused")
+
+  fn hookText(bytes) as whtx = new TextDecoder().decode(bytes)
+
+  fn hookJoin(...parts) as whjn
+    let bytes = parts.map(p => typeof p == "string" ? new TextEncoder().encode(p) : p)
+    let out = new Uint8Array(bytes.reduce((n, b) => n + b.length, 0))
+    let at = 0
+    for b in bytes
+      out.set(b, at)
+      at += b.length
+    return out
+
+  // Whether any of `given` is `expected`: each is compared, in constant time, and none ends the search early.
+  fn hookAny(given, expected) as whan
+    let found = false
+    for g in given
+      if CEQ(String(g), expected)
+        found = true
+    return found
+
+  fn hookKey(secret, how) as whky
+    if how == "base64"
+      try
+        return BYB(String(secret).replace(new RegExp("^whsec_"), ""))
+      catch
+        throw hookBad("the secret is not base64")
+    if how == "hex"
+      try
+        return BYH(String(secret))
+      catch
+        throw hookBad("the secret is not hex")
+    return secret
+
+  // Ed25519 (RFC 8032) over `message`: the key is 32 bytes (in hex, base64, or as bytes), the signature 64.
+  fn hookEd(key, message, signature) as whed
+    if signature.length != 64
+      return false
+    try
+      let made = wait crypto.subtle.importKey("raw", key, {name: "Ed25519"}, false, ["verify"])
+      return wait crypto.subtle.verify({name: "Ed25519"}, made, signature, message)
+    catch
+      return false
+
+  // (A refusal is a line of the log too: the scheme and why, never the secret or the signature.)
+  fn hookCheck(req, scheme, secret, options) as WHC
+    try
+      return wait hookChecked(req, scheme, secret, options)
+    catch e
+      if e?.sort == "refused" && typeof LOG != "undefined"
+        LOG("warn", "a webhook was refused", none, {scheme: typeof scheme == "string" ? scheme : "its own", why: e.message})
+      throw e
+
+  fn hookChecked(req, scheme, secret, options) as whck
+    let tolerance = options?.tolerance == none ? 300 : +options.tolerance
+    if !(tolerance >= 0)
+      throw hookBad("tolerance is a number of seconds")
+    let s = typeof scheme == "string" ? hookSchemes[scheme] : scheme
+    if typeof scheme == "string" && !Object.hasOwn(hookSchemes, scheme)
+      throw hookBad(JSON.stringify(scheme) + " is not a scheme: " + Object.keys(hookSchemes).join(", ") + ", or a record {hmac, over, header, …}")
+    if s == none || typeof s != "object"
+      throw hookBad("the scheme is a name or a record {hmac, over, header, …}")
+    if s.waits
+      throw hookNo(s.waits + ".")
+    if (secret == none || secret == "" || secret?.length == 0) && s.form != "sns"
+      throw hookNo("no signing secret is set: nothing sent here can be believed")
+    let r = hookRequest(req)
+    let data = wait r.bytes()
+    let header = name => r.header(name) ?? ""
+    let who = s.who ?? "the service"
+    let form = s.form ?? "custom"
+    let named = options?.header ?? s.header
+    if (form == "mac" || form == "token") && !named
+      throw hookBad("the \"" + scheme + "\" scheme says nothing of where the signature is: give {header: \"x-…\"}")
+    let sent = named ? header(named) : ""
+    if form != "standard" && form != "custom" && form != "sns" && sent == ""
+      throw hookNo("there is no " + named + " header: this was not signed by " + who)
+    if form == "t,v1"
+      let t = ""
+      let given = []
+      for part in sent.split(",")
+        let eq = part.indexOf("=")
+        let name = part.slice(0, eq).trim()
+        if name == "t"
+          t = part.slice(eq + 1).trim()
+        if name == "v1"
+          given.push(part.slice(eq + 1).trim())
+      if t == "" || given.length == 0
+        throw hookNo("the " + named + " header has no t= and v1=")
+      let mac = HX(wait HMAC(secret, hookJoin(t + ".", data)))
+      if !hookAny(given, mac)
+        throw hookNo("no signature in the " + named + " header is this body's under the signing secret")
+      hookMoment(t, "the signature", tolerance)
+    else if form == "standard"
+      let pick = name => header("webhook-" + name) || header("svix-" + name)
+      let id = pick("id")
+      let ts = pick("timestamp")
+      let said = pick("signature")
+      if id == "" || ts == "" || said == ""
+        throw hookNo("the webhook-id, webhook-timestamp and webhook-signature headers (or svix-…) are all needed")
+      let signed = hookJoin(id + "." + ts + ".", data)
+      let found = false
+      if String(secret).startsWith("whpk_")
+        let key = hookKey(String(secret).slice(5), "base64")
+        for one in said.split(" ")
+          if one.startsWith("v1a,")
+            let sig = none
+            try
+              sig = BYB(one.slice(4))
+            catch
+              sig = new Uint8Array(0)
+            if wait hookEd(key, signed, sig)
+              found = true
+      else
+        let mac = B64(wait HMAC(hookKey(secret, "base64"), signed))
+        found = hookAny(said.split(" ").filter(x => x.startsWith("v1,")).map(x => x.slice(3)), mac)
+      if !found
+        throw hookNo("no signature in the webhook-signature header is this body's under the signing secret")
+      hookMoment(ts, "the webhook", tolerance)
+    else if form == "mac"
+      let prefix = options?.prefix ?? s.prefix ?? ""
+      if prefix != "" && !sent.startsWith(prefix)
+        throw hookNo("the " + named + " header does not begin " + prefix)
+      let over = s.url ? hookJoin(options?.url ?? r.url, data) : data
+      let mac = wait HMAC(secret, over, options?.hmac ?? "sha256")
+      if !CEQ(sent.slice(prefix.length), s.encoding == "hex" ? HX(mac) : B64(mac))
+        throw hookNo("the " + named + " header is not this body's signature under the signing secret")
+    else if form == "v0"
+      let ts = header(s.time)
+      if ts == ""
+        throw hookNo("there is no " + s.time + " header: this was not signed by " + who)
+      let mac = HX(wait HMAC(secret, hookJoin("v0:" + ts + ":", data)))
+      if !CEQ(sent, "v0=" + mac)
+        throw hookNo("the " + named + " header is not this body's signature under the signing secret")
+      hookMoment(ts, "the signature", tolerance)
+    else if form == "paddle"
+      let ts = ""
+      let given = []
+      for part in sent.split(";")
+        let eq = part.indexOf("=")
+        let name = part.slice(0, eq).trim()
+        if name == "ts"
+          ts = part.slice(eq + 1).trim()
+        if name == "h1"
+          given.push(part.slice(eq + 1).trim())
+      if ts == "" || given.length == 0
+        throw hookNo("the " + named + " header has no ts= and h1=")
+      if !hookAny(given, HX(wait HMAC(secret, hookJoin(ts + ":", data))))
+        throw hookNo("no signature in the " + named + " header is this body's under the signing secret")
+      hookMoment(ts, "the signature", tolerance)
+    else if form == "twilio"
+      let address = options?.url ?? r.url
+      if address == ""
+        throw hookBad("Twilio signs the whole address it posted to: give {url: \"https://…\"}")
+      let url = none
+      try
+        url = new URL(address)
+      catch
+        throw hookBad("{url} is not an address")
+      // (A JSON body is signed by its SHA-256 in the address's bodySHA256; a form's fields are signed with the address.)
+      let bodySha = url.searchParams.get("bodySHA256")
+      let tail = ""
+      if bodySha != none
+        if !CEQ(wait SHA(data), bodySha)
+          throw hookNo("the body is not the one whose SHA-256 the address gives")
+      else
+        let fields = hookFields(hookText(data))
+        tail = Object.keys(fields).toSorted().map(n => [].concat(fields[n]).toSorted().map(v => n + v).join("")).join("")
+      // (Twilio's own libraries take the address with and without its port: so does this.)
+      let port = url.port || (url.protocol == "https:" ? "443" : "80")
+      let rest = url.pathname + url.search
+      let given = [...new Set([address, url.protocol + "//" + url.hostname + rest, url.protocol + "//" + url.hostname + ":" + port + rest])]
+      let found = false
+      for one in given
+        if CEQ(sent, B64(wait HMAC(secret, one + tail, "sha1")))
+          found = true
+      if !found
+        throw hookNo("the " + named + " header is not this request's signature under the auth token")
+    else if form == "ecdsa"
+      let ts = header(s.time)
+      if ts == ""
+        throw hookNo("there is no " + s.time + " header: this was not signed by " + who)
+      // (The key as SendGrid shows it: SubjectPublicKeyInfo in base64; or PEM, or a JWK.)
+      let given = String(secret).trim()
+      let key = given.includes("-----BEGIN") || given.startsWith("{") ? given : "-----BEGIN PUBLIC KEY-----\n" + given + "\n-----END PUBLIC KEY-----\n"
+      let sig = none
+      try
+        sig = BYB(sent)
+      catch
+        throw hookNo("the " + named + " header is not base64")
+      let good = false
+      try
+        good = wait SIGV(key, hookJoin(ts, data), sig, {alg: "ES256", der: true})
+      catch e
+        throw hookBad("the verification key is not " + who + "'s public key as it shows it (base64, or PEM)")
+      if !good
+        throw hookNo("the " + named + " header is not this body's signature under the verification key")
+      hookMoment(ts, "the signature", tolerance)
+    else if form == "sns"
+      let m = none
+      try
+        m = JSON.parse(hookText(data))
+      catch
+        throw hookNo("that is not a message of Amazon SNS: not JSON")
+      let type = String(m?.Type ?? "")
+      if !["Notification", "SubscriptionConfirmation", "UnsubscribeConfirmation"].includes(type)
+        throw hookNo("that is not a message of Amazon SNS: its Type is \"" + type + "\"")
+      let address = String(m.SigningCertURL ?? m.SigningCertUrl ?? "")
+      if !new RegExp(r"^https://sns\.[a-z0-9-]+\.amazonaws\.com(\.cn)?/[^?#@]*\.pem$").test(address)
+        throw hookNo("SNS's certificate is at an sns.<region>.amazonaws.com address, and this one is not: " + address)
+      let version = String(m.SignatureVersion ?? "")
+      if version != "1" && version != "2"
+        throw hookNo("SNS's SignatureVersion is 1 or 2, and this says \"" + version + "\"")
+      if !options?.cert
+        throw hookBad("SNS names its certificate by address: fetch it from SigningCertURL and give it as {cert} (the aws extension's awsSnsCheck does)")
+      let names = type == "Notification" ? ["Message", "MessageId", "Subject", "Timestamp", "TopicArn", "Type"] : ["Message", "MessageId", "SubscribeURL", "Timestamp", "Token", "TopicArn", "Type"]
+      let signed = names.filter(n => m[n] != none).map(n => n + "\n" + m[n] + "\n").join("")
+      let sig = none
+      try
+        sig = BYB(String(m.Signature ?? ""))
+      catch
+        throw hookNo("the message's Signature is not base64")
+      let key = (wait CERT(options.cert)).publicKey
+      let good = false
+      try
+        good = wait SIGV(key, signed, sig, {alg: version == "1" ? "RS1" : "RS256"})
+      catch
+        good = false
+      if !good
+        throw hookNo("that message's signature is not SNS's")
+      let at = Date.parse(String(m.Timestamp ?? ""))
+      if !(at > 0) || Math.abs(NOW() - at) > (options?.tolerance == none ? 3600 : tolerance) * 1000
+        throw hookNo("that message is more than an hour from now: a replay is refused")
+    else if form == "paypal"
+      let id = header("paypal-transmission-id")
+      let time = header("paypal-transmission-time")
+      let algo = header("paypal-auth-algo")
+      if id == "" || time == "" || header("paypal-cert-url") == ""
+        throw hookNo("the paypal-transmission-id, -time, -sig and paypal-cert-url headers are all needed")
+      if algo != "SHA256withRSA"
+        throw hookNo("PayPal signs with SHA256withRSA, and this says \"" + algo + "\"")
+      if !options?.cert
+        throw hookBad("PayPal names its certificate by address (paypal-cert-url): fetch it, from PayPal's own hosts only, and give it as {cert} (the paypal extension does)")
+      let c = wait CERT(options.cert)
+      if NOW() < c.notBefore || NOW() > c.notAfter
+        throw hookNo("PayPal's certificate is not good at this moment")
+      if !new RegExp(r"CN=messageverificationcerts\.").test(c.subject)
+        throw hookNo("that certificate is not one PayPal signs events with: " + c.subject)
+      let sig = none
+      try
+        sig = BYB(sent)
+      catch
+        throw hookNo("the signature is not base64")
+      let good = false
+      try
+        good = wait SIGV(c.publicKey, id + "|" + time + "|" + String(secret) + "|" + CRC(data), sig, {alg: "RS256"})
+      catch
+        good = false
+      if !good
+        throw hookNo("the signature is not PayPal's for this body and this webhook")
+    else if form == "token"
+      if !CEQ(sent, String(secret))
+        throw hookNo("the " + named + " header is not the shared secret")
+    else if form == "ed25519"
+      let ts = header(s.time)
+      let key = none
+      let sig = none
+      try
+        key = secret instanceof Uint8Array ? secret : BYH(String(secret))
+        sig = BYH(sent)
+      catch
+        throw hookNo("the " + named + " header (or the public key) is not hex")
+      if !(wait hookEd(key, hookJoin(ts, data), sig))
+        throw hookNo("the " + named + " header is not this body's signature under the public key")
+      hookMoment(ts, "the signature", tolerance)
+    else
+      // The custom form: {hmac, over: [parts], encoding, header, prefix, timestamp, id, key}.
+      let kind = s.hmac ?? "sha256"
+      if !s.header
+        throw hookBad("a scheme of your own says where its signature is: {header: \"x-…\"}")
+      if sent == ""
+        throw hookNo("there is no " + s.header + " header: this was not signed")
+      let ts = s.timestamp ? header(s.timestamp) : ""
+      if s.timestamp && ts == ""
+        throw hookNo("there is no " + s.timestamp + " header: this was not signed")
+      let parts = []
+      for part in (s.over ?? ["body"])
+        let p = String(part)
+        if p == "body"
+          parts.push(data)
+        else if p == "timestamp"
+          parts.push(ts)
+        else if p == "id"
+          parts.push(header(s.id ?? ""))
+        else if p == "url"
+          parts.push(options?.url ?? r.url)
+        else if p.startsWith("header:")
+          parts.push(header(p.slice(7)))
+        else
+          parts.push(p)
+      let mac = wait HMAC(hookKey(secret, s.key ?? "text"), hookJoin(...parts), kind)
+      let prefix = s.prefix ?? ""
+      if prefix != "" && !sent.startsWith(prefix)
+        throw hookNo("the " + s.header + " header does not begin " + prefix)
+      if !CEQ(sent.slice(prefix.length), s.encoding == "base64" ? B64(mac) : HX(mac))
+        throw hookNo("the " + s.header + " header is not this body's signature under the signing secret")
+      if s.timestamp
+        hookMoment(ts, "the signature", tolerance)
+    return hookBody(data, header("content-type"))
+
+// `webhook.once(id)`: true the first time an id is seen, written down in the
+// turn the caller holds (a `webhook.once` block's own: so it and what the
+// block writes are kept together, or neither is).
+part WHO needs MD MX MSH CLK
+  let hookMade as whmd = false
+  let hookPruned as whpr = 0
+  let hookSpan as whsp = new RegExp(r"^(\d+)([smhd])$")
+
+  fn hookKeep() as whkp
+    let found = hookSpan.exec(String(process.env.MOTE_WEBHOOK_KEEP ?? "").trim())
+    return found ? +found[1] * {s: 1000, m: 60000, h: 3600000, d: 86400000}[found[2]] : 2592000000
+
+  fn hookOnce(id) as WHO
+    let key = String(id ?? "")
+    if key == "" || id == none
+      throw Object.assign(Error("webhook.once takes the event's id, and this one is empty"), {said: 1, sort: "invalid", status: 400})
+    let held = modelHolding()
+    return wait inTurn(() =>
+      if !hookMade
+        modelDb.run("CREATE TABLE IF NOT EXISTS mote_webhooks (app TEXT, id TEXT, at INTEGER, PRIMARY KEY (app, id))")
+        hookMade = !held
+      let now = NOW()
+      if now - hookPruned > 3600000
+        hookPruned = now
+        modelDb.query("DELETE FROM mote_webhooks WHERE app = ? AND at < ?").run(sharedApp, now - hookKeep())
+      return modelDb.query("INSERT INTO mote_webhooks (app, id, at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING id").all(sharedApp, key, now).length > 0
+    )

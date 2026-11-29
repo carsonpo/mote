@@ -1,0 +1,276 @@
+// Passkeys (WebAuthn Level 2), the back end's half: registration and sign-in checked here,
+// every byte of it. Taken with
+//
+//   use "pkg:passkey/passkey.mote"
+//
+// and two settings, each optional: PASSKEY_RP_ID (the site's domain the passkeys are made
+// for, `shop.example`; unset, the host the request came to) and PASSKEY_ORIGINS (the
+// addresses a page may ask from, with commas between; unset, the one the request came to).
+// PASSKEY_NAME is what the person's device shows the site as (unset: the app's name).
+//
+// The page's half is `passkey.create(options)` and `passkey.get(options)`, built into Mote's
+// pages (runtime/page/passkey.mote): the actions below are all a program needs.
+//
+// What is checked, as the specification's steps have it (7.1 registering, 7.2 signing in):
+// the client data's `type`, its `challenge` (made here, good for five minutes and once), its
+// `origin` (one of this site's; never another's in a frame: `crossOrigin`); the authenticator
+// data's hash of the RP ID, the flags (a person was there: UP; and, to sign in, checked it was
+// them: UV), the signature counter (one that goes back is a copied passkey, and is refused);
+// the public key, read from its COSE form (ES256, RS256 and EdDSA); and the signature, over
+// the authenticator data and the hash of the client data. Attestation is not asked for
+// (`attestation: "none"`): no statement about the device is checked or kept, whatever comes.
+//
+// A passkey that checked it was the person (UV) is two factors at once: signing in with it
+// owes nothing (`auth.signInAs(user, {second: true})`). For someone who signed in with their
+// password and owes a second factor, or who is asked for one again (`requires
+// secondFactor(10)`), `passkeyCheck` is that factor.
+
+model PasskeyCred
+  // The credential's id, in base64url.
+  id: string key
+  user: string
+  key: json
+  alg: string
+  counter: number = 0
+  transports: string = ""
+  name: string = ""
+  made: time = now
+  last: time = 0
+  index user
+
+// The id a person's passkeys carry for them (`user.id`): random, never their address.
+model PasskeyUser
+  user: string key
+  handle: string
+  unique handle
+
+model PasskeyChallenge
+  handle: string key
+  user: string = ""
+  kind: string
+  challenge: string
+  until: time
+  used: bool = false
+  index until
+
+// What a page hands `passkey.create` or `passkey.get`, and the handle to give back after.
+shape PasskeyBegun
+  handle: string
+  options: json
+
+shape PasskeyMade
+  id: string
+  clientData: string
+  attestation: string
+  transports: string[]
+
+shape PasskeyGot
+  id: string
+  clientData: string
+  authenticator: string
+  signature: string
+  userHandle: string
+
+shape PasskeyShown
+  id: string
+  name: string
+  made: time
+  last: time
+
+// What an authenticator's data says.
+shape PasskeyData
+  rpHash: string
+  flags: number
+  counter: number
+  credential: string
+  cose: json
+
+fn passkeyRpId(): string
+  if env("PASSKEY_RP_ID") != "" return env("PASSKEY_RP_ID")
+  let found = re.find(route.origin, r"^https?://([^/:]+)")
+  return found == none ? "localhost" : found.groups[0]
+
+fn passkeyOrigins(): string[] = env("PASSKEY_ORIGINS") == "" ? [route.origin] : env("PASSKEY_ORIGINS").split(",").map(o => o.trim()).filter(o => o != "")
+
+fn passkeyRpName(): string = env("PASSKEY_NAME") == "" ? (app.info()?).name : env("PASSKEY_NAME")
+
+fn passkeyNo(why: string): bool
+  log.warn("passkey refused", {why})
+  fail(`That passkey could not be taken (${why}).`, {kind: "refused"})?
+  return false
+
+// A new challenge, kept (by its handle's hash) for five minutes, good once.
+fn passkeyChallenge(user: string, kind: string): string[]
+  let handle = crypto.random(32)
+  let challenge = (bytes.hex(crypto.random(32))?).base64url()
+  PasskeyChallenge.add({handle: crypto.hash(handle)?, user, kind, challenge, until: now() + 300000})?
+  return [handle, challenge]
+
+// The challenge of a handle, spent: whatever follows, it is not good again.
+fn passkeySpend(handle: string, kind: string): PasskeyChallenge?
+  if !re.test(handle, r"^[0-9a-f]{64}$") return none
+  let key = crypto.hash(handle)?
+  let spent = PasskeyChallenge.setAll({handle: key, kind, used: false, until: after(now())}, {used: true})?
+  return spent == 1 ? PasskeyChallenge.get(key)? : none
+
+// The client data: JSON in base64url, checked for its type, challenge and origin.
+fn passkeyClient(text: string, kind: string, challenge: string): bytes
+  let raw = bytes.base64url(text) else bytes("")
+  let said: json = JSON.parse(raw.text()) else none
+  if said == none passkeyNo("the client data is not JSON")?
+  if said.type != kind passkeyNo(`the client data is of ${said.type ?? "nothing"}, not ${kind}`)?
+  if !crypto.equal(`${said.challenge ?? ""}`, challenge) passkeyNo("another challenge")?
+  if !passkeyOrigins().includes(`${said.origin ?? ""}`) passkeyNo(`asked from ${said.origin ?? "nowhere"}`)?
+  if said.crossOrigin == true passkeyNo("asked from inside another site's frame")?
+  return raw
+
+// The authenticator data, taken apart (WebAuthn 6.1): the RP ID's hash, the flags, the
+// counter, and (when the flags say it is there) the credential's id and its COSE key.
+fn passkeyData(b: bytes): PasskeyData
+  if b.length < 37 passkeyNo("the authenticator data is too short")?
+  let flags = b[32]
+  let data: PasskeyData = {rpHash: b.slice(0, 32).hex(), flags, counter: b.read(33, "u32be"), credential: "", cose: none}
+  if (flags & 64) != 0
+    if b.length < 55 passkeyNo("the authenticator data is too short")?
+    let len = b.read(53, "u16be")
+    if b.length < 55 + len passkeyNo("the authenticator data is too short")?
+    let key = cbor.read(b.slice(55 + len)) else none
+    if key == none passkeyNo("its public key is not CBOR")?
+    return {...data, credential: b.slice(55, 55 + len).base64url(), cose: key?.value}
+  return data
+
+// A COSE key (RFC 9053) as a JWK, and the alg it signs with: [jwk, alg].
+fn passkeyKey(cose: json): json
+  let kty = cose["1"]
+  let alg = cose["3"]
+  let part = (name: string) => cose[name] == none ? "" : `${cose[name].base64url()}`
+  if kty == 2 && alg == -7 && cose["-1"] == 1 && part("-2") != "" && part("-3") != ""
+    return [{kty: "EC", crv: "P-256", x: part("-2"), y: part("-3")}, "ES256"]
+  if kty == 3 && alg == -257 && part("-1") != "" && part("-2") != ""
+    return [{kty: "RSA", n: part("-1"), e: part("-2")}, "RS256"]
+  if kty == 1 && alg == -8 && cose["-1"] == 6 && part("-2") != ""
+    return [{kty: "OKP", crv: "Ed25519", x: part("-2")}, "EdDSA"]
+  passkeyNo(`a key this site does not take (kty ${kty}, alg ${alg})`)?
+  return none
+
+fn passkeyRpOk(data: PasskeyData): bool = crypto.equal(data.rpHash, crypto.hash(passkeyRpId())?)
+
+fn passkeyHandleOf(user: string): string
+  let row = PasskeyUser.get(user)?
+  if row != none return row.handle
+  let handle = (bytes.hex(crypto.random(32))?).base64url()
+  PasskeyUser.add({user, handle})?
+  return handle
+
+// Begins making a passkey, for whoever is signed in. (Someone with a second factor shows it
+// first: a passkey is a way into the account.)
+server fn passkeyRegisterBegin(): PasskeyBegun requires signedIn limit 10 per minute
+  let me = auth.me()?
+  let user = me?.id ?? ""
+  if auth.hasSecondFactor(user)? && auth.secondAt()? < now() - 600000 fail("a second factor is asked for: the code from your app, or your passkey", {kind: "second"})?
+  let made = passkeyChallenge(user, "webauthn.create")?
+  let have = (PasskeyCred.find({user})?).map(c => ({type: "public-key", id: c.id}))
+  return {handle: made[0], options: {challenge: made[1], rp: {id: passkeyRpId(), name: passkeyRpName()?}, user: {id: passkeyHandleOf(user)?, name: me?.email ?? "", displayName: me?.email ?? ""}, pubKeyCredParams: [{type: "public-key", alg: -7}, {type: "public-key", alg: -8}, {type: "public-key", alg: -257}], excludeCredentials: have, authenticatorSelection: {residentKey: "preferred", userVerification: "preferred"}, attestation: "none", timeout: 300000}}
+
+// Finishes it: the passkey is kept, and is from now on a way in, and a second factor.
+server fn passkeyRegisterFinish(handle: string, made: PasskeyMade, name: string): bool requires signedIn limit 10 per minute
+  let me = auth.me()?
+  let row = passkeySpend(handle, "webauthn.create")?
+  if row == none || row.user != (me?.id ?? "") passkeyNo("that was not begun here, or took too long, or was used")?
+  passkeyClient(made.clientData, "webauthn.create", row?.challenge ?? "")?
+  let att: json = cbor.decode(bytes.base64url(made.attestation) else bytes(""))? else none
+  if att == none || att.authData == none passkeyNo("the attestation is not CBOR")?
+  let data = passkeyData(att.authData)?
+  if !passkeyRpOk(data)? passkeyNo("made for another site")?
+  if (data.flags & 1) == 0 passkeyNo("nobody was there (UP)")?
+  if data.credential == "" || data.credential != made.id passkeyNo("its id is not the one it says")?
+  if PasskeyCred.get(data.credential)? != none passkeyNo("that passkey is here already")?
+  let key = passkeyKey(data.cose)?
+  PasskeyCred.add({id: data.credential, user: row?.user ?? "", key: key[0], alg: key[1], counter: data.counter, transports: made.transports.join(","), name: name.slice(0, 60)})?
+  auth.secondFactor(row?.user ?? "", "passkey", true)?
+  // (Made just now by the person, checked it was them: their session has shown it.)
+  if (data.flags & 4) != 0 auth.secondPassed()?
+  log.info("passkey added", {user: row?.user ?? "", alg: key[1]})
+  return true
+
+// Begins a sign-in (or a check of someone signed in): a challenge, and which passkeys may
+// answer (none named: any of this site's on the device; the person chooses).
+server fn passkeySignInBegin(): PasskeyBegun requires anyone limit 20 per minute by ip
+  let me = auth.me()?
+  let owed = auth.owed()?
+  let user = me?.id ?? owed?.id ?? ""
+  let made = passkeyChallenge(user, "webauthn.get")?
+  let allow = user == "" ? [] : (PasskeyCred.find({user})?).map(c => ({type: "public-key", id: c.id}))
+  return {handle: made[0], options: {challenge: made[1], rpId: passkeyRpId(), allowCredentials: allow, userVerification: user == "" ? "required" : "preferred", timeout: 300000}}
+
+// The passkey's answer, checked: whose it is, and that they hold it now. Gives their id.
+fn passkeyAsserted(handle: string, got: PasskeyGot): json
+  let row = passkeySpend(handle, "webauthn.get")?
+  if row == none passkeyNo("that was not begun here, or took too long, or was used")?
+  let cred = PasskeyCred.get(got.id)?
+  if cred == none passkeyNo("no such passkey here")?
+  // (A challenge made for one person is answered by their passkeys only.)
+  if row?.user != "" && row?.user != cred?.user passkeyNo("another person's passkey")?
+  let client = passkeyClient(got.clientData, "webauthn.get", row?.challenge ?? "")?
+  let auth1 = bytes.base64url(got.authenticator) else bytes("")
+  let data = passkeyData(auth1)?
+  if !passkeyRpOk(data)? passkeyNo("made for another site")?
+  if (data.flags & 1) == 0 passkeyNo("nobody was there (UP)")?
+  if got.userHandle != "" && got.userHandle != passkeyHandleOf(cred?.user ?? "")? passkeyNo("its user handle is another's")?
+  let signed = bytes.join([auth1, bytes.hex(crypto.hash(client)?)?])
+  let signature = bytes.base64url(got.signature) else bytes("")
+  let good = crypto.verify(cred?.key, signed, signature, {alg: cred?.alg ?? "", der: cred?.alg == "ES256"}) else false
+  if !good passkeyNo("its signature is not that passkey's")?
+  // A counter that does not go up is a passkey copied (if the device counts at all).
+  if (data.counter != 0 || (cred?.counter ?? 0) != 0) && data.counter <= (cred?.counter ?? 0)
+    log.warn("passkey: its counter went back; it may have been copied", {user: cred?.user ?? "", was: cred?.counter ?? 0, now: data.counter})
+    passkeyNo("its counter went back")?
+  PasskeyCred.set(cred?.id ?? "", {counter: data.counter, last: now()})?
+  return {user: cred?.user ?? "", verified: (data.flags & 4) != 0}
+
+// Signs in with a passkey. One that checked it was the person is both factors.
+server fn passkeySignInFinish(handle: string, got: PasskeyGot): string requires anyone limit 20 per minute by ip
+  let found = passkeyAsserted(handle, got)?
+  if !found.verified passkeyNo("it did not check it was you (no PIN, face or fingerprint)")?
+  let owed = auth.owed()?
+  let me = auth.me()?
+  if (owed != none && owed.id == found.user) || (me != none && me.id == found.user)
+    return (auth.secondPassed()?).email
+  return (auth.signInAs(found.user, {second: true})?).email
+
+// A passkey as the second factor of whoever owes one, or is asked for one again.
+server fn passkeyCheck(handle: string, got: PasskeyGot): bool requires anyone limit 20 per minute by ip
+  let found = passkeyAsserted(handle, got)?
+  let who = auth.me()? ?? auth.owed()?
+  if who == none || who.id != found.user passkeyNo("not the passkey of who is signing in")?
+  auth.secondPassed()?
+  return true
+
+server fn passkeyList(): PasskeyShown[] requires signedIn
+  let me = auth.me()?
+  return (PasskeyCred.find({user: me?.id ?? ""}, {order: "made"})?).map(c => ({id: c.id, name: c.name, made: c.made, last: c.last}))
+
+server fn passkeyRemove(id: string): bool requires secondFactor(5) limit 10 per hour
+  let me = auth.me()?
+  let user = me?.id ?? ""
+  let gone = PasskeyCred.del({id, user})?
+  if PasskeyCred.count({user})? == 0 auth.secondFactor(user, "passkey", false)?
+  return gone == 1
+
+// Passkeys' challenges that were never answered go after their time.
+server every 900000 once
+  PasskeyChallenge.del({until: before(now())})?
+
+// ---- The page's half
+
+// Makes a passkey on this device for whoever is signed in: `press=passkeyAdd`.
+action passkeyAdd
+  let begun = passkeyRegisterBegin()?
+  let made = passkey.create(begun.options)?
+  passkeyRegisterFinish(begun.handle, made, "")?
+
+// Signs in with a passkey: `press=passkeySignIn`.
+action passkeySignIn
+  let begun = passkeySignInBegin()?
+  let got = passkey.get(begun.options)?
+  passkeySignInFinish(begun.handle, got)?

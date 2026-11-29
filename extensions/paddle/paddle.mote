@@ -1,0 +1,374 @@
+// Paddle Billing: a merchant of record. Paddle sells to the buyer, owes and remits the sales
+// tax and VAT, sends the receipts and invoices, and pays the program's business out; the
+// program says what is sold and hears what was bought. Over Paddle's own HTTP API. Taken with
+//
+//   use "pkg:paddle/paddle.mote"          the API
+//   use "pkg:paddle/webhooks.mote"        Paddle's events, checked and kept, into the
+//                                         program's hooks and the PaddleSubscriptionKept model
+//
+// Settings of the back end's surroundings:
+//
+//   PADDLE_KEY        the API key (pdl_sdbx_apikey_… in the sandbox, pdl_live_apikey_… live),
+//                     read with `secret`: never logged, never sent to a page.
+//   PADDLE_LIVE       "1" for the live API (api.paddle.com). Unset: the sandbox
+//                     (sandbox-api.paddle.com).
+//   PADDLE_API        another address for the API (a stand-in, in tests).
+//   PADDLE_PRICES     the prices a person may buy with `paddleBuy` / PaddleButton, with commas
+//                     between (pri_…); or the program's own `fn paddleSells`.
+//   PADDLE_CHECKOUT   the address of the program's checkout page (Paddle's "default payment
+//                     link"), if it is not the one set in Paddle's dashboard.
+//
+// Every call can fail, with a sentence (Paddle's own `detail`) and a kind: "invalid" (a field:
+// `data.field`), "auth", "conflict" (`data.code`: customer_already_exists, …), "limited",
+// "paddle" (5xx), "offline"; `data: {status, type, code, field, request}`.
+//
+// Paddle keeps no idempotency key: a POST is made once (never tried again by itself), and
+// what it made is kept by the program (a customer by its address, a transaction by its id).
+wants fn paddleSells(price: string): bool = paddleListed(price)
+
+fn paddleListed(price: string): bool = env("PADDLE_PRICES").split(",").map(p => p.trim()).includes(price)
+
+fn paddleBase(): string
+  if env("PADDLE_API") != "" return env("PADDLE_API")
+  return env("PADDLE_LIVE") == "1" ? "https://api.paddle.com" : "https://sandbox-api.paddle.com"
+
+fn paddleText(v: json): string
+  let t = `${v}`
+  return v == t ? t : ""
+
+// Paddle writes an amount as text, in the currency's smallest unit ("1200"): here, a number.
+fn paddleNum(v: json): number = Number(v ?? 0) || 0
+
+// A moment Paddle writes (RFC 3339, "2026-11-27T10:00:00.123456Z"), in milliseconds: 0 for none.
+fn paddleTime(v: json): number
+  let m = re.find(paddleText(v), r"^(?<y>\d{4})-(?<mo>\d\d)-(?<d>\d\d)T(?<h>\d\d):(?<mi>\d\d):(?<s>\d\d)(?<f>\.\d+)?(?<z>Z|[+-]\d\d:\d\d)$")
+  if m == none return 0
+  let n = m.named
+  let at = time.of({year: Number(n.y), month: Number(n.mo), day: Number(n.d), hour: Number(n.h), minute: Number(n.mi), second: Number(n.s)}, "UTC")
+  let part = n.f == "" ? 0 : Math.floor(Number(`0${n.f}`) * 1000)
+  let shift = n.z == "Z" ? 0 : (n.z.startsWith("-") ? -1 : 1) * (Number(n.z.slice(1, 3)) * 60 + Number(n.z.slice(4, 6))) * 60000
+  return at + part - shift
+
+// A moment as Paddle takes one.
+fn paddleStamp(ms: number): string = `${time.stamp(ms, "UTC")}:00Z`
+
+fn paddleKind(status: number, code: string): string
+  if status == 401 || status == 403 return "auth"
+  if status == 409 || code.endsWith("_already_exists") || code == "conflict" return "conflict"
+  if status == 429 return "limited"
+  if status >= 500 return "paddle"
+  return "invalid"
+
+fn paddleAnswer(what: string, a: json): json
+  if a.ok return a.json ?? {}
+  let e = a.json?.error
+  let errors: json[] = e?.errors ?? []
+  let first = errors.length > 0 ? errors[0] : none
+  let code = paddleText(e?.code)
+  let detail = paddleText(e?.detail)
+  let said = paddleText(first?.message)
+  let words = detail != "" ? (said != "" ? `${detail}: ${said}` : detail) : `Paddle could not ${what} (${a.status})`
+  let data = {status: a.status, type: paddleText(e?.type), code, field: paddleText(first?.field), request: paddleText(a.json?.meta?.request_id)}
+  log.warn(`paddle: ${what} was refused`, data)
+  fail(words, {kind: paddleKind(a.status, code), data})?
+  return none
+
+// One request to Paddle: the key as a bearer, `Paddle-Version: 1`, JSON. A GET is tried
+// again on 429 and 5xx (after what Retry-After says); a write is made once.
+fn paddleCall(method: string, path: string, body: json): json
+  let url = path.startsWith("http") ? path : `${paddleBase()}${path}`
+  let what = `${method} ${url.slice(paddleBase().length).split("?")[0]}`
+  let auth = {bearer: secret("PADDLE_KEY")}
+  let headers = {"paddle-version": "1"}
+  if method == "GET"
+    let a = net.send("GET", url, {auth, headers, retries: 2, timeout: 30000}) else err => fail(`Paddle did not answer (${what})`, {kind: "offline", data: {status: 0}})?
+    return paddleAnswer(what, a)?
+  let a = net.send(method, url, {auth, headers: {...headers, "content-type": "application/json"}, body: body ?? {}, timeout: 30000}) else err => fail(`Paddle did not answer (${what}): whether it was done is not known, so look before asking again`, {kind: "offline", data: {status: 0}})?
+  return paddleAnswer(what, a)?
+
+// Every page of a list (`meta.pagination.next`), up to `most` rows.
+fn paddleAll(path: string, most: number): json[]
+  let out: json[] = []
+  let next = path
+  while next != "" && out.length < most
+    let page = paddleCall("GET", next, none)?
+    let rows: json[] = page.data ?? []
+    for r in rows
+      out.push(r)
+    let more = page.meta?.pagination?.has_more == true
+    let after = paddleText(page.meta?.pagination?.next)
+    // (Only a next page at Paddle's own address is followed.)
+    next = more && rows.length > 0 && after.startsWith(paddleBase()) ? after : ""
+  return out
+
+// ---- What comes back, typed
+
+shape PaddleProduct
+  id: string
+  name: string
+  description: string
+  // "standard", "digital-goods", "saas", …: what Paddle taxes it as.
+  taxCategory: string
+  // "active" or "archived".
+  status: string
+
+shape PaddlePrice
+  id: string
+  product: string
+  name: string
+  description: string
+  // In the currency's smallest unit (cents).
+  amount: number
+  currency: string
+  // For a recurring price: "day", "week", "month", "year", and how many; "" for one-off.
+  interval: string
+  frequency: number
+  trialInterval: string
+  trialFrequency: number
+  status: string
+
+shape PaddleCustomer
+  id: string
+  email: string
+  name: string
+  user: string
+
+shape PaddleTransaction
+  id: string
+  // "draft", "ready", "billed", "paid", "completed", "canceled", "past_due".
+  status: string
+  customer: string
+  subscription: string
+  // Where the buyer pays: the checkout page with `?_ptxn=<id>`. "" once it is paid.
+  checkout: string
+  // The grand total, tax in, in the currency's smallest unit.
+  total: number
+  tax: number
+  currency: string
+  user: string
+  // "web", "api", "subscription_recurring", "subscription_update", …
+  origin: string
+  invoice: string
+
+shape PaddleItem
+  price: string
+  product: string
+  quantity: number
+
+shape PaddleSubscription
+  id: string
+  // "active", "trialing", "past_due", "paused", "canceled".
+  status: string
+  customer: string
+  user: string
+  items: PaddleItem[]
+  // The first item's (most have one).
+  price: string
+  product: string
+  quantity: number
+  currency: string
+  // Moments, in milliseconds (0: none).
+  periodEnd: number
+  nextBilled: number
+  canceledAt: number
+  pausedAt: number
+  // A change waiting for its moment: "cancel", "pause" or "resume", and when.
+  scheduled: string
+  scheduledAt: number
+  // Paddle's pages for the subscriber: a new card, and cancelling.
+  updateCard: string
+  cancelPage: string
+
+shape PaddlePreview
+  // What would be charged now (or credited: negative), and on the next bill, tax in.
+  now: number
+  next: number
+  currency: string
+  // "charge", "credit" or "" (nothing now).
+  action: string
+
+shape PaddleAdjustment
+  id: string
+  // "pending_approval", "approved", "rejected", "reversed": Paddle approves a refund.
+  status: string
+  action: string
+  transaction: string
+  amount: number
+  currency: string
+
+fn paddleProductOf(j: json): PaddleProduct
+  return {id: paddleText(j.id), name: paddleText(j.name), description: paddleText(j.description), taxCategory: paddleText(j.tax_category), status: paddleText(j.status)}
+
+fn paddlePriceOf(j: json): PaddlePrice
+  return {id: paddleText(j.id), product: paddleText(j.product_id), name: paddleText(j.name), description: paddleText(j.description), amount: paddleNum(j.unit_price?.amount), currency: paddleText(j.unit_price?.currency_code), interval: paddleText(j.billing_cycle?.interval), frequency: paddleNum(j.billing_cycle?.frequency), trialInterval: paddleText(j.trial_period?.interval), trialFrequency: paddleNum(j.trial_period?.frequency), status: paddleText(j.status)}
+
+fn paddleCustomerOf(j: json): PaddleCustomer
+  return {id: paddleText(j.id), email: paddleText(j.email), name: paddleText(j.name), user: paddleText(j.custom_data?.user)}
+
+fn paddleTransactionOf(j: json): PaddleTransaction
+  let totals = j.details?.totals
+  return {id: paddleText(j.id), status: paddleText(j.status), customer: paddleText(j.customer_id), subscription: paddleText(j.subscription_id), checkout: paddleText(j.checkout?.url), total: paddleNum(totals?.grand_total ?? totals?.total), tax: paddleNum(totals?.tax), currency: paddleText(j.currency_code), user: paddleText(j.custom_data?.user), origin: paddleText(j.origin), invoice: paddleText(j.invoice_number)}
+
+fn paddleSubscriptionOf(j: json): PaddleSubscription
+  let rows: json[] = j.items ?? []
+  let items = rows.map(i => ({price: paddleText(i.price?.id ?? i.price_id), product: paddleText(i.price?.product_id ?? i.product?.id), quantity: paddleNum(i.quantity)}))
+  let first = items.length > 0 ? items[0] : none
+  return {id: paddleText(j.id), status: paddleText(j.status), customer: paddleText(j.customer_id), user: paddleText(j.custom_data?.user), items, price: first?.price ?? "", product: first?.product ?? "", quantity: first?.quantity ?? 0, currency: paddleText(j.currency_code), periodEnd: paddleTime(j.current_billing_period?.ends_at), nextBilled: paddleTime(j.next_billed_at), canceledAt: paddleTime(j.canceled_at), pausedAt: paddleTime(j.paused_at), scheduled: paddleText(j.scheduled_change?.action), scheduledAt: paddleTime(j.scheduled_change?.effective_at), updateCard: paddleText(j.management_urls?.update_payment_method), cancelPage: paddleText(j.management_urls?.cancel)}
+
+fn paddleAdjustmentOf(j: json): PaddleAdjustment
+  return {id: paddleText(j.id), status: paddleText(j.status), action: paddleText(j.action), transaction: paddleText(j.transaction_id), amount: paddleNum(j.totals?.total), currency: paddleText(j.currency_code ?? j.totals?.currency_code)}
+
+// ---- Products and prices (made in Paddle's dashboard, or its API)
+
+fn paddleProducts(): PaddleProduct[] = paddleAll("/products?status=active&per_page=200", 1000)?.map(paddleProductOf)
+
+// The prices on sale (of one product, or "" for all), every page.
+fn paddlePrices(product: string): PaddlePrice[]
+  let q = net.form({status: "active", product_id: product == "" ? none : product, per_page: 200})
+  return paddleAll(`/prices?${q}`, 1000)?.map(paddlePriceOf)
+
+fn paddlePriceGet(id: string): PaddlePrice = paddlePriceOf(paddleCall("GET", `/prices/${url.encode(id)}`, none)?.data)
+
+// ---- Customers
+
+// Which Paddle customer an account of the program's is: kept here, made at Paddle the first
+// time (or found, when Paddle has one of that address already).
+model PaddleLink
+  user: string key
+  customer: string
+  at: time = now
+  unique customer
+
+fn paddleCustomerFor(user: string, email: string): string
+  let kept = PaddleLink.get(user)?
+  if kept != none return kept.customer
+  let made = paddleCall("POST", "/customers", {email, custom_data: {user}}) else err => ({moteFailed: true, kind: err.kind, words: `${err}`, data: err.data})
+  let id = paddleText(made?.data?.id)
+  if made?.moteFailed == true
+    if made.kind != "conflict" fail(`${made.words}`, {kind: `${made.kind}`, data: made.data})?
+    let found: json[] = paddleCall("GET", `/customers?${net.form({email})}`, none)?.data ?? []
+    if found.length == 0 fail(`${made.words}`, {kind: "conflict", data: made.data})?
+    id = paddleText(found[0].id)
+  PaddleLink.add({user, customer: id}) else none
+  return PaddleLink.get(user)?.customer ?? id
+
+fn paddleUserOf(customer: string): string = PaddleLink.one({customer})?.user ?? ""
+
+fn paddleCustomerGet(id: string): PaddleCustomer = paddleCustomerOf(paddleCall("GET", `/customers/${url.encode(id)}`, none)?.data)
+
+// ---- Transactions: what a checkout is. One made here, with its items, is "ready", and its
+// `checkout` is where the buyer pays.
+
+shape PaddleBuyItem
+  price: string
+  quantity: number?
+
+shape PaddleCheckoutAsk
+  items: PaddleBuyItem[]
+  customer: string?
+  // The program's account it is for (custom_data.user: on the transaction, and on the
+  // subscription it makes).
+  user: string?
+  // A discount of Paddle's (dsc_…).
+  discount: string?
+
+fn paddleCheckout(ask: PaddleCheckoutAsk): PaddleTransaction
+  if ask.items.length == 0 fail("a checkout sells something: give it items", {kind: "invalid"})?
+  let items = ask.items.map(i => ({price_id: i.price, quantity: i.quantity ?? 1}))
+  let page = env("PADDLE_CHECKOUT")
+  let body = {items, customer_id: ask.customer, custom_data: ask.user == none ? none : {user: ask.user}, discount_id: ask.discount, collection_mode: "automatic", checkout: page == "" ? none : {url: page}}
+  return paddleTransactionOf(paddleCall("POST", "/transactions", body)?.data)
+
+fn paddleTransactionGet(id: string): PaddleTransaction = paddleTransactionOf(paddleCall("GET", `/transactions/${url.encode(id)}`, none)?.data)
+
+// The address of a paid transaction's invoice, as a PDF (Paddle's: it lasts an hour).
+fn paddleInvoice(id: string): string = paddleText(paddleCall("GET", `/transactions/${url.encode(id)}/invoice`, none)?.data?.url)
+
+// ---- Subscriptions: made by a paid transaction of a recurring price.
+
+fn paddleSubscriptionGet(id: string): PaddleSubscription = paddleSubscriptionOf(paddleCall("GET", `/subscriptions/${url.encode(id)}`, none)?.data)
+
+fn paddleSubscriptions(customer: string): PaddleSubscription[] = paddleAll(`/subscriptions?${net.form({customer_id: customer, per_page: 200})}`, 200)?.map(paddleSubscriptionOf)
+
+// How a change is billed: "prorated_immediately" (the difference now), "prorated_next_billing_period"
+// (on the next bill), "full_immediately", "full_next_billing_period", or "do_not_bill".
+fn paddleProration(how: string): string
+  let known = ["prorated_immediately", "prorated_next_billing_period", "full_immediately", "full_next_billing_period", "do_not_bill"]
+  return known.includes(how) ? how : ""
+
+// Other items (prices and quantities: the whole list, as it is to be) for a subscription.
+fn paddleChange(id: string, items: PaddleBuyItem[], proration: string): PaddleSubscription
+  let how = paddleProration(proration)
+  if how == "" fail(`a change is billed one of five ways ("prorated_immediately", …), not "${proration}"`, {kind: "invalid"})?
+  let body = {items: items.map(i => ({price_id: i.price, quantity: i.quantity ?? 1})), proration_billing_mode: how}
+  return paddleSubscriptionOf(paddleCall("PATCH", `/subscriptions/${url.encode(id)}`, body)?.data)
+
+// What that change would charge, now and on the next bill, without making it.
+fn paddlePreview(id: string, items: PaddleBuyItem[], proration: string): PaddlePreview
+  let how = paddleProration(proration)
+  if how == "" fail(`a change is billed one of five ways ("prorated_immediately", …), not "${proration}"`, {kind: "invalid"})?
+  let body = {items: items.map(i => ({price_id: i.price, quantity: i.quantity ?? 1})), proration_billing_mode: how}
+  let j = paddleCall("PATCH", `/subscriptions/${url.encode(id)}/preview`, body)?.data
+  let result = j?.update_summary?.result
+  let action = paddleText(result?.action)
+  let amount = paddleNum(result?.amount)
+  return {now: action == "credit" ? -amount : amount, next: paddleNum(j?.next_transaction?.details?.totals?.total), currency: paddleText(j?.currency_code), action}
+
+// Cancels at the end of the period that is paid for (`atEnd`), or now.
+fn paddleCancel(id: string, atEnd: bool): PaddleSubscription
+  let body = {effective_from: atEnd ? "next_billing_period" : "immediately"}
+  return paddleSubscriptionOf(paddleCall("POST", `/subscriptions/${url.encode(id)}/cancel`, body)?.data)
+
+// Takes back a cancel (or a pause) that is waiting for the period's end.
+// (Paddle is told `scheduled_change: null`, which a record here cannot say: so it is written out.)
+fn paddleKeep(id: string): PaddleSubscription = paddleSubscriptionOf(paddleCall("PATCH", `/subscriptions/${url.encode(id)}`, "{\"scheduled_change\":null}")?.data)
+
+// Pauses: at the period's end (`atEnd`) or now; until `resumeAt` (ms; 0: until resumed).
+fn paddlePause(id: string, atEnd: bool, resumeAt: number): PaddleSubscription
+  let body = {effective_from: atEnd ? "next_billing_period" : "immediately", resume_at: resumeAt > 0 ? paddleStamp(resumeAt) : none}
+  return paddleSubscriptionOf(paddleCall("POST", `/subscriptions/${url.encode(id)}/pause`, body)?.data)
+
+fn paddleResume(id: string): PaddleSubscription = paddleSubscriptionOf(paddleCall("POST", `/subscriptions/${url.encode(id)}/resume`, {effective_from: "immediately"})?.data)
+
+// ---- Refunds: an adjustment, which Paddle approves (status "pending_approval" until then).
+
+fn paddleRefund(transaction: string, reason: string): PaddleAdjustment
+  let body = {action: "refund", type: "full", transaction_id: transaction, reason: reason == "" ? "Asked for by the customer" : reason}
+  return paddleAdjustmentOf(paddleCall("POST", "/adjustments", body)?.data)
+
+// ---- The portal: Paddle's pages where a customer sees their payments, changes their card, cancels.
+
+fn paddlePortal(customer: string, subscriptions: string[]): string
+  let j = paddleCall("POST", `/customers/${url.encode(customer)}/portal-sessions`, {subscription_ids: subscriptions})?.data
+  return paddleText(j?.urls?.general?.overview)
+
+// ---- For a page: buying and managing, for whoever is signed in
+
+// A checkout of a price the program sells (`paddleSells`: PADDLE_PRICES), for whoever is
+// signed in, as their own customer: the address where they pay.
+server fn paddleBuy(price: string): string requires signedIn limit 20 per minute
+  if !paddleSells(price) fail("That is not for sale here.", {kind: "refused"})?
+  let me = auth.me()?
+  let customer = paddleCustomerFor(me?.id ?? "", me?.email ?? "")?
+  let made = paddleCheckout({items: [{price, quantity: 1}], customer, user: me?.id ?? ""})?
+  return made.checkout
+
+// The portal, for whoever is signed in: "" for someone who never paid.
+server fn paddleManage(): string requires signedIn limit 20 per minute
+  let me = auth.me()?
+  let kept = PaddleLink.get(me?.id ?? "")?
+  if kept == none return ""
+  return paddlePortal(kept.customer, [])?
+
+action paddleGo(price: string)
+  let to = paddleBuy(price)?
+  go(to)
+
+action paddleManageGo
+  let to = paddleManage()?
+  if to != "" go(to)
+
+// A button that sends whoever is signed in to the checkout of a price.
+component PaddleButton(price: string, label: string?)
+  button (label ?? "Buy") press=paddleGo(price) disabled=pending(paddleGo)
+  text (failure(paddleGo) ?? "") color=danger font-size=13

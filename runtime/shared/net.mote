@@ -1,0 +1,458 @@
+// `net`: requests to other machines, from the page or from the back end.
+
+// JSON in and out; any status outside 200–299 is a failure, which says the
+// status and what the answer's body said. `body` is sent as JSON when there is
+// one; `options` are fetch's own. What comes back is read as `reading` says:
+// 2 gives bytes, any other truthy value text, and nothing JSON (or none, for
+// an answer that says it has no content).
+host TextEncoder, crypto, btoa, ReadableStream
+
+part NET
+  let netLineEnds as nle = new RegExp(r"\r\n|\r", "g")
+  // Statuses worth a second try: the service was busy, or broke, or a gateway did.
+  let netAgain as nag = [408, 425, 429, 500, 502, 503, 504]
+
+  fn netRequest(method, url, body, options, reading) as NET
+    let answer = wait fetch(url, {
+      ...options
+      method
+      headers: {...(body != undefined && {"content-type": "application/json"}), ...options?.headers}
+      body: body != undefined ? JSON.stringify(body) : undefined
+    })
+    if !answer.ok
+      let said = ""
+      try
+        said = (wait answer.text()).trim().slice(0, 500)
+      catch
+        said = ""
+      throw Object.assign(Error(answer.status + " " + answer.statusText + (said ? ": " + said : "")), {status: answer.status})
+    if reading == 2
+      return new Uint8Array(wait answer.arrayBuffer())
+    if reading
+      return answer.text()
+    return answer.status == 204 ? none : answer.json()
+
+  // A request as `net.send` and `net.stream` make it: any method, the headers
+  // given, and a body that is text (sent as it is), bytes (as they are) or
+  // anything else (as JSON, and said to be). What comes back is the answer as
+  // fetch gives it, with what stops it and the timer that will.
+  // `redirect`: "follow" (fetch's own way), "manual" (a 3xx is the answer), "error".
+  // `hop` is the back end's (`server/net.mote`): one step of a request it leads
+  // itself, to an address it has looked up and checked ({target, host, name,
+  // method, body, drop, stopper, timer}).
+  // `net.form(record)`, and a request's `form:`: a record as a form
+  // (application/x-www-form-urlencoded), the way services that take forms read
+  // one: a record inside is `a[b]=…`, a list `a[0]=…`; none is left out; true and
+  // false are the words. Keys keep the order they were written in.
+  fn netForm(value) as NFM
+    let out = []
+    fn add(name, v)
+      if v == none
+        return
+      if Array.isArray(v)
+        v.forEach((x, i) => add(`${name}[${i}]`, x))
+      else if typeof v == "object" && !(v instanceof Uint8Array)
+        for key k in v
+          add(name ? `${name}[${k}]` : k, v[k])
+      else
+        out.push(encodeURIComponent(name) + "=" + encodeURIComponent(String(v)))
+    if value == none || typeof value != "object"
+      throw Error("net: a form is a record of fields: {name: \"Ada\", items: [{price: \"p_1\"}]}")
+    add("", value)
+    return out.join("&")
+
+  // A request's `multipart:` (multipart/form-data, RFC 7578): each field is a
+  // text, bytes (a file named for the field), a file `{data, name, type}`, or a
+  // list of those (the field said once for each). The body is bytes, with the
+  // boundary in what its type says.
+  fn netParts(parts) as nmp
+    let text = new TextEncoder()
+    let boundary = "----mote" + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("")
+    let quote = name => String(name).replaceAll("\"", "%22").replaceAll("\r", "%0D").replaceAll("\n", "%0A")
+    let pieces = []
+    let one = (name, v) =>
+      if v == none
+        return
+      let file = v instanceof Uint8Array ? {data: v, name} : typeof v == "object" ? v : none
+      let head = `--${boundary}\r\ncontent-disposition: form-data; name="${quote(name)}"`
+      if file
+        let data = file.data instanceof Uint8Array ? file.data : text.encode(String(file.data ?? ""))
+        head += `; filename="${quote(file.name ?? name)}"\r\ncontent-type: ${file.type ?? "application/octet-stream"}\r\n\r\n`
+        pieces.push(text.encode(head), data, text.encode("\r\n"))
+      else
+        pieces.push(text.encode(head + "\r\n\r\n" + String(v) + "\r\n"))
+    for key name in parts
+      let v = parts[name]
+      if Array.isArray(v)
+        v.forEach(x => one(name, x))
+      else
+        one(name, v)
+    pieces.push(text.encode(`--${boundary}--\r\n`))
+    let size = pieces.reduce((n, piece) => n + piece.length, 0)
+    let body = new Uint8Array(size)
+    let at = 0
+    for piece in pieces
+      body.set(piece, at)
+      at += piece.length
+    return {body, type: "multipart/form-data; boundary=" + boundary}
+
+  // A request's `auth:`: `{bearer: token}`, or `{user, password}` (Basic, the two
+  // as UTF-8). Said as the `authorization` header.
+  fn netAuth(auth) as nau
+    if auth.bearer != none
+      return "Bearer " + auth.bearer
+    if auth.user != none
+      let raw = new TextEncoder().encode(`${auth.user}:${auth.password ?? ""}`)
+      return "Basic " + btoa(Array.from(raw, b => String.fromCharCode(b)).join(""))
+    throw Error("net: `auth` is {bearer: token} or {user, password}")
+
+  // How long a `retry-after` says to wait, in milliseconds (seconds, or a date); none if it says nothing.
+  fn netRetryAfter(said) as nra
+    if said == none || said == ""
+      return none
+    let seconds = Number(said)
+    if Number.isFinite(seconds)
+      return Math.max(0, seconds * 1000)
+    let at = Date.parse(said)
+    return Number.isFinite(at) ? Math.max(0, at - Date.now()) : none
+
+  // A wait between two tries. In a test (`mote test`) there is none: the test's answers are said, not waited for.
+  fn netPause(ms) as npz = globalThis.moteNoWait ? Promise.resolve() : new Promise(ok => setTimeout(ok, ms))
+
+  // A request asked once, or (`retries: n`) again up to n more times when no
+  // answer came or the answer was one of `netAgain`: after what its
+  // `retry-after` says, else half a second, a second, two, … (eight at most),
+  // each give or take a half. A wait longer than `retryWait` (a minute unsaid)
+  // is not waited: that answer is the answer. A POST or PATCH is tried again
+  // only with an idempotency key, so that the service does it once.
+  fn netTries(method, url, options, ask) as ntr
+    let o = options ?? {}
+    let most = o.retries ?? 0
+    let verb = String(method).toUpperCase()
+    let again = o.retryOn ?? netAgain
+    // (`retryOn: [429, 529]`: only answers that say nothing was done, "too many" and "overloaded",
+    // are tried again; then a POST needs no key, and one that got no answer is not sent again.)
+    let refusals = o.retryOn != none && o.retryOn.length > 0 && o.retryOn.every(s => s == 429 || s == 529)
+    let keyed = !!o.idempotency || Object.keys(o.headers ?? {}).some(k => k.toLowerCase() == "idempotency-key")
+    if most > 0 && (verb == "POST" || verb == "PATCH") && !keyed && !refusals
+      throw Error(`net: a ${verb} is tried again only with an idempotency key (\`idempotency: uid()\`, kept with what it is for), so that the service does it once however often it is sent`)
+    let tries = 0
+    while true
+      tries += 1
+      let asked = none
+      let failed = none
+      try
+        asked = wait ask(method, url, options)
+      catch e
+        failed = e
+      let status = asked?.answer.status
+      // (A host whose breaker is open (net.breaker) is not asked again before its rest is over.)
+      if tries > most || (!failed && !again.includes(status)) || (failed && refusals && !keyed && verb != "GET") || failed?.more?.until != none
+        if failed
+          throw failed
+        asked.tries = tries
+        return asked
+      // (`retry-after-ms`, in milliseconds, where a service says it so: OpenAI's.)
+      let ms = Number(asked?.answer.headers.get("retry-after-ms") ?? "")
+      let after = asked ? (asked.answer.headers.get("retry-after-ms") && Number.isFinite(ms) ? Math.max(0, ms) : netRetryAfter(asked.answer.headers.get("retry-after"))) : none
+      if after != none && after > (o.retryWait ?? 60000)
+        asked.tries = tries
+        return asked
+      if asked
+        clearTimeout(asked.timer)
+        try
+          wait asked.answer.body?.cancel()
+        catch
+          asked = none
+      wait netPause(after ?? Math.min(500 * 2 ** (tries - 1), 8000) * (0.5 + Math.random()))
+
+  // What a request's options send, and the type it is said to be: `body` as text
+  // or bytes as it is, else as JSON; `form` as a form; `multipart` as parts.
+  fn netBody(o) as nbo
+    if [o.body, o.form, o.multipart].filter(x => x != none).length > 1
+      throw Error("net: a request has one body: `body`, `form` or `multipart`")
+    if o.form != none
+      return {body: netForm(o.form), type: "application/x-www-form-urlencoded"}
+    if o.multipart != none
+      return netParts(o.multipart)
+    let body = o.body ?? undefined
+    // (A file the back end sends, `body: {file}`: opened again for each try, read from the disk
+    // as it goes. server/net.mote, NFB.)
+    if body?.moteFile
+      return body.open()
+    if body != undefined && typeof body != "string" && !(body instanceof Uint8Array)
+      return {body: JSON.stringify(body), type: "application/json"}
+    return {body, type: none}
+
+  fn netAsk(method, url, options, hop) as nask
+    let o = options ?? {}
+    if o.public && !hop
+      throw Error("net: `public: true` is the back end's: a page's requests are the browser's to make")
+    if o.redirect != none && !["follow", "manual", "error"].includes(o.redirect)
+      throw Error("net: `redirect` is \"follow\", \"manual\" or \"error\", not " + JSON.stringify(o.redirect))
+    let headers = {}
+    for key name in o.headers
+      if !hop?.drop?.includes(name.toLowerCase())
+        headers[name.toLowerCase()] = String(o.headers[name])
+    if o.auth != none && !hop?.drop?.includes("authorization")
+      headers.authorization = netAuth(o.auth)
+    if o.idempotency != none
+      headers["idempotency-key"] = String(o.idempotency)
+    let made = hop ? {body: hop.body, type: hop.type, length: hop.length, streamed: hop.streamed} : netBody(o)
+    let body = made.body
+    if made.type && !hop?.drop?.includes("content-type") && (made.type.startsWith("multipart/") || headers["content-type"] == none)
+      headers["content-type"] = made.type
+    let stopper = hop?.stopper ?? new AbortController()
+    let timer = hop ? hop.timer : o.timeout ? setTimeout(() => stopper.abort(), o.timeout) : none
+    if made.length != none && !hop?.drop?.includes("content-length")
+      headers["content-length"] = String(made.length)
+    let how = {method: String(hop?.method ?? method).toUpperCase(), headers, body, signal: stopper.signal}
+    if made.streamed
+      how.duplex = "half"
+    if hop
+      how.redirect = "manual"
+      // (To an address, for a name: the request and the certificate are still the name's.)
+      if hop.name
+        headers.host = hop.host
+        how.tls = {serverName: hop.name, checkServerIdentity: hop.check}
+    else if o.redirect
+      how.redirect = o.redirect
+    // (`http2: true`: over HTTP/2, which Bun's fetch does not speak: the back end's own way, server/net.mote.)
+    if o.http2 && !globalThis.moteFetchTwo
+      throw Error("net: `http2: true` is the back end's")
+    try
+      let answer = wait (o.http2 && !hop ? globalThis.moteFetchTwo : fetch)(hop ? hop.target : url, how)
+      return {answer, stopper, timer, url: answer.url || url}
+    catch e
+      clearTimeout(timer)
+      throw Error(stopper.signal.aborted ? `net: no answer from ${url} in ${o.timeout} ms` : `net: no answer from ${url}: ${e?.message ?? e}`)
+
+  // An answer's headers as a record, each name in small letters.
+  fn netHeaders(answer) as nhd
+    let out = {}
+    answer.headers.forEach((value, name) => out[name.toLowerCase()] = value)
+    return out
+
+  // `net.send(method, url, options)`: any status is an answer. The body is
+  // read as text, and as JSON too where it is JSON; with `bytes: true`, as bytes.
+  // `url` is where the answer came from (after any redirects followed), and
+  // `location` the whole address a 3xx points at ("" when it points nowhere).
+  // `max`: the most bytes of body taken; a longer one is a failure.
+  // (`ask`: the back end's way of asking, where it has one.)
+  // (`write`: the back end's, where the answer goes to a file.)
+  fn netSend(method, url, options, ask, write) as NSD
+    let asked = wait netTries(method, url, options, ask ?? netAsk)
+    let answer = asked.answer
+    let headers = netHeaders(answer)
+    let location = ""
+    if answer.status >= 300 && answer.status < 400 && headers.location
+      try
+        location = new URL(headers.location, asked.url).href
+      catch
+        location = ""
+    let out = {status: answer.status, ok: answer.ok, url: asked.url, location, headers, text: "", json: none, bytes: new Uint8Array(0), tries: asked.tries, written: 0, size: 0}
+    // (`to: {path}` on the back end: the answer goes to a file as it arrives, server/net.mote.)
+    if write && answer.ok
+      return wait write(asked, out, options, url)
+    try
+      let raw = none
+      if options?.max != none && answer.body
+        // Piece by piece, so that an answer with no end is let go of at the cap.
+        let reader = answer.body.getReader()
+        let pieces = []
+        let size = 0
+        while true
+          let got = wait reader.read()
+          if got.done
+            break
+          size += got.value.length
+          if size > options.max
+            asked.stopper.abort()
+            throw Object.assign(Error(`net: the answer from ${url} is more than ${options.max} bytes`), {tooLong: true})
+          pieces.push(got.value)
+        raw = new Uint8Array(size)
+        let at = 0
+        for piece in pieces
+          raw.set(piece, at)
+          at += piece.length
+      if options?.bytes
+        out.bytes = raw ?? new Uint8Array(wait answer.arrayBuffer())
+        return out
+      out.text = raw ? new TextDecoder().decode(raw) : wait answer.text()
+    catch e
+      if e?.tooLong
+        throw e
+      throw Error(asked.stopper.signal.aborted ? `net: the answer from ${url} was not whole in ${options.timeout} ms` : `net: the answer from ${url} broke off: ${e?.message ?? e}`)
+    finally
+      clearTimeout(asked.timer)
+    let starts = out.text.trimStart()[0]
+    if String(out.headers["content-type"]).includes("json") || starts == "{" || starts == "["
+      try
+        out.json = JSON.parse(out.text)
+      catch
+        out.json = none
+    return out
+
+  // One event of a stream of them (text/event-stream): the lines between two
+  // blank ones. `event:` names it ("message" if nothing does), each `data:` is
+  // a line of its data, `id:` its id; a line that begins with `:` is a comment.
+  // None for a block that says nothing (comments alone).
+  fn netEvent(block) as nev
+    let event = ""
+    let id = ""
+    let data = []
+    for line in block.split("\n")
+      let colon = line.indexOf(":")
+      if colon == 0 || !line
+        continue
+      let field = colon < 0 ? line : line.slice(0, colon)
+      let value = colon < 0 ? "" : line.slice(colon + 1)
+      if value.startsWith(" ")
+        value = value.slice(1)
+      if field == "event"
+        event = value
+      else if field == "data"
+        data.push(value)
+      else if field == "id"
+        id = value
+    if !event && !data.length
+      return none
+    return {event: event ? event : "message", data: data.join("\n"), id}
+
+  // `net.stream(method, url, options)`: comes back when the answer has begun
+  // (its status and headers), with the body still on its way: `chunk()` is the
+  // next piece of its text, `event()` its next event, each none at the end;
+  // `rest()` is all that is left; `stop()` lets go of it.
+  fn netStream(method, url, options, ask) as NST
+    let asked = wait netTries(method, url, options, ask ?? netAsk)
+    // (The time allowed is for the answer to begin: a stream may go on as long as it likes.)
+    clearTimeout(asked.timer)
+    let answer = asked.answer
+    let reader = answer.body ? answer.body.getReader() : none
+    let decoder = new TextDecoder()
+    let ended = !reader
+    // Text read for `event()` and not yet given, with line ends made "\n"; and
+    // a "\r" at a piece's end, held until what follows it is known.
+    let waiting = ""
+    let held = ""
+    fn piece()
+      while !ended
+        let got = undefined
+        try
+          got = wait reader.read()
+        catch e
+          if ended
+            return none
+          ended = true
+          throw Error(`net: the answer from ${url} broke off: ${e?.message ?? e}`)
+        if got.done
+          ended = true
+          return none
+        let text = decoder.decode(got.value, {stream: true})
+        if text
+          return text
+      return none
+    // The next piece of the body as bytes, as it arrived (for a stream that is not text).
+    fn chunkBytes()
+      if waiting || held
+        let text = waiting + held
+        waiting = ""
+        held = ""
+        return new TextEncoder().encode(text)
+      while !ended
+        let got = undefined
+        try
+          got = wait reader.read()
+        catch e
+          if ended
+            return none
+          ended = true
+          throw Error(`net: the answer from ${url} broke off: ${e?.message ?? e}`)
+        if got.done
+          ended = true
+          return none
+        if got.value.length
+          return got.value
+      return none
+    fn chunk()
+      if waiting || held
+        let text = waiting + held
+        waiting = ""
+        held = ""
+        return text
+      return wait piece()
+    fn event()
+      while true
+        let end = waiting.indexOf("\n\n")
+        if end >= 0
+          let found = netEvent(waiting.slice(0, end))
+          waiting = waiting.slice(end + 2)
+          if found
+            return found
+          continue
+        let more = wait piece()
+        if more == none
+          // (An event the stream ended in the middle of is given as far as it got.)
+          let last = netEvent(waiting + (held ? "\n" : ""))
+          waiting = ""
+          held = ""
+          return last
+        more = held + more
+        held = ""
+        if more.endsWith("\r")
+          held = "\r"
+          more = more.slice(0, -1)
+        waiting += more.replace(netLineEnds, "\n")
+    fn rest()
+      let all = ""
+      while true
+        let text = wait chunk()
+        if text == none
+          return all
+        all += text
+    // What is left of the body as a stream of bytes, for a route that passes the answer on as
+    // it arrives (`return {stream: s}`): what was read already and not given goes first. A
+    // reader that goes lets go of the answer.
+    fn pass()
+      let first = waiting + held + decoder.decode()
+      waiting = ""
+      held = ""
+      let enc = new TextEncoder()
+      return new ReadableStream({
+        start: c =>
+          if first
+            c.enqueue(enc.encode(first))
+        pull: async c =>
+          if ended
+            c.close()
+            return
+          let got = undefined
+          try
+            got = wait reader.read()
+          catch e
+            ended = true
+            c.error(e)
+            return
+          if got.done
+            ended = true
+            c.close()
+            return
+          c.enqueue(got.value)
+        cancel: () =>
+          ended = true
+          asked.stopper.abort()
+      })
+    return {
+      status: answer.status
+      ok: answer.ok
+      url: asked.url
+      headers: netHeaders(answer)
+      chunk
+      chunkBytes
+      event
+      rest
+      pass
+      stop: () =>
+        ended = true
+        asked.stopper.abort()
+    }

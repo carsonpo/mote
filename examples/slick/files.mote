@@ -1,0 +1,876 @@
+// Slick: files. Sending any file with a message (picked, dropped on the
+// conversation, pasted), the tray of what is waiting above the composer, and
+// a message's files as it shows them. Around it:
+//   files_view.mote    the lightbox, previews, a file's menu (rename, share,
+//                      delete), the browsers (a channel's Files tab, and
+//                      /<slug>/files), the workspace's storage
+//   files_voice.mote   voice clips: recording, and the waveform that plays
+//   files_seed.mote    the demo's files (pictures, a sound, a PDF made here)
+//
+// How a file is kept. `Upload.file` is Mote's `file` field: the bytes go
+// straight to the back end's file store (`files.upload`, never through a
+// `server fn`), the row takes the file, and its address `file.url` is served
+// through the row: whoever asks is asked `Upload`'s `read` rule, so a file
+// in a private channel or a DM is fetched only by its members, and by
+// nobody else from the moment they are no longer one. The page adds the row
+// itself (the `add` rule: a member of the conversation); the hooks below say
+// everything the page cannot be trusted with: the name's kind (from the end
+// of the file's own name), the size, the size cap, the workspace's storage
+// limit, which message it belongs to.
+//
+// A row takes a file once (models.md), so a file shared to another
+// conversation is NOT the same stored file in a second row: it is a message
+// there that points at the Upload (`data.fileLink`), drawn as a card that
+// each reader's own rights fill in, or do not.
+//
+// Where the other files meet this one. The composer (composer.mote) draws
+// `FilesTray` and `VoiceBar` above its box and `ComposerFiles` in its bottom
+// row, under a conversation and under a thread alike; its `send` hands over
+// to `sendFiles` while anything waits in the tray, and a picture pasted into
+// its field comes here through `filesPasted`. `ComposerExtras` (extras.mote)
+// calls `filesPick(thread)` and `voiceStart(thread)` from its menu; `MessageExtras`
+// draws `FileExtras m=m` for a message of kind "file". `FilesZone`
+// (shell.mote) stands around the message list and the composer: it hears
+// files dropped on the conversation.
+//
+// With no line (offline.mote's `offDown`) nothing of a file is tried: a file
+// is not words, and is not kept in the outbox. What is in the tray stays
+// there, the tray says why, and it goes on by itself when the line is back.
+
+// ================================================================ the back end
+
+// The most one file may be (SLICK_MAX_FILE, in bytes; 50 MB unsaid). Mote's
+// own cap (MOTE_MAX_FILE, 100 MB) is above it.
+fn fileCap(): number
+  let n = Number(env("SLICK_MAX_FILE"))
+  return n > 0 ? n : 52428800
+
+fn sizeWords(n: number): string
+  if n < 1024 return `${n} B`
+  if n < 1048576 return `${Math.round(n / 1024)} KB`
+  if n < 1073741824 return `${(n / 1048576).toFixed(n < 10485760 ? 1 : 0)} MB`
+  return `${(n / 1073741824).toFixed(1)} GB`
+
+// A name as it is shown: its last part (no folder comes with it), nothing a
+// file system or a header would trip on, 120 letters at most.
+fn cleanName(given: string): string
+  let last = (given.split("/").at(-1) ?? "").split("\\").at(-1) ?? ""
+  let s = re.replace(re.replace(last, r"[\x00-\x1f\x7f<>:\x22|?*]+", " "), r"^[.\s]+", "").trim().slice(0, 120)
+  return s == "" ? "file" : s
+
+fn extOf(name: string): string = name.includes(".") ? (name.split(".").at(-1) ?? "").toLowerCase() : ""
+
+// A new name keeps the end the file came with: what it is does not change.
+fn renamed(to: string, was: string): string
+  let name = cleanName(to)
+  let end = extOf(was)
+  return end == "" || extOf(name) == end ? name : `${name}.${end}`
+
+fn storageUsed(ws: string): number
+  let rows: {n: number}[] = sql.run(sql.open("app")?, "select coalesce(sum(size), 0) n from Upload where workspace = ? and file is not null", [ws])?
+  return rows[0].n
+
+shape Storage
+  used: number
+  limit: number
+  count: number
+  // The most one file may be.
+  cap: number
+
+fn noStorage(): Storage = {used: 0, limit: 0, count: 0, cap: 52428800}
+
+// What a workspace's files come to, for its members (a guest is told the cap only).
+server live fn storageOf(ws: string): Storage
+  let m = memberIn(ws, callerId()?)?
+  let w = Workspace.get(ws)?
+  if m == none || w == none return noStorage()
+  if m.guest return {used: 0, limit: 0, count: 0, cap: fileCap()}
+  let rows: {n: number, c: number}[] = sql.run(sql.open("app")?, "select coalesce(sum(size), 0) n, count(*) c from Upload where workspace = ? and file is not null", [ws])?
+  return {used: rows[0].n, limit: w.storageLimit, count: rows[0].c, cap: fileCap()}
+
+// An admin says how much a workspace may hold.
+server fn setStorageLimit(ws: string, bytes: number): number requires signedIn
+  let uid = callerId()?
+  if !isAdmin(memberIn(ws, uid)?) fail("only admins may change the storage limit")?
+  if bytes < 1048576 || bytes > 1099511627776 fail("a limit is between 1 MB and 1 TB")?
+  Workspace.set(ws, {storageLimit: Math.round(bytes)})?
+  audit(ws, uid, "storage.limit", ws, {to: Math.round(bytes)})?
+  return 1
+
+server after Workspace.change(was, now)
+  if was.storageLimit != now.storageLimit changed("storageOf", now.id)
+
+// A file's row, as the page asks to add it. Everything about the file
+// itself is read from the back end's own record of it (`u.file`), not from
+// what the page said.
+server before Upload.add(u)
+  if u.scope != "workspace" && !u.sys
+    let f = u.file
+    if f == none fail("there is no file in that")?
+    if f
+      let cap = fileCap()
+      if f.size == 0 fail(`${cleanName(f.name)} is empty: there is nothing to send`)?
+      if f.size > cap fail(`${cleanName(f.name)} is ${sizeWords(f.size)}. A file here is ${sizeWords(cap)} at most.`)?
+      let w = Workspace.get(u.workspace)?
+      let used = storageUsed(u.workspace)?
+      if w && used + f.size > w.storageLimit fail(`This workspace's storage is full: ${sizeWords(used)} of ${sizeWords(w.storageLimit)} is used, and ${cleanName(f.name)} is ${sizeWords(f.size)}. An admin can remove files or raise the limit.`)?
+      u.name = cleanName(f.name)
+      u.type = f.type
+      u.size = f.size
+    u.message = none
+    u.at = now()
+    u.path = ""
+    u.width = Math.max(0, Math.min(20000, Math.round(u.width)))
+    u.height = Math.max(0, Math.min(20000, Math.round(u.height)))
+    u.length = Math.max(0, Math.min(86400, u.length))
+    // (It is drawn as a background too: nothing but a picture's own letters may be in it.)
+    if !re.test(u.thumb, r"^data:image/(jpeg|png);base64,[A-Za-z0-9+/=]+$") u.thumb = ""
+    if !re.test(u.peaks, r"^[0-9]*$") u.peaks = ""
+
+server after Upload.add(u)
+  changed("storageOf", u.workspace)
+
+server before Upload.change(was, now)
+  if now.name != was.name now.name = renamed(now.name, was.file?.name ?? was.name)
+
+server after Upload.remove(u)
+  changed("storageOf", u.workspace)
+
+// A message that carries files: each must be the sender's own, sent to this
+// conversation, and in no message yet. One with none must point at a file
+// the sender can read (a file passed on): the card is filled in for each
+// reader by their own rights, so nothing of the file is copied here.
+server before Message.add(m)
+  if !m.sys
+    if m.kind == "file"
+      let uid = callerId()?
+      if m.files.length > 10 fail("a message carries ten files at most")?
+      let seen: string[] = []
+      for id in m.files
+        let u = Upload.get(id)?
+        if u == none || u.who != uid || u.channel != m.channel || u.message != none || u.scope != "channel" || u.file == none || seen.includes(id) fail("one of those files is not yours to send here")?
+        seen.push(id)
+      if m.files.length == 0
+        let link = `${m.data.fileLink ?? ""}`
+        let o = Upload.as(me).get(link)?
+        if link == "" || o == none || o.file == none fail("that file is not one you can pass on")?
+        m.data = {fileLink: link}
+        if m.text == "" m.text = "Shared a file"
+      else
+        m.data = {}
+    else if m.files.length > 0
+      m.files = []
+
+// The files learn which message they are in (and take its time).
+server after Message.add(m)
+  if m.kind == "file"
+    for id in m.files
+      if (Upload.has({id})?) Upload.set(id, {message: m.id, at: m.at})?
+
+// A message taken back takes its files with it.
+server after Message.change(was, now)
+  if !was.deleted && now.deleted Upload.del({message: now.id})?
+
+// A file that was sent to the back end for a message that never came (the
+// tab was closed with it in the tray) goes after an hour.
+server every 600000
+  Upload.del({scope: "channel", message: none, sys: false, at: before(now() - 3600000)})?
+
+// ================================================================ kinds
+
+// What a file is, as this shows it: image | video | voice | audio | pdf |
+// text | other. From the kind the back end gave it (never the page's word),
+// and for text from the end of its name as well.
+fn codeEnds(): string[] = ["mote", "rs", "py", "ts", "tsx", "jsx", "js", "mjs", "go", "rb", "php", "java", "kt", "swift", "c", "h", "cpp", "cs", "sh", "bash", "zsh", "toml", "yaml", "yml", "sql", "lua", "ini", "conf", "env", "log", "diff", "patch", "graphql", "tex", "srt", "tsv"]
+fn textEnds(): string[] = ["txt", "md", "csv", "json", "xml", "html", "htm", "css", "svg"]
+
+fn fileKind(type: string, name: string, peaks: string): string
+  if peaks != "" return "voice"
+  if ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp"].includes(type) return "image"
+  if ["video/mp4", "video/webm", "video/quicktime", "video/ogg"].includes(type) return "video"
+  if type.startsWith("audio/") return "audio"
+  if type == "application/pdf" return "pdf"
+  if type.startsWith("text/") || type == "application/json" || type == "application/xml" || codeEnds().includes(extOf(name)) || extOf(name) == "svg" return "text"
+  return "other"
+
+fn kindOfUpload(u: Upload): string = fileKind(u.type, u.file?.name ?? u.name, u.peaks)
+
+// The kind a name will be given, before the back end has said (the tray).
+fn kindGuess(name: string): string
+  let e = extOf(name)
+  if ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"].includes(e) return "image"
+  if ["mp4", "m4v", "webm", "mov", "ogv"].includes(e) return "video"
+  if ["mp3", "m4a", "wav", "ogg", "oga", "opus", "flac", "aac", "weba"].includes(e) return "audio"
+  if e == "pdf" return "pdf"
+  if textEnds().includes(e) || codeEnds().includes(e) return "text"
+  return "other"
+
+// The mark of a kind. (An icon's name is written out, so this is a component, not a fn.)
+fn iconKey(kind: string, name: string): string
+  let e = extOf(name)
+  if ["image", "video", "voice", "audio", "pdf"].includes(kind) return kind
+  if kind == "text" return (["txt", "md", "log"].includes(e) ? "words" : (e == "csv" || e == "tsv" ? "sheet" : "code"))
+  return (["zip", "gz", "tar", "7z", "rar"].includes(e) ? "archive" : (["xls", "xlsx", "numbers"].includes(e) ? "sheet" : (["ppt", "pptx", "key"].includes(e) ? "slides" : "file")))
+
+component KindIcon(kind: string, name: string, size: number)
+  match iconKey(kind, name)
+    "image"
+      icon "image" size=size
+    "video"
+      icon "film" size=size
+    "voice"
+      icon "mic" size=size
+    "audio"
+      icon "music" size=size
+    "pdf"
+      icon "file-text" size=size
+    "words"
+      icon "file-text" size=size
+    "sheet"
+      icon "sheet" size=size
+    "code"
+      icon "file-code" size=size
+    "archive"
+      icon "file-archive" size=size
+    "slides"
+      icon "presentation" size=size
+    else
+      icon "file" size=size
+
+fn kindTint(kind: string): string
+  match kind
+    "image" return "#0e8a78"
+    "video" return "#8854d0"
+    "voice" return "#d9562b"
+    "audio" return "#c0397b"
+    "pdf" return "#c0392b"
+    "text" return "#3867d6"
+    else return "#6b7280"
+
+// "PNG picture", "PDF", "Rust source"…
+fn kindWords(kind: string, name: string): string
+  let e = extOf(name).toUpperCase()
+  match kind
+    "image" return (e == "GIF" ? "GIF" : `${e} picture`)
+    "video" return `${e} video`
+    "voice" return "Voice clip"
+    "audio" return `${e} sound`
+    "pdf" return "PDF"
+    "text" return (e == "" ? "Text" : `${e} text`)
+    else return (e == "" ? "File" : `${e} file`)
+
+// The language the kit's Highlight colours a name's end with ("" is plain).
+fn langOfName(name: string): string
+  let e = extOf(name)
+  match e
+    "rs" return "rust"
+    "py" return "python"
+    "rb" return "ruby"
+    "sh" return "bash"
+    "zsh" return "bash"
+    "yml" return "yaml"
+    "md" return "markdown"
+    "htm" return "html"
+    "svg" return "html"
+    "xml" return "html"
+    "mjs" return "js"
+    "jsx" return "js"
+    "tsx" return "ts"
+    "h" return "c"
+    "kt" return "kotlin"
+    "cs" return "csharp"
+    else return (["mote", "ts", "js", "go", "php", "java", "swift", "c", "cpp", "toml", "yaml", "sql", "json", "css", "html", "diff"].includes(e) ? e : "")
+
+fn lengthWords(s: number): string = `${Math.floor(Math.round(s) / 60)}:${pad2(Math.round(s) % 60)}`
+fn urlOf(u: Upload): string = u.file?.url ?? ""
+fn downloadOf(u: Upload): string = `${u.file?.url ?? ""}?download`
+fn mayChangeFile(u: Upload): bool = u.who == meId || amAdmin
+
+// The box a picture of w by h is drawn in, inside maxW by maxH, before it has loaded.
+fn fitBox(w: number, h: number, maxW: number, maxH: number): {w: number, h: number}
+  if w <= 0 || h <= 0 return {w: Math.min(maxW, 320), h: Math.min(maxH, 200)}
+  let k = Math.min(1, maxW / w, maxH / h)
+  return {w: Math.max(40, Math.round(w * k)), h: Math.max(40, Math.round(h * k))}
+
+live storage: Storage = storageOf(wsId) else noStorage()
+
+// ================================================================ sending
+
+// One file that is waiting above a composer. `thread` is the first message
+// of the thread it is for ("" for the conversation's own list).
+shape Pend
+  id: string
+  channel: string
+  thread: string
+  name: string
+  size: number
+  kind: string
+  // A small picture of it, for the tray (and the row, once it is kept).
+  thumb: string
+  width: number
+  height: number
+  length: number
+  peaks: string
+  // waiting | sending | sent | failed
+  state: string
+  why: string
+  // The Upload's id, once the back end has it.
+  upload: string
+  // Sent by itself as soon as it is kept (a voice clip).
+  auto: bool
+
+shape PendData
+  id: string
+  data: bytes
+
+state pends: Pend[] = []
+// (The bytes are kept beside the list, so that drawing the tray never touches them.)
+state pendData: PendData[] = []
+state pumping = false
+
+fn pendsOf(channel: string, thread: string): Pend[] = pends.filter(p => p.channel == channel && p.thread == thread)
+
+// What only a page can measure of a file: a picture's size, a small copy of
+// it, how long a film or a sound runs.
+shape Measured
+  width: number
+  height: number
+  length: number
+  thumb: string
+
+fn nothingMeasured(): Measured = {width: 0, height: 0, length: 0, thumb: ""}
+
+fn measure(kind: string, data: bytes): Measured
+  if kind == "image"
+    let info = img.info(data)?
+    // (A moving picture, or a very large one, is not decoded for a small copy: the file itself is shown.)
+    if info.frames > 1 || info.width * info.height > 40000000 return {width: info.width, height: info.height, length: 0, thumb: ""}
+    let p = img.decode(data)?
+    let small = img.jpeg(img.fit(p, 240, 240)?, 70)?
+    return {width: p.width, height: p.height, length: 0, thumb: `data:image/jpeg;base64,${small.base64()}`}
+  if kind == "video"
+    let v = vid.open(data)?
+    let shot = img.jpeg(img.fit(vid.frame(v, Math.min(1, v.duration / 2))?, 320, 320)?, 70)?
+    let out = {width: v.width, height: v.height, length: v.duration, thumb: `data:image/jpeg;base64,${shot.base64()}`}
+    vid.close(v)
+    return out
+  if kind == "audio"
+    let s = aud.open(data)?
+    return {width: 0, height: 0, length: s.duration, thumb: ""}
+  return nothingMeasured()
+
+shape Kept
+  ok: bool
+  why: string
+  id: string
+
+// The file goes to the back end's store, and a row takes it.
+fn keepFile(ws: string, channel: string, scope: string, name: string, data: bytes, m: Measured, peaks: string): Kept
+  let kept = files.upload(data, name)?
+  let row = Upload.add({workspace: ws, channel, scope, name, file: kept, width: m.width, height: m.height, length: m.length, thumb: m.thumb, peaks})?
+  return {ok: true, why: "", id: row.id}
+
+fn notKept(why: string): Kept = {ok: false, why, id: ""}
+
+// Adds a file to the tray of a place, and starts sending it.
+action queueFile(channel: string, thread: string, name: string, data: bytes, peaks: string, length: number)
+  queueAny(channel, thread, name, data, peaks, length, false)
+
+action queueVoice(channel: string, thread: string, name: string, data: bytes, peaks: string, length: number)
+  queueAny(channel, thread, name, data, peaks, length, true)
+
+action queueAny(channel: string, thread: string, name: string, data: bytes, peaks: string, length: number, auto: bool)
+  if channel == "" return
+  let id = uid()
+  let clean = cleanName(name)
+  let p: Pend = {id, channel, thread, name: clean, size: data.length, kind: peaks != "" ? "voice" : kindGuess(clean), thumb: "", width: 0, height: 0, length, peaks, state: "waiting", why: "", upload: "", auto}
+  if data.length == 0
+    p.state = "failed"
+    p.why = "This file is empty: there is nothing to send."
+  else if data.length > storage.cap
+    p.state = "failed"
+    p.why = `${sizeWords(data.length)} is over the ${sizeWords(storage.cap)} a file may be here.`
+  else
+    pendData.push({id, data})
+  pends.push(p)
+  pump()
+
+// One at a time, in the order they were added: `files.progress` is the one in flight.
+action pump
+  // (With no line nothing is tried: what waits goes on when it is back, below.)
+  if pumping || offDown return
+  pumping = true
+  while !offDown
+    let p = pends.find(x => x.state == "waiting")
+    let d = p ? pendData.find(x => x.id == p.id) : none
+    if p == none || d == none break
+    let id = p.id
+    p.state = "sending"
+    let m = measure(p.kind == "voice" ? "none" : p.kind, d.data) else nothingMeasured()
+    let at = pends.find(x => x.id == id)
+    if at == none continue
+    at.thumb = m.thumb
+    at.width = m.width
+    at.height = m.height
+    if at.length == 0 at.length = m.length
+    let k = keepFile(wsId, at.channel, "channel", at.name, d.data, {width: m.width, height: m.height, length: at.length, thumb: m.thumb}, at.peaks) else err => notKept(err)
+    let cur = pends.find(x => x.id == id)
+    if cur == none
+      // (Taken off the tray while it was on its way: the row goes too.)
+      if k.ok
+        let gone = Upload.del(k.id) else 0
+      continue
+    if k.ok
+      cur.state = "sent"
+      cur.upload = k.id
+      pendData = pendData.filter(x => x.id != id)
+      if cur.auto sendPend(id)
+    else
+      // (No answer: is it the line, or this file? As offline.mote's outbox asks. For want of the line it waits, and is tried again when the line is back.)
+      let t = offPing() else 0
+      if t == 0
+        offDown = true
+        if offSince == 0 offSince = now()
+        cur.state = "waiting"
+        break
+      cur.state = "failed"
+      cur.why = k.why
+  pumping = false
+
+// (What waited for the line goes on when it is back.)
+every 2000
+  if !offDown && !pumping && pends.some(p => p.state == "waiting") pump()
+
+action retryFile(id: string)
+  let p = pends.find(x => x.id == id)
+  if p == none || !pendData.some(x => x.id == id) return
+  p.state = "waiting"
+  p.why = ""
+  pump()
+
+action dropPend(id: string)
+  let p = pends.find(x => x.id == id)
+  if p == none return
+  pends = pends.filter(x => x.id != id)
+  pendData = pendData.filter(x => x.id != id)
+  if p.upload != ""
+    let gone = Upload.del(p.upload) else 0
+
+// One file as a message of its own, with no words (a voice clip).
+action sendPend(id: string)
+  let p = pends.find(x => x.id == id)
+  // (With no line it stays in the tray, ready: the tray says so.)
+  if p == none || p.upload == "" || offDown return
+  Message.add({workspace: wsId, channel: p.channel, kind: "file", text: "", files: [p.upload], parent: p.thread == "" ? none : p.thread, inChannel: p.thread == ""})?
+  pends = pends.filter(x => x.id != id)
+  if p.thread == "" && p.channel == chanId atEnd = true
+
+watch failure(sendPend)
+  let f = failure(sendPend)
+  if f toast("That clip did not send", `It is still above the composer. ${f}`, "error")
+
+action clearPends(channel: string, thread: string)
+  for p in pendsOf(channel, thread)
+    dropPend(p.id)
+
+// Pick: several at once.
+action filesPick(thread: string)
+  let c = chanId
+  let picked = fs.pickMany()?
+  for f in picked
+    queueFile(c, thread, f.name, f.data, "", 0)
+
+// A drop on the conversation, once a file.
+action fileDropped(f: {name: string, data: bytes})
+  dragHot = false
+  if chan == none || !maySay
+    toast("Files cannot be sent here", "Join the conversation first, or pick one you can write in.")
+    return
+  queueFile(chanId, "", f.name, f.data, "", 0)
+
+// A paste with the keyboard outside any field (Mote's own `paste=`).
+action filePasted(p: {text: string, files: {name: string, data: bytes}[]})
+  filesPasted("", p.files)
+
+// Files pasted into a composer's own field (composer.mote, `WriteBox.pasted`):
+// they go to the tray above that composer.
+action filesPasted(thread: string, found: {name: string, data: bytes}[])
+  if chan == none || !maySay return
+  for f in found
+    queueFile(chanId, thread, pastedName(f.name), f.data, "", 0)
+
+fn pastedName(name: string): string = name == "image.png" || name == "" ? `pasted-${localStamp(now()).split(":").join(".")}.png` : name
+
+// Whether this person may write in the open conversation.
+derive maySay = chan != none && amIn && !chan.archived && (chan.posting != "admins" || amAdmin)
+
+// "" when it went; else why not.
+fn sayFiles(ws: string, channel: string, text: string, ids: string[], thread: string, inChannel: bool): string
+  Message.add({workspace: ws, channel, kind: "file", text, files: ids, parent: thread == "" ? none : thread, inChannel})?
+  return ""
+
+// Whether the composer's send button has something of this file's to send.
+fn filesReady(channel: string, thread: string): bool
+  let mine = pendsOf(channel, thread)
+  return !offDown && mine.some(p => p.state == "sent") && !mine.some(p => p.state == "waiting" || p.state == "sending")
+
+// The message. With the words in the composer, or with none. `also` is the
+// thread composer's "also send to the channel". (The composer's `send` comes
+// here while anything waits in its tray, and so does the tray's own button.)
+action sendFiles(thread: string, also: bool)
+  let c = chanId
+  if offDown
+    toast("Files need the line", "They stay above the composer, with your words, until you are back.")
+    return
+  let ready = pendsOf(c, thread).filter(p => p.state == "sent")
+  if pendsOf(c, thread).some(p => p.state == "waiting" || p.state == "sending")
+    toast("A file is still on its way", "Send again when the tray says it is ready.")
+    return
+  if ready.length == 0
+    toast("Nothing above the composer is ready to send", "Try a file again, or take it off the tray; then send.")
+    return
+  let words = emojify((thread == "" ? draftMain : draftThread).trim())
+  if isSlash(words)
+    toast("A command cannot carry files", "Send the files first, or clear the command.")
+    return
+  let ids = ready.map(p => p.upload)
+  let why = sayFiles(wsId, c, words, ids, thread, thread == "" || also) else err => err
+  if why != ""
+    // (Nothing is lost: the files are still in the tray, the words still in the box.)
+    let t = offPing() else 0
+    if t == 0
+      offDown = true
+      if offSince == 0 offSince = now()
+      toast("Files need the line", "They stay above the composer, with your words, until you are back.")
+    else
+      toast("Those files did not send", why, "error")
+    return
+  pends = pends.filter(p => !ids.includes(p.upload))
+  if thread == ""
+    draftMain = ""
+    atEnd = true
+  else
+    draftThread = ""
+  // (The composer keeps its draft only when it is typed in: the one it kept goes here.)
+  let d = Draft.one({place: thread == "" ? c : `thread:${thread}`}) else none
+  if d
+    let gone = Draft.del(d.id) else 0
+
+watch failure(filesPick)
+  let f = failure(filesPick)
+  if f toast("Could not open those files", f, "error")
+
+// ---- A file held over the window, for the overlay. Mote's own `drop=`
+// takes the files, and `paste=` what is pasted; but nothing of Mote's says
+// "a file is being held over this" (`over=` is for the page's own `drag=`
+// things, events.md), so that one thing is asked of the page's window,
+// reached through `win` (prefs.mote).
+//
+// For now: when a
+// page can ask "is a file held over the window" (a reactive state, or
+// `over=` for files) and a file let go outside a `drop=` no longer leaves
+// the page, `dragHot` is that state, and everything from here to "the tray"
+// goes: `dragOver`, `dragEnd`, `filesDoor`, `doorDone`, `dragSeen`, both
+// timers, and with them this file's only use of `win`.
+state dragHot = false
+state dragSeen = 0
+state doorDone = false
+
+action dragOver(e: json)
+  let kinds: string[] = Array.from(e.dataTransfer?.types ?? [])
+  if !kinds.includes("Files") return
+  e.preventDefault()
+  dragSeen = now()
+  if area == "c" && !dragHot dragHot = true
+
+action dragEnd(e: json)
+  e.preventDefault()
+  dragHot = false
+
+action filesDoor
+  if doorDone || win == none return
+  doorDone = true
+  let d: json = win.document
+  d.addEventListener("dragover", e => dragOver(e))
+  d.addEventListener("drop", e => dragEnd(e))
+
+// (Asked for until the window is there: prefs.mote finds it a moment after the page opens.)
+every 500
+  if !doorDone && win != none filesDoor()
+
+// (No "the drag has left the window" is told reliably: the overlay goes when nothing has been held over it for a moment.)
+every 400
+  if dragHot && now() - dragSeen > 700 dragHot = false
+
+// ================================================================ the tray
+
+component PendTile(p: Pend)
+  row position=relative gap=10 align-items=center width=236 height=60 box-sizing=border-box padding=6 border="1px solid" border-radius=12 background=bg border-color=(p.state == "failed" ? "danger" : "line") class="pend" data-name=p.name data-state=p.state
+    view position=relative width=46 height=46 flex-shrink=0 border-radius=8 overflow=hidden display=flex align-items=center justify-content=center background=`color-mix(in srgb, ${kindTint(p.kind)} 14%, transparent)` color=kindTint(p.kind)
+      if p.thumb != ""
+        image p.thumb alt="" width=100% height=100% object-fit=cover display=block class="pend-thumb"
+      else
+        KindIcon kind=p.kind name=p.name size=20
+      if p.state == "sending" || p.state == "waiting"
+        view position=absolute inset=0 display=flex align-items=center justify-content=center background=#00000055
+          Spinner size=16
+    column gap=2 flex=1 min-width=0
+      text p.name font-size=13 font-weight=600 overflow=hidden text-overflow=ellipsis white-space=nowrap class="pend-name"
+      if p.state == "failed"
+        row gap=6 align-items=center
+          text "Not sent" font-size=12 color=danger font-weight=600 class="pend-failed"
+            tip p.why
+          if pendData.some(x => x.id == p.id)
+            button "Retry" type=button press=retryFile(p.id) padding=0 border=none background=transparent color=accent font-size=12 font-weight=700 cursor=pointer class="pend-retry"
+              hover text-decoration=underline
+      else if p.state == "sending"
+        view height=4 border-radius=2 background=line overflow=hidden role=progressbar aria-label=`Sending ${p.name}` aria-valuenow=Math.round(files.progress * 100) class="pend-bar"
+          view height=4 border-radius=2 background=accent transition="width 120ms" width=`${Math.round(files.progress * 100)}%`
+      else
+        text (p.state == "waiting" ? `${sizeWords(p.size)} · waiting` : (p.kind == "voice" || p.length > 0 ? `${sizeWords(p.size)} · ${lengthWords(p.length)}` : sizeWords(p.size))) font-size=12 color=dim class="pend-size"
+    button type=button aria-label=`Remove ${p.name}` press=dropPend(p.id) position=absolute top=-7 right=-7 width=20 height=20 padding=0 display=flex align-items=center justify-content=center border="1px solid" border-color=line border-radius=50% background=bg color=dim cursor=pointer box-shadow="0 1px 4px #00000022" class="pend-remove"
+      hover color=fg
+      icon "x" size=12
+
+// What is waiting above a composer, and the button that sends it. `also` is
+// the thread composer's "also send to the channel".
+component FilesTray(thread: string, also: bool)
+  let mine = pendsOf(chanId, thread)
+  let busy = mine.some(p => p.state == "waiting" || p.state == "sending")
+  let ready = mine.filter(p => p.state == "sent").length
+  let failed = mine.filter(p => p.state == "failed")
+  if mine.length > 0
+    column gap=8 padding="10px 12px" border="1px solid" border-color=line border-radius=14 background=card margin-bottom=8 class="tray" data-thread=thread data-ready=ready data-busy=(busy ? "yes" : "no") data-line=(offDown ? "none" : "there")
+      row gap=12 flex-wrap=wrap padding-top=4
+        for p in mine key=p.id
+          PendTile p=p
+      if failed.length > 0
+        column gap=2 class="tray-why"
+          for p in failed key=p.id
+            row gap=6 align-items=flex-start font-size=12 color=danger
+              icon "circle-alert" size=13 margin-top=2 flex-shrink=0
+              text `${p.name}: ${p.why}` class="tray-why-line"
+      row gap=8 align-items=center
+        text (offDown ? "No line: files cannot wait to be sent the way words can. They stay here, and can be sent when you are back." : busy ? "Sending to Slick…" : (ready == 0 ? "Nothing is ready to send." : `${plural(ready, "file", "files")} ready. Add a message below, or send as it is.`)) font-size=12 color=dim flex=1 min-width=0 class="tray-say"
+        Button "Clear" variant="ghost" size="sm" press=clearPends(chanId, thread) class="tray-clear"
+        Button size="sm" press=sendFiles(thread, also) disabled=(offDown || busy || ready == 0 || pending(sendFiles)) class="tray-send"
+          icon "send-horizontal" size=14
+          text (ready > 1 ? `Send ${ready} files` : "Send file")
+
+// In the bottom row of a conversation's composer: files from the disk, and
+// a voice clip. (Under a thread the row is narrow: both are in the "+" menu
+// beside it, `ComposerExtras`, as they are here too.)
+component ComposerFiles(thread: string)
+  if thread == ""
+    button type=button aria-label="Attach files" press=filesPick(thread) display=flex align-items=center justify-content=center width=30 height=30 flex-shrink=0 border=none border-radius=8 background=transparent color=dim cursor=pointer id="attach"
+      hover background=card
+      icon "paperclip" size=16
+      tip "Attach files (or drop them on the conversation)"
+    button type=button aria-label="Record a voice clip" press=voiceStart(thread) disabled=(voiceOn != "") display=flex align-items=center justify-content=center width=30 height=30 flex-shrink=0 border=none border-radius=8 background=transparent color=dim cursor=pointer id="voice-open"
+      hover background=card
+      icon "mic" size=16
+      tip "Record a voice clip"
+
+// Around the message list and the composer (shell.mote): files let go
+// anywhere over it are added to the conversation's tray, and so is a picture
+// pasted with the keyboard in no field.
+component FilesZone
+  column position=relative flex=1 min-height=0 min-width=0 drop=fileDropped paste=filePasted id="files-zone" data-hot=(dragHot ? "yes" : "no")
+    slot
+    if dragHot && area == "c"
+      column position=absolute inset=8 z-index=6 align-items=center justify-content=center gap=10 border="2px dashed" border-color=accent border-radius=16 background="color-mix(in srgb, var(--accent) 12%, var(--bg))" pointer-events=none id="drop-overlay"
+        view width=64 height=64 border-radius=18 display=flex align-items=center justify-content=center background=accent color=#ffffff
+          icon "cloud-upload" size=30
+        text (maySay ? `Drop to add to ${chan ? placeName(chan) : "this conversation"}` : "Files cannot be sent here") font-size=18 font-weight=800
+        text (maySay ? `Up to ${sizeWords(storage.cap)} a file. Nothing is sent until you press Send.` : "Join the conversation first.") font-size=13 color=dim
+
+// ================================================================ in a message
+
+// A picture of a message: its box is its own shape from the start (the size
+// kept on its row), so nothing moves when it arrives.
+component Picture(u: Upload, w: number, h: number, fill: bool)
+  button type=button press=openLightbox(u) aria-label=`Open ${u.name}` position=relative display=block padding=0 border="1px solid" border-color=line border-radius=10 overflow=hidden cursor=zoom-in background-size=cover background-position=center background-color=card background-image=(u.thumb == "" ? "none" : `url(${u.thumb})`) width=(fill ? "100%" : `${w}px`) max-width=100% aspect-ratio=`${w} / ${h}` class="file-image" data-name=u.name data-w=u.width data-h=u.height
+    hover border-color=accent
+    image urlOf(u) alt=u.name loading=lazy width=100% height=100% object-fit=cover display=block
+    if u.type == "image/gif"
+      text "GIF" position=absolute left=6 bottom=6 padding="1px 6px" border-radius=5 background=#000000b3 color=#ffffff font-size=10 font-weight=800 letter-spacing="0.04em" class="gif-mark"
+
+component FileMenu(u: Upload)
+  button type=button aria-label=`More to do with ${u.name}` display=flex align-items=center justify-content=center width=28 height=28 flex-shrink=0 border=none border-radius=7 background=transparent color=dim cursor=pointer class="file-more"
+    hover background=bg
+    hover color=fg
+    icon "ellipsis" size=16
+    Menu
+      if kindOfUpload(u) == "image" || kindOfUpload(u) == "pdf" || kindOfUpload(u) == "text"
+        MenuItem press=openFile(u) class="fm-open"
+          icon "eye" size=14
+          text "Preview"
+      MenuItem press=openOriginal(u) class="fm-original"
+        icon "external-link" size=14
+        text "Open the original"
+      MenuItem press=saveFile(u) class="fm-download"
+        icon "download" size=14
+        text "Download"
+      if u.message != none
+        MenuItem press=fileInContext(u) class="fm-context"
+          icon "corner-up-right" size=14
+          text "See it in its conversation"
+        MenuItem press=fileComments(u) class="fm-comments"
+          icon "message-square-text" size=14
+          text "Comments"
+      MenuItem press=openFileShare(u) class="fm-share"
+        icon "forward" size=14
+        text "Share to another conversation…"
+      if mayChangeFile(u)
+        MenuSeparator
+        MenuItem press=openRename(u) class="fm-rename"
+          icon "pencil" size=14
+          text "Rename"
+        MenuItem danger=true press=askFileDelete(u) class="fm-delete"
+          icon "trash-2" size=14
+          text "Delete file"
+
+// Any file as a card: what it is, how large, a way to get it.
+component FileCard(u: Upload)
+  let kind = kindOfUpload(u)
+  row gap=10 align-items=center width=360 max-width=100% box-sizing=border-box padding=10 border="1px solid" border-color=line border-radius=12 background=bg class="file-card" data-name=u.name data-kind=kind
+    button type=button press=openFile(u) aria-label=`Open ${u.name}` display=flex align-items=center justify-content=center width=40 height=40 flex-shrink=0 padding=0 border=none border-radius=10 cursor=pointer background=`color-mix(in srgb, ${kindTint(kind)} 14%, transparent)` color=kindTint(kind) class="file-icon"
+      KindIcon kind=kind name=u.name size=20
+    column gap=1 flex=1 min-width=0
+      button u.name type=button press=openFile(u) padding=0 border=none background=transparent color=fg font-size=14 font-weight=700 text-align=left cursor=pointer overflow=hidden text-overflow=ellipsis white-space=nowrap max-width=100% class="file-name"
+        hover text-decoration=underline
+      text `${kindWords(kind, u.file?.name ?? u.name)} · ${sizeWords(u.size)}` font-size=12 color=dim class="file-meta"
+    button type=button aria-label=`Download ${u.name}` press=saveFile(u) display=flex align-items=center justify-content=center width=28 height=28 flex-shrink=0 border=none border-radius=7 background=transparent color=dim cursor=pointer class="file-download"
+      hover background=card
+      hover color=fg
+      icon "download" size=16
+    FileMenu u=u
+
+// A text or code file: its first lines, coloured, fetched as a piece of the
+// file (a Range request), not the whole of it.
+fn fileHead(url: string): string
+  if url == "" return ""
+  let a = net.send("GET", url, {headers: {Range: "bytes=0-2999"}})?
+  if !a.ok fail(`${a.status}`)?
+  let lines = a.text.split("\n")
+  return lines.slice(0, 12).join("\n")
+
+component TextCard(u: Upload)
+  resource head: string = fileHead(urlOf(u)) else ""
+  column width=520 max-width=100% border="1px solid" border-color=line border-radius=12 overflow=hidden background=bg class="file-text" data-name=u.name
+    row gap=8 align-items=center padding="6px 6px 6px 10px" border-bottom="1px solid" border-color=line background=card
+      view display=flex color=kindTint("text")
+        KindIcon kind="text" name=u.name size=15
+      button u.name type=button press=openFile(u) padding=0 border=none background=transparent color=fg font-size=13 font-weight=700 cursor=pointer overflow=hidden text-overflow=ellipsis white-space=nowrap flex-shrink=1 min-width=0 class="file-name"
+        hover text-decoration=underline
+      text sizeWords(u.size) font-size=12 color=dim flex=1 white-space=nowrap
+      button type=button aria-label=`Download ${u.name}` press=saveFile(u) display=flex align-items=center justify-content=center width=28 height=28 border=none border-radius=7 background=transparent color=dim cursor=pointer class="file-download"
+        hover background=bg
+        icon "download" size=15
+      FileMenu u=u
+    view position=relative max-height=212 overflow=hidden class="file-head"
+      if pending(head) && head == ""
+        column gap=6 padding=12
+          Skeleton width="70%" height="10px"
+          Skeleton width="45%" height="10px"
+          Skeleton width="60%" height="10px"
+      else if head == ""
+        text "No preview: open it to read it." font-size=13 color=dim padding=12
+      else
+        Highlight text=head lang=langOfName(u.file?.name ?? u.name) margin=0 padding="8px 12px" font-size=12 background=transparent
+        view position=absolute left=0 right=0 bottom=0 height=36 background="linear-gradient(transparent, var(--bg))" pointer-events=none
+    button type=button press=openFile(u) display=flex align-items=center justify-content=center gap=6 height=28 border=none border-top="1px solid" border-color=line background=transparent color=accent font-size=12 font-weight=600 cursor=pointer class="file-open"
+      hover background=card
+      icon "expand" size=12
+      text "Open"
+
+component FilmCard(u: Upload)
+  let b = fitBox(u.width, u.height, 420, 300)
+  column gap=4 max-width=100% class="file-video" data-name=u.name
+    view position=relative width=b.w max-width=100% aspect-ratio=`${b.w} / ${b.h}` border-radius=10 overflow=hidden background=#000000
+      video src=urlOf(u) controls=true poster=(u.thumb == "" ? none : u.thumb) playsinline=true width=100% height=100% display=block aria-label=u.name
+    row gap=8 align-items=center font-size=12 color=dim
+      icon "film" size=13
+      text u.name overflow=hidden text-overflow=ellipsis white-space=nowrap min-width=0 class="file-name"
+      text (u.length > 0 ? `${lengthWords(u.length)} · ${sizeWords(u.size)}` : sizeWords(u.size)) white-space=nowrap flex=1
+      FileMenu u=u
+
+component SoundCard(u: Upload)
+  column gap=6 width=360 max-width=100% box-sizing=border-box padding=10 border="1px solid" border-color=line border-radius=12 background=bg class="file-audio" data-name=u.name
+    row gap=10 align-items=center
+      view display=flex align-items=center justify-content=center width=36 height=36 flex-shrink=0 border-radius=10 background=`color-mix(in srgb, ${kindTint("audio")} 14%, transparent)` color=kindTint("audio")
+        icon "music" size=18
+      column gap=1 flex=1 min-width=0
+        text u.name font-size=14 font-weight=700 overflow=hidden text-overflow=ellipsis white-space=nowrap class="file-name"
+        text (u.length > 0 ? `${lengthWords(u.length)} · ${sizeWords(u.size)}` : sizeWords(u.size)) font-size=12 color=dim
+      FileMenu u=u
+    audio src=urlOf(u) controls=true width=100% height=36 aria-label=u.name
+
+// One file of a message, by what it is.
+component FileOne(u: Upload)
+  let kind = kindOfUpload(u)
+  if kind == "image"
+    let b = fitBox(u.width, u.height, 400, 300)
+    Picture u=u w=b.w h=b.h fill=false
+  else if kind == "video"
+    FilmCard u=u
+  else if kind == "voice"
+    VoiceClip u=u
+  else if kind == "audio"
+    SoundCard u=u
+  else if kind == "text"
+    TextCard u=u
+  else
+    FileCard u=u
+
+component FileGone
+  row gap=8 align-items=center width=360 max-width=100% box-sizing=border-box padding="8px 10px" border="1px dashed" border-color=line border-radius=10 color=dim font-size=13 class="file-gone"
+    icon "file-x" size=15
+    text "This file was removed."
+
+// A file passed on from another conversation: read by this reader's own
+// rights, so someone who is not in that conversation is told so and shown
+// nothing of it.
+component FileLinkCard(id: string)
+  live got: Upload[] = Upload.find({id: id}) else []
+  resource there: bool = Upload.has({id: id}) else false
+  let u = got.at(0)
+  column gap=6 padding="8px 10px" max-width=440 border="1px solid" border-color=line border-left="3px solid" border-left-color=accent border-radius="4px 10px 10px 4px" background=bg class="file-link" data-file=id
+    if u
+      let c = channels.find(x => x.id == u.channel)
+      row gap=6 align-items=center font-size=12 color=dim
+        icon "forward" size=12
+        text `${who(u.who).name}'s file${c ? `, from ${placeName(c)}` : ""}` class="file-link-from"
+      FileOne u=u
+    else if pending(there)
+      Skeleton width="60%" height="12px"
+    else
+      row gap=8 align-items=center color=dim font-size=13 class="file-link-hidden"
+        icon "lock" size=14
+        text "A file from a conversation you are not in, or one that was removed."
+
+// The seam: what a message of kind "file" shows under its words.
+component FileExtras(m: Message)
+  live ups: Upload[] = Upload.find({message: m.id}, {order: "at"}) else []
+  // (How many there are, asked once: until it answers, a file that is not in `ups` is still on its way, not removed.)
+  resource known: number = Upload.count({message: m.id}) else -1
+  let rows = m.files.map(id => ups.find(u => u.id == id)).filter(u => u != none)
+  let pics = ups.filter(u => m.files.includes(u.id) && kindOfUpload(u) == "image")
+  let rest = ups.filter(u => m.files.includes(u.id) && kindOfUpload(u) != "image")
+  let gone = known < 0 ? 0 : m.files.filter(id => !ups.some(u => u.id == id)).length
+  if m.data.fileLink != none
+    FileLinkCard id=`${m.data.fileLink}`
+  else
+    column gap=6 margin-top=4 min-width=0 class="msg-files" data-n=rows.length data-gone=gone
+      if pics.length == 1
+        FileOne u=pics[0]
+      else if pics.length > 1
+        grid gap=6 grid-template-columns=(pics.length == 2 ? "repeat(2, minmax(0, 1fr))" : "repeat(3, minmax(0, 1fr))") max-width=(pics.length == 2 ? "420px" : "480px") class="file-grid" data-n=pics.length
+          for u in pics key=u.id
+            Picture u=u w=4 h=3 fill=true
+      for u in rest key=u.id
+        FileOne u=u
+      if known < 0 && ups.length == 0
+        Skeleton width="220px" height="56px"
+      for n in Array.from({length: gone}, (x, i) => i) key=n
+        FileGone

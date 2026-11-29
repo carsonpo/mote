@@ -1,0 +1,440 @@
+// PayPal: orders (a payment the buyer approves at PayPal, then is captured), subscriptions,
+// refunds and payouts, over PayPal's own REST API. An extension: ordinary Mote, taken with
+//
+//   use "pkg:paypal/paypal.mote"          the API
+//   use "pkg:paypal/webhooks.mote"        PayPal's events, checked and kept, into the
+//                                         program's hooks and the PaypalSubscription model
+//
+// Settings of the back end's surroundings:
+//
+//   PAYPAL_CLIENT_ID   the REST app's client id (Developer Dashboard → Apps & Credentials).
+//   PAYPAL_SECRET      its secret, read with `secret`: never logged, never sent to a page.
+//   PAYPAL_LIVE        "1" for the live API (api-m.paypal.com). Unset: the sandbox
+//                      (api-m.sandbox.paypal.com), so that nothing is charged by mistake.
+//   PAYPAL_API         another address for the API (a stand-in, in tests).
+//   PAYPAL_PLANS       the subscription plans a person may start with `paypalSubscribeGo`,
+//                      with commas between (P-…); or the program's own `fn paypalSells`.
+//
+// Nothing here uses PayPal's script in the page: the buyer is sent to PayPal's own page to
+// approve (an order's "payer-action" link, a subscription's "approve" link) and comes back
+// to the address the program gave, where the back end captures.
+//
+// Every call can fail, with a sentence (PayPal's own where it gave one) and a kind:
+//
+//   "declined"   the buyer's way of paying was refused (INSTRUMENT_DECLINED and the like):
+//                send them back to PayPal to choose another (`data.approve`)
+//   "invalid"    PayPal did not take what was asked (`data.issue`, `data.field` say which)
+//   "auth"       the client id or secret is wrong, or the app may not do this
+//   "conflict"   it was done already (an order captured twice, a subscription cancelled twice)
+//   "limited"    too many requests, after the tries the call makes
+//   "paypal"     PayPal broke (5xx), after the tries the call makes
+//   "offline"    PayPal did not answer
+//
+// with `data: {status, name, issue, field, debug}` (`debug`: PayPal's debug_id, for their support).
+wants fn paypalSells(plan: string): bool = paypalListed(plan)
+
+fn paypalListed(plan: string): bool = env("PAYPAL_PLANS").split(",").map(p => p.trim()).includes(plan)
+
+fn paypalBase(): string
+  if env("PAYPAL_API") != "" return env("PAYPAL_API")
+  return env("PAYPAL_LIVE") == "1" ? "https://api-m.paypal.com" : "https://api-m.sandbox.paypal.com"
+
+// A value of PayPal's as text: itself when it is a text, "" for none and anything else.
+fn paypalText(v: json): string
+  let t = `${v}`
+  return v == t ? t : ""
+
+fn paypalNum(v: json): number = Number(v ?? 0) || 0
+
+// A moment PayPal writes (RFC 3339: "2026-11-27T10:00:00Z", "…:00.123Z", "…+01:00"), in
+// milliseconds: 0 for none or anything else.
+fn paypalTime(v: json): number
+  let m = re.find(paypalText(v), r"^(?<y>\d{4})-(?<mo>\d\d)-(?<d>\d\d)T(?<h>\d\d):(?<mi>\d\d):(?<s>\d\d)(?<f>\.\d+)?(?<z>Z|[+-]\d\d:\d\d)$")
+  if m == none return 0
+  let n = m.named
+  let at = time.of({year: Number(n.y), month: Number(n.mo), day: Number(n.d), hour: Number(n.h), minute: Number(n.mi), second: Number(n.s)}, "UTC")
+  let part = n.f == "" ? 0 : Math.round(Number(`0${n.f}`) * 1000)
+  let shift = n.z == "Z" ? 0 : (n.z.startsWith("-") ? -1 : 1) * (Number(n.z.slice(1, 3)) * 60 + Number(n.z.slice(4, 6))) * 60000
+  return at + part - shift
+
+// ---- Money: PayPal writes an amount as a decimal text ("12.00"); here it is a number of
+// the currency's smallest unit (cents), as the Stripe extension has it.
+
+// The currencies PayPal takes without decimals.
+fn paypalWhole(currency: string): bool = ["JPY", "HUF", "TWD"].includes(currency.toUpperCase())
+
+fn paypalValue(cents: number, currency: string): string
+  let n = Math.round(cents)
+  if paypalWhole(currency) return `${n}`
+  return `${Math.floor(n / 100)}.${`${n % 100}`.padStart(2, "0")}`
+
+fn paypalCents(value: json, currency: string): number
+  let n = Number(paypalText(value)) || 0
+  return paypalWhole(currency) ? Math.round(n) : Math.round(n * 100)
+
+fn paypalAmount(cents: number, currency: string): json = {currency_code: currency.toUpperCase(), value: paypalValue(cents, currency)}
+
+// ---- The token: client credentials, kept until a minute before it ends.
+
+model PaypalToken
+  id: string key
+  token: string hidden
+  until: number = 0
+
+fn paypalToken(fresh: bool): string
+  if !fresh
+    let kept = PaypalToken.get("token")?
+    if kept != none && kept.until > now() + 60000 return kept.token ?? ""
+  let a = net.send("POST", `${paypalBase()}/v1/oauth2/token`, {auth: {user: env("PAYPAL_CLIENT_ID"), password: secret("PAYPAL_SECRET")}, form: {grant_type: "client_credentials"}, timeout: 30000}) else err => fail("PayPal did not answer (its token)", {kind: "offline", data: {status: 0}})?
+  if !a.ok
+    let said = paypalText(a.json?.error_description)
+    log.warn("paypal: the token was refused", {status: a.status, error: paypalText(a.json?.error)})
+    fail(said != "" ? `PayPal refused the app's credentials: ${said}` : `PayPal refused the app's credentials (${a.status})`, {kind: a.status >= 500 ? "paypal" : "auth", data: {status: a.status}})?
+  let token = paypalText(a.json?.access_token)
+  PaypalToken.put({id: "token", token, until: now() + paypalNum(a.json?.expires_in) * 1000})?
+  return token
+
+// The kind of a failure, from the status and what PayPal said.
+fn paypalKind(status: number, issue: string): string
+  if ["INSTRUMENT_DECLINED", "PAYER_ACTION_REQUIRED", "PAYER_CANNOT_PAY", "TRANSACTION_REFUSED", "PAYEE_BLOCKED_TRANSACTION", "COMPLIANCE_VIOLATION"].includes(issue) return "declined"
+  if ["ORDER_ALREADY_CAPTURED", "ORDER_ALREADY_AUTHORIZED", "SUBSCRIPTION_STATUS_INVALID", "DUPLICATE_INVOICE_ID", "CAPTURE_FULLY_REFUNDED", "AUTHORIZATION_ALREADY_CAPTURED", "DUPLICATE_REQUEST_ID"].includes(issue) || status == 409 return "conflict"
+  if status == 401 || status == 403 return "auth"
+  if status == 429 return "limited"
+  if status >= 500 return "paypal"
+  return "invalid"
+
+// What PayPal answered, or the failure it is. Nothing of the secret or the token is in either.
+fn paypalAnswer(what: string, a: json, approve: string): json
+  if a.ok return a.json ?? {}
+  let j = a.json
+  let details: json[] = j?.details ?? []
+  let first = details.length > 0 ? details[0] : none
+  let issue = paypalText(first?.issue)
+  let said = paypalText(first?.description)
+  let message = paypalText(j?.message)
+  let words = said != "" ? said : (message != "" ? message : `PayPal could not ${what} (${a.status})`)
+  let data = {status: a.status, name: paypalText(j?.name), issue, field: paypalText(first?.field), debug: paypalText(j?.debug_id ?? a.headers["paypal-debug-id"]), approve}
+  log.warn(`paypal: ${what} was refused`, data)
+  fail(words, {kind: paypalKind(a.status, issue), data})?
+  return none
+
+// One request to PayPal, as JSON, with the token as a bearer (got again once, if PayPal says
+// it has ended). A write carries `PayPal-Request-Id`: `key` where the caller has one that
+// names what this is for, else a fresh one, so that the call's own tries (on 429, 5xx, or
+// no answer: three at most, after what Retry-After says) are one thing to PayPal.
+fn paypalCall(method: string, path: string, body: json, key: string): json
+  let url = `${paypalBase()}${path}`
+  let what = `${method} ${path.split("?")[0]}`
+  let first = paypalSend(method, url, body, key, paypalToken(false)?, what)?
+  if first.status != 401 return paypalAnswer(what, first, "")?
+  let again = paypalSend(method, url, body, key, paypalToken(true)?, what)?
+  return paypalAnswer(what, again, "")?
+
+fn paypalSend(method: string, url: string, body: json, key: string, token: string, what: string): json
+  if method == "GET"
+    return net.send("GET", url, {auth: {bearer: token}, retries: 2, timeout: 30000}) else err => fail(`PayPal did not answer (${what})`, {kind: "offline", data: {status: 0}})?
+  let id = key == "" ? uid() : key
+  return net.send(method, url, {auth: {bearer: token}, headers: {"paypal-request-id": id, prefer: "return=representation"}, body: body ?? {}, idempotency: id, retries: 2, timeout: 30000}) else err => fail(`PayPal did not answer (${what})`, {kind: "offline", data: {status: 0}})?
+
+// The `href` of a HATEOAS link of that `rel` ("" for none).
+fn paypalLink(j: json, rel: string): string
+  let links: json[] = j?.links ?? []
+  let found = links.find(l => paypalText(l.rel) == rel)
+  return paypalText(found?.href)
+
+// ---- What comes back, typed
+
+shape PaypalOrder
+  id: string
+  // "CREATED", "SAVED", "APPROVED", "VOIDED", "COMPLETED", "PAYER_ACTION_REQUIRED".
+  status: string
+  // "CAPTURE" or "AUTHORIZE".
+  intent: string
+  // Where to send the buyer to approve it: PayPal's page. "" once it is approved.
+  approve: string
+  amount: number
+  currency: string
+  // The program's account it is for (custom_id), and its own name for it (invoice_id).
+  user: string
+  ref: string
+  email: string
+  payer: string
+  // After a capture: the capture's id and status ("COMPLETED", "PENDING", "DECLINED", …).
+  capture: string
+  captureStatus: string
+  // After an authorization: the authorization's id.
+  authorization: string
+
+shape PaypalCapture
+  id: string
+  // "COMPLETED", "PENDING", "DECLINED", "REFUNDED", "PARTIALLY_REFUNDED", "FAILED".
+  status: string
+  amount: number
+  currency: string
+  order: string
+  user: string
+  ref: string
+  // Why it is pending, where it is ("ECHECK", "PENDING_REVIEW", …).
+  why: string
+
+shape PaypalRefund
+  id: string
+  // "COMPLETED", "PENDING", "CANCELLED", "FAILED".
+  status: string
+  amount: number
+  currency: string
+  capture: string
+
+shape PaypalPlan
+  id: string
+  product: string
+  name: string
+  // "CREATED", "ACTIVE", "INACTIVE".
+  status: string
+  // The regular cycle's price, and how often: "DAY", "WEEK", "MONTH", "YEAR", and how many.
+  amount: number
+  currency: string
+  interval: string
+  intervalCount: number
+  trial: bool
+
+shape PaypalSubscription
+  id: string
+  plan: string
+  // "APPROVAL_PENDING", "APPROVED", "ACTIVE", "SUSPENDED", "CANCELLED", "EXPIRED".
+  status: string
+  approve: string
+  user: string
+  email: string
+  payer: string
+  quantity: number
+  // Moments, in milliseconds (0: none).
+  nextBilling: number
+  lastPaid: number
+  lastAmount: number
+  currency: string
+  failedPayments: number
+
+shape PaypalPayoutItem
+  id: string
+  // "PENDING", "SUCCESS", "FAILED", "UNCLAIMED", "RETURNED", "ONHOLD", "BLOCKED", "REFUNDED".
+  status: string
+  receiver: string
+  amount: number
+  currency: string
+  ref: string
+
+shape PaypalPayout
+  id: string
+  // "PENDING", "PROCESSING", "SUCCESS", "DENIED", "CANCELED".
+  status: string
+  ref: string
+  items: PaypalPayoutItem[]
+
+fn paypalCaptureOf(j: json, order: string): PaypalCapture
+  let money = j.amount
+  let currency = paypalText(money?.currency_code)
+  let related = paypalText(j.supplementary_data?.related_ids?.order_id)
+  return {id: paypalText(j.id), status: paypalText(j.status), amount: paypalCents(money?.value, currency), currency, order: related != "" ? related : order, user: paypalText(j.custom_id), ref: paypalText(j.invoice_id), why: paypalText(j.status_details?.reason)}
+
+fn paypalOrderOf(j: json): PaypalOrder
+  let units: json[] = j.purchase_units ?? []
+  let unit = units.length > 0 ? units[0] : none
+  let money = unit?.amount
+  let currency = paypalText(money?.currency_code)
+  let captures: json[] = unit?.payments?.captures ?? []
+  let auths: json[] = unit?.payments?.authorizations ?? []
+  let cap = captures.length > 0 ? captures[0] : none
+  let approve = paypalLink(j, "payer-action")
+  return {id: paypalText(j.id), status: paypalText(j.status), intent: paypalText(j.intent), approve: approve != "" ? approve : paypalLink(j, "approve"), amount: paypalCents(money?.value, currency), currency, user: paypalText(unit?.custom_id), ref: paypalText(unit?.invoice_id), email: paypalText(j.payer?.email_address ?? j.payment_source?.paypal?.email_address), payer: paypalText(j.payer?.payer_id ?? j.payment_source?.paypal?.account_id), capture: paypalText(cap?.id), captureStatus: paypalText(cap?.status), authorization: auths.length > 0 ? paypalText(auths[0].id) : ""}
+
+fn paypalRefundOf(j: json, capture: string): PaypalRefund
+  let currency = paypalText(j.amount?.currency_code)
+  return {id: paypalText(j.id), status: paypalText(j.status), amount: paypalCents(j.amount?.value, currency), currency, capture}
+
+fn paypalPlanOf(j: json): PaypalPlan
+  let cycles: json[] = j.billing_cycles ?? []
+  let regular = cycles.find(c => paypalText(c.tenure_type) == "REGULAR")
+  let money = regular?.pricing_scheme?.fixed_price
+  let currency = paypalText(money?.currency_code)
+  return {id: paypalText(j.id), product: paypalText(j.product_id), name: paypalText(j.name), status: paypalText(j.status), amount: paypalCents(money?.value, currency), currency, interval: paypalText(regular?.frequency?.interval_unit), intervalCount: paypalNum(regular?.frequency?.interval_count), trial: cycles.some(c => paypalText(c.tenure_type) == "TRIAL")}
+
+fn paypalSubscriptionOf(j: json): PaypalSubscription
+  let last = j.billing_info?.last_payment
+  let currency = paypalText(last?.amount?.currency_code)
+  return {id: paypalText(j.id), plan: paypalText(j.plan_id), status: paypalText(j.status), approve: paypalLink(j, "approve"), user: paypalText(j.custom_id), email: paypalText(j.subscriber?.email_address), payer: paypalText(j.subscriber?.payer_id), quantity: paypalNum(j.quantity ?? "1"), nextBilling: paypalTime(j.billing_info?.next_billing_time), lastPaid: paypalTime(last?.time), lastAmount: paypalCents(last?.amount?.value, currency), currency, failedPayments: paypalNum(j.billing_info?.failed_payments_count)}
+
+fn paypalPayoutOf(j: json): PaypalPayout
+  let rows: json[] = j.items ?? []
+  let items = rows.map(i => ({id: paypalText(i.payout_item_id), status: paypalText(i.transaction_status), receiver: paypalText(i.payout_item?.receiver), amount: paypalCents(i.payout_item?.amount?.value, paypalText(i.payout_item?.amount?.currency)), currency: paypalText(i.payout_item?.amount?.currency), ref: paypalText(i.payout_item?.sender_item_id)}))
+  return {id: paypalText(j.batch_header?.payout_batch_id), status: paypalText(j.batch_header?.batch_status), ref: paypalText(j.batch_header?.sender_batch_header?.sender_batch_id), items}
+
+// ---- Orders
+
+// What an order is asked to sell: one amount (in cents) of a currency, with what it is for.
+shape PaypalOrderAsk
+  amount: number
+  currency: string
+  // What the buyer sees it as, on PayPal's page and in their account.
+  description: string?
+  // The program's account it is for (custom_id: it comes back on the capture and its events).
+  user: string?
+  // The program's own name for it (invoice_id: PayPal refuses a second order with the same one).
+  ref: string?
+  // Where PayPal sends the buyer back to (with `?token=<the order's id>&PayerID=…`), or on cancelling.
+  back: string
+  cancel: string
+  // "CAPTURE" (the money is taken when the order is captured: unsaid) or "AUTHORIZE" (held, taken later).
+  intent: string?
+  // The name of the shop on PayPal's page.
+  brand: string?
+  // A request id that names this order ("": a fresh one).
+  key: string?
+
+// An order: send the buyer to `.approve`. Back at `back`, capture it with `paypalCapture`.
+fn paypalOrder(ask: PaypalOrderAsk): PaypalOrder
+  if !(ask.amount > 0) fail("an order is for an amount: more than nothing", {kind: "invalid"})?
+  let intent = ask.intent ?? "CAPTURE"
+  if intent != "CAPTURE" && intent != "AUTHORIZE" fail(`an order's intent is "CAPTURE" or "AUTHORIZE", not "${intent}"`, {kind: "invalid"})?
+  let unit = {amount: paypalAmount(ask.amount, ask.currency), description: ask.description, custom_id: ask.user, invoice_id: ask.ref, reference_id: ask.ref}
+  let context = {return_url: ask.back, cancel_url: ask.cancel, brand_name: ask.brand, user_action: "PAY_NOW", shipping_preference: "NO_SHIPPING"}
+  let body = {intent, purchase_units: [unit], payment_source: {paypal: {experience_context: context}}}
+  return paypalOrderOf(paypalCall("POST", "/v2/checkout/orders", body, ask.key ?? "")?)
+
+fn paypalOrderGet(id: string): PaypalOrder = paypalOrderOf(paypalCall("GET", `/v2/checkout/orders/${url.encode(id)}`, none, "")?)
+
+// Takes the money of an approved order. Asked twice (the buyer reloads the page they came
+// back to), it is one capture: the request id is the order's, and an order captured already
+// is read again and given as it is. A refused way of paying is `kind "declined"`, with
+// `data.approve`: where to send the buyer to choose another.
+fn paypalCapture(order: string): PaypalOrder
+  let path = `/v2/checkout/orders/${url.encode(order)}`
+  let done = paypalCall("POST", `${path}/capture`, {}, `mote-capture-${order}`) else err => ({moteFailed: true, kind: err.kind, words: `${err}`, data: err.data})
+  if done.moteFailed != true return paypalOrderOf(done)
+  if done.kind == "conflict" return paypalOrderOf(paypalCall("GET", path, none, "")?)
+  if done.kind == "declined"
+    let again = paypalCall("GET", path, none, "") else err => ({})
+    let approve = paypalLink(again, "payer-action")
+    fail(`${done.words}`, {kind: "declined", data: {...done.data, approve: approve != "" ? approve : paypalLink(again, "approve")}})?
+  fail(`${done.words}`, {kind: `${done.kind}`, data: done.data})?
+  return paypalOrderOf(done)
+
+// An order of intent AUTHORIZE: the money is held (for up to 29 days; best within 3).
+fn paypalAuthorize(order: string): PaypalOrder = paypalOrderOf(paypalCall("POST", `/v2/checkout/orders/${url.encode(order)}/authorize`, {}, `mote-authorize-${order}`)?)
+
+// Takes what was held: all of it (`amount` 0) or that many cents, the last time (`final`).
+fn paypalTake(authorization: string, amount: number, currency: string, final: bool, key: string): PaypalCapture
+  let body = {amount: amount > 0 ? paypalAmount(amount, currency) : none, final_capture: final}
+  return paypalCaptureOf(paypalCall("POST", `/v2/payments/authorizations/${url.encode(authorization)}/capture`, body, key)?, "")
+
+// Lets go of what was held.
+fn paypalVoid(authorization: string): bool
+  paypalCall("POST", `/v2/payments/authorizations/${url.encode(authorization)}/void`, {}, `mote-void-${authorization}`)?
+  return true
+
+fn paypalCaptureGet(id: string): PaypalCapture = paypalCaptureOf(paypalCall("GET", `/v2/payments/captures/${url.encode(id)}`, none, "")?, "")
+
+// Gives money back: all of a capture (`amount` 0), or that many cents of it. `key`: a request
+// id that names this refund, so that asking twice refunds once.
+fn paypalRefund(capture: string, amount: number, currency: string, note: string, key: string): PaypalRefund
+  let body = {amount: amount > 0 ? paypalAmount(amount, currency) : none, note_to_payer: note == "" ? none : note}
+  return paypalRefundOf(paypalCall("POST", `/v2/payments/captures/${url.encode(capture)}/refund`, body, key)?, capture)
+
+// ---- Subscriptions: plans are made in PayPal's dashboard (or its API); a subscription is
+// begun here, approved by the buyer at PayPal, and kept current by the events.
+
+// The plans (of one product, or "" for all), every page.
+fn paypalPlans(product: string): PaypalPlan[]
+  let out: PaypalPlan[] = []
+  let page = 1
+  while page <= 50
+    let q = net.form({product_id: product == "" ? none : product, page_size: 20, page, total_required: true})
+    let j = paypalCall("GET", `/v1/billing/plans?${q}`, none, "")?
+    let rows: json[] = j.plans ?? []
+    for r in rows
+      out.push(paypalPlanOf(r))
+    if rows.length == 0 || page >= paypalNum(j.total_pages)
+      break
+    page += 1
+  return out
+
+fn paypalPlanGet(id: string): PaypalPlan = paypalPlanOf(paypalCall("GET", `/v1/billing/plans/${url.encode(id)}`, none, "")?)
+
+shape PaypalSubscribeAsk
+  plan: string
+  user: string?
+  email: string?
+  quantity: number?
+  back: string
+  cancel: string
+  brand: string?
+  key: string?
+
+// A subscription to a plan: send the buyer to `.approve`. It is ACTIVE once they approve
+// (BILLING.SUBSCRIPTION.ACTIVATED), which the events say.
+fn paypalSubscribe(ask: PaypalSubscribeAsk): PaypalSubscription
+  let context = {return_url: ask.back, cancel_url: ask.cancel, brand_name: ask.brand, user_action: "SUBSCRIBE_NOW", shipping_preference: "NO_SHIPPING"}
+  let body = {plan_id: ask.plan, quantity: ask.quantity == none ? none : `${ask.quantity}`, custom_id: ask.user, subscriber: ask.email == none ? none : {email_address: ask.email}, application_context: context}
+  return paypalSubscriptionOf(paypalCall("POST", "/v1/billing/subscriptions", body, ask.key ?? "")?)
+
+fn paypalSubscriptionGet(id: string): PaypalSubscription = paypalSubscriptionOf(paypalCall("GET", `/v1/billing/subscriptions/${url.encode(id)}`, none, "")?)
+
+// Ends it now: PayPal has no "at the period's end" (what was paid for runs to `nextBilling`:
+// the app keeps giving it until then if it says so). One cancelled already is no failure.
+fn paypalCancel(id: string, reason: string): PaypalSubscription = paypalSubscriptionState(id, "cancel", reason)?
+
+// Stops its payments for a while, and starts them again.
+fn paypalSuspend(id: string, reason: string): PaypalSubscription = paypalSubscriptionState(id, "suspend", reason)?
+
+fn paypalActivate(id: string, reason: string): PaypalSubscription = paypalSubscriptionState(id, "activate", reason)?
+
+fn paypalSubscriptionState(id: string, verb: string, reason: string): PaypalSubscription
+  let why = reason == "" ? "Asked for by the subscriber" : reason
+  let done = paypalCall("POST", `/v1/billing/subscriptions/${url.encode(id)}/${verb}`, {reason: why.slice(0, 127)}, "") else err => ({moteFailed: true, kind: err.kind, words: `${err}`, data: err.data})
+  // (One in that state already, as PayPal says with SUBSCRIPTION_STATUS_INVALID, is no failure.)
+  if done?.moteFailed == true && done.kind != "conflict" fail(`${done.words}`, {kind: `${done.kind}`, data: done.data})?
+  return paypalSubscriptionGet(id)?
+
+// ---- Payouts: money sent to people by their PayPal address (the app must have Payouts
+// turned on at PayPal). `ref` names the batch: PayPal refuses a second batch with the same
+// one for 30 days, so a batch asked for twice is sent once.
+
+shape PaypalPayTo
+  email: string
+  amount: number
+  currency: string
+  note: string?
+  ref: string?
+
+fn paypalPayout(ref: string, subject: string, to: PaypalPayTo[]): PaypalPayout
+  if to.length == 0 || to.length > 15000 fail("a payout is to one person at least, and 15,000 at most", {kind: "invalid"})?
+  let items = to.map(t => ({recipient_type: "EMAIL", receiver: t.email, amount: {value: paypalValue(t.amount, t.currency), currency: t.currency.toUpperCase()}, note: t.note, sender_item_id: t.ref}))
+  let body = {sender_batch_header: {sender_batch_id: ref, email_subject: subject}, items}
+  return paypalPayoutOf(paypalCall("POST", "/v1/payments/payouts", body, `mote-payout-${ref}`)?)
+
+fn paypalPayoutGet(id: string): PaypalPayout = paypalPayoutOf(paypalCall("GET", `/v1/payments/payouts/${url.encode(id)}`, none, "")?)
+
+// ---- For a page: subscribing, for whoever is signed in
+
+// Begins a subscription to a plan the program sells (`paypalSells`: PAYPAL_PLANS, unless the
+// program says otherwise); the address of PayPal's page. `back`: the page's own address.
+server fn paypalStart(plan: string, back: string): string requires signedIn limit 20 per minute
+  if !paypalSells(plan) fail("That is not for sale here.", {kind: "refused"})?
+  let me = auth.me()?
+  let home = paypalBack(back)
+  let made = paypalSubscribe({plan, user: me?.id ?? "", email: me?.email, back: `${home}${home.includes("?") ? "&" : "?"}paypal=subscribed`, cancel: home})?
+  return made.approve
+
+// An address of this site to come back to; anything else is the site's own first page.
+fn paypalBack(back: string): string
+  let home = route.origin
+  return back.startsWith(`${home}/`) || back == home ? back : `${home}/`
+
+action paypalSubscribeGo(plan: string)
+  let to = paypalStart(plan, route.url)?
+  go(to)
+
+// A button that sends whoever is signed in to PayPal to approve a subscription to a plan.
+component PaypalButton(plan: string, label: string?)
+  button (label ?? "Subscribe with PayPal") press=paypalSubscribeGo(plan) disabled=pending(paypalSubscribeGo)
+  text (failure(paypalSubscribeGo) ?? "") color=danger font-size=13

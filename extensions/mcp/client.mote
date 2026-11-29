@@ -1,0 +1,208 @@
+// The program as an MCP client: another MCP server's tools, resources and prompts, over
+// Streamable HTTP, from the back end. Taken with
+//
+//   use "pkg:mcp/client.mote"
+//
+//   let docs = mcpServer("https://mcp.example.com/mcp", secret("DOCS_MCP_TOKEN"))?
+//   let tools = mcpListTools(docs)?
+//   let r = mcpCallTool(docs, "search", {query: "refunds"})?
+//
+// A session is begun once (initialize, then notifications/initialized) and kept in McpLink by
+// the address and the token (the token itself is not kept: a hash of both is the key); when the
+// server says it is over (a 404), it is begun again and the request sent once more. An answer
+// that comes as a stream of events is read to the answer, its notifications handed to the
+// caller (`mcpRequestEach`). Every call can fail with a sentence and a kind: "mcp" (the server's
+// JSON-RPC error: `data.code`), "auth" (401, 403), "invalid" (another 4xx, or not MCP),
+// "server" (5xx), "offline".
+use "./mcp.mote"
+
+// A server as the client talks to it: its address, the bearer token ("" for none), and what
+// initialize agreed: the session, the version, the server's name and its instructions.
+shape McpServer
+  url: string
+  token: string
+  session: string
+  version: string
+  name: string
+  instructions: string
+
+// A session begun with a server, kept until it is over. `tools`: its tools as last listed
+// (for mcpAiCall to find which server has a tool).
+model McpLink
+  id: string key
+  url: string
+  session: string
+  version: string
+  name: string = ""
+  instructions: string = ""
+  tools: json = []
+  at: time = now
+
+fn mcpLinkId(url: string, token: string): string = crypto.hash(`${url}\n${token}`)?
+
+fn mcpServerOf(l: McpLink, token: string): McpServer = {url: l.url, token, session: l.session, version: l.version, name: l.name, instructions: l.instructions}
+
+// The server at `url`, with a session: the one kept, or one begun now.
+fn mcpServer(url: string, token: string): McpServer
+  let kept = McpLink.get(mcpLinkId(url, token)?)?
+  if kept != none return mcpServerOf(kept, token)
+  return mcpConnect(url, token)?
+
+// A session begun now: initialize (offering the version this extension speaks), the server's
+// answer read, then notifications/initialized.
+fn mcpConnect(url: string, token: string): McpServer
+  let fresh: McpServer = {url, token, session: "", version: mcpVersion(), name: "", instructions: ""}
+  let id = uid()
+  let a = mcpPost(fresh, {jsonrpc: "2.0", id, method: "initialize", params: {protocolVersion: mcpVersion(), capabilities: {}, clientInfo: {name: "mote", version: "1.0.0"}}}, id, m => true)?
+  let r = a.message?.result
+  if a.message?.error != none mcpFailedRpc(a.message)?
+  let version = mcpWords(r?.protocolVersion)
+  if !mcpVersions().includes(version) fail(`The MCP server at ${url} speaks version ${version == "" ? "(none said)" : version}, which this client does not (it speaks ${mcpVersions().join(", ")}).`, {kind: "invalid"})?
+  let s: McpServer = {url, token, session: a.session, version, name: mcpWords(r?.serverInfo?.name), instructions: mcpWords(r?.instructions)}
+  mcpPost(s, {jsonrpc: "2.0", method: "notifications/initialized"}, "", m => true)?
+  let key = mcpLinkId(url, token)?
+  McpLink.del(key)?
+  McpLink.add({id: key, url, session: s.session, version, name: s.name, instructions: s.instructions})?
+  return s
+
+// What a POST of one message gave: the answer to it (none for a notification), and the session
+// the server named.
+shape McpPosted
+  message: json
+  session: string
+
+fn mcpKind(status: number): string
+  if status == 401 || status == 403 return "auth"
+  if status >= 500 return "server"
+  return "invalid"
+
+fn mcpFailedRpc(m: json) = fail(`The MCP server refused: ${mcpWords(m?.error?.message)}`, {kind: "mcp", data: {code: Number(m?.error?.code) || 0}})?
+
+// One message to the server. A request's answer is read from JSON, or from the events of a
+// stream until its response (each other message, a notification or a request of the server's,
+// is handed to `heard`).
+fn mcpPost(s: McpServer, message: json, id: string, heard: (m: json) => bool): McpPosted
+  let headers: json = {accept: "application/json, text/event-stream"}
+  if s.session != ""
+    headers["mcp-session-id"] = s.session
+    headers["mcp-protocol-version"] = s.version
+  let auth = s.token == "" ? none : {bearer: s.token}
+  let st = net.stream("POST", s.url, {headers, auth, body: message, timeout: 60000}) else err => fail(`The MCP server at ${s.url} did not answer.`, {kind: "offline"})?
+  let session = mcpWords(st.headers["mcp-session-id"])
+  if st.status == 202 || id == ""
+    st.stop()
+    if !st.ok && st.status != 202 fail(`The MCP server at ${s.url} refused a notification (${st.status}).`, {kind: mcpKind(st.status), data: {status: st.status}})?
+    return {message: none, session}
+  let type = mcpWords(st.headers["content-type"])
+  if type.startsWith("text/event-stream")
+    while true
+      let e = st.event()?
+      if e == none break
+      let m = (JSON.parse(e.data) else err => none)
+      if m == none continue
+      // (A POST carries one request, so the one response on its stream is its answer.)
+      if m.method == none && (m.result != none || m.error != none)
+        st.stop()
+        return {message: m, session}
+      heard(m)
+    fail(`The MCP server at ${s.url} ended its stream before it answered.`, {kind: "invalid"})?
+  let text = st.rest()?
+  let m = (JSON.parse(text) else err => none)
+  if !st.ok
+    if st.status == 404 && s.session != "" fail("The MCP session is over.", {kind: "gone", data: {status: 404}})?
+    let said = mcpWords(m?.error?.message)
+    fail(`The MCP server at ${s.url} refused (${st.status})${said == "" ? "" : `: ${said}`}`, {kind: mcpKind(st.status), data: {status: st.status, code: Number(m?.error?.code) || 0}})?
+  if m == none fail(`The MCP server at ${s.url} answered with what is not JSON.`, {kind: "invalid"})?
+  return {message: m, session}
+
+// A request's result, the server's other messages on the way handed to `heard`. When the
+// session is over, one is begun again and the request sent once more.
+fn mcpRequestEach(s: McpServer, method: string, params: json, heard: (m: json) => bool): json
+  let id = uid()
+  let message = {jsonrpc: "2.0", id, method, params}
+  // (Only a session that is over is begun again; any other failure is the call's.)
+  let a = mcpPost(s, message, id, heard) else err => err.kind == "gone" ? none : fail(`${err}`, {kind: err.kind, data: err.data})?
+  if a == none
+    let fresh = mcpConnect(s.url, s.token)?
+    return mcpOnce(fresh, message, id, heard)?
+  if a.message?.error != none mcpFailedRpc(a.message)?
+  return a.message?.result
+
+fn mcpOnce(s: McpServer, message: json, id: string, heard: (m: json) => bool): json
+  let a = mcpPost(s, message, id, heard)?
+  if a.message?.error != none mcpFailedRpc(a.message)?
+  return a.message?.result
+
+fn mcpRequest(s: McpServer, method: string, params: json): json = mcpRequestEach(s, method, params, m => true)?
+
+// Every page of a list (nextCursor), up to `most` items.
+fn mcpAll(s: McpServer, method: string, field: string, most: number): json[]
+  let out: json[] = []
+  let cursor = ""
+  while out.length < most
+    let r = mcpRequest(s, method, cursor == "" ? {} : {cursor})?
+    let items: json[] = (r ?? {})[field] ?? []
+    for x in items
+      out.push(x)
+    cursor = mcpWords(r?.nextCursor)
+    if cursor == "" || items.length == 0 break
+  return out
+
+fn mcpToolOf(t: json): McpTool = {name: mcpWords(t.name), title: mcpWords(t.title) == "" ? none : mcpWords(t.title), description: mcpWords(t.description), inputSchema: t.inputSchema ?? {type: "object"}, outputSchema: t.outputSchema, annotations: t.annotations}
+
+// The server's tools (kept beside its session, for mcpAiCall).
+fn mcpListTools(s: McpServer): McpTool[]
+  let all = mcpAll(s, "tools/list", "tools", 1000)?
+  let tools: McpTool[] = all.map(mcpToolOf)
+  McpLink.set(mcpLinkId(s.url, s.token)?, {tools: tools.map(t => t.name)}) else 0
+  return tools
+
+fn mcpResultOf(j: json): McpResult
+  let content: json[] = j?.content ?? []
+  return {content: content.map(mcpContentIn), structured: j?.structuredContent, isError: j?.isError == true}
+
+// A tool called. A tool that failed is a result with isError (its content says why), not a
+// failure of the call: the model is to read it.
+fn mcpCallTool(s: McpServer, name: string, input: json): McpResult = mcpResultOf(mcpRequest(s, "tools/call", {name, arguments: input})?)
+
+// The same, told how far it is as it goes: `tell(done, total, words)` for each
+// notifications/progress the server sends (total 0 when it does not know).
+fn mcpCallToolEach(s: McpServer, name: string, input: json, tell: (done: number, total: number, words: string) => bool): McpResult
+  let token = uid()
+  let heard = (m: json) => m?.method == "notifications/progress" && `${m.params?.progressToken ?? ""}` == token ? tell(Number(m.params?.progress) || 0, Number(m.params?.total) || 0, mcpWords(m.params?.message)) : true
+  return mcpResultOf(mcpRequestEach(s, "tools/call", {name, arguments: input, _meta: {progressToken: token}}, heard)?)
+
+// What a result says, as one text: its texts, a resource's text, a value as JSON.
+fn mcpResultText(r: McpResult): string
+  let parts = r.content.map(c => c.kind == "text" ? c.text ?? "" : c.kind == "resource" ? c.text ?? `[${c.uri ?? ""}]` : c.kind == "link" ? `[${c.name ?? ""}: ${c.uri ?? ""}]` : `[${c.kind}${c.mimeType == none ? "" : ` ${c.mimeType}`}]`)
+  let text = parts.filter(p => p != "").join("\n")
+  return text == "" && r.structured != none ? JSON.stringify(r.structured) : text
+
+fn mcpListResources(s: McpServer): McpResource[]
+  let all = mcpAll(s, "resources/list", "resources", 10000)?
+  return all.map(r => ({uri: mcpWords(r.uri), name: mcpWords(r.name), title: mcpWords(r.title) == "" ? none : mcpWords(r.title), description: mcpWords(r.description) == "" ? none : mcpWords(r.description), mimeType: mcpWords(r.mimeType) == "" ? none : mcpWords(r.mimeType), size: r.size == none ? none : Number(r.size)}))
+
+fn mcpReadResource(s: McpServer, uri: string): McpRead[]
+  let r = mcpRequest(s, "resources/read", {uri})?
+  let contents: json[] = r?.contents ?? []
+  return contents.map(c => ({uri: mcpWords(c.uri), mimeType: mcpWords(c.mimeType) == "" ? none : mcpWords(c.mimeType), text: c.blob == none ? mcpWords(c.text) : none, data: c.blob == none ? none : (bytes.base64(mcpWords(c.blob)) else bytes(""))}))
+
+fn mcpListPrompts(s: McpServer): McpPrompt[]
+  let all = mcpAll(s, "prompts/list", "prompts", 1000)?
+  return all.map(p => ({name: mcpWords(p.name), title: mcpWords(p.title) == "" ? none : mcpWords(p.title), description: mcpWords(p.description) == "" ? none : mcpWords(p.description), arguments: (p.arguments ?? []).map(a => ({name: mcpWords(a.name), description: mcpWords(a.description) == "" ? none : mcpWords(a.description), required: a.required == true}))}))
+
+fn mcpGetPrompt(s: McpServer, name: string, args: json): McpMessage[]
+  let r = mcpRequest(s, "prompts/get", {name, arguments: args})?
+  let messages: json[] = r?.messages ?? []
+  return messages.map(m => ({role: mcpWords(m.role), content: mcpContentIn(m.content)}))
+
+fn mcpPing(s: McpServer): bool
+  mcpRequest(s, "ping", {})?
+  return true
+
+// The session ended (DELETE), and forgotten here.
+fn mcpClose(s: McpServer): bool
+  McpLink.del(mcpLinkId(s.url, s.token)?)?
+  if s.session == "" return true
+  let a = net.send("DELETE", s.url, {headers: {"mcp-session-id": s.session, "mcp-protocol-version": s.version}, auth: s.token == "" ? none : {bearer: s.token}, timeout: 15000}) else err => none
+  return a != none && (a.ok || a.status == 404 || a.status == 405)

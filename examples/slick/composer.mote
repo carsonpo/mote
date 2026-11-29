@@ -1,0 +1,697 @@
+// Slick: writing a message. One box (`WriteBox`) is used wherever words
+// are written: under a conversation, under a thread, and in place of a
+// message that is being edited. It has the formatting bar, completion of
+// @people, #channels, :emoji: and /commands at the caret, the emoji picker,
+// a link's own row, a preview, and the keys. `Composer` is that box with
+// sending around it: drafts kept a conversation each in this browser
+// (`local model Draft`), "… is typing", "also send to the channel", send
+// later, and what has not been sent (the one outbox, offline.mote), which
+// stays in the list with its words until it is sent or thrown away.
+// Uses: Message, Draft, Outbox (models.mote); typing (server.mote); fmt.mote
+// for the marks; extras_slash.mote for the commands (`slashOffers`,
+// `slashTyped`, `runSlash`).
+//
+// Everything acts where the caret is (`el.selection`, `el.replace`,
+// `el.caret`): a formatting button wraps what is selected, or takes the
+// marks off again; a completion replaces the word being typed, wherever in
+// the text that is, and its list stands at the caret.
+//
+// Where other files add: `ComposerExtras` (extras.mote) is drawn first in
+// the bottom row (a poll, a snippet, a file), `SendLater` (extras.mote) is
+// the second half of the send button, and `send` hands a text that starts
+// with "/" to `runSlash` (extras_slash.mote). Files (files.mote): what
+// waits to be sent stands above the box (`FilesTray`, and `VoiceBar` while a
+// clip is recorded), `ComposerFiles` is in the bottom row, a file pasted
+// into the field goes to the tray (`filesPasted`), and while anything is in
+// the tray `send` is `sendFiles`: the files and the words go as one message.
+
+// ---- Who is typing, as the back end tells it (`typing`, to the others in
+// the conversation only).
+shape Typer
+  channel: string
+  thread: string
+  user: string
+  at: number
+
+state typers: Typer[] = []
+
+on typing(e: {channel: string, thread: string, user: string})
+  typers = [...typers.filter(t => !(t.user == e.user && t.channel == e.channel && t.thread == e.thread)), {channel: e.channel, thread: e.thread, user: e.user, at: now()}]
+
+every 1000
+  if typers.some(t => now() - t.at > 4000) typers = typers.filter(t => now() - t.at <= 4000)
+
+fn typingLine(channel: string, thread: string): string
+  let names = typers.filter(t => t.channel == channel && t.thread == thread).map(t => firstName(who(t.user).name))
+  if names.length == 0 return ""
+  if names.length == 1 return `${names[0]} is typing…`
+  if names.length == 2 return `${names[0]} and ${names[1]} are typing…`
+  return "Several people are typing…"
+
+// ---- Drafts. What is half written under the conversation and under the
+// thread; and every draft of this workspace, for the sidebar's pencil.
+state draftMain = ""
+state draftThread = ""
+resource drafts: Draft[] = Draft.find({workspace: wsId}) else []
+fn hasDraft(place: string): bool = drafts.some(d => d.place == place && d.text.trim() != "")
+derive draftCount = drafts.filter(d => d.text.trim() != "").length
+
+// ---- What has not been sent: written with no line, or a send that did not
+// go. There is one outbox (offline.mote: `outboxRows`, and everything that
+// sends from it, in order and exactly once); here is how a row of it looks,
+// at the end of the conversation (or the thread) it is for, until it is
+// sent or thrown away.
+fn unsentIn(channel: string, thread: string): Outbox[] = outboxRows.filter(o => o.workspace == wsId && o.channel == channel && o.parent == thread)
+
+// "" when it went; else why not.
+fn sendWords(ws: string, channel: string, text: string, parent: string, inChannel: bool): string
+  Message.add({workspace: ws, channel, text, parent: parent == "" ? none : parent, inChannel})?
+  return ""
+
+// Back into the box it came from, to be changed.
+action reworkUnsent(o: Outbox)
+  if o.parent == "" draftMain = o.text else draftThread = o.text
+  Outbox.del(o.id)?
+
+// (waiting: for the line, or for its turn; sending; failed: the back end refused it.)
+component Unsent(o: Outbox)
+  let failed = o.state == "failed"
+  row gap=10 align-items=flex-start padding="6px 20px" class="unsent" data-state=o.state
+    view width=36 height=36 border-radius=10 flex-shrink=0 display=flex align-items=center justify-content=center background=(failed ? "color-mix(in srgb, var(--danger) 14%, transparent)" : "var(--card)") color=(failed ? "var(--danger)" : "var(--dim)")
+      if o.state == "sending"
+        Spinner size=16
+      else if failed
+        icon "circle-alert" size=18
+      else
+        icon "clock" size=18
+    column gap=4 flex=1 min-width=0
+      view opacity=0.7 max-height=132 overflow=hidden class="unsent-text"
+        RichMsg text=o.text
+      row gap=10 align-items=center flex-wrap=wrap font-size=13
+        text (o.state == "sending" ? "Sending…" : (failed ? `Not sent: ${o.why == "" ? "the back end did not answer" : o.why}.` : (offDown ? "Waiting for the line: it is sent when you are back" : "Waiting to be sent"))) color=(failed ? "danger" : "dim") class="unsent-why"
+        button (failed ? "Try again" : "Send now") type=button press=outboxRetry(o) disabled=(o.state == "sending" || offDown) padding=0 border=none background=transparent color=accent font-size=13 font-weight=700 cursor=pointer class="unsent-retry"
+          hover text-decoration=underline
+          disabled opacity=0.45
+        button "Edit" type=button press=reworkUnsent(o) disabled=(o.state == "sending") padding=0 border=none background=transparent color=accent font-size=13 font-weight=700 cursor=pointer class="unsent-edit"
+          hover text-decoration=underline
+        button "Discard" type=button press=outboxDrop(o) disabled=(o.state == "sending") padding=0 border=none background=transparent color=dim font-size=13 font-weight=600 cursor=pointer class="unsent-drop"
+          hover text-decoration=underline
+
+// ---- Completion: the word being typed at the caret, if it starts with @ #
+// or : (or the text is a command's name being typed, from its "/").
+shape Tok
+  mark: string
+  word: string
+  // Where its mark stands in the text.
+  at: number
+
+fn inFence(before: string): bool = (before.split("```").length - 1) % 2 == 1
+
+fn tokAt(text: string, caret: number): Tok?
+  let before = text.slice(0, caret)
+  let cmd = re.find(before, r"^/([A-Za-z0-9_-]*)$")
+  if cmd
+    if caret == text.length || re.test(text.slice(caret, caret + 1), r"\s") return {mark: "/", word: cmd.groups[0].toLowerCase(), at: 0}
+    return none
+  let m = re.find(before, r"(^|\s)([@#:])([A-Za-z0-9._+-]*)$")
+  if m == none || inFence(before) return none
+  if m.groups[1] == ":" && m.groups[2].length < 2 return none
+  return {mark: m.groups[1], word: m.groups[2].toLowerCase(), at: m.end - m.groups[2].length - 1}
+
+shape Offer
+  key: string
+  // What is shown, and under it.
+  label: string
+  note: string
+  // What is written in the word's place.
+  put: string
+  // A person's id, for a face; "" otherwise.
+  face: string
+  // (A command's is "/".)
+  glyph: string
+
+fn offersFor(t: Tok, inChan: Channel?): Offer[]
+  let out: Offer[] = []
+  if t.mark == "/"
+    return slashOffers(`/${t.word}`).map(c => ({key: c.name, label: `/${c.name}`, note: c.hint == "" ? c.about : `${c.hint} · ${c.about}`, put: `/${c.name} `, face: "", glyph: "/"}))
+  if t.mark == "@"
+    for p in people.filter(p => p.active && (p.handle.startsWith(t.word) || p.name.toLowerCase().split(" ").some(w => w.startsWith(t.word))))
+      out.push({key: p.id, label: p.name, note: `@${p.handle}${p.id == meId ? " · you" : ""}`, put: `@${p.handle} `, face: p.id, glyph: ""})
+    out.push(...groupOffers(t.word))
+    if inChan && inChan.kind == "channel"
+      if "channel".startsWith(t.word) out.push({key: "channel", label: "@channel", note: "Everyone in this channel", put: "@channel ", face: "", glyph: "📣"})
+      if "here".startsWith(t.word) out.push({key: "here", label: "@here", note: "Everyone in this channel who is here now", put: "@here ", face: "", glyph: "📣"})
+  else if t.mark == "#"
+    for c in channels.filter(c => c.kind == "channel" && !c.archived && c.name.includes(t.word))
+      out.push({key: c.id, label: `#${c.name}`, note: c.topic == "" ? c.about : c.topic, put: `#${c.name} `, face: "", glyph: c.private ? "🔒" : "#"})
+  else
+    for e in emojis.filter(e => e.n.startsWith(t.word))
+      out.push({key: e.n, label: `:${e.n}:`, note: "", put: `${e.c} `, face: "", glyph: e.c})
+    for e in emojis.filter(e => !e.n.startsWith(t.word) && e.n.includes(t.word))
+      out.push({key: e.n, label: `:${e.n}:`, note: "", put: `${e.c} `, face: "", glyph: e.c})
+  return out.slice(0, 8)
+
+// ---- Marks, worked out on the text (pure): the lines a list or a quote
+// button changes, and what Enter does where the caret is.
+fn hasLead(line: string, kind: string): bool = kind == "quote" ? re.test(line, r"^> ?") : (kind == "ul" ? re.test(line, r"^\s*[-*•] ") : re.test(line, r"^\s*\d{1,3}[.)] "))
+fn bareLine(line: string): string = re.replace(line, r"^(\s*)(?:[-*•]|\d{1,3}[.)]) ", "$1")
+
+// Every line gets the mark of `kind` (ul | ol | quote), or, when they all
+// have it already, loses it. A numbered line that becomes a bullet (or the
+// other way) changes its mark.
+fn leadLines(lines: string[], kind: string): string
+  let live = lines.filter(l => l.trim() != "")
+  let all = live.length > 0 && live.every(l => hasLead(l, kind))
+  let out: string[] = []
+  let n = 0
+  for l in lines
+    if all
+      out.push(kind == "quote" ? re.replace(l, r"^> ?", "") : bareLine(l))
+    else if l.trim() == "" && lines.length > 1
+      out.push(l)
+    else
+      n += 1
+      out.push(kind == "quote" ? `> ${l}` : (kind == "ul" ? `- ${bareLine(l)}` : `${n}. ${bareLine(l)}`))
+  return out.join("\n")
+
+shape EnterDoes
+  from: number
+  to: number
+  put: string
+  // list | quote | code | plain
+  kind: string
+
+// What a new line is, with the caret from `a` to `b`: inside a block of
+// code that is still open (its closing fence not written yet) a line end;
+// in a list the next item (or, on an empty item, the end of the list); in a
+// quote the same.
+fn enterAt(text: string, a: number, b: number): EnterDoes
+  if inFence(text.slice(0, a)) && inFence(text) return {from: a, to: b, put: "\n", kind: "code"}
+  let from = a == 0 ? 0 : text.lastIndexOf("\n", a - 1) + 1
+  let line = text.slice(from, a)
+  let stop = text.indexOf("\n", b)
+  let rest = text.slice(b, stop < 0 ? text.length : stop)
+  let ul = re.find(line, r"^(\s*)([-*•]) (.*)$")
+  if ul
+    if ul.groups[2].trim() == "" && rest.trim() == "" return {from, to: b, put: "", kind: "list"}
+    return {from: a, to: b, put: `\n${ul.groups[0]}${ul.groups[1]} `, kind: "list"}
+  let ol = re.find(line, r"^(\s*)(\d{1,3})([.)]) (.*)$")
+  if ol
+    if ol.groups[3].trim() == "" && rest.trim() == "" return {from, to: b, put: "", kind: "list"}
+    return {from: a, to: b, put: `\n${ol.groups[0]}${parseInt(ol.groups[1]) + 1}${ol.groups[2]} `, kind: "list"}
+  let quote = re.find(line, r"^> ?(.*)$")
+  if quote
+    if quote.groups[0].trim() == "" && rest.trim() == "" return {from, to: b, put: "", kind: "quote"}
+    return {from: a, to: b, put: "\n> ", kind: "quote"}
+  return {from: a, to: b, put: "\n", kind: "plain"}
+
+fn isAddress(t: string): bool = re.test(t, r"^(https?://|mailto:)\S+$")
+
+// Several lines that read as a program rather than as prose.
+fn looksLikeCode(t: string): bool
+  let lines = t.split("\n").filter(l => l.trim() != "")
+  if lines.length < 2 return false
+  let marks = lines.filter(l => re.test(l, r"^(\t| {2,})\S") || re.test(l, r"[{};]\s*$") || re.test(l, r"^\s*(const|let|var|fn|def|function|import|from|class|if|for|while|return|package|public|private|#include|SELECT|select|<\w+)\b") || l.includes("=>") || l.includes("</") || l.includes("()")).length
+  return marks * 2 >= lines.length
+
+component FormatButton(label: string, press: () => none)
+  button type=button aria-label=label press=press display=flex align-items=center justify-content=center width=28 height=28 border=none border-radius=7 background=transparent color=dim cursor=pointer flex-shrink=0 class="fmt" data-fmt=label
+    hover background=card
+    hover color=fg
+    focus outline="2px solid var(--accent)"
+    slot
+    tip label
+
+// The box. `value` is the text (written back); `fid` is its field's id (so
+// that anything may `focus(fid)`); `edit` is a message being reworded, where
+// Enter saves (`submit`) and Escape gives up (`cancel`). What stands at the
+// end of its bottom row is the caller's (the slot): a send button, or Save
+// and Cancel.
+component WriteBox(value: string, thread: string, hint: string, fid: string, edit: bool, submit: () => none, cancel: () => none)
+  state field: element? = none
+  state born = now()
+  // Whether the keyboard is in the field, and where its caret is.
+  state inField = false
+  state at = 0
+  // The offer chosen; where the offers' list stands; the word they were dismissed for.
+  state sel = 0
+  // (Whether the arrows have moved it: a command typed in full is run by Enter unless another was chosen.)
+  state chose = false
+  state menu = {x: 0, y: 0, height: 0}
+  state shutAt = -1
+  state picking = false
+  state bar: bool? = none
+  state preview = false
+  // A link being made: the stretch of text it will take the place of.
+  state linking = false
+  // The link's row: when it arrives it is in the page, and the keyboard
+  // goes to the field that is still to be filled. (No timer: `focus` in the
+  // action that sets `linking` would find nothing yet.)
+  state linkEl: element? = none
+  watch linkEl
+    if linkEl focus(linkWords.trim() == "" && linkTo == "" ? `${fid}-link-words` : `${fid}-link-to`)
+  state linkWords = ""
+  state linkTo = ""
+  state linkFrom = 0
+  state linkEnd = 0
+  // What was pasted last, if it reads as code: where it stands, and its words.
+  state codeAt = 0
+  state codeText = ""
+  derive tok = tokAt(value, at)
+  derive offers = tok && tok.at != shutAt ? offersFor(tok, chan) : []
+  derive showBar = bar ?? !screen.phone
+  derive fenced = inFence(value.slice(0, at)) && inFence(value)
+  derive chords = `enter shift+enter mod+enter mod+b mod+i mod+e mod+shift+x mod+shift+c mod+shift+u mod+shift+7 mod+shift+8 mod+shift+9 mod+shift+& mod+shift+* mod+shift+(${offers.length > 0 ? " tab arrowup arrowdown escape" : (edit || linking || codeText != "" ? " escape" : "")}${!edit && value == "" ? " arrowup" : ""}`
+
+  // Where the caret is now, in `text` (the field's words at this moment).
+  action sync(text: string)
+    let s = el.selection(field)
+    at = s.start
+    let t = tokAt(text, s.start)
+    if t
+      menu = el.caret(field, t.at)
+    else
+      shutAt = -1
+
+  action typed(v: string)
+    sel = 0
+    chose = false
+    sync(v)
+    if codeText != "" && v.slice(codeAt, codeAt + codeText.length) != codeText codeText = ""
+
+  // The words were changed from outside (a command picked from a list, a
+  // draft that came back, a message sent with the pointer): the caret goes
+  // to their end, in the field.
+  watch value
+    if inField return
+    if screen.phone && now() - born < 1500 return
+    el.focus(field)
+    el.select(field, value.length)
+    at = value.length
+
+  // Rewording starts with the caret at the end of the words, as soon as the
+  // field is there. (The up arrow that asks for it from an empty composer is
+  // taken by the composer, `chords`: left to the browser, it would go on to
+  // move the caret in this field, to its start.)
+  watch field
+    if edit && field
+      el.focus(field)
+      el.select(field, value.length)
+      at = value.length
+
+  action take(o: Offer)
+    let t = tok
+    if t == none return
+    el.replace(field, t.at, Math.max(at, t.at + 1), o.put)
+    sel = 0
+
+  // What is selected is put between two marks, or, if it stands between
+  // them already, taken out of them. With nothing selected: an empty pair
+  // with the caret inside; and from just inside a closing mark, out of it.
+  action mark(m: string)
+    let s = el.selection(field)
+    let v = value
+    let n = m.length
+    if s.start == s.end
+      if v.slice(s.start, s.start + n) == m && (v.slice(0, s.start).split(m).length - 1) % 2 == 1
+        el.focus(field)
+        el.select(field, s.start + n)
+        return
+      el.replace(field, s.start, s.end, m + m)
+      el.select(field, s.start + n)
+      return
+    if s.text.length > 2 * n && s.text.startsWith(m) && s.text.endsWith(m)
+      el.replace(field, s.start, s.end, s.text.slice(n, s.text.length - n))
+      el.select(field, s.start, s.end - 2 * n)
+      return
+    if s.start >= n && v.slice(s.start - n, s.start) == m && v.slice(s.end, s.end + n) == m
+      el.replace(field, s.start - n, s.end + n, s.text)
+      el.select(field, s.start - n, s.end - n)
+      return
+    // (Blanks at either end stay outside the marks, and each line gets its own: a mark does not reach over a line end.)
+    let lead = s.text.length - s.text.trimStart().length
+    let trail = s.text.length - s.text.trimEnd().length
+    let put = s.text.trim().split("\n").map(l => l.trim() == "" ? l : `${m}${l}${m}`).join("\n")
+    el.replace(field, s.start + lead, s.end - trail, put)
+    el.select(field, s.start + lead + (put.includes("\n") ? 0 : n), s.start + lead + put.length - (put.includes("\n") ? 0 : n))
+
+  // The lines the selection touches become a list or a quote, or stop being one.
+  action lead(kind: string)
+    let s = el.selection(field)
+    let v = value
+    let from = s.start == 0 ? 0 : v.lastIndexOf("\n", s.start - 1) + 1
+    let stop = v.indexOf("\n", s.end > s.start && v.slice(s.end - 1, s.end) == "\n" ? s.end - 1 : s.end)
+    let to = stop < 0 ? v.length : stop
+    let out = leadLines(v.slice(from, to).split("\n"), kind)
+    el.replace(field, from, to, out)
+    if s.start == s.end
+      el.select(field, Math.max(from, s.start + out.length - (to - from)))
+    else
+      el.select(field, from, from + out.length)
+
+  // A block of code around what is selected, or an empty one with the caret in it.
+  action fence
+    let s = el.selection(field)
+    let v = value
+    let pre = s.start == 0 || v.slice(s.start - 1, s.start) == "\n" ? "" : "\n"
+    let post = s.end == v.length || v.slice(s.end, s.end + 1) == "\n" ? "" : "\n"
+    el.replace(field, s.start, s.end, pre + "```\n" + s.text + "\n```" + post)
+    if s.text == ""
+      el.select(field, s.start + pre.length + 4)
+    else
+      el.select(field, s.start + pre.length + 4, s.start + pre.length + 4 + s.text.length)
+
+  action openLink
+    let s = el.selection(field)
+    linkFrom = s.start
+    linkEnd = s.end
+    linkWords = isAddress(s.text.trim()) ? "" : s.text
+    linkTo = isAddress(s.text.trim()) ? s.text.trim() : ""
+    linking = true
+
+  action addLink
+    let to = linkTo.trim()
+    if to == "" return
+    if !(to.startsWith("https://") || to.startsWith("http://") || to.startsWith("mailto:")) to = `https://${to}`
+    let words = linkWords.trim()
+    let v = value
+    let a = Math.min(linkFrom, v.length)
+    let b = Math.min(linkEnd, v.length)
+    let gap = a == b && a > 0 && !re.test(v.slice(a - 1, a), r"\s") ? " " : ""
+    el.replace(field, a, b, `${gap}[${words == "" ? to : words}](${to})${a == b ? " " : ""}`)
+    linking = false
+    linkWords = ""
+    linkTo = ""
+
+  // (Enter in the link's row is taken there: left to the browser, its line
+  // end would land in the box, where the keyboard is by then.)
+  action linkKey(k: string)
+    if k == "Enter" addLink()
+
+  action addEmoji(e: string)
+    let s = el.selection(field)
+    el.replace(field, s.start, s.end, e)
+    usedEmoji(e)
+
+  action atSign
+    let s = el.selection(field)
+    let before = value.slice(0, s.start)
+    el.replace(field, s.start, s.end, before == "" || re.test(before, r"\s$") ? "@" : " @")
+
+  // Pasting. An address over selected words makes them a link to it;
+  // several lines of code go in as they are, with an offer to fence them.
+  // A picture (any file) goes to the tray above the box (files.mote).
+  action pasted(p: {text: string, files: {name: string, data: bytes}[]})
+    if p.files.length > 0 && !edit filesPasted(thread, p.files)
+    let t = p.text.split("\r\n").join("\n")
+    if t == "" return
+    let s = el.selection(field)
+    if s.text.trim() != "" && !s.text.includes("\n") && isAddress(t.trim()) && !isAddress(s.text.trim())
+      el.replace(field, s.start, s.end, `[${s.text}](${t.trim()})`)
+      return
+    let before = value.slice(0, s.start)
+    el.replace(field, s.start, s.end, t)
+    if looksLikeCode(t) && !inFence(before)
+      codeAt = s.start
+      codeText = t
+
+  action codeIt
+    let v = value
+    let t = codeText
+    codeText = ""
+    if v.slice(codeAt, codeAt + t.length) != t return
+    let pre = codeAt == 0 || v.slice(codeAt - 1, codeAt) == "\n" ? "" : "\n"
+    let end = codeAt + t.length
+    let post = end == v.length || v.slice(end, end + 1) == "\n" ? "" : "\n"
+    el.replace(field, codeAt, end, pre + "```\n" + re.replace(t, r"^\n+|\n+$", "") + "\n```" + post)
+
+  action keyed(k: string)
+    let key = k.toLowerCase()
+    // (A command whose whole name is typed: Enter runs it, as it would with no list showing.)
+    let whole = k == "Enter" && !chose && tok?.mark == "/" && offers.some(o => o.key == tok?.word)
+    if offers.length > 0 && !whole
+      if k == "ArrowDown" sel = (sel + 1) % offers.length
+      if k == "ArrowUp" sel = (sel + offers.length - 1) % offers.length
+      if k == "ArrowDown" || k == "ArrowUp" chose = true
+      if k == "Enter" || k == "Tab" take(offers[Math.min(sel, offers.length - 1)])
+      if k == "Escape" shutAt = tok?.at ?? -1
+      if ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(k) return
+    if k == "Escape"
+      if linking
+        linking = false
+      else if codeText != ""
+        codeText = ""
+      else if edit
+        cancel()
+      return
+    if k == "Enter"
+      let s = el.selection(field)
+      let does = enterAt(value, s.start, s.end)
+      // (The key that sends: Enter, or with "Enter breaks the line" the command key and Enter. In a list or a block of code, Enter goes on with it.)
+      let sends = keys.mod || (enterSends && !keys.shift)
+      if sends && (keys.mod || does.kind == "plain" || does.kind == "quote")
+        submit()
+        return
+      el.replace(field, does.from, does.to, does.put)
+      return
+    if k == "ArrowUp" && value == "" && !edit editLast(thread)
+    if !keys.mod return
+    if key == "b" mark("**")
+    if key == "i" mark("_")
+    if key == "e" || (keys.shift && key == "c") mark("`")
+    if keys.shift && key == "x" mark("~~")
+    if keys.shift && key == "u" openLink()
+    if keys.shift && (key == "7" || key == "&") lead("ol")
+    if keys.shift && (key == "8" || key == "*") lead("ul")
+    if keys.shift && (key == "9" || key == "(") lead("quote")
+
+  column position=relative gap=0 class="composer" data-thread=thread data-edit=(edit ? "yes" : "no")
+    // (Where the caret is, is told in the window's pixels; a length written
+    // here is scaled by the page's zoom (Preferences): `z` takes that out.)
+    let z = uiZoom / 100
+    if offers.length > 0
+      column position=fixed border="1px solid" border-color=line background=bg box-shadow="0 10px 30px #00000033" left=(screen.phone ? 8 : Math.max(8, Math.min(menu.x / z - 14, screen.width / z - (tok?.mark == "/" ? 496 : 376)))) top=(menu.y < 330 ? `${(menu.y + menu.height) / z + 6}px` : "auto") bottom=(menu.y < 330 ? "auto" : `calc(100dvh / ${z} - ${menu.y / z - 6}px)`) width=(tok?.mark == "/" ? 480 : 360) max-width="calc(100vw / var(--zoom, 1) - 16px)" max-height=320 overflow-y=auto padding=4 border-radius=12 z-index=40 role=listbox aria-label=(tok?.mark == "/" ? "Commands" : "Suggestions") class=(tok?.mark == "/" ? "offers slash-offers" : "offers")
+        for o, n in offers key=o.key
+          button type=button role=option aria-selected=(n == sel ? "true" : "false") press=take(o) pointerenter={sel = n} display=flex align-items=center gap=10 padding="6px 8px" border=none border-radius=8 cursor=pointer text-align=left color=fg background=(n == sel ? "color-mix(in srgb, var(--accent) 18%, transparent)" : "transparent") class=(o.glyph == "/" ? "offer slash-offer" : "offer") data-key=o.key data-name=o.key
+            if o.face != ""
+              Face p=who(o.face) size=24 dot=true card=false
+            else if o.glyph != "/"
+              text o.glyph width=24 text-align=center font-size=16 flex-shrink=0
+            text o.label font-weight=(o.glyph == "/" ? 700 : 600) font-size=14 white-space=nowrap font-family=(o.glyph == "/" ? "ui-monospace, 'SF Mono', Menlo, monospace" : "inherit")
+            text o.note font-size=12 color=dim flex=1 overflow=hidden text-overflow=ellipsis white-space=nowrap
+        row gap=10 padding="4px 8px 2px" font-size=11 color=dim
+          text "↑↓ to choose"
+          text "Enter or Tab to take"
+          text "Esc to dismiss"
+    column border-radius=14 border="1px solid" border-color=(edit ? "accent" : "line") background=bg overflow=hidden transition="border-color 120ms, box-shadow 120ms" class="composer-box"
+      if showBar
+        row gap=2 align-items=center padding="4px 6px" background=card border-bottom="1px solid" border-color=line overflow-x=auto class="fmt-bar" role=toolbar aria-label="Formatting"
+          FormatButton label="Bold" press={mark("**")}
+            icon "bold" size=15
+          FormatButton label="Italic" press={mark("_")}
+            icon "italic" size=15
+          FormatButton label="Strikethrough" press={mark("~~")}
+            icon "strikethrough" size=15
+          view width=1 height=18 background=line margin="0 4px" flex-shrink=0
+          FormatButton label="Link" press=openLink
+            icon "link" size=15
+          view width=1 height=18 background=line margin="0 4px" flex-shrink=0
+          FormatButton label="Numbered list" press={lead("ol")}
+            icon "list-ordered" size=15
+          FormatButton label="Bulleted list" press={lead("ul")}
+            icon "list" size=15
+          view width=1 height=18 background=line margin="0 4px" flex-shrink=0
+          FormatButton label="Quote" press={lead("quote")}
+            icon "text-quote" size=15
+          FormatButton label="Code" press={mark("`")}
+            icon "code" size=15
+          FormatButton label="Code block" press=fence
+            icon "square-code" size=15
+      if linking
+        row gap=6 align-items=center padding="6px 8px" border-bottom="1px solid" border-color=line flex-wrap=wrap class="link-row" ref=linkEl
+          Input value=linkWords placeholder="Words to show" size="sm" key=linkKey keys="enter" flex=1 min-width=120 aria-label="Words to show" class="link-words" id=`${fid}-link-words`
+          Input value=linkTo placeholder="https://…" size="sm" key=linkKey keys="enter" flex=1 min-width=120 aria-label="Address" class="link-to" id=`${fid}-link-to`
+          Button "Add link" size="sm" press=addLink disabled=(linkTo.trim() == "") class="link-add"
+          Button "Cancel" size="sm" variant="ghost" press={linking = false; el.focus(field)} class="link-cancel"
+      if codeText != ""
+        row gap=8 align-items=center padding="5px 10px" border-bottom="1px solid" border-color=line background="color-mix(in srgb, var(--accent) 8%, transparent)" font-size=13 class="paste-code" role=status
+          icon "code" size=14 color=accent
+          text "That reads as code." flex=1 min-width=0
+          Button "Paste as code block" size="xs" press=codeIt class="paste-code-yes"
+          Button "Leave it" size="xs" variant="ghost" press={codeText = ""; el.focus(field)} class="paste-code-no"
+      grid min-width=0 grid-template-columns="minmax(0, 1fr)" max-height=(edit ? 420 : 300) overflow=hidden
+        view aria-hidden="true" grid-area="1 / 1" visibility=hidden pointer-events=none white-space=pre-wrap overflow-wrap=anywhere padding="10px 12px" font-size=15 line-height=1.45 min-height=42 box-sizing=border-box max-height=(edit ? 420 : 300) overflow=hidden
+          in root[large] font-size="var(--msg-size)"
+          text `${value} `
+        textarea ref=field value=value placeholder=hint aria-label=hint rows=1 input=typed key=keyed keys=chords keyup={sync(value)} pointerup={sync(value)} focus={inField = true; sync(value)} blur={inField = false} paste=pasted grid-area="1 / 1" width=100% height=100% min-width=0 box-sizing=border-box margin=0 padding="10px 12px" border=none outline=none resize=none background=transparent color=fg font=inherit font-size=15 line-height=1.45 overflow-y=auto opacity=(preview ? 0.0 : 1) class="draft" id=fid
+          in root[large] font-size="var(--msg-size)"
+        if preview
+          view grid-area="1 / 1" padding="10px 12px" overflow-y=auto background=bg press={preview = false; el.focus(field)} cursor=text class="draft-preview"
+            if value.trim() == ""
+              text "Nothing to show yet." color=dim font-size=15
+            else
+              RichMsg text=emojify(value)
+      row gap=2 align-items=center padding="4px 6px" class="composer-foot"
+        if !edit
+          ComposerExtras thread=thread
+          ComposerFiles thread=thread
+        button type=button aria-label="Emoji" display=flex align-items=center justify-content=center width=30 height=30 border=none border-radius=8 background=transparent color=dim cursor=pointer flex-shrink=0 class="emoji-open"
+          hover background=card
+          icon "smile" size=17
+          popover placement="top-start" open=picking padding=12 border-radius=14 border="1px solid" border-color=line background=bg color=fg box-shadow="0 10px 30px #00000026"
+            if picking
+              EmojiPicker pick=addEmoji
+        button type=button aria-label="Mention someone" press=atSign display=flex align-items=center justify-content=center width=30 height=30 border=none border-radius=8 background=transparent color=dim cursor=pointer flex-shrink=0 class="mention-open"
+          hover background=card
+          icon "at-sign" size=17
+          tip "Mention someone"
+        button type=button aria-label=(showBar ? "Hide formatting" : "Show formatting") aria-pressed=(showBar ? "true" : "false") press={bar = !showBar} display=flex align-items=center justify-content=center width=30 height=30 border=none border-radius=8 background=transparent color=(showBar ? "fg" : "dim") cursor=pointer flex-shrink=0 class="fmt-toggle"
+          hover background=card
+          icon "type" size=16
+          tip (showBar ? "Hide formatting" : "Show formatting")
+        button type=button aria-label=(preview ? "Back to writing" : "See it as it will be shown") aria-pressed=(preview ? "true" : "false") press={preview = !preview} display=flex align-items=center justify-content=center width=30 height=30 border=none border-radius=8 background=(preview ? "color-mix(in srgb, var(--accent) 16%, transparent)" : "transparent") color=(preview ? "accent" : "dim") cursor=pointer flex-shrink=0 class="preview-toggle"
+          hover background=card
+          // (On a phone the row is full: with "1 scheduled" in it the send button was pushed off the edge.)
+          phone display=none
+          icon "eye" size=16
+          tip (preview ? "Back to writing" : "See it as it will be shown")
+        view flex=1
+        if fenced && enterSends
+          text "⌘↵ to send" font-size=11 color=dim white-space=nowrap
+        slot
+
+// `value` is the draft (written back); `place` names it for keeping
+// (a channel's id, or "thread:<id>"); `thread` is the first message of the
+// thread it replies in ("" under a conversation).
+component Composer(value: string, place: string, thread: string, hint: string)
+  state also = false
+  state pinged = 0
+  state dirty = false
+  derive fid = thread == "" ? "draft-main" : "draft-thread"
+  derive typedCmd = slashTyped(value)
+
+  // The draft comes back; and on a desk the keyboard goes to the box that
+  // was just opened (the thread's, when there is one).
+  task
+    let d = Draft.one({place}) else none
+    value = d?.text ?? ""
+    if !screen.phone && !anyDialog() && !coreDialog() && (thread != "" || threadId == "") focus(fid)
+
+  // The draft is kept a moment after the last keystroke, not on each.
+  action keepDraft
+    let d = Draft.one({place})?
+    if d
+      if value.trim() == ""
+        Draft.del(d.id)?
+      else
+        Draft.set(d.id, {text: value})?
+    else if value.trim() != ""
+      Draft.add({place, workspace: wsId, text: value})?
+
+  every 700
+    if dirty
+      dirty = false
+      keepDraft()
+
+  watch value
+    dirty = true
+
+  action typed(v: string)
+    if v != "" && now() - pinged > 2500
+      pinged = now()
+      typing(chanId, thread) else 0
+
+  // What does not go is kept with its words where it would have stood, in
+  // the one outbox (offline.mote): with no line it is not tried at all, and
+  // goes by itself, in its turn, when the line is back; a send that fails
+  // for want of the line waits the same way; one the back end refuses stays
+  // as failed, to try again, change or throw away.
+  action send
+    // (Files wait above the box: they are sent with these words, as one message. files.mote)
+    if pendsOf(chanId, thread).length > 0
+      sendFiles(thread, also)
+      if pendsOf(chanId, thread).length == 0 also = false
+      return
+    let text = emojify(value.trim())
+    if text == "" || chanId == "" return
+    if isSlash(text)
+      if offDown
+        toast("A command needs the line", "It runs when it is sent: it cannot wait to be sent later.")
+        return
+      value = ""
+      runSlash(text, thread)
+      return
+    value = ""
+    // (Its draft goes now, not a moment later: a page reloaded at once, with or without a line, must not find the words still waiting to be written.)
+    Draft.del({place}) else 0
+    // (Read and cleared before the wait: the reader may tick it again for the next one meanwhile.)
+    let both = also
+    also = false
+    let ws = wsId
+    let channel = chanId
+    if offDown
+      outboxQueue(channel, thread, thread == "" || both, text)
+    else
+      let why = sendWords(ws, channel, text, thread, thread == "" || both) else err => err
+      if why != "" outboxFailed(ws, channel, thread, thread == "" || both, text, why)
+    if thread == "" && chanId == channel atEnd = true
+
+  // Nothing to send: no words, and no file that is ready above the box.
+  derive idle = value.trim() == "" && !filesReady(chanId, thread)
+
+  column position=relative gap=0
+    FilesTray thread=thread also=also
+    VoiceBar thread=thread
+    WriteBox value=value thread=thread hint=hint fid=fid edit=false submit=send cancel={also = false} input=typed
+      if thread != "" && chan && chan.kind == "channel"
+        Checkbox checked=also class="also"
+          text `Also send to #${chan.name}` font-size=13 color=dim
+      text (enterSends ? "" : "⌘↵ to send") font-size=11 color=dim white-space=nowrap
+      row gap=0 align-items=stretch margin-left=4 border-radius=9 overflow=hidden flex-shrink=0 transition="background 120ms" background=(idle ? "transparent" : "var(--accent)") class="send-split"
+        button type=button press=send aria-label="Send" disabled=(idle) display=flex align-items=center justify-content=center height=30 padding="0 10px 0 12px" border=none background=transparent cursor=pointer color=(idle ? "var(--dim)" : "#ffffff") class="send"
+          hover background="#ffffff22"
+          icon "send-horizontal" size=16
+          tip "Send now"
+        view width=1 background=(idle ? "var(--line)" : "#ffffff55")
+        SendLater thread=thread width=26 height=30 border-radius=0 color=(idle ? "var(--dim)" : "#ffffff")
+    if typedCmd && !(tokAt(value, value.length)?.mark == "/")
+      row position=absolute bottom="calc(100% + 6px)" left=0 max-width=100% box-sizing=border-box gap=8 align-items=baseline padding="6px 10px" border-radius=10 border="1px solid" border-color=line background=bg box-shadow="0 6px 20px #0000001f" z-index=5 class="slash-hint" data-name=typedCmd.name
+        text `/${typedCmd.name}` font-weight=700 font-size=13 font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+        text (typedCmd.hint == "" ? "takes nothing more" : typedCmd.hint) font-size=12 color=dim
+        text typedCmd.about font-size=12 color=dim overflow=hidden text-overflow=ellipsis white-space=nowrap
+          phone display=none
+    if slashWhy != "" && slashWhere == thread && value == slashFor
+      row min-height=18 gap=6 align-items=center padding="2px 4px 0" color=danger font-size=12 role=alert class="slash-why"
+        icon "circle-alert" size=12
+        text slashWhy
+    else
+      text typingLine(chanId, thread) font-size=12 color=dim padding="2px 4px 0" min-height=18 class="typing"
+
+// What stands under a conversation: the composer, or why there is none.
+component Footer
+  let c = chan
+  column padding="0 20px 8px" flex-shrink=0 key=hotMore keys=hotkeysMore()
+    phone padding="0 10px 6px"
+    if c == none
+      view
+    else if c.archived
+      row gap=10 align-items=center padding=14 border-radius=14 border="1px solid" border-color=line background=card color=dim id="archived-bar"
+        icon "archive" size=18
+        text "This channel is archived. It can be read, and nothing more can be said in it." font-size=14 flex=1
+        if c.creator == meId || amAdmin
+          Button "Bring it back" variant="outline" size="sm" press=setChannel("archived", false) disabled=pending(setChannel) id="unarchive"
+    else if !amIn
+      row gap=12 align-items=center justify-content=space-between padding=14 border-radius=14 border="1px solid" border-color=line background=card flex-wrap=wrap id="join-bar"
+        column gap=2 min-width=0
+          text `You are viewing #${c.name}` font-weight=700
+          text "Join it to say something, and to have it in your sidebar." font-size=13 color=dim
+        row gap=8
+          Button "Back to all channels" variant="ghost" press={browsing = true} id="join-back"
+          Button "Join channel" press=joinChannel(c.id) disabled=pending(joinChannel) id="join-channel"
+    else if c.posting == "admins" && !amAdmin
+      row gap=10 align-items=center padding=14 border-radius=14 border="1px solid" border-color=line background=card color=dim id="readonly-bar"
+        icon "megaphone" size=18
+        text "Only admins post here. You can still react." font-size=14
+    else
+      for id in [c.id] key=id
+        Composer value=draftMain place=id thread="" hint=(c.kind == "channel" ? `Message #${c.name}` : `Message ${titleOf(c)}`) id="composer"

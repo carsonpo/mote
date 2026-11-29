@@ -1,0 +1,296 @@
+// A page drawn ahead (`app "X" render=ahead`, docs/back-end.md#a-page-drawn-ahead): when the page
+// is asked for, the back end runs the page's own script against a stand-in for the browser
+// (dom.mote) and writes what it drew into the page it sends, so the first thing a person sees is
+// the page with its data, not an empty one that fills in. The script then runs in the browser as
+// it always does, and puts its own drawing where this one stood.
+//
+// - The script runs in a process of its own (aheadwork.mote), in a context of its own
+//   (`node:vm`), with only what a page may name: the stand-in's `document`, the request's
+//   address as `location`, empty `localStorage`, a `fetch` that reaches only this back end.
+//   Nothing of the back end's own is there (not its settings: the process is begun with none of
+//   them), and nothing of the asker's: a call is handed back here, where the asker's cookie is
+//   added and it is answered. A script that never comes back, or throws long after its page was
+//   sent, is that process's trouble: it is ended, the pages asked of it go as built, and the
+//   next page begins another. So is what pages leave behind there: past MOTE_AHEAD_MB of memory
+//   (400), or MOTE_AHEAD_TURNS pages (500), it is let go once its last drawing is in.
+// - A call the page makes (`/rpc/…`) is answered in this process, as the same request with the
+//   asker's cookie, so the page drawn is the one this person may see. What each call answered is
+//   written into the page (`mote-ahead-calls`), and the page's first calls are answered from
+//   there (runtime/page/ahead.mote): the data is not fetched twice.
+// - A `live` value is read here too, once, over the line's own handlers with no socket under
+//   them; the page starts from what it gave, and keeps it from then on over its own line.
+// - It is drawn until it is at rest: no call out, nothing due at once; or MOTE_AHEAD_MS (300).
+//   A timer set for later never rings: what waits for one is drawn waiting, as a page still
+//   loading is. A worker of the page's is run where the page is drawn (aheadwork.mote), and
+//   what it works out is in the drawing.
+// - A canvas has nothing to draw with here: a chart and a `surface` go as their box, at its
+//   size, and the browser draws them. A page whose script throws here, or logs an error (other
+//   things that draw do), goes as it was built, and the log says so once for its path; its
+//   path is not tried again for a minute.
+//   MOTE_AHEAD=0 turns all of it off.
+
+host Bun, process, require, URL, URLSearchParams, TextEncoder, TextDecoder, Request, Response, Headers, Proxy, AbortController, AbortSignal, FormData, Blob, crypto, performance, Intl, Event, EventTarget, structuredClone, queueMicrotask, atob, btoa
+
+// (The names a message on the open line ships under: runtime/server/live.mote.)
+short kind t, fnName n, args a, result v
+
+// (`AHWS`: that process's script, parts DOM and AHW, which the build writes into this one.)
+host AHWS
+
+part AHD needs CTX LOG
+  let aheadOff as ahdo = process.env.MOTE_AHEAD == "0"
+  let aheadLimit as ahdl = +(process.env.MOTE_AHEAD_MS || 0) || 300
+  let aheadKept as ahdk = {stamp: "", text: ""}
+  let aheadTold as ahdt = new Set()
+  // A path whose page could not be drawn, and until when it is not tried again.
+  let aheadFailed as ahdf = new Map()
+  let moduleTag as ahdm = "<script type=module>"
+  let headTitle as ahd1 = new RegExp("<title>[^<]*</title>")
+  let headTitleShown as ahd2 = new RegExp("(<meta property=\"og:title\" content=)\"[^\"]*\"")
+  let headSaid as ahd3 = new RegExp("(<meta name=\"description\" content=)\"[^\"]*\"")
+  let headSaidShown as ahd4 = new RegExp("(<meta property=\"og:description\" content=)\"[^\"]*\"")
+
+  // MOTE_AHEAD_KEEP: how long a drawing is kept, in seconds (unset: not at all); the drawings
+  // kept, by address and who is signed in; those being drawn; and who a request is from, as
+  // its cookies say (the session's, and an acting's).
+  let aheadKeep as ahdv = Math.max(0, +(process.env.MOTE_AHEAD_KEEP || 0) || 0) * 1000
+  let aheadPages as ahdz = new Map()
+  let aheadMaking as ahdb = new Map()
+  let aheadHeld as ahdi = {bytes: 0}
+  let aheadWho as ahdn = new RegExp(r"(?:^|;\s*)(mote_sid|mote_as)=([^;]*)", "g")
+
+  // The process that draws (aheadwork.mote), begun when a page is first asked for; the stamp of
+  // the page it holds; and each drawing asked of it and not yet back.
+  let aheadThread as ahdw = none
+  let aheadHas as ahdx = ""
+  let aheadCount as ahdc = 0
+  // How many pages the process has drawn, and after how many, or past how much memory, it is
+  // let go for a new one (what pages leave behind there is given back only with the process).
+  let aheadDrawn as ahdg = {n: 0, most: Math.max(1, +(process.env.MOTE_AHEAD_TURNS || 0) || 500), bytes: Math.max(64, +(process.env.MOTE_AHEAD_MB || 0) || 400) * 1048576}
+  // Processes let go of that still have drawings to hand back: ended when the last is in.
+  let aheadGoing as ahdh = new Map()
+  let aheadDraws as ahdr = new Map()
+
+  // A drawing is over: its lines are shut, and whoever waits is told.
+  fn finish(id, result) as ahde
+    let one = aheadDraws.get(id)
+    if !one
+      return
+    aheadDraws.delete(id)
+    clearTimeout(one.timer)
+    // (A process let go of is ended when its last drawing is in.)
+    let left = aheadGoing.get(one.thread)
+    if left != none
+      if left <= 1
+        aheadGoing.delete(one.thread)
+        one.thread.kill(9)
+      else
+        aheadGoing.set(one.thread, left - 1)
+    for line in one.lines.values()
+      try
+        line.close()
+      catch
+        continue
+    one.done(result)
+
+  // The process is ended (it did not come back, or it fell over): every drawing asked of it
+  // goes as built, and the next page asked for begins another.
+  fn drop(thread, why) as ahdp
+    if aheadThread != thread && !aheadGoing.has(thread)
+      return
+    if aheadThread == thread
+      aheadThread = none
+      aheadHas = ""
+    aheadGoing.delete(thread)
+    thread.kill(9)
+    for [id, one] in [...aheadDraws]
+      if one.thread == thread
+        finish(id, {fault: why})
+
+  // Said to the process; one that has gone hears nothing.
+  fn said(thread, message) as ahds
+    try
+      thread.send(message)
+    catch
+      return
+
+  // What the process says: a call to answer here as the asker's, the open line, or the drawing.
+  fn heard(thread, d) as ahdq
+    let one = aheadDraws.get(d.id)
+    if !one || one.thread != thread
+      return
+    if d.done
+      // (Grown past its bound: this was its last page, unless others are still being drawn there.)
+      if d.rss > aheadDrawn.bytes && aheadThread == thread
+        aheadThread = none
+        aheadHas = ""
+        aheadDrawn.n = 0
+        aheadGoing.set(thread, aheadDraws.size ? [...aheadDraws.values()].filter(other => other.thread == thread).length : 1)
+      finish(d.id, d.done)
+    else if d.call
+      let headers = new Headers(d.call.headers)
+      for name in ["cookie", "authorization", "accept-language", "user-agent", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded"]
+        let given = one.req.headers.get(name)
+        if given != none && !headers.has(name)
+          headers.set(name, given)
+      Promise.resolve().then(() => one.answer(new Request(d.call.url, {method: d.call.method, headers, body: d.call.body ?? undefined}))).then(async response =>
+        let body = wait response.arrayBuffer()
+        thread.send({id: d.id, n: d.n, status: response.status, headers: [...response.headers], body})
+      ).catch(e => said(thread, {id: d.id, n: d.n, failed: String(e?.message ?? e)}))
+    else if d.open
+      one.lines.set(d.k, one.openLine(raw => said(thread, {id: d.id, k: d.k, heard: raw})))
+    else if d.send != none
+      try
+        one.lines.get(d.k)?.send(d.send)
+      catch e
+        finish(d.id, {fault: String(e?.stack ?? e)})
+    else if d.shut
+      one.lines.get(d.k)?.close()
+      one.lines.delete(d.k)
+
+  // The page's script against a stand-in, for the address asked: {html, calls} or {fault}.
+  // (`stamp`: which page `text` is, where it is the built one: the process keeps that.)
+  fn draw(text, stamp, req, answer, openLine) as ahdd
+    return new Promise(done =>
+      if !aheadThread
+        // (Bun itself, with the script on its standard input and none of this process's settings.)
+        let begun = Bun.spawn({
+          cmd: [process.execPath, "-"]
+          stdin: new Blob([AHWS])
+          stdout: "ignore"
+          stderr: "ignore"
+          env: {MOTE_AHEAD_MS: String(aheadLimit)}
+          serialization: "advanced"
+          ipc: message => heard(begun, message)
+          onExit: () => drop(begun, "the process that draws ended")
+        })
+        begun.unref()
+        aheadThread = begun
+        aheadHas = ""
+      let thread = aheadThread
+      // (Its last page: the next one asked for begins another process.)
+      aheadDrawn.n += 1
+      if aheadDrawn.n >= aheadDrawn.most
+        aheadDrawn.n = 0
+        aheadThread = none
+        aheadHas = ""
+        aheadGoing.set(thread, 0)
+      aheadCount += 1
+      let id = aheadCount
+      // (The script's first turn has two seconds there, and then the limit: a second more is one that hangs.)
+      let timer = setTimeout(() => drop(thread, "its script did not come back"), aheadLimit + 3000)
+      aheadDraws.set(id, {done, timer, req, answer, openLine, lines: new Map(), thread})
+      if aheadGoing.has(thread)
+        aheadGoing.set(thread, aheadGoing.get(thread) + 1)
+      let has = stamp != "" && aheadHas == stamp && aheadThread == thread
+      if stamp != "" && aheadThread == thread
+        aheadHas = stamp
+      said(thread, {id, url: req.url, agent: req.headers.get("user-agent") ?? "", line: !!openLine, stamp, text: has ? none : text})
+    )
+
+  // The process is ended, with the back end (and at a test's end).
+  fn aheadStop() as AHX
+    for thread in [...aheadGoing.keys()]
+      drop(thread, "the back end is stopping")
+    if aheadThread
+      drop(aheadThread, "the back end is stopping")
+
+  // The page to send for `req`, drawn: {text, tag, vary, zipped}; none where it goes as it is.
+  // `made`: the page as share.mote wrote it for this address, if it did. `answer(request)`: this
+  // back end's own answer to a request.
+  fn aheadMake(req, file, given, answer, openLine) as ahdy
+    let text = given?.text
+    let stamp = ""
+    if text == none
+      stamp = file.lastModified + ":" + file.size
+      if aheadKept.stamp != stamp
+        aheadKept = {stamp, text: wait file.text()}
+      text = aheadKept.text
+    let at = text.indexOf(moduleTag)
+    if at < 0 || text.indexOf("</script>", at) < 0
+      return none
+    let path = new URL(req.url).pathname
+    if (aheadFailed.get(path) ?? 0) > Date.now()
+      return none
+    let drawn = none
+    try
+      drawn = wait draw(text, stamp, req, answer, openLine)
+    catch e
+      drawn = {fault: String(e?.stack ?? e)}
+    if drawn.fault
+      // (Not tried again for a minute: a page that cannot be drawn here costs each asker nothing.)
+      if aheadFailed.size >= 2000
+        aheadFailed.clear()
+      aheadFailed.set(path, Date.now() + 60000)
+      if !aheadTold.has(path) && aheadTold.size < 200
+        aheadTold.add(path)
+        LOG("warn", "ahead", none, {path, words: "this page was not drawn ahead, and went as it was built: " + drawn.fault.split("\n").slice(0, 3).join(" | ")})
+      return none
+    let calls = JSON.stringify(drawn.calls).replaceAll("<", "\\u003c")
+    // What the page called itself and said of itself as it was drawn (`root title=`, `title(…)`,
+    // `root description=`) is its head's: a list of links, a search engine, read that.
+    let head = text.slice(0, at)
+    let attr = words => String(words).replaceAll("&", "&amp;").replaceAll("\"", "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    if drawn.title
+      head = head.replace(headTitle, () => `<title>${attr(drawn.title)}</title>`).replace(headTitleShown, (all, before) => `${before}"${attr(drawn.title)}"`)
+    if drawn.description
+      head = head.replace(headSaid, (all, before) => `${before}"${attr(drawn.description)}"`).replace(headSaidShown, (all, before) => `${before}"${attr(drawn.description)}"`)
+    // (The address it was drawn for goes with it: the page takes away one that is not its own.)
+    let drawnAt = path
+    try
+      drawnAt = decodeURI(path)
+    catch
+      drawnAt = path
+    let out = head + `<div id=mote-ahead data-at="${attr(drawnAt)}" style=display:contents>${drawn.html}</div><script type=application/json id=mote-ahead-calls>${calls}</script>` + text.slice(at)
+    let hash = require("node:crypto").createHash("sha256").update(out).digest("hex")
+    let zipped = none
+    fn zip()
+      zipped = zipped ?? Bun.gzipSync(new TextEncoder().encode(out))
+      return zipped
+    return {text: out, tag: `"${hash.slice(0, 20)}"`, vary: "accept-encoding, cookie", zipped: zip}
+
+  // A drawing is kept under its key, and the oldest let go of past 64 MB or a thousand pages.
+  fn keep(key, made) as ahdj
+    let was = aheadPages.get(key)
+    if was
+      aheadHeld.bytes -= was.made.text.length
+      aheadPages.delete(key)
+    if !made
+      return
+    aheadPages.set(key, {made, until: Date.now() + aheadKeep, busy: false})
+    aheadHeld.bytes += made.text.length
+    for [old, one] in aheadPages
+      if aheadHeld.bytes <= 67108864 && aheadPages.size <= 1000
+        break
+      aheadHeld.bytes -= one.made.text.length
+      aheadPages.delete(old)
+
+  // `AHD(req, file, given, answer, openLine)`: the page for a request. With MOTE_AHEAD_KEEP
+  // (seconds), a drawing is kept that long for its address and for who is signed in, and sent
+  // to whoever asks next; one that is older is still sent, at once, while it is drawn again
+  // behind. Unset, every page is drawn for its request.
+  fn aheadPage(req, file, given, answer, openLine) as AHD
+    if aheadOff || req.method != "GET"
+      return none
+    if !aheadKeep
+      return aheadMake(req, file, given, answer, openLine)
+    let url = new URL(req.url)
+    let who = [...(req.headers.get("cookie") ?? "").matchAll(aheadWho)].map(found => found[1] + "=" + found[2]).sort().join(";")
+    let key = url.pathname + url.search + "\n" + who + "\n" + file.lastModified + ":" + file.size
+    let kept = aheadPages.get(key)
+    if kept && (kept.until > Date.now() || kept.busy)
+      return kept.made
+    // (Asked for by several at once, it is drawn once.)
+    let making = aheadMaking.get(key)
+    if !making
+      making = aheadMake(req, file, given, answer, openLine).then(made =>
+        keep(key, made)
+        return made
+      ).finally(() => aheadMaking.delete(key))
+      aheadMaking.set(key, making)
+    if kept
+      kept.busy = true
+      making.catch(() => none)
+      return kept.made
+    return making
+

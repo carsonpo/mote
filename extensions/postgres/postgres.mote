@@ -1,0 +1,705 @@
+// Postgres, over its own wire protocol (version 3), written out in Mote on `tcp.open`: no
+// driver, no library. A statement and its parameters always go apart (the extended query
+// protocol: Parse, Bind, Execute), so no value is ever written into a statement's text.
+//
+//   let rows: Order[] = pgRows("select id, total from orders where customer = $1", [who])?
+//   let n = pgExec("update orders set paid = true where id = $1", [id])?
+//
+// Settings: PG_URL (a secret: the connection string as a host gives it), and in its query
+// or beside it: sslmode, pool size, idle time, a pooler before it, timeouts (pgConfig).
+// The whole of it is docs/postgres.md.
+
+// A database as the connection string says it.
+shape PgCfg
+  host: string
+  // Where to connect, when it is not `host` (libpq's `hostaddr`): the certificate is still `host`'s.
+  addr: string
+  port: number
+  user: string
+  password: string
+  database: string
+  // disable, prefer, require, verify-ca or verify-full: as libpq has them.
+  ssl: string
+  // The authority that signs the server's certificate (PEM), when this machine's do not.
+  ca: string
+  // A transaction pooler stands before it (PgBouncer, Supavisor, Neon's, RDS Proxy): no
+  // statement is kept by name, nothing is set for the session, no LISTEN.
+  pooler: bool
+  prepare: bool
+  size: number
+  idle: number
+  wait: number
+  connectTimeout: number
+  queryTimeout: number
+  statementTimeout: number
+  app: string
+  numeric: string
+  // The pool's name: who, at which server, in which database.
+  key: string
+
+// How a call is made: inside a transaction (`pgBegin`), with a limit of its own, at another
+// database than PG_URL's (a connection string).
+shape PgHow
+  tx: PgTx?
+  timeout: number?
+  url: string?
+
+// A transaction under way: its connection, held until pgCommit or pgRollback.
+shape PgTx
+  c: socket
+  cfg: PgCfg
+  id: string
+
+shape PgField
+  name: string
+  type: number
+
+// What a statement gave: its rows (records by column name), how many rows it touched, its
+// command's tag ("INSERT 0 1"), and its columns.
+shape PgResult
+  rows: json[]
+  count: number
+  command: string
+  fields: PgField[]
+
+// A statement of `pgAtomic`.
+shape PgStep
+  sql: string
+  params: json[]?
+
+// What Postgres said of a statement it refused (an ErrorResponse's fields), as a failure's data.
+shape PgError
+  message: string
+  code: string
+  severity: string
+  detail: string
+  hint: string
+  constraint: string
+  schema: string
+  table: string
+  column: string
+  position: string
+  where: string
+
+// One message of the protocol: its letter and what follows its length.
+shape PgMsg
+  type: string
+  body: bytes
+
+// A statement's answer as the wire gave it, before it is a result or a failure.
+shape PgRun
+  result: PgResult
+  error: PgError?
+  status: string
+
+// A statement's answer, and the connection it came on.
+shape PgOn
+  c: socket
+  run: PgRun
+
+// A NOTIFY heard on a channel this back end LISTENs on.
+shape PgNote
+  channel: string
+  payload: string
+  pid: number
+
+// A connection of its own, LISTENing (pgListen).
+shape PgListener
+  c: socket
+  cfg: PgCfg
+  channels: string[]
+
+// ---- The connection string
+
+// `postgres://user:password@host:port/database?sslmode=require&…`, as Supabase, Neon, RDS,
+// Crunchy and the rest give it. Besides libpq's own `sslmode`, `sslrootcert`,
+// `application_name`, `connect_timeout` (seconds) and `options=-c statement_timeout=…`:
+// `pool` (how many connections, 10), `idle` (ms one may stand idle, 30000), `pooler`
+// (`transaction` when a transaction pooler stands before it; said by itself for a host
+// named *pooler* or port 6543), `prepare` (`false`: no statement kept by name),
+// `query_timeout` (ms a call waits for its answer before the statement is cancelled),
+// `numeric` (`number` to read numeric as a number, not its exact text).
+fn pgConfig(text: string): PgCfg
+  let scheme = text.indexOf("://")
+  if scheme < 0 || !["postgres", "postgresql"].includes(text.slice(0, scheme)) fail("Postgres: the connection string begins postgres:// or postgresql://", {kind: "invalid"})?
+  let rest = text.slice(scheme + 3)
+  let hash = rest.indexOf("#")
+  if hash >= 0 rest = rest.slice(0, hash)
+  let mark = rest.indexOf("?")
+  let query: json = mark >= 0 ? url.query(rest.slice(mark + 1)) : {}
+  if mark >= 0 rest = rest.slice(0, mark)
+  let slash = rest.indexOf("/")
+  let database = slash >= 0 ? url.decode(rest.slice(slash + 1)) else "" : ""
+  let place = slash >= 0 ? rest.slice(0, slash) : rest
+  let at = place.lastIndexOf("@")
+  let who = at >= 0 ? place.slice(0, at) : ""
+  let hostPort = at >= 0 ? place.slice(at + 1) : place
+  if hostPort.includes(",") fail("Postgres: a connection string of several hosts is not taken: name one (the primary)", {kind: "invalid"})?
+  let colon = who.indexOf(":")
+  let user = url.decode(colon >= 0 ? who.slice(0, colon) : who) else who
+  let password = colon >= 0 ? url.decode(who.slice(colon + 1)) else who.slice(colon + 1) : ""
+  let host = hostPort
+  let port = 5432
+  if hostPort.startsWith("[")
+    let close = hostPort.indexOf("]")
+    host = hostPort.slice(1, close)
+    if hostPort.slice(close + 1).startsWith(":") port = Number(hostPort.slice(close + 2))
+  else if hostPort.includes(":")
+    host = hostPort.slice(0, hostPort.lastIndexOf(":"))
+    port = Number(hostPort.slice(hostPort.lastIndexOf(":") + 1))
+  if `${query.host ?? ""}` != "" host = `${query.host}`
+  if `${query.port ?? ""}` != "" port = Number(query.port)
+  if `${query.user ?? ""}` != "" user = `${query.user}`
+  if `${query.password ?? ""}` != "" password = `${query.password}`
+  if `${query.dbname ?? ""}` != "" database = `${query.dbname}`
+  if host == "" host = "localhost"
+  if !Number.isInteger(port) || port < 1 || port > 65535 fail(`Postgres: ${port} is not a port`, {kind: "invalid"})?
+  if user == "" fail("Postgres: the connection string names no user (postgres://user:password@host/database)", {kind: "invalid"})?
+  let ssl = `${query.sslmode ?? "prefer"}`
+  if !["disable", "allow", "prefer", "require", "verify-ca", "verify-full"].includes(ssl) fail(`Postgres: sslmode=${ssl} is not one of disable, prefer, require, verify-ca, verify-full`, {kind: "invalid"})?
+  if `${query.channel_binding ?? ""}` == "require" fail("Postgres: channel_binding=require asks for SCRAM-SHA-256-PLUS, which this client does not speak: leave it out (the connection is still SCRAM-SHA-256 over TLS)", {kind: "invalid"})?
+  let pooled = `${query.pooler ?? ""}`
+  let pooler = pooled == "" ? (host.includes("pooler") || port == 6543) : (pooled == "transaction" || pooled == "true")
+  let options = `${query.options ?? ""}`
+  let timeoutAt = options.indexOf("statement_timeout=")
+  let statementTimeout = timeoutAt >= 0 ? parseInt(options.slice(timeoutAt + 18)) : 0
+  let ca = env("PG_CA")
+  let addr = `${query.hostaddr ?? ""}`
+  // (A pool's connections are alike in all that a session is made of: who, how, and what it was told at the start.)
+  let alike = crypto.hash(JSON.stringify([password, ssl, ca, addr, statementTimeout, `${query.application_name ?? ""}`, pooler]))?.slice(0, 8)
+  return {host, addr: addr == "" ? host : addr, port, user, password, database: database == "" ? user : database, ssl: ssl == "allow" ? "prefer" : ssl, ca, pooler, prepare: !pooler && `${query.prepare ?? ""}` != "false", size: Number(query.pool ?? env("PG_POOL") ?? "") || 10, idle: Number(query.idle ?? "") || 30000, wait: Number(query.pool_wait ?? "") || 10000, connectTimeout: (Number(query.connect_timeout ?? "") || 10) * 1000, queryTimeout: Number(query.query_timeout ?? env("PG_QUERY_TIMEOUT") ?? "") || 0, statementTimeout: Number.isFinite(statementTimeout) ? statementTimeout : 0, app: `${query.application_name ?? "mote"}`, numeric: `${query.numeric ?? "text"}`, key: `pg ${user}@${host}:${port}/${database == "" ? user : database} ${alike}`}
+
+// The database a call is at: its own connection string, else PG_URL.
+fn pgCfgOf(how: PgHow?): PgCfg
+  let tx = how?.tx
+  if tx != none return tx.cfg
+  let text = how?.url ?? ""
+  return pgConfig(text == "" ? secret("PG_URL") : text)?
+
+// ---- Messages
+
+// A message: its letter, its length (itself and what follows), what follows.
+fn pgFrame(type: string, body: bytes): bytes
+  let b = bytes.buffer()
+  if type != "" b.add(type)
+  b.put("i32be", body.length + 4)
+  b.add(body)
+  return b.bytes()
+
+fn pgText(b: bytes, at: number): string
+  let end = b.indexOf(0, at)
+  return b.slice(at, end < 0 ? b.length : end).text()
+
+// The next message; one that says it is over a gigabyte long is not Postgres's.
+fn pgRead(c: socket, ms: number?): PgMsg
+  let head = c.read(5, ms)?
+  let size = head.read(1, "i32be")
+  if size < 4 || size > 1073741824 fail(`Postgres: what came back is not the protocol (a message ${size} bytes long)`, {kind: "protocol"})?
+  let body = size > 4 ? c.read(size - 4, ms)? : bytes.new(0)
+  return {type: String.fromCharCode(head[0]), body}
+
+// An ErrorResponse (or a NoticeResponse): its fields by their letters.
+fn pgErrorOf(body: bytes): PgError
+  let f: json = {}
+  let at = 0
+  while at < body.length && body[at] != 0
+    let letter = String.fromCharCode(body[at])
+    let value = pgText(body, at + 1)
+    f[letter] = value
+    at = body.indexOf(0, at + 1) + 1
+  return {message: `${f.M ?? "it refused"}`, code: `${f.C ?? ""}`, severity: `${f.V ?? f.S ?? ""}`, detail: `${f.D ?? ""}`, hint: `${f.H ?? ""}`, constraint: `${f.n ?? ""}`, schema: `${f.s ?? ""}`, table: `${f.t ?? ""}`, column: `${f.c ?? ""}`, position: `${f.P ?? ""}`, where: `${f.W ?? ""}`}
+
+// What a failure's kind is, by the SQLSTATE: a few a program tests for, else the class.
+fn pgKind(code: string): string
+  match code
+    "23505" return "unique"
+    "23503" return "foreign"
+    "23502" return "notnull"
+    "23514" return "check"
+    "23P01" return "exclusion"
+    "40001" return "serialization"
+    "40P01" return "deadlock"
+    "57014" return "cancelled"
+    "53300" return "busy"
+    "42P01" return "undefined"
+    "42703" return "undefined"
+    "42601" return "syntax"
+    "25P02" return "aborted"
+  let at = code.slice(0, 2)
+  if at == "28" return "auth"
+  if at == "08" || at == "57" return "offline"
+  if at == "22" return "data"
+  if at == "42" return "sql"
+  if at == "23" return "constraint"
+  if at == "53" return "busy"
+  return "postgres"
+
+// The failure of a statement Postgres refused: its message as the words, the SQLSTATE's kind,
+// and every field it gave as the data.
+fn pgFail(e: PgError?): none
+  if e == none return none
+  let more = e.detail != "" ? ` (${e.detail})` : ""
+  fail(`Postgres: ${e.message}${more}`, {kind: pgKind(e.code), data: e})?
+
+// ---- Connecting
+
+fn pgStartup(cfg: PgCfg): bytes
+  let b = bytes.buffer()
+  b.put("i32be", 196608)
+  let pairs: string[] = ["user", cfg.user, "database", cfg.database, "application_name", cfg.app, "client_encoding", "UTF8", "DateStyle", "ISO", "TimeZone", "UTC"]
+  if cfg.statementTimeout > 0 && !cfg.pooler
+    pairs.push("options")
+    pairs.push(`-c statement_timeout=${cfg.statementTimeout}`)
+  for p in pairs
+    b.add(p).byte(0)
+  b.byte(0)
+  return pgFrame("", b.bytes())
+
+// What TLS checks for each sslmode: require and prefer encrypt and check nothing (as libpq);
+// verify-ca and verify-full check the certificate and the host's name.
+fn pgTls(cfg: PgCfg): json
+  if cfg.ssl == "verify-full" || cfg.ssl == "verify-ca"
+    return cfg.ca == "" ? {servername: cfg.host} : {servername: cfg.host, ca: cfg.ca}
+  return {verify: false}
+
+fn pgSslAsk(c: socket, cfg: PgCfg): none
+  let ask = bytes.buffer().put("i32be", 8).put("i32be", 80877103).bytes()
+  c.write(ask)?
+  let answer = c.read(1)?
+  if answer[0] == 83
+    let how: json = pgTls(cfg)
+    if how.verify == false
+      c.startTls({verify: false})?
+    else if cfg.ca == ""
+      c.startTls({servername: cfg.host})?
+    else
+      c.startTls({servername: cfg.host, ca: cfg.ca})?
+  else if cfg.ssl != "prefer"
+    fail(`Postgres at ${cfg.host}: sslmode=${cfg.ssl}, and the server does not take TLS`, {kind: "tls"})?
+
+// From the startup message to the first ReadyForQuery: the password (cleartext, MD5 or
+// SCRAM-SHA-256, as the server asks), and what it says of itself.
+fn pgHello(c: socket, cfg: PgCfg): none
+  if cfg.ssl != "disable" pgSslAsk(c, cfg)?
+  c.write(pgStartup(cfg))?
+  let scram: PgScram? = none
+  let nonce = crypto.random(18)
+  let pid = 0
+  let key = ""
+  let params: json = {}
+  while true
+    let m = pgRead(c, cfg.connectTimeout)?
+    if m.type == "R"
+      let code = m.body.read(0, "i32be")
+      if code == 3
+        c.write(pgFrame("p", bytes.buffer().add(cfg.password).byte(0).bytes()))?
+      else if code == 5
+        let inner = crypto.hash(`${cfg.password}${cfg.user}`, "md5")?
+        let outer = crypto.hash(bytes.join([bytes(inner), m.body.slice(4, 8)]), "md5")?
+        c.write(pgFrame("p", bytes.buffer().add(`md5${outer}`).byte(0).bytes()))?
+      else if code == 10
+        let offered: string[] = []
+        let at = 4
+        while at < m.body.length && m.body[at] != 0
+          let name = pgText(m.body, at)
+          offered.push(name)
+          at += bytes(name).length + 1
+        if !offered.includes("SCRAM-SHA-256") fail(`Postgres at ${cfg.host} asks for ${offered.join(", ")}, and this client speaks SCRAM-SHA-256 (not channel binding, -PLUS)`, {kind: "auth"})?
+        let first = `n,,${pgScramFirst("", nonce)}`
+        let body = bytes.buffer().add("SCRAM-SHA-256").byte(0).put("i32be", bytes(first).length).add(first).bytes()
+        c.write(pgFrame("p", body))?
+      else if code == 11
+        let made = pgScramFinal("", cfg.password, nonce, m.body.slice(4).text(), "sha256")?
+        scram = made
+        c.write(pgFrame("p", bytes(made.final)))?
+      else if code == 12
+        if scram == none fail("Postgres: the server ended SCRAM before it began", {kind: "auth"})?
+        pgScramCheck(scram, m.body.slice(4).text())?
+      else if code != 0
+        fail(`Postgres at ${cfg.host} asks for a way of signing in this client does not have (${code}: Kerberos, GSSAPI or SSPI)`, {kind: "auth"})?
+    else if m.type == "E"
+      let e = pgErrorOf(m.body)
+      let kind = e.code.startsWith("28") ? "auth" : pgKind(e.code)
+      fail(`Postgres at ${cfg.host}: ${e.message}`, {kind, data: e})?
+    else if m.type == "K"
+      pid = m.body.read(0, "i32be")
+      key = m.body.slice(4).hex()
+    else if m.type == "S"
+      let name = pgText(m.body, 0)
+      params[name] = pgText(m.body, bytes(name).length + 1)
+    else if m.type == "Z"
+      break
+  c.keep("pg", {pid, key, version: `${params.server_version ?? ""}`, statements: [], made: 0})
+
+// A new connection, signed in: its room in the pool was held by `tcp.take`.
+fn pgOpen(cfg: PgCfg): socket
+  let c = tcp.open(cfg.addr, cfg.port, {timeout: cfg.connectTimeout, pool: cfg.key})?
+  pgHello(c, cfg) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  return c
+
+// Closes a connection that went wrong, and gives the failure's words, to fail with:
+// `… else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?`.
+fn pgDrop(c: socket, words: string): string
+  c.close()
+  return words
+
+// A connection of the pool: an idle one, else a new one.
+fn pgConn(cfg: PgCfg): socket
+  let idle = tcp.take(cfg.key, {size: cfg.size, idle: cfg.idle, wait: cfg.wait})?
+  if idle != none return idle
+  return pgOpen(cfg)?
+
+// ---- Cancelling
+
+// Asks the server, on a connection of its own, to cancel what this one is doing.
+fn pgCancel(cfg: PgCfg, c: socket): none
+  let notes: json = c.kept("pg")
+  if notes == none || `${notes.key}` == "" return none
+  let other = tcp.open(cfg.addr, cfg.port, {timeout: cfg.connectTimeout})?
+  if cfg.ssl != "disable"
+    pgSslAsk(other, cfg) else err => none
+  let ask = bytes.buffer().put("i32be", 16).put("i32be", 80877102).put("i32be", notes.pid).add(bytes.hex(`${notes.key}`)?).bytes()
+  other.write(ask) else err => none
+  other.readSome(2000) else err => none
+  other.close()
+
+// ---- Statements
+
+// Parse (unless this connection keeps it by name already), Bind, Describe, Execute, Sync, in
+// one write; then every message to ReadyForQuery. A statement Postgres refused is its
+// `error`; a connection that broke is a failure.
+fn pgOnce(c: socket, cfg: PgCfg, sql: string, params: json[], ms: number): PgRun
+  let notes: json = c.kept("pg") ?? {statements: [], made: 0}
+  let known: json = (notes.statements ?? []).find(s => s.sql == sql)
+  let name = known != none ? `${known.name}` : ""
+  let naming = known == none && cfg.prepare && sql.length < 10000 && (notes.statements ?? []).length < 200
+  if naming name = `m${notes.made + 1}`
+  let b = bytes.buffer()
+  if known == none
+    let parse = bytes.buffer().add(name).byte(0).add(sql).byte(0).put("i16be", 0).bytes()
+    b.add(pgFrame("P", parse))
+  let bind = bytes.buffer().byte(0).add(name).byte(0).put("i16be", 0).put("i16be", params.length)
+  for v in params
+    let text = pgParam(v)
+    if text == none
+      bind.put("i32be", -1)
+    else
+      let data = bytes(text)
+      bind.put("i32be", data.length).add(data)
+  bind.put("i16be", 0)
+  b.add(pgFrame("B", bind.bytes()))
+  b.add(pgFrame("D", bytes.buffer().add("P").byte(0).bytes()))
+  b.add(pgFrame("E", bytes.buffer().byte(0).put("i32be", 0).bytes()))
+  b.add(pgFrame("S", bytes.new(0)))
+  c.write(b.bytes())?
+  return pgAnswer(c, cfg, sql, name, naming, ms)?
+
+// The messages of one statement's answer, to ReadyForQuery.
+fn pgAnswer(c: socket, cfg: PgCfg, sql: string, name: string, naming: bool, ms: number): PgRun
+  let fields: PgField[] = []
+  let rows: json[] = []
+  let command = ""
+  let error: PgError? = none
+  let cancelled = false
+  while true
+    let m = pgRead(c, ms == 0 ? none : ms) else err => {type: err.kind == "timeout" ? "timeout" : "broken", body: bytes(err.words)}
+    if m.type == "broken" fail(`Postgres at ${cfg.host}: the connection broke (${m.body.text()})`, {kind: "offline"})?
+    if m.type == "timeout"
+      // (No answer in time: the statement is cancelled, and its answer, the cancel's error, is still read.)
+      if cancelled fail(`Postgres at ${cfg.host} did not answer, even to a cancel`, {kind: "timeout"})?
+      cancelled = true
+      pgCancel(cfg, c)?
+      continue
+    match m.type
+      "1"
+        if naming
+          let notes: json = c.kept("pg")
+          c.keep("pg", {...notes, made: notes.made + 1, statements: [...notes.statements, {sql, name}]})
+      "T"
+        let columns = m.body.read(0, "i16be")
+        let at = 2
+        let i = 0
+        while i < columns
+          let field = pgText(m.body, at)
+          at += bytes(field).length + 1
+          fields.push({name: field, type: m.body.read(at + 6, "u32be")})
+          at += 18
+          i += 1
+      "D"
+        let row: json = {}
+        let columns = m.body.read(0, "i16be")
+        let at = 2
+        let i = 0
+        while i < columns
+          let size = m.body.read(at, "i32be")
+          at += 4
+          let f = fields[i] ?? {name: `column${i + 1}`, type: 25}
+          if size < 0
+            row[f.name] = none
+          else
+            row[f.name] = pgDecode(m.body.slice(at, at + size).text(), f.type, cfg.numeric)
+            at += size
+          i += 1
+        rows.push(row)
+      "C"
+        command = pgText(m.body, 0)
+      "E"
+        error = pgErrorOf(m.body)
+      "A"
+        pgHeard(c, m.body)
+      "Z"
+        let status = String.fromCharCode(m.body[0])
+        let tail = command.split(" ")
+        let n = Number(tail[tail.length - 1])
+        if error != none && cancelled && error.code == "57014"
+          error = {...error, message: `${error.message} (it took longer than ${ms} ms)`}
+        return {result: {rows, count: Number.isFinite(n) ? n : 0, command, fields}, error, status}
+
+// A statement with no parameters, by the simple protocol (BEGIN, COMMIT, LISTEN, COPY …).
+fn pgSimple(c: socket, cfg: PgCfg, sql: string): PgRun
+  c.write(pgFrame("Q", bytes.buffer().add(sql).byte(0).bytes()))?
+  return pgAnswer(c, cfg, sql, "", false, cfg.queryTimeout)?
+
+// Whether a statement only reads, so that one sent on a connection that turned out to be dead
+// may be sent again on a new one.
+fn pgReads(sql: string): bool
+  let head = sql.trim().slice(0, 7).toLowerCase()
+  return head.startsWith("select") || head.startsWith("show") || head.startsWith("values")
+
+// ---- What a program calls
+
+// A statement and its parameters ($1, $2 …): its result.
+fn pgQuery(sql: string, params: json[], how: PgHow?): PgResult
+  let cfg = pgCfgOf(how)?
+  let ms = how?.timeout ?? cfg.queryTimeout
+  let tx = how?.tx
+  if tx != none
+    pgLive(tx)?
+    let r = pgOnce(tx.c, cfg, sql, params, ms) else err => fail(pgDrop(tx.c, err.words), {kind: err.kind, data: err.data})?
+    let e = r.error
+    if e != none pgTxRefused(tx, e)?
+    return r.result
+  let c = pgConn(cfg)?
+  let reused = c.kept("pg")?.used == true
+  let first = pgOnce(c, cfg, sql, params, ms) else err => none
+  if first != none
+    pgGive(c, first.status)
+    pgFail(first.error)?
+    return first.result
+  let r = pgAgain(c, cfg, sql, params, ms, reused)?
+  pgGive(r.c, r.run.status)
+  pgFail(r.run.error)?
+  return r.run.result
+
+// (A connection the server had closed while it stood idle: a read is sent again on a new one.)
+fn pgAgain(c: socket, cfg: PgCfg, sql: string, params: json[], ms: number, reused: bool): PgOn
+  c.close()
+  if !reused || !pgReads(sql) fail(`Postgres at ${cfg.host}: the connection broke during the statement`, {kind: "offline"})?
+  let fresh = pgOpen(cfg)?
+  let run = pgOnce(fresh, cfg, sql, params, ms) else err => fail(pgDrop(fresh, err.words), {kind: err.kind, data: err.data})?
+  return {c: fresh, run}
+
+// Back to the pool, when it is between transactions; closed otherwise.
+fn pgGive(c: socket, status: string)
+  if status != "I"
+    c.close()
+    return none
+  let notes: json = c.kept("pg")
+  c.keep("pg", {...notes, used: true})
+  c.give()
+
+// Its rows. `let rows: Order[] = pgRows(…)?` gives them a type, as `sql.run`'s are given one
+// (trusted, not checked: each value is already the type its column's is, as above).
+fn pgRows(sql: string, params: json[], how: PgHow?): json[] = pgQuery(sql, params, how)?.rows
+
+// Its first row, or none.
+fn pgOne(sql: string, params: json[], how: PgHow?): json? = pgQuery(sql, params, how)?.rows.at(0)
+
+// How many rows it inserted, changed or removed.
+fn pgExec(sql: string, params: json[], how: PgHow?): number = pgQuery(sql, params, how)?.count
+
+// ---- Transactions
+
+// A transaction: its connection is held until pgCommit or pgRollback, and every pgQuery given
+// `{tx}` is in it. A statement in it that Postgres refuses ends it: it is rolled back there
+// and then, its connection given back, and the failure passed on (`?`), so a transaction
+// is never left open by a refusal. With a savepoint standing (pgSavepoint), it is left to
+// the program instead: `pgRollbackTo` and go on. A failure of the program's own between two
+// statements is the program's to meet with pgRollback (`else err => …`): a transaction
+// left open holds its connection until the back end stops.
+fn pgBegin(how: PgHow?): PgTx
+  let cfg = pgCfgOf(how)?
+  let c = pgConn(cfg)?
+  let r = pgSimple(c, cfg, "BEGIN") else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  if r.error != none
+    pgGive(c, r.status)
+    pgFail(r.error)?
+  let id = uid()
+  let notes: json = c.kept("pg")
+  c.keep("pg", {...notes, tx: id, saves: 0})
+  return {c, cfg, id}
+
+// Whether the transaction is still under way on its connection; it fails if it is over.
+fn pgLive(tx: PgTx): bool
+  let notes: json = tx.c.kept("pg")
+  if !tx.c.open || notes?.tx != tx.id fail("Postgres: this transaction is over (committed, rolled back, or ended by a statement that was refused)", {kind: "aborted"})?
+  return true
+
+// The transaction is over: its connection goes back.
+fn pgTxEnd(tx: PgTx, status: string)
+  let notes: json = tx.c.kept("pg")
+  tx.c.keep("pg", {...notes, tx: "", saves: 0})
+  pgGive(tx.c, status)
+
+// A refusal inside it: rolled back now, unless a savepoint stands.
+fn pgTxRefused(tx: PgTx, e: PgError): none
+  let notes: json = tx.c.kept("pg")
+  if (notes?.saves ?? 0) == 0
+    pgRollback(tx)
+  pgFail(e)?
+
+fn pgCommit(tx: PgTx): none
+  pgLive(tx)?
+  let r = pgSimple(tx.c, tx.cfg, "COMMIT") else err => fail(pgDrop(tx.c, err.words), {kind: err.kind, data: err.data})?
+  pgTxEnd(tx, r.status)
+  pgFail(r.error)?
+  // (A COMMIT of a transaction that had failed is a ROLLBACK, and says so only by its tag.)
+  if r.result.command == "ROLLBACK" fail("Postgres: the transaction had failed, and was rolled back, not committed", {kind: "aborted"})?
+
+// Rolls back, and never fails: a transaction already over is left alone, and a connection
+// that cannot roll back is closed.
+fn pgRollback(tx: PgTx)
+  let notes: json = tx.c.kept("pg")
+  if !tx.c.open || notes?.tx != tx.id return none
+  let r = pgSimple(tx.c, tx.cfg, "ROLLBACK") else err => none
+  if r == none
+    tx.c.close()
+    return none
+  pgTxEnd(tx, r.status)
+
+// A savepoint inside a transaction, and back to it, and done with it.
+fn pgSavepoint(tx: PgTx, name: string): none
+  pgTxSimple(tx, `SAVEPOINT ${pgName(name)}`)?
+  let notes: json = tx.c.kept("pg")
+  tx.c.keep("pg", {...notes, saves: (notes.saves ?? 0) + 1})
+
+fn pgRollbackTo(tx: PgTx, name: string): none = pgTxSimple(tx, `ROLLBACK TO SAVEPOINT ${pgName(name)}`)?
+
+fn pgRelease(tx: PgTx, name: string): none
+  pgTxSimple(tx, `RELEASE SAVEPOINT ${pgName(name)}`)?
+  let notes: json = tx.c.kept("pg")
+  tx.c.keep("pg", {...notes, saves: Math.max(0, (notes.saves ?? 0) - 1)})
+
+fn pgTxSimple(tx: PgTx, sql: string): none
+  pgLive(tx)?
+  let r = pgSimple(tx.c, tx.cfg, sql) else err => fail(pgDrop(tx.c, err.words), {kind: err.kind, data: err.data})?
+  let e = r.error
+  if e != none pgTxRefused(tx, e)?
+
+// Statements that are all done or none: each result, in order. A transaction that loses to
+// another (serialization failure, deadlock) is run again from the start, three times at most.
+fn pgAtomic(steps: PgStep[], how: PgHow?): PgResult[]
+  let turn = 0
+  while true
+    turn += 1
+    let tx = pgBegin(how)?
+    let results: PgResult[] = []
+    let refused: PgError? = none
+    for s in steps
+      let r = pgOnce(tx.c, tx.cfg, s.sql, s.params ?? [], tx.cfg.queryTimeout) else err => fail(pgDrop(tx.c, err.words), {kind: err.kind, data: err.data})?
+      if r.error != none
+        refused = r.error
+        break
+      results.push(r.result)
+    if refused == none
+      pgCommit(tx)?
+      return results
+    pgRollback(tx)
+    if turn >= 3 || !["40001", "40P01"].includes(refused.code) pgFail(refused)?
+
+// ---- LISTEN and NOTIFY
+
+// A connection of its own (not the pool's), LISTENing on these channels. Not through a
+// transaction pooler, which hands each transaction another server connection.
+fn pgListen(channels: string[], how: PgHow?): PgListener
+  let cfg = pgCfgOf(how)?
+  if cfg.pooler fail("Postgres: LISTEN needs a connection of its own, and a transaction pooler gives none: give pgListen the server's direct address ({url: …}, port 5432 at Supabase, the host without -pooler at Neon)", {kind: "invalid"})?
+  let c = tcp.open(cfg.addr, cfg.port, {timeout: cfg.connectTimeout})?
+  pgHello(c, cfg) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  for ch in channels
+    let r = pgSimple(c, cfg, `LISTEN ${pgName(ch)}`) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+    if r.error != none
+      c.close()
+      pgFail(r.error)?
+  return {c, cfg, channels}
+
+fn pgHeard(c: socket, body: bytes)
+  let channel = pgText(body, 4)
+  let payload = pgText(body, 4 + bytes(channel).length + 1)
+  let notes: json = c.kept("pg")
+  c.keep("pg", {...notes, heard: [...(notes.heard ?? []), {channel, payload, pid: body.read(0, "i32be")}]})
+
+// The next NOTIFY on its channels, or none when nothing came within `ms`. It fails when the
+// connection broke: LISTEN again (pgListen) after a pause.
+fn pgNotified(l: PgListener, ms: number): PgNote?
+  let notes: json = l.c.kept("pg")
+  let heard: json[] = notes.heard ?? []
+  if heard.length > 0
+    l.c.keep("pg", {...notes, heard: heard.slice(1)})
+    return heard[0]
+  let m = pgRead(l.c, ms) else err => none
+  if m == none
+    if !l.c.open fail(`Postgres at ${l.cfg.host}: the LISTEN connection broke`, {kind: "offline"})?
+    return none
+  if m.type == "A"
+    let channel = pgText(m.body, 4)
+    return {channel, payload: pgText(m.body, 4 + bytes(channel).length + 1), pid: m.body.read(0, "i32be")}
+  if m.type == "E" pgFail(pgErrorOf(m.body))?
+  return none
+
+fn pgUnlisten(l: PgListener)
+  l.c.close()
+
+// NOTIFY, with a payload (8000 bytes at most), sent when the transaction it is in commits.
+fn pgNotify(channel: string, payload: string, how: PgHow?): none
+  pgQuery("select pg_notify($1, $2)", [channel, payload], how)?
+
+// ---- COPY
+
+// Rows into a table at once, by COPY … FROM STDIN (FORMAT csv): many times faster than
+// inserts. Each row is a list of values in the order of `columns`. Gives how many.
+fn pgCopyIn(table: string, columns: string[], rows: json[][], how: PgHow?): number
+  let cfg = pgCfgOf(how)?
+  let tx = how?.tx
+  let own = tx == none
+  let c = tx != none ? tx.c : pgConn(cfg)?
+  let target = table.split(".").map(pgName).join(".")
+  let sql = `COPY ${target} (${columns.map(pgName).join(", ")}) FROM STDIN (FORMAT csv)`
+  c.write(pgFrame("Q", bytes.buffer().add(sql).byte(0).bytes())) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  let m = pgRead(c, cfg.connectTimeout) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  if m.type != "G"
+    let r = pgAnswer(c, cfg, sql, "", false, cfg.connectTimeout) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+    if own pgGive(c, r.status)
+    pgFail(m.type == "E" ? pgErrorOf(m.body) : {message: "COPY did not begin", code: "", severity: "", detail: "", hint: "", constraint: "", schema: "", table: "", column: "", position: "", where: ""})?
+  let chunk = bytes.buffer()
+  for row in rows
+    chunk.add(row.map(pgCsv).join(",")).add("\n")
+    if chunk.length > 65536
+      c.write(pgFrame("d", chunk.bytes())) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+      chunk.clear()
+  if chunk.length > 0
+    c.write(pgFrame("d", chunk.bytes())) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  c.write(pgFrame("c", bytes.new(0))) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  let r = pgAnswer(c, cfg, sql, "", false, cfg.queryTimeout) else err => fail(pgDrop(c, err.words), {kind: err.kind, data: err.data})?
+  if own pgGive(c, r.status)
+  pgFail(r.error)?
+  return r.result.count
+
+// A value as a CSV field COPY reads: none is an empty field (NULL), anything else quoted.
+fn pgCsv(v: json): string
+  let text = pgParam(v)
+  if text == none return ""
+  return `"${text.replaceAll("\"", "\"\"")}"`
+
+// How the pools stand: for a health page.
+fn pgPools(): json = tcp.pools().filter(p => p.name.startsWith("pg "))

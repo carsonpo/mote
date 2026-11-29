@@ -1,0 +1,130 @@
+// What Telegram has for the bot (its updates), done right, by either of the two ways the Bot
+// API gives them:
+//
+//   a webhook    POST /telegram/webhook: Telegram posts each update, with the header
+//                X-Telegram-Bot-Api-Secret-Token, compared in constant time with
+//                TELEGRAM_WEBHOOK_SECRET (set it with telegramSetWebhook(address, the same
+//                secret, …)); answered at once, the work in a job
+//   long polling TELEGRAM_POLL=on: a job asks getUpdates, waiting up to 25 s each time for
+//                what comes, and asks again when it has handed what came over; the place it
+//                has reached is kept (TelegramOffset), so a restart goes on from there. One
+//                back end only (Telegram answers a second poller 409), and no webhook set.
+//
+// Either way each update is kept once by its update_id (TelegramUpdateSeen) and handed to a
+// job, which calls the program's hooks with typed values:
+//
+//   fn telegramMessage(m: TelegramMessage): bool          a message to the bot (or in a group
+//                                                         it is in), edited ones too
+//   fn telegramCommand(command: string, args: string, m: TelegramMessage): bool
+//                                                         a message that begins with /command
+//                                                         (its @botname left off): true when
+//                                                         it was the program's; false (the
+//                                                         default) and telegramMessage is told
+//   fn telegramPressed(c: TelegramCallback): string       an inline button pressed: the notice
+//                                                         to show ("" for none); the press is
+//                                                         answered for you after
+//   fn telegramUpdate(u: json): bool                      every update as Telegram sent it,
+//                                                         after the above
+//
+//   use "pkg:telegram/updates.mote"          (it takes telegram.mote itself)
+//
+// Settings: TELEGRAM_WEBHOOK_SECRET (a secret: 1 to 256 of A-Z a-z 0-9 _ -; needed for the
+// webhook), TELEGRAM_POLL ("on" for long polling).
+use "./telegram.mote"
+
+wants fn telegramMessage(m: TelegramMessage): bool = true
+wants fn telegramCommand(command: string, args: string, m: TelegramMessage): bool = false
+wants fn telegramPressed(c: TelegramCallback): string = ""
+wants fn telegramUpdate(u: json): bool = true
+
+// Each update, once, by its update_id. Kept for a week.
+model TelegramUpdateSeen
+  id: number key
+  update: json
+  state: string = "waiting"
+  at: time = now
+  index at
+
+// Where long polling has reached: the next update_id to ask for.
+model TelegramOffset
+  bot: string key
+  next: number
+
+// An update kept, and its job queued: false when it was there already.
+fn telegramTake(u: json): bool
+  let id = telegramNum(u.update_id)
+  let kept = false
+  atomic
+    if TelegramUpdateSeen.get(id)? == none
+      TelegramUpdateSeen.add({id, update: u})?
+      telegramDeliver(id)
+      kept = true
+  return kept
+
+server route POST "/telegram/webhook"(req) requires anyone limit 1200 per minute by ip
+  // (webhook.check's "telegram": the header is the secret itself, compared in constant time.)
+  let u: json = webhook.check(req, "telegram", secret("TELEGRAM_WEBHOOK_SECRET")) else err => none
+  if u == none
+    log.warn("telegram: an update was refused", {why: "its secret token is not TELEGRAM_WEBHOOK_SECRET"})
+    return {status: 401, json: {error: "X-Telegram-Bot-Api-Secret-Token is not this bot's"}}
+  if u.update_id == none return {status: 400, json: {error: "that is not an update"}}
+  telegramTake(u)?
+  return {status: 200, json: {}}
+
+// The command of a message ("start" for "/start@shop_bot now"), and what follows it; "" when
+// it is not one.
+fn telegramCommandOf(text: string): string[]
+  if !text.startsWith("/") return ["", ""]
+  let space = text.indexOf(" ")
+  let head = space < 0 ? text.slice(1) : text.slice(1, space)
+  let at = head.indexOf("@")
+  return [at < 0 ? head : head.slice(0, at), space < 0 ? "" : text.slice(space + 1).trim()]
+
+job fn telegramDeliver(id: number) retries=8
+  let seen = TelegramUpdateSeen.get(id)?
+  if seen == none || seen.state == "done" return
+  let u = seen.update
+  let m = u.message ?? u.edited_message ?? u.channel_post ?? u.edited_channel_post
+  if m != none
+    let message = telegramMessageOf(m)
+    let c = telegramCommandOf(message.text)
+    let done = c[0] != "" && telegramCommand(c[0], c[1], message)?
+    if !done
+      telegramMessage(message)?
+  if u.callback_query != none
+    let press = telegramCallbackOf(u.callback_query)
+    let notice = telegramPressed(press)?
+    telegramAnswer(press.id, notice, false, "") else err => log.warn("telegram: a press could not be answered", {why: `${err}`})
+  telegramUpdate(u)?
+  TelegramUpdateSeen.set(id, {state: "done"})?
+
+// Long polling: what has come since the place reached, waiting up to 25 s for it, each update
+// kept and handed over, and the next poll queued at once. A failure is logged and the poll
+// asked again in five seconds (a minute when Telegram says another poller or a webhook is
+// in the way: 409).
+job fn telegramPoll() unique timeout=60000 retries=0
+  let kept = TelegramOffset.get("bot")?
+  let next = kept?.next ?? 0
+  let got = telegramCall("getUpdates", {offset: next == 0 ? none : next, timeout: 25}, 40000, "") else err => ({failed: `${err}`, kind: err.kind ?? ""})
+  if got.failed != none
+    log.warn("telegram: getUpdates failed; asked again soon", {why: got.failed})
+    telegramPoll.in(got.kind == "conflict" ? 60000 : 5000)
+    return
+  let updates = telegramArr(got)
+  let last = next
+  for u in updates
+    telegramTake(u)?
+    last = Math.max(last, telegramNum(u.update_id) + 1)
+  if kept == none
+    TelegramOffset.add({bot: "bot", next: last})?
+  else if last != next
+    TelegramOffset.set("bot", {next: last})?
+  telegramPoll.in(updates.length > 0 ? 0 : 200)
+
+server start
+  if env("TELEGRAM_POLL") == "on"
+    telegramPoll()
+
+// What is kept of updates goes after a week.
+server every 86400000
+  TelegramUpdateSeen.del({at: before(now() - 7 * 86400000)})?

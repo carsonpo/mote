@@ -1,0 +1,564 @@
+// The lit picture of a `canvas scene=` or `canvas boxes=`: the same primitives
+// (boxes, balls, drums and extrusions: runtime/page/boxes.mote says what one is), path traced. A sky
+// dome, a sun with soft shadows, light bouncing between surfaces, a matte
+// floor under the scene that fades out, metal, glass that lets light through,
+// and boxes that glow. It draws into a canvas of its own (`canvas`), one
+// sample over the whole picture at a time, a strip of rows at a time so the
+// page keeps answering; each sample is averaged into the ones before.
+//
+// With no sun said, it stands over the left shoulder of whoever is looking,
+// so what faces the eye is lit.
+//
+// A primitive's material: color, rough (0 mirror to 1 matte, 0.7 unless
+// said), metal (0 or 1), clear (0 to 1: how much light passes), glow (light
+// given off, in the sun's units).
+//
+// In the textures (float, read with texelFetch; texel i is at i & 1023, i >> 10):
+//   primitives, five texels each: centre xyz, kind (0 box, 1 ball, 2 drum,
+//          3 extrusion) | half size xyz, 0 | its turn as a quaternion xyzw |
+//          colour rgb (linear), rough | metal, clear, glow, 0
+//          (an extrusion: the texel of its first side in place of the first 0,
+//          how many sides it has in place of the second)
+//   after all the primitives, the sides of the extrusions, a texel each: from
+//          x, y to x, y in the extrusion's own frame, the solid on the left
+//   nodes of the tree over them, two texels each: low corner xyz, where to go
+//          on a miss | high corner xyz, the box (or -1)
+// The tree is walked without a stack: a hit goes to the next node, a miss to
+// the node after this one's whole subtree.
+//
+// The sampling is seeded by the pixel and the number of the sample alone, so
+// the same scene, camera and size give the same picture every time.
+
+host document, performance
+
+// The camera a render is given, as runtime/page/boxes.mote makes it: the
+// eye's three directions, whether it is orthographic, half of what it sees
+// upward (a length if orthographic, else a tangent), and width over height.
+short camForward f, camRight r, camUp u, ortho orth, halfHeight hh, aspect as
+host BXR // from parts not in this file
+// A render job's `n`: samples done.
+short sampled n
+
+part BT needs core uses BX
+  // {ok, canvas, scene(primitives), render(shot), bench()}; only {ok: false,
+  // canvas} where WebGL 2 cannot draw into float textures.
+  fn tracer() as BT
+    let canvas = document.createElement("canvas")
+    let gl = canvas.getContext("webgl2", {antialias: false, preserveDrawingBuffer: true})
+    if !gl || !gl.getExtension("EXT_color_buffer_float")
+      return {ok: false, canvas}
+
+    // Both programs draw one triangle that covers the whole picture.
+    let coverVertex = r#"#version 300 es
+void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}"#
+
+    // One sample of every pixel, averaged into the picture so far (tAcc).
+    //   mixed, rnd     the random numbers: a hash, and a counter through it
+    //   fb, fn         a texel of the boxes, of the tree's nodes
+    //   safe           a direction with no part so near 0 that 1 / it overflows
+    //   inBox          does the ray pass through a node's bounds before `far`
+    //   qr             a direction turned by a quaternion
+    //   hitBox         how far along the ray primitive i is (-1: missed), and
+    //                  the normal there; the ray is turned into its frame, where
+    //                  a box is three slabs, a ball the unit ball once the frame
+    //                  is squeezed by its size, a drum a round slab and a flat
+    //                  one; from inside, it is the way out that is hit. An
+//                  extrusion is one solid, however its outline bends: the ray
+//                  is in the slab between its caps from cn to cf, and what it
+//                  meets first is the cap at cn if it comes in inside the
+//                  outline (a line from that point crosses the sides an odd
+//                  number of times), else the nearest side it crosses between
+//                  cn and cf, else the cap at cf if it leaves inside
+    //   scene          the nearest box along a ray: the walk of the tree
+    //   shadow         the light that gets from a point to the sun: none
+    //                  through a solid box, tinted and dimmed through a clear one
+    //   sky            the dome: pale at the horizon, blue overhead
+    //   frame          two directions square to a normal
+    //   trace          the light along one path from the eye, up to ten hits.
+    //                  L is the light gathered, T what the path still carries.
+    //                  A miss on the first hit leaves the pixel clear; later
+    //                  it is the sky (and the sun's disc, seen in a mirror).
+    //                  The floor is matte, and fades between 1.05 and 1.9
+    //                  radii from the middle. A glowing box ends the path. A
+    //                  clear box reflects by Fresnel's share or lets the ray
+    //                  through, tinted. Anything else is a bounce (four at
+    //                  most): a glossy one, or a matte one that also takes
+    //                  light straight from the sun's disc; after the second,
+    //                  dim paths are ended by chance and the rest made up.
+    //   main           the pixel's ray from the camera, jittered inside the
+    //                  pixel; the sample is capped at 24, a NaN is black, and
+    //                  it goes into the running mean (colour times alpha, alpha)
+    let traceFragment = r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D tBox,tBvh,tAcc;
+uniform int uNodes,uSample;
+uniform vec2 uSize;
+uniform vec3 uEye,uF,uR,uU,uSun,uCen,uFloor;
+uniform float uHh,uAs,uOrth,uRad,uGround,uSunPow,uSunCos,uSky,uEps;
+out vec4 o;
+uint st;
+uint mixed(uint x){x^=x>>15;x*=0x2c9277b5u;x^=x>>13;x*=0x6b43a9b5u;x^=x>>16;return x;}
+float rnd(){st=st*1664525u+1013904223u;return float(mixed(st)>>8)*(1.0/16777216.0);}
+vec4 fb(int i){return texelFetch(tBox,ivec2(i&1023,i>>10),0);}
+vec4 fn(int i){return texelFetch(tBvh,ivec2(i&1023,i>>10),0);}
+vec3 safe(vec3 d){return vec3(abs(d.x)<1e-8?1e-8:d.x,abs(d.y)<1e-8?1e-8:d.y,abs(d.z)<1e-8?1e-8:d.z);}
+bool inBox(vec3 lo,vec3 hi,vec3 ro,vec3 inv,float far){vec3 a=(lo-ro)*inv,b=(hi-ro)*inv,mn=min(a,b),mx=max(a,b);return max(max(mn.x,mn.y),max(mn.z,0.0))<=min(min(mx.x,mx.y),min(mx.z,far));}
+vec3 qr(vec4 q,vec3 v){return v+2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v);}
+float hitBox(int i,vec3 ro,vec3 rd,out vec3 n){
+  vec4 a=fb(i*5),b=fb(i*5+1),q=fb(i*5+2),qi=vec4(-q.xyz,q.w);
+  vec3 lo=qr(qi,ro-a.xyz),ld=safe(qr(qi,rd)),m;float t;
+  if(a.w<0.5){
+    vec3 inv=1.0/ld,t1=(-b.xyz-lo)*inv,t2=(b.xyz-lo)*inv,mn=min(t1,t2),mx=max(t1,t2);
+    float tn=max(max(mn.x,mn.y),mn.z),tf=min(min(mx.x,mx.y),mx.z);
+    if(tn>tf||tf<uEps)return -1.0;
+    if(tn>uEps){t=tn;m=-sign(ld)*vec3(mn.x>=tn?1.0:0.0,mn.x<tn&&mn.y>=tn?1.0:0.0,mn.x<tn&&mn.y<tn?1.0:0.0);}
+    else{t=tf;m=sign(ld)*vec3(mx.x<=tf?1.0:0.0,mx.x>tf&&mx.y<=tf?1.0:0.0,mx.x>tf&&mx.y>tf?1.0:0.0);}
+  }else if(a.w<1.5){
+    vec3 o2=lo/b.xyz,d2=ld/b.xyz;float A=dot(d2,d2),B=dot(o2,d2),C=dot(o2,o2)-1.0,D=B*B-A*C;
+    if(D<0.0)return -1.0;
+    float s=sqrt(D),tn=(-B-s)/A,tf=(-B+s)/A;
+    if(tf<uEps)return -1.0;
+    t=tn>uEps?tn:tf;m=normalize((lo+ld*t)/(b.xyz*b.xyz));
+  }else if(a.w<2.5){
+    vec2 o2=lo.xy/b.xy,d2=ld.xy/b.xy;float A=dot(d2,d2),B=dot(o2,d2),C=dot(o2,o2)-1.0,D=B*B-A*C;
+    if(D<0.0)return -1.0;
+    float s=sqrt(D),sn=(-B-s)/A,sf=(-B+s)/A,c1=(-b.z-lo.z)/ld.z,c2=(b.z-lo.z)/ld.z,cn=min(c1,c2),cf=max(c1,c2);
+    float tn=max(sn,cn),tf=min(sf,cf);
+    if(tn>tf||tf<uEps)return -1.0;
+    if(tn>uEps){t=tn;m=sn>=cn?normalize(vec3((lo.xy+ld.xy*t)/(b.xy*b.xy),0.0)):vec3(0.0,0.0,-sign(ld.z));}
+    else{t=tf;m=sf<=cf?normalize(vec3((lo.xy+ld.xy*t)/(b.xy*b.xy),0.0)):vec3(0.0,0.0,sign(ld.z));}
+  }/*<*/else{
+    float c1=(-b.z-lo.z)/ld.z,c2=(b.z-lo.z)/ld.z,cn=min(c1,c2),cf=max(c1,c2);
+    if(cf<uEps)return -1.0;
+    int e0=int(b.w),en=int(fb(i*5+4).w);bool i1=false,i2=false;vec2 p1=lo.xy+ld.xy*cn,p2=lo.xy+ld.xy*cf;t=1e30;
+    for(int e=0;e<512;e++){if(e>=en)break;vec4 s=fb(e0+e);vec2 E=s.zw-s.xy,W=s.xy-lo.xy;float den=ld.x*E.y-ld.y*E.x;
+      if(den!=0.0){float tt=(W.x*E.y-W.y*E.x)/den,u=(W.x*ld.y-W.y*ld.x)/den;
+        if(u>=0.0&&u<=1.0&&tt>uEps&&tt>=cn-uEps&&tt<=cf+uEps&&tt<t){t=tt;m=vec3(E.y,-E.x,0.0);}}
+      if((s.y>p1.y)!=(s.w>p1.y)&&p1.x<s.x+(p1.y-s.y)/E.y*E.x)i1=!i1;
+      if((s.y>p2.y)!=(s.w>p2.y)&&p2.x<s.x+(p2.y-s.y)/E.y*E.x)i2=!i2;}
+    if(cn>uEps&&i1){t=cn;m=vec3(0.0,0.0,-sign(ld.z));}
+    else if(t<1e29)m=normalize(m);
+    else if(i2){t=cf;m=vec3(0.0,0.0,sign(ld.z));}
+    else return -1.0;
+  }/*>*/
+  n=qr(q,m);return t;}
+float scene(vec3 ro,vec3 rd,out vec3 n,out int id){
+  float best=1e30;id=-1;n=vec3(0.0,0.0,1.0);vec3 inv=1.0/safe(rd);int i=0;
+  for(int s=0;s<3000;s++){if(i>=uNodes)break;vec4 a=fn(i*2),b=fn(i*2+1);
+    if(inBox(a.xyz,b.xyz,ro,inv,best)){int k=int(b.w);if(k>=0){vec3 m;float t=hitBox(k,ro,rd,m);if(t>0.0&&t<best){best=t;n=m;id=k;}}i++;}else i=int(a.w);}
+  return best;}
+vec3 shadow(vec3 ro,vec3 rd){
+  vec3 tr=vec3(1.0);vec3 inv=1.0/safe(rd);int i=0;
+  for(int s=0;s<3000;s++){if(i>=uNodes)break;vec4 a=fn(i*2),b=fn(i*2+1);
+    if(inBox(a.xyz,b.xyz,ro,inv,1e30)){int k=int(b.w);if(k>=0){vec3 m;if(hitBox(k,ro,rd,m)>0.0){vec4 c=fb(k*5+3),f=fb(k*5+4);if(f.y<=0.0)return vec3(0.0);tr*=mix(vec3(1.0),c.rgb,0.4)*f.y;}}i++;}else i=int(a.w);}
+  return tr;}
+vec3 sky(vec3 d){return uSky*mix(vec3(0.9,0.93,1.0),vec3(0.38,0.58,0.98),sqrt(max(d.z,0.0)));}
+void frame(vec3 n,out vec3 t,out vec3 b){t=normalize(cross(abs(n.z)<0.9?vec3(0.0,0.0,1.0):vec3(1.0,0.0,0.0),n));b=cross(n,t);}
+vec3 trace(vec3 ro,vec3 rd,out float alpha){
+  vec3 L=vec3(0.0),T=vec3(1.0);alpha=1.0;bool mirror=false;int bounce=0;
+  for(int it=0;it<10;it++){
+    vec3 n;int id;float t=scene(ro,rd,n,id),tg=rd.z<-1e-6&&uGround>-1e29?(uGround-ro.z)/rd.z:1e30;
+    if(tg<0.0)tg=1e30;
+    if(t>=1e29&&tg>=1e29){
+      if(it==0){alpha=0.0;break;}
+      vec3 s=sky(rd);if(mirror&&dot(rd,uSun)>uSunCos)s+=vec3(min(40.0,uSunPow/(6.2832*(1.0-uSunCos))));
+      L+=T*s;break;}
+    vec3 p,alb;float rough=0.9,metal=0.0;
+    if(tg<t){
+      p=ro+rd*tg;n=vec3(0.0,0.0,1.0);alb=uFloor;
+      if(it==0){alpha=1.0-smoothstep(1.05,1.9,length(p.xy-uCen.xy)/uRad);if(alpha<=0.0)break;}
+    }else{
+      p=ro+rd*t;vec4 c=fb(id*5+3),f=fb(id*5+4);alb=c.rgb;rough=c.w;metal=f.x;
+      if(f.z>0.0){L+=T*alb*f.z;break;}
+      if(f.y>0.0){
+        if(dot(rd,n)<0.0){float cs=max(0.0,-dot(rd,n)),fr=0.04+0.96*pow(1.0-cs,5.0);
+          if(rnd()<fr){rd=reflect(rd,n);ro=p+n*uEps*4.0;mirror=true;continue;}
+          T*=mix(vec3(1.0),alb,0.4)*f.y;}
+        ro=p+rd*uEps*4.0;continue;}
+      if(dot(rd,n)>0.0)n=-n;}
+    if(bounce>=4)break;bounce++;
+    float cs=max(0.0,-dot(rd,n)),fr=0.04+0.96*pow(1.0-cs,5.0),ps=metal>0.5?1.0:fr*(1.0-rough);
+    vec3 tx,bx;frame(n,tx,bx);
+    if(rnd()<ps){
+      float a=rough*rough,z=rnd()*2.0-1.0,ph=6.2832*rnd(),q=sqrt(max(0.0,1.0-z*z));
+      rd=reflect(rd,normalize(n+a*vec3(q*cos(ph),q*sin(ph),z)));
+      if(dot(rd,n)<=0.0)break;
+      if(metal>0.5)T*=alb;mirror=rough<0.6;
+    }else{
+      vec3 st2,sb;frame(uSun,st2,sb);float cz=mix(uSunCos,1.0,rnd()),sq=sqrt(max(0.0,1.0-cz*cz)),ph=6.2832*rnd();
+      vec3 ld=normalize(uSun*cz+st2*sq*cos(ph)+sb*sq*sin(ph));float ndl=dot(n,ld);
+      if(ndl>0.0&&uSunPow>0.0)L+=T*alb*(uSunPow*ndl/3.14159)*shadow(p+n*uEps*4.0,ld);
+      float r1=rnd(),r2=6.2832*rnd(),sr=sqrt(r1);
+      rd=normalize(tx*sr*cos(r2)+bx*sr*sin(r2)+n*sqrt(1.0-r1));T*=alb;mirror=false;}
+    ro=p+n*uEps*4.0;
+    if(bounce>2){float k=clamp(max(T.x,max(T.y,T.z)),0.05,1.0);if(rnd()>k)break;T/=k;}}
+  return L;}
+void main(){
+  ivec2 px=ivec2(gl_FragCoord.xy);st=mixed(uint(px.x)+mixed(uint(px.y)+mixed(uint(uSample)+7u)));
+  vec2 nd=((vec2(px)+vec2(rnd(),rnd()))/uSize)*2.0-1.0;vec3 ro,rd;
+  if(uOrth>0.5){ro=uEye+uR*nd.x*uHh*uAs+uU*nd.y*uHh;rd=uF;}else{ro=uEye;rd=normalize(uF+uR*nd.x*uHh*uAs+uU*nd.y*uHh);}
+  float a;vec3 c=trace(ro,rd,a);c=min(c,vec3(24.0));if(!(c.x==c.x&&c.y==c.y&&c.z==c.z))c=vec3(0.0);
+  vec4 was=texelFetch(tAcc,px,0);o=was+(vec4(c*a,a)-was)/float(uSample+1);}"#
+
+    // The averaged picture onto the canvas: exposure, a soft shoulder for the
+    // highlights, then sRGB, with the colour multiplied by its alpha.
+    let showFragment = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D tAcc;uniform float uExp;out vec4 o;
+void main(){vec4 a=texelFetch(tAcc,ivec2(gl_FragCoord.xy),0);if(a.a<=0.0){o=vec4(0.0);return;}
+  vec3 c=a.rgb/a.a*uExp;float l=dot(c,vec3(0.2126,0.7152,0.0722));c*=(1.0+l/9.0)/(1.0+l);
+  c=mix(c*12.92,1.055*pow(max(c,vec3(0.0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));
+  o=vec4(clamp(c,0.0,1.0)*a.a,a.a);}"#
+
+    // A program of the covering triangle and one fragment shader, or none if it does not build.
+    fn program(fragmentSource)
+      let made = gl.createProgram()
+      for [kind, source] in [[gl.VERTEX_SHADER, coverVertex], [gl.FRAGMENT_SHADER, fragmentSource]]
+        let shader = gl.createShader(kind)
+        gl.shaderSource(shader, source)
+        gl.compileShader(shader)
+        gl.attachShader(made, shader)
+        if !gl.getShaderParameter(shader, gl.COMPILE_STATUS)
+          console.warn("boxes, lit:", gl.getShaderInfoLog(shader))
+      gl.linkProgram(made)
+      return gl.getProgramParameter(made, gl.LINK_STATUS) ? made : none
+
+    // The tracing program, and where its uniforms are by the names the shader gives
+    // them. There are two of it: `plain` knows boxes, balls and drums and is the shader
+    // above with what is between /*<*/ and /*>*/ (the extrusion) cut out, so a scene
+    // with no extrusion is traced exactly as fast as before there were any; the whole
+    // shader is built the first time a scene with an extrusion is loaded (`loadScene`
+    // says which of the two `traceProgram` is).
+    fn tracing(fragmentSource)
+      let made = program(fragmentSource)
+      if !made
+        return none
+      let at = {}
+      for name in [
+        "tBox", "tBvh", "tAcc", "uNodes", "uSample", "uSize", "uEye", "uF", "uR", "uU", "uSun", "uCen", "uFloor",
+        "uHh", "uAs", "uOrth", "uRad", "uGround", "uSunPow", "uSunCos", "uSky", "uEps"
+      ]
+        at[name] = gl.getUniformLocation(made, name)
+      return [made, at]
+    let plain = tracing(traceFragment.replace("else if(a.w<2.5){", "else{").replace(new RegExp(r"/\*<\*/[^]*/\*>\*/"), ""))
+    let whole = 0
+    let showProgram = program(showFragment)
+    if !plain || !showProgram
+      return {ok: false, canvas}
+    let [traceProgram, traceAt] = plain
+    let showAt = {tAcc: gl.getUniformLocation(showProgram, "tAcc"), uExp: gl.getUniformLocation(showProgram, "uExp")}
+    gl.bindVertexArray(gl.createVertexArray())
+
+    // A float texture 1024 texels wide, on a texture unit of its own.
+    fn dataTexture(unit, texels, rows)
+      let texture = gl.createTexture()
+      gl.activeTexture(gl.TEXTURE0 + unit)
+      gl.bindTexture(gl.TEXTURE_2D, texture)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1024, rows, 0, gl.RGBA, gl.FLOAT, texels)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+      return texture
+
+    // The scene now loaded: its two textures, how many nodes its tree has,
+    // the height of its floor, its middle and radius. Then the two pictures a
+    // render averages between, their framebuffers, and their size.
+    let boxTexture = none
+    let treeTexture = none
+    let nodeCount = 0
+    let ground = 0
+    let centre = [0, 0, 0]
+    let radius = 1
+    let accumulated = []
+    let targets = []
+    let roomWidth = 0
+    let roomHeight = 0
+
+    // "#rrggbb" as linear light: three numbers from 0 to 1.
+    fn linearColour(hex)
+      let n = parseInt((hex || "#d9c9a8").slice(1), 16)
+      return [n >> 16 & 255, n >> 8 & 255, n & 255].map(v => Math.pow(v / 255, 2.2))
+
+    // The primitives into their texture, and the tree over them.
+    fn loadScene(boxes)
+      let boxCount = boxes.length
+      // (The sides of the extrusions go after the last primitive: `sideAt` is the next one's texel.)
+      let sideAt = boxCount * 5
+      let sideCount = 0
+      for box in boxes
+        sideCount += box.kind == 3 ? box.sides.length / 4 : 0
+      // (Should the whole shader not build here, extrusions are left to the plain one, which takes them for drums.)
+      if sideCount && !whole
+        whole = tracing(traceFragment) || plain
+      [traceProgram, traceAt] = sideCount ? whole : plain
+      let boxRows = Math.max(1, Math.ceil((sideAt + sideCount) / 1024))
+      let boxTexels = new Float32Array(1024 * boxRows * 4)
+      // Each primitive's bounds along the axes (it may be turned inside them), and its middle.
+      let lows = []
+      let highs = []
+      let middles = []
+      let lowest = 1e30
+      let bounds = [[1e30, 1e30, 1e30], [-1e30, -1e30, -1e30]]
+      boxes.forEach((box, i) =>
+        let far = BXR(box)
+        let colour = linearColour(box.color)
+        boxTexels.set([
+          box.centre[0], box.centre[1], box.centre[2], box.kind,
+          box.half[0], box.half[1], box.half[2], box.kind == 3 ? sideAt : 0,
+          box.quat[0], box.quat[1], box.quat[2], box.quat[3],
+          colour[0], colour[1], colour[2], Math.max(0.02, Math.min(1, box.rough ?? 0.7)),
+          +box.metal || 0, Math.max(0, Math.min(1, +box.clear || 0)), +box.glow || 0, box.kind == 3 ? box.sides.length / 4 : 0
+        ], i * 20)
+        if box.kind == 3
+          boxTexels.set(box.sides, sideAt * 4)
+          sideAt += box.sides.length / 4
+        lows.push(box.centre.map((x, axis) => x - far[axis]))
+        highs.push(box.centre.map((x, axis) => x + far[axis]))
+        middles.push(box.centre)
+        lowest = Math.min(lowest, lows[i][2])
+        for axis in 0..3
+          bounds[0][axis] = Math.min(bounds[0][axis], lows[i][axis])
+          bounds[1][axis] = Math.max(bounds[1][axis], highs[i][axis])
+      )
+      if !boxCount
+        bounds = [[0, 0, 0], [1, 1, 1]]
+        lowest = 0
+      centre = bounds[0].map((v, axis) => (v + bounds[1][axis]) / 2)
+      radius = Math.max(1e-6, Math.hypot(bounds[1][0] - bounds[0][0], bounds[1][1] - bounds[0][1], bounds[1][2] - bounds[0][2]) / 2)
+      ground = lowest
+
+      // The tree: a node is the bounds of some boxes (a hair wider), then
+      // the two halves of them, split at the median along the axis their
+      // middles spread widest on. A node of one box is a leaf. Nodes are in
+      // the order they are walked; the fourth number of each is the node
+      // after its whole subtree.
+      let tree = []
+      let pad = radius * 1e-5
+      fn build(ids)
+        let self = tree.length
+        let low = [1e30, 1e30, 1e30]
+        let high = [-1e30, -1e30, -1e30]
+        let midLow = [1e30, 1e30, 1e30]
+        let midHigh = [-1e30, -1e30, -1e30]
+        for i in ids
+          for axis in 0..3
+            low[axis] = Math.min(low[axis], lows[i][axis])
+            high[axis] = Math.max(high[axis], highs[i][axis])
+            midLow[axis] = Math.min(midLow[axis], middles[i][axis])
+            midHigh[axis] = Math.max(midHigh[axis], middles[i][axis])
+        tree.push([low[0] - pad, low[1] - pad, low[2] - pad, 0, high[0] + pad, high[1] + pad, high[2] + pad, ids.length == 1 ? ids[0] : -1])
+        if ids.length > 1
+          let axis = midHigh[0] - midLow[0] >= midHigh[1] - midLow[1] && midHigh[0] - midLow[0] >= midHigh[2] - midLow[2] ? 0 : (midHigh[1] - midLow[1] >= midHigh[2] - midLow[2] ? 1 : 2)
+          let sorted = ids.slice().sort((p, q) => middles[p][axis] - middles[q][axis] || p - q)
+          let half = sorted.length >> 1
+          build(sorted.slice(0, half))
+          build(sorted.slice(half))
+        tree[self][3] = tree.length
+      if boxCount
+        build(boxes.map((box, i) => i))
+      nodeCount = tree.length
+      let treeRows = Math.max(1, Math.ceil(nodeCount * 2 / 1024))
+      let treeTexels = new Float32Array(1024 * treeRows * 4)
+      tree.forEach((node, i) => treeTexels.set(node, i * 8))
+      if boxTexture
+        gl.deleteTexture(boxTexture)
+      if treeTexture
+        gl.deleteTexture(treeTexture)
+      boxTexture = dataTexture(0, boxTexels, boxRows)
+      treeTexture = dataTexture(1, treeTexels, treeRows)
+
+    // Two pictures to average between, the size asked for. (Half floats for
+    // a very big one, to fit in memory.)
+    fn room(width, height)
+      if width == roomWidth && height == roomHeight
+        return
+      roomWidth = width
+      roomHeight = height
+      canvas.width = width
+      canvas.height = height
+      for i in 0..2
+        if accumulated[i]
+          gl.deleteTexture(accumulated[i])
+        if targets[i]
+          gl.deleteFramebuffer(targets[i])
+        accumulated[i] = gl.createTexture()
+        gl.activeTexture(gl.TEXTURE2)
+        gl.bindTexture(gl.TEXTURE_2D, accumulated[i])
+        gl.texStorage2D(gl.TEXTURE_2D, 1, width * height > 4.5e6 ? gl.RGBA16F : gl.RGBA32F, width, height)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+        targets[i] = gl.createFramebuffer()
+        gl.bindFramebuffer(gl.FRAMEBUFFER, targets[i])
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, accumulated[i], 0)
+
+    let onePixel = new Float32Array(4)
+
+    // shot: w, h, samples, exposure, sun [turn, height, strength], and the eye
+    // (eye, f, r, u, orth, hh, as). each(n, of) after every sample, done(n, ms).
+    // With `now`, all of it is done before this returns. What it gives back
+    // is the job: stop(), and n, the samples done so far.
+    fn render(shot)
+      room(shot.w, shot.h)
+      let wanted = shot.samples
+      let began = performance.now()
+      let sunTurn = shot.sun[0] * Math.PI / 180
+      let sunHeight = shot.sun[1] * Math.PI / 180
+      // The sample being worked on, the next row of it, which of the two
+      // pictures holds the samples so far, and how many rows a strip is.
+      let sample = 0
+      let row = 0
+      let front = 0
+      let stripRows = shot.now ? shot.h : 16
+      let dead = 0
+      let timer = 0
+      for i in 0..2
+        gl.bindFramebuffer(gl.FRAMEBUFFER, targets[i])
+        gl.disable(gl.SCISSOR_TEST)
+        gl.clearColor(0, 0, 0, 0)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+
+      // The tracing program with the scene, the camera and the light: the
+      // sun's disc has a radius of 0.035 radians, and a ray starts a little
+      // off the surface it leaves (uEps).
+      fn bindTrace()
+        gl.useProgram(traceProgram)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, boxTexture)
+        gl.activeTexture(gl.TEXTURE1)
+        gl.bindTexture(gl.TEXTURE_2D, treeTexture)
+        gl.uniform1i(traceAt.tBox, 0)
+        gl.uniform1i(traceAt.tBvh, 1)
+        gl.uniform1i(traceAt.tAcc, 2)
+        gl.uniform1i(traceAt.uNodes, nodeCount)
+        gl.uniform2f(traceAt.uSize, shot.w, shot.h)
+        gl.uniform3fv(traceAt.uEye, shot.eye)
+        gl.uniform3fv(traceAt.uF, shot.camForward)
+        gl.uniform3fv(traceAt.uR, shot.camRight)
+        gl.uniform3fv(traceAt.uU, shot.camUp)
+        gl.uniform3fv(traceAt.uCen, centre)
+        gl.uniform3f(traceAt.uSun, Math.cos(sunHeight) * Math.cos(sunTurn), Math.cos(sunHeight) * Math.sin(sunTurn), Math.sin(sunHeight))
+        gl.uniform1f(traceAt.uHh, shot.halfHeight)
+        gl.uniform1f(traceAt.uAs, shot.aspect)
+        gl.uniform1f(traceAt.uOrth, shot.ortho)
+        gl.uniform1f(traceAt.uRad, radius)
+        // The floor: at the scene's lowest point unless a height is said; none if it is turned off.
+        gl.uniform1f(traceAt.uGround, shot.floor == false ? -1e30 : (shot.floorHeight ?? ground))
+        gl.uniform3fv(traceAt.uFloor, shot.floorColor ? linearColour(shot.floorColor) : [0.5, 0.47, 0.43])
+        gl.uniform1f(traceAt.uSunPow, shot.sunOff ? 0 : 4.2 * shot.sun[2])
+        gl.uniform1f(traceAt.uSunCos, Math.cos(0.035))
+        gl.uniform1f(traceAt.uSky, 0.85 * (shot.sky ?? 1))
+        gl.uniform1f(traceAt.uEps, radius * 2e-5)
+
+      // The picture so far onto the canvas.
+      fn show()
+        gl.bindFramebuffer(gl.FRAMEBUFFER, none)
+        gl.disable(gl.SCISSOR_TEST)
+        gl.viewport(0, 0, shot.w, shot.h)
+        gl.useProgram(showProgram)
+        gl.activeTexture(gl.TEXTURE2)
+        gl.bindTexture(gl.TEXTURE_2D, accumulated[front])
+        gl.uniform1i(showAt.tAcc, 2)
+        gl.uniform1f(showAt.uExp, 0.8 * shot.exposure)
+        gl.clear(gl.COLOR_BUFFER_BIT)
+        gl.drawArrays(gl.TRIANGLES, 0, 3)
+
+      // A strip of rows of this sample, read from one picture into the
+      // other. True when it was the sample's last. (Reading a pixel back
+      // waits for the GPU, so the time taken is the strip's own; the next
+      // strip is sized for about 9 ms, never less than half or more than
+      // twice this one.)
+      fn strip()
+        let end = Math.min(shot.h, row + stripRows)
+        let started = performance.now()
+        gl.bindFramebuffer(gl.FRAMEBUFFER, targets[1 - front])
+        gl.viewport(0, 0, shot.w, shot.h)
+        gl.enable(gl.SCISSOR_TEST)
+        gl.scissor(0, row, shot.w, end - row)
+        gl.activeTexture(gl.TEXTURE2)
+        gl.bindTexture(gl.TEXTURE_2D, accumulated[front])
+        gl.uniform1i(traceAt.uSample, sample)
+        gl.drawArrays(gl.TRIANGLES, 0, 3)
+        gl.readPixels(0, row, 1, 1, gl.RGBA, gl.FLOAT, onePixel)
+        let took = Math.max(0.2, performance.now() - started)
+        if !shot.now
+          stripRows = Math.max(2, Math.min(shot.h, Math.round(stripRows * Math.max(0.5, Math.min(2, 9 / took)))))
+        row = end
+        if row < shot.h
+          return false
+        row = 0
+        front = 1 - front
+        sample += 1
+        return true
+
+      // Strips for 12 ms, then the page gets its turn.
+      fn step()
+        if dead
+          return
+        bindTrace()
+        let started = performance.now()
+        while performance.now() - started < 12
+          if strip()
+            show()
+            if shot.each
+              shot.each(sample, wanted)
+            if sample >= wanted
+              dead = 1
+              if shot.done
+                shot.done(sample, performance.now() - began)
+              return
+            bindTrace()
+        timer = setTimeout(step, 0)
+
+      if shot.now
+        bindTrace()
+        while sample < wanted
+          strip()
+        show()
+        return {stop: () => undefined, get sampled() => sample}
+      timer = setTimeout(step, 0)
+      return {
+        stop: () =>
+          dead = 1
+          clearTimeout(timer)
+        get sampled() => sample
+      }
+
+    // How long one sample of a small fixed scene takes here, in ms: what a
+    // page goes by to decide whether the lit view can be shown while working.
+    // (The first render is not timed: it is there to have the GPU ready.)
+    fn bench()
+      let boxes = []
+      for i in 0..240
+        let turn = ((i * 37) % 90) * Math.PI / 180
+        let [x, y, z] = [(i % 16) * 300, ((i >> 4) % 5) * 700, (i % 3) * 400]
+        boxes.push({
+          kind: 0
+          centre: [x + Math.cos(turn) * 140 - Math.sin(turn) * 280, y + Math.sin(turn) * 140 + Math.cos(turn) * 280, z + 190]
+          half: [140, 280, 190]
+          quat: [0, 0, Math.sin(turn / 2), Math.cos(turn / 2)]
+          color: "#c8b08a"
+        })
+      loadScene(boxes)
+      let shot = {
+        w: 256
+        h: 256
+        samples: 1
+        exposure: 1
+        sun: [300, 46, 1]
+        eye: [centre[0] - radius * 1.2, centre[1] - radius * 2, centre[2] + radius * 1.2]
+        camForward: [0.4369, 0.7282, -0.5279]
+        camRight: [0.8575, -0.5145, 0]
+        camUp: [0.2716, 0.4527, 0.8493]
+        ortho: 0
+        halfHeight: Math.tan(0.35)
+        aspect: 1
+        now: 1
+      }
+      render(shot)
+      let started = performance.now()
+      render({...shot, samples: 2})
+      return Math.round((performance.now() - started) / 2 * 10) / 10
+
+    return {ok: true, canvas, scene: loadScene, render, bench}

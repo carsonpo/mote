@@ -1,0 +1,208 @@
+// Cloud Storage: files in a bucket, over its JSON API, the calls s3.mote has (put, get,
+// head, delete, list, large files in pieces, addresses a browser may use), each taking who
+// asks first:
+//
+//   use "pkg:gcloud/storage.mote"
+//
+//   let me = gcloudAuth([gcloudStorageScope()])
+//   gcloudStorageUpload(me, "invoices/17.pdf", pdf, "application/pdf")?
+//   let link = gcloudStorageSignGet("invoices/17.pdf", 3600, "invoice.pdf")?.url
+//
+// Settings: GCS_BUCKET (the bucket), GCS_CHUNK_SIZE (how big each piece of a resumable
+// upload is: 8 MiB unsaid, a multiple of 256 KiB), GCS_UPLOADS (where people's files go:
+// "uploads/"), and the core's (gcloud.mote). A signed address is signed with the service
+// account's own key (GOOGLE_SERVICE_ACCOUNT): on GCP with no key file, signing through IAM's
+// signBlob is not here.
+use "./gcloud.mote"
+
+fn gcloudStorageScope(): string = "https://www.googleapis.com/auth/devstorage.read_write"
+
+// What is kept under a key: as s3.mote's S3Object, and its generation.
+shape GcloudObject
+  key: string
+  size: number
+  etag: string
+  type: string
+  modified: number
+  generation: string
+
+// An address whoever holds it may use, until `until`.
+shape GcloudSigned
+  url: string
+  method: string
+  headers: GcloudHeader[]
+  until: number
+
+shape GcloudHeader
+  name: string
+  value: string
+
+fn gcloudStorageBucket(): string
+  let b = env("GCS_BUCKET")
+  if b == "" fail("Say which bucket: set GCS_BUCKET.", {kind: "invalid"})?
+  return b
+
+fn gcloudStorageBase(): string = gcloudBase("storage", "https://storage.googleapis.com")
+
+// RFC 3986: every byte but A-Z a-z 0-9 - _ . ~ as %XX; `/` kept when `slash`.
+fn gcloudEncode(text: string, slash: bool): string
+  let out = url.encode(text).replaceAll("!", "%21").replaceAll("'", "%27").replaceAll("(", "%28").replaceAll(")", "%29").replaceAll("*", "%2A")
+  return slash ? out.replaceAll("%2F", "/") : out
+
+fn gcloudObjectOf(j: json): GcloudObject
+  let modified = Date.parse(`${j.updated ?? ""}`)
+  return {key: `${j.name ?? ""}`, size: Number(j.size ?? 0) || 0, etag: `${j.etag ?? ""}`, type: `${j.contentType ?? ""}`, modified: modified > 0 ? modified : 0, generation: `${j.generation ?? ""}`}
+
+fn gcloudObjectPath(key: string): string = `${gcloudStorageBase()}/storage/v1/b/${gcloudEncode(gcloudStorageBucket()?, false)}/o/${gcloudEncode(key, false)}`
+
+// Writes `data` at `key` in one request (a media upload), to be served as `type`.
+fn gcloudStoragePut(auth: GcloudAuth, key: string, data: bytes, type: string): GcloudObject
+  let address = `${gcloudStorageBase()}/upload/storage/v1/b/${gcloudEncode(gcloudStorageBucket()?, false)}/o${gcloudQuery({uploadType: "media", name: key})}`
+  let a = gcloudSend(auth, "POST", address, {raw: data, type: type == "" ? "application/octet-stream" : type, tries: 3}, "write it")?
+  if !a.ok gcloudRefused("write it", a)?
+  return gcloudObjectOf(a.json ?? {})
+
+// The bytes at `key` (fails with kind "missing" where there are none).
+fn gcloudStorageGet(auth: GcloudAuth, key: string): bytes
+  let a = gcloudSend(auth, "GET", `${gcloudObjectPath(key)?}?alt=media`, {bytes: true, tries: 3}, "read it")?
+  if !a.ok
+    let said = JSON.parse(a.bytes.text()) else err => none
+    gcloudRefused("read it", {...a, json: said})?
+  return a.bytes
+
+// What is kept at `key`, or none.
+fn gcloudStorageHead(auth: GcloudAuth, key: string): GcloudObject?
+  let a = gcloudSend(auth, "GET", gcloudObjectPath(key)?, {tries: 3}, "look at it")?
+  if a.status == 404 return none
+  if !a.ok gcloudRefused("look at it", a)?
+  return gcloudObjectOf(a.json ?? {})
+
+fn gcloudStorageDelete(auth: GcloudAuth, key: string): bool
+  let a = gcloudSend(auth, "DELETE", gcloudObjectPath(key)?, {tries: 3}, "delete it")?
+  if !a.ok && a.status != 404 gcloudRefused("delete it", a)?
+  return true
+
+// The keys under `prefix`, `most` at most, in their order, page by page.
+fn gcloudStorageList(auth: GcloudAuth, prefix: string, most: number): GcloudObject[]
+  let out: GcloudObject[] = []
+  let token = ""
+  while out.length < most
+    let address = `${gcloudStorageBase()}/storage/v1/b/${gcloudEncode(gcloudStorageBucket()?, false)}/o${gcloudQuery({prefix, maxResults: Math.min(1000, most - out.length), pageToken: token})}`
+    let j = gcloudCall(auth, "GET", address, none, 3, "list the bucket")?
+    let items: json[] = j.items ?? []
+    for i in items
+      out.push(gcloudObjectOf(i))
+    token = `${j.nextPageToken ?? ""}`
+    if token == "" break
+  return out
+
+// ---- Large files: a resumable upload
+
+fn gcloudStorageChunk(): number
+  let said = Number(env("GCS_CHUNK_SIZE")) || 8388608
+  return Math.max(262144, Math.floor(said / 262144) * 262144)
+
+// Begins a resumable upload: its session's address, to send the pieces to (it is good for
+// a week, and is the upload's whole key: keep it as a secret is kept).
+fn gcloudStorageBegin(auth: GcloudAuth, key: string, type: string, size: number): string
+  let address = `${gcloudStorageBase()}/upload/storage/v1/b/${gcloudEncode(gcloudStorageBucket()?, false)}/o${gcloudQuery({uploadType: "resumable", name: key})}`
+  let a = gcloudSend(auth, "POST", address, {body: {name: key, contentType: type == "" ? none : type}, headers: {"x-upload-content-type": type == "" ? "application/octet-stream" : type, "x-upload-content-length": `${size}`}, tries: 3}, "begin an upload")?
+  if !a.ok gcloudRefused("begin an upload", a)?
+  let session = `${a.headers["location"] ?? ""}`
+  if session == "" fail("Google began no upload (no Location).", {kind: "google"})?
+  return session
+
+// What became of one piece: the object, when it was the last and the file is kept; or more
+// is wanted; or it failed.
+shape GcloudPiece
+  object: GcloudObject?
+  more: bool
+  failed: bool
+
+// One piece, from byte `from` of a file of `total` bytes. (A piece but the last is a
+// multiple of 256 KiB.)
+fn gcloudStoragePiece(auth: GcloudAuth, session: string, from: number, piece: bytes, total: number): GcloudPiece
+  let range = `bytes ${from}-${from + piece.length - 1}/${total}`
+  let a = gcloudSend(auth, "PUT", session, {raw: piece, type: "application/octet-stream", headers: {"content-range": range}, tries: 3}, `send bytes ${from} on`)?
+  if a.status == 308 return {more: true, failed: false}
+  if !a.ok gcloudRefused(`send bytes ${from} on`, a)?
+  return {object: gcloudObjectOf(a.json ?? {}), more: false, failed: false}
+
+// Writes a file of any size: in one request up to a piece's size, else resumably, piece by
+// piece (each tried again on its own; the upload is let go of if one cannot be sent).
+fn gcloudStorageUpload(auth: GcloudAuth, key: string, data: bytes, type: string): GcloudObject
+  let size = gcloudStorageChunk()
+  if data.length <= size return gcloudStoragePut(auth, key, data, type)?
+  let session = gcloudStorageBegin(auth, key, type, data.length)?
+  let at = 0
+  while at < data.length
+    let piece = data.slice(at, at + size)
+    let r: GcloudPiece = gcloudStoragePiece(auth, session, at, piece, data.length) else err => ({more: false, failed: true})
+    if r.object != none return r.object ?? {key, size: 0, etag: "", type, modified: 0, generation: ""}
+    if r.failed || !r.more
+      break
+    at += piece.length
+  // (Let go of: a DELETE of the session ends it.)
+  gcloudSend(auth, "DELETE", session, {tries: 1}, "let the upload go") else none
+  fail(`The upload of ${key} could not be finished; it was let go of.`, {kind: "google"})?
+  return {key, size: 0, etag: "", type, modified: 0, generation: ""}
+
+// ---- Addresses for a browser: V4 signatures (GOOG4-RSA-SHA256)
+
+// The moment as V4 writes it: 20190201T190000Z.
+fn gcloudStamp(at: number): string
+  let p = time.parts(at, "UTC")
+  let two = (n: number) => `${n}`.padStart(2, "0")
+  return `${p.year}${two(p.month)}${two(p.day)}T${two(p.hour)}${two(p.minute)}${two(p.second)}Z`
+
+// The pieces of a V4 signature, for a test to look at.
+shape GcloudV4
+  url: string
+  canonical: string
+  toSign: string
+  signature: string
+
+// An address signed V4 with the service account's key: `method` on `key`, for `seconds`
+// (a week at most), with `headers` signed (the browser must send them so).
+fn gcloudStorageSignV4(key: string, method: string, seconds: number, headers: GcloudHeader[], query: GcloudHeader[], at: number): GcloudV4
+  let account = gcloudAccount()?
+  let base = gcloudStorageBase()
+  let scheme = base.slice(0, base.indexOf("://") + 3)
+  let host = base.slice(scheme.length).split("/")[0]
+  let stamp = gcloudStamp(at)
+  let scope = `${stamp.slice(0, 8)}/auto/storage/goog4_request`
+  let all: GcloudHeader[] = [{name: "host", value: host}, ...headers.map(h => ({name: h.name.toLowerCase(), value: h.value.trim()}))]
+  let sorted = all.toSorted((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  let names = sorted.map(h => h.name).join(";")
+  let expires = Math.max(1, Math.min(604800, Math.round(seconds)))
+  let q: GcloudHeader[] = [...query, {name: "X-Goog-Algorithm", value: "GOOG4-RSA-SHA256"}, {name: "X-Goog-Credential", value: `${account.email}/${scope}`}, {name: "X-Goog-Date", value: stamp}, {name: "X-Goog-Expires", value: `${expires}`}, {name: "X-Goog-SignedHeaders", value: names}]
+  let encoded = q.map(p => ({name: gcloudEncode(p.name, false), value: gcloudEncode(p.value, false)})).toSorted((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  let canonicalQuery = encoded.map(p => `${p.name}=${p.value}`).join("&")
+  let path = `/${gcloudEncode(gcloudStorageBucket()?, false)}/${gcloudEncode(key, true)}`
+  let canonical = [method, path, canonicalQuery, sorted.map(h => `${h.name}:${h.value}\n`).join(""), names, "UNSIGNED-PAYLOAD"].join("\n")
+  let toSign = ["GOOG4-RSA-SHA256", stamp, scope, crypto.hash(canonical)?].join("\n")
+  let signature = crypto.sign(account.key, toSign, {alg: "RS256"})?.hex()
+  return {url: `${scheme}${host}${path}?${canonicalQuery}&X-Goog-Signature=${signature}`, canonical, toSign, signature}
+
+// An address to fetch what is at `key`, for `seconds`; `download` a name to save it as.
+fn gcloudStorageSignGet(key: string, seconds: number, download: string): GcloudSigned
+  let query: GcloudHeader[] = download == "" ? [] : [{name: "response-content-disposition", value: `attachment; filename="${download.replaceAll("\"", "")}"`}]
+  let v4 = gcloudStorageSignV4(key, "GET", seconds, [], query, now())?
+  return {url: v4.url, method: "GET", headers: [], until: now() + Math.max(1, Math.min(604800, Math.round(seconds))) * 1000}
+
+// An address a browser may PUT a file to, with the content-type `type` (signed: the browser
+// must send that type).
+fn gcloudStorageSignPut(key: string, seconds: number, type: string): GcloudSigned
+  let headers: GcloudHeader[] = type == "" ? [] : [{name: "content-type", value: type}]
+  let v4 = gcloudStorageSignV4(key, "PUT", seconds, headers, [], now())?
+  return {url: v4.url, method: "PUT", headers, until: now() + Math.max(1, Math.min(604800, Math.round(seconds))) * 1000}
+
+// For a page: an address for whoever is signed in to send one file straight to the bucket,
+// under GCS_UPLOADS/<their id>/, good for ten minutes. (Check its size with
+// gcloudStorageHead once the page says it is sent.)
+server fn gcloudStorageUploadUrl(name: string, type: string): GcloudSigned requires signedIn limit 60 per hour
+  let me = auth.me()?
+  let parts = name.replaceAll("\\", "/").split("/")
+  let clean = parts[parts.length - 1].slice(0, 120)
+  let key = `${gcloudOr(env("GCS_UPLOADS"), "uploads/")}${me?.id}/${uid()}-${clean == "" ? "file" : clean}`
+  return gcloudStorageSignPut(key, 600, type)?

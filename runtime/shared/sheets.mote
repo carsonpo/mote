@@ -1,0 +1,671 @@
+// `csv` and `xlsx`: tables read and written. CSV is read and written here
+// (it is text, and the host's strings are faster at it than anything a
+// module could hand back); a workbook is the xlsx battery's
+// (`batteries/xlsx`): its zip, its XML and its number formats.
+//
+// One fn drives both. On a page it runs in a worker for a whole file and
+// never on the page itself (its text is sent there, so it uses only its
+// parameters, its locals, the host and `WX`); `csv.write` and the rows of
+// `csv.open` run where they are called, as they are given out bit by bit.
+//
+// What a typed read is handed is the shape's fields as the compiler wrote
+// them: [[name, kind, optional]], kind "s" text, "n" number, "b" yes or no,
+// "t" a moment, "j" anything.
+
+host TextEncoder, TextDecoder, DataView, Bun, process
+host XLW     // from the build: the xlsx battery's wasm, when the program reads or writes a workbook
+
+// What `WX` keeps on a battery's fn (a page's and the back end's both ship it so).
+short instance x
+
+// The ops: 0 csv.read, 1 csv.records, 2 csv.write, 3 csv.open, 4 xlsx.sheets,
+// 5 xlsx.rows, 6 xlsx.records, 7 xlsx.read, 8 xlsx.write.
+part SH needs WX
+  fn sheets(op, a, b, c) as SH
+    // ---- CSV, read ----
+
+    // Text from a file's bytes: by its byte-order mark (UTF-8, UTF-16 either way), else UTF-8,
+    // else (bytes that are not UTF-8) Windows-1252, what Excel writes on Windows.
+    fn decoderFor(head, said)
+      if said
+        return new TextDecoder(said)
+      if head[0] == 0xff && head[1] == 0xfe
+        return new TextDecoder("utf-16le")
+      if head[0] == 0xfe && head[1] == 0xff
+        return new TextDecoder("utf-16be")
+      return new TextDecoder("utf-8", {fatal: true})
+    fn textOf(bytes, said)
+      try
+        return decoderFor(bytes, said).decode(bytes)
+      catch
+        return new TextDecoder("windows-1252").decode(bytes)
+
+    // The delimiter, from the first lines: of comma, semicolon, tab and bar, the one that
+    // comes as often on most lines (outside quotes).
+    fn guess(text)
+      let best = ","
+      let bestScore = 0
+      for d in [",", ";", "\t", "|"]
+        let counts = []
+        let n = 0
+        let quoted = false
+        let i = 0
+        while i < text.length && i < 65536 && counts.length < 20
+          let ch = text[i]
+          if ch == "\""
+            quoted = !quoted
+          else if !quoted && ch == d
+            n += 1
+          else if !quoted && (ch == "\n" || ch == "\r")
+            if n > 0 || counts.length > 0
+              counts.push(n)
+            n = 0
+            if ch == "\r" && text[i + 1] == "\n"
+              i += 1
+          i += 1
+        if n > 0
+          counts.push(n)
+        if !counts.length || !counts[0]
+          continue
+        let score = counts.filter(k => k == counts[0]).length * 1000 + counts[0]
+        if score > bestScore
+          best = d
+          bestScore = score
+      return best
+
+    // A parse that can be fed piece by piece: `state` keeps the row and the field it is in.
+    fn parser(delimiter)
+      return {d: delimiter.charCodeAt(0), rows: [], row: [], field: "", quoted: false, quoteAtEnd: false, skipLF: false, line: 1, lines: []}
+    fn feed(state, text, final)
+      let rows = state.rows
+      let d = state.d
+      let n = text.length
+      let i = 0
+      if state.skipLF
+        state.skipLF = false
+        if text.charCodeAt(0) == 10
+          i = 1
+      if state.quoteAtEnd
+        // A quote ended the last piece: doubled, or the end of the field.
+        state.quoteAtEnd = false
+        if text.charCodeAt(i) == 34
+          state.field += "\""
+          i += 1
+        else
+          state.quoted = false
+      while i < n
+        if state.quoted
+          let q = text.indexOf("\"", i)
+          if q < 0
+            state.field += text.slice(i)
+            i = n
+            break
+          state.field += text.slice(i, q)
+          if q + 1 < n
+            if text.charCodeAt(q + 1) == 34
+              state.field += "\""
+              i = q + 2
+            else
+              state.quoted = false
+              i = q + 1
+          else
+            if final
+              state.quoted = false
+            else
+              state.quoteAtEnd = true
+            i = n
+          continue
+        let j = i
+        let ch = 0
+        while j < n
+          ch = text.charCodeAt(j)
+          if ch == d || ch == 10 || ch == 13 || ch == 34
+            break
+          j += 1
+        if j > i
+          state.field += text.slice(i, j)
+        if j >= n
+          break
+        if ch == 34
+          // A quote opens a field that starts with it; inside a field it is only a quote.
+          if state.field == ""
+            state.quoted = true
+          else
+            state.field += "\""
+          i = j + 1
+          continue
+        state.row.push(state.field)
+        state.field = ""
+        if ch == d
+          i = j + 1
+          continue
+        // The end of a line: a row, unless the line was empty.
+        if state.row.length > 1 || state.row[0] != ""
+          rows.push(state.row)
+          state.lines.push(state.line)
+        state.row = []
+        state.line += 1
+        if ch == 13 && j + 1 < n && text.charCodeAt(j + 1) == 10
+          i = j + 2
+        else
+          if ch == 13 && j + 1 == n && !final
+            state.skipLF = true
+          i = j + 1
+      if final && (state.field != "" || state.row.length)
+        state.row.push(state.field)
+        state.field = ""
+        if state.row.length > 1 || state.row[0] != ""
+          rows.push(state.row)
+          state.lines.push(state.line)
+        state.row = []
+
+    // The choices of a read, made whole.
+    fn choices(opts, text)
+      let o = opts ?? {}
+      let delimiter = o.delimiter ?? (text != none ? guess(text) : ",")
+      if typeof delimiter != "string" || delimiter.length != 1 || delimiter == "\"" || delimiter == "\n" || delimiter == "\r"
+        throw Error("csv: `delimiter` is one character (\",\", \";\", \"\\t\", \"|\"), not a quote or a line end")
+      return {...o, delimiter}
+
+    // ---- Typed rows: one parse for CSV and for a workbook ----
+
+    let stampWords = new RegExp(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,3})\d*)?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$", "i")
+    let dayWords = new RegExp(r"^(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})(?:[T ,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]\.?m\.?)?)?$", "i")
+    let timeWords = new RegExp(r"^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$")
+    let msWords = new RegExp(r"^-?\d{9,}$")
+    let plainNumber = new RegExp(r"^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$", "i")
+    // A moment, in milliseconds, from a date as text: ISO (`2026-11-12`, `2026-11-12T14:22`,
+    // with a zone or read as UTC), or day, month and year in the order `dates` says.
+    fn momentOf(t, o)
+      let m = stampWords.exec(t)
+      if m
+        let at = Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0), +((m[7] ?? "0") + "00").slice(0, 3))
+        if m[8] && m[8].toUpperCase() != "Z"
+          let sign = m[8][0] == "-" ? -1 : 1
+          let digits = m[8].slice(1).replace(":", "")
+          at -= sign * (+digits.slice(0, 2) * 60 + +digits.slice(2)) * 60000
+        return +m[2] <= 12 && +m[3] <= 31 ? at : none
+      m = dayWords.exec(t)
+      if m
+        let order = o.dates ?? (m[1].length == 4 ? "ymd" : none)
+        if order == none
+          return none
+        let parts = {}
+        for k in 0..3
+          parts[order[k]] = +m[k + 1]
+        let year = parts.y < 100 ? (parts.y < 50 ? 2000 + parts.y : 1900 + parts.y) : parts.y
+        let hour = +(m[4] ?? 0)
+        if m[7]
+          hour = hour % 12 + (m[7][0].toLowerCase() == "p" ? 12 : 0)
+        if !(parts.m >= 1 && parts.m <= 12 && parts.d >= 1 && parts.d <= 31)
+          return none
+        return Date.UTC(year, parts.m - 1, parts.d, hour, +(m[5] ?? 0), +(m[6] ?? 0))
+      m = timeWords.exec(t)
+      if m
+        return ((+m[1] * 60 + +m[2]) * 60 + +(m[3] ?? 0)) * 1000 + +((m[4] ?? "0") + "00").slice(0, 3)
+      return none
+    // A number from text, with the separators `o` says.
+    fn numberOf(t, o)
+      let s = t.trim()
+      if o.thousands
+        s = s.split(o.thousands).join("")
+      if o.decimal && o.decimal != "."
+        s = s.replace(o.decimal, ".")
+      return plainNumber.test(s) ? Number(s) : none
+    let yes = new Set(["true", "yes", "y", "1", "on", "x"])
+    let no = new Set(["false", "no", "n", "0", "off", ""])
+    fn said(v) = typeof v == "string" ? JSON.stringify(v.length > 40 ? v.slice(0, 40) + "…" : v) : "" + v
+    // One cell as a field's kind wants it, or a failure that says where it is.
+    fn cellAs(v, kind, optional, where, o)
+      let blank = v == none || (typeof v == "string" && v.trim() == "")
+      if blank && kind != "s"
+        if optional
+          return none
+        throw Error(`${where} is empty, and is to be ${kind == "n" ? "a number" : kind == "b" ? "yes or no" : kind == "t" ? "a date" : "something"}`)
+      if kind == "j"
+        return v
+      if kind == "s"
+        if v == none
+          return optional ? none : ""
+        return typeof v == "string" ? v : "" + v
+      if kind == "n"
+        if typeof v == "number"
+          return v
+        let n = typeof v == "string" ? numberOf(v, o) : none
+        if n == none
+          throw Error(`${where}: ${said(v)} is not a number${o.decimal ? "" : (typeof v == "string" && v.includes(",") ? " (for 1.234,5 say {decimal: \",\", thousands: \".\"})" : "")}`)
+        return n
+      if kind == "b"
+        if typeof v == "boolean"
+          return v
+        let w = ("" + v).trim().toLowerCase()
+        if yes.has(w)
+          return true
+        if no.has(w)
+          return false
+        throw Error(`${where}: ${said(v)} is not yes or no (true, false, yes, no, 1, 0)`)
+      // A moment: a workbook's date comes as a stamp; a plain number there is the workbook's
+      // serial number of a day.
+      if typeof v == "number"
+        if o.serial
+          return Math.round((v + (o.date1904 ? 1462 : (v < 60 ? 1 : 0)) - 25569) * 86400000)
+        throw Error(`${where}: ${v} is a number, and is to be a date`)
+      // (A moment as `csv.write` writes one, its milliseconds: a whole number of nine digits or more.)
+      let digits = ("" + v).trim()
+      if msWords.test(digits)
+        return Number(digits)
+      let at = momentOf(digits, o)
+      if at == none
+        throw Error(`${where}: ${said(v)} is not a date${o.dates ? "" : " (for 12/11/2026 say {dates: \"dmy\"} or {dates: \"mdy\"})"}`)
+      return at
+
+    // Rows (lists) as records: by the header row's names, typed by `spec` when there is one.
+    // `kind` names the battery in a failure; `place(i, j)` says where a cell is.
+    fn keysOf(header)
+      let seen = new Map()
+      return header.map((h, j) =>
+        let k = ("" + (h ?? "")).trim()
+        if k == ""
+          k = `Column ${j + 1}`
+        let n = seen.get(k) ?? 0
+        seen.set(k, n + 1)
+        return n ? `${k} ${n + 1}` : k
+      )
+    fn squash(s) = ("" + s).toLowerCase().replace(new RegExp("[^\\p{L}\\p{N}]+", "gu"), "")
+    fn recordsOf(rows, header, spec, o, where)
+      let keys = header ? keysOf(header) : none
+      if !spec
+        // (With no header, the columns are named by their place: `Column 1`.)
+        let names = keys ?? keysOf(Array(rows.reduce((most, r) => Math.max(most, r.length), 0)).fill(""))
+        return rows.map(r =>
+          let rec = {}
+          names.forEach((k, j) => rec[k] = r[j] ?? none)
+          return rec
+        )
+      // Each field's column: by its name, without regard to case, spaces or marks; or with no
+      // header, in order.
+      let cols = spec.map(([name, kind, optional], i) =>
+        if !keys
+          return i
+        let j = keys.findIndex(k => squash(k) == squash(name))
+        if j < 0 && !optional
+          throw Error(`${where(-1, -1)}: no column for \`${name}\` (the header has ${keys.map(k => JSON.stringify(k)).join(", ")})`)
+        return j
+      )
+      return rows.map((r, i) =>
+        let rec = {}
+        spec.forEach(([name, kind, optional], f) =>
+          let j = cols[f]
+          rec[name] = j < 0 ? none : cellAs(r[j], kind, optional, where(i, j, keys?.[j] ?? name), o)
+        )
+        return rec
+      )
+
+    // ---- CSV, the ops ----
+
+    fn csvBytes(input)
+      if typeof input == "string"
+        return input
+      if input instanceof Uint8Array
+        return input
+      throw Error("csv: this reads text, bytes, or a file that was picked")
+    fn readAll(input, opts)
+      let text = csvBytes(input)
+      if typeof text != "string"
+        text = textOf(text, opts?.encoding)
+      if text.charCodeAt(0) == 0xfeff
+        text = text.slice(1)
+      let o = choices(opts, text)
+      let state = parser(o.delimiter)
+      feed(state, text, true)
+      let skip = Math.max(0, o.skip ?? 0)
+      return {o, rows: skip ? state.rows.slice(skip) : state.rows, lines: skip ? state.lines.slice(skip) : state.lines}
+    fn csvWhere(lines, header)
+      return (i, j, name) =>
+        if i < 0
+          return "csv"
+        return `csv: row ${lines[i + (header ? 1 : 0)]}, column ${JSON.stringify(name)}`
+
+    // A picked file that was not read is read here (in the worker, on a page).
+    fn fileBytes(input, who)
+      if input?.file
+        try
+          return new Uint8Array(wait input.file.arrayBuffer())
+        catch
+          throw Error(`${who}: \`${input.name}\` could not be read`)
+      return input
+
+    fn csvRead(input, opts)
+      let {rows} = readAll(wait fileBytes(input, "csv"), opts)
+      return rows
+    fn csvRecords(input, spec, opts)
+      let {o, rows, lines} = readAll(wait fileBytes(input, "csv"), opts)
+      let header = o.header == false ? none : rows[0] ?? []
+      return recordsOf(header ? rows.slice(1) : rows, header, spec, o, csvWhere(lines, header))
+
+    // ---- CSV, written ----
+
+    let risky = new RegExp("^[=+\\-@\\t\\r]")
+    fn csvWrite(rows, opts)
+      let o = opts ?? {}
+      let d = o.delimiter ?? ","
+      let end = o.lineEnd ?? "\r\n"
+      let needsQuotes = new RegExp(`[${d == "\t" ? "\\t" : d.replace(new RegExp("[\\]\\\\^-]", "g"), "\\$&")}"\\r\\n]|^\\s|\\s$`)
+      fn cell(v)
+        let t = v == none ? "" : typeof v == "string" ? v : typeof v == "number" ? (o.decimal ? ("" + v).replace(".", o.decimal) : "" + v) : typeof v == "boolean" ? "" + v : JSON.stringify(v)
+        // A text that a spreadsheet would run as a formula is written with a `'` before it.
+        if typeof v == "string" && o.formulas != true && risky.test(t) && !plainNumber.test(t)
+          t = "'" + t
+        return needsQuotes.test(t) ? "\"" + t.split("\"").join("\"\"") + "\"" : t
+      let lines = []
+      let list = rows ?? []
+      if list.length && !Array.isArray(list[0]) && typeof list[0] == "object"
+        // Records: their keys, in the order `columns` gives or first seen, are the header.
+        let keys = o.columns
+        if !keys
+          let seen = new Set()
+          for r in list
+            for key k in r
+              seen.add(k)
+          keys = [...seen]
+        if o.header != false
+          lines.push(keys.map(cell).join(d))
+        for r in list
+          lines.push(keys.map(k => cell(r?.[k])).join(d))
+      else
+        for r in list
+          lines.push((r ?? []).map(cell).join(d))
+      return (o.bom ? String.fromCharCode(0xfeff) : "") + lines.join(end) + (lines.length ? end : "")
+
+    // ---- CSV, a piece at a time ----
+
+    // A reader of a large file: about a megabyte of it at a time, never all of it at once.
+    fn csvOpen(source, spec, opts)
+      let o = opts ?? {}
+      let stream = none
+      if typeof source == "string"
+        stream = new Blob([source]).stream()
+      else if source instanceof Uint8Array
+        stream = new Blob([source]).stream()
+      else if source?.path != none && typeof Bun != "undefined"
+        let inside = "" + source.path
+        if inside.includes("..") || inside.startsWith("/")
+          throw Error("csv: a path stays inside the data folder")
+        stream = Bun.file((process.env.MOTE_DATA ?? "data") + "/" + inside).stream()
+      else if source?.file
+        stream = source.file.stream()
+      else if source?.path != none
+        throw Error("csv: `{path}` is a file in the back end's data folder; on a page, open a file that was picked")
+      else
+        throw Error("csv: this opens text, bytes, a file that was picked, or {path} on the back end")
+      let pieces = stream.getReader()
+      let decoder = none
+      let state = none
+      let header = none
+      let keys = none
+      let skip = Math.max(0, o.skip ?? 0)
+      let done = false
+      let lead = 0
+      let reader = {header: [], rows: 0}
+      // The next rows: what one more piece of the file finished.
+      fn more()
+        while true
+          if done
+            return none
+          let got = wait pieces.read()
+          let text = ""
+          if got.done
+            done = true
+            text = decoder ? decoder.decode() : ""
+          else
+            let bytes = got.value
+            if !decoder
+              decoder = o.encoding ? new TextDecoder(o.encoding) : bytes[0] == 0xff && bytes[1] == 0xfe ? new TextDecoder("utf-16le") : bytes[0] == 0xfe && bytes[1] == 0xff ? new TextDecoder("utf-16be") : new TextDecoder("utf-8")
+            text = decoder.decode(bytes, {stream: true})
+          if !state
+            if text.charCodeAt(0) == 0xfeff
+              text = text.slice(1)
+            state = parser(choices(o, text).delimiter)
+          feed(state, text, done)
+          let rows = state.rows
+          let lines = state.lines
+          state.rows = []
+          state.lines = []
+          if skip
+            let cut = Math.min(skip, rows.length)
+            skip -= cut
+            rows = rows.slice(cut)
+            lines = lines.slice(cut)
+          if !header && o.header != false && rows.length
+            header = rows[0]
+            reader.header = keysOf(header)
+            rows = rows.slice(1)
+            lines = lines.slice(1)
+          if !rows.length
+            continue
+          reader.rows += rows.length
+          if !spec
+            return rows
+          return recordsOf(rows, header, spec, o, csvWhere(lines, false))
+      reader.next = more
+      reader.stop = () =>
+        done = true
+        pieces.cancel()
+      // (The header is there as soon as the reader is: the first rows wait for `next`.)
+      let first = wait more()
+      let held = first
+      reader.next = () =>
+        if held != none
+          let out = held
+          held = none
+          return Promise.resolve(out)
+        return more()
+      return reader
+
+    // ---- Workbooks: the battery ----
+
+    let failures = [
+      ""
+      "this is not an .xlsx file, or it is damaged"
+      ""
+      "there is not enough memory"
+      "this is an .xls file, Excel's format before 2007, which is not read: open it in Excel and save it as an Excel Workbook (.xlsx)"
+      "this workbook has a password, and so is encrypted: save a copy without one (in Excel, File, Info, Protect Workbook) and read that"
+      "this is a zip, but not a workbook: it has no xl/workbook.xml"
+      "this is an .xlsb file (Excel's binary workbook), which is not read: save it as an Excel Workbook (.xlsx)"
+      "this is an OpenDocument file, but not a spreadsheet"
+      "a part of this workbook is stored in a way that is not read (zip64, encryption, or a method other than deflate)"
+      "a checksum does not match: the file is damaged"
+      "there is no such sheet"
+      "what was to be written is not a workbook"
+      "a sheet has more than 1,048,576 rows or 16,384 columns, the most Excel holds (or the file is over 4 GiB)"
+      "a text is over 32,767 characters, the most a cell holds"
+      "a merge is not a range such as \"A1:C1\", or it overlaps another"
+    ]
+    fn book(wasmOp, input, extra)
+      let wasm = wait WX(sheets, XLW)
+      let encoder = new TextEncoder()
+      wasm.reset()
+      try
+        let at = wasm.alloc(input.length)
+        let side = encoder.encode(wasmOp == 0 ? JSON.stringify(extra) : "")
+        let sideAt = wasm.alloc(Math.max(1, side.length))
+        if !at || !sideAt
+          throw Error("xlsx: " + failures[3])
+        new Uint8Array(wasm.memory.buffer, at, input.length).set(input)
+        new Uint8Array(wasm.memory.buffer, sideAt, side.length).set(side)
+        let failed = 0
+        try
+          failed = wasm.run(wasmOp, at, input.length, wasmOp == 0 ? sideAt : extra, side.length)
+        catch
+          failed = 3
+          sheets.instance = 0
+        if failed
+          throw Object.assign(Error("xlsx: " + (failures[failed] || "this could not be read")), failed == 3 ? {sort: "memory"} : {})
+        let out = new Uint8Array(wasm.memory.buffer, wasm.out_ptr(), wasm.out_len())
+        return wasmOp == 0 ? JSON.parse(new TextDecoder().decode(out)) : out.slice()
+      finally
+        if wasm.memory.buffer.byteLength > (1 << 25)
+          sheets.instance = 0
+    fn bookBytes(input)
+      let bytes = wait fileBytes(input, "xlsx")
+      if !(bytes instanceof Uint8Array)
+        throw Error("xlsx: this reads the bytes of a file, or a file that was picked")
+      return bytes
+    // One sheet's rows, by `sheet` (a name, or a place from 0); unsaid, the first that is shown.
+    fn sheetOf(bytes, opts, mode)
+      let o = opts ?? {}
+      let pick = o.sheet
+      if pick != none && typeof pick != "string" && typeof pick != "number"
+        throw Error("xlsx: `sheet` is a sheet's name, or its place from 0")
+      try
+        return wait book(0, bytes, {mode, sheet: pick})
+      catch e
+        if e.message.endsWith(failures[11])
+          let names = (wait book(0, bytes, {mode: "list"})).sheets.map(s => JSON.stringify(s.name))
+          throw Error(`xlsx: there is no sheet ${typeof pick == "string" ? JSON.stringify(pick) : "at " + pick} (there are ${names.join(", ") || "none"})`)
+        throw e
+
+    fn letters(j)
+      let s = ""
+      let n = j + 1
+      while n > 0
+        s = String.fromCharCode(65 + (n - 1) % 26) + s
+        n = Math.floor((n - 1) / 26)
+      return s
+
+    fn xlsxRecords(input, spec, opts)
+      let o = opts ?? {}
+      let got = wait sheetOf(wait bookBytes(input), o, "values")
+      let rows = got.sheets[0].rows
+      // The header: the row `header` says (as Excel numbers it), else the first with something in it.
+      let at = o.header == false ? -1 : o.header != none ? o.header - 1 : rows.findIndex(r => r.some(v => v != none && v != ""))
+      let header = at >= 0 ? rows[at] ?? [] : none
+      let numbers = []
+      let body = []
+      rows.forEach((r, i) =>
+        if i > at && r.some(v => v != none && v != "")
+          body.push(r)
+          numbers.push(i + 1)
+      )
+      let where = (i, j, name) => i < 0 ? `xlsx: sheet ${JSON.stringify(got.sheets[0].name)}` : `xlsx: row ${numbers[i]}, column ${letters(j)}${name != none ? " (" + JSON.stringify(name) + ")" : ""}`
+      return recordsOf(body, header, spec, {...o, serial: true, date1904: got.date1904}, where)
+
+    fn xlsxRead(input, opts)
+      let o = opts ?? {}
+      let got = wait sheetOf(wait bookBytes(input), o, "cells")
+      // Each link goes on its cell.
+      for s in got.sheets
+        for l in s.links
+          let m = new RegExp("^([A-Z]+)(\\d+)$").exec(l.cell.split(":")[0])
+          if !m
+            continue
+          let col = [...m[1]].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1
+          let cell = s.rows[+m[2] - 1]?.[col]
+          if cell
+            cell.link = l.url
+        delete s.links
+      return got
+
+    // What `xlsx.write` takes, made into what the battery takes.
+    let styleWords = ["format", "bold", "italic", "underline", "color", "fill", "align", "valign", "wrap", "border", "size", "font"]
+    fn styleOf(r)
+      let s = none
+      for w in styleWords
+        if r?.[w] != none
+          s ??= {}
+          s[w] = r[w]
+      return s
+    let dateFormats = new Set(["date", "datetime", "time"])
+    fn xlsxWrite(list, opts)
+      let o = opts ?? {}
+      if !Array.isArray(list) || !list.length
+        throw Error("xlsx.write: give it a list of sheets, [{name, rows}]")
+      let out = list.map((sh, si) =>
+        let rows = sh?.rows ?? []
+        if !Array.isArray(rows)
+          throw Error(`xlsx.write: sheet ${si + 1}'s \`rows\` is a list of rows`)
+        let columns = sh.columns ?? []
+        let records = rows.length > 0 && rows[0] != none && !Array.isArray(rows[0]) && typeof rows[0] == "object"
+        let keys = none
+        if records
+          keys = columns.length && columns.every(c => c?.key != none) ? columns.map(c => c.key) : none
+          if !keys
+            let seen = new Set()
+            for r in rows
+              for key k in r
+                seen.add(k)
+            keys = [...seen]
+        let header = sh.header ?? records
+        let cols = (keys ?? columns).map((k, j) =>
+          let c = columns[j] ?? {}
+          return {width: c.width, hidden: c.hidden == true, s: styleOf(c)}
+        )
+        let asDate = cols.map((c, j) => dateFormats.has(columns[j]?.format))
+        fn cellOf(v, j)
+          if v == none
+            return none
+          if typeof v == "number"
+            return Number.isFinite(v) ? (asDate[j] ? {v, t: "d"} : v) : none
+          if typeof v == "string" || typeof v == "boolean"
+            return v
+          if typeof v == "object" && !Array.isArray(v) && !(v instanceof Uint8Array)
+            let c = {}
+            if v.date != none
+              c.v = v.date
+              c.t = "d"
+            else if v.error != none
+              c.v = "" + v.error
+              c.t = "e"
+            else
+              c.v = v.value ?? none
+              if typeof c.v == "number" && asDate[j]
+                c.t = "d"
+            if v.formula != none
+              c.f = "" + v.formula
+            if v.link != none
+              c.link = "" + v.link
+            let s = styleOf(v)
+            if s
+              c.s = {...(cols[j]?.s ?? {}), ...s}
+            return c
+          return JSON.stringify(v)
+        let body = records ? rows.map(r => keys.map((k, j) => cellOf(r?.[k], j))) : rows.map(r => (Array.isArray(r) ? r : [r]).map(cellOf))
+        if records && header
+          body.unshift(keys.map((k, j) => columns[j]?.title ?? k))
+        if header && body.length
+          body[0] = body[0].map(v => v == none ? none : {...(typeof v == "object" ? v : {v}), s: {...(typeof v == "object" ? v.s : {}), bold: true}})
+        let freeze = sh.freeze ?? (header ? 1 : 0)
+        return {
+          name: sh.name ?? `Sheet${si + 1}`
+          rows: body
+          cols
+          freeze: Array.isArray(freeze) ? freeze : [freeze, 0]
+          filter: sh.filter ?? false
+          merge: sh.merge ?? []
+        }
+      )
+      let now = new Date()
+      let date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()
+      let stamp = ((date << 16) | (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) >>> 0
+      return book(1, new TextEncoder().encode(JSON.stringify({sheets: out, formulas: o.formulas == true})), stamp)
+
+    // ---- Which op ----
+
+    if op == 0
+      return csvRead(a, b)
+    if op == 1
+      return csvRecords(a, b, c)
+    if op == 2
+      return csvWrite(a, b)
+    if op == 3
+      return csvOpen(a, b, c)
+    if op == 4
+      return bookBytes(a).then(bytes => book(0, bytes, {mode: "list"})).then(got => got.sheets)
+    if op == 5
+      return bookBytes(a).then(bytes => sheetOf(bytes, b, b?.shown ? "shown" : "values")).then(got => got.sheets[0]?.rows ?? [])
+    if op == 6
+      return xlsxRecords(a, b, c)
+    if op == 7
+      return xlsxRead(a, b)
+    return xlsxWrite(a, b)

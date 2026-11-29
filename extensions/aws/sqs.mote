@@ -1,0 +1,150 @@
+// Amazon SQS: queues, over its JSON protocol (AmazonSQS.*, JSON 1.0). Send (one or ten),
+// receive with long polling, delete, change how long a message is hidden, FIFO queues (a
+// group, and a key that sends a message once), a dead-letter queue for what keeps failing,
+// and a consumer that fits a `server every` or a `job fn`.
+//
+//   use "pkg:aws/sqs.mote"
+//
+// A queue is named by its URL (https://sqs.<region>.amazonaws.com/<account>/<name>), as AWS
+// gives it: `awsSqsUrl(name)` asks for it.
+//
+// The consumer: the program declares what is done with a message,
+//
+//   fn awsSqsHandle(queue: string, m: AwsSqsMessage): bool       true: done, delete it
+//
+// and calls `awsSqsPoll(queue, most)` from a `server every 1000` (each call waits up to
+// twenty seconds for messages, so the queue is asked three times a minute when it is quiet;
+// one run at a time). A message whose handling fails, or says false, is not deleted: it is
+// seen again once its visibility timeout ends, and after the queue's maxReceiveCount it goes
+// to the dead-letter queue (`awsSqsDeadLetters`). Handling is at least once: a handler that
+// must act once keeps the message's id (or for a FIFO queue its dedupe key) in a model.
+use "./aws.mote"
+
+wants fn awsSqsHandle(queue: string, m: AwsSqsMessage): bool = fail(`A message came on ${queue} and the program declares no fn awsSqsHandle(queue: string, m: AwsSqsMessage): bool`)?
+
+shape AwsSqsMessage
+  id: string
+  // What deleting it, or changing its visibility, needs (it changes each time it is received).
+  receipt: string
+  body: string
+  // How many times it has been received (1 the first time).
+  received: number
+  // When it was sent, in milliseconds.
+  sent: number
+  // A FIFO queue's group, and its order in it ("" elsewhere).
+  group: string
+  sequence: string
+  // The message's own attributes, as texts.
+  attributes: json
+
+shape AwsSqsSent
+  id: string
+  sequence: string
+
+// How a message is sent. `delay`: seconds before it may be received (0 to 900; not per
+// message on a FIFO queue). `group`: a FIFO queue's group (what keeps order). `dedupe`: a
+// FIFO queue's key, which sends a message once in five minutes however often it is sent.
+// `attributes`: texts that ride with it.
+shape AwsSqsSend
+  delay: number?
+  group: string?
+  dedupe: string?
+  attributes: json?
+
+fn awsSqsCall(action: string, body: json, tries: number, what: string): json = awsJson("sqs", "1.0", `AmazonSQS.${action}`, body, tries, what)?
+
+// A queue's URL from its name (in this account and region).
+fn awsSqsUrl(name: string): string = `${awsSqsCall("GetQueueUrl", {QueueName: name}, 3, `find the queue ${name}`)?.QueueUrl ?? ""}`
+
+fn awsSqsAttrs(attributes: json?): json
+  if attributes == none return none
+  let out = {}
+  for k in Object.keys(attributes)
+    out[k] = {DataType: "String", StringValue: `${attributes[k]}`}
+  return out
+
+fn awsSqsFifo(queue: string): bool = queue.endsWith(".fifo")
+
+fn awsSqsEntry(body: string, how: AwsSqsSend): json
+  return {MessageBody: body, DelaySeconds: how.delay, MessageGroupId: how.group, MessageDeduplicationId: how.dedupe, MessageAttributes: awsSqsAttrs(how.attributes)}
+
+// Sends one message. On a FIFO queue a group is needed, and a `dedupe` key unless the
+// queue dedupes by content; with one, a send is tried again safely, so it is.
+fn awsSqsSend(queue: string, body: string, how: AwsSqsSend): AwsSqsSent
+  if awsSqsFifo(queue) && (how.group ?? "") == "" fail("A FIFO queue takes each message in a group: give it `group`.", {kind: "invalid"})?
+  let tries = (how.dedupe ?? "") != "" ? 3 : 1
+  let j = awsSqsCall("SendMessage", {QueueUrl: queue, ...awsSqsEntry(body, how)}, tries, "send the message")?
+  return {id: `${j.MessageId ?? ""}`, sequence: `${j.SequenceNumber ?? ""}`}
+
+// Up to ten at once: each one's id, or why it failed ("" and its reason, in order).
+shape AwsSqsBatchSent
+  id: string
+  failed: string
+
+fn awsSqsSendBatch(queue: string, bodies: string[], how: AwsSqsSend): AwsSqsBatchSent[]
+  if bodies.length > 10 fail("SQS takes ten messages in a batch at most.", {kind: "invalid"})?
+  let entries = bodies.map((b, i) => ({Id: `m${i}`, ...awsSqsEntry(b, {...how, dedupe: (how.dedupe ?? "") == "" ? none : `${how.dedupe}-${i}`})}))
+  let j = awsSqsCall("SendMessageBatch", {QueueUrl: queue, Entries: entries}, 1, "send the messages")?
+  let good: json[] = j.Successful ?? []
+  let bad: json[] = j.Failed ?? []
+  return bodies.map((b, i) => ({id: `${good.find(g => g.Id == `m${i}`)?.MessageId ?? ""}`, failed: `${bad.find(f => f.Id == `m${i}`)?.Message ?? ""}`}))
+
+fn awsSqsMessageOf(m: json): AwsSqsMessage
+  let a = m.Attributes ?? {}
+  let own = {}
+  let given = m.MessageAttributes ?? {}
+  for k in Object.keys(given)
+    own[k] = `${given[k]?.StringValue ?? ""}`
+  return {id: `${m.MessageId ?? ""}`, receipt: `${m.ReceiptHandle ?? ""}`, body: `${m.Body ?? ""}`, received: Number(a.ApproximateReceiveCount ?? 1) || 1, sent: Number(a.SentTimestamp ?? 0) || 0, group: `${a.MessageGroupId ?? ""}`, sequence: `${a.SequenceNumber ?? ""}`, attributes: own}
+
+// Up to `most` (1 to 10) messages, waiting up to `wait` seconds (0 to 20: long polling) for
+// some to come; each hidden from other receivers for `visibility` seconds (0: the queue's own).
+fn awsSqsReceive(queue: string, most: number, wait: number, visibility: number): AwsSqsMessage[]
+  let body = {QueueUrl: queue, MaxNumberOfMessages: Math.max(1, Math.min(10, most)), WaitTimeSeconds: Math.max(0, Math.min(20, wait)), VisibilityTimeout: visibility > 0 ? visibility : none, MessageSystemAttributeNames: ["All"], MessageAttributeNames: ["All"]}
+  let j = awsSqsCall("ReceiveMessage", body, 3, "receive messages")?
+  let got: json[] = j.Messages ?? []
+  return got.map(awsSqsMessageOf)
+
+fn awsSqsDelete(queue: string, receipt: string): bool
+  awsSqsCall("DeleteMessage", {QueueUrl: queue, ReceiptHandle: receipt}, 3, "delete the message")?
+  return true
+
+// Hides a received message for `seconds` more (0: at once visible again, to be retried).
+fn awsSqsVisibility(queue: string, receipt: string, seconds: number): bool
+  awsSqsCall("ChangeMessageVisibility", {QueueUrl: queue, ReceiptHandle: receipt, VisibilityTimeout: Math.max(0, Math.min(43200, seconds))}, 3, "change the message's visibility")?
+  return true
+
+// One turn of the consumer: receive (waiting up to twenty seconds), hand each to
+// `awsSqsHandle`, delete those it says are done. How many were done.
+fn awsSqsPoll(queue: string, most: number): number
+  let done = 0
+  for m in awsSqsReceive(queue, most, 20, 0)?
+    let ok = awsSqsHandle(queue, m) else err => false
+    if ok
+      awsSqsDelete(queue, m.receipt)?
+      done += 1
+    else
+      log.warn("aws: a message was not handled, and will come again", {queue, id: m.id, received: m.received})
+  return done
+
+// A queue's dead-letter queue: after `receives` failed receipts a message is moved there.
+// `deadArn` is that queue's ARN (arn:aws:sqs:<region>:<account>:<name>).
+fn awsSqsDeadLetters(queue: string, deadArn: string, receives: number): bool
+  let policy = JSON.stringify({deadLetterTargetArn: deadArn, maxReceiveCount: `${Math.max(1, receives)}`})
+  awsSqsCall("SetQueueAttributes", {QueueUrl: queue, Attributes: {RedrivePolicy: policy}}, 3, "set the dead-letter queue")?
+  return true
+
+// Moves what is in a dead-letter queue back to the queue it came from (once its handler is
+// mended): SQS's own redrive, as a task. Its handle.
+fn awsSqsRedrive(deadArn: string): string = `${awsSqsCall("StartMessageMoveTask", {SourceArn: deadArn}, 1, "redrive the dead letters")?.TaskHandle ?? ""}`
+
+// How many messages wait, and how many are being handled (approximately, as SQS says).
+shape AwsSqsCount
+  waiting: number
+  handling: number
+  later: number
+
+fn awsSqsCount(queue: string): AwsSqsCount
+  let j = awsSqsCall("GetQueueAttributes", {QueueUrl: queue, AttributeNames: ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed"]}, 3, "count the queue")?
+  let a = j.Attributes ?? {}
+  return {waiting: Number(a.ApproximateNumberOfMessages ?? 0) || 0, handling: Number(a.ApproximateNumberOfMessagesNotVisible ?? 0) || 0, later: Number(a.ApproximateNumberOfMessagesDelayed ?? 0) || 0}
