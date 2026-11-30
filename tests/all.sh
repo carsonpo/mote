@@ -688,6 +688,12 @@ real_extrude() {
   GPU=1 CHROME_FLAGS="--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" node "$here/real.mjs" "$here/out/extrude/index.html" "$here/extrude.real.mjs"
 }
 
+# Pictures on materials: `map`, `mapSize`, `grain`, `sides`, in `canvas scene=` and `boxes=`, drawn plain and lit, saved, and past the limit.
+real_textures() {
+  "$mote" build "$here/textures/app.mote" --out "$here/out/textures" --single >/dev/null
+  GPU=1 CHROME_FLAGS="--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" node "$here/real.mjs" "$here/out/textures/index.html" "$here/textures.real.mjs"
+}
+
 # The 2D surface beyond flat shapes: gradients, contours, clips, blends, layers, text, reading back, typing.
 real_draw2() {
   "$mote" build "$here/draw2/app.mote" --out "$here/out/draw2" --single >/dev/null

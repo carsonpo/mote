@@ -6,6 +6,24 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **Pictures on materials** in the 3D canvas, `canvas scene=` and
+  `canvas boxes=`, plain and lit. `three.material({color, map, mapSize:
+  [600, 600]})` puts a picture (its address, its bytes, or one decoded) on
+  a material at a size in the scene's own units, repeating, so grain is the
+  same size on every panel; `mapOffset`, `mapTurn` and `tint: true` move,
+  turn and colour it, and with no `mapSize` one copy covers each face. A
+  mesh says which way the grain runs (`grain: "x"`) and may give its sides
+  a second material (`sides: band`: a panel's four edges, an extrusion's
+  sides); a box of `boxes=` says the same words. `color` is drawn until the
+  picture arrives and if it cannot be had; `input` hears `{phase:
+  "materials", loaded, of, failed, ready}`, and `{phase: "limit"}` once in a
+  scene of more than 128 distinct pictures, where the rest are their
+  `color`. The lit picture waits for the scene's pictures. What can be seen
+  to be wrong where it is written is said when compiled (`H296` to `H298`).
+  A scene that says neither `map` nor `sides` is drawn as before, pixel for
+  pixel, and carries none of this (its page is some 400 bytes larger).
+  [docs/scene.md](docs/scene.md#pictures-on-materials-map).
+
 - **Batteries are files of the build, not part of the page.** `mote build`
   (and `mote dev`) writes each battery a program can use once, as
   `assets/<battery>.<hash>.wasm` (`zip`, `img`, `pdf`, `xlsx`, `search`,

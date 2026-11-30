@@ -1095,6 +1095,77 @@ impl Checker {
     fn at(&self, e: &Expr) -> Pos {
         leftmost(e).unwrap_or(self.pos)
     }
+    /// A material written out (`three.material({…})`, a mesh's `sides: {…}`): what it says of
+    /// its picture. Only what can be seen to be wrong where it is written is said.
+    fn material_said(&mut self, fs: &[(String, Expr)]) {
+        let whole = |xs: &[Expr]| !xs.iter().any(|x| matches!(x, Expr::Spread(_)));
+        // A number written out that is not above 0.
+        let not_above = |x: &Expr| match x {
+            Expr::Num(n) => n.parse::<f64>().is_ok_and(|v| v <= 0.0),
+            Expr::Unary("-", _) => true,
+            _ => false,
+        };
+        for (k, v) in fs {
+            match (k.as_str(), v) {
+                ("map", Expr::Num(_) | Expr::Bool(_) | Expr::Array(_) | Expr::Lambda(..)) => {
+                    let msg = "a material's `map` is a picture: its address, its bytes, or one decoded";
+                    let fix = "map: asset(\"oak.jpg\"), a \"data:\" address, a stored file's address, a file's bytes, or img.decode(bytes)?";
+                    self.err(self.at(v), "H296", msg, Some(fix));
+                }
+                ("mapSize", Expr::Array(xs))
+                    if whole(xs)
+                        && (xs.len() != 2
+                            || xs.iter().any(|x| {
+                                not_above(x) || matches!(x, Expr::Str(_) | Expr::Bool(_) | Expr::Array(_))
+                            })) =>
+                {
+                    let msg = "`mapSize` is how much of the scene one copy of the picture covers: two numbers above 0";
+                    self.err(
+                        self.at(v),
+                        "H297",
+                        msg,
+                        Some("mapSize: [600, 600]; leave it out and one copy covers each face"),
+                    );
+                }
+                ("mapSize", Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Object(_)) => {
+                    let msg = "`mapSize` is how much of the scene one copy of the picture covers: two numbers above 0";
+                    self.err(
+                        self.at(v),
+                        "H297",
+                        msg,
+                        Some("mapSize: [600, 600]; leave it out and one copy covers each face"),
+                    );
+                }
+                ("mapOffset", Expr::Array(xs))
+                    if whole(xs)
+                        && (xs.len() != 2
+                            || xs.iter().any(|x| matches!(x, Expr::Str(_) | Expr::Bool(_) | Expr::Array(_)))) =>
+                {
+                    let msg = "`mapOffset` is how far the picture is moved: two numbers";
+                    self.err(
+                        self.at(v),
+                        "H297",
+                        msg,
+                        Some("mapOffset: [150, 0], in the scene's units (parts of a face with no mapSize)"),
+                    );
+                }
+                ("mapOffset", Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Object(_)) => {
+                    let msg = "`mapOffset` is how far the picture is moved: two numbers";
+                    self.err(
+                        self.at(v),
+                        "H297",
+                        msg,
+                        Some("mapOffset: [150, 0], in the scene's units (parts of a face with no mapSize)"),
+                    );
+                }
+                ("mapTurn", Expr::Str(_) | Expr::Bool(_) | Expr::Array(_) | Expr::Object(_)) => {
+                    let msg = "`mapTurn` is how far the picture is turned, in degrees";
+                    self.err(self.at(v), "H297", msg, Some("mapTurn: 90"));
+                }
+                _ => {}
+            }
+        }
+    }
     /// Whether `e` is a call, written in a package's file, of a fn declared outside that
     /// package (in the program that takes it, or in another package): a fn the package asks
     /// its taker to declare. Whether that one can fail is the taker's to say, so the package
@@ -4237,9 +4308,55 @@ impl Checker {
                         // Records for `canvas scene=`.
                         (
                             "three",
-                            "box" | "sphere" | "cylinder" | "plane" | "material" | "mesh" | "group" | "scene" | "sun"
-                            | "sky" | "perspective" | "orthographic",
+                            "box" | "sphere" | "cylinder" | "plane" | "group" | "scene" | "sun" | "sky" | "perspective"
+                            | "orthographic",
                         ) => Y::Unknown,
+                        // A material's picture, and how a mesh wears it: what is written out is checked.
+                        ("three", "material") => {
+                            if let Some(Expr::Object(fs)) = args.first() {
+                                self.material_said(fs);
+                            }
+                            Y::Unknown
+                        }
+                        ("three", "mesh") => {
+                            if let Some(Expr::Object(fs)) = args.get(1) {
+                                self.material_said(fs);
+                            }
+                            if let Some(Expr::Object(fs)) = args.get(2) {
+                                for (k, v) in fs {
+                                    let lit = matches!(v, Expr::Num(_) | Expr::Bool(_) | Expr::Array(_) | Expr::Str(_));
+                                    match (k.as_str(), v) {
+                                        ("grain" | "faces", Expr::Str(axis))
+                                            if matches!(axis.as_str(), "x" | "y" | "z") => {}
+                                        ("grain", _) if lit => {
+                                            let msg =
+                                                "`grain` is the axis of the mesh that the picture's up runs along";
+                                            self.err(
+                                                self.at(v),
+                                                "H298",
+                                                msg,
+                                                Some("grain: \"x\", \"y\" or \"z\" (it is z when not said)"),
+                                            );
+                                        }
+                                        ("faces", _) if lit => {
+                                            let msg = "`faces` is the axis a box's two faces look along; the other four are its sides";
+                                            let fix = "faces: \"x\", \"y\" or \"z\" (the thinnest way through the box when not said)";
+                                            self.err(self.at(v), "H298", msg, Some(fix));
+                                        }
+                                        ("sides", Expr::Object(fs)) => self.material_said(fs),
+                                        ("sides", _) if lit => {
+                                            let msg =
+                                                "`sides` is a material: what the mesh's sides wear in place of its own";
+                                            let fix =
+                                                "sides: three.material({color: \"#f2efe8\"}), or one with a `map`";
+                                            self.err(self.at(v), "H298", msg, Some(fix));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Y::Unknown
+                        }
                         // An outline pushed up: the points and the height are checked, and what can be seen to draw nothing is said.
                         ("three", "extrude") => {
                             let form = "three.extrude([[0, 0], [60, 0], [60, 30], [0, 30]], 72), or with {holes: [[[x, y], …]]} after";

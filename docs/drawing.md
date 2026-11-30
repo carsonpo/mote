@@ -417,6 +417,13 @@ column gap=8 padding=16 height=480
 - **A box** is `{x, y, z, w, d, h}`: x across, y back, z up; its lowest
   corner and its size. If wanted: `color`, `turn` (degrees about the upright
   through `px`, `py`), `id` and `name`.
+- **A picture on a box**: `map` (a picture's address, its bytes, or one
+  decoded) with `mapSize: [w, h]` (how much of the scene one copy covers),
+  `mapOffset`, `mapTurn`, `tint`, `grain: "x"` (which way the picture's up
+  runs; z if not said), and `sides: {color: "#f2efe8"}` for its four thin
+  faces: the words a `three.material` and a mesh say, with the same
+  meaning, limits and `input` events
+  ([scene.md](scene.md#pictures-on-materials-map)).
 - **`view`**: `iso` `front` `back` `left` `right` `plan`.
   `view="cam:yaw,pitch,zoom,ortho"` sets the camera outright.
 - A drag turns it, the wheel zooms. A press on a box sends `change` with its
@@ -451,7 +458,8 @@ light bouncing, a floor under the scene.
 Only a canvas that says `render` carries the tracer.
 
 Source: `runtime/page/boxes.mote` (part `BX`), `runtime/page/trace.mote`
-(part `BT`).
+(part `BT`), `runtime/page/pictures.mote` (parts `BXP`, `BTP`: pictures on
+materials).
 
 ## The 3D canvas: canvas scene=
 
@@ -488,6 +496,9 @@ In brief:
 - `three.extrude([[x, y], …], height, {holes})`: an outline pushed up (an L,
   a cut corner, a wedge); its position is the outline's own 0, 0, half way up
 - `three.material({…})` · `three.group([…], {position, rotation, scale})`
+- A picture on a material: `three.material({color, map, mapSize: [600, 600]})`,
+  and on the mesh `{grain: "x", sides: band}`
+  ([scene.md](scene.md#pictures-on-materials-map))
 - `three.scene([…], {lights: [three.sun(turn, height, 1), three.sky(1)],
   ground})`
 - `three.perspective({position, target, fov})` ·

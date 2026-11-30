@@ -243,6 +243,9 @@ pub struct Gen {
     /// A `chart` names one of the rarer layouts (treemap, sunburst, sankey), or a kind worked
     /// out as it runs: the page carries the layouts battery beside the plot battery.
     pub chart_layouts: bool,
+    /// The program says `map` or `sides` as a field's name: a page with a 3D canvas then
+    /// carries what draws pictures on materials (runtime/page/pictures.mote).
+    pub dress_said: bool,
     /// The plain fns nothing reaches yet (`find_server`).
     pub limbo: HashSet<String>,
     /// Where an `el.…` call is given an id, not an element (`types::Door::ids`).
@@ -414,6 +417,7 @@ impl Gen {
             icons: BTreeSet::new(),
             icon_table: false,
             chart_layouts: false,
+            dress_said: false,
             limbo: HashSet::new(),
             el_ids: Default::default(),
             plain: Default::default(),
@@ -1089,6 +1093,10 @@ impl Gen {
                 // with a chart carries that battery too.
                 if fs.iter().any(|(k, v)| k == "kind" && matches!(v, Expr::Str(s) if crate::tables::chart_rare(s))) {
                     self.chart_layouts = true;
+                }
+                // A picture on a material, or a material for a thing's sides (`canvas scene=`, `boxes=`).
+                if fs.iter().any(|(k, _)| k == "map" || k == "sides") {
+                    self.dress_said = true;
                 }
                 let fs: Vec<String> = fs
                     .iter()

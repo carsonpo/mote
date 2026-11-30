@@ -176,7 +176,7 @@ Pictures, sound, video, canvases, text.
 | [media.md](media.md) | `img` (formats, deep pictures, colour), `paint` (brushes, layers) and `canvas layers=`, `scan`, `camera`, `vid`/`aud`/`reel` (a film's tracks, keys and grades), speech. |
 | [charts.md](charts.md) | Charts: a component for each kind (line, area, bar, scatter, box plot, heat map, pie, candlestick, Sankey, treemap, sparkline …), `Chart` with marks as children, a million points, zoom and brush, the keyboard, theming. |
 | [drawing.md](drawing.md) | `surface` (`draw.…`: gradients, layers, a drawing as a picture, typing), `surface gl` (`gl.…`, a picture through a shader), the 3D canvas (`canvas boxes=`, `canvas scene=`). |
-| [scene.md](scene.md) | `canvas scene=` in full: `three.*` records, materials, lights, the camera. |
+| [scene.md](scene.md) | `canvas scene=` in full: `three.*` records, materials, pictures on them (`map`, `mapSize`, `grain`, `sides`), lights, the camera. |
 | [words.md](words.md) | Languages and formats: the app's own strings (`words "de"`, `t("key", {name})` checked against the keys, counts), the language shown (`words.lang`, `words.choose`, `<html lang>`), `fmt.number/currency/percent/list/plural`, `screen.lang`. |
 | [text.md](text.md) | `re` and raw strings, `search`, `syntax` (code and Markdown), `font` (font files: layout, outlines), `Highlight`, `CodeBlock`, `Markdown`. |
 | [pdf.md](pdf.md) | `pdf`: PDF files made from parts (text in standard and embedded fonts, tables, pictures, drawing, headers and footers, links, an outline), read (text with places, pictures, metadata, form fields), changed (forms filled and flattened, merged, pages picked, turned, stamped); showing one. |

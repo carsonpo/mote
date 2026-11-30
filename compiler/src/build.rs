@@ -2158,6 +2158,14 @@ fn finish(
                     g.u("REI");
                 }
             }
+            // Pictures on materials: only where the program says `map` or `sides` somewhere
+            // (a field of a record written out), and the lit picture's share only with `render=`.
+            if g.dress_said && g.used.contains("BX") {
+                g.u("BXP");
+                if g.used.contains("BT") {
+                    g.u("BTP");
+                }
+            }
             (String::new(), format!("{rew}{}{start}{decls}const f=F();{view}{put}", runtime(&g.used)))
         }
     };

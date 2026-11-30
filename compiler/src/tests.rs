@@ -557,6 +557,47 @@ fn an_extrusion_takes_an_outline_and_a_height() {
 }
 
 #[test]
+fn a_material_takes_a_picture() {
+    let page = |material: &str, placed: &str, render: &str| {
+        format!("state oak = \"data:image/png;base64,AAAA\"\nderive wood = three.material({material})\nderive world = three.scene([three.mesh(three.box(450, 18, 720), wood, {placed})])\ncanvas scene=world{render}\n")
+    };
+    // The code for pictures is in the page only where the program says `map` or `sides`, and the
+    // lit picture's share of it only with `render=`.
+    let plain = ok(&page("{color: \"#c8a878\"}", "{position: [0, 0, 360]}", " render=\"real\""));
+    assert!(
+        plain.contains("BX=") && plain.contains("BT=") && !plain.contains("BXP=") && !plain.contains("BTP="),
+        "{plain}"
+    );
+    let dressed = ok(&page("{color: \"#c8a878\", map: oak, mapSize: [600, 600]}", "{grain: \"x\"}", ""));
+    assert!(dressed.contains("BXP=") && !dressed.contains("BTP=") && dressed.contains("sampler2DArray"), "{dressed}");
+    let lit = ok(&page("{color: \"#c8a878\"}", "{sides: {color: \"#f2efe8\"}}", " render=\"real\""));
+    assert!(lit.contains("BXP=") && lit.contains("BTP="), "{lit}");
+    // A program with no 3D canvas that says `map` carries none of it.
+    assert!(!ok("state place = {map: \"x\"}\ntext place.map\n").contains("BXP="));
+    // What is written out is checked: the picture, its size, the grain, the sides.
+    ok(&page(
+        "{map: oak, mapSize: [600, 300], mapOffset: [150, 0], mapTurn: 90, tint: true}",
+        "{grain: \"y\", faces: \"x\", sides: wood}",
+        "",
+    ));
+    assert_eq!(ids(&page("{map: 5}", "{}", "")), ["H296"]);
+    assert_eq!(ids(&page("{map: [oak]}", "{}", "")), ["H296"]);
+    assert_eq!(ids(&page("{map: oak, mapSize: 600}", "{}", "")), ["H297"]);
+    assert_eq!(ids(&page("{map: oak, mapSize: [600]}", "{}", "")), ["H297"]);
+    assert_eq!(ids(&page("{map: oak, mapSize: [600, 0]}", "{}", "")), ["H297"]);
+    assert_eq!(ids(&page("{map: oak, mapSize: [600, -600]}", "{}", "")), ["H297"]);
+    assert_eq!(ids(&page("{map: oak, mapOffset: 150}", "{}", "")), ["H297"]);
+    assert_eq!(ids(&page("{map: oak, mapTurn: \"90\"}", "{}", "")), ["H297"]);
+    assert_eq!(ids(&page("{map: oak}", "{grain: \"up\"}", "")), ["H298"]);
+    assert_eq!(ids(&page("{map: oak}", "{grain: 2}", "")), ["H298"]);
+    assert_eq!(ids(&page("{map: oak}", "{faces: \"w\"}", "")), ["H298"]);
+    assert_eq!(ids(&page("{map: oak}", "{sides: \"#f2efe8\"}", "")), ["H298"]);
+    assert_eq!(ids(&page("{map: oak}", "{sides: {map: oak, mapSize: [0, 0]}}", "")), ["H297"]);
+    let e = compile_str(&page("{map: oak, mapSize: [600]}", "{}", "")).err().unwrap();
+    assert!(e[0].fix.as_deref().is_some_and(|f| f.contains("mapSize: [600, 600]")), "{:?}", e[0].fix);
+}
+
+#[test]
 fn files_clipboard_print_and_full_screen() {
     // Several files and a folder's: lists of {name, path, data}.
     let h = ok("state n = 0\naction a\n  let one = fs.pick(\".txt\")?\n  let some = fs.pickMany(\".txt\")?\n  let all = fs.pickFolder()?\n  n = some.length + all.filter(f => f.path.endsWith(\".txt\")).length + (one ? one.data.length : 0)\nbutton \"go\" press=a\ntext `${n}`\n");

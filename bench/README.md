@@ -14,6 +14,7 @@ Numbers are from one machine and one day; run them on yours before leaning on th
 | [store/](store/) | a whole store against the same store in Exact, on one API and the same photos: bytes, loads, interactions, scrolling, memory |
 | [conduit/](conduit/) | the RealWorld "Conduit" app five ways (Mote, Exact, a React SPA, Next.js, SvelteKit) on one API: bytes, loads, a press made early, interactions, memory |
 | [charts/](charts/) | charts of large data: a million points, 200,000, 50,000 bars, 1000 × 1000 cells, a fed line, sparklines in a long list; frames, first picture, memory, bytes |
+| [textures/](textures/) | the 3D canvas with pictures on materials: 2,000 panels wearing 20 materials, a frame of them as colours and as pictures |
 
 ## wasm fn against JavaScript
 
@@ -218,3 +219,32 @@ held: models.md says when), the back end's memory for many pages each holding wi
 Firefox and phones. Run `bench/virtual/window.sh` again after a change to the `window.mote` files
 of `runtime/`.
 
+
+## Pictures on materials
+
+`bench/textures/run.sh` builds [textures/app.mote](textures/app.mote): 2,000 panels (each 500 by
+18 by 700, forty rows of fifty) wearing 20 materials, once as 20 colours and once as 20 pictures
+of wood grain at a `mapSize` of 300 ([docs/scene.md](../docs/scene.md#pictures-on-materials-map)),
+in one `canvas scene=` 1280 by 720, drawn plain with its outlines. A frame is one drawing of the
+whole scene (a turn of the wheel makes one) and one pixel read back, so the GPU's work is in the
+time; the median of three runs of 120 frames, after 30 to warm up, each way measured twice in
+turn. "Paced" is frames a second when one is drawn for every frame the screen asks for.
+
+Measured 2026-11-30 on an Apple M3 Ultra (macOS 26.5), Chrome Canary 160 headless, three runs
+of the script on the GPU and two in software; the range over them.
+
+| | Colours: a frame | Pictures: a frame | | Colours: paced | Pictures: paced |
+|---|---|---|---|---|---|
+| On the GPU (ANGLE on Metal) | 4.1 to 4.2 ms | 4.4 to 4.5 ms | **+7%** | 60 fps | 60 fps |
+| In software (SwiftShader) | 76 to 78 ms | 75 to 77 ms | level | 14 fps | 14 fps |
+
+**What this says.** A panel in a picture costs what a panel in a colour costs: the same two
+draws (its faces, its outline), with one more list of numbers handed to the shader, so the
+frame is within a tenth of the coloured one (0.3 ms in 4 here) and both hold the screen's 60
+frames a second. Nearly all of a frame at this size is the 4,000 draws themselves, made one a
+thing, in colours as in pictures; that, not the pictures, is what a larger scene will meet first.
+
+**Not measured here:** a scene of a hundred large pictures (memory: docs/scene.md gives the
+arithmetic), the first drawing while pictures are still being decoded, the lit picture
+(`render=`: its time is the tracer's), Safari, Firefox and phones. Run `bench/textures/run.sh`
+again after a change to `runtime/page/boxes.mote` or `pictures.mote`.

@@ -522,6 +522,10 @@ draw    `surface draw=chart` with fn chart(g: pen, size: {width: number, height:
         draw.picture(w, h, chart) an `image` · `surface gl`, gl.draw · gl.filter(picture, fs)        drawing.md
 3D      `canvas boxes=list view="iso"` boxes in space · `canvas scene=world camera=eye` with three.*   drawing.md, scene.md
         three.box sphere cylinder plane · three.extrude([[x, y], …], height, {holes}) an outline pushed up  scene.md
+        a picture on a material: three.material({color, map: address | bytes | picture, mapSize: [w, h] of the scene per copy
+        (unsaid: one copy a face), mapOffset: [u, v], mapTurn: 90, tint: true}) · three.mesh(geometry, material, {grain: "x" | "y" | "z"
+        (the picture's up; z), sides: material (a box's four thin faces, an extrusion's sides), faces: "x"}) · the same words on a box
+        of boxes= · input hears {phase: "materials", loaded, of, failed, ready} and, past 128 pictures, {phase: "limit"}  scene.md#pictures-on-materials-map
 url     url.encode(text) url.decode(text)? · url.parse(text)? {scheme, host, port, path, query, hash} · url.build({host, path,
         query: {q: "oak door"}}) · url.query("a=1&b=x+y") a record · url.form({…}); page and back end   language.md#addresses
 re      re.test(text, r"\d+") re.find(…)?.named?.year re.all re.at re.replace(text, p, "$1" or m => …) re.split re.check re.escape   text.md

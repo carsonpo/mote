@@ -177,6 +177,7 @@ everyone only after `cargo build`.
 | `page/paint.mote` | `PA` | `paint`, `canvas layers=`. |
 | `page/surface.mote` | `SF` `SFL` `SFT` `GLS` | `surface`; layers and reading back; typing; `surface gl`. |
 | `page/boxes.mote`, `trace.mote`, `three.mote` | `BX` `BT` `TH` | The 3D canvas, its lit picture, `three.*`. |
+| `page/pictures.mote` | `BXP` `BTP` | Pictures on materials (`map`) and a thing's sides in a material of their own (`sides`): the page's decoded pictures, a context's array texture, the program that draws what is dressed (`BXP`), and what the tracer's shader is given to read them (`BTP`, with `render=`). `BX` and `BT` only `use` them (`typeof … != "undefined"`): the compiler asks for them where the program says `map` or `sides` as a field of a record (`Gen::dress_said`, `build.rs`), so a scene with neither carries none of it. |
 | `page/video.mote`, `reel.mote` | `VD` `RL` | `vid`, `aud`, `reel`. |
 | `page/camera.mote` | `CM` | `camera`, `cam`. |
 | `page/media.mote` | `REC` `MEL` `SND` `TTL` | `mic.record` and `mic.meter`; an `audio` or `video` led from the page; `sound`; `title` and `badge`. |
