@@ -6,7 +6,9 @@ setting, behind one `mailSend`, so that a program is not tied to either. A
 suppression list that every send consults, kept by Resend's events. Bodies
 from Markdown. An [extension](../extensions/README.md): ordinary Mote in
 `extensions/mail/`, over [`net.send`](data.md#netsend) and
-[`secret`](back-end.md#secrets). Back to the [map](README.md).
+[`secret`](back-end.md#secrets). Back to the [map](README.md). Reading mail
+(a message's parts, an mbox, addresses) is the same extension's
+[library](mail-library.md).
 ([Sending mail](back-end.md#sending-mail) in back-end.md is the same thing
 by hand, for any service.)
 

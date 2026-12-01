@@ -722,6 +722,268 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+// ---- decompressing a piece at a time ----
+
+/// One step of a raw DEFLATE stream inflated a piece at a time
+/// (`inflate_more`): what it must remember for the next piece, as bytes (so
+/// that its caller holds it, may hand it to any worker, and may keep it to go
+/// on from later), how much of the piece it used, and what it gave.
+pub struct Step {
+    pub state: Vec<u8>,
+    pub used: usize,
+    pub out: Vec<u8>,
+    /// The stream's last block has ended: what follows it in the piece is not the stream's.
+    pub done: bool,
+    /// The CRC-32 of everything the stream has given so far, and how many bytes that is.
+    pub crc: u32,
+    pub total: u64,
+}
+
+// The state's bytes: stage, last, bits held, kind of code; the bits (u32); what is
+// left of a stored block (u32); the total (u64); the running CRC (u32); how many
+// length and distance codes (u16 each); their lengths (316); then the history, the
+// last 32 KiB given, which what follows may repeat.
+const HEAD: usize = 28;
+const LENS: usize = 286 + 30;
+const HISTORY: usize = 1 << 15;
+// Where in a stream it is: before a block's header, in a stored block, in a coded one, past the end.
+const AT_HEADER: u8 = 0;
+const AT_STORED: u8 = 1;
+const AT_CODES: u8 = 2;
+const AT_END: u8 = 3;
+
+/// Goes on from `state` (empty: the start of a stream) over `data`, giving at
+/// most about `max` bytes (a match may go 258 past). A piece may end anywhere,
+/// inside a code or a block's header: what was begun there and not finished is
+/// not used, and is to be handed over again with more after it.
+pub fn inflate_more(state: &[u8], data: &[u8], max: usize) -> Result<Step, Error> {
+    let fresh = state.is_empty();
+    if !fresh && state.len() < HEAD + LENS {
+        return Err(Error::Damaged);
+    }
+    let get32 = |at: usize| u32::from_le_bytes([state[at], state[at + 1], state[at + 2], state[at + 3]]);
+    let (mut stage, mut last, held, mut kind, acc, mut stored, mut total, mut crc, mut nl, mut nd) = if fresh {
+        (AT_HEADER, false, 0u32, 0u8, 0u64, 0usize, 0u64, !0u32, 0usize, 0usize)
+    } else {
+        let mut t = [0u8; 8];
+        t.copy_from_slice(&state[12..20]);
+        (
+            state[0],
+            state[1] != 0,
+            state[2] as u32,
+            state[3],
+            get32(4) as u64,
+            get32(8) as usize,
+            u64::from_le_bytes(t),
+            get32(20),
+            u16::from_le_bytes([state[24], state[25]]) as usize,
+            u16::from_le_bytes([state[26], state[27]]) as usize,
+        )
+    };
+    if held > 7 || stage > AT_END || nl > 286 || nd > 30 || (stage == AT_CODES && kind == 2 && nl < 257) {
+        return Err(Error::Damaged);
+    }
+    let mut lens = [0u8; LENS];
+    if !fresh {
+        lens.copy_from_slice(&state[HEAD..HEAD + LENS]);
+    }
+    // The output, after the history it may reach back into.
+    let history = if fresh { &[][..] } else { &state[HEAD + LENS..] };
+    let mut out = Vec::new();
+    out.try_reserve(history.len() + max.min(1 << 26) + 258).map_err(|_| Error::Memory)?;
+    out.extend_from_slice(history);
+    let base = history.len();
+    let mut r = Reader { d: data, at: 0, acc, n: held };
+    let mut lt = Table { at: Vec::new(), bits: 0 };
+    let mut dt = Table { at: Vec::new(), bits: 0 };
+    let mut ct = Table { at: Vec::new(), bits: 0 };
+    if stage == AT_CODES {
+        if kind == 1 {
+            let (l, d) = fixed_lens();
+            table(&l, &mut lt)?;
+            table(&d, &mut dt)?;
+        } else {
+            table(&lens[..nl], &mut lt)?;
+            table(&lens[nl..nl + nd], &mut dt)?;
+        }
+    }
+    'pieces: while stage != AT_END && out.len() - base < max {
+        match stage {
+            AT_HEADER => {
+                let kept = (r.at, r.acc, r.n);
+                let header = (|| -> Result<(), Error> {
+                    last = r.bits(1)? == 1;
+                    match r.bits(2)? {
+                        0 => {
+                            // Stored: back to a byte boundary, then its length and that length's complement.
+                            r.at -= (r.n / 8) as usize;
+                            r.acc = 0;
+                            r.n = 0;
+                            let h = data.get(r.at..r.at + 4).ok_or(Error::Short)?;
+                            let len = u16::from_le_bytes([h[0], h[1]]);
+                            if len != !u16::from_le_bytes([h[2], h[3]]) {
+                                return Err(Error::Damaged);
+                            }
+                            r.at += 4;
+                            stored = len as usize;
+                            stage = AT_STORED;
+                        }
+                        1 => {
+                            let (l, d) = fixed_lens();
+                            table(&l, &mut lt)?;
+                            table(&d, &mut dt)?;
+                            kind = 1;
+                            stage = AT_CODES;
+                        }
+                        2 => {
+                            let l = r.bits(5)? as usize + 257;
+                            let d = r.bits(5)? as usize + 1;
+                            let nc = r.bits(4)? as usize + 4;
+                            if l > 286 || d > 30 {
+                                return Err(Error::Damaged);
+                            }
+                            let mut cl = [0u8; 19];
+                            for &o in &ORDER[..nc] {
+                                cl[o] = r.bits(3)? as u8;
+                            }
+                            table(&cl, &mut ct)?;
+                            let mut ls = [0u8; LENS];
+                            let mut k = 0;
+                            while k < l + d {
+                                let (v, n) = match r.sym(&ct)? {
+                                    s @ 0..=15 => (s as u8, 1),
+                                    16 => {
+                                        if k == 0 {
+                                            return Err(Error::Damaged);
+                                        }
+                                        (ls[k - 1], 3 + r.bits(2)? as usize)
+                                    }
+                                    17 => (0, 3 + r.bits(3)? as usize),
+                                    _ => (0, 11 + r.bits(7)? as usize),
+                                };
+                                if k + n > l + d {
+                                    return Err(Error::Damaged);
+                                }
+                                ls[k..k + n].fill(v);
+                                k += n;
+                            }
+                            if ls[256] == 0 {
+                                return Err(Error::Damaged);
+                            }
+                            table(&ls[..l], &mut lt)?;
+                            table(&ls[l..l + d], &mut dt)?;
+                            lens = ls;
+                            nl = l;
+                            nd = d;
+                            kind = 2;
+                            stage = AT_CODES;
+                        }
+                        _ => return Err(Error::Damaged),
+                    }
+                    Ok(())
+                })();
+                match header {
+                    Ok(()) => {}
+                    Err(Error::Short) => {
+                        (r.at, r.acc, r.n) = kept;
+                        break 'pieces;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            AT_STORED => {
+                if stored == 0 {
+                    stage = if last { AT_END } else { AT_HEADER };
+                    continue;
+                }
+                let k = stored.min(data.len() - r.at).min(max - (out.len() - base));
+                if k == 0 {
+                    break 'pieces;
+                }
+                out.extend_from_slice(&data[r.at..r.at + k]);
+                r.at += k;
+                stored -= k;
+            }
+            _ => loop {
+                if out.len() - base >= max {
+                    break 'pieces;
+                }
+                let kept = (r.at, r.acc, r.n);
+                // A literal (`(byte, 0)`), a match (`(length, distance)`), or the block's end (None).
+                let step = (|| -> Result<Option<(usize, usize)>, Error> {
+                    let s = r.sym(&lt)?;
+                    if s < 256 {
+                        return Ok(Some((s, 0)));
+                    }
+                    if s == 256 {
+                        return Ok(None);
+                    }
+                    let c = s - 257;
+                    if c >= 29 {
+                        return Err(Error::Damaged);
+                    }
+                    let len = LEN_BASE[c] as usize + r.bits(LEN_EXTRA[c] as u32)? as usize;
+                    let c = r.sym(&dt)?;
+                    if c >= 30 {
+                        return Err(Error::Damaged);
+                    }
+                    Ok(Some((len, DIST_BASE[c] as usize + r.bits(DIST_EXTRA[c] as u32)? as usize)))
+                })();
+                match step {
+                    Ok(Some((byte, 0))) => out.push(byte as u8),
+                    Ok(Some((len, dist))) => {
+                        // (The history is the last 32 KiB given, or all of it: nothing reaches before.)
+                        if dist > out.len() {
+                            return Err(Error::Damaged);
+                        }
+                        let from = out.len() - dist;
+                        if dist >= len {
+                            out.extend_from_within(from..from + len);
+                        } else {
+                            for k in 0..len {
+                                let b = out[from + k];
+                                out.push(b);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        stage = if last { AT_END } else { AT_HEADER };
+                        break;
+                    }
+                    Err(Error::Short) => {
+                        (r.at, r.acc, r.n) = kept;
+                        break 'pieces;
+                    }
+                    Err(e) => return Err(e),
+                }
+            },
+        }
+    }
+    // Whole bytes read ahead are not used; a stream that goes on keeps the bits of the byte
+    // it has begun (and one that ended has none it needs).
+    let used = r.at - (r.n / 8) as usize;
+    let held = if stage == AT_END { 0 } else { r.n % 8 };
+    let bits = (r.acc & ((1u64 << held) - 1)) as u32;
+    for &b in &out[base..] {
+        crc = CRC[((crc ^ b as u32) & 255) as usize] ^ (crc >> 8);
+    }
+    total += (out.len() - base) as u64;
+    let keep = out.len().min(HISTORY);
+    let mut s = Vec::new();
+    s.try_reserve(HEAD + LENS + keep).map_err(|_| Error::Memory)?;
+    s.extend_from_slice(&[stage, last as u8, held as u8, kind]);
+    s.extend_from_slice(&bits.to_le_bytes());
+    s.extend_from_slice(&(stored as u32).to_le_bytes());
+    s.extend_from_slice(&total.to_le_bytes());
+    s.extend_from_slice(&crc.to_le_bytes());
+    s.extend_from_slice(&(nl as u16).to_le_bytes());
+    s.extend_from_slice(&(nd as u16).to_le_bytes());
+    s.extend_from_slice(&lens);
+    s.extend_from_slice(&out[out.len() - keep..]);
+    let out = out.split_off(base);
+    Ok(Step { state: s, used, out, done: stage == AT_END, crc: !crc, total })
+}
+
 // ---- the two wrappers ----
 
 pub fn zlib(data: &[u8], level: u32) -> Vec<u8> {

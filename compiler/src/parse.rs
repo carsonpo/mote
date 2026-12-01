@@ -8,6 +8,7 @@ use crate::lex::{lex, Part, Tok, T};
 
 mod c3;
 mod js;
+mod listen;
 mod words;
 
 pub struct Parser {
@@ -339,6 +340,10 @@ impl Parser {
             if self.depth == 0 && self.c3_item(&mut b, &kw, pos) {
                 continue;
             }
+            // (`server listen smtp(c) port=2525`: parse/listen.rs.)
+            if self.depth == 0 && self.listen_item(&mut b, &kw, pos) {
+                continue;
+            }
             match kw.as_str() {
                 "state" if named => {
                     self.bump();
@@ -352,19 +357,28 @@ impl Parser {
                 }
                 // What a peer in a call sent (`call.send`): `on rtc.message(m: {room: string, from: string, data: json})`.
                 // (And a notification that was pressed: `on notify.opened(n: {title: string, url: string, data: json})`.)
+                // (And Answer pressed on a ring's notification: `on rtc.answer(r: {id: string, room: string, from: string, name: string})`.)
                 "on" if (matches!(&self.at(1).t, T::Id(k) if k == "rtc")
-                    && matches!(&self.at(3).t, T::Id(k) if k == "message")
+                    && matches!(&self.at(3).t, T::Id(k) if k == "message" || k == "answer")
                     || matches!(&self.at(1).t, T::Id(k) if k == "notify")
                         && matches!(&self.at(3).t, T::Id(k) if k == "opened")
                     || matches!(&self.at(1).t, T::Id(k) if k == "app")
-                        && matches!(&self.at(3).t, T::Id(k) if k == "update"))
+                        && matches!(&self.at(3).t, T::Id(k) if k == "update" || k == "handed")
+                    || matches!(&self.at(1).t, T::Id(k) if k == "push")
+                        && matches!(&self.at(3).t, T::Id(k) if k == "received"))
                     && matches!(self.at(2).t, T::P("."))
                     && matches!(self.at(4).t, T::P("(")) =>
                 {
                     // (And a newer build that waits, where the app says `update=ask`: `on app.update(u: {build: string, forced: bool})`.)
-                    let what = match &self.at(1).t {
-                        T::Id(k) if k == "rtc" => "rtc$message",
-                        T::Id(k) if k == "app" => "app$update",
+                    // (What was handed to the app from outside, a share, a link or a file:
+                    // `on app.handed(h: {how: string, …})`. And a push, in the service worker:
+                    // `on push.received(p: {…})`, sw.rs.)
+                    let what = match (&self.at(1).t, &self.at(3).t) {
+                        (T::Id(k), T::Id(e)) if k == "rtc" && e == "answer" => "rtc$answer",
+                        (T::Id(k), _) if k == "rtc" => "rtc$message",
+                        (T::Id(k), T::Id(e)) if k == "app" && e == "handed" => "app$handed",
+                        (T::Id(k), _) if k == "app" => "app$update",
+                        (T::Id(k), _) if k == "push" => "push$received",
                         _ => "notify$opened",
                     };
                     for _ in 0..4 {

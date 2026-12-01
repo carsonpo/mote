@@ -135,6 +135,8 @@ server call(room: string): bool
 | `name: "Ada"` | What the others see as this peer's `name`. It is the page's word: for who someone *is*, read `user`. |
 | `levels: true` | Measure how loud everyone is (`level`, `speaking`). Off unless asked for: it costs a little work five times a second. |
 | `mic`, `camera`, `speaker` | A device to use, by its id from `rtc.devices()`. |
+| `verify: key` | A key the members share and the back end does not have (`bytes`, 16 or more): each connection is [proved](#proving-the-peers-verify) with it before anything is sent on it. |
+| `relay: true` | Every connection goes [through the TURN server](#only-through-a-relay-relay), so no peer learns this page's address. |
 
 With neither `audio` nor `video` the page joins to listen, watch and send
 messages; either can be turned on later.
@@ -151,6 +153,8 @@ It fails, with the reason as the failure's words, when:
 | the page is not on https (or localhost) | `rtc: this page cannot use a microphone, a camera or a screen (it needs https, or localhost)` |
 | the back end does not answer within ten seconds | `rtc: the back end did not answer` |
 | the page is in that room already | `rtc: this page is in that call already` |
+| `verify` is not `bytes` of 16 or more | `rtc: verify is a key of 16 bytes or more` |
+| `relay: true`, and the back end gives no TURN server | `rtc: relay was asked for, and the back end gives no TURN server (MOTE_TURN)` |
 
 The devices are asked for first, so someone who refuses them was never in
 the room. A page may be in several rooms at once, each its own `call`.
@@ -173,6 +177,8 @@ the room. A page may be in several rooms at once, each its own `call`.
 | `call.send(data)` | A small message (anything JSON holds, 16 KB at most) to everyone in the room now; `call.send(data, peer.id)` to one. Heard with `on rtc.message`. |
 | `call.stats()?` | What has crossed: for each peer `{id, audio, video, sent, rtt, relay}`: bytes received of sound and of pictures, bytes sent, the round trip in ms, and whether it goes through a TURN server. |
 | `call.leave()` | Leaves. The others see it at once. A page that closes leaves by itself. |
+| `call.ring(accounts, {url})` | Offers the call to people not in the room, by account id: [ringing](#ringing). |
+| `call.rings` | Where each ring stands: `{user, state, at}`. |
 
 `mute`, `camera`, `share`, `use` and `stats` wait and can fail (`?` or
 `else`); `send` and `leave` do neither.
@@ -188,7 +194,10 @@ the room. A page may be in several rooms at once, each its own `call`.
 | `audio`, `video`, `screen` | What they have on: an unmuted microphone, a camera, a shared screen. |
 | `level` | How loud they are now, 0 to 1 (with `levels: true`; else 0). |
 | `speaking` | Whether they made a sound in the last 600 ms (with `levels: true`). |
-| `state` | `"connecting"`, `"connected"`, `"reconnecting"` (the way between the two dropped and is being found again) or `"lost"` (not found for a while: they are dropped from the list soon after). |
+| `state` | `"connecting"`, `"connected"`, `"reconnecting"` (the way between the two dropped and is being found again) or `"lost"` (not found for a while: they are dropped from the list soon after). In a call with `verify`, also `"verifying"` (connected, the proofs not yet checked) and `"refused"` (see `error`). |
+| `verified` | Whether they proved they hold the call's `verify` key, on the connection there is now. Always `false` in a call without one; `call.me.verified` is whether the call has one. |
+| `error` | Why they were refused (`state` `"refused"`), else `none`. |
+| `fingerprints` | `{local, remote}`: the DTLS fingerprints of the connection to them, this page's and theirs, as [the proof](#proving-the-peers-verify) writes them; `""` until the connection is up. With or without `verify`: a program may show them to be compared aloud. |
 
 `peer` is a type too: `component Tile(who: peer)`.
 
@@ -222,6 +231,237 @@ the same connection as the sound, in the order sent; they are not kept, and
 someone who joins later never hears an earlier one. They come from a member
 of the room, not from the back end: treat `data` as you would anything a
 person typed.
+
+## Proving the peers: verify
+
+```mote
+action join(key: bytes)
+  call = rtc.join(room, {audio: true, verify: key})?
+```
+
+The sound and pictures between two browsers are encrypted with keys made
+in those two browsers (DTLS-SRTP). Each browser checks that the other's
+certificate is the one named by a *fingerprint* in what the other sent it,
+and those fingerprints travel through the back end. A back end that wanted
+to listen could answer each side itself, with fingerprints of its own, and
+pass everything on: each side would see a connected peer.
+
+`verify: key` closes that. The members of a conversation hold a key the
+back end never sees (one the program derives, `crypto.hkdf` of a
+conversation's secret, say), and on every connection each side proves it
+holds the same key, over the fingerprints that connection really has:
+
+- **Before the proof, nothing is sent.** The first connection between two
+  pages carries only their channel; no track of the page's is added to it,
+  and whatever comes in is neither played nor shown by `video of=`. The
+  peer's `state` is `"verifying"` once the two are connected. Messages
+  (`call.send`, `on rtc.message`) neither go to nor come from such a peer.
+- **The proof.** As soon as the channel opens, each side sends
+  `{v: <hex of 32 bytes>}` on it: HMAC-SHA-256 under the key of the UTF-8
+  bytes of
+
+  ```
+  mote rtc verify 1\n<the sender's fingerprints>\n<the receiver's fingerprints>\n<room>
+  ```
+
+  where a side's fingerprints are read from the description this
+  connection settled on (`currentLocalDescription` for one's own,
+  `currentRemoteDescription` for the other's): every `a=fingerprint:` line,
+  of the session and of each media section, written as its algorithm in
+  lower case, one space, and its value in upper case with colons
+  (`sha-256 AB:CD:…`); each once, sorted (by code point), joined by commas.
+  The sender's come first, so a proof sent back to whoever made it does not
+  match. The receiver makes the same bytes from its own side, with the two
+  swapped, and checks the HMAC (`crypto.subtle.verify`, which takes the
+  same time whatever the bytes).
+- **A proof that matches**, and the peer is `verified`, its `state`
+  `"connected"`; the page's tracks are added (the two settle once more) and
+  the call is as any other.
+- **A proof that does not match** (another key, or fingerprints changed on
+  their way), **or none within ten seconds** of the channel opening, and
+  the peer is `"refused"`, with `error` saying which. Its connection is
+  closed, it is not tried again, and it stays in `call.peers` until it
+  leaves the room; a page that joins again is another peer, and proves
+  itself again.
+- **A connection built anew** (after a network change: [what the runtime
+  takes care of](#what-the-runtime-takes-care-of)) has new certificates, so
+  it is proved anew; the peer's pictures are not shown until it is.
+
+The key is turned into a key the browser holds and nothing reads back
+(`importKey`, not extractable) when the page joins; the runtime keeps no
+copy of its bytes, and neither the key nor a proof is ever sent to the back
+end. A key must be the same `bytes` on every member's page. A call with
+`verify` and one without, in the same room, refuse each other.
+
+**What it protects against.** A back end (or anything on the signalling
+path: a proxy, someone who has the server) that replaces fingerprints to
+stand in the middle of a call: both sides refuse, and nothing of either
+was sent to it but a proof, which says nothing of the key. A peer in the
+room who does not have the key, and someone who joins with an old one.
+
+**What it does not.**
+- **Someone who has the key.** Anyone holding it can prove themselves.
+  Who gets the key, how it is changed when someone leaves a
+  conversation, and how a page comes by it is the program's to decide;
+  `verify` only checks that both ends hold the same one.
+- **A back end that stops the call.** It can refuse anyone, drop the
+  proofs (both sides refuse after ten seconds), or pass nothing on at all:
+  `verify` makes a call private, not available.
+- **Who is in the room.** `call.peers` and each peer's `user` and `name`
+  still come from the back end. The proof says the other end holds the
+  key, not which of the key's holders it is: when it matters which person
+  it is, show `fingerprints` to be compared, or sign with a key of that
+  person's.
+- **Each person's network address**: see [relay](#only-through-a-relay-relay).
+- **The device itself.** A page with a malicious extension, or a back end
+  that serves a page of its own making, is on the inside: the page's code
+  must come from somewhere the program trusts ([delivery](delivery.md)).
+
+## Ringing
+
+```mote
+// docs: whole
+server call(room: string): bool = auth.me()? != none
+
+state call: call? = none
+state who = ""
+
+action start
+  call = rtc.join("team", {audio: true})?
+
+// The one calling, in the call: offers it to an account.
+action ringThem
+  call?.ring([who])
+
+// Answering is joining the room, with whatever the page brings.
+action answer(room: string)
+  call = rtc.join(room, {audio: true})?
+
+action no(id: string)
+  rtc.decline(id)
+
+column gap=8 padding=16
+  if call
+    input value=who placeholder="An account's id"
+    button "Ring" press=ringThem
+    for r in call.rings key=r.user
+      text `${r.user}: ${r.state}`
+  else
+    button "Start a call" press=start
+  // On any page of the app: the calls offered to this person now.
+  for r in rtc.rings() key=r.id
+    row gap=8
+      text `${r.name} is calling`
+      button "Answer" press=answer(r.room)
+      button "Decline" press=no(r.id)
+```
+
+- **`call.ring(accounts)`** (a member's, while in the call) offers the call
+  to those accounts (`auth.me()`'s ids; 50 at most). It does not wait.
+  Each is rung on **every open line of theirs** (each page of the app
+  they have open, signed in) that is not in the room already and that the
+  guard, asked as them, admits; a line the guard does not admit is told
+  nothing.
+- **`rtc.rings()`** is the list of calls offered to this page's person
+  now, reactive: `{id, room, from, name, at}` (`from`: the account that
+  rang, `name` the name it joined with, `at` when, in ms). An entry leaves
+  the list when the ring is over, whichever page answered it.
+- **`rtc.decline(id)`** turns one down, for all of that person's pages.
+- **`call.rings`**, on the page that rang: one `{user, state, at}` per
+  account rung, `at` when it came to that state. The states:
+
+| `state` | |
+|---|---|
+| `"ringing"` | Offered, on at least one open line or device, and nothing said yet. |
+| `"answered"` | They joined the room (from any of their pages, rung or not). |
+| `"declined"` | `rtc.decline` on one of the pages it rang. |
+| `"missed"` | Nobody answered in 30 s (`MOTE_RING_TIME`, in seconds), or whoever rang left the room (or their line dropped) first. |
+| `"offline"` | They had no open line that could be rung, and no device to push it to. |
+
+  The states other than `"ringing"` are final: ringing again is a
+  new ring, which replaces that account's entry.
+
+**On their devices too.** A ring reaches every open line, and, where the
+program notifies through the back end (`notify.enable()` on the page:
+[back-end.md](back-end.md#notifications)) and its pages show rings
+(`rtc.rings()`), every device of theirs as well, whether the app is open
+there or not. The service worker shows it as "Ada is calling", with
+**Answer** and **Decline**, until it is dealt with; the program writes
+nothing for that.
+
+```mote
+// docs: whole
+server call(room: string): bool = auth.me()? != none
+
+state call: call? = none
+state who = ""
+
+action allow
+  notify.enable()?
+
+action start
+  call = rtc.join("team", {audio: true})?
+
+// Answer, on a device, opens the app at this address (or brings its window forward).
+action ringThem
+  call?.ring([who], {url: "/#/call/team"})
+
+// …and this window is told: it joins.
+on rtc.answer(r: {id: string, room: string, from: string, name: string})
+  call = rtc.join(r.room, {audio: true})?
+
+column gap=8 padding=16
+  button "Ring me on my devices" press=allow
+  if call
+    input value=who placeholder="An account's id"
+    button "Ring" press=ringThem
+  else
+    button "Start a call" press=start
+  for r in rtc.rings() key=r.id
+    text `${r.name} is calling`
+```
+
+- **Answer** (or a press on the notification itself: a browser that draws no
+  buttons has only that) brings a window of the app forward, or opens the
+  app at the ring's `url`, and runs `on rtc.answer` there with `{id, room,
+  from, name}`. Joining is the program's: it says what the call brings.
+  Joining is what makes the ring `"answered"`. A program with no `on
+  rtc.answer` is opened at `url`, and what is there is its own.
+- **`url`** (`call.ring(accounts, {url})`) is an address of the app's own: a
+  path (`/call/x`, `./call/x`) or `#…`. Without one, or with one elsewhere,
+  it is the app's start.
+- **Decline** is `rtc.decline`, made by the service worker as whoever is
+  signed in on that browser: `"declined"`, on every page and device of theirs.
+- **When the ring is over** (answered, on any line or device; declined;
+  missed; whoever rang left), each device it was pushed to is told, and its
+  notification is closed. A browser wants something shown for every push:
+  unless a window of the app is in view there, a quiet note says how it
+  ended ("Missed call", "Call answered", "Call declined", with the caller's
+  name), under a tag of its own.
+- **The states stay as above.** `"offline"` is now: no open line and no
+  device. `"ringing"` with only devices means it was pushed; whether any
+  device showed it, nobody can say.
+- **Who is pushed to** is who would be rung on a line: an account the guard,
+  asked as them, admits. Nobody else learns a ring was made.
+- **What the push carries**: the ring's id, the room's name, the account id of
+  whoever rang and the name they joined with, when, and `url`; once over, the
+  id, how it ended and the name. Like every push it is sealed to the device's
+  own key (RFC 8291) on its way: the push service reads none of it. It is not
+  kept in the inbox. A room's name and a person's name do reach the device
+  and are shown on its screen, locked or not: a program whose room names say
+  something should name rooms by an id of its own (and look the rest up once
+  the app is open), and give `rtc.join` the `name` it is happy to have shown.
+- Rings on devices need a built app (`mote build`, not `--single`) and a
+  browser that takes pushes ([back-end.md](back-end.md#notifications)).
+  `tests/all.sh real_rtc_ring_push` checks both halves: the back end with a
+  push service of the test's own that opens what it is sent, and the service
+  worker and the page in Chrome. A press made by a person, with no window of
+  the app open, cannot be made from a test.
+
+**What a ring tells.** Whoever rings learns, for each account, whether
+some line of theirs was open and admitted (`"ringing"` or `"offline"`):
+presence, to anyone who may be in a room with them. A program that
+should not show that rings only people the caller may know it of.
 
 ## Devices
 
@@ -287,7 +527,8 @@ passes it on (an SFU), which Mote does not have.
   on https (or on `localhost`). Behind a proxy, `/live` must be passed on as
   a WebSocket, as for [live values](back-end.md#live-values).
 - **One process.** Who is in which room is in the back end's memory, like
-  the open lines themselves. Run one back end for the app.
+  the open lines themselves. Run one back end for the app; [more than one
+  process](#more-than-one-process) says what the alternative would take.
 - **With nothing set, there are no ICE servers.** Browsers on one network
   (or one machine) find each other; across the internet most will not.
 - **STUN** lets a browser learn its public address, which is enough for
@@ -305,13 +546,79 @@ passes it on (an SFU), which Mote does not have.
 | `MOTE_TURN_USER`, `MOTE_TURN_PASSWORD` | Instead of a secret: one name and password for everybody. Every member can read them, so prefer the secret. |
 | `MOTE_CALL_MAX` | The most members a room takes (8). |
 | `MOTE_CALL_RECHECK` | How often the guard is asked again about everyone in a call, in seconds (30). |
+| `MOTE_RING_TIME` | How long a ring rings before it is missed, in seconds (30). |
 
   The servers are given only to someone the guard has let into a room.
 
 - **What others can learn.** The members of a room connect to each other
   directly, so each can see the others' network addresses, as in any
-  peer-to-peer call. (Through TURN only the relay's is seen; Mote has no
-  setting yet to force everything through it.)
+  peer-to-peer call, unless they join with [`relay: true`](#only-through-a-relay-relay).
+
+## Only through a relay: relay
+
+```mote
+call = rtc.join(room, {audio: true, relay: true})?
+```
+
+With `relay: true` the page's connections use only the TURN server the
+back end names (`iceTransportPolicy: "relay"`): the browser gathers no
+other candidate, so it never tells a peer its own address, on its network
+or as the internet sees it, and the sound and pictures go through the
+relay. A peer learns the relay's address and nothing else.
+
+- It is each page's own choice, for itself: a page that does not ask for it
+  still sends its addresses to the others. For a program where it is never
+  to be otherwise, every page joins with `relay: true`.
+- Mote does not run a TURN server: it gives the browsers the one the
+  settings name (`MOTE_TURN`, below), with a password of their own. Run
+  one (coturn) beside the app. With `relay: true` and no `MOTE_TURN`, the
+  join fails (`rtc: relay was asked for, and the back end gives no TURN
+  server (MOTE_TURN)`) rather than joining a call that could reach nobody.
+- Everything of the call then crosses the TURN server, twice (in and out):
+  it carries the call's whole traffic and its latency.
+- `call.stats()` says `relay: true` for each peer whose connection goes
+  through one.
+- With `verify` as well, the TURN server sees only encrypted packets, and
+  cannot stand in the middle either.
+
+## More than one process
+
+Who is in which room is in one back end's memory, as are the open lines
+the notes between members ride. Two processes behind one address would
+each know half of every room. Mote does not do this yet; keeping rooms in
+Postgres would take:
+
+- **The rooms in a table.** One row per member: room, peer id, the
+  account, name, what is on (`m`), which process holds their line, and
+  when it was last seen. Joining is an insert (refused when the room is at
+  `MOTE_CALL_MAX`, counted in the same transaction), leaving a delete.
+- **Notes between processes.** An offer for a member whose line is held by
+  another process has to reach that process at once. Back ends already
+  have a bus for what one tells the others (`publish` and `subscribe` in
+  `runtime/server/shared.mote`, which carries `emit`, `emitTo` and model
+  changes between back ends at one SQLite database, by looking for each
+  other's records a few times a second); a call's notes would be one more
+  kind on it, carried, with Postgres, by an adapter on
+  Postgres's `LISTEN`/`NOTIFY` (a channel per process, the note as the
+  payload; a payload is at most 8000 bytes and an offer with several
+  tracks can be more, so a larger note goes in a row and the notification
+  names it), not on polling, which would add its interval
+  to every step of a connection being set up. `LISTEN` needs a connection
+  of its own that stays open, made directly to Postgres: a pooler in
+  transaction mode (PgBouncer's usual setting) does not pass
+  notifications on.
+- **Presence that runs out.** A process that dies does not delete its
+  members. Each process touches its members' rows (every ten seconds,
+  say), and rows not touched for a while are taken as gone, which tells the
+  room's others (`gone`), as a line that closes does today. The guard's
+  half-minute look again runs on the process that holds the line.
+- **The TURN passwords** need nothing: any process signs them with the same
+  secret.
+
+What does not change: the pictures and the sound never pass through the
+back end, so a process restarting costs only a moment's signalling (a
+call already connected goes on, as it does today when the one back end
+restarts).
 
 ## Pitfalls
 
@@ -352,6 +659,8 @@ For someone debugging. All of it is JSON on `/live`, with `t: "rtc"`:
 | `{o: "st", r, m}` | What is on now: `{a, v, s, c, x, n}` (microphone, camera, screen, the ids of their two streams, a count). |
 | `{o: "ice", r}` | The ICE servers again. |
 | `{o: "leave", r}` | |
+| `{o: "ring", r, to}` | Rings accounts `to` into room `r` (a member's to say). |
+| `{o: "decline", r, id}` | Turns down ring `id` (from a line it rang). |
 
 | From the back end | |
 |---|---|
@@ -361,9 +670,13 @@ For someone debugging. All of it is JSON on `/live`, with `t: "rtc"`:
 | `{o: "gone", r, id, hard}` | Someone left (`hard: 1`) or their line dropped. |
 | `{o: "sig", r, from, d}`, `{o: "st", r, id, m}`, `{o: "ice", r, ice, ttl}` | As above, passed on. |
 | `{o: "out", r}` | No longer admitted. |
+| `{o: "ring", r, id, u, n, at}` | This line's person is offered room `r`'s call by account `u`, named `n`. |
+| `{o: "unring", r, id, s}` | That ring is over for them (`s`: answered, declined, missed). |
+| `{o: "rung", r, id, u, s, at}` | To whoever rang: the ring to account `u` is now in state `s`. |
 
 Between two browsers, on a data channel named `mote`: `{d: data}` (a
-message), `{m: …}` (what is on), `{bye: 1}`.
+message), `{m: …}` (what is on), `{bye: 1}`, and in a call with `verify`,
+first, `{v: proof}` ([the proof](#proving-the-peers-verify), 64 hex digits).
 
 ## Where a new call goes
 
@@ -376,10 +689,11 @@ peer's field: `peer()` in `types.rs` and `peer.pub` in the runtime.
 
 | What | Where |
 |---|---|
-| The page's side: joining, each pair's connection, tracks, levels, `video of=` | `runtime/page/rtc.mote`, part `RTC` |
+| The page's side: joining, each pair's connection, tracks, levels, `video of=`, the proof (`prints`, `prove`, `check`) | `runtime/page/rtc.mote`, part `RTC` |
 | The back end's side: rooms, the guard, passing notes on, ICE servers and TURN passwords | `runtime/server/rtc.mote`, part `RTS` |
 | Where the open line hands a call's messages over | `runtime/page/rpc.mote` (`liveOther`), `runtime/server/live.mote` (`RTSM`, `RTSX`) |
-| `server call`, `on rtc.message` | `compiler/src/parse.rs`; checked in `types.rs` (`H116`); wired in `build.rs` (`RTSG`) and `emit.rs` (`RTCH`) |
+| `server call`, `on rtc.message`, `on rtc.answer` | `compiler/src/parse.rs`; checked in `types.rs` (`H116`); wired in `build.rs` (`RTSG`) and `emit.rs` (`RTCH`, `RTCA`) |
+| Rings on devices | `runtime/server/rtc.mote` (part `RTSP`, with `notifyRing` in `push.mote`); the service worker's `RING` in `compiler/src/pwa.rs`; `rtc.decline` put in the table of calls by `build.rs` |
 | The types `call` and `peer`, `rtc.join`, a call's methods | `compiler/src/types.rs`: `call`, `peer`, `call_options`, `call_says` |
 | `video of=` | `compiler/src/view.rs` (`RTCV`) |
-| Recorded behaviour | `tests/rtc` with `tests/rtc.real.mjs` (`tests/all.sh real_rtc`), `compiler/src/tests_rtc.rs` |
+| Recorded behaviour | `tests/rtc` with `tests/rtc.real.mjs` (`tests/all.sh real_rtc`); `tests/rtc_verify` with `tests/rtc_verify.real.mjs` (`real_rtc_verify`: a signalling relay that puts a third page in the middle, and a TURN server of the test's own); `compiler/src/tests_rtc.rs` |

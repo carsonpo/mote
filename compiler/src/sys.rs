@@ -1452,7 +1452,7 @@ impl Parser {
 
 /// The names an `if` may test that are settled when a program is built, and the letter each is
 /// marked with in a part's JavaScript.
-const SWITCHES: &[(&str, char)] = &[("STRICT", 'S'), ("ASK", 'A')];
+const SWITCHES: &[(&str, char)] = &[("STRICT", 'S'), ("ASK", 'A'), ("SWORKER", 'W')];
 const SWITCH_OPEN: char = '\u{1}';
 const SWITCH_ELSE: char = '\u{2}';
 const SWITCH_SHUT: char = '\u{3}';

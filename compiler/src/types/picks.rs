@@ -19,7 +19,7 @@ pub(super) fn picked() -> Type {
 
 pub(super) const PICKED_HAS: &str = "a picked file has name, path, size, type and modified; its bytes are `fs.bytes(f)?`, its text `fs.text(f)?`, and `img.decode(f)`, `img.info(f)` and `files.upload(f)` take it as it is";
 
-fn is_picked(t: &Type) -> bool {
+pub(super) fn is_picked(t: &Type) -> bool {
     matches!(t, Y::Rec(fs) if fs.iter().any(|(k, _)| k == "$picked"))
 }
 

@@ -66,6 +66,8 @@ impl Pass<'_> {
         let Expr::Call(callee, args) = e else { return None };
         match &**callee {
             Expr::Member(r, m, _) => match &**r {
+                // (Not what reads a large file: it is handed a file or a reader, and runs in place.)
+                Expr::Id(ns, _) if ns == "zip" && matches!(m.as_str(), "entries" | "open" | "gunzipStream") => None,
                 Expr::Id(ns, _) if battery(ns) => Some((args.as_slice(), true, format!("{ns}.{m}"))),
                 _ => None,
             },
@@ -82,7 +84,8 @@ impl Pass<'_> {
                 Expr::Id(n, _) => n == "bytes" || self.off.contains(n),
                 Expr::Member(r, m, _) => match &**r {
                     Expr::Id(ns, _) => match ns.as_str() {
-                        "img" | "zip" | "bytes" => true,
+                        "zip" => !matches!(m.as_str(), "entries" | "open" | "gunzipStream"),
+                        "img" | "bytes" => true,
                         "xlsx" => m == "write",
                         "vid" => m != "open",
                         "paint" => m == "image" || m == "flat",

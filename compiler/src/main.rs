@@ -28,6 +28,11 @@ mod flate;
 #[allow(dead_code)]
 mod grammar;
 mod guard;
+// The html battery's reading, cleaning and text, tested here (`tests_html.rs`); the battery itself is its wasm.
+#[cfg(test)]
+#[path = "../../batteries/html/core.rs"]
+#[allow(dead_code)]
+mod html;
 mod icons;
 #[cfg(test)]
 #[path = "../../batteries/img/core.rs"]
@@ -38,6 +43,7 @@ mod index;
 mod js;
 mod lazy;
 mod lex;
+mod listen;
 mod lsp;
 mod model;
 mod moves;
@@ -59,6 +65,7 @@ mod perf;
 mod plot;
 mod policy;
 mod pwa;
+mod sw;
 // The `re` engine: the compiler reads written-out patterns with it.
 #[path = "../../batteries/re/core.rs"]
 #[allow(dead_code)]
@@ -107,11 +114,15 @@ mod tests_engine_more;
 #[cfg(test)]
 mod tests_extensions_asked;
 #[cfg(test)]
+mod tests_files;
+#[cfg(test)]
 mod tests_fulltext;
 #[cfg(test)]
 mod tests_grammar;
 #[cfg(test)]
 mod tests_guarding;
+#[cfg(test)]
+mod tests_html;
 #[cfg(test)]
 mod tests_img;
 #[cfg(test)]
@@ -147,9 +158,13 @@ mod tests_re;
 #[cfg(test)]
 mod tests_review;
 #[cfg(test)]
+mod tests_richtext;
+#[cfg(test)]
 mod tests_rtc;
 #[cfg(test)]
 mod tests_schema;
+#[cfg(test)]
+mod tests_search;
 #[cfg(test)]
 mod tests_seen_failures;
 #[cfg(test)]
@@ -164,6 +179,8 @@ mod tests_sockets;
 mod tests_staying_up;
 #[cfg(test)]
 mod tests_stream;
+#[cfg(test)]
+mod tests_sw;
 #[cfg(test)]
 mod tests_touch;
 #[cfg(test)]

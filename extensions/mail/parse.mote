@@ -1,0 +1,947 @@
+// Reading a message (RFC 5322 and MIME: RFC 2045 to 2047, 2231): its header, its parts at any
+// depth, the bodies decoded from base64 and quoted-printable and from their character sets.
+// Plain Mote over a `reader`, so it runs alike in a page, in an `off fn` and on the back end:
+//
+//   use "pkg:mail/parse.mote"
+//
+//   let r = fs.open(path)?                     // or a picked file, a zip entry, bytes
+//   let m = mailParse(r)?                      // one pass: the header and every part's place
+//   log(m.subject, m.from[0]?.address, m.text)
+//   for p in m.parts
+//     if p.disposition == "attachment"
+//       mailSave(r, p, `files/${p.name}`)?    // decoded a piece at a time into a file
+//
+// The pass holds one line at a time, and the decoded text of the text parts up to `textMax`
+// each: a part of 50 MB is a place in the source (`start`, `end`) until it is asked for, then
+// a piece at a time (`mailPiece`). Mail as senders write it is taken: bare LF line ends, a
+// header line with no colon, a boundary never closed, encoded words where they should not
+// be, a character set nobody knows (read as UTF-8, else windows-1252): what was put right is
+// in `problems`.
+
+// A header's field: its name as written, its value unfolded (the line breaks of folding taken
+// out), as text: UTF-8 where the bytes are, else windows-1252. Encoded words are left in:
+// `mailWords(value)` reads them.
+shape MailField
+  name: string
+  value: string
+
+// A parameter of a Content-Type or a Content-Disposition, with RFC 2231's continuations
+// joined and its character set read.
+shape MailParam
+  name: string
+  value: string
+
+// An address of a list: the display name (encoded words read), the address, and the group it
+// was written in ("" when none).
+shape MailAddr
+  name: string
+  address: string
+  group: string
+
+// A part of a message: the message itself (path ""), each part of a multipart ("1", "1.2"),
+// and a message inside a message (message/rfc822: its one child, ".1").
+shape MailPart
+  path: string
+  depth: number
+  // Lower case, "text/plain" when the part says none (inside multipart/digest: message/rfc822).
+  type: string
+  params: MailParam[]
+  charset: string
+  // "inline", "attachment", or "" when not said.
+  disposition: string
+  // The file's name: the disposition's `filename`, else the type's `name`; "" when neither.
+  name: string
+  // The Content-ID, without its angle brackets.
+  id: string
+  // "7bit" "8bit" "binary" "base64" "quoted-printable", lower case ("7bit" when not said).
+  encoding: string
+  headers: MailField[]
+  // Holds parts: a multipart, or a message/rfc822 read inside.
+  container: bool
+  // Where the body is in the source: its first byte, and the one after its last (a boundary's
+  // line break is the boundary's). For a container, all its parts.
+  start: number
+  end: number
+  lines: number
+  // A text part's text, decoded, when it is not an attachment and its source is at most
+  // `textMax` bytes; else "" and `cut` (read it with mailText).
+  text: string
+  cut: bool
+
+shape MailParsed
+  headers: MailField[]
+  from: MailAddr[]
+  sender: MailAddr[]
+  replyTo: MailAddr[]
+  to: MailAddr[]
+  cc: MailAddr[]
+  bcc: MailAddr[]
+  subject: string
+  // In milliseconds (UTC); 0 when there is none, or it cannot be read.
+  date: number
+  // Without angle brackets.
+  messageId: string
+  inReplyTo: string[]
+  references: string[]
+  // Every part, the message first, in the order they stand (a container before its parts).
+  parts: MailPart[]
+  // The first text/plain and the first text/html that are not attachments, decoded.
+  text: string
+  html: string
+  // The source's bytes from where it was read; where the message's body begins.
+  size: number
+  bodyStart: number
+  problems: string[]
+
+// How a message is read: to `end` (an offset; -1: to the reader's end), an mbox's quoting
+// ("mboxrd": every ">From " line loses one ">"; "mboxo": only ">From " itself; "": none), and
+// the text kept of each text part (1 MB unsaid).
+shape MailParseOptions
+  end: number?
+  quoting: string?
+  textMax: number?
+
+// Bytes as a header's text: UTF-8 where they are (RFC 6532), and each byte that is not part
+// of UTF-8 as windows-1252 has it (a header in Latin-1, or one that mixes the two).
+fn mailLatin(b: bytes): string
+  let t = b.text()
+  if !t.includes(String.fromCharCode(65533)) || bytes.find(b, bytes.of([239, 191, 189])) >= 0
+    return t
+  let out: string[] = []
+  let i = 0
+  let run = i
+  while i < b.length
+    let c = b[i]
+    let n = c < 128 ? 1 : (c >= 194 && c <= 223 ? 2 : (c >= 224 && c <= 239 ? 3 : (c >= 240 && c <= 244 ? 4 : 0)))
+    let ok = n > 0 && i + n <= b.length
+    let k = 1
+    while ok && k < n
+      if b[i + k] < 128 || b[i + k] > 191 ok = false
+      k += 1
+    if ok
+      i += n
+      continue
+    if i > run out.push(b.slice(run, i).text())
+    out.push(b.slice(i, i + 1).text("windows-1252") else "?")
+    i += 1
+    run = i
+  if b.length > run out.push(b.slice(run).text())
+  return out.join("")
+
+// Bytes in a character set: as the label says, else UTF-8 when they are, else windows-1252.
+fn mailDecode(b: bytes, charset: string): string
+  let cs = charset.trim().toLowerCase()
+  if cs == "" || cs == "us-ascii" || cs == "utf-8" || cs == "utf8"
+    return mailLatin(b)
+  return b.text(cs) else mailLatin(b)
+
+// ---- Content-Transfer-Encoding
+
+// Base64, a run of its letters (anything else let be): the bytes of every whole four, and
+// the letters left over (fewer than four) to put before the next run.
+shape MailB64
+  data: bytes
+  rest: string
+
+fn mailB64Value(c: number): number
+  if c >= 65 && c <= 90 return c - 65
+  if c >= 97 && c <= 122 return c - 71
+  if c >= 48 && c <= 57 return c + 4
+  if c == 43 || c == 45 return 62
+  if c == 47 || c == 95 return 63
+  return -1
+
+fn mailB64(b: bytes, rest: string, final: bool): MailB64
+  let out = bytes.new(Math.floor((b.length + rest.length) * 3 / 4) + 3)
+  let n = 0
+  let acc = 0
+  let bits = 0
+  let held = 0
+  let src = rest.length > 0 ? bytes.join([bytes(rest), b]) : b
+  let ended = false
+  for c in src
+    if c == 61
+      ended = true
+      continue
+    let v = mailB64Value(c)
+    if v < 0 continue
+    if ended
+      // (Letters after padding: a new run, as some senders join encoded pieces.)
+      acc = 0
+      bits = 0
+      held = 0
+      ended = false
+    acc = ((acc << 6) | v) & 16777215
+    bits += 6
+    held += 1
+    if bits >= 8
+      bits -= 8
+      out[n] = (acc >> bits) & 255
+      n += 1
+    if held == 4
+      held = 0
+      bits = 0
+      acc = 0
+  // (A four begun and not ended: its letters are carried, and its bytes taken back.)
+  if held > 0 && !ended && !final
+    let letters: string[] = []
+    let k = src.length - 1
+    while letters.length < held && k >= 0
+      if mailB64Value(src[k]) >= 0 letters.unshift(String.fromCharCode(src[k]))
+      k -= 1
+    n -= held == 1 ? 0 : held - 1
+    return {data: out.slice(0, n), rest: letters.join("")}
+  return {data: out.slice(0, n), rest: ""}
+
+fn mailHex(c: number): number
+  if c >= 48 && c <= 57 return c - 48
+  if c >= 65 && c <= 70 return c - 55
+  if c >= 97 && c <= 102 return c - 87
+  return -1
+
+// Quoted-printable, one line (without its line end): its bytes, and whether it ended in a
+// soft break ("=" last), which joins it to the next. Trailing spaces are not the text's.
+shape MailQp
+  data: bytes
+  soft: bool
+
+fn mailQpLine(b: bytes, q: bool): MailQp
+  let last = b.length
+  while last > 0 && (b[last - 1] == 32 || b[last - 1] == 9)
+    last -= 1
+  let out = bytes.new(last)
+  let n = 0
+  let i = 0
+  let soft = false
+  while i < last
+    let c = b[i]
+    if c == 61
+      if i + 1 == last
+        soft = true
+        i += 1
+        continue
+      let hi = i + 2 < last + 1 ? mailHex(b[i + 1]) : -1
+      let lo = i + 2 < last ? mailHex(b[i + 2]) : -1
+      if hi >= 0 && lo >= 0
+        out[n] = hi * 16 + lo
+        n += 1
+        i += 3
+        continue
+    // (RFC 2047's Q: an underscore is a space.)
+    out[n] = q && c == 95 ? 32 : c
+    n += 1
+    i += 1
+  return {data: out.slice(0, n), soft}
+
+// A whole body of quoted-printable (or a Q-encoded word: `q` true).
+fn mailQp(b: bytes, q: bool): bytes
+  if q return mailQpLine(b, true).data
+  let pieces: bytes[] = []
+  let at = 0
+  while at <= b.length
+    let nl = bytes.find(b, "\n", at)
+    let stop = nl < 0 ? b.length : nl
+    let line = b.slice(at, stop > at && b[stop - 1] == 13 ? stop - 1 : stop)
+    let got = mailQpLine(line, false)
+    pieces.push(got.data)
+    if nl < 0 break
+    if !got.soft pieces.push(bytes.of([13, 10]))
+    at = nl + 1
+  return bytes.join(pieces)
+
+// ---- Header values
+
+// RFC 2047's encoded words read, in text and in phrases: `=?charset?B?…?=` and `?Q?`. Words
+// next to each other, with only space between, are one (a character cut across two is
+// whole again). An encoded word that is not one is left as written.
+fn mailWords(value: string): string
+  if !value.includes("=?") return value
+  let out = ""
+  let i = 0
+  // The bytes of encoded words in a row, and their character set, not read yet.
+  let held: bytes[] = []
+  let heldCs = ""
+  let gap = ""
+  while i < value.length
+    let open = value.indexOf("=?", i)
+    if open < 0
+      break
+    let q1 = value.indexOf("?", open + 2)
+    let q2 = q1 < 0 ? -1 : value.indexOf("?", q1 + 1)
+    let close = q2 < 0 ? -1 : value.indexOf("?=", q2 + 1)
+    if q1 < 0 || q2 != q1 + 2 || close < 0
+      out += mailWordsFlush(held, heldCs) + gap + value.slice(i, open + 2)
+      held = []
+      gap = ""
+      i = open + 2
+      continue
+    let between = value.slice(i, open)
+    let cs = value.slice(open + 2, q1).split("*")[0].toLowerCase()
+    let how = value.slice(q1 + 1, q2).toUpperCase()
+    let data = value.slice(q2 + 1, close)
+    if (how != "B" && how != "Q") || data.includes(" ")
+      out += mailWordsFlush(held, heldCs) + gap + value.slice(i, open + 2)
+      held = []
+      gap = ""
+      i = open + 2
+      continue
+    let b = how == "B" ? mailB64(bytes(data), "", true).data : mailQp(bytes(data), true)
+    if held.length > 0 && between.trim() == "" && cs == heldCs
+      held.push(b)
+    else
+      out += mailWordsFlush(held, heldCs)
+      // (Space between two encoded words is not the text's.)
+      out += held.length > 0 && between.trim() == "" ? "" : between
+      held = [b]
+      heldCs = cs
+    gap = ""
+    i = close + 2
+  return out + mailWordsFlush(held, heldCs) + value.slice(i)
+
+fn mailWordsFlush(held: bytes[], cs: string): string = held.length == 0 ? "" : mailDecode(bytes.join(held), cs)
+
+// A value of the form `type/subtype; name=value; …`: its first word (lower case) and its
+// parameters, RFC 2231's joined: `name*0`, `name*1` in order, `name*=utf-8''%E2%82%AC` read.
+shape MailValue
+  value: string
+  params: MailParam[]
+
+shape MailRaw
+  name: string
+  index: number
+  star: bool
+  value: string
+
+fn mailParams(text: string): MailValue
+  let i = 0
+  let n = text.length
+  let semi = mailUnquotedIndex(text, ";", 0)
+  let first = (semi < 0 ? text : text.slice(0, semi)).trim().toLowerCase()
+  let raws: MailRaw[] = []
+  i = semi < 0 ? n : semi + 1
+  while i < n
+    while i < n && (text[i] == " " || text[i] == "\t" || text[i] == ";")
+      i += 1
+    if i >= n break
+    let eq = text.indexOf("=", i)
+    let nextSemi = mailUnquotedIndex(text, ";", i)
+    if eq < 0 || (nextSemi >= 0 && nextSemi < eq)
+      i = nextSemi < 0 ? n : nextSemi + 1
+      continue
+    let key = text.slice(i, eq).trim().toLowerCase()
+    i = eq + 1
+    while i < n && (text[i] == " " || text[i] == "\t")
+      i += 1
+    let value = ""
+    if i < n && text[i] == "\""
+      i += 1
+      while i < n && text[i] != "\""
+        if text[i] == "\\" && i + 1 < n
+          i += 1
+        value += text[i]
+        i += 1
+      i += 1
+      let after = mailUnquotedIndex(text, ";", i)
+      i = after < 0 ? n : after + 1
+    else
+      let stop = mailUnquotedIndex(text, ";", i)
+      value = (stop < 0 ? text.slice(i) : text.slice(i, stop)).trim()
+      i = stop < 0 ? n : stop + 1
+    let star = key.endsWith("*")
+    let bare = star ? key.slice(0, key.length - 1) : key
+    let cut = bare.lastIndexOf("*")
+    let index = cut > 0 && mailDigits(bare.slice(cut + 1)) ? Number(bare.slice(cut + 1)) : -1
+    raws.push({name: index >= 0 ? bare.slice(0, cut) : bare, index, star, value})
+  let params: MailParam[] = []
+  for r in raws
+    if params.some(p => p.name == r.name) continue
+    let pieces = raws.filter(x => x.name == r.name)
+    let parts = pieces.filter(x => x.index >= 0).toSorted((a, b) => a.index - b.index)
+    if parts.length == 0 parts = [pieces[0]]
+    // (RFC 2231: the first encoded piece says charset'language'; each encoded piece is %XX.)
+    let cs = ""
+    let held: bytes[] = []
+    for p, k in parts
+      let v = p.value
+      if p.star
+        if k == 0 || cs == ""
+          let a = v.indexOf("'")
+          let b = a < 0 ? -1 : v.indexOf("'", a + 1)
+          if b > a && a >= 0
+            cs = v.slice(0, a).toLowerCase()
+            v = v.slice(b + 1)
+        held.push(mailPercent(v))
+      else
+        held.push(bytes(v))
+    let value = mailDecode(bytes.join(held), cs == "" ? "utf-8" : cs)
+    // (Encoded words in a quoted value: not the standard's, and what many senders write.)
+    params.push({name: r.name, value: mailWords(value)})
+  return {value: first, params}
+
+fn mailUnquotedIndex(text: string, ch: string, from: number): number
+  let i = from
+  let quoted = false
+  while i < text.length
+    let c = text[i]
+    if c == "\\" && quoted
+      i += 2
+      continue
+    if c == "\""
+      quoted = !quoted
+    else if c == ch && !quoted
+      return i
+    i += 1
+  return -1
+
+fn mailPercent(v: string): bytes
+  let src = bytes(v)
+  let out = bytes.new(src.length)
+  let n = 0
+  let i = 0
+  while i < src.length
+    let c = src[i]
+    if c == 37 && i + 2 < src.length && mailHex(src[i + 1]) >= 0 && mailHex(src[i + 2]) >= 0
+      out[n] = mailHex(src[i + 1]) * 16 + mailHex(src[i + 2])
+      i += 3
+    else
+      out[n] = c
+      i += 1
+    n += 1
+  return out.slice(0, n)
+
+fn mailParam(params: MailParam[], name: string): string = params.find(p => p.name == name)?.value ?? ""
+
+// The value of the first field of that name ("" when none).
+fn mailHeader(fields: MailField[], name: string): string
+  let low = name.toLowerCase()
+  return fields.find(f => f.name.toLowerCase() == low)?.value ?? ""
+
+// Every field of that name, in order.
+fn mailHeaderAll(fields: MailField[], name: string): string[]
+  let low = name.toLowerCase()
+  return fields.filter(f => f.name.toLowerCase() == low).map(f => f.value)
+
+// ---- Addresses
+
+// An address list (RFC 5322 3.4): names, quoted or not, encoded words in them, comments,
+// groups (`team: a@x, b@y;`), and what senders write besides: a name with a comma that is not
+// quoted, an address in a comment's place (`ada@x (Ada)`), no angle brackets.
+fn mailAddrs(value: string): MailAddr[]
+  let out: MailAddr[] = []
+  let group = ""
+  let phrase = ""
+  let addr = ""
+  let comment = ""
+  let angled = false
+  let i = 0
+  let n = value.length
+  let items: MailAddr[] = []
+  while i <= n
+    let c = i < n ? value[i] : ","
+    if c == "\""
+      let j = i + 1
+      let q = ""
+      while j < n && value[j] != "\""
+        if value[j] == "\\" && j + 1 < n
+          j += 1
+        q += value[j]
+        j += 1
+      phrase += q
+      i = j + 1
+      continue
+    if c == "("
+      let depth = 1
+      let j = i + 1
+      let q = ""
+      while j < n && depth > 0
+        if value[j] == "\\" && j + 1 < n
+          q += value[j + 1]
+          j += 2
+          continue
+        if value[j] == "(" depth += 1
+        if value[j] == ")" depth -= 1
+        if depth > 0 q += value[j]
+        j += 1
+      comment = comment == "" ? q : `${comment} ${q}`
+      i = j
+      continue
+    if c == "<"
+      let close = value.indexOf(">", i)
+      addr = (close < 0 ? value.slice(i + 1) : value.slice(i + 1, close)).trim()
+      // (A route, `<@a,@b:ada@x>`, is passed over.)
+      let colon = addr.indexOf(":")
+      if addr.startsWith("@") && colon > 0 addr = addr.slice(colon + 1)
+      angled = true
+      i = close < 0 ? n : close + 1
+      continue
+    if c == ":" && !angled && !phrase.includes("@")
+      group = mailWords(phrase.trim())
+      phrase = ""
+      comment = ""
+      i += 1
+      continue
+    if c == "," || c == ";"
+      let words = phrase.trim().replaceAll("\t", " ")
+      if angled
+        items.push({name: mailWords(words), address: addr, group})
+      else if words.includes("@")
+        let at = words.lastIndexOf(" ")
+        items.push({name: mailWords(comment.trim()), address: words.slice(at + 1), group})
+        if at > 0
+          items[items.length - 1].name = mailWords(words.slice(0, at).trim())
+      else if words != ""
+        // (No address: a name cut at a comma not quoted, given to the address that follows.)
+        items.push({name: mailWords(words), address: "", group})
+      phrase = ""
+      addr = ""
+      comment = ""
+      angled = false
+      if c == ";" group = ""
+      i += 1
+      continue
+    phrase += c
+    i += 1
+  let k = 0
+  while k < items.length
+    let it = items[k]
+    if it.address == "" && k + 1 < items.length && items[k + 1].address != ""
+      let next = items[k + 1]
+      items[k + 1] = {name: next.name == "" ? it.name : `${it.name}, ${next.name}`, address: next.address, group: next.group}
+    else if it.address != ""
+      out.push(it)
+    k += 1
+  return out
+
+// ---- Dates
+
+// An RFC 5322 date (and the obsolete forms: two-digit years, zone names, no seconds, no day
+// name, extra spaces) as milliseconds UTC; 0 when it is not one.
+fn mailDateRead(text: string): number
+  let words = text.replaceAll(",", " ").split(" ").map(w => w.trim()).filter(w => w != "")
+  let k = 0
+  if k < words.length && words[k].length >= 3 && words[k].toLowerCase() != words[k].toUpperCase() && !mailDigits(words[k].slice(0, 1)) k += 1
+  if k + 3 >= words.length return 0
+  let months = "janfebmaraprmayjunjulaugsepoctnovdec"
+  let day = Number(words[k])
+  let month = months.indexOf(words[k + 1].slice(0, 3).toLowerCase())
+  // (Month first, as some write it: "Nov 27 2026".)
+  if !(day >= 1) && month < 0
+    month = months.indexOf(words[k].slice(0, 3).toLowerCase())
+    day = Number(words[k + 1])
+  if month < 0 || month % 3 != 0 || !(day >= 1 && day <= 31) return 0
+  let year = Number(words[k + 2])
+  if !(year >= 0) return 0
+  if year < 50 year += 2000
+  else if year < 1000 year += 1900
+  let clock = words[k + 3].split(":")
+  let h = Number(clock[0])
+  let mi = Number(clock[1] ?? "x")
+  let se = Number(clock[2] ?? "0")
+  if !(h >= 0 && h < 24 && mi >= 0 && mi < 60 && se >= 0 && se <= 60) return 0
+  let zone = k + 4 < words.length ? words[k + 4] : "+0000"
+  let off = mailZone(zone)
+  return Date.UTC(year, month / 3, day, h, mi, Math.floor(se)) - off * 60000
+
+fn mailDigits(t: string): bool
+  if t == "" return false
+  let i = 0
+  while i < t.length
+    let c = t.charCodeAt(i)
+    if c < 48 || c > 57 return false
+    i += 1
+  return true
+
+fn mailZone(z: string): number
+  if z.length == 5 && (z[0] == "+" || z[0] == "-") && mailDigits(z.slice(1))
+    let m = Number(z.slice(1, 3)) * 60 + Number(z.slice(3, 5))
+    return z[0] == "-" ? -m : m
+  match z.toUpperCase()
+    "EDT" return -240
+    "EST", "CDT" return -300
+    "CST", "MDT" return -360
+    "MST", "PDT" return -420
+    "PST" return -480
+    else return 0
+
+// A moment as RFC 5322 writes one, in UTC.
+fn mailDateOf(at: number): string
+  let p = time.parts(at, "UTC")
+  let two = (n: number) => `${n}`.padStart(2, "0")
+  let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  return `${days[p.weekday]}, ${p.day} ${months[p.month - 1]} ${p.year} ${two(p.hour)}:${two(p.minute)}:${two(p.second)} +0000`
+
+// The ids of In-Reply-To or References: each `<…>`, without its brackets.
+fn mailIds(value: string): string[]
+  let out: string[] = []
+  let i = 0
+  while true
+    let open = value.indexOf("<", i)
+    if open < 0 break
+    let close = value.indexOf(">", open)
+    if close < 0 break
+    out.push(value.slice(open + 1, close).trim())
+    i = close + 1
+  if out.length == 0 && value.trim() != "" && !value.trim().includes(" ") out.push(value.trim())
+  return out
+
+// ---- The message, in one pass
+
+// A part being read: its place in `parts`, and the boundary of a multipart ("" for a leaf).
+shape MailOpen
+  at: number
+  boundary: string
+  children: number
+  // Its preamble is read, its closing boundary seen (what follows is its epilogue).
+  closed: bool
+
+// A field of a header, from its lines' bytes.
+fn mailField(name: string, value: bytes[]): MailField = {name, value: mailLatin(bytes.join(value)).trim()}
+
+fn mailPartOf(path: string, depth: number, fields: MailField[], start: number, digest: bool): MailPart
+  let ct = mailParams(mailWordsOff(mailHeader(fields, "content-type")))
+  let type = ct.value
+  if type == "" || !type.includes("/")
+    type = digest ? "message/rfc822" : "text/plain"
+  let cd = mailParams(mailHeader(fields, "content-disposition"))
+  let name = mailParam(cd.params, "filename")
+  if name == "" name = mailParam(ct.params, "name")
+  let enc = mailHeader(fields, "content-transfer-encoding").trim().toLowerCase()
+  if enc == "" enc = "7bit"
+  let id = mailHeader(fields, "content-id").trim()
+  if id.startsWith("<") && id.endsWith(">") id = id.slice(1, id.length - 1)
+  let disposition = cd.value == "inline" || cd.value == "attachment" ? cd.value : (cd.value == "" ? "" : "attachment")
+  return {path, depth, type, params: ct.params, charset: mailParam(ct.params, "charset").toLowerCase(), disposition, name, id, encoding: enc, headers: fields, container: false, start, end: start, lines: 0, text: "", cut: false}
+
+fn mailWhere(path: string): string = path == "" ? "the message" : `part ${path}`
+
+// (A Content-Type's own words are not encoded; one that is, is read anyway.)
+fn mailWordsOff(v: string): string = v.includes("=?") ? mailWords(v) : v
+
+// Whether a part's text is kept as it is read: text, not an attachment.
+fn mailKeeps(p: MailPart): bool = p.type.startsWith("text/") && p.disposition != "attachment" && !p.container
+
+// A message, read from where `r` is to `o.end` (unsaid: its end), in one pass: the header,
+// every part's place and header, and the text of each text part up to `o.textMax`. The
+// source is read 64 KB at a time; a line is a place in that piece (`buf[from..to]`, without
+// its line end, `ends` bytes long, the source's `base + from`).
+fn mailParse(r: reader, o: MailParseOptions?): MailParsed
+  let end = o?.end ?? -1
+  let quoting = o?.quoting ?? ""
+  let textMax = o?.textMax ?? 1048576
+  let origin = r.at
+  let buf = bytes.new(0)
+  let pos = 0
+  let base = origin
+  let done = false
+  let lineAt = origin
+  let from = 0
+  let to = 0
+  let ends = 0
+  let parts: MailPart[] = []
+  let problems: string[] = []
+  let open: MailOpen[] = []
+  let fields: MailField[] = []
+  let fieldName = ""
+  let fieldValue: bytes[] = []
+  // Reading a header (of part `parts.length`, at `path`), or a body.
+  let inHead = true
+  let path = ""
+  let depth = 0
+  let digest = false
+  let lastEnd = origin
+  let body: bytes[] = []
+  let bodySize = 0
+  let leaf = -1
+  let leafLines = 0
+  let first = true
+  while true
+    // ---- The next line: `got` false at the end. One of more than a megabyte with no end is
+    // given in pieces (none of them a boundary).
+    let got = false
+    while true
+      let nl = bytes.find(buf, "\n", pos)
+      if nl >= 0 || done || buf.length - pos >= 1048576
+        if pos >= buf.length && nl < 0 break
+        let stop = nl >= 0 ? nl : (done ? buf.length : pos + 1048576)
+        lineAt = base + pos
+        from = pos
+        to = stop
+        ends = nl >= 0 ? 1 : 0
+        if nl >= 0 && stop > pos && buf[stop - 1] == 13
+          to = stop - 1
+          ends = 2
+        pos = nl >= 0 ? nl + 1 : stop
+        // (An mbox's quoting: ">From " was "From ", and in mboxrd ">>From " was ">From ".)
+        if quoting != "" && to - from >= 6 && buf[from] == 62
+          let q = from + 1
+          while quoting == "mboxrd" && q < to && buf[q] == 62
+            q += 1
+          if to - q >= 5 && buf[q] == 70 && buf[q + 1] == 114 && buf[q + 2] == 111 && buf[q + 3] == 109 && buf[q + 4] == 32
+            from += 1
+        got = true
+        break
+      let want = end < 0 ? 65536 : Math.min(65536, end - (base + buf.length))
+      let more = want > 0 ? r.read(want)? : none
+      if more == none || more.length == 0
+        done = true
+      else
+        buf = pos == buf.length ? more : bytes.join([buf.slice(pos), more])
+        base += pos
+        pos = 0
+    let line = got ? to - from : -1
+    // A boundary of a multipart that is open: the innermost that it is, or any around it.
+    let hit = -1
+    let closing = false
+    if got && line >= 2 && buf[from] == 45 && buf[from + 1] == 45 && open.length > 0
+      let text = buf.slice(from, to).text().trimEnd()
+      let k = open.length - 1
+      while k >= 0
+        let b = open[k].boundary
+        if b != "" && text.startsWith(`--${b}`)
+          let tail = text.slice(b.length + 2)
+          if tail == "" || tail == "--"
+            hit = k
+            closing = tail == "--"
+            break
+        k -= 1
+    if !got || hit >= 0
+      // What was being read ends here: a header with no body, or a body.
+      if inHead
+        if fieldName != "" fields.push(mailField(fieldName, fieldValue))
+        fieldName = ""
+        if parts.length == 0 || got || fields.length > 0
+          parts.push(mailPartOf(path, depth, fields, lineAt, digest))
+        inHead = false
+      else if leaf >= 0
+        let p = parts[leaf]
+        parts[leaf] = mailFinished({...p, end: got ? Math.max(p.start, lastEnd) : base + pos, lines: leafLines}, body, textMax)
+      leaf = -1
+      leafLines = 0
+      body = []
+      bodySize = 0
+      if !got
+        for c in open
+          parts[c.at] = {...parts[c.at], end: base + pos}
+          if !c.closed && c.boundary != "" problems.push(`${mailWhere(parts[c.at].path)}: its boundary is never closed`)
+        break
+      // Parts inside the one whose boundary this is end here too.
+      while open.length - 1 > hit
+        let inner = open.pop()
+        if inner != none
+          parts[inner.at] = {...parts[inner.at], end: Math.max(parts[inner.at].start, lastEnd)}
+          if !inner.closed && inner.boundary != "" problems.push(`${mailWhere(parts[inner.at].path)}: its boundary is never closed`)
+      let c = open[hit]
+      if closing
+        open[hit] = {...c, closed: true}
+        inHead = false
+      else if c.closed
+        // (A part after the closing boundary: not the standard's, and passed over.)
+        inHead = false
+      else
+        open[hit] = {...c, children: c.children + 1}
+        let owner = parts[c.at]
+        path = owner.path == "" ? `${c.children + 1}` : `${owner.path}.${c.children + 1}`
+        depth = owner.depth + 1
+        digest = owner.type == "multipart/digest"
+        fields = []
+        fieldName = ""
+        inHead = true
+      lastEnd = base + to
+      continue
+    if inHead
+      // (An mbox's "From " line before the header is not a field.)
+      if first && parts.length == 0 && line >= 5 && buf.slice(from, from + 5).text() == "From "
+        first = false
+        continue
+      first = false
+      if line == 0
+        if fieldName != "" fields.push(mailField(fieldName, fieldValue))
+        fieldName = ""
+        let p = mailPartOf(path, depth, fields, base + to + ends, digest)
+        inHead = false
+        let boundary = mailParam(p.params, "boundary")
+        if p.type.startsWith("multipart/") && boundary == ""
+          problems.push(`${mailWhere(p.path)}: a multipart with no boundary, read as text`)
+          parts.push({...p, type: "text/plain"})
+          leaf = parts.length - 1
+        else if p.type.startsWith("multipart/")
+          parts.push({...p, container: true})
+          open.push({at: parts.length - 1, boundary, children: 0, closed: false})
+        else if p.type == "message/rfc822" && (p.encoding == "7bit" || p.encoding == "8bit" || p.encoding == "binary")
+          // A message inside: its own header follows at once.
+          parts.push({...p, container: true})
+          open.push({at: parts.length - 1, boundary: "", children: 1, closed: false})
+          path = p.path == "" ? "1" : `${p.path}.1`
+          depth = p.depth + 1
+          digest = false
+          fields = []
+          inHead = true
+        else
+          parts.push(p)
+          leaf = parts.length - 1
+        lastEnd = base + to
+        continue
+      if buf[from] == 32 || buf[from] == 9
+        if fieldName != "" fieldValue.push(buf.slice(from, to))
+        continue
+      let colon = bytes.find(buf.slice(from, to), ":")
+      let name = colon > 0 ? buf.slice(from, from + colon).text().trim() : ""
+      if colon <= 0 || name.includes(" ") || name == ""
+        // (A line that is not a field: the header has ended without its blank line.)
+        problems.push(`${mailWhere(path)}: a header line with no field name, taken as the body's first`)
+        if fieldName != "" fields.push(mailField(fieldName, fieldValue))
+        fieldName = ""
+        let p = mailPartOf(path, depth, fields, lineAt, digest)
+        parts.push(p)
+        inHead = false
+        leaf = parts.length - 1
+        leafLines = 1
+        if mailKeeps(p)
+          body.push(buf.slice(from, to))
+          body.push(bytes.of([13, 10]))
+          bodySize += line + 2
+        lastEnd = base + to
+        continue
+      if fieldName != "" fields.push(mailField(fieldName, fieldValue))
+      fieldName = name
+      fieldValue = [buf.slice(from + colon + 1, to)]
+      continue
+    // A body's line.
+    if leaf >= 0
+      leafLines += 1
+      if bodySize <= textMax && mailKeeps(parts[leaf])
+        body.push(buf.slice(from, to))
+        body.push(bytes.of([13, 10]))
+        bodySize += line + 2
+    lastEnd = base + to
+  let root = parts[0]
+  let top = root.headers
+  let texts = parts.filter(p => p.type == "text/plain" && p.disposition != "attachment" && !p.cut)
+  let htmls = parts.filter(p => p.type == "text/html" && p.disposition != "attachment" && !p.cut)
+  return {
+    headers: top,
+    from: mailAddrs(mailHeader(top, "from")),
+    sender: mailAddrs(mailHeader(top, "sender")),
+    replyTo: mailAddrs(mailHeader(top, "reply-to")),
+    to: mailAddrs(mailHeaderAll(top, "to").join(", ")),
+    cc: mailAddrs(mailHeaderAll(top, "cc").join(", ")),
+    bcc: mailAddrs(mailHeaderAll(top, "bcc").join(", ")),
+    subject: mailWords(mailHeader(top, "subject")),
+    date: mailDateRead(mailHeader(top, "date")),
+    messageId: mailIds(mailHeader(top, "message-id"))[0] ?? "",
+    inReplyTo: mailIds(mailHeader(top, "in-reply-to")),
+    references: mailIds(mailHeader(top, "references")),
+    parts,
+    text: texts.length > 0 ? texts[0].text : "",
+    html: htmls.length > 0 ? htmls[0].text : "",
+    size: base + pos - origin,
+    bodyStart: root.start,
+    problems
+  }
+
+// A text part with its text, from the lines kept as it was read.
+fn mailFinished(p: MailPart, body: bytes[], textMax: number): MailPart
+  if !mailKeeps(p) return p
+  if p.end - p.start > textMax return {...p, cut: true}
+  // (The line end after the body's last line is the boundary's.)
+  let raw = bytes.join(body)
+  if raw.length >= 2 raw = raw.slice(0, raw.length - 2)
+  return {...p, text: mailDecode(mailUnencode(raw, p.encoding), p.charset)}
+
+fn mailUnencode(raw: bytes, encoding: string): bytes
+  if encoding == "base64" return mailB64(raw, "", true).data
+  if encoding == "quoted-printable" return mailQp(raw, false)
+  return raw
+
+// ---- A part's body, a piece at a time
+
+// A piece of a part's body, decoded: `data`; where the next piece begins (`at`) and what of
+// base64 is carried to it (`rest`); `done` when this was the last.
+shape MailPiece
+  data: bytes
+  at: number
+  rest: string
+  done: bool
+
+// The next piece of a part's body, decoded from its transfer encoding (not from its character
+// set: bytes), about `size` bytes of the source (64 KB unsaid). `from` is the piece before;
+// none for the first. The reader is the one the message was parsed from (or one of the same
+// source), and is moved: `seek` costs nothing in a file.
+fn mailPiece(r: reader, part: MailPart, from: MailPiece?, quoting: string?, size: number?): MailPiece
+  let at = from?.at ?? part.start
+  let rest = from?.rest ?? ""
+  let most = size ?? 65536
+  if at >= part.end
+    let last = mailB64(bytes.new(0), rest, true)
+    return {data: last.data, at, rest: "", done: true}
+  if r.at != at r.seek(at)?
+  let q = quoting ?? ""
+  // (A body that is not in lines: read as it comes.)
+  if part.encoding == "binary" && q == ""
+    let chunk = r.read(Math.min(most, part.end - at))?
+    let got = chunk ?? bytes.new(0)
+    return {data: got, at: at + got.length, rest: "", done: at + got.length >= part.end || got.length == 0}
+  let pieces: bytes[] = []
+  let read = 0
+  while read < most && r.at < part.end
+    let lineAt = r.at
+    let line = r.readUntil("\n")?
+    if line == none break
+    let stop = Math.min(line.length, part.end - lineAt)
+    let b = stop > 0 && line[stop - 1] == 13 ? line.slice(0, stop - 1) : line.slice(0, stop)
+    // (The lines of an mbox's message are unquoted as they were by the parse.)
+    if q != "" && b.length >= 6 && b[0] == 62
+      let k = 1
+      while q == "mboxrd" && k < b.length && b[k] == 62
+        k += 1
+      if b.length - k >= 5 && b.slice(k, k + 5).text() == "From "
+        b = b.slice(1)
+    let last = lineAt + line.length + 1 >= part.end
+    if part.encoding == "base64"
+      pieces.push(b)
+    else if part.encoding == "quoted-printable"
+      let got = mailQpLine(b, false)
+      pieces.push(got.data)
+      if !got.soft && !last pieces.push(bytes.of([13, 10]))
+    else
+      pieces.push(b)
+      if !last pieces.push(bytes.of([13, 10]))
+    read += line.length + 1
+  let done = r.at >= part.end
+  if part.encoding == "base64"
+    let d = mailB64(bytes.join(pieces), rest, done)
+    return {data: d.data, at: Math.min(r.at, part.end), rest: done ? "" : d.rest, done}
+  return {data: bytes.join(pieces), at: Math.min(r.at, part.end), rest: "", done}
+
+// A part's body whole, decoded from its transfer encoding: for one that is small.
+fn mailBody(r: reader, part: MailPart, quoting: string?): bytes
+  let all: bytes[] = []
+  let p = mailPiece(r, part, none, quoting)?
+  all.push(p.data)
+  while !p.done
+    p = mailPiece(r, part, p, quoting)?
+    all.push(p.data)
+  return bytes.join(all)
+
+// A text part's text, however long: decoded, and read in its character set.
+fn mailText(r: reader, part: MailPart, quoting: string?): string = mailDecode(mailBody(r, part, quoting)?, part.charset)
+
+// A part's body, decoded, written to a file a piece at a time (a page's private file, the
+// back end's data folder): never whole in memory. Gives how many bytes were written.
+fn mailSave(r: reader, part: MailPart, path: string, quoting: string?): number
+  let w = fs.writer(path)?
+  let p = mailPiece(r, part, none, quoting)?
+  w.write(p.data)?
+  while !p.done
+    p = mailPiece(r, part, p, quoting)?
+    w.write(p.data)?
+  w.close()?
+  return w.size
+
+// A message given as bytes or text (one that is small), read whole.
+fn mailParseBytes(b: bytes, o: MailParseOptions?): MailParsed
+  let r = fs.open(b)?
+  let m = mailParse(r, o)?
+  r.close()
+  return m

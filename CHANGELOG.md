@@ -6,6 +6,227 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **A call rung on people's devices** ([calls.md](docs/calls.md#ringing)).
+  Where the program notifies through the back end and its pages show rings,
+  `call.ring` also pushes the ring to every device of each person rung, as
+  each would be rung on a line (the guard, asked as them, admits them). The
+  service worker shows it with Answer and Decline until it is dealt with:
+  Answer brings the app's window forward or opens the app at the ring's
+  `url` (`call.ring(accounts, {url})`), and runs `on rtc.answer(r: {id, room,
+  from, name})` there, which joins; Decline is `rtc.decline`, made by the
+  worker as whoever is signed in on that browser. When the ring is over it
+  is closed on every device, and a quiet note of how it ended is shown where
+  no window of the app is in view. The states of `call.rings` are as they
+  were; `"offline"` is now no line and no device. The push carries the ring's
+  id, the room, who rang and their name, sealed to the device's key like
+  every push; it is not kept in the inbox. `tests/all.sh real_rtc_ring_push`.
+
+- **Models in Postgres.** `MOTE_SQL=postgres://…` keeps a program's models,
+  its `job fn` queue, the answers kept by a call's id, the leases of
+  `server every … once` and `lock`, `server at`'s and `migrate`'s records,
+  `webhook.once`'s ids and the records `live` values follow in Postgres,
+  for several back ends of the program at once; the same build runs on
+  either, and unset nothing changes. Writes take turns across every back
+  end (each turn takes `pg_advisory_xact_lock`), so `unique`, create-once
+  and `atomic` mean what they meant; reads are REPEATABLE READ and wait for
+  no turn; the schema is brought to each build's in one transaction under
+  that lock; `live` values follow other back ends' writes by LISTEN/NOTIFY.
+  Behind a transaction pooler (`pooler=transaction`, port 6543) nothing is
+  left on a connection between transactions, and `MOTE_SQL_DIRECT` names
+  the database for LISTEN (else other back ends' writes are polled). The
+  protocol is the runtime's own (`runtime/server/pg.mote`), with no
+  driver. Accounts and sessions are kept there too (a session made on one
+  back end is good on all, and `auth.signOutAll` ends it on all), and the
+  counts of `limit` and `auth.limit` are one for all the back ends (an
+  upsert a limited call). Not yet: a full-text index (refused at start),
+  the inbox and devices of `notify`. `tests/all.sh real_pg_models`,
+  `real_pg_suite`.
+- **The Postgres extension at a real server.** `tests/all.sh real_pg_real`
+  starts a PostgreSQL 17 of its own (`initdb` and `pg_ctl` from `PG_BIN`;
+  no system service) and runs the extension's checks there: SCRAM-SHA-256,
+  TLS checked and not, values at their edges, NULLs, a megabyte of `bytea`,
+  100,000 rows, forty calls at once, the server restarted under the back
+  end. It printed what the stand-in prints; nothing in the extension needed
+  a change.
+
+- **The mail extension's library** ([docs/mail-library.md](docs/mail-library.md)),
+  in a page, an `off fn` and the back end alike. `pkg:mail/parse.mote`:
+  `mailParse(reader)?` reads a message in one pass (RFC 5322 and MIME:
+  folded headers, RFC 2047's encoded words, RFC 2231's parameters, nested
+  multiparts, a message inside a message, address lists with groups, dates)
+  and gives its header and every part's place; `mailPiece`, `mailSave`,
+  `mailBody`, `mailText` decode a body from base64 or quoted-printable a
+  piece at a time; malformed mail is taken and said in `problems`.
+  `pkg:mail/mbox.mote`: `mailMboxNext(reader)?`, a message at a time with
+  its offsets, mboxrd's and mboxo's quoting taken back. `pkg:mail/address.mote`:
+  addresses checked and compared, Punycode (RFC 3492), the Public Suffix
+  List (shipped, made by `tools/psl-table.mjs` at a pinned commit) and
+  DMARC's organisational domain. Runs `real_mail_lib`: one message, one
+  structure in the three places; an mbox of 5 GB in a worker.
+- **An SMTP server** in the mail extension (`pkg:mail/server.mote`):
+  `smtpServe(c)` in a `server listen` block is ESMTP with STARTTLS, SIZE,
+  PIPELINING, 8BITMIME, SMTPUTF8, CHUNKING (BDAT) and enhanced status codes;
+  the program says who it takes mail for (`smtpRecipient`: accept, refuse,
+  defer) and what becomes of a message (`smtpMessage`, handed a file the
+  body was written to as it came). Runs `real_mail_server`.
+- **Who sent a message** (`pkg:mail/auth.mote`, the back end's): DKIM
+  verified and signed (`rsa-sha256`, `ed25519-sha256`, simple and relaxed,
+  the body hashed as it is read), SPF (every mechanism, macros, the lookup
+  limits), DMARC (alignment, `p`, `sp`, `pct`, the organisational domain),
+  ARC verified and sealed; an `Authentication-Results` field. RFC 8463's
+  signed message passes, both signatures.
+- **Sending to the world** (`pkg:mail/deliver.mote`): `mailDeliver` to each
+  recipient's MX hosts in order (the domain itself with none, a null MX
+  bounced), STARTTLS whenever offered, MTA-STS fetched, kept and kept to
+  (`enforce`, `testing`); `mailQueue` tries again on a schedule through a
+  `job fn` and tells the program when all are settled; bounces (RFC 3464)
+  made and read (`mailDsnMake`, `mailDsnRead`). Runs `real_mail_deliver`.
+  `docs/mail-library.md` ends with what to run to check it against Gmail,
+  Outlook.com and Fastmail.
+- **`b.text(label)?`**: bytes as text in a character set named by a WHATWG
+  label; the single-byte sets by tables of the standard's own
+  (`runtime/shared/charsets.mote`, made by `tools/charset-tables.mjs`), the
+  same everywhere; the multi-byte ones in a page and its workers.
+  `bytes.find`, `bytes.buffer` and base32/base64url now work in an `off fn`
+  too (they were not sent to the workers).
+
+- **`server listen name(c) port=…`**: a block run for each connection the back
+  end accepts below HTTP, handed it as a `socket` (the reads and writes of
+  `tcp.open`'s, `c.remote`, `c.local`), closed when the block ends.
+  `cert=` and `key=` are PEM files read again when they change; `tls` is TLS
+  from the first byte; `c.startTls()` is STARTTLS as the server. `max=` and
+  `maxIp=` cap the connections at once, `limit … by ip` how many an address
+  opens, `refuse=` what one turned away is told, `timeout=` each read's wait.
+  At the back end's stop no new connection is taken, `c.stopping` is true and
+  a read that would wait fails (`stopping`). A program may have only these
+  blocks. A socket's `line`, `readUntil` and `readSome` take a `max`: a part
+  longer fails (`toobig`) and its rest is let go. In the access report,
+  `CONNECTIONS IT ACCEPTS`. New errors `H390` to `H393`.
+
+- **Large files a piece at a time**, in a page, in an `off fn` and on the
+  back end. `fs.open(file)?` is a reader of a private file, a file picked
+  unread, or bytes: `r.read(n)`, `r.readUntil(end)`, `r.line()`,
+  `r.find(end)`, `r.seek(offset)`, `r.readAt(offset, n)`, `r.at`, `r.size`,
+  `r.close()`; it holds a piece, never the file. `fs.writer(path,
+  {append})?` writes a file as it is made. `zip.entries(file)?` reads a
+  .zip's list from its end, zip64 too (over 4 GB, over 65,535 entries);
+  `zip.open(file, entry)?` reads an entry, inflated as it is read and its
+  CRC-32 checked at its end (a stored one is read where it lies);
+  `zip.gunzipStream(reader)?` and `tar.entries(reader)?` read a .tgz an
+  entry at a time. The inflater goes on from a state it hands back
+  (`flate::inflate_more`, the zip battery's op 8). In an `off fn` private
+  files are read and written in place (the browser's sync access handles).
+  `fs.append`, `fs.exists`, `fs.info`, `fs.entries`, `fs.move` and `fs.mkdir`
+  work in a page too. A page's `net.send` sends a file, or part of one, as
+  its `body: {file, from, length}`, and `progress: (sent, total) => …` is
+  told how much has gone. `screen.awake(on)?` keeps the screen on, asked for
+  again whenever the page is seen. Types `reader` and `writer`; `H410` to
+  `H413`. Tested with a .zip of about 3 GB holding an .mbox, read message by
+  message across a reload with the page's memory flat (`real_bigfiles`).
+
+- **HTML from elsewhere, made safe** ([docs/text.md](docs/text.md#html)). `html.clean(text,
+  {images, proxy, cid, styles})` reads HTML as a browser does (the standard's
+  tokenizer and tree builder, in a new battery, `html`: 231 KB, 84 KB
+  gzipped), keeps what an allow-list of elements, attributes, addresses and
+  CSS keeps, and writes it out from its own tree; it says which remote
+  pictures and links it found, what it took out, and how many pictures were
+  there to learn the letter was read. Remote pictures are left out, asked of
+  a proxy, or kept; `cid:` pictures are what the program hands it.
+  `{styles: false}` keeps the structure alone, for a paste. `html.text(text)`
+  is the same document as plain text (lines, lists, quotes after `> `,
+  links' addresses), for snippets, search and replies. Both in a page, an
+  `off fn` and a `server fn`. `htmlframe html=letter` shows a letter cleaned,
+  in a sandboxed frame with no scripts and a policy of its own, as tall as
+  the letter, styled under `policy=strict` with nothing refused; a press on
+  a link is the page's (`link=`), and `cleaned=` hands the report. Held to
+  DOMPurify's fixtures and OWASP's filter-evasion cheat sheet in a browser
+  (`tests/all.sh real_html`: no script run, no request, nothing refused).
+  New id: H395.
+
+- **`richtext`, a rich text editor** for writing mail and documents
+  ([kit/richtext.md](docs/kit/richtext.md)): bold, italic, code, links,
+  headings, lists six levels deep, quotes at any depth, pictures, a toolbar
+  (one stop for Tab, its buttons by the arrow keys), the usual keys, and
+  `# `, `- `, `1. `, `> ` at a paragraph's start. Its document is the page's
+  value (`value=doc`, a list of blocks with ids and marks), not the DOM;
+  every edit is a list of operations, handed to `edit=` and done elsewhere
+  by `richtext.apply`. `richtext.html(doc)` is mail-safe HTML (inline styles,
+  pictures as `cid:` the mail fills), `richtext.text(doc)` its plain text
+  (`- `, `1. `, `> `, links in angle brackets); `richtext.from(text)`,
+  `richtext.quote(doc)` and `richtext.pictures(doc)` besides, the same in a
+  page, a worker and a `server fn`. Typing goes through `beforeinput`, and
+  an input method's composition is read back when it ends; pasted HTML is
+  cleaned by `html.clean` in a worker and then by the editor's own
+  allow-list (so a program with a `richtext` carries the `html` battery,
+  fetched on the first paste of HTML); a picture put in as a file is handed to
+  `picture=`. Refused: a document nothing keeps (`H400`), a tool it has not
+  (`H401`).
+
+- **Search that grows.** `search` indexes are segments: `search.find` takes
+  one segment, a list of them or a searcher, and ranks across them with one
+  set of statistics (a document scores the same whichever segment it is
+  in); `search.merge([a, b], {removed})` joins them (the same bytes as
+  indexing their documents at once); `removed: [ids]` and `search.remove`
+  leave documents out, and the same id in a later segment hides the earlier
+  copy. `search.open(segments)` loads them once in a worker of their own
+  (a **searcher**: `search.add`, `search.remove`, `search.close`,
+  `search.count`), so 500,000 short documents in 40 segments answer a
+  two-word query in 3 to 54 ms on a main thread slowed down four times
+  (bench/search). Documents may have named fields (`{id, fields: {subject,
+  body}}`, eight at most) with weights at query time (BM25F); a query may
+  say `"a phrase"`, `prefix*` and `field:word`, and `{all: true}` asks for
+  every word. Each hit has `matches`, the positions of what it matched in
+  each field, and `search.marks(text, query)` gives where the words are in
+  a text, for a snippet. Case and accents are folded (NFKD less accents,
+  lower case; `ß` is `ss`, `ı` is `i`, `ø` `o`); Chinese, Japanese and
+  Korean are indexed as pairs of characters. `search` may be called in an
+  `off fn`. **Changed:** an index made before this is refused (`this is not
+  a segment`): make it again; a segment's format is named in its first
+  bytes and will be read by every later Mote. A hit's score for a plain
+  `{id, text}` index is as it was.
+
+- **Calls that prove who is on the other end**: `rtc.join(room, {verify:
+  key})`. On every connection each side sends, over the call's own
+  channel, an HMAC-SHA-256 under the shared key of both DTLS fingerprints
+  (its own first) and the room; until the other's proof is checked
+  nothing of the page's is sent on it and nothing of the peer's is played
+  or shown. A peer whose proof does not match, or who sends none within
+  ten seconds, is `"refused"` and its connection closed, so a back end
+  that replaces the fingerprints to stand in the middle of a call is
+  refused by both sides. A peer has `verified`, `error` and
+  `fingerprints` (`{local, remote}`, in every call); its `state` may be
+  `"verifying"` and `"refused"`. **`relay: true`**: the page's connections
+  go only through the TURN server (`iceTransportPolicy: "relay"`), so no
+  peer learns its address; the join fails when the back end names no TURN
+  server. **Ringing** over the open line: `call.ring(accounts)` offers
+  the call to people not in the room, on every open page of theirs the
+  guard admits them on; `rtc.rings()` is what is offered to this page's
+  person, `rtc.decline(id)` turns one down, and the caller follows each
+  in `call.rings` (`ringing`, `answered`, `declined`, `missed`,
+  `offline`, with when). The calls page says what keeping rooms in
+  Postgres would take.
+
+- **A push the app's own code opens**: `on push.received(p)` runs in the
+  service worker when a push arrives, also with no page open, with `db`
+  (the page's store: a key handle kept there opens what came), `crypto`
+  (but its batteries), `notify.show`, plain fns and `server fn`s. It is a
+  file of the build of its own, `push.js`; the page carries none of it.
+  What needs a page is refused, with the fix (`H425`–`H429`). A push it
+  shows nothing for is shown as the app's name and "Something new", never
+  what the push carried. Under `update=ask` the worker runs only the
+  handler of the build the app keeps. `notify.show(title, body, {actions,
+  data, url, id, tag, silent, renotify, sticky})` shows buttons, and `on
+  notify.opened` is told which (`n.action`); with no window open, the one
+  opened is told too (in a program that uses either). An app whose page is
+  only the bytes it was before is unchanged.
+- **The installed app**, on the `app` line: `id=`, `scope=`, `share=`
+  (a share target: text, links, kinds of files, taken by the service
+  worker), `handles="mailto"` (links), `opens=".eml"` (files),
+  `shortcuts="New: #/compose; …"`; and `on app.handed(h)` hears what was
+  given (`H430`–`H434`). Unsaid, the manifest is what it was.
+- **Fixed**: an `update=ask` app that never says `app.build()` failed as
+  its page started (`APB is not defined`).
+
 - **Cryptography of a page's own**, the same in a page, in a worker and on
   the back end; keys are raw `bytes`. `crypto.aes.seal(key, nonce, data,
   {aad})` and `crypto.aes.open(…)` are AES-256-GCM with the nonce and the

@@ -33,42 +33,39 @@ by COPY, Supabase, Neon, RDS and transaction poolers.
 binding and Kerberos, several hosts, logical replication. See the last part
 of the docs page.
 
-**Never run against a real Postgres**: against a stand-in that speaks the
-protocol (`tests/all.sh real_svc_postgres`, `real_pg_live`). One command runs
-`real_pg_live` against a real server: `MOTE_PG_URL=… tests/all.sh real_pg_live`.
+**Run against** a stand-in that speaks the protocol and can be made to
+misbehave (`tests/all.sh real_svc_postgres`, `real_pg_live`), and a real
+PostgreSQL 17 the test starts itself (`real_pg_real`: SCRAM, TLS each way,
+values at their edges, large results, calls at once, a restart). One command
+runs `real_pg_live` against a server of yours: `MOTE_PG_URL=… tests/all.sh real_pg_live`.
 
 ## Mote's own models in Postgres
 
-Not built. What it would take, in order:
+Built: `MOTE_SQL=postgres://…` keeps a program's models, its jobs queue and
+the back end's other stores that go with them in Postgres
+([docs/back-end.md](../../docs/back-end.md#models-in-postgres)). Of the
+seven steps this page once listed:
 
-1. **The client in the runtime.** A model's operations are made by the
-   engine in `runtime/shared/model.mote`, which is runtime, not a program: it
-   cannot call an extension. The protocol's core (this folder's messages,
-   SCRAM, types; about 600 lines) would move to `runtime/server/pg.mote` in
-   the runtime's dialect, and this extension would stand on it.
-2. **A second dialect in the engine.** It writes SQLite's SQL: `?`
-   placeholders (Postgres: `$n`), `insert … on conflict` as SQLite has it,
-   `json_extract` (Postgres: `->>`), booleans as 0 and 1, moments as integers,
-   `rowid`, `like` without `ilike`, the full-text index (FTS5: Postgres's
-   `tsvector` is another design). Each statement the engine makes would be
-   made twice, by a dialect table.
-3. **Waiting.** `bun:sqlite` answers at once, and the engine's calls are
-   synchronous underneath; over a socket every one waits, so the engine's
-   read and write paths, the rules that read rows, and hooks become async.
-4. **`atomic`.** Today `BEGIN IMMEDIATE` on the back end's one connection.
-   With a pool, a block must hold one connection for the call's length
-   (the runtime's call context, `CTX`, can carry it), and Postgres's
-   isolation is not SQLite's single writer: `serializable`, retried on
-   40001, or an advisory lock to keep today's meaning.
-5. **Migrations** (`schema.lock`) written as Postgres DDL, run by one
-   process under `pg_advisory_lock`.
-6. **What changed.** `live` values follow writes in this process and, across
-   apps, through `mote_changes` polled; with Postgres that is LISTEN/NOTIFY
-   (`docs/plans/scale.md` 4.10 and 4.11).
-7. **The runtime's own databases** (accounts and sessions, the inbox, the
-   jobs queue) are SQLite too: kept so at first, beside a Postgres for the
-   models.
-
-So: weeks, not a day. The plan (`docs/plans/scale.md` 4.4) chose `Bun.sql`
-for this and said not to write the protocol; it is written now, in Mote,
-and it is the piece step 1 would port.
+1. **The client in the runtime**: `runtime/server/pg.mote`, the same
+   protocol written again in the runtime's dialect (on part TCP's
+   connections, SCRAM by node's crypto). This extension does not stand on
+   it yet: the two are kept apart.
+2. **A second dialect**: the engine still writes SQLite's SQL, and
+   `pg.mote` says each statement again as Postgres's, word by word (`$n`,
+   `IS NOT DISTINCT FROM`, or `=` and `IS NOT NULL` where a value is given,
+   so an index answers; `mote_rowid` for `rowid`; the types; `TEXT COLLATE
+   "C"`). The full-text index (FTS5) has no Postgres form yet: a program
+   with one is refused at start.
+3. **Waiting**: the engine already waited for every statement (the page's
+   SQLite is in a worker); nothing to do.
+4. **`atomic`**: a turn holds one connection from BEGIN to COMMIT and takes
+   `pg_advisory_xact_lock` first, so turns are one at a time across every
+   back end, as SQLite's one writer.
+5. **Migrations**: one transaction under that lock; `schema.lock`'s steps as
+   for SQLite.
+6. **What changed**: `mote_changes` and NOTIFY in the turn, LISTEN on a
+   connection of its own (or polled behind a pooler).
+7. **The runtime's own databases**: the jobs queue, answered calls, leases,
+   `server at`, `migrate` blocks, `webhook.once`, accounts and sessions,
+   and the counts of `limit` are in Postgres. The inbox and devices of
+   `notify` are not yet.

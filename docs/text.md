@@ -1,7 +1,8 @@
 # Text
 
 Patterns (`re`), full-text search (`search`), text to a tree (`syntax`), and
-what is built on the tree: `Highlight`, `Markdown`, the `editor`. Also font
+what is built on the tree: `Highlight`, `Markdown`, the `editor`. HTML from
+elsewhere cleaned, shown and read as text (`html`, `htmlframe`). Also font
 files (`font`): a line laid out by the font itself, and its outlines. Back
 to the [map](README.md).
 
@@ -194,7 +195,10 @@ Source: `runtime/shared/patterns.mote`, part `RE`.
 
 ## search
 
-Full-text search, ranked by BM25. A battery, in Rust.
+Full-text search, ranked by BM25. A battery, in Rust. An index is made of
+**segments**: bytes made once from some documents, searched together, joined
+by a merge. A mailbox of hundreds of thousands of messages is a few dozen
+segments, and a message that arrives is a small segment more.
 
 ```mote
 // docs: whole
@@ -225,21 +229,154 @@ column gap=8 padding=16
 
 | Call | Gives |
 |---|---|
-| `search.index([{id, text}, …])` | An index, as bytes to keep (in state, in a file, in sql). |
-| `search.find(ix, "oak door")` | The best ten as `{id, score}`, best first. |
-| `search.find(ix, words, {limit: 3, prefix: true})` | `limit`: how many. `prefix`: the last word matches what starts with it (searching as you type). |
+| `search.index([{id, text}, …])` | A segment, as bytes to keep (in state, in a file, in sql; sealed with `crypto.aes`). |
+| `search.index([{id, fields: {subject, from, body}}, …])` | The same, with named fields (eight at most; `text` is a field called `text`). |
+| `search.find(segments, "oak door")` | The best ten as `{id, score, matches}`, best first. `segments` is one segment, a list of them, or a searcher. |
+| `search.find(s, words, {limit: 3, prefix: true})` | `limit`: how many. `prefix`: the last word also finds the words it begins (searching as you type). |
+| `search.find(s, words, {all: true})` | Only the documents that hold every word, phrase and prefix asked (else any of them, the more the better). |
+| `search.find(s, words, {weights: {subject: 3}})` | A field's weight (unsaid: 1): a word in a subject counts three times one in the body. |
+| `search.find(s, words, {removed: ["m12"]})` | Those ids are not found. |
+| `search.merge([a, b, c], {removed: [ids]})` | One segment of them all, less the removed ids. |
+| `search.open([a, b], {removed: [ids]})` | A **searcher**: the segments loaded once, so a query does not hand them over again. |
+| `search.add(s, segment)` · `search.remove(s, [ids])` · `search.close(s)` | A segment more (the newest); ids removed from now on; the searcher let go. |
+| `search.count(segments or s)` | How many documents (removed ones too, until a merge leaves them out). |
+| `search.marks(text, words, {field, prefix})` | Where the words are in a text, as `{from, to}` (UTF-16 offsets, as `text.slice` takes): for a snippet with the words marked. `field`: the text is that field's (a `subject:` word marks nothing in another). |
 
-- Words are cut at anything that is not a letter or a digit, and case does
-  not count. There is no stemming and no list of ignored words.
-- The index is plain bytes and nothing is kept in the worker between calls.
-  To add a document, build the index again. For rows of a model, which come
-  and go, the model keeps an index itself and searches it under its rules:
-  `index text fulltext` and `T.search(words)`
-  ([models.md](models.md#full-text-search)).
-- Bytes that are not an index fail.
+Each hit's `matches` says where it matched: `[{field: "subject", words: [0, 3]}]`,
+the positions of the words found, counted in words from the field's start.
+`search.marks` gives the same as places in the text, which is what a page draws:
 
-Source: `batteries/search/lib.rs`; `runtime/shared/batteries.mote`, part
-`SE`.
+```mote
+// docs: whole
+state text = "Re: the oak door for March"
+state query = "oak doo"
+resource marks: {from: number, to: number}[] = search.marks(text, query, {prefix: true}) else []
+
+column gap=4 padding=16
+  input value=query
+  text (marks.map(m => text.slice(m.from, m.to)).join(", "))
+```
+
+**What a query says.** Words, any of which may match. `"a phrase"` in quotes:
+its words in that order, next to each other. `word*`: any word that starts
+with `word`. `field:word` or `field:"a phrase"`: in that field only, where a
+segment has a field of that name (else `field:` is just more words). A word
+written with something between its pieces (`don't`, `ada@example.com`,
+`10:30`) is a phrase of them.
+
+**Words.** A text is cut wherever a character is neither a letter, a digit
+nor a mark, and each character is folded first:
+
+- **Case and accents do not count.** A character becomes its compatibility
+  decomposition (Unicode's NFKD) less the marks that are accents, in lower
+  case: `Ünïcödé`, `UNICODE` and `ｕｎｉｃｏｄｅ` (full-width) are one word;
+  the ligature `ﬁ` is `fi`, `①` is `1`. The marks taken off are the
+  combining diacritics, Hebrew points and Arabic vowel signs; a mark that
+  is part of a letter elsewhere (an Indic vowel sign, a kana's voicing mark)
+  stays, and Hangul syllables are not taken apart.
+- **A few letters that are not decomposed are read as plain ones:** `ß` and
+  `ẞ` are `ss` (so `straße` finds `STRASSE`), `ı` is `i`, `ø` `o`, `ł` `l`,
+  `đ` and `ð` `d`, `ħ` `h`, `ŧ` `t`, `æ` `ae`, `œ` `oe`, `þ` `th`.
+- **No language's own rules.** `İ`, `I`, `ı` and `i` are all `i`, Turkish or not.
+- **Chinese, Japanese and Korean** are written without spaces: a run of Han,
+  hiragana, katakana or Hangul is indexed as its overlapping pairs of
+  characters, and its last character alone (東京都 is 東京, 京都 and 都). A
+  query's run is a phrase of its pairs, so `京都` finds 京都 and not 京 here
+  and 都 there; one character alone finds every pair it begins. No
+  dictionary is used: a pair that crosses two words is indexed too, which
+  can find a word inside a longer one. Thai, Lao, Khmer and Burmese, also
+  written without spaces, are not cut: a run of them is one word.
+- There is no stemming and no list of ignored words. A word over 64 bytes
+  is cut there.
+
+**Ranking** is BM25 (k1 = 1.2, b = 0.75) over weighted fields (BM25F): a
+word's count in each field is divided by how long that field is against the
+average, weighted, added up, and saturated; rare words count for more. The
+numbers it takes (how many documents, how many hold each word, the average
+length of each field) are those of **all the segments searched together**,
+so a document scores the same whichever segment it is in and however the
+documents were split; of two that score the same, the one indexed first
+comes first. A removed document still counts in those numbers until a merge
+leaves it out, as in Lucene.
+
+**Segments that grow.** Index what arrives as a small segment; search the
+list; now and then merge the small ones into one (`search.merge`), which
+gives the same bytes as indexing their documents in one go.
+
+- **The same id in two segments:** the later segment's copy is the one
+  found, so a changed message is indexed again as a new small segment.
+- **Removed ids** (`search.remove`, `removed:`) are not found, and a merge
+  leaves them out. Keep the list of them beside the segments.
+
+**A searcher.** `search.find` over bytes hands the segments to the battery
+on each call, which is fine for thousands of documents and slow for
+hundreds of thousands. `search.open` loads them once; each query is then the
+words in and the hits out. A page's searchers live in one worker of their
+own (not the main thread, not the pool's), so an action may call
+`search.find(s, …)` on every key; 500,000 short documents in 40 segments
+answer a two-word query in 1 to 13 ms there, and in 3 to 54 ms on a main
+thread slowed down four times ([bench/README.md](../bench/README.md#search-that-grows)).
+A searcher lives where it was opened: in a `server fn` it is the back end
+process's until closed; in an `off fn` it is that worker's for that call
+(open, find and close in the one call). Its memory is about the size of its
+segments: 500,000 documents of fifty words each are 105 MB.
+
+```mote
+// docs: whole
+state s: searcher? = none
+state hits: {id: string, score: number}[] = []
+state query = "invoice march"
+
+// Sealed segments, opened in a worker: the key and the bytes are handed over, and the
+// segments come back to be loaded.
+off fn unseal(key: bytes, sealed: bytes[]): bytes[]
+  let out: bytes[] = []
+  for x in sealed
+    out.push(crypto.aes.open(key, x.slice(0, 12), x.slice(12))?)
+  return out
+
+action load(key: bytes, sealed: bytes[])
+  s = search.open(unseal(key, sealed)?)?
+
+action arrived(mail: {id: string, subject: string, body: string}[])
+  let open = s
+  if open == none return
+  search.add(open, search.index(mail.map(m => ({id: m.id, fields: {subject: m.subject, body: m.body}})))?)?
+
+action find
+  let open = s
+  if open == none return
+  hits = search.find(open, query, {limit: 20, prefix: true, weights: {subject: 2}})?
+
+input value=query input={find()}
+```
+
+**Storing segments.** A segment is plain bytes and holds no secret of its
+own: seal it with `crypto.aes.seal` before it is written anywhere, and open
+it before `search.open`. It holds every word of its documents, in order:
+treat it as the documents themselves. The format is named by its first four
+bytes (`MSE1`, format 1, described at the top of `batteries/search/lib.rs`):
+Mote will read format-1 segments in every later version; a new format will
+come with the reading of the old one, and be said in the changelog. An index
+made before there were segments (its first bytes `HSB1`) is refused, `this
+is not a segment`: make it again from its documents. A program that keeps
+an index between visits can tell before it searches, `search.count(b) else
+-1` being `-1` for bytes that are not a segment, and make it again then
+(the playground's search page does this when it loads a kept index).
+
+- `search` waits: it cannot go in a derive. Keep the result in state, or use
+  a resource.
+- Bytes that are not a segment fail. So does a searcher that was closed or
+  opened elsewhere (`this searcher is closed, or was opened elsewhere`).
+- In an `off fn` and on the back end every call is the battery's, where it is.
+- For rows of a model, which come and go, the model keeps an index itself
+  and searches it under its rules: `index text fulltext` and
+  `T.search(words)` ([models.md](models.md#full-text-search)).
+
+Source: `batteries/search/lib.rs` (its tables of characters,
+`batteries/search/fold.rs`, are written by `fold.mjs` from Unicode's own);
+`runtime/shared/batteries.mote`, part `SE`; a page's searchers,
+`runtime/page/workers.mote`, part `SK`.
 
 ## syntax
 
@@ -469,6 +606,213 @@ with GitHub's tables, struck text, task lists, footnotes and bare addresses.
 Source: `batteries/syntax/lib.rs` (its header says what the tree is);
 `runtime/shared/batteries.mote`, part `SY`.
 
+## HTML
+
+HTML from elsewhere (a letter, a page someone pasted) is hostile: what it
+holds may run, fetch, post, or draw over the page. `html` reads it as a
+browser does, keeps only what an allow-list keeps, and writes it out again;
+`htmlframe` shows it where nothing can run and nothing is fetched that the
+program did not allow; `html.text` makes plain text of it.
+
+```mote
+// docs: whole
+state letter = "<p style='color:#246'>Hi <b>Ada</b>, <a href='https://example.com/'>the plans</a> are ready.<img src='https://pixel.example/o.gif' width=1 height=1></p>"
+state report = ""
+state opened = ""
+state snippet = ""
+
+action cleaned(r: {html: string, images: string[], links: string[], removed: string[], trackers: number})
+  report = `${r.images.length} remote pictures left out, ${r.trackers} to learn it was read`
+
+action asText
+  snippet = html.text(letter) else ""
+
+column gap=8 padding=16
+  htmlframe html=letter images="block" link={opened = it} cleaned=cleaned
+  text report color=dim
+  text opened
+  button "As text" press=asText
+  text snippet
+```
+
+**Where it is read, and why.** In the `html` battery (`batteries/html`,
+Mote's own Rust as wasm), not by the browser's `DOMParser`: the battery is
+there in a worker and on the back end, where `DOMParser` is not, so a mailbox
+of thousands of letters is cleaned in the worker pool (or in an `off fn`, or
+a `server fn`) by the same code a page uses. It follows the HTML standard's
+tokenizer and tree builder closely (every insertion mode, the adoption
+agency, foster parenting, where SVG and MathML end, the named character
+references), so what is kept is what the letter's reader would have seen:
+over DOMPurify's 223 fixtures and OWASP's filter-evasion cheat sheet its tree
+is the browser's own in every case compared. And what is written out is
+written from the tree it built, never from the text it was given: nothing of
+the text reaches the output that was not read as text or as an allowed
+element, so a reading that differs from the browser's ("mutation XSS") has
+nothing to work with. What is kept has no element whose content a browser
+reads otherwise (no `textarea`, `title`, `noscript`, `xmp`, `iframe`, no SVG
+or MathML), so the output reads back the same.
+
+### html.clean
+
+```mote
+// docs: whole
+state raw = "<p onclick='x()'>Hello <img src='cid:logo@shop'></p>"
+state safe = ""
+
+action go
+  let c = html.clean(raw, {images: "proxy", proxy: "/img?u={url}", cid: {"logo@shop": "data:image/png;base64,iVBORw0KGgo="}})?
+  safe = c.html
+
+column gap=8 padding=16
+  button "Clean" press=go
+  text safe
+```
+
+`html.clean(text, options)` waits and can fail (an offline page that has not
+fetched the battery yet: kind `offline`; a document too large for memory:
+kind `memory`). It gives:
+
+| Field | |
+|---|---|
+| `html` | The document cleaned: its sheet first (one `<style>`, when it had any), then the body's content, inside a `<div>` with the body's look when it had one. |
+| `images` | Every remote picture's address it held (each once), whatever `images` said. |
+| `links` | Every link kept (`http`, `https`, `mailto`, `tel`), each once. |
+| `removed` | What was taken out because it could run, fetch, post or embed: `<script>`, `onclick`, `javascript: link`, `css url() in cursor`, `<form>`, `<meta http-equiv>`, … Empty when there was none. |
+| `trackers` | Remote pictures of at most 2×2 pixels, or hidden: the usual way to learn that a letter was opened. |
+
+| Option | |
+|---|---|
+| `images` | `"block"` (unsaid): a remote picture's address is left out (its `alt`, `width` and `height` stay, so the layout holds); a remote `background` is `none`. `"proxy"`: every remote picture is asked of `proxy` instead. `"allow"`: as written. |
+| `proxy` | An address (`https://…`, `http://…` or `/…`) with `{url}` where the picture's address goes, encoded as a URI component. Needed by `"proxy"` (H395). |
+| `cid` | Content-ids (`<logo@shop>` or `logo@shop`) to the local address of each part (`blob:` or `data:image/…`): what `src="cid:…"` becomes. A content-id it does not name is left out. |
+| `styles` | `false`: only the structure is kept (no `style=`, no sheet, no `class` or `id`, no colours, fonts or sizes as attributes, no `#` links). What an editor's paste wants: `html.clean(pasted, {styles: false})`. |
+
+What is kept:
+
+- **Elements**: text and its marks (`b i u s em strong small big sub sup
+  code kbd samp var mark abbr cite dfn q del ins time bdi bdo ruby rt rp
+  font span tt strike acronym`), blocks (`p div h1`–`h6 blockquote pre
+  address article aside section header footer main nav hgroup figure
+  figcaption center hr br wbr details summary`), lists (`ul ol li dl dt
+  dd`), tables (`table caption thead tbody tfoot tr th td col colgroup`),
+  `a` and `img`. `xmp`, `listing` and `plaintext` become `pre`; `nobr` a
+  `span` that does not wrap. Anything else that is not listed below keeps
+  its content without itself (`o:p`, `form`, `button`, `label`, `marquee`,
+  an unknown tag).
+- **Left out whole, with what is inside**: `script style template noscript
+  noembed noframes iframe frame frameset object embed applet param audio
+  video source track picture canvas map area svg math select textarea input
+  option datalist output progress meter head title meta link base dialog`,
+  and every comment. (A `<style>`'s sheet is read first: below.)
+- **Attributes**: `dir lang title hidden role aria-label aria-hidden`
+  everywhere; `align valign width height bgcolor border` (looks); `href` and
+  `name` on `a`; `src alt hspace vspace` on `img`; a table's `cellpadding
+  cellspacing frame rules summary background`, a cell's `colspan rowspan
+  nowrap abbr scope headers background`; `start type reversed value` on
+  lists; `color face size` on `font`; `span` on columns; `datetime`;
+  `open`; and `style`, `class`, `id`. No `on…`, no `srcset`, `formaction`,
+  `action`, `ping`, `poster`, `xlink:href`, `http-equiv`, nothing else.
+- **Addresses**: a link keeps `http`, `https`, `mailto` and `tel` (after
+  the browser's own tidying: spaces at the ends, tabs and line breaks
+  inside, entities), and `#name` within the letter; `//host` is `https:`.
+  Anything else (`javascript:`, `data:`, `vbscript:`, a relative path) is
+  left out, and the link stays as words. A kept link opens apart:
+  `target=_blank rel="noopener noreferrer"`. A picture keeps `data:image/`
+  PNG, GIF, JPEG, WebP, BMP or AVIF (no SVG), a `cid:` it was given, and a
+  remote one as `images` says.
+- **CSS**, in `style=` and in every `<style>` (gathered into one sheet): a
+  property is kept only from a list of ones that cannot name an address
+  (colours, backgrounds, borders, margins and padding, sizes, fonts and text,
+  `display`, `float`, `overflow`, `visibility`, `opacity`, `box-shadow`,
+  list numbering, table layout, flex; `position` only `static` or
+  `relative`); a value only of words, numbers, colours, strings and the
+  functions `rgb rgba hsl hsla hwb lab lch oklab oklch color-mix calc min max
+  clamp` and the gradients. `url()` only in `background` and
+  `background-image`, as `images` says. A rule is kept with its selector of
+  names, classes, ids, attributes and `:not :is :where :nth-…`; `@media`
+  with what is inside it; no `@import`, `@font-face` or other at-rule. The
+  CSS is read into tokens and written out from them, quoted and escaped
+  anew, so no comment, escape or `</style>` of the letter's reaches it.
+- **Names**: an `id` and an `a name=` are given `h-` before them (so none
+  is a name of the page's own), and `href="#x"` and a `#x` selector follow.
+
+### html.text
+
+`html.text(text)` (or `html.text(text, {links: false})`) waits and gives
+the document as plain text, for a list's snippet, search, or quoting in a
+reply:
+
+- **Blocks** each start a line; a paragraph, a heading, a table, `pre`, a
+  quote and a list of the top level have a blank line around them. `<br>`
+  is a line break, two in a row a blank line.
+- **Lists**: an item after `-`, or its number in an `ol` (from `start`);
+  a list inside one is indented two spaces.
+- **Links**: the words, then the address in `<…>` (unless the words are the
+  address, a `mailto:`'s mail or a `tel:`'s number); `{links: false}` gives
+  the words alone.
+- **Quotes**: a `blockquote`'s lines after `> `, a quote in a quote after
+  `>> `.
+- **Tables**: a row on a line, its cells with a space between.
+- **Entities** are their characters (the parser's own reading); a picture
+  is its `alt`.
+- **Spaces** run together as a browser runs them, but in `pre`, which keeps
+  its own; characters with no width (`&zwnj;`, soft hyphens, …) are left out.
+- **Not said**: the head, scripts, styles, `template`, forms' fields, and
+  what is `hidden` or `display: none` / `visibility: hidden` (a letter's
+  hidden "preheader" included).
+
+### htmlframe
+
+```mote
+htmlframe html=letter images="block" proxy="/img?u={url}" cid=parts link=open cleaned=seen
+```
+
+A letter shown cleaned, in a frame as tall as the letter. It cleans what it
+is given itself (in the worker pool, with `html.clean`'s options), so nothing
+uncleaned can reach it, and builds the cleaned tree into the frame element by
+element: no text of the letter is ever parsed there.
+
+| Attribute | Type | |
+|---|---|---|
+| `html` | string | The letter as it came. |
+| `images`, `proxy`, `cid`, `styles` | | As `html.clean` takes them. A change cleans and draws it again. |
+
+Events: `link` hands the address of a link pressed in the letter (a press,
+a middle press, Enter on it); without a `link=` the address opens in a new
+tab with no opener and no referrer. `cleaned` hands what `html.clean`
+gives, each time the letter is drawn.
+
+**What the frame is.** An `iframe` of the page's own, `sandbox="allow-same-origin"`
+and nothing else: no scripts, no forms, no pop-ups, no navigating the page.
+Of the same origin so that the page's own script can build its document and
+read its height; nothing inside can use that, as nothing inside can run
+(`allow-same-origin` is unsafe beside `allow-scripts`, which could take the
+sandbox away: that pair is never given, and `H232` refuses it in markup).
+Its document has a policy of its own, `default-src 'none'`, pictures only
+from `data:`, `blob:` and where `images` lets them come (the proxy's origin,
+or `https:` and `http:` for `"allow"`), and `no-referrer`; under
+`policy=strict` the page's own policy holds in it too, so list the proxy in
+`images=` ([delivery.md](delivery.md#the-strict-policy)). Styles are set
+through each element's `style` and one constructed sheet, which no policy
+refuses: under `policy=strict` the letter is drawn styled, with nothing
+refused. A letter is laid out as it asked (no doctype: quirks; an XHTML or
+HTML 4 transitional one: limited quirks; else standards), on white, with no
+margin of the frame's own. A new letter, or other `images`, is drawn in a
+new frame that takes the old one's place when whole (a document's policy
+cannot be loosened). The frame's height follows its width, pictures as they
+arrive, and a `details` opened.
+
+### In a worker and on the back end
+
+`html.clean` and `html.text` work the same in a page (the worker pool), in an
+`off fn` (the battery is called in that worker), and in a `server fn` (in
+place). `htmlframe` is the page's. A mailbox's import is a loop in an `off
+fn`, or many calls from an action, which the pool spreads over its workers.
+
+**What it costs a page.** `assets/html.<hash>.wasm`: 231 KB, 84 KB gzipped
+(of which the named character references are a quarter), fetched by the
+first call, as every battery is.
+
 ## font
 
 A font file, read by Mote's own code: its facts, a line of text laid out as
@@ -653,12 +997,17 @@ the same battery: [widgets.md](widgets.md#editor).
 - **`search`, `syntax` and `font` wait.** They cannot go in a derive. Keep the
   result in state, or use a resource:
   `resource doc: json = syntax.parse(text, "markdown")`.
+- **`html.clean`'s `html` is for a document of its own.** Its `<style>`
+  applies to the whole document it is put in: show a letter with
+  `htmlframe`, and put a paste into a page cleaned `{styles: false}`.
+- **`images: "block"` is the default.** A remote picture is fetched only when
+  the program says `"proxy"` or `"allow"`, typically after the person asks.
 - **A syntax tree is `json`.** Fields are not checked: a misspelt
   `c.nmae` is `none` at run time, not an error.
 
 ## Where a new call goes
 
-`re.*` under Patterns; `search.*` under search; `syntax.*` under syntax
+`re.*` under Patterns; `html.*` and `htmlframe` under HTML; `search.*` under search; `syntax.*` under syntax
 (a new language in the Languages list; a new node kind in Code or in the
 Markdown table); `font.*` under font. A component built on them is indexed in
 [kit.md](kit.md), with its own page under `kit/`.
@@ -670,9 +1019,11 @@ Markdown table); `font.*` under font. A component built on them is indexed in
 | Signatures | `compiler/src/types.rs`: `Checker::call` (`re`, `search`, `syntax`, `font`); `font`, `glyph` |
 | Raw strings | `compiler/src/lex.rs` |
 | `re` | `runtime/shared/patterns.mote` |
-| `search`, `syntax`, `font` drivers | `runtime/shared/batteries.mote`: parts `SE`, `SY`, `FT` |
+| `search`, `syntax`, `font`, `html` drivers | `runtime/shared/batteries.mote`: parts `SE`, `SY`, `FT`, `HT`; a page's searchers, `runtime/page/workers.mote`: part `SK` |
+| `htmlframe` | `runtime/page/htmlframe.mote`: part `HF`; `compiler/src/tables.rs` (`widget`), `view.rs` |
+| `html` | `batteries/html/core.rs` (tokenizer, tree builder), `clean.rs` (allow-list, writing out, text), `css.rs`; `entities.rs` written by `tools/html-entities.mjs`; tested by `compiler/src/tests_html.rs` and `tests/html.real.mjs` (`real_html`, with the published corpus `tests/html/fetch.sh` fetches) |
 | `font.use` | `runtime/page/font.mote`: part `UFT` |
 | The batteries | `batteries/search/lib.rs`, `batteries/syntax/lib.rs`, `batteries/font/lib.rs`; a grammar of your own is `batteries/grammar/lib.rs` (`batteries/syntax/grammar.rs` with the `re` engine), carried only by a program that has one |
 | On the back end | `runtime/server/batteries.mote` |
 | `Highlight`, `Markdown`, `CodeBlock` | `kit/code.mote` |
-| Recorded behaviour | `tests/re`, `tests/search`, `tests/syntax`, `tests/font`, `tests/kit_code.real.mjs`, `tests/kit_markdown.real.mjs` |
+| Recorded behaviour | `tests/re`, `tests/search`, `tests/search_grows`, `tests/syntax`, `tests/font`, `tests/kit_code.real.mjs`, `tests/kit_markdown.real.mjs` |

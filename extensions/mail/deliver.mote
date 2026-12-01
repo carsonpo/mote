@@ -1,0 +1,448 @@
+// Sending to the world: a message delivered to each recipient's domain's mail exchangers (MX in
+// order of preference, then the domain's own address), STARTTLS whenever it is offered,
+// MTA-STS (RFC 8461) kept to, delivery tried again on a schedule through a `job fn`, and
+// delivery status notifications (RFC 3464) made and read.
+//
+//   use "pkg:mail/deliver.mote"
+//
+//   // Queued: tried now, and again later for whoever could not be reached.
+//   let id = mailQueue("shop@example.com", ["ada@example.net"], "outbox/m1.eml")?
+//
+//   // What became of it, once each recipient is settled (the program's own, optional).
+//   fn mailDelivered(d: MailQueued)
+//     …
+use "./parse.mote"
+use "./address.mote"
+use "./auth.mote"
+
+// Where a host is reached instead of by DNS and port 25: a smart host, or a test's own servers.
+shape MailVia
+  host: string
+  address: string
+  port: number
+
+shape MailDeliverOptions
+  // The name said in EHLO (MAIL_HELO, else SMTP_NAME, else "mote.localhost").
+  helo: string?
+  // Each connection's and each reply's wait (60 s unsaid; RFC 5321 4.5.3.2 asks more of DATA).
+  timeout: number?
+  // A resolver to ask, and the hosts reached another way (both for tests, and a smart host).
+  servers: string[]?
+  via: MailVia[]?
+  // The authority that signs the servers' certificates, where this machine's do not.
+  ca: string?
+  // MTA-STS policies fetched from `${stsBase}/${domain}` (a test's), not https://mta-sts.<domain>/.
+  stsBase: string?
+
+// What became of one recipient.
+shape MailRecipient
+  to: string
+  // "delivered", "deferred" (try again later), "bounced" (it will never be).
+  status: string
+  code: number
+  // What the server said, or why no server was reached.
+  text: string
+  host: string
+  tls: bool
+  // An MTA-STS policy in testing mode that this delivery broke: what would have failed.
+  sts: string
+
+fn mailHelo(o: MailDeliverOptions?): string
+  if (o?.helo ?? "") != "" return o?.helo ?? ""
+  if env("MAIL_HELO") != "" return env("MAIL_HELO")
+  return env("SMTP_NAME") == "" ? "mote.localhost" : env("SMTP_NAME")
+
+fn mailDnsOf(o: MailDeliverOptions?): MailDns = {timeout: o?.timeout ?? 10000, servers: o?.servers ?? []}
+
+// ---- Where a domain's mail goes
+
+shape MailHost
+  host: string
+  priority: number
+
+// A domain's mail exchangers, in order of preference; the domain itself when it has none (RFC
+// 5321 5.1); none at all for a "null MX" (RFC 7505: it takes no mail). Fails "offline" when
+// DNS does not answer.
+fn mailExchangers(domain: string, o: MailDeliverOptions?): MailHost[]
+  let ascii = mailDomainAscii(domain)
+  let mxs = mailLookupMx(ascii, mailDnsOf(o))?
+  if mxs.length == 0 return [{host: ascii, priority: 0}]
+  if mxs.length == 1 && (mxs[0].exchange == "" || mxs[0].exchange == ".") return []
+  let out: MailHost[] = mxs.toSorted((a, b) => a.priority - b.priority).map(m => ({host: m.exchange.toLowerCase().endsWith(".") ? m.exchange.toLowerCase().slice(0, m.exchange.length - 1) : m.exchange.toLowerCase(), priority: m.priority}))
+  return out
+
+// ---- MTA-STS (RFC 8461)
+
+// A domain's policy as it was last fetched: kept for its max_age, fetched again when the id in
+// DNS changes.
+model MailSts
+  domain: string key
+  id: string
+  // "enforce", "testing", "none"
+  mode: string
+  // The policy's mx patterns, one per line ("mail.example.com", "*.example.net").
+  mx: string
+  maxAge: number
+  fetched: number
+
+shape MailStsPolicy
+  mode: string
+  mx: string[]
+  why: string
+
+fn mailStsNone(why: string): MailStsPolicy = {mode: "none", mx: [], why}
+
+// The domain's MTA-STS policy: its TXT record's id, then the policy over HTTPS (or the one
+// kept, while its id is the same and its max_age not over).
+fn mailStsFor(domain: string, o: MailDeliverOptions?): MailStsPolicy
+  let records = mailLookup(`_mta-sts.${domain}`, "TXT", mailDnsOf(o)) else err => ["\n"]
+  let kept = MailSts.get(domain) else none
+  let fresh = kept != none && kept.fetched + kept.maxAge * 1000 > now()
+  let said = records.filter(t => t.replaceAll(" ", "").startsWith("v=STSv1"))
+  if said.length != 1
+    // (No record, or no answer: a policy kept is still kept to, RFC 8461 3.2 and 5.1.)
+    if fresh && kept != none return {mode: kept.mode, mx: kept.mx.split("\n"), why: "kept"}
+    return mailStsNone(said.length == 0 ? "no policy" : "more than one record")
+  let id = mailTag(mailTags(said[0]), "id")
+  if fresh && kept != none && kept.id == id return {mode: kept.mode, mx: kept.mx.split("\n"), why: "kept"}
+  let url = (o?.stsBase ?? "") != "" ? `${o?.stsBase ?? ""}/${domain}` : `https://mta-sts.${domain}/.well-known/mta-sts.txt`
+  let a = net.send("GET", url, {redirect: "error", timeout: 60000, max: 65536}) else err => none
+  if a == none || a.status != 200
+    if fresh && kept != none return {mode: kept.mode, mx: kept.mx.split("\n"), why: "kept"}
+    return mailStsNone(`the policy at ${url} could not be had`)
+  let mode = ""
+  let mx: string[] = []
+  let maxAge = 0
+  let version = ""
+  for line in a.text.split("\n")
+    let colon = line.indexOf(":")
+    if colon < 0 continue
+    let key = line.slice(0, colon).trim().toLowerCase()
+    let value = line.slice(colon + 1).trim()
+    if key == "version" version = value
+    if key == "mode" mode = value.toLowerCase()
+    if key == "mx" mx.push(value.toLowerCase())
+    if key == "max_age" maxAge = Number(value) || 0
+  if version != "STSv1" || (mode != "enforce" && mode != "testing" && mode != "none")
+    return mailStsNone(`the policy at ${url} is not one`)
+  MailSts.put({domain, id, mode, mx: mx.join("\n"), maxAge: Math.min(maxAge, 31557600), fetched: now()}) else none
+  return {mode, mx, why: "fetched"}
+
+// Whether an MX host is one a policy names ("*.example.net": one label, any).
+fn mailStsMatch(host: string, patterns: string[]): bool
+  for p in patterns
+    if p.startsWith("*.")
+      let rest = p.slice(1)
+      if host.endsWith(rest) && !host.slice(0, host.length - rest.length).includes(".") && host.length > rest.length return true
+    else if host == p
+      return true
+  return false
+
+// ---- One host
+
+shape MailHostResult
+  // Reached: a greeting of 2xx, and EHLO or HELO taken.
+  reached: bool
+  tls: bool
+  // Every recipient's answer (none when it was not reached).
+  results: MailRecipient[]
+  why: string
+  // A failure that is worth trying the next host for (a connection, a greeting of 4xx).
+  next: bool
+
+shape MailReplyOf
+  code: number
+  text: string
+
+fn mailReplyOf(c: socket, timeout: number): MailReplyOf
+  let lines: string[] = []
+  while true
+    let line = c.line(timeout, 4096)?
+    if line == none return {code: 0, text: "the server closed the connection"}
+    lines.push(line.slice(4))
+    if line.slice(3, 4) != "-" return {code: Number(line.slice(0, 3)) || 0, text: lines.join(" ")}
+  return {code: 0, text: ""}
+
+fn mailAsk(c: socket, line: string, timeout: number): MailReplyOf
+  c.write(`${line}\r\n`)?
+  return mailReplyOf(c, timeout)?
+
+// A message to one host: `from`, the recipients of that domain, the message in a file.
+// `verified`: the server's certificate must be good for `host` (MTA-STS enforce), else TLS is
+// taken whatever its certificate (opportunistic: it still keeps what is sent from all but who
+// sits between).
+fn mailToHost(host: string, address: string, port: number, from: string, rcpts: string[], path: string, size: number, utf8: bool, verified: bool, o: MailDeliverOptions?): MailHostResult
+  let timeout = o?.timeout ?? 60000
+  let nobody: MailRecipient[] = []
+  let c = tcp.open(address, port, {timeout}) else err => none
+  if c == none return {reached: false, tls: false, results: nobody, why: `${host}: no connection`, next: true}
+  let got = mailHostTalk(c, host, from, rcpts, path, size, utf8, verified, o) else err => {reached: false, tls: false, results: nobody, why: `${host}: ${err}`, next: true}
+  c.close()
+  return got
+
+fn mailHostTalk(c: socket, host: string, from: string, rcpts: string[], path: string, size: number, utf8: bool, verified: bool, o: MailDeliverOptions?): MailHostResult
+  let timeout = o?.timeout ?? 60000
+  let nobody: MailRecipient[] = []
+  let hello = mailReplyOf(c, timeout)?
+  if hello.code < 200 || hello.code >= 300 return {reached: false, tls: false, results: nobody, why: `${host} said ${hello.code} ${hello.text}`, next: true}
+  let ehlo = mailAsk(c, `EHLO ${mailHelo(o)}`, timeout)?
+  let esmtp = ehlo.code == 250
+  if !esmtp
+    let helo = mailAsk(c, `HELO ${mailHelo(o)}`, timeout)?
+    if helo.code != 250 return {reached: false, tls: false, results: nobody, why: `${host} took neither EHLO nor HELO`, next: true}
+  let offers = ehlo.text.toUpperCase()
+  let secure = false
+  if esmtp && offers.includes("STARTTLS")
+    let go = mailAsk(c, "STARTTLS", timeout)?
+    if go.code == 220
+      let ca = o?.ca ?? ""
+      if verified && ca == ""
+        c.startTls({servername: host}) else none
+      else if verified
+        c.startTls({servername: host, ca}) else none
+      else
+        c.startTls({servername: host, verify: false}) else none
+      if !c.tls return {reached: false, tls: false, results: nobody, why: `${host}: TLS failed`, next: true}
+      secure = true
+      ehlo = mailAsk(c, `EHLO ${mailHelo(o)}`, timeout)?
+      offers = ehlo.text.toUpperCase()
+  if verified && !secure return {reached: false, tls: false, results: nobody, why: `${host} offers no STARTTLS, and MTA-STS asks for it`, next: true}
+  if utf8 && !offers.includes("SMTPUTF8")
+    return {reached: true, tls: secure, results: rcpts.map(to => ({to, status: "bounced", code: 553, text: `${host} does not take SMTPUTF8, which this message needs`, host, tls: secure, sts: ""})), why: "", next: false}
+  let params = `${offers.includes("SIZE") ? ` SIZE=${size}` : ""}${offers.includes("8BITMIME") ? " BODY=8BITMIME" : ""}${utf8 ? " SMTPUTF8" : ""}`
+  let mail = mailAsk(c, `MAIL FROM:<${from}>${params}`, timeout)?
+  if mail.code < 200 || mail.code >= 300
+    let status = mail.code >= 500 ? "bounced" : "deferred"
+    return {reached: true, tls: secure, results: rcpts.map(to => ({to, status, code: mail.code, text: mail.text, host, tls: secure, sts: ""})), why: "", next: false}
+  let results: MailRecipient[] = []
+  let taken: string[] = []
+  for to in rcpts
+    let r = mailAsk(c, `RCPT TO:<${to}>`, timeout)?
+    if r.code >= 200 && r.code < 300
+      taken.push(to)
+    else
+      results.push({to, status: r.code >= 500 ? "bounced" : "deferred", code: r.code, text: r.text, host, tls: secure, sts: ""})
+  if taken.length == 0
+    mailAsk(c, "QUIT", timeout) else none
+    return {reached: true, tls: secure, results, why: "", next: false}
+  let data = mailAsk(c, "DATA", timeout)?
+  if data.code != 354
+    for to in taken
+      results.push({to, status: data.code >= 500 ? "bounced" : "deferred", code: data.code, text: data.text, host, tls: secure, sts: ""})
+    return {reached: true, tls: secure, results, why: "", next: false}
+  mailSendFile(c, path)?
+  let done = mailReplyOf(c, timeout * 10)?
+  for to in taken
+    let status = done.code >= 200 && done.code < 300 ? "delivered" : (done.code >= 500 ? "bounced" : "deferred")
+    results.push({to, status, code: done.code, text: done.text, host, tls: secure, sts: ""})
+  mailAsk(c, "QUIT", timeout) else none
+  return {reached: true, tls: secure, results, why: "", next: false}
+
+// The message, a line at a time, its dots doubled where a line begins with one (RFC 5321
+// 4.5.2), its line ends CRLF; then the line of one dot.
+fn mailSendFile(c: socket, path: string)
+  let r = fs.open(path)?
+  let held: bytes[] = []
+  let size = 0
+  let dot = bytes.of([46])
+  let crlf = bytes.of([13, 10])
+  while true
+    let line = r.readUntil("\n")?
+    if line == none break
+    let b = line.length > 0 && line[line.length - 1] == 13 ? line.slice(0, line.length - 1) : line
+    if b.length > 0 && b[0] == 46 held.push(dot)
+    held.push(b)
+    held.push(crlf)
+    size += b.length + 3
+    if size >= 65536
+      c.write(bytes.join(held))?
+      held = []
+      size = 0
+  r.close()
+  held.push(bytes(".\r\n"))
+  c.write(bytes.join(held))?
+
+// ---- A message to every recipient
+
+// A message (in a file of the data folder, its header and body as they are to be sent) to
+// each recipient: by domain, to its exchangers in order, each reached in turn until one
+// answers. What became of each.
+fn mailDeliver(from: string, to: string[], path: string, o: MailDeliverOptions?): MailRecipient[]
+  let size = fs.info(path)?.size ?? 0
+  let out: MailRecipient[] = []
+  let domains: string[] = []
+  for t in to
+    let d = mailDomainAscii(mailAddrSplit(t).domain)
+    if !domains.includes(d) domains.push(d)
+  let utf8 = !mailAsciiOnly(from) || to.some(t => !mailAsciiOnly(t))
+  for domain in domains
+    let rcpts = to.filter(t => mailDomainAscii(mailAddrSplit(t).domain) == domain).map(t => utf8 ? t : mailAddrAscii(t))
+    for r in mailDeliverDomain(domain, from, rcpts, path, size, utf8, o)
+      out.push(r)
+  return out
+
+fn mailAsciiOnly(text: string): bool
+  let i = 0
+  while i < text.length
+    if text.charCodeAt(i) > 127 return false
+    i += 1
+  return true
+
+fn mailDeliverDomain(domain: string, from: string, rcpts: string[], path: string, size: number, utf8: bool, o: MailDeliverOptions?): MailRecipient[]
+  let all = (status: string, code: number, text: string) => rcpts.map(to => ({to, status, code, text, host: "", tls: false, sts: ""}))
+  let hosts = mailExchangers(domain, o) else err => none
+  if hosts == none return all("deferred", 0, `the MX records of ${domain} could not be had`)
+  if hosts.length == 0 return all("bounced", 556, `${domain} takes no mail (its MX is null, RFC 7505)`)
+  let sts = mailStsFor(domain, o)
+  let enforce = sts.mode == "enforce"
+  let testing = sts.mode == "testing"
+  let order = enforce ? hosts.filter(h => mailStsMatch(h.host, sts.mx)) : hosts
+  if order.length == 0 return all("deferred", 0, `MTA-STS: none of ${domain}'s MX hosts is one its policy names`)
+  let left = rcpts
+  let out: MailRecipient[] = []
+  let why: string[] = []
+  for h in order
+    if left.length == 0 break
+    let via = (o?.via ?? []).find(v => v.host == h.host)
+    let address = via?.address ?? ""
+    if address == ""
+      let found = mailLookup(h.host, "A", mailDnsOf(o)) else []
+      if found.length == 0
+        found = mailLookup(h.host, "AAAA", mailDnsOf(o)) else []
+      address = found[0] ?? ""
+    if address == ""
+      why.push(`${h.host} has no address`)
+      continue
+    let got = mailToHost(h.host, address, via?.port ?? 25, from, left, path, size, utf8, enforce, o)
+    let note = testing && (!got.tls || !mailStsMatch(h.host, sts.mx)) ? `MTA-STS (testing) would have refused ${h.host}${got.tls ? "" : " without TLS"}` : ""
+    if !got.reached
+      why.push(got.why)
+      if got.next continue
+    for r in got.results
+      out.push({...r, sts: note})
+    left = left.filter(t => !got.results.some(r => r.to == t))
+    break
+  for t in left
+    out.push({to: t, status: "deferred", code: 0, text: why.join("; "), host: "", tls: false, sts: ""})
+  return out
+
+// ---- Queued, and tried again
+
+// A message waiting to be delivered: whom it is still for, and what became of the others.
+model MailQueued
+  id: string key
+  from: string
+  path: string
+  // Recipients still to be tried, one per line; and each settled one's MailRecipient, as JSON.
+  waiting: string
+  settled: string = ""
+  tries: number = 0
+  made: time = now
+  next: time = now
+
+// How long after each try the next one is, in ms (MAIL_RETRY: "300000,900000,…"); unsaid:
+// 5 and 15 minutes, then an hour, 2, 4, 8 and 16, then a day at a time, for 5 days in all,
+// after which those still waiting are bounced.
+wants fn mailRetrySchedule(): number[] = env("MAIL_RETRY") == "" ? [300000, 900000, 3600000, 7200000, 14400000, 28800000, 57600000, 86400000, 86400000, 86400000, 86400000] : env("MAIL_RETRY").split(",").map(n => Number(n.trim()))
+
+// Told once every recipient of a queued message is settled (delivered or bounced).
+wants fn mailDelivered(q: MailQueued, results: MailRecipient[]): bool = true
+
+// The options deliveries from the queue are made with (a test's resolver, a smart host).
+wants fn mailDeliverOptions(): MailDeliverOptions = {}
+
+// Queues a message (in a file of the data folder) for its recipients and tries it at once in
+// a job; gives its id. The file is the queue's until every recipient is settled, then deleted.
+fn mailQueue(from: string, to: string[], path: string): string
+  let id = `${now()}-${crypto.random(6)}`
+  MailQueued.add({id, from, path, waiting: to.join("\n")})?
+  mailDeliverLater(id)
+  return id
+
+job fn mailDeliverLater(id: string) retries=3
+  let q = MailQueued.get(id)?
+  if q == none return
+  let waiting = q.waiting.split("\n").filter(t => t != "")
+  let got = mailDeliver(q.from, waiting, q.path, mailDeliverOptions())?
+  let schedule = mailRetrySchedule()
+  let last = q.tries >= schedule.length
+  let settled: MailRecipient[] = q.settled == "" ? [] : JSON.parse(q.settled)
+  let still: string[] = []
+  for r in got
+    if r.status == "deferred" && !last
+      still.push(r.to)
+    else if r.status == "deferred"
+      settled.push({...r, status: "bounced", text: `given up after ${q.tries + 1} tries: ${r.text}`})
+    else
+      settled.push(r)
+  if still.length > 0
+    MailQueued.set(id, {waiting: still.join("\n"), settled: JSON.stringify(settled), tries: q.tries + 1, next: now() + schedule[q.tries]})?
+    mailDeliverLater.in(schedule[q.tries], id)
+    return
+  MailQueued.del(id)?
+  fs.del(q.path) else none
+  mailDelivered({...q, waiting: "", settled: JSON.stringify(settled), tries: q.tries + 1}, settled) else false
+
+// ---- Delivery status notifications (RFC 3464)
+
+shape MailDsnRecipient
+  // Final-Recipient's address (its type, "rfc822;", taken off).
+  recipient: string
+  original: string
+  // "failed" "delayed" "delivered" "relayed" "expanded"
+  action: string
+  // "5.1.1"
+  status: string
+  diagnostic: string
+  remoteMta: string
+
+shape MailDsn
+  reportingMta: string
+  arrival: number
+  recipients: MailDsnRecipient[]
+  // The returned message's (or its header's) Message-ID and Subject, when it came back with it.
+  messageId: string
+  subject: string
+
+// A bounce (multipart/report; report-type=delivery-status) read: who it is about, what
+// happened. None for a message that is not one.
+fn mailDsnRead(r: reader): MailDsn?
+  let start = r.at
+  let m = mailParse(r, {textMax: 65536})?
+  let report = m.parts.find(p => p.type == "message/delivery-status" || p.type == "message/global-delivery-status")
+  if report == none
+    r.seek(start)?
+    return none
+  let text = mailDecode(mailBody(r, report)?, "utf-8")
+  let groups: string[][] = [[]]
+  let current: string[] = []
+  for raw in text.replaceAll("\r\n", "\n").split("\n")
+    if raw.trim() == ""
+      if current.length > 0 groups.push(current)
+      current = []
+    else if (raw.startsWith(" ") || raw.startsWith("\t")) && current.length > 0
+      current[current.length - 1] = `${current[current.length - 1]} ${raw.trim()}`
+    else
+      current.push(raw)
+  if current.length > 0 groups.push(current)
+  let fieldOf = (lines: string[], name: string) => (lines.find(l => l.toLowerCase().startsWith(`${name.toLowerCase()}:`)) ?? "").slice(name.length + 1).trim()
+  let bare = (v: string) => v.includes(";") ? v.slice(v.indexOf(";") + 1).trim() : v
+  let perMessage = groups.length > 1 ? groups[1] : []
+  let recipients: MailDsnRecipient[] = []
+  for g in groups.slice(2)
+    recipients.push({recipient: bare(fieldOf(g, "Final-Recipient")), original: bare(fieldOf(g, "Original-Recipient")), action: fieldOf(g, "Action").toLowerCase(), status: fieldOf(g, "Status").split(" ")[0], diagnostic: bare(fieldOf(g, "Diagnostic-Code")), remoteMta: bare(fieldOf(g, "Remote-MTA"))})
+  let returned = m.parts.find(p => p.type == "message/rfc822" || p.type == "text/rfc822-headers" || p.type == "message/global" || p.type == "message/global-headers")
+  let inner = m.parts.find(p => returned != none && p.path == `${returned.path}.1`)
+  let headers = inner?.headers ?? []
+  if returned != none && returned.type.endsWith("headers")
+    headers = mailParseBytes(mailBody(r, returned)?)?.headers
+  r.seek(start)?
+  return {reportingMta: bare(fieldOf(perMessage, "Reporting-MTA")), arrival: mailDateRead(fieldOf(perMessage, "Arrival-Date")), recipients, messageId: mailIds(mailHeader(headers, "message-id"))[0] ?? "", subject: mailWords(mailHeader(headers, "subject"))}
+
+// A bounce for a message this server could not deliver, as RFC 3464 writes one: to its
+// sender, from the postmaster, with the returned message's header. Its bytes.
+fn mailDsnMake(server: string, q: MailQueued, failed: MailRecipient[], returnedHead: string): string
+  let edge = `report-${crypto.random(8)}`
+  let lines = failed.map(r => `Final-Recipient: rfc822; ${r.to}\r\nAction: ${r.status == "bounced" ? "failed" : "delayed"}\r\nStatus: ${r.code >= 500 ? "5.0.0" : (r.code == 0 ? "4.4.7" : "4.0.0")}\r\n${r.host == "" ? "" : `Remote-MTA: dns; ${r.host}\r\n`}Diagnostic-Code: smtp; ${r.code} ${r.text.replaceAll("\r", " ").replaceAll("\n", " ")}\r\n`)
+  let human = failed.map(r => `  ${r.to}: ${r.code} ${r.text}`).join("\r\n")
+  return [`From: Mail Delivery System <postmaster@${server}>`, `To: <${q.from}>`, "Subject: Undelivered Mail Returned to Sender", `Date: ${mailDateOf(now())}`, `Message-ID: <${edge}@${server}>`, "Auto-Submitted: auto-replied", "MIME-Version: 1.0", `Content-Type: multipart/report; report-type=delivery-status; boundary="${edge}"`, "", `--${edge}`, "Content-Type: text/plain; charset=utf-8", "", `Your message could not be delivered to:`, human, "", `--${edge}`, "Content-Type: message/delivery-status", "", `Reporting-MTA: dns; ${server}`, `Arrival-Date: ${mailDateOf(q.made)}`, "", lines.join("\r\n"), `--${edge}`, "Content-Type: text/rfc822-headers", "", returnedHead.trimEnd(), "", `--${edge}--`, ""].join("\r\n")

@@ -49,11 +49,19 @@ documentation says and checks the client's SCRAM proof for itself:
 the wire, a connection dropped in the middle of the rows, an error after
 rows, idle connections the server closed, a statement timeout, the pool)
 and `real_pg_live` (types, parameters, rows, refusals, transactions,
-savepoints, COPY, LISTEN/NOTIFY, a cancel). **It has never met a real
-Postgres**: the stand-in's answers are written from the protocol's
-documentation and from what a server 16 prints for the same statements,
-and [one command](#checking-it-against-a-real-server) runs `real_pg_live`
-against a real one, which must print the same.
+savepoints, COPY, LISTEN/NOTIFY, a cancel). And at a real PostgreSQL 17,
+started by the test itself (`tests/all.sh real_pg_real`, which needs
+`initdb` and `pg_ctl`: `PG_BIN`, default Homebrew's `postgresql@17`): the
+same checks print the same, signed in by SCRAM-SHA-256 over TLS checked
+against the server's certificate (`verify-full`), over TLS checking nothing
+(`require`) and without TLS; then values at their edges (numeric past a
+float's precision, the least `int8`, `-infinity`, microseconds, arrays empty
+and nested), NULL of each type, a megabyte of `bytea` each way, a result of
+100,000 rows, refusals, forty calls at once through a pool of four, a wrong
+password, and the server restarted under the back end (the next read and
+writes answer, on new connections). It has not been run against a hosted
+Postgres or a transaction pooler (PgBouncer, Supavisor):
+[the checks to run there](#checking-it-against-a-real-server).
 
 ## The settings
 
@@ -162,7 +170,7 @@ statement costs one round trip and no parsing. Behind a pooler, or with
 | `text`, `varchar`, `char`, `name`, `uuid` | `string` |
 | `bytea` | `bytes` |
 | `json`, `jsonb` | `json` |
-| `timestamptz` | a moment (ms) |
+| `timestamptz` | a moment (ms: microseconds past the millisecond are dropped, not rounded); `infinity` and `-infinity` are `Infinity` and `-Infinity` |
 | `timestamp` | a moment, read as UTC |
 | `date` | its first moment in UTC |
 | an array of any of these | a list (nested for several dimensions) |
@@ -259,8 +267,9 @@ bytes at most.
 
 ## Checking it against a real server
 
-Nothing here has met a real Postgres. One command runs the checks that
-mean the same at any server, against yours, and must print what
+`tests/all.sh real_pg_real` runs against a Postgres it starts itself. One
+command runs the checks that mean the same at any server against yours (a
+hosted one, or one behind a pooler), and must print what
 `tests/expect/real_pg_live.txt` holds:
 
 ```sh
@@ -298,5 +307,7 @@ database. Then, by hand, against the same server:
   SASLprep maps away may be refused where libpq takes it.
 - **Typed reads checked at run time**: a shape given by `let rows: T[]` is
   trusted, as `sql.run`'s is.
-- A `model` kept in Postgres: Mote's models are SQLite's (see
-  `extensions/postgres/README.md`).
+- Mote's own `model`s are kept in Postgres by the back end itself, not by
+  this extension: `MOTE_SQL=postgres://…` ([back-end.md](back-end.md#models-in-postgres)).
+  That has its own copy of this protocol (`runtime/server/pg.mote`), since
+  the runtime cannot call an extension.

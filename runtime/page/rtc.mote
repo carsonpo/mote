@@ -3,10 +3,11 @@
 // (a mesh); the back end only lets people in and passes the messages they
 // need to find each other (runtime/server/rtc.mote has the wire).
 //
-//   let call = rtc.join(room, {audio: true, video: false, name: "Ada"})?
+//   let call = rtc.join(room, {audio: true, video: false, name: "Ada", verify: key, relay: true})?
 //   call.peers  call.me  call.state  call.error
 //   call.mute(on)  call.camera(on)  call.share(on)  call.use({mic, camera, speaker})
 //   call.send(data)  call.stats()  call.leave()        rtc.devices()
+//   call.ring(accounts)  call.rings                     rtc.rings()  rtc.decline(id)
 //   video of=peer          the peer's camera (`screen`: what they share)
 //
 // Each pair settles who offers by "perfect negotiation": both may offer at
@@ -17,6 +18,14 @@
 // What is on (`m`) is {a, v, s, c, x, n}: microphone, camera, screen; the ids
 // of the stream the first two travel in and of the screen's; and a count, so
 // that an older word arriving late is not believed.
+//
+// With `verify: key` each connection is proved before anything is sent on it:
+// over the room's channel each side sends HMAC-SHA-256(key, "mote rtc verify 1\n"
+// + its own fingerprints + "\n" + the other's + "\n" + room), the fingerprints
+// as `prints` writes them, read from the descriptions this connection settled
+// on. Until the other's proof is checked no track is added to the connection,
+// and what comes in is neither played nor shown; a proof that does not match,
+// or none within ten seconds, and the peer is refused for good.
 
 host navigator, RTCPeerConnection, MediaStream, Audio, AudioContext, self, document
 
@@ -31,6 +40,8 @@ part RTC needs core LV
   let listeners as rtcl = []
   // The one context the speaking levels are measured in.
   let audioContext as rtca = 0
+  // The calls offered to this page's person now: {id, room, from, name, at}, newest last.
+  let ringing as rtcr = signal([])
 
   // Why a device could not be had, in words.
   fn refused(e, what)
@@ -172,6 +183,7 @@ part RTC needs core LV
   // A peer is gone for good: no longer in the list.
   fn forget(call, peer)
     clearTimeout(peer.away)
+    clearTimeout(peer.proving)
     closeConnection(peer)
     peer.sound = 0
     if call.peers.get(peer.id) == peer
@@ -187,7 +199,7 @@ part RTC needs core LV
       peer.restarted = 0
       peer.tried = 0
       peer.was = 1
-      peer.state.value = "connected"
+      peer.state.value = peer.trusted.value ? "connected" : "verifying"
     else
       peer.since ||= Date.now()
       if s == "failed" || s == "disconnected"
@@ -198,12 +210,19 @@ part RTC needs core LV
       else if peer.state.value == "connected"
         peer.state.value = "reconnecting"
 
+  // What each connection is built with: the servers, and with `relay`, only them.
+  fn configuration(call) = call.options.relay ? {iceServers: call.ice, iceTransportPolicy: "relay"} : {iceServers: call.ice}
+
   // The connection to one peer, built (or built anew, as generation `gen`;
   // `answering`: because the peer built theirs anew, and their offer is on its way).
   fn connect(call, peer, gen, answering)
     closeConnection(peer)
-    let pc = new RTCPeerConnection({iceServers: call.ice})
+    let pc = new RTCPeerConnection(configuration(call))
     peer.pc = pc
+    // (A connection anew is a certificate anew: proved again.)
+    clearTimeout(peer.proving)
+    peer.trusted.value = !call.hmac
+    peer.prints.value = {local: "", remote: ""}
     peer.gen = gen ?? (call.gens.get(peer.id) ?? 0) + 1
     call.gens.set(peer.id, peer.gen)
     peer.making = false
@@ -233,7 +252,7 @@ part RTC needs core LV
       if !stream
         return
       peer.byId.set(stream.id, stream)
-      if e.track.kind == "audio"
+      if e.track.kind == "audio" && peer.trusted.value
         play(call, peer, stream)
       peer.streams.value += 1
     pc.onconnectionstatechange = () => settle(call, peer)
@@ -258,14 +277,25 @@ part RTC needs core LV
     // The room's channel: the same one on both sides, so neither has to open it.
     let channel = pc.createDataChannel("mote", {negotiated: true, id: 0})
     peer.channel = channel
-    channel.onopen = () => toPeer(peer, {m: call.media.value})
+    channel.onopen = () =>
+      settled(peer, pc)
+      if call.hmac
+        prove(call, peer, pc)
+      else
+        toPeer(peer, {m: call.media.value})
     channel.onmessage = e =>
       let message = none
       try
         message = JSON.parse(e.data)
       catch
         return
-      if !message || typeof message != "object"
+      if !message || typeof message != "object" || peer.pc != pc
+        return
+      if "v" in message
+        check(call, peer, pc, message.v)
+        return
+      // (Nothing but a proof and a goodbye is taken from a peer that has not proved itself.)
+      if !peer.trusted.value && !message.bye
         return
       if message.m
         believe(peer, message.m)
@@ -275,11 +305,91 @@ part RTC needs core LV
       if "d" in message
         for hear in listeners
           hear({room: call.room, from: peer.id, data: message.d})
+    if peer.trusted.value
+      addTracks(call, peer)
+
+  // This page's tracks, into a connection that is armed (and proved, if the call proves).
+  fn addTracks(call, peer)
+    let pc = peer.pc
     for kind in ["audio", "video"]
       if call.tracks[kind]
         peer.senders[kind] = pc.addTrack(call.tracks[kind], call.main)
     if call.tracks.screen
       peer.senders.screen = pc.addTrack(call.tracks.screen, call.screened)
+
+  // ---- proving a connection (`verify`)
+
+  let printLine as rtcf = new RegExp(r"^a=fingerprint:(\S+) ([0-9A-Fa-f:]+)$")
+
+  // The fingerprints of a description, as the proof covers them: each `a=fingerprint` line
+  // (the session's and every media section's) as its algorithm in lower case, one space and its
+  // value in upper case with colons; each once, sorted, with commas between.
+  fn prints(description)
+    let found = new Set()
+    for line in (description?.sdp ?? "").split("\n")
+      let m = printLine.exec(line.trim())
+      if m
+        found.add(m[1].toLowerCase() + " " + m[2].toUpperCase())
+    return [...found].sort().join(",")
+
+  // What a connection settled on: this page's fingerprints and the peer's.
+  fn settled(peer, pc)
+    let local = prints(pc.currentLocalDescription ?? pc.localDescription)
+    let remote = prints(pc.currentRemoteDescription ?? pc.remoteDescription)
+    if peer.pc == pc
+      peer.prints.value = {local, remote}
+    return {local, remote}
+
+  // The bytes a proof signs: who proves first, then the other, then the room.
+  fn proven(call, from, to) = new TextEncoder().encode("mote rtc verify 1\n" + from + "\n" + to + "\n" + call.room)
+
+  fn hex(bytes) = [...bytes].map(b => b.toString(16).padStart(2, "0")).join("")
+
+  // The channel opened: this page's proof goes to the peer, who has ten seconds to send theirs.
+  fn prove(call, peer, pc)
+    let {local, remote} = settled(peer, pc)
+    peer.proving = setTimeout(() =>
+      if peer.pc == pc && !peer.trusted.value
+        refuse(call, peer, "the peer did not prove it holds the call's key")
+    , 10000)
+    if !local || !remote
+      return refuse(call, peer, "the connection has no fingerprints to prove")
+    let proof = new Uint8Array(wait crypto.subtle.sign("HMAC", call.hmac, proven(call, local, remote)))
+    toPeer(peer, {v: hex(proof)})
+
+  // The peer's proof: made over its fingerprints and then this page's, as this connection has them.
+  fn check(call, peer, pc, v)
+    if !call.hmac || peer.trusted.value
+      return
+    let {local, remote} = settled(peer, pc)
+    let good = false
+    if typeof v == "string" && v.length == 64 && local && remote
+      let bytes = new Uint8Array(32)
+      for i in 0..32
+        bytes[i] = parseInt(v.slice(i * 2, i * 2 + 2), 16)
+      good = wait crypto.subtle.verify("HMAC", call.hmac, bytes, proven(call, remote, local))
+    if peer.pc != pc || peer.trusted.value
+      return
+    if !good
+      return refuse(call, peer, "the peer's proof did not match: it holds another key, or the connection was changed on its way")
+    clearTimeout(peer.proving)
+    peer.trusted.value = true
+    settle(call, peer)
+    // (What this page sends starts now; what came from the peer is played and shown now.)
+    addTracks(call, peer)
+    for stream in peer.byId.values()
+      if stream.getAudioTracks().length
+        play(call, peer, stream)
+    peer.streams.value += 1
+    toPeer(peer, {m: call.media.value})
+
+  // A peer that did not prove itself: its connection is closed, and it stays refused
+  // (in the list, with why) until it leaves the room; joining again is another peer.
+  fn refuse(call, peer, why)
+    clearTimeout(peer.proving)
+    closeConnection(peer)
+    peer.why.value = why
+    peer.state.value = "refused"
 
   // Someone is in the room: known already (their line came back), or new.
   fn addPeer(call, info, gen, answering)
@@ -300,6 +410,11 @@ part RTC needs core LV
       byId: new Map()
       streams: signal(0)
       senders: {}
+      // (Whether it proved it holds the call's key; true from the start in a call that proves nothing.)
+      trusted: signal(!call.hmac)
+      why: signal(none)
+      prints: signal({local: "", remote: ""})
+      proving: 0
       polite: call.id < info.id
       call
       away: 0
@@ -317,6 +432,9 @@ part RTC needs core LV
       get level() => peer.level.value
       get speaking() => peer.speaking.value
       get state() => peer.state.value
+      get verified() => !!call.hmac && peer.trusted.value
+      get error() => peer.why.value
+      get fingerprints() => peer.prints.value
     }
     call.peers.set(peer.id, peer)
     shown.set(peer.id, peer)
@@ -362,6 +480,9 @@ part RTC needs core LV
       if !info || gen < (call.gens.get(from) ?? 0)
         return
       peer = addPeer(call, info, Math.max(gen, (call.gens.get(from) ?? 0) + 1), true)
+    // (One refused is not tried again: it joins again, as another peer, to be.)
+    if peer.state.value == "refused"
+      return
     if gen < peer.gen
       return
     if gen > peer.gen
@@ -382,7 +503,7 @@ part RTC needs core LV
     call.tracks[kind] = track
     stream.addTrack(track)
     for peer in call.peers.values()
-      if peer.pc && peer.armed
+      if peer.pc && peer.armed && peer.trusted.value
         // (A sender that is there carries the new track with nothing said between the two.)
         if peer.senders[kind]
           peer.senders[kind].replaceTrack(track).catch(() => undefined)
@@ -496,9 +617,30 @@ part RTC needs core LV
     if text.length > 16000
       throw Error("rtc: a message is at most 16 KB")
     for peer in call.peers.values()
-      if to == none || to == peer.id
+      if (to == none || to == peer.id) && peer.trusted.value
         if peer.channel && peer.channel.readyState == "open"
           peer.channel.send(text)
+
+  // `call.ring(accounts, {url})`: offers the call to them, on their open lines (and, where the
+  // program notifies, on their devices: `url` is where Answer there opens the app).
+  fn ring(call, accounts, options)
+    live(call)
+    if !Array.isArray(accounts) || accounts.length > 50
+      throw Error("rtc: ring takes a list of at most 50 account ids")
+    let url = options?.url
+    if url != none && (typeof url != "string" || !new RegExp(r"^(\.?/(?![/\\])|#)").test(url))
+      throw Error("rtc: a ring's url is an address of the app's own: a path (/call/x, ./call/x) or #…")
+    toRoom(call, url == none ? {o: "ring", to: accounts.map(a => "" + a)} : {o: "ring", to: accounts.map(a => "" + a), url})
+
+  // `rtc.decline(id)`: a call offered to this page is turned down.
+  fn decline(id) as RTCN
+    let one = ringing.value.find(r => r.id == id)
+    if one
+      liveSend({t: "rtc", o: "decline", r: one.room, id})
+      ringing.value = ringing.value.filter(r => r.id != id)
+
+  // `rtc.rings()`: the calls offered to this page's person now.
+  fn rings() as RTCR = ringing.value
 
   // `call.stats()`: what has crossed to and from each peer.
   fn stats(call)
@@ -583,12 +725,24 @@ part RTC needs core LV
 
   // What the line said of a call.
   fn heard(message)
+    // (A ring is for the person, not for a call of this page's.)
+    if message.t == "rtc" && message.o == "ring"
+      if !ringing.value.some(r => r.id == message.id)
+        ringing.value = [...ringing.value, {id: "" + message.id, room: "" + message.r, from: message.u ?? none, name: "" + (message.n ?? ""), at: +message.at || Date.now()}]
+      return
+    if message.t == "rtc" && message.o == "unring"
+      ringing.value = ringing.value.filter(r => r.id != message.id)
+      return
     let call = message.t == "rtc" && calls.get(message.r)
     if !call
       return
     let o = message.o
     if o == "in"
       call.ice = message.ice ?? []
+      // (Only through a relay, and the back end names none: nobody could be reached.)
+      if call.options.relay && !call.ice.some(server => [server?.urls ?? []].flat().some(url => ("" + url).startsWith("turn")))
+        toRoom(call, {o: "leave"})
+        return end(call, "relay was asked for, and the back end gives no TURN server (MOTE_TURN)")
       call.user.value = message.u ?? none
       // (A password that runs out is asked for again when half its time has gone.)
       clearTimeout(call.refreshing)
@@ -633,6 +787,9 @@ part RTC needs core LV
         call.roster.get(message.id).m = message.m
     else if o == "sig"
       signalled(call, message.from, message.d)
+    else if o == "rung"
+      let one = {user: "" + message.u, state: "" + message.s, at: +message.at || Date.now()}
+      call.rung.value = [...call.rung.value.filter(r => r.user != one.user), one]
     else if o == "ice"
       call.ice = message.ice ?? []
       if message.ttl
@@ -640,11 +797,11 @@ part RTC needs core LV
       for peer in call.peers.values()
         if peer.pc
           try
-            peer.pc.setConfiguration({iceServers: call.ice})
+            peer.pc.setConfiguration(configuration(call))
           catch
             // (A browser that will not take new servers keeps the old.)
 
-  // `rtc.join(room, {audio, video, name, levels, mic, camera, speaker})`.
+  // `rtc.join(room, {audio, video, name, levels, mic, camera, speaker, verify, relay})`.
   fn join(room, options) as RTCJ
     room = "" + room
     if calls.has(room)
@@ -656,7 +813,8 @@ part RTC needs core LV
       // (Twelve random bytes: the id this page is known by in the room.)
       id: [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, "0")).join("")
       name: "" + (options?.name ?? "")
-      options: options ?? {}
+      // (The key is not kept here: only the host's handle of it, below.)
+      options: {...(options ?? {}), verify: none}
       mic: options?.mic
       cam: options?.camera
       speaker: options?.speaker
@@ -678,6 +836,10 @@ part RTC needs core LV
       streams: signal(0)
       byId: new Map()
       left: 0
+      // Where each ring this call made stands: {user, state, at}, by account.
+      rung: signal([])
+      // The `verify` key as the host keeps it (it cannot be read back out), or 0.
+      hmac: 0
     }
     call.media = signal(flags(call))
     call.byId.set(call.main.id, call.main)
@@ -693,6 +855,9 @@ part RTC needs core LV
       get level() => call.level.value
       get speaking() => call.speaking.value
       get state() => call.state.value == "joined" ? "connected" : "connecting"
+      get verified() => !!call.hmac
+      error: none
+      fingerprints: {local: "", remote: ""}
     }
     call.pub = {
       room
@@ -705,9 +870,18 @@ part RTC needs core LV
       share: on => share(call, on)
       use: chosen => use(call, chosen)
       send: (data, to) => send(call, data, to)
+      ring: (accounts, options) => ring(call, accounts, options)
+      get rings() => call.rung.value
       stats: () => stats(call)
       leave: () => leave(call)
     }
+    let key = options?.verify
+    if key != none
+      if !(key instanceof Uint8Array) || key.length < 16
+        throw Error("rtc: verify is a key of 16 bytes or more")
+      call.hmac = wait crypto.subtle.importKey("raw", key, {name: "HMAC", hash: "SHA-256"}, false, ["sign", "verify"])
+      if calls.has(room)
+        throw Error("rtc: this page is in that call already")
     calls.set(room, call)
     shown.set(call.id, call)
     try
@@ -741,7 +915,8 @@ part RTC needs core LV
       let who = of()
       let peer = who && shown.get(who.id)
       let track = none
-      if peer
+      // (A peer's pictures are shown once it has proved itself, in a call that proves.)
+      if peer && (!peer.trusted || peer.trusted.value)
         peer.streams.value
         let m = peer.media.value
         if screen ? m.s : m.v
@@ -777,3 +952,18 @@ part RTC needs core LV
         if peer.pc && peer.pc.connectionState != "connected"
           peer.pc.restartIce()
   )
+
+// `on rtc.answer(r)`: Answer was pressed on a ring's notification (or the notification itself),
+// and this is the window it brought forward, or opened at the ring's `url`. The service worker
+// says so (compiler/src/pwa.rs, RING); what was said before this page listened is handed over
+// once it does.
+part RTCA
+  fn onAnswer(f) as RTCA
+    let worker = navigator.serviceWorker
+    if worker
+      worker.addEventListener("message", e =>
+        let r = e.data?.mote == "answer" ? e.data.ring : none
+        if r && typeof r == "object"
+          f({id: "" + (r.id ?? ""), room: "" + (r.room ?? ""), from: "" + (r.from ?? ""), name: "" + (r.name ?? "")})
+      )
+      worker.startMessages()

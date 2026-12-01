@@ -1,12 +1,12 @@
 // What a page keeps on the machine: `db`, `fs` and `sql`.
 
-host indexedDB, location, navigator, document, URL, Blob, Worker, Response, DecompressionStream, atob, BroadcastChannel
-host window, onmessage, postMessage, addEventListener, removeEventListener
+host indexedDB, location, navigator, document, URL, Blob, Worker, Response, DecompressionStream, atob, BroadcastChannel, TextEncoder
+host window, onmessage, postMessage, addEventListener, removeEventListener, registration
 host SQG     // the glue of batteries/sqlite, which is in the worker with `SQD`
 
 // `db`: one IndexedDB store of keys and values, named for the page's path.
 part DB needs FULL
-  // The open database, as a promise, once it has been asked for.
+  // The open database, as a promise, once it has been asked for. (In the service worker, `on push.received`, the store is the page's at the app's start.)
   let dbOpened as dbp = undefined
 
   // One call of the store (`method`, with `args`), in a transaction that
@@ -15,7 +15,7 @@ part DB needs FULL
   // the page next turns round: a phone may stop the page before that.
   fn dbStore(writes, method, args, again) as DB
     dbOpened ??= new Promise((ok, no) =>
-      let request = indexedDB.open("mote:" + location.pathname, 1)
+      let request = indexedDB.open("mote:" + (SWORKER ? new URL(registration.scope).pathname : location.pathname), 1)
       request.onupgradeneeded = () => request.result.createObjectStore("kv")
       request.onsuccess = () => ok(request.result)
       request.onerror = () => no(request.error)
@@ -548,3 +548,186 @@ part SQ uses BL
       sqlBegin(sqlParts[0])
     sqlWorker.postMessage([number, op, args])
   )
+
+// The private files' other calls: `fs.append`, `exists`, `info`, `entries`, `move`, `mkdir`.
+part FSM needs FS FULL
+  // `fs.append(path, text)`: added at the end, the file made if it is not there. In a worker
+  // it is written where it is; in the page through a writable, which the browser makes of a
+  // copy of the whole file, swapped in when it closes.
+  fn fsAppend(path, text) as FSA
+    let [dir, name] = wait fsPlace(path, 1)
+    let handle = wait dir.getFileHandle(name, {create: 1})
+    let bytes = new TextEncoder().encode(text)
+    try
+      if typeof document == "undefined" && handle.createSyncAccessHandle
+        let sync = wait handle.createSyncAccessHandle()
+        try
+          if sync.write(bytes, {at: sync.getSize()}) < bytes.length
+            throw {name: "QuotaExceededError"}
+          sync.flush()
+        finally
+          sync.close()
+      else
+        let writable = wait handle.createWritable({keepExistingData: true})
+        try
+          wait writable.seek((wait handle.getFile()).size)
+          wait writable.write(bytes)
+          wait writable.close()
+        catch e
+          wait writable.abort().catch(() => 0)
+          throw e
+    catch e
+      throw noRoom(e, "fs.append")
+
+  // Whether there is a file or a folder at a path.
+  fn fsExists(path) as FSE
+    try
+      let [dir, name] = wait fsPlace(path)
+      wait dir.getFileHandle(name).catch(() => dir.getDirectoryHandle(name))
+      return true
+    catch
+      return false
+
+  // A file's size and when it last changed (milliseconds), or that it is a folder (whose
+  // time the private file system does not keep: 0).
+  fn fsInfo(path) as FSI
+    let [dir, name] = wait fsPlace(path).catch(() => [none, none])
+    let file = wait dir?.getFileHandle(name).then(f => f.getFile(), () => none)
+    if file
+      return {size: file.size, changed: file.lastModified, folder: false}
+    if wait dir?.getDirectoryHandle(name).then(() => true, () => false)
+      return {size: 0, changed: 0, folder: true}
+    throw Object.assign(Error("there is nothing at " + path), {said: 1, sort: "missing"})
+
+  // What is in a folder, each with its name and what `info` says of it, in the order of
+  // their names; none if there is no such folder.
+  fn fsEntries(path) as FSX
+    let [dir] = wait fsPlace((path || "") + "/.").catch(() => [none])
+    let out = []
+    if !dir
+      return out
+    for wait pair in dir.entries()
+      let [name, handle] = pair
+      if handle.kind == "file"
+        let file = wait handle.getFile()
+        out.push({name, size: file.size, changed: file.lastModified, folder: false})
+      else
+        out.push({name, size: 0, changed: 0, folder: true})
+    return out.sort((a, b) => a.name < b.name ? -1 : 1)
+
+  // A file or a folder to another path (folders on the way made), over what was there.
+  fn fsMove(from, to) as FSM
+    let [fromDir, fromName] = wait fsPlace(from)
+    let handle = wait fromDir.getFileHandle(fromName).catch(() => fromDir.getDirectoryHandle(fromName))
+    let [toDir, toName] = wait fsPlace(to, 1)
+    wait handle.move(toDir, toName)
+
+  fn fsMkdir(path) as FSN
+    wait fsPlace(path + "/.", 1)
+
+// `fs.open(path)`'s source: a private file. In a worker it is read where it lies, through a
+// handle that reads it in place (shared with other readers where the browser can share it);
+// in the page, from the file as the browser hands it over. (Whole in itself: an `off fn` that
+// opens a file is sent it.)
+part FSOP needs RDR
+  fn fileSource(path) as FSOP
+    let names = path.split("/").filter(Boolean)
+    let name = names.pop()
+    let handle = none
+    try
+      let dir = wait navigator.storage.getDirectory()
+      for folder in names
+        dir = wait dir.getDirectoryHandle(folder)
+      handle = wait dir.getFileHandle(name)
+    catch
+      throw Object.assign(Error("fs.open: there is no file " + path), {said: 1, sort: "missing"})
+    let sync = none
+    if typeof document == "undefined" && handle.createSyncAccessHandle
+      sync = wait handle.createSyncAccessHandle({mode: "read-only"}).catch(() => none)
+    if !sync
+      return RDB(wait handle.getFile(), path)
+    let size = sync.getSize()
+    let at = 0
+    fn piece(offset, n)
+      let k = Math.max(0, Math.min(n, size - offset))
+      let bytes = new Uint8Array(k)
+      let got = k ? sync.read(bytes, {at: offset}) : 0
+      return got < k ? bytes.subarray(0, got) : bytes
+    return {
+      name: path
+      size
+      pull: async want =>
+        if at >= size
+          return none
+        let got = piece(at, want)
+        at += got.length
+        return got
+      jump: async offset => at = offset
+      range: async (offset, n) => piece(offset, n)
+      close: () => sync.close()
+    }
+
+// `fs.writer(path, {append})`: a private file written as it is made. In a worker, in place
+// (a handle no other reader or writer may hold meanwhile); in the page, through a writable,
+// which the browser writes beside the file and swaps in when it is closed. (Whole in itself,
+// as FSOP is.)
+part FWR
+  fn fileWriter(path, how) as FWR
+    let names = path.split("/").filter(Boolean)
+    let name = names.pop()
+    let dir = wait navigator.storage.getDirectory()
+    for folder in names
+      dir = wait dir.getDirectoryHandle(folder, {create: true})
+    let handle = wait dir.getFileHandle(name, {create: true})
+    let append = !!how?.append
+    let size = 0
+    let closed = false
+    let put = none
+    let end = none
+    fn failed(e)
+      if e?.name == "QuotaExceededError"
+        return Object.assign(Error("fs.writer: there is no room left for this on the device"), {said: 1, sort: "full"})
+      return e
+    if typeof document == "undefined" && handle.createSyncAccessHandle
+      let sync = wait handle.createSyncAccessHandle().catch(e =>
+        throw Object.assign(Error("fs.writer: `" + path + "` is open elsewhere (" + e.message + ")"), {said: 1, sort: "busy"})
+      )
+      if append
+        size = sync.getSize()
+      else
+        sync.truncate(0)
+      put = async bytes =>
+        let n = sync.write(bytes, {at: size})
+        size += n
+        if n < bytes.length
+          throw {name: "QuotaExceededError"}
+      end = async () =>
+        sync.flush()
+        sync.close()
+    else
+      let writable = wait handle.createWritable({keepExistingData: append})
+      if append
+        size = (wait handle.getFile()).size
+        wait writable.seek(size)
+      put = async bytes =>
+        wait writable.write(bytes)
+        size += bytes.length
+      end = () => writable.close()
+    return {
+      path
+      get size() => size
+      write: async data =>
+        if closed
+          throw Object.assign(Error("fs.writer: `" + path + "` was closed"), {said: 1, sort: "closed"})
+        try
+          wait put(typeof data == "string" ? new TextEncoder().encode(data) : data)
+        catch e
+          throw failed(e)
+      close: async () =>
+        if !closed
+          closed = true
+          try
+            wait end()
+          catch e
+            throw failed(e)
+    }

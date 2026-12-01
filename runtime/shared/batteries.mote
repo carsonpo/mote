@@ -7,7 +7,7 @@
 // inside it.
 
 host TextEncoder, TextDecoder, DataView, Blob, OffscreenCanvas, createImageBitmap
-host WX, SEW, SYW, FTW, ZPW, IMW     // from parts not in this file
+host WX, SEW, SYW, FTW, ZPW, IMW, HTW     // from parts not in this file
 host GRW     // from the build: the grammar battery's wasm, when the program has a grammar of its own
 
 // What `WX` keeps on a battery's fn (a page's and the back end's both ship it so).
@@ -281,62 +281,257 @@ part SY needs WX
       rows.pop()
     return rows
 
-// `search`: op 0 makes an index (bytes) of documents {id, text}; any other op
-// asks one: the ids that match a query best, each with its score.
+// `search` (batteries/search/lib.rs says what a segment is, and how words and
+// ranking go). Ops: 0 a segment (bytes) of documents, each {id, text} or
+// {id, fields: {name: text}}; 1 the best of a segment, a list of them or a
+// searcher for a query; 2 segments merged into one; 3 a searcher of segments;
+// 4 a segment added to a searcher; 5 ids removed from one; 6 a searcher
+// closed; 7 where a query's words are in a text; 8 how many documents a
+// segment, a list or a searcher holds.
+// A searcher is {id}: its segments are kept in a module of its own, in memory
+// below a mark (`top`, `back_to`), written once; each query works above the
+// mark and leaves it as it was. It lives where it was opened: a page's are in
+// the search worker (part SK), a `server fn`'s in the back end's process, an
+// `off fn`'s in that worker until the call ends.
+// The memory of the module the other ops share starts afresh after a call
+// that grew it past 32 MiB.
 part SE needs WX
   fn search(op, first, query, options) as SE
-    let wasm = wait WX(search, SEW)
     let encoder = new TextEncoder()
-    // Copies bytes into the module's memory and says where they are.
-    fn put(bytes)
-      let at = wasm.alloc(bytes.length)
-      if !at && bytes.length
-        throw Error("search: there is not enough memory")
+    let decoder = new TextDecoder()
+    let named = ["search.index", "search.find", "search.merge", "search.open", "search.add", "search.remove", "search.close", "search.marks", "search.count"][op]
+    search.held ||= new Map()
+    // Copies bytes into a module's memory and says where they are.
+    fn put(wasm, bytes)
+      let at = wasm.alloc(bytes.length || 1)
+      if !at
+        throw Error(named + ": there is not enough memory")
       new Uint8Array(wasm.memory.buffer, at, bytes.length).set(bytes)
       return at
     // The module's answer, copied out of its memory.
-    fn answer() = new Uint8Array(wasm.memory.buffer, wasm.out_ptr(), wasm.out_len()).slice()
-    wasm.reset()
-    if op == 0
-      // The documents cross as one buffer: how many, then each one's id and
-      // text, each with its length before it.
-      let parts = []
-      let size = 4
-      for doc in first || []
-        let id = encoder.encode(String(doc.id ?? ""))
-        let text = encoder.encode(String(doc.text ?? ""))
-        parts.push(id, text)
-        size += 8 + id.length + text.length
-      let packed = new Uint8Array(size)
+    fn answer(wasm) = new Uint8Array(wasm.memory.buffer, wasm.out_ptr(), wasm.out_len()).slice()
+    // Removed ids, as the module reads them: how many, then each with its length before it.
+    fn packIds(ids)
+      let parts = [...ids].map(id => encoder.encode(String(id)))
+      let packed = new Uint8Array(4 + parts.reduce((n, p) => n + 4 + p.length, 0))
       let view = new DataView(packed.buffer)
-      view.setUint32(0, parts.length / 2, true)
+      view.setUint32(0, parts.length, true)
       let at = 4
       for part in parts
         view.setUint32(at, part.length, true)
         packed.set(part, at + 4)
         at += 4 + part.length
-      if wasm.index(put(packed), size)
-        throw Error("search.index: the documents could not be read")
-      return answer()
-    if !(first instanceof Uint8Array)
-      throw Error("search.find: the first thing is an index (what search.index made)")
-    let queryBytes = encoder.encode(String(query ?? ""))
-    // A bare number is the limit.
-    let wanted = typeof options == "number" ? {limit: options} : options || {}
-    if wasm.query(put(first), first.length, put(queryBytes), queryBytes.length, wanted.limit ?? 10, wanted.prefix ? 1 : 0)
-      throw Error("search.find: this is not an index")
-    // The answer: how many, then for each its score, the length of its id, and the id.
-    let found = answer()
-    let view = new DataView(found.buffer)
-    let decoder = new TextDecoder()
-    let results = []
-    let at = 4
-    for i in 0..view.getUint32(0, true)
-      let score = view.getFloat64(at, true)
-      let length = view.getUint16(at + 8, true)
-      results.push({id: decoder.decode(found.subarray(at + 10, at + 10 + length)), score})
-      at += 10 + length
-    return results
+      return packed
+    fn segmentOf(x, what)
+      if !(x instanceof Uint8Array)
+        throw Error(`${named}: ${what} is a segment (what search.index or search.merge made)`)
+      return x
+    fn heldOf(x)
+      let held = search.held.get(x?.id)
+      if !held
+        throw Error(named + ": this searcher is closed, or was opened elsewhere (a searcher lives where search.open made it)")
+      return held
+    // A searcher's module: its segments, then its removed ids, then the mark. `from` is the
+    // number of segments that are already in place; the rest are written after them.
+    // (One that is not a segment is left out, the rest laid as they were, and then refused.)
+    fn lay(held, from)
+      let wasm = held.wasm
+      wasm.back_to(from ? held.segs[from - 1].end : held.base)
+      let bad = false
+      for seg in held.segs.slice(from)
+        seg.at = put(wasm, seg.bytes)
+        seg.end = wasm.top()
+        if wasm.check(seg.at, seg.bytes.length)
+          held.segs = held.segs.filter(s => s != seg)
+          wasm.back_to(seg.at)
+          bad = true
+          continue
+        seg.n = wasm.count(seg.at, seg.bytes.length)
+        seg.length = seg.bytes.length
+        seg.bytes = none
+      let ids = packIds(held.removed)
+      held.rmAt = put(wasm, ids)
+      held.rmLength = ids.length
+      held.mark = wasm.top()
+      if bad
+        throw Error(named + ": this is not a segment (what search.index or search.merge made)")
+    // Where segments are, for the module: (where, length) of each.
+    fn table(wasm, segs)
+      let t = new Uint32Array(Math.max(1, segs.length * 2))
+      segs.forEach((s, i) =>
+        t[i * 2] = s.at
+        t[i * 2 + 1] = s.length
+      )
+      return put(wasm, new Uint8Array(t.buffer))
+    fn hits(found)
+      let view = new DataView(found.buffer)
+      let results = []
+      let at = 4
+      for i in 0..view.getUint32(0, true)
+        let score = view.getFloat64(at, true)
+        let length = view.getUint16(at + 8, true)
+        let id = decoder.decode(found.subarray(at + 10, at + 10 + length))
+        at += 10 + length
+        let matches = []
+        let fields = found[at]
+        at += 1
+        for f in 0..fields
+          let nameLength = found[at]
+          let field = decoder.decode(found.subarray(at + 1, at + 1 + nameLength))
+          at += 1 + nameLength
+          let count = view.getUint32(at, true)
+          let words = []
+          for k in 0..count
+            words.push(view.getUint32(at + 4 + k * 4, true))
+          at += 4 + count * 4
+          matches.push({field, words})
+        results.push({id, score, matches})
+      return results
+    // The options of a find, as the module reads them.
+    fn findOptions(wanted)
+      let weights = Object.entries(wanted.weights ?? {}).map(([name, w]) => [encoder.encode(name), Number(w)])
+      let packed = new Uint8Array(7 + weights.reduce((n, w) => n + 9 + w[0].length, 0))
+      let view = new DataView(packed.buffer)
+      view.setUint32(0, Math.max(0, Math.min(wanted.limit ?? 10, 4294967295)), true)
+      packed[4] = wanted.prefix ? 1 : 0
+      packed[5] = wanted.all ? 1 : 0
+      packed[6] = Math.min(weights.length, 255)
+      let at = 7
+      for [name, w] in weights.slice(0, 255)
+        packed[at] = Math.min(name.length, 255)
+        packed.set(name.subarray(0, 255), at + 1)
+        view.setFloat64(at + 1 + packed[at], Number.isFinite(w) ? w : 1, true)
+        at += 9 + packed[at]
+      return packed.subarray(0, at)
+    fn find(wasm, segs, removed, wanted)
+      let q = encoder.encode(String(query ?? ""))
+      let opts = findOptions(wanted)
+      let failed = 0
+      // (A segment whose header is whole but whose insides are not may stop the module.)
+      try
+        failed = wasm.query(table(wasm, segs), segs.length, removed[0], removed[1], put(wasm, q), q.length, put(wasm, opts), opts.length)
+      catch x
+        if x instanceof WebAssembly.RuntimeError
+          throw Error(named + ": a segment is damaged")
+        throw x
+      if failed
+        throw Error(failed == 2 ? named + ": this is not a segment (what search.index or search.merge made)" : named + ": the options could not be read")
+      return hits(answer(wasm))
+    // ---- a searcher's ops ----
+    if op == 3 || ((op == 1 || op == 8) && first && !(first instanceof Uint8Array) && !Array.isArray(first)) || (op >= 4 && op <= 6)
+      if op == 3
+        let held = {wasm: wait WX({}, SEW), segs: [], removed: new Set((query ?? {}).removed ?? [])}
+        held.base = held.wasm.top()
+        held.segs = (Array.isArray(first) ? first : [first]).map(x => ({bytes: segmentOf(x, "each of what it opens")}))
+        lay(held, 0)
+        search.last = (search.last ?? 0) + 1
+        search.held.set(search.last, held)
+        return {id: search.last}
+      let held = heldOf(first)
+      let wasm = held.wasm
+      if op == 4
+        held.segs.push({bytes: segmentOf(query, "what it adds")})
+        lay(held, held.segs.length - 1)
+        return none
+      if op == 5
+        for id in Array.isArray(query) ? query : [query]
+          held.removed.add(String(id))
+        lay(held, held.segs.length)
+        return none
+      if op == 6
+        search.held.delete(first.id)
+        return none
+      if op == 8
+        return held.segs.reduce((n, s) => n + s.n, 0)
+      try
+        let wanted = typeof options == "number" ? {limit: options} : options || {}
+        let removed = [held.rmAt, held.rmLength]
+        if wanted.removed?.length
+          let ids = packIds(new Set([...held.removed, ...wanted.removed.map(String)]))
+          removed = [put(wasm, ids), ids.length]
+        return find(wasm, held.segs, removed, wanted)
+      finally
+        wasm.back_to(held.mark)
+    // ---- the others, in the module they share ----
+    let wasm = wait WX(search, SEW)
+    wasm.reset()
+    try
+      if op == 0
+        // The documents cross as one buffer: the fields' names, then each document's id and
+        // its text in each field, each with its length before it.
+        let names = []
+        for doc in first || []
+          if doc?.text != none && !names.includes("text")
+            names.push("text")
+          for name in Object.keys(doc?.fields ?? {})
+            if !names.includes(name)
+              names.push(name)
+        if names.length > 8
+          throw Error(`search.index: a segment has eight fields at most, and these documents have ${names.length}`)
+        let parts = [names.length, ...names.map(n => encoder.encode(n)), (first || []).length]
+        let size = 8 + parts.slice(1, -1).reduce((n, p) => n + 4 + p.length, 0)
+        for doc in first || []
+          let id = encoder.encode(String(doc?.id ?? ""))
+          parts.push(id)
+          size += 4 + id.length
+          for name in names
+            let text = encoder.encode(String((name == "text" && doc?.text != none ? doc.text : doc?.fields?.[name]) ?? ""))
+            parts.push(text)
+            size += 4 + text.length
+        let packed = new Uint8Array(size)
+        let view = new DataView(packed.buffer)
+        let at = 0
+        for part in parts
+          if typeof part == "number"
+            view.setUint32(at, part, true)
+            at += 4
+          else
+            view.setUint32(at, part.length, true)
+            packed.set(part, at + 4)
+            at += 4 + part.length
+        if wasm.index(put(wasm, packed), size)
+          throw Error("search.index: the documents could not be read")
+        return answer(wasm)
+      if op == 7
+        let wanted = options || {}
+        let text = encoder.encode(String(first ?? ""))
+        let q = encoder.encode(String(query ?? ""))
+        let field = encoder.encode(String(wanted.field ?? ""))
+        wasm.mark(put(wasm, text), text.length, put(wasm, q), q.length, put(wasm, field), field.length, wanted.prefix ? 1 : 0)
+        let found = answer(wasm)
+        let view = new DataView(found.buffer)
+        let marks = []
+        for i in 0..view.getUint32(0, true)
+          marks.push({from: view.getUint32(4 + i * 8, true), to: view.getUint32(8 + i * 8, true)})
+        return marks
+      // A segment, or a list of them, laid in the module for this call.
+      let segs = (Array.isArray(first) ? first : [first]).map(x =>
+        let bytes = segmentOf(x, op == 2 ? "each of what it merges" : "the first thing")
+        let at = put(wasm, bytes)
+        if wasm.check(at, bytes.length)
+          throw Error(named + ": this is not a segment (what search.index or search.merge made)")
+        return {at, length: bytes.length, n: wasm.count(at, bytes.length)}
+      )
+      if op == 8
+        return segs.reduce((n, s) => n + s.n, 0)
+      let wanted = typeof options == "number" ? {limit: options} : (op == 2 ? query : options) || {}
+      let ids = packIds(wanted.removed ?? [])
+      let removed = [put(wasm, ids), ids.length]
+      if op == 2
+        let failed = 0
+        try
+          failed = wasm.join(table(wasm, segs), segs.length, removed[0], removed[1])
+        catch x
+          if x instanceof WebAssembly.RuntimeError
+            throw Error("search.merge: a segment is damaged")
+          throw x
+        if failed
+          throw Error("search.merge: a segment has eight fields at most, and these have more between them")
+        return answer(wasm)
+      return find(wasm, segs, removed, wanted)
+    finally
+      if wasm.memory.buffer.byteLength > (1 << 25)
+        search.instance = 0
 
 // `font`: what a font file says (batteries/font/lib.rs). A font is a record:
 // its facts, and `data`, the file itself, which every later call hands back
@@ -739,3 +934,64 @@ part IM needs WX
       // (A photo shrunk as it was read leaves its memory behind: that is let go of sooner.)
       if wasm.memory.buffer.byteLength > (1 << (op == 0 && b ? 23 : 25))
         img.instance = 0
+
+// `html` (batteries/html): op 0 `html.clean(text, options)`, op 1 `html.text(text,
+// options)`. `tree` (op 0) asks for what `htmlframe` builds as well. Options are checked here,
+// so a wrong one fails the call with words that say what it takes.
+part HT needs WX
+  fn html(op, text, options, tree) as HT
+    let name = op ? "html.text" : "html.clean"
+    if typeof text != "string"
+      throw Error(`${name}: the first thing is the HTML, as a string`)
+    let o = options || {}
+    let encoder = new TextEncoder()
+    let doc = encoder.encode(text)
+    let wasm = wait WX(html, HTW)
+    wasm.reset()
+    // Copies bytes into the module's memory and says where they are.
+    fn put(bytes)
+      let at = wasm.alloc(bytes.length)
+      if !at && bytes.length
+        throw Object.assign(Error(`${name}: there is not enough memory for this document`), {kind: "memory"})
+      new Uint8Array(wasm.memory.buffer, at, bytes.length).set(bytes)
+      return at
+    fn answer() = new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.out_ptr(), wasm.out_len()))
+    try
+      if op == 1
+        let at = put(doc)
+        wasm.text(at, doc.length, o.links == false ? 0 : 1)
+        return answer()
+      let mode = ["block", "proxy", "allow"].indexOf(o.images ?? "block")
+      if mode < 0
+        throw Error(`${name}: images is "block", "proxy" or "allow", not ${JSON.stringify(o.images)}`)
+      let through = String(o.proxy ?? "")
+      let proxy = encoder.encode(through)
+      if mode == 1 && !(through.startsWith("https://") || through.startsWith("http://") || through.startsWith("/"))
+        throw Error(`${name}: images "proxy" needs proxy, an address (https://… or /…) with {url} where the picture's goes`)
+      let ids = Object.entries(o.cid || {}).map(([k, v]) => [encoder.encode(String(k)), encoder.encode(String(v))])
+      let size = 2 + 4 + proxy.length + 4 + ids.reduce((n, [k, v]) => n + 8 + k.length + v.length, 0) + 4 + doc.length
+      let packed = new Uint8Array(size)
+      let view = new DataView(packed.buffer)
+      packed[0] = mode
+      packed[1] = (o.styles == false ? 0 : 1) | (tree ? 2 : 0)
+      let at = 2
+      fn text(bytes)
+        view.setUint32(at, bytes.length, true)
+        packed.set(bytes, at + 4)
+        at += 4 + bytes.length
+      text(proxy)
+      view.setUint32(at, ids.length, true)
+      at += 4
+      for [k, v] in ids
+        text(k)
+        text(v)
+      text(doc)
+      if wasm.clean(put(packed), size)
+        throw Error(`${name}: the call could not be read`)
+      return JSON.parse(answer())
+    catch x
+      // (A module that ran out of memory stops instead of saying so: it is not used again.)
+      if x instanceof WebAssembly.RuntimeError
+        html.instance = 0
+        throw Object.assign(Error(`${name}: there is not enough memory for this document`), {kind: "memory"})
+      throw x

@@ -18,10 +18,12 @@
 
 host Bun, require, process, WebSocket, URL
 
-part TCP needs STOP BYF
+part TCP needs STOP BYF uses LSN
   let tcpSockets as tcs = new Set()
   let tcpPoolsHeld as tcpl = new Map()
   let tcpStopping as tcsw = false
+  // (How much a listened connection holds unread before it is paused.)
+  let tcpHigh as tchi = 262144
 
   fn tcpWait() as tcw
     let said = process.env.MOTE_NET_TIMEOUT
@@ -93,7 +95,7 @@ part TCP needs STOP BYF
   // A connection's state, and the handlers the host calls: one set, for the socket the
   // connection is on now (after `startTls`, the new one; the old one's calls are not heard).
   fn tcpState(host, port, o) as tcsn
-    let state = {host, port, o, socket: none, held: new Uint8Array(0), at: 0, ended: false, closed: false, error: none, tls: false, wakers: [], drains: [], pool: o.pool ?? "", notes: new Map(), opening: none}
+    let state = {host, port, o, socket: none, held: new Uint8Array(0), at: 0, ended: false, closed: false, error: none, tls: false, wakers: [], drains: [], pool: o.pool ?? "", notes: new Map(), opening: none, remote: {address: host, port}, local: {address: "", port: 0}, paused: false, skip: none}
     state.wake = () =>
       for waker in state.wakers.splice(0)
         waker()
@@ -114,6 +116,12 @@ part TCP needs STOP BYF
         joined.set(fresh, left)
         state.held = joined
         state.at = 0
+        // (A connection a `server listen` accepted is paused while much waits unread, and goes
+        // on as it is read: a sender faster than the program is held back, not let fill memory.)
+        // (Not while a read waits for more: it is what the read wants.)
+        if o.listen && !state.paused && joined.length > tcpHigh && !state.wakers.length
+          state.paused = true
+          socket.pause?.()
         state.wake()
       drain: socket =>
         if socket != state.socket
@@ -147,6 +155,13 @@ part TCP needs STOP BYF
       handshake: (socket, success, authorizationError) =>
         if !state.opening
           return
+        // (This side is the server: the handshake is all; who the client is is not asked.)
+        if o.listen
+          if success
+            state.opening.ok(socket)
+          else
+            state.opening.no(tcpFailed(`tcp: the TLS handshake with ${host}:${port} failed (${authorizationError?.code ?? authorizationError?.message ?? authorizationError})`, "tls"))
+          return
         let wrong = success ? tcpTlsCheck(socket, host, state.o, authorizationError) : `the TLS handshake with ${host}:${port} failed (${authorizationError?.code ?? authorizationError?.message ?? authorizationError})`
         if wrong
           state.opening.no(tcpFailed(`tcp: ${wrong}`, "tls"))
@@ -161,14 +176,21 @@ part TCP needs STOP BYF
   // Waits until `ready()` is true (or the connection is over), at most `ms` (0: no limit).
   fn tcpWaitFor(state, ms, what, ready) as tcwf
     let deadline = ms ? Date.now() + ms : 0
+    tcpSkip(state)
     while !ready()
       if state.error
         throw state.error
       if state.ended
         return false
+      // (A listened connection, once the back end is stopping: a read that would wait does not.)
+      if state.o.listen?.stopping
+        throw tcpFailed(`tcp: the back end is stopping (a read from ${state.host}:${state.port} would have waited)`, "stopping")
       let left = deadline ? deadline - Date.now() : 0
       if deadline && left <= 0
         throw tcpFailed(`tcp: ${state.host}:${state.port} sent ${what} in ${ms} ms`, "timeout")
+      if state.paused
+        state.paused = false
+        state.socket?.resume?.()
       let timer = none
       wait new Promise(ok =>
         state.wakers.push(ok)
@@ -176,7 +198,21 @@ part TCP needs STOP BYF
           timer = setTimeout(ok, left)
       )
       clearTimeout(timer)
+      tcpSkip(state)
     return true
+
+  // What is left of a part that was too long (`toobig`), let go as it comes: the next read
+  // begins after its end.
+  fn tcpSkip(state) as tcsk
+    if !state.skip
+      return
+    let found = findBytes(state.held, state.skip, state.at)
+    if found < 0
+      let keep = Math.max(state.at, state.held.length - state.skip.length + 1)
+      tcpTakeBytes(state, keep - state.at)
+      return
+    tcpTakeBytes(state, found + state.skip.length - state.at)
+    state.skip = none
 
   fn tcpTakeBytes(state, n) as tctk
     let out = state.held.slice(state.at, state.at + n)
@@ -184,7 +220,35 @@ part TCP needs STOP BYF
     if state.at == state.held.length
       state.held = new Uint8Array(0)
       state.at = 0
+    if state.paused && state.held.length - state.at < tcpHigh / 4
+      state.paused = false
+      state.socket?.resume?.()
     return out
+
+  // TLS on the connection as it stands: what was not yet read is let go (it was sent before the
+  // handshake, in the clear, and is no part of what comes after). The handshake is begun before
+  // this first waits, so that a listened connection that is TLS from its first byte is upgraded
+  // before any of it is heard.
+  fn tcpUpgrade(state, options) as tcup
+    state.held = new Uint8Array(0)
+    state.at = 0
+    state.skip = none
+    let old = state.socket
+    if state.paused
+      state.paused = false
+      old.resume?.()
+    let upgraded = wait tcpConnect(state, {tls: true, start: () =>
+      // (This side the server: through a TLS listener of the runtime's own, `listenTls`.)
+      if state.o.listen
+        LSNT(state, options)
+        return none
+      let pair = old.upgradeTLS({tls: options, socket: state.handlers})
+      state.socket = pair[1]
+      return none
+    })
+    state.socket = upgraded
+    state.tls = true
+    return none
 
   fn tcpLimit(state, given) as tcl = given != none ? given : state.o.timeout != none ? state.o.timeout : tcpWait()
 
@@ -243,6 +307,7 @@ part TCP needs STOP BYF
         let address = wait tcpLookup(host)
         state.socket = wait tcpConnect(state, {tls, start: () => Bun.connect({hostname: address, port, allowHalfOpen: true, tls: tls ? tcpTlsOptions(host, o) : undefined, socket: state.handlers})})
         state.tls = tls
+        state.remote = {address, port}
         me = tcpHandle(state)
     catch e
       me?.close()
@@ -253,6 +318,7 @@ part TCP needs STOP BYF
     if room
       room.held = Math.max(0, room.held - 1)
       room.out += 1
+    state.local = {address: String(state.socket?.localAddress ?? ""), port: +(state.socket?.localPort ?? 0)}
     return me
 
   // A host's first address (an address is its own); a name with none fails, as "lookup".
@@ -300,7 +366,13 @@ part TCP needs STOP BYF
       if !there
         throw state.error ?? tcpFailed(`tcp: ${state.host}:${state.port} ended the connection with ${state.held.length - state.at} of the ${n} bytes asked for`, "closed")
       return tcpTakeBytes(state, n)
-    fn readUntil(delimiter, ms)
+    // (`cap`: the most bytes the part may be. Past it the read fails, `toobig`, and the rest
+    // of the part is let go as it comes: the next read begins after its end.)
+    fn tooLong(needle, cap, what)
+      state.skip = needle
+      tcpSkip(state)
+      return tcpFailed(`tcp: ${what} from ${state.host}:${state.port} is longer than ${cap} bytes`, "toobig")
+    fn readUntil(delimiter, ms, cap)
       let needle = typeof delimiter == "string" ? new TextEncoder().encode(delimiter) : delimiter
       if !needle?.length
         throw tcpFailed("tcp: readUntil takes what ends the part: a text or bytes, not empty", "invalid")
@@ -308,7 +380,11 @@ part TCP needs STOP BYF
       let found = -1
       let looked = state.at
       let there = wait tcpWaitFor(state, tcpLimit(state, ms), "no end of the part", () =>
+        if looked < state.at
+          looked = state.at
         found = findBytes(state.held, needle, looked)
+        if cap != none && (found >= 0 ? found - state.at : state.held.length - state.at - needle.length + 1) > cap
+          throw tooLong(needle, cap, "a part")
         if found < 0
           looked = Math.max(state.at, state.held.length - needle.length + 1)
           if state.held.length - state.at > max
@@ -320,15 +396,24 @@ part TCP needs STOP BYF
       let out = tcpTakeBytes(state, found - state.at)
       tcpTakeBytes(state, needle.length)
       return out
-    fn readSome(ms)
+    fn readSome(ms, cap)
       let there = wait tcpWaitFor(state, tcpLimit(state, ms), "nothing", () => state.held.length > state.at)
       if !there
         if state.error
           throw state.error
         return none
-      return tcpTakeBytes(state, state.held.length - state.at)
-    fn line(ms)
-      let there = wait tcpWaitFor(state, tcpLimit(state, ms), "no line", () => state.held.indexOf(10, state.at) >= 0)
+      let n = state.held.length - state.at
+      return tcpTakeBytes(state, cap != none && cap >= 1 ? Math.min(n, cap) : n)
+    fn line(ms, cap)
+      let there = wait tcpWaitFor(state, tcpLimit(state, ms), "no line", () =>
+        let end = state.held.indexOf(10, state.at)
+        // (A line's end is not counted: "\r\n" or "\n".)
+        if cap != none
+          let size = end >= 0 ? end - state.at - (end > state.at && state.held[end - 1] == 13 ? 1 : 0) : state.held.length - state.at - 1
+          if size > cap
+            throw tooLong(new Uint8Array([10]), cap, "a line")
+        return end >= 0
+      )
       if !there
         if state.error
           throw state.error
@@ -367,18 +452,17 @@ part TCP needs STOP BYF
       checkOpen("startTls")
       if state.tls
         throw tcpFailed(`tcp: the connection to ${state.host}:${state.port} is already TLS`, "invalid")
-      let more = {...state.o, ...options}
-      state.o = more
-      state.held = new Uint8Array(0)
-      state.at = 0
-      let old = state.socket
-      let upgraded = wait tcpConnect(state, {tls: true, start: () =>
-        let pair = old.upgradeTLS({tls: tcpTlsOptions(state.host, more), socket: state.handlers})
-        state.socket = pair[1]
+      // (On a connection a `server listen` accepted, this side is the server: its certificate is
+      // the one given, or the listener's `cert=` and `key=` as they are now.)
+      if state.o.listen
+        let given = options ?? {}
+        let pair = given.cert != none ? {cert: tcpPem(given.cert), key: String(given.key ?? "")} : LSNP(state.o.listen)
+        if !pair?.cert || !pair?.key
+          throw tcpFailed(`tcp: startTls on a connection \`server listen ${state.o.listen.name}\` accepted needs a certificate and its key: cert= and key= on the listener, or startTls({cert, key})`, "invalid")
+        wait tcpUpgrade(state, pair)
         return none
-      })
-      state.socket = upgraded
-      state.tls = true
+      state.o = {...state.o, ...options}
+      wait tcpUpgrade(state, tcpTlsOptions(state.host, state.o))
       return none
     fn end()
       if state.socket && !state.closed
@@ -392,13 +476,28 @@ part TCP needs STOP BYF
           state.socket?.end()
         catch
           state.closed = true
-        try
-          state.socket?.terminate?.()
-        catch
-          state.closed = true
+        // (TLS a listener's runtime ended, `listenTls`: what was last written goes on through
+        // the pipe before its end does, so nothing is cut short here; what has not ended in
+        // ten seconds is.)
+        if state.raw
+          let raw = state.raw
+          let socket = state.socket
+          setTimeout(() =>
+            try
+              socket?.terminate?.()
+              raw.terminate?.()
+            catch
+              state.closed = true
+          , 10000).unref?.()
+        else
+          try
+            state.socket?.terminate?.()
+          catch
+            state.closed = true
         state.wake()
       tcpSockets.delete(me)
       tcpPoolLeft(state)
+      state.gone?.()
       return none
     // Back to its pool, for the next `tcp.take` of it; closed if it has none, is closed, or
     // still holds bytes nobody read (it would hand them to whoever took it next).
@@ -433,6 +532,9 @@ part TCP needs STOP BYF
       get tls() => state.tls
       get open() => !state.closed && !state.ended && !state.error
       get pool() => state.pool
+      get remote() => state.remote
+      get local() => state.local
+      get stopping() => state.o.listen?.stopping == true
       read
       readUntil
       readSome
@@ -699,3 +801,306 @@ part WSC needs TCP
     }
     wsClients.add(me)
     return me
+
+// `server listen name(c) port=… ` + a block: connections the back end accepts below HTTP,
+// each handed to the block as a socket (the reads and writes of `tcp.open`'s, `c.remote`,
+// and `c.startTls()` as the server). `rows` is [[what to call it, its name, what it says,
+// its limit ([count, seconds]) or 0, the block]…], as the compiler wrote them.
+//
+// Each listener says its port (a number, or a setting's text), and may say `host` (where it
+// listens: every address unsaid), `tls` (TLS from the first byte), `cert` and `key` (PEM
+// files, read again when either changes), `timeout` (how long each read waits), `max` (how
+// many connections at once, 1000 unsaid) and `maxIp` (how many at once from one address, 20
+// unsaid), and `refuse` (what is written to one that is turned away, before it is closed).
+// One past a cap or its limit is turned away before the block sees it. The connection is
+// closed when the block ends, however it ends.
+//
+// Stopping: no new connection is taken; a read on one that is open that would wait fails at
+// once (kind "stopping"), so that the block can say goodbye and end; the blocks are waited
+// for (in what is left of MOTE_STOP_MS), and what is still open is closed with the rest.
+part LSN needs TCP LOG STOP CTX LIM BYF uses MD
+  let listeners as lsns = []
+
+  // The certificate and key of a listener, as its files are now: read again whenever either
+  // file changed since they were last read. A pair that cannot be read, or whose key is not
+  // the certificate's, is not taken: the one before it is kept (and the log says so).
+  fn listenPair(l) as LSNP
+    if !l.said.cert
+      return none
+    let fs = require("node:fs")
+    let stamp = ""
+    try
+      let a = fs.statSync(String(l.said.cert))
+      let b = fs.statSync(String(l.said.key))
+      stamp = `${a.mtimeMs}:${a.size}:${a.ino}|${b.mtimeMs}:${b.size}:${b.ino}`
+    catch e
+      if l.pair
+        return l.pair
+      throw tcpFailed(`tcp: \`server listen ${l.name}\` cannot read its certificate (${e?.code ?? e?.message ?? e})`, "tls")
+    if stamp == l.stamp
+      return l.pair
+    l.stamp = stamp
+    try
+      let pair = {cert: fs.readFileSync(String(l.said.cert), "utf8"), key: fs.readFileSync(String(l.said.key), "utf8")}
+      // (A key that is not the certificate's is found here, once, and not at every handshake.)
+      let crypto = require("node:crypto")
+      let x509 = new crypto.X509Certificate(pair.cert)
+      if !x509.checkPrivateKey(crypto.createPrivateKey(pair.key))
+        throw Error("the key is not the certificate's")
+      let first = !l.pair
+      l.pair = pair
+      logLine(first ? "debug" : "info", first ? "certificate read" : "certificate read again", none, {block: l.label, subject: x509.subject, until: x509.validTo})
+    catch e
+      // (Never the key's text: only what was wrong.)
+      let why = String(e?.code ?? e?.message ?? e).split("\n")[0]
+      if l.pair
+        logLine("warn", "certificate not taken: the one before it is kept", none, {block: l.label, why})
+        return l.pair
+      throw tcpFailed(`tcp: \`server listen ${l.name}\`'s certificate and key cannot be used (${why})`, "tls")
+    return l.pair
+
+  // The kinds a connection ends with that are the other side's doing, or the back end's stopping.
+  let listenQuiet as lsnq = ["timeout", "closed", "reset", "toobig", "tls", "stopping"]
+
+  // One connection: counted, turned away, or handed to the block.
+  fn listenAccept(l, socket) as lsna
+    let address = String(socket.remoteAddress ?? "")
+    let key = limitAddress(address)
+    let refuse = why =>
+      logLine("debug", "connection turned away", none, {block: l.label, address, why})
+      l.refused += 1
+      if l.said.refuse != none
+        try
+          socket.write(String(l.said.refuse))
+        catch
+          l.refused = l.refused
+      socket.end()
+    if l.stopping
+      return refuse("stopping")
+    if l.open >= l.max
+      return refuse("max")
+    if (l.from.get(key) ?? 0) >= l.maxIp
+      return refuse("maxIp")
+    if l.limit && limitTake(`listen ${l.name} ${key}`, l.limit[0], l.limit[1]) > 0
+      return refuse("limit")
+    l.open += 1
+    l.from.set(key, (l.from.get(key) ?? 0) + 1)
+    let state = tcpState(address, +(socket.remotePort ?? 0), {listen: l, timeout: l.said.timeout, max: 16777216})
+    state.socket = socket
+    state.remote = {address, port: +(socket.remotePort ?? 0)}
+    state.local = {address: String(socket.localAddress ?? ""), port: +(socket.localPort ?? 0)}
+    let counted = true
+    l.live.add(state)
+    state.gone = () =>
+      l.live.delete(state)
+      if !counted
+        return none
+      counted = false
+      l.open -= 1
+      let left = (l.from.get(key) ?? 1) - 1
+      if left > 0
+        l.from.set(key, left)
+      else
+        l.from.delete(key)
+    socket.data = state
+    let me = tcpHandle(state)
+    // (TLS from the first byte: the handshake is begun now, before anything sent is heard.)
+    let handshake = none
+    if l.said.tls
+      try
+        handshake = tcpUpgrade(state, listenPair(l))
+      catch e
+        handshake = Promise.reject(e)
+    let run = async () =>
+      try
+        if handshake
+          wait handshake
+        wait l.run(me)
+      finally
+        me.close()
+    let turn = context.run({user: none, cookie: none, block: l.label}, run).catch(e =>
+      if listenQuiet.includes(e?.sort)
+        context.run({user: none, cookie: none, block: l.label}, () => logLine("debug", "connection ended", none, {address, kind: e.sort, words: String(e.message)}))
+      else
+        logFailure("listen", l.label, e)
+    ).finally(() => l.turns.delete(turn))
+    l.turns.add(turn)
+
+  // The handlers every connection a listener accepts is heard through: each goes to its own.
+  // (Once its TLS is the runtime's listener's, `listenTls`, what comes on it is passed there.)
+  let listenHandlers as lsnh = {
+    data: (socket, chunk) => socket.data?.pipe ? pipeSend(socket.data.pipe.toTls, new Uint8Array(chunk)) : socket.data?.handlers?.data(socket, chunk)
+    drain: socket => socket.data?.pipe ? pipeFlush(socket.data.pipe.toRaw) : socket.data?.handlers?.drain(socket)
+    end: socket => socket.data?.pipe ? socket.data.pipe.inner?.end() : socket.data?.handlers?.end(socket)
+    close: (socket, e) =>
+      if socket.data?.pipe
+        socket.data.pipe.gone = true
+        socket.data.pipe.inner?.end()
+      socket.data?.handlers?.close(socket, e)
+    error: (socket, e) => socket.data?.handlers?.error(socket, e)
+  }
+
+  // One way of a pipe: what `to` has not yet taken is queued, and `from` is paused until it has.
+  fn pipeWay(from, to) as pipw = {from, to, queue: []}
+
+  fn pipeSend(way, chunk) as pips
+    if !way.to
+      way.queue.push(chunk)
+      return
+    if way.queue.length
+      way.queue.push(chunk)
+      return
+    let sent = way.to.write(chunk)
+    if sent < 0
+      return
+    if sent < chunk.length
+      way.queue.push(chunk.subarray(sent))
+      way.from?.pause?.()
+
+  fn pipeFlush(way) as pipf
+    while way.queue.length && way.to
+      let chunk = way.queue[0]
+      let sent = way.to.write(chunk)
+      if sent < 0
+        way.queue = []
+        return
+      if sent < chunk.length
+        way.queue[0] = chunk.subarray(sent)
+        return
+      way.queue.shift()
+    way.from?.resume?.()
+
+  // TLS on a connection a listener accepted, this side the server. (Bun's own upgrade of an
+  // accepted socket, `upgradeTLS`, crashes the process once that connection closes: Bun 1.2.)
+  // So the bytes are passed to a TLS listener of the runtime's own on 127.0.0.1, one for each
+  // certificate, over a connection of its own; the socket that listener accepts is the
+  // connection from then on, read and written as before. Which accepted socket is whose is
+  // known by the port the inner connection came from.
+  let tlsListeners as lsnt = new Map()
+
+  fn listenTlsOf(pair) as lsnto
+    let key = pair.cert + "\n" + pair.key
+    let term = tlsListeners.get(key)
+    if term
+      return term
+    term = {waiting: new Map(), early: new Map(), server: none}
+    term.server = Bun.listen({hostname: "127.0.0.1", port: 0, tls: {cert: pair.cert, key: pair.key}, socket: {
+      open: t =>
+        let state = term.waiting.get(t.remotePort)
+        if state
+          term.waiting.delete(t.remotePort)
+          t.data = state
+        else
+          term.early.set(t.remotePort, t)
+      handshake: (t, success, why) =>
+        let state = t.data
+        if !state?.opening
+          return
+        if success
+          // (At once: what the client sends with its last word of the handshake, as TLS 1.3
+          // lets it, comes in this same turn, and is this connection's.)
+          state.socket = t
+          state.opening.ok(t)
+        else
+          state.opening.no(tcpFailed(`tcp: the TLS handshake with ${state.host}:${state.port} failed (${why?.code ?? why?.message ?? why})`, "tls"))
+      data: (t, chunk) =>
+        // (Bun may tell what came before it tells the handshake that let it come: then the
+        // handshake is done.)
+        let state = t.data
+        if state && state.socket != t && state.opening
+          state.socket = t
+          state.opening.ok(t)
+        state?.handlers?.data(t, chunk)
+      drain: t => t.data?.handlers?.drain(t)
+      end: t => t.data?.handlers?.end(t)
+      close: (t, e) => t.data?.handlers?.close(t, e)
+      error: (t, e) => t.data?.handlers?.error(t, e)
+    }})
+    tlsListeners.set(key, term)
+    // (A certificate replaced leaves its listener to the connections it has: kept, at most eight.)
+    if tlsListeners.size > 8
+      let [first, old] = [...tlsListeners][0]
+      tlsListeners.delete(first)
+      try
+        old.server.stop(false)
+      catch
+        tlsListeners.delete(first)
+    return term
+
+  fn listenTls(state, pair) as LSNT
+    let term = listenTlsOf(pair)
+    let raw = state.socket
+    let pipe = {toTls: pipeWay(raw, none), toRaw: pipeWay(none, raw), inner: none, gone: false}
+    state.raw = raw
+    state.pipe = pipe
+    // (Until the inner connection is open, what comes is held for it.)
+    Bun.connect({hostname: "127.0.0.1", port: term.server.port, socket: {
+      open: inner =>
+        pipe.inner = inner
+        pipe.toTls.to = inner
+        pipe.toRaw.from = inner
+        if pipe.gone
+          inner.end()
+          return
+        let t = term.early.get(inner.localPort)
+        if t
+          term.early.delete(inner.localPort)
+          t.data = state
+        else
+          term.waiting.set(inner.localPort, state)
+        pipeFlush(pipe.toTls)
+      data: (inner, chunk) => pipeSend(pipe.toRaw, new Uint8Array(chunk))
+      drain: inner => pipeFlush(pipe.toTls)
+      end: inner => raw.end()
+      close: inner => raw.end()
+      connectError: (inner, e) =>
+        state.opening?.no(tcpFailed(`tcp: TLS could not begin (${e?.code ?? e?.message ?? e})`, "tls"))
+    }}).catch(e => state.opening?.no(tcpFailed(`tcp: TLS could not begin (${e?.code ?? e?.message ?? e})`, "tls")))
+
+  onStop(47, () =>
+    for term in tlsListeners.values()
+      try
+        term.server.stop(true)
+      catch
+        term.server = none
+  )
+
+  fn listenStart(rows) as LSN
+    for [label, name, said, limit, run] in rows
+      let port = typeof said.port == "string" ? +said.port.trim() : said.port
+      let l = {label, name, said, limit: limit || none, run, port, open: 0, from: new Map(), turns: new Set(), live: new Set(), refused: 0, stopping: false, server: none, pair: none, stamp: "", max: said.max ?? 1000, maxIp: said.maxIp ?? 20}
+      listeners.push(l)
+    // (Once the back end has started and its models are open, as `server start` runs.)
+    fn begin()
+      if typeof modelOpened != "undefined"
+        wait modelOpened()
+      for l in listeners
+        if !Number.isInteger(l.port) || l.port < 1 || l.port > 65535
+          logLine("error", "cannot listen", none, {block: l.label, words: `${JSON.stringify(l.said.port)} is not a port (1 to 65535)`})
+          process.exit(1)
+        try
+          // (A certificate that cannot be used is said now, not at the first connection.)
+          listenPair(l)
+          l.server = Bun.listen({hostname: l.said.host ?? "0.0.0.0", port: l.port, allowHalfOpen: true, socket: {...listenHandlers, open: socket => listenAccept(l, socket)}})
+        catch e
+          // (A mail exchanger that does not take mail must not look as if it were up.)
+          logLine("error", "cannot listen", none, {block: l.label, port: l.port, words: String(e?.message ?? e)})
+          process.exit(1)
+        logLine(STQ, "listening", none, {block: l.label, address: `${l.said.host ?? "0.0.0.0"}:${l.server.port}`, tls: l.said.tls == true})
+    onStop(9, () =>
+      for l in listeners
+        l.stopping = true
+        try
+          l.server?.stop(false)
+        catch
+          l.stopping = true
+        // (Each read that waits is woken, to find that the back end is stopping.)
+        for state in [...l.live]
+          state.wake()
+    )
+    onStop(44, async until =>
+      let all = listeners.flatMap(l => [...l.turns])
+      if all.length
+        wait Promise.race([Promise.all(all), new Promise(ok => setTimeout(ok, Math.max(0, until - Date.now())))])
+    )
+    begin().catch(e => logFailure("listen", "mote", e))

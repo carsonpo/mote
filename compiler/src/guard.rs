@@ -868,6 +868,10 @@ pub fn plan(body: &Body, schema: &Schema, errs: &mut Vec<Diag>) -> Plan {
     for it in &body.items {
         let Item::Func { name, params, types, thread, every, guard, pos, .. } = it else { continue };
         let Some(g) = guard else { continue };
+        // (A `server listen`'s `limit` is its own: listen.rs.)
+        if *thread == crate::listen::LISTEN {
+            continue;
+        }
         if !matches!(*thread, 3 | 4 | 8) {
             // (`requires` on anything else is said by the checker, H094; a `limit` is said here.)
             if g.limit.is_some() {

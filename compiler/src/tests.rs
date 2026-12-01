@@ -478,6 +478,81 @@ fn inflate_reads_what_gzip_wrote_and_refuses_damage() {
     }
 }
 
+/// A stream inflated a piece at a time: pieces of every size (one byte; codes and headers
+/// cut anywhere), a little given each time, the state handed from step to step as bytes.
+#[test]
+fn inflate_goes_on_from_its_state_piece_by_piece() {
+    use crate::flate::*;
+    let random: Vec<u8> = {
+        let mut x = 11u32;
+        (0..90_000)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            })
+            .collect()
+    };
+    let mut mixed = sample(200_000, 7);
+    mixed.extend(&random);
+    mixed.extend(vec![b'z'; 70_000]);
+    mixed.extend(sample(50_000, 8));
+    let cases: Vec<Vec<u8>> =
+        vec![vec![], b"a".to_vec(), sample(300, 2), random.clone(), mixed, include_bytes!("types.rs").to_vec()];
+    // Each step is handed what is left of the last piece and at most `piece` more, and gives
+    // at most `max`. Gives what came out, where the stream ended, and its CRC; or the error.
+    let through = |d: &[u8], piece: usize, max: usize| -> Result<(Vec<u8>, usize, u32), Error> {
+        let (mut state, mut at, mut out) = (Vec::new(), 0, Vec::new());
+        let mut held: Vec<u8> = Vec::new();
+        loop {
+            let more = &d[at..(at + piece).min(d.len())];
+            at += more.len();
+            held.extend_from_slice(more);
+            let step = inflate_more(&state, &held, max)?;
+            assert!(step.out.len() <= max + 258);
+            out.extend(&step.out);
+            held.drain(..step.used);
+            state = step.state;
+            assert_eq!(step.total as usize, out.len());
+            if step.done {
+                return Ok((out, at - held.len(), step.crc));
+            }
+            if at == d.len() && step.out.is_empty() && step.used == 0 {
+                return Err(Error::Short);
+            }
+        }
+    };
+    for c in &cases {
+        for level in [1, 6] {
+            let mut d = deflate(c, level);
+            let end = d.len();
+            d.extend(b"TRAILER");
+            for (piece, max) in
+                [(1, 1 << 20), (3, 7), (7, 1000), (64, 1), (4096, 65536), (1 << 20, 300), (1 << 22, 1 << 22)]
+            {
+                let (out, used, crc) = through(&d, piece, max).unwrap();
+                assert_eq!(&out, c, "{} bytes, level {level}, pieces of {piece}, {max} at most", c.len());
+                assert_eq!(used, end, "where the stream ends");
+                assert_eq!(crc, crc32(c));
+            }
+        }
+    }
+    // A stream cut short is never done; damage is an error, never a panic.
+    let d = deflate(&sample(20_000, 9), 6);
+    for cut in [0, 1, d.len() / 2, d.len() - 1] {
+        assert_eq!(through(&d[..cut], 50, 1000).err(), Some(Error::Short), "cut at {cut}");
+    }
+    assert_eq!(inflate_more(&[], &[0x03, 0x02, 0x00], 100).err(), Some(Error::Damaged));
+    assert_eq!(inflate_more(&[1, 2, 3], &d, 100).err(), Some(Error::Damaged));
+    let mut x = 5u32;
+    for _ in 0..2000 {
+        let mut d = d.clone();
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+        let at = x as usize % d.len();
+        d[at] ^= 1 << (x >> 29);
+        let _ = through(&d, 1 + (x as usize >> 20) % 300, 1 + (x as usize >> 8) % 5000);
+    }
+}
+
 fn frame(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut f = (files.len() as u32).to_le_bytes().to_vec();
     for (n, d) in files {

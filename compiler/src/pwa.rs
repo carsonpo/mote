@@ -180,8 +180,103 @@ pub struct Icon {
     pub mime: &'static str,
 }
 
+/// What an installed app is beside its name and icons, as the `app` line says it: a fixed `id`
+/// and `scope`, what may be shared into it, the links it handles and the files it opens, and
+/// the shortcuts on its icon. Unsaid, each is what it was before there were any.
+#[derive(Default, Clone)]
+pub struct Installed {
+    /// `id="mail"`: the app's own name to the browser, kept as the app moves (unsaid: `./`).
+    pub id: Option<String>,
+    /// `scope="/mail/"`: which addresses are the app's (unsaid: `./`, the folder of the page).
+    pub scope: Option<String>,
+    /// `share="text links image/* .eml"`: a share target. The kinds of files it takes, if any.
+    pub share: Option<Vec<String>>,
+    /// `handles="mailto"`: the links it opens (`protocol_handlers`).
+    pub handles: Vec<String>,
+    /// `opens=".eml .mbox"`: the files the system opens with it (`file_handlers`).
+    pub opens: Vec<String>,
+    /// `shortcuts="New message: #/compose; Inbox: #/inbox"`: on the app's icon.
+    pub shortcuts: Vec<(String, String)>,
+}
+
+/// The media type a file's ending is opened as (a file handler names both).
+fn kind_of(ending: &str) -> &'static str {
+    match ending.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "eml" => "message/rfc822",
+        "mbox" => "application/mbox",
+        "ics" => "text/calendar",
+        "vcf" => "text/vcard",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+impl Installed {
+    /// The manifest's fields for it, each after a comma; "" when nothing is said.
+    fn fields(&self) -> String {
+        let mut o = String::new();
+        let list = |xs: &[String]| xs.iter().map(|x| json_strict(x)).collect::<Vec<_>>().join(",");
+        if let Some(kinds) = &self.share {
+            let files = if kinds.is_empty() {
+                String::new()
+            } else {
+                format!(",\"files\":[{{\"name\":\"files\",\"accept\":[{}]}}]", list(kinds))
+            };
+            o.push_str(&format!(",\"share_target\":{{\"action\":\"./mote-share\",\"method\":\"POST\",\"enctype\":\"multipart/form-data\",\"params\":{{\"title\":\"title\",\"text\":\"text\",\"url\":\"url\"{files}}}}}"));
+        }
+        if !self.handles.is_empty() {
+            let one: Vec<String> = self
+                .handles
+                .iter()
+                .map(|p| format!("{{\"protocol\":{},\"url\":\"./?mote-link=%s\"}}", json_strict(p)))
+                .collect();
+            o.push_str(&format!(",\"protocol_handlers\":[{}]", one.join(",")));
+        }
+        if !self.opens.is_empty() {
+            // (Grouped by kind, each kind once, in the order first said.)
+            let mut kinds: Vec<(&str, Vec<String>)> = Vec::new();
+            for e in &self.opens {
+                let k = kind_of(e);
+                match kinds.iter_mut().find(|(n, _)| *n == k) {
+                    Some((_, es)) => es.push(e.clone()),
+                    None => kinds.push((k, vec![e.clone()])),
+                }
+            }
+            let accept: Vec<String> =
+                kinds.iter().map(|(k, es)| format!("{}:[{}]", json_strict(k), list(es))).collect();
+            o.push_str(&format!(",\"file_handlers\":[{{\"action\":\"./\",\"accept\":{{{}}}}}]", accept.join(",")));
+        }
+        if !self.shortcuts.is_empty() {
+            let one: Vec<String> = self
+                .shortcuts
+                .iter()
+                .map(|(n, u)| format!("{{\"name\":{},\"url\":{}}}", json_strict(n), json_strict(u)))
+                .collect();
+            o.push_str(&format!(",\"shortcuts\":[{}]", one.join(",")));
+        }
+        o
+    }
+}
+
 /// (A file read as JSON: a `<` in the app's name is `\u003c`, not JavaScript's `\x3c`.)
+#[cfg(test)]
 pub fn manifest(title: &str, theme: &str, icons: &[Icon]) -> String {
+    manifest_with(title, theme, icons, &Installed::default())
+}
+
+/// The manifest, with what the `app` line says of the installed app.
+pub fn manifest_with(title: &str, theme: &str, icons: &[Icon], said: &Installed) -> String {
     let icons: Vec<String> = icons
         .iter()
         .map(|i| {
@@ -194,10 +289,13 @@ pub fn manifest(title: &str, theme: &str, icons: &[Icon]) -> String {
         })
         .collect();
     format!(
-        "{{\"name\":{0},\"short_name\":{0},\"id\":\"./\",\"start_url\":\"./\",\"scope\":\"./\",\"display\":\"standalone\",\"background_color\":\"#ffffff\",\"theme_color\":{1},\"icons\":[{2}]}}",
+        "{{\"name\":{0},\"short_name\":{0},\"id\":{3},\"start_url\":\"./\",\"scope\":{4},\"display\":\"standalone\",\"background_color\":\"#ffffff\",\"theme_color\":{1},\"icons\":[{2}]{5}}}",
         json_strict(title),
         json_strict(theme),
-        icons.join(",")
+        icons.join(","),
+        json_strict(said.id.as_deref().unwrap_or("./")),
+        json_strict(said.scope.as_deref().unwrap_or("./")),
+        said.fields()
     )
 }
 
@@ -223,7 +321,7 @@ pub fn hash(parts: &[&[u8]]) -> String {
 /// `ahead`: the back end sends each page drawn, with its data (`render=ahead`): a page is then
 /// asked of the back end first, and the stored one is for when it cannot be reached (it holds
 /// the data of the day it was stored).
-pub fn service_worker(title: &str, build: &str, files: &[String], push: bool, ahead: bool) -> String {
+pub fn service_worker(title: &str, build: &str, files: &[String], push: bool, ahead: bool, more: &More) -> String {
     let slug: String =
         title.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let prefix = format!("mote:{slug}:");
@@ -249,15 +347,131 @@ e.respondWith(caches.open(C).then(c=>c.match(r,{{ignoreSearch:true}})).then(m=>m
         },
         b = json_str(build),
         a = list.join(",")
-    ) + if push {
-        // What arrives is shown, and keeps what it was sent with ({id, title, body, url, data}). A press
-        // closes it; then the window in front (or any) is told which one was pressed and brought forward,
-        // or, with no window, the app is opened at the note's `url`.
-        PUSH
-    } else {
-        ""
+    ) + &more.push_part(push, title, false)
+        + &more.share_part()
+}
+
+/// What the worker carries beyond its build, by what the program says: its own push handler
+/// (`on push.received`, sw.rs), notifications with buttons (`notify.show(…, {actions})`), and a
+/// share target (`app … share=`). All false: the worker is the bytes it was before there were any.
+#[derive(Default)]
+pub struct More {
+    /// `on push.received`: the worker loads `push.js`, and hands each push to it.
+    pub handler: bool,
+    /// A press is told with the button pressed, and a window opened for one is told too.
+    pub actions: bool,
+    /// `share=`: the POST of a share is taken here (`./mote-share`), and the page sent to it.
+    pub share: bool,
+    /// The pages show calls' rings (`rtc.rings()`) and the program notifies: a ring pushed by the
+    /// back end is shown with Answer and Decline, and closed when it is over (`RING`).
+    pub rings: bool,
+}
+
+/// What a worker shows for a push whose handler showed nothing (or failed, or is not the build's):
+/// a browser requires a notification for each push. The app's name and these words, never
+/// anything the push carried.
+pub const DEFAULT_BODY: &str = "Something new";
+
+impl More {
+    fn push_part(&self, push: bool, title: &str, ask: bool) -> String {
+        if !push && !self.handler {
+            return String::new();
+        }
+        // (A ring is the runtime's own, heard before anything else: what follows never sees one.)
+        let ring = if self.rings { RING } else { "" };
+        ring.to_string() + &self.rest_part(title, ask)
+    }
+
+    fn rest_part(&self, title: &str, ask: bool) -> String {
+        if !self.handler && !self.actions {
+            // What arrives is shown, and keeps what it was sent with ({id, title, body, url, data}). A press
+            // closes it; then the window in front (or any) is told which one was pressed and brought forward,
+            // or, with no window, the app is opened at the note's `url`.
+            return PUSH.into();
+        }
+        let mut o = String::new();
+        if self.handler {
+            // The handler: `push.js`, a file of the build (sw.rs). Loaded as the worker starts, as
+            // a browser lets a worker load a script only then; a worker whose file could not be had
+            // has no handler, and shows the default.
+            o.push_str(&format!("let H$,R$;try{{importScripts(\"{}\");H$=self.MPF}}catch{{}}", crate::sw::FILE));
+            // Whether the handler is the one of the build the app runs: under `update=ask`, the text
+            // of the one loaded is held against the build's own kept copy (whose SHA-256 its list
+            // names); else the worker is the build's, and so is what it loaded.
+            if ask {
+                o.push_str("let V$=async()=>{if(!H$)return false;const n=await G(\"now\"),c=n&&await caches.open(P+n),m=c&&await c.match(\"push.js\");return!!m&&await m.text()==\"self.MPF=\"+H$+\";\"};");
+            } else {
+                o.push_str("let V$=async()=>!!H$;");
+            }
+            let t = json_str(title);
+            o.push_str(&format!(
+                "addEventListener(\"push\",e=>e.waitUntil((async()=>{{let d=null;if(e.data){{try{{d=e.data.json()}}catch{{d=e.data.text()}}}}const n=self.__motenotes||0;\
+try{{if(await V$())await(R$||=H$())(d)}}catch(x){{console.warn(\"mote: on push.received failed: \"+(x&&x.message||x))}}\
+if((self.__motenotes||0)==n)await registration.showNotification({t},{{body:{b},data:{{id:0,title:{t},body:{b},url:\"\",data:null}}}})}})()));",
+                b = json_str(DEFAULT_BODY)
+            ));
+        } else {
+            o.push_str(PUSH_SHOW);
+        }
+        o.push_str(CLICK);
+        o
+    }
+
+    fn share_part(&self) -> String {
+        if !self.share {
+            return String::new();
+        }
+        SHARE.into()
     }
 }
+
+/// The share target's POST (`share_target`, at `./mote-share`): what came in (title, text, url
+/// and files) is kept in the database `mote:handed` under a new id, and the page is sent to
+/// `?mote-handed=<id>`, where it takes it (`on app.handed`, runtime/page/delivery.mote, APH).
+const SHARE: &str = "addEventListener(\"fetch\",e=>{const r=e.request,u=new URL(r.url),s=new URL(registration.scope).pathname;if(r.method!=\"POST\"||u.origin!=location.origin||u.pathname!=s+\"mote-share\")return;\
+e.respondWith((async()=>{const f=await r.formData(),i=crypto.randomUUID(),v={title:String(f.get(\"title\")||\"\"),text:String(f.get(\"text\")||\"\"),url:String(f.get(\"url\")||\"\"),files:f.getAll(\"files\").filter(x=>typeof x!=\"string\")};\
+await new Promise((ok,no)=>{const q=indexedDB.open(\"mote:handed\",1);q.onupgradeneeded=()=>q.result.createObjectStore(\"given\");q.onerror=()=>no(q.error);q.onsuccess=()=>{const d=q.result,t=d.transaction(\"given\",\"readwrite\");t.objectStore(\"given\").put(v,i);t.oncomplete=()=>{d.close();ok()};t.onerror=()=>no(t.error)}});\
+return Response.redirect(s+\"?mote-handed=\"+i,303)})())});";
+
+/// A call's ring, pushed by the back end (runtime/server/rtc.mote, part RTSP): `{ring: {id, s:
+/// "ringing", room, from, name, at, url}}` is shown as "<name> is calling" with Answer and
+/// Decline, under the tag `mote-ring:<id>`, until it is dealt with; `{ring: {id, s, name}}`, the
+/// ring over (answered, declined, missed), closes it. A browser wants something shown for every
+/// push, so then, unless a window of the app is in view, a quiet note of how it ended is shown
+/// under a tag of its own (`…:over`: never the ringing one's tag, which a browser may hold as one
+/// place until the first is gone). A ring the device shows already is not shown again.
+///
+/// Decline is the call `rtc.decline` (POST /rpc/rtc.decline, with the browser's own session).
+/// Answer, or a press on the notification itself (a browser that draws no buttons has only that),
+/// brings the app's window forward, or opens the app at the ring's `url`, and tells it
+/// `{mote: "answer", ring}`: `on rtc.answer` (part RTCA). Each listener stops the event there,
+/// so the program's own push handler and the press of other notifications never see a ring.
+const RING: &str = "addEventListener(\"push\",e=>{let d=null;try{d=e.data&&e.data.json()}catch{}const r=d&&typeof d==\"object\"?d.ring:null;if(!r||typeof r!=\"object\")return;e.stopImmediatePropagation();\
+const t=\"mote-ring:\"+r.id;e.waitUntil((async()=>{const o=await registration.getNotifications({tag:t});\
+if(r.s==\"ringing\"){if(o.length)return;const n=String(r.name||\"\")||\"Someone\";\
+return registration.showNotification(n+\" is calling\",{body:\"Answer to join the call.\",tag:t,requireInteraction:true,actions:[{action:\"answer\",title:\"Answer\"},{action:\"decline\",title:\"Decline\"}],\
+data:{ring:{id:String(r.id),room:String(r.room||\"\"),from:String(r.from||\"\"),name:String(r.name||\"\")},url:String(r.url||\"./\")}})}\
+for(const n of o)n.close();const w=await clients.matchAll({type:\"window\",includeUncontrolled:true});if(w.some(c=>c.focused||c.visibilityState==\"visible\"))return;\
+const s={missed:\"Missed call\",declined:\"Call declined\",answered:\"Call answered\"}[r.s]||\"Call ended\";\
+return registration.showNotification(s,{body:String(r.name||\"\"),tag:t+\":over\",silent:true,data:{ringOver:String(r.id)}})})())});\
+addEventListener(\"notificationclick\",e=>{const n=e.notification,k=n.data;if(!k||typeof k!=\"object\"||!(k.ring||k.ringOver))return;e.stopImmediatePropagation();n.close();\
+if(k.ring&&e.action==\"decline\")return e.waitUntil(fetch(\"/rpc/rtc.decline\",{method:\"POST\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify([k.ring.id])}).catch(()=>{}));\
+const m=k.ring?{mote:\"answer\",ring:k.ring}:null;\
+e.waitUntil(clients.matchAll({type:\"window\",includeUncontrolled:true}).then(async w=>{let c=w.find(c=>c.focused)||w.find(c=>c.visibilityState==\"visible\")||w[0];\
+if(!c){c=await clients.openWindow(k.url||\"./\");if(c&&m)c.postMessage(m);return}if(m)c.postMessage(m);return c.focus().catch(()=>{})}))});";
+
+/// What a push from the back end shows (as `PUSH`), with the buttons it names.
+const PUSH_SHOW: &str = "addEventListener(\"push\",e=>{let d={};try{d=e.data.json()}catch{d={title:e.data?e.data.text():\"\"}}if(!d||typeof d!=\"object\")d={title:String(d??\"\")};\
+const o={body:d.body,data:{id:d.id||0,title:String(d.title||\"\"),body:String(d.body||\"\"),url:String(d.url||\"\"),data:d.data??null}};\
+if(d.tag){o.tag=String(d.tag);if(d.renotify)o.renotify=true}if(d.silent)o.silent=true;\
+e.waitUntil(registration.showNotification(d.title||\"\",o))});";
+
+/// A press on a notification, or on one of its buttons: `{id, title, body, url, data, action}` to
+/// the window in front (or any), brought forward; with no window, the app is opened at the note's
+/// `url` and that window is told (it hears it once it listens, `on notify.opened`).
+const CLICK: &str = "addEventListener(\"notificationclick\",e=>{const n=e.notification,k=n.data,d=k&&typeof k==\"object\"?{...k}:{id:0,title:n.title,body:n.body||\"\",url:typeof k==\"string\"?k:\"\",data:null};d.action=e.action||\"\";n.close();\
+e.waitUntil(clients.matchAll({type:\"window\",includeUncontrolled:true}).then(async w=>{let c=w.find(c=>c.focused)||w.find(c=>c.visibilityState==\"visible\")||w[0];\
+if(!c){c=await clients.openWindow(d.url||\"./\");if(c)c.postMessage({mote:\"opened\",note:d});return}c.postMessage({mote:\"opened\",note:d});return c.focus().catch(()=>{})}))});";
 
 /// What a service worker does with a notification a server pushed, and with a press on one.
 const PUSH: &str = "addEventListener(\"push\",e=>{let d={};try{d=e.data.json()}catch{d={title:e.data?e.data.text():\"\"}}if(!d||typeof d!=\"object\")d={title:String(d??\"\")};\
@@ -286,7 +500,7 @@ if(!c)return clients.openWindow(d.url||\"./\");c.postMessage({mote:\"opened\",no
 ///
 /// `back`: the paths the back end answers itself (`server route`s, as written: `/hooks/:token`),
 /// which are never the page.
-pub fn service_worker_ask(title: &str, push: bool, back: &[String]) -> String {
+pub fn service_worker_ask(title: &str, push: bool, back: &[String], more: &More) -> String {
     let slug: String =
         title.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let prefix = format!("mote:{slug}:");
@@ -307,7 +521,7 @@ const L=async()=>(await fetch(\"build.txt\",{{cache:\"no-store\"}}).then(r=>r.ok
 let W;const U=()=>W||=(async()=>{{const t=await L();if(!t)return G(\"next\");const h=await X(new TextEncoder().encode(t)),n=await G(\"now\"),w=await G(\"next\");\
 if(h==n){{if(w){{await K(\"next\");await caches.delete(P+w)}}return\"\"}}\
 if(h!=w){{await F(t);await K(\"next\",h);if(w)await caches.delete(P+w)}}await T({{mote:\"update\",build:h}});return h}})().finally(()=>W=0);\
-addEventListener(\"install\",e=>e.waitUntil((async()=>{{if(!await G(\"now\")){{const t=await L();if(!t)throw Error(\"mote: no build.txt\");await K(\"now\",await F(t))}}await skipWaiting()}})()));\
+addEventListener(\"install\",e=>e.waitUntil((async()=>{{if(!await G(\"now\")){{const t=await L();if(!t)throw Error(\"mote: no build.txt\");await K(\"now\",await F(t))}}{v}await skipWaiting()}})()));\
 addEventListener(\"activate\",e=>e.waitUntil((async()=>{{const n=await G(\"now\"),w=await G(\"next\");\
 await Promise.all((await caches.keys()).filter(k=>k.startsWith(P)&&k!=M&&k!=P+n&&k!=P+w).map(k=>caches.delete(k)));await clients.claim()}})()));\
 const S=new URL(registration.scope).pathname;\
@@ -323,10 +537,16 @@ if(d.mote==\"check\")p.postMessage(await U().catch(()=>\"\"));\
 else if(d.mote==\"waiting\")p.postMessage(await G(\"next\"));\
 else if(d.mote==\"build\")p.postMessage(await G(\"now\"));\
 else if(d.mote==\"update\"){{const w=await G(\"next\"),n=await G(\"now\");if(!w)return p.postMessage(false);\
-await K(\"now\",w);await K(\"next\");await caches.delete(P+n);p.postMessage(true);await T({{mote:\"switched\",build:w}})}}}})())}});",
+await K(\"now\",w);await K(\"next\");await caches.delete(P+n);p.postMessage(true);await T({{mote:\"switched\",build:w}}){u}}}}})())}});",
         p = json_str(&prefix),
-        b = back.join(",")
-    ) + if push { PUSH } else { "" }
+        b = back.join(","),
+        // (With a push handler of the program's: the worker is asked to load the new build's `push.js`.)
+        // (And one whose `push.js` is not the one the build it keeps names is not installed: the
+        // worker there now stays, with the handler of the build the app runs.)
+        v = if more.handler { "if(!await V$())throw Error(\"mote: push.js is not the one of the build this app keeps\");" } else { "" },
+        u = if more.handler { ";registration.update().catch(()=>0)" } else { "" }
+    ) + &more.push_part(push, title, true)
+        + &more.share_part()
 }
 
 /// Standard base64, for wasm carried inside a page.

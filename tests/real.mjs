@@ -8,7 +8,8 @@
 // click(selector), type(text), key(name: "Escape", "Shift+ArrowLeft", "Mod+k"), eval(js), reload(), shot(png path), close(),
 // size(width, height), setFiles(selector, paths) for a file chooser, touch([fingers]) for real
 // fingers on it, and send(method, params) for any other protocol command; another(url) opens a second page
-// with cookies of its own (another person's browser) and gives its `page`; tab(url) another tab of the same browser.
+// with cookies of its own (another person's browser) and gives its `page`; tab(url) another tab of the same browser;
+// browser(method, params) a command to the browser itself (its processes, its permissions).
 import { spawn, execSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,6 +66,7 @@ const line = async (url) => {
 };
 // Every page opened, for what each one logged.
 const pages = [];
+let browserLine;
 const open = async (debuggerUrl) => {
 const { send, events } = await line(debuggerUrl);
 const errors = [];
@@ -262,6 +264,11 @@ const page = {
     await other.send("Page.navigate", { url });
     await sleep(300);
     return other;
+  },
+  // (One line to the browser, made when first wanted.)
+  async browser(method, params = {}) {
+    browserLine ??= line(wsUrl);
+    return (await browserLine).send(method, params);
   },
   send,
   events,

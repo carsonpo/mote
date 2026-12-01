@@ -395,7 +395,8 @@ What the back end does (`runtime/server/auth.mote`):
 
 - Accounts and sessions are rows in `mote_auth.sqlite` in the data folder,
   or in the folder `MOTE_ACCOUNTS` names
-  ([accounts several apps share](#accounts-several-apps-share)).
+  ([accounts several apps share](#accounts-several-apps-share)); or, where
+  the program keeps its models in Postgres, [there](#models-in-postgres).
 - A password is at least 8 characters, and is kept as an argon2id hash.
 - An email is trimmed and lower-cased; it must be unique. An account the
   program made may have none (`auth.create()`): any number do.
@@ -725,7 +726,8 @@ and `me` rules read it as they read anyone.
   a key that signs other things too is never made to sign a sign-in by
   being handed something else.
 - `auth.limit` is the back end's alone (`H092` in a page). It counts in the
-  memory of one process, as every [limit](#limits) does.
+  memory of one process, as every [limit](#limits) does (in Postgres, in
+  the database, for every back end).
 - With [usage](usage.md) on, `auth.create()` is a `signup` and
   `auth.signInAs` a `signin`, as above.
 
@@ -1137,6 +1139,194 @@ button "Export" press=go
   busy.
 - Refused when compiled (`H321`): in a page, outside a fn, or without a name.
 
+## Models in Postgres
+
+Give `MOTE_SQL` a Postgres connection string, and the models, with the
+stores of the back end's own that go with them, are kept there instead of
+in SQLite. Nothing in the program changes: the same build runs on either.
+
+```sh
+MOTE_SQL='postgres://app:…@db.example.com:5432/shop?sslmode=verify-full' bun dist/server/main.js
+```
+
+Several back ends of the program can then run at once, on as many
+machines, at the one database: each is the others' equal, as with
+[`MOTE_SQL=file:`](#several-apps-one-database), and none is told about the
+others. Unset, or `file:`, nothing here applies.
+
+| Kept in Postgres | |
+|---|---|
+| Every `model` (not `local model`): its rows, and its schema | made, and brought to each new build's, as in SQLite ([below](#the-schema-in-postgres)) |
+| A call's answer, kept by its id ([answered once](#a-call-is-answered-once)) | `mote_answered` |
+| The queue of [`job fn`](#later-job-fn)s | `mote_jobs`: a job is taken by one back end, of all of them |
+| [`migrate`](models.md) blocks run, [`server at`](#at-a-time-of-day) moments run, [`webhook.once`](#webhooks) ids | `mote_migrated`, `mote_ran`, `mote_webhooks` |
+| The leases of [`server every … once`](#server-every--once) and [`lock(name)`](#lockname-one-run-at-a-time) | `mote_lease` |
+| What one back end tells the others (the rows a turn changed, `changed`, `emit`) | `mote_changes`, a minute at a time |
+| Accounts and sessions: passwords' hashes, second factors' marks, acting as someone, API keys, the keys tokens are signed with | `mote_user`, `mote_session`, `mote_acting`, `mote_factor`, `mote_proven`, `mote_apikey`, `mote_tokenkey`, in place of `mote_auth.sqlite` |
+| The counts of [`limit`](#limits) and of sign-in tries (`auth.limit`, `MOTE_AUTH_LIMIT`) | `mote_limits`: counted once for every back end ([below](#accounts-and-limits-in-postgres)) |
+
+**Not in Postgres yet**: the inbox and devices of `notify`
+(`mote_notify.sqlite`), and stored files (a model's `file` fields: `files/`
+in the data folder). A program with accounts and no models keeps them in
+`mote_auth.sqlite`, whatever `MOTE_SQL` says.
+
+### Settings
+
+`MOTE_SQL` is the string the host gives (`postgres://` or
+`postgresql://`), a [secret](#secrets) like any other: it holds the
+password, and nothing the back end logs or answers says it.
+
+| | |
+|---|---|
+| `sslmode` | `disable`, `prefer` (unsaid), `require`, `verify-ca`, `verify-full`, as libpq has them. `require` encrypts and checks nothing; `verify-ca` and `verify-full` check the certificate and the host's name against this machine's authorities, or `MOTE_SQL_CA` (PEM) |
+| `pool`, `idle`, `pool_wait` | connections each back end keeps (10), how long one may stand idle (30000 ms), how long a call waits for one (10000 ms) |
+| `pooler` | `transaction` when a transaction pooler stands before the database (PgBouncer, Supavisor, Neon's, PlanetScale's); said by itself for port 6543 or a host whose name holds `pooler`. `pooler=none` says there is none |
+| `wait` | how long a write waits for another back end's turn: 5000 ms. Then it fails, as below |
+| `poll` | how often, in ms, a back end looks for what the others wrote when it has no connection that LISTENs: 250. `0`: by LISTEN alone |
+| `hostaddr`, `application_name`, `connect_timeout` | as libpq has them |
+| `MOTE_SQL_DIRECT` | the same database reached directly, where `MOTE_SQL` goes through a pooler: for what a pooler cannot carry (LISTEN). Given a pooler's address, it stops the back end as it starts |
+
+```sh
+# Behind a transaction pooler, and the database itself for LISTEN:
+MOTE_SQL='postgres://app:…@pooler.example.com:6543/shop?sslmode=require' \
+MOTE_SQL_DIRECT='postgres://app:…@db.example.com:5432/shop?sslmode=require' \
+  bun dist/server/main.js
+```
+
+### What a write and a read are
+
+- **Writes take turns across every back end**, as they do across calls in
+  one: a turn (an operation that writes, an `atomic` block) is a
+  transaction that takes one lock of the database's first
+  (`pg_advisory_xact_lock`, a lock of the transaction, which a transaction
+  pooler carries), and holds it to its COMMIT. So what a turn reads it can
+  count on until it ends: two back ends that add the same `unique` value or
+  key at the same moment, one is told `… is taken`, and an `atomic` that
+  reads a count and writes it plus one never loses one. It is SQLite's one
+  writer, kept across machines: a serializable transaction retried on
+  conflict would let more turns run at once, but not run a block that
+  waits on a hook, a job or the program's own code a second time.
+- **A write that waits longer than `wait`** fails with `the data is busy:
+  another back end is writing it. Try again` (422 to a page; a failure a
+  `server fn` meets with `else` or `?`), as with
+  [`MOTE_SQL=file:`](#writes-from-two-apps). Keep `atomic` blocks short.
+- **A read that stands in no turn** is a transaction of its own (REPEATABLE
+  READ, READ ONLY) on another connection: all it reads, a `find` and the
+  rows its `with` follows, is the data at one moment, and it waits for no
+  turn. A read a call makes waits for the turns this back end had begun
+  before it, so a page's read after its own write sees it.
+- **A statement Postgres refuses inside a turn ends the turn**: the call
+  fails, and nothing of the turn is kept. (In SQLite the turn could go on.
+  The engine looks before it writes, so such a refusal is a fault, not
+  something a program meets.)
+
+### The schema in Postgres
+
+- The schema is brought to each build's (`schema.lock`, its steps, `was`,
+  [H115](models.md#changing-a-schema) and all, as for SQLite) in one transaction, under the
+  same lock as every write: of several back ends that start at once, one
+  does it and the rest find it done. Each step is SQLite's statement said
+  again in Postgres's words: `INTEGER` is `BIGINT`, `REAL` is `DOUBLE
+  PRECISION`, `BLOB` is `BYTEA`, text is `TEXT COLLATE "C"` (ordered by its
+  bytes, as SQLite orders it), and each table has a `mote_rowid` column
+  (`GENERATED BY DEFAULT AS IDENTITY`) that rows are ordered by when no
+  order is asked for, as SQLite's `rowid`.
+- A build older than the database starts on it where every step since only
+  added, and is refused otherwise, as with SQLite.
+- `migrate` blocks run once for the database, each in a turn of its own.
+- **A database holds one program's models.** The program's name (`app
+  "…"`) is kept with the schema, and a program of another name is refused
+  as it starts: give each its own database. (Apps that keep the same models
+  share a [SQLite folder](#several-apps-one-database).)
+
+### What another back end wrote
+
+`live` values follow what every back end writes. A turn that changes rows
+writes a record of them to `mote_changes` and says `NOTIFY mote_changes`,
+both in the turn: kept with it, or not at all. Each back end LISTENs on a
+connection of its own (`MOTE_SQL`, or `MOTE_SQL_DIRECT` behind a pooler),
+reads the records after the last one it read when told, and looks every
+two seconds besides. Without such a connection it looks every `poll` ms.
+
+When the LISTEN connection is lost (the server restarted, a network cut it,
+an idle timeout) the back end says so in its log (`listen`, a warning),
+looks every `poll` ms meanwhile, and connects again after a second, then
+longer, up to 30 s. Nothing is missed: the records are kept a minute, and a
+back end that stood still for longer than 30 s works out every value again.
+
+### Accounts and limits in Postgres
+
+- **A session made on one back end is good on every other**, and every
+  call asks the database who its cookie is: `auth.signOut`,
+  `auth.signOutAll`, a new password, ended on one back end, is nobody's on
+  the next call to any of them. An open line (`live` values, events) learns
+  it within about two seconds, at its value's next run: the line checks its
+  session as it runs, from what it last learnt, and asks again when that is
+  more than two seconds old.
+- `MOTE_ACCOUNTS` is not read: the accounts are the database's. Apps that
+  share accounts but not models are [`file:`](#several-apps-one-database)'s.
+- **`limit` and the sign-in tries are counted once for all the back ends.**
+  Each count is a row of `mote_limits` (a bucket: how many are left, and
+  when it was last taken from), changed by one statement, an upsert that
+  Postgres makes one at a time for a key: one round trip a limited call
+  (two for a sign-in: by address and by email), outside any turn, waiting
+  for no other key. So three back ends given `limit 5 per minute` answer
+  five calls a minute between them, not fifteen.
+- Each statement of the accounts is a transaction of its own, beside the
+  models' turns, as `mote_auth.sqlite` was a database of its own.
+
+### Behind a transaction pooler
+
+A transaction pooler (PgBouncer in transaction mode, and the poolers
+hosts put before their databases) gives each transaction whatever server
+connection is free, so nothing may be left on a connection between two:
+the back end then keeps no statement by name (each is parsed where it is
+sent), sets nothing for the session (`SET LOCAL` only, inside a
+transaction), takes only locks of a transaction, makes no temporary table,
+and does not LISTEN. Its only loss is LISTEN: it looks every `poll` ms, or
+LISTENs on `MOTE_SQL_DIRECT`. `poll=0` (LISTEN alone) with a pooler and no
+`MOTE_SQL_DIRECT` stops the back end as it starts, with why.
+
+### Not as in SQLite
+
+- **A full-text index** (`index … fulltext`) is not kept in Postgres yet:
+  a program with one is refused as it starts.
+- **`sql.open("app")` is still a SQLite file**: `sql.run` reaches the
+  program's own SQLite databases, not the models' tables in Postgres.
+- **Text holds no U+0000** in Postgres: one in a text value is kept as
+  U+FFFF.
+- **An `int` field given a fraction** keeps it rounded (`BIGINT`), where
+  SQLite would have kept the fraction.
+- **Each statement is a round trip**: a turn that writes a thousand rows
+  makes some thousands of them, and holds the lock for that long. Rows by
+  the thousand are `addAll`'s, in a `job fn` or a `migrate` block.
+- **`mote test`** keeps its models in SQLite in memory, whatever
+  `MOTE_SQL` says.
+
+### What was checked
+
+Against PostgreSQL 17, started by the tests themselves: `tests/all.sh
+real_pg_models` (three back ends of one program at one database, two of
+them started at the same moment on an empty one: the schema and a
+`migrate` block made once; a page on one following what the others write;
+25 create-once races, each won by one; 30 `atomic` read-and-writes over
+three back ends; 40 jobs run once each; a session made on one back end
+known on the other two, and `auth.signOutAll` on one ending it on all; a
+`limit 5 per minute` answering 5 of 15 calls over three back ends, and
+`MOTE_AUTH_LIMIT` counted across them; a turn that waits for another
+back end's and is told the data is busy; a LISTEN connection cut by the
+server; the server restarted under them; then every statement the back end told it is behind a pooler sent,
+read from the server's log: none kept by name, no LISTEN, no `SET`, no
+lock of the session, no temporary table) and `real_pg_suite` (thirteen entries of
+the suite that keep models, run again in Postgres and held against what
+they print with SQLite: all print the same but for the line where
+`sql.run` writes the models' table, which in Postgres it does not reach). **Not tried against a hosted Postgres or a real
+pooler** (PlanetScale, Supabase, Neon, PgBouncer). To try one: start two
+back ends of a program at it with `MOTE_SQL` the pooled address and
+`MOTE_SQL_DIRECT` the direct one, then a third with only the pooled one,
+and run `tests/pg_models.real.mjs`'s steps against them (ports 8106, 8107,
+8108).
+
 ## A host paced, and a breaker
 
 `net.pace(host, {per, max})` and `net.breaker(host, {after, rest})` say how
@@ -1441,8 +1631,12 @@ In the page, for whoever is signed in:
   person presses a notification the system showed: the app's window in front
   (or any, if none is) is brought forward and told which one. With no window
   open, the app is opened at the note's `url` instead (and no page is told:
-  the address says where to go). One the page showed itself with
-  `notify.show` is heard too, with `id: 0`, `url: ""` and no `data`.
+  the address says where to go), unless the program has an `on
+  push.received` or shows notifications with buttons: then that window is
+  told too, and `n.action` is the button pressed (`""` for the notification
+  itself; [below](#a-push-the-apps-own-code-opens)). One the page showed
+  itself with `notify.show` is heard too, with `id: 0`, `url: ""` and no
+  `data`, unless it said them.
 - In a `server fn`, `notify.devices(userId)` is that person's devices
   (`notify.devices()`: the caller's), to choose from for `only`.
 - `notify.send` in the page is refused (`H097`), and so are `notify.enable`,
@@ -1499,6 +1693,82 @@ nothing else.
 
 Notifications without a back end (`notify.ask`, `notify.show`,
 `push.subscribe`) are in [data.md](data.md#notifications-without-a-back-end).
+
+### A push the app's own code opens
+
+What a push carries is shown as it is, unless the program says otherwise.
+For a push it cannot show as it is (sealed to a key only the device holds),
+`on push.received(p)` is the program's own code, run in the service worker
+when a push arrives, also when no page of the app is open:
+
+```mote
+// docs: whole
+app "Mail"
+
+state note = ""
+
+// The back end sends {data: {sealed}}: what it cannot read itself.
+fn openNote(key: json, sealed: string): string
+  let all = bytes.base64(sealed)?
+  return crypto.aes.open(key, all.slice(0, 12), all.slice(12), {aad: "push"})?.text()
+
+on push.received(p: {data: {sealed: string, from: string}})
+  let key = db.get("device-key")?
+  let text = openNote(key, p.data.sealed)?
+  let buttons = [{id: "archive", title: "Archive"}, {id: "reply", title: "Reply"}]
+  notify.show("New message", text, {actions: buttons, data: {from: p.data.from}, tag: p.data.from})?
+
+// A press on it, or on one of its buttons (`n.action`: "archive", "reply", or "" for the notification).
+on notify.opened(n: {id: number, title: string, body: string, url: string, data: {from: string}?, action: string})
+  note = `${n.action == "" ? "opened" : n.action}: ${n.body}`
+
+text note
+```
+
+- **What it is handed** is what the push carries, read as JSON (a text that
+  is not JSON is handed as the text). From `notify.send` that is `{id,
+  title, body, url, data}`: send the sealed bytes in `data`, and a `title`
+  and `body` that say nothing (they are kept in the inbox as they are).
+- **What it may use**: `db` (the store of the page at the app's start: what
+  the page kept there, a key handle from `crypto.aes.key` too), `crypto`
+  (`aes`, `x25519`, `ed25519`, `hash`, `hmac`, `hkdf`, `random`, …), `notify.show`,
+  `bytes`, the program's plain fns, and its `server fn`s (called as the page
+  calls them, with the browser's own cookie: as the person signed in there).
+  There is no page: a state, an action, a component, `toast`, `route`,
+  `fs`, `net` and the rest of the page's are refused (`H426`, `H427`, each
+  with what to do instead), and so is `crypto.argon2id`, `crypto.mlkem768`
+  and `crypto.pow` (`H428`: batteries, which the worker does not carry).
+  There is one `on push.received` (`H429`), and it takes one value (`H425`).
+- **If it shows nothing**, the worker shows one of its own, as a browser
+  requires for every push: the app's name, and `Something new`. It never
+  holds anything the push carried. It is shown too when the handler fails
+  (a key that does not open what came, `fail(…)`), and the failure is
+  written to the worker's console, by its message alone.
+- **`notify.show(title, body, {…})`**, there and in a page, says how:
+  `actions: [{id, title}]` (buttons: Chrome and Edge show up to two; a
+  browser that draws none shows the notification without them), `data` and `url`
+  (handed to `on notify.opened`; `url` is where the app opens when no
+  window is), `id`, `tag`, `silent`, `renotify`, `sticky` (it stays until
+  it is dealt with).
+- **A press** brings a window of the app forward and tells it, with
+  `action`: the button's `id`, or `""`. With no window open, the app is
+  opened at the note's `url` and that window is told once it listens.
+  (`tests/all.sh real_sw_push` presses a button in a page that is open; a
+  press with no window open cannot be made from a test, since a browser
+  opens a window only for a person's own press.)
+- **It is a file of its own**, `push.js`, with the handler, the fns it
+  calls and what of the runtime they use; the page carries none of it, and
+  the worker loads it as it starts. Under `update=ask` it is held to the
+  build the app runs: [delivery.md](delivery.md#a-push-handler-under-updateask).
+  With `policy=strict`, a page's policy names `'self'` among its scripts
+  (a host that sends the policy as a header sends it with the worker too,
+  and the worker loads a script of the app's own).
+- **A call's ring** pushed to a device ([calls.md](calls.md#ringing)) is the
+  runtime's own: the worker shows it with Answer and Decline, and neither `on
+  push.received` nor `on notify.opened` ever sees it.
+- **Where it runs**: in Chrome, Edge and Firefox, and Safari (on an iPhone,
+  only in an app added to the Home Screen), with the browser running; on a
+  phone a push also wakes the browser.
 
 ## Routes
 
@@ -2367,14 +2637,21 @@ the socket's:
 | | |
 |---|---|
 | `c.read(n, ms?)` | Exactly `n` bytes. Fails (`closed`) when the other side ends first. |
-| `c.readUntil(end, ms?)` | The bytes before `end` (a text or bytes); `end` is taken too and not given. |
-| `c.line(ms?)` | The text before the next line end (`\n`, or `\r\n`); `none` when the other side has ended and all is read (the last line without its end is given first). |
-| `c.readSome(ms?)` | What has come (at least a byte); `none` at the end. |
+| `c.readUntil(end, ms?, max?)` | The bytes before `end` (a text or bytes); `end` is taken too and not given. |
+| `c.line(ms?, max?)` | The text before the next line end (`\n`, or `\r\n`); `none` when the other side has ended and all is read (the last line without its end is given first). |
+| `c.readSome(ms?, max?)` | What has come (at least a byte, at most `max`); `none` at the end. |
 | `c.write(data)` | Text (UTF-8) or bytes, sent; it waits while the other side is slow to take them. |
 | `c.startTls({servername, ca, pin, cert, key, verify}?)` | TLS on a connection that is open (STARTTLS, Postgres's SSLRequest), checked as `tcp.open` checks it; what was not yet read is let go. |
 | `c.end()` | Half-closed: nothing more is sent, and what the other side still sends can be read. |
 | `c.close()` | Closed, at once. |
 | `c.host` `c.port` `c.tls` `c.open` | Where it is, whether it is TLS, whether it is still open both ways. |
+| `c.remote` `c.local` | `{address, port}` of each end: the other side's, and this side's. |
+
+**`max` on a read** is the most bytes the part (a line without its end, the bytes before
+`end`) may be: past it the read fails (`toobig`) and the rest of that part is let go as it
+comes, so that the next read begins after its end, and a program can answer "line too
+long" and go on. On `readSome` it is the most it gives at once. Unsaid, a part may be as
+long as what may wait unread.
 
 **A failure says its kind**: `refused` (nothing listens there), `lookup` (no such host),
 `reset` (the other side broke it off), `timeout`, `tls` (the certificate is not one this
@@ -2423,6 +2700,97 @@ c.give()          // back to the pool; or c.close() when it went wrong
 - `tcp.pools()`: `[{name, size, out, idle}]`, for a health page.
 - One pool for all: Postgres's and Redis's pools are `tcp.take`'s. It takes no fn that
   makes a connection, because a `=>` cannot wait; the two lines above are that fn.
+
+### Accepting connections: server listen
+
+A block of the program's own is run for each connection the back end accepts on a port,
+below HTTP: a mail exchanger, a line protocol of a device's, anything that is not HTTP.
+
+```mote
+// docs: whole
+// A little line protocol: a greeting, then one command a line, each answered with a code.
+fn session(c: socket)
+  while true
+    let l = c.line(none, 512) else err => `!${err.kind}`
+    if l == "!toobig"
+      c.write("500 that line is too long\r\n")?
+      continue
+    if l == "!stopping"
+      c.write("421 going away\r\n")?
+      return
+    if l == none || l.startsWith("!")
+      return
+    if l == "STARTTLS"
+      c.write("220 go ahead\r\n")?
+      c.startTls()?
+    else if l == "QUIT"
+      c.write("221 bye\r\n")?
+      return
+    else
+      c.write(`250 ${c.remote.address} said ${l}\r\n`)?
+
+server listen lines(c) port=env("LINES_PORT") cert=env("TLS_CERT") key=env("TLS_KEY") timeout=60000 refuse="421 too busy\r\n" limit 20 per minute by ip
+  c.write("220 ready\r\n")?
+  session(c)?
+```
+
+`server listen name(c)` + a block, at the top of a file. Each connection is handed to the
+block as a `socket`, with everything [`tcp.open`'s](#connections-of-its-own) has: the
+reads (each with its wait, and its `max`), `write`, `end`, `close`, and `c.remote`, the
+`{address, port}` it comes from. It may be passed to a fn (`fn session(c: socket)`). **When
+the block ends, however it ends, the connection is closed.**
+
+| After the name | |
+|---|---|
+| `port=` | Required. A number, or a setting's text (`port=env("SMTP_PORT")`), read as it starts. |
+| `host=` | The address it listens at: `"127.0.0.1"` for this machine only. Unsaid: every address. |
+| `cert=` `key=` | PEM files: the certificate (its chain after it) and its key, a path whole or from where the back end was started. **Read again whenever either file changes**: a connection after a renewal has the new one, those open keep theirs. A pair whose key is not the certificate's is not taken, the one before is kept, and the log says so (`warn`); one that cannot be used at start stops the back end. |
+| `tls` | TLS from the first byte (port 465, 993), with `cert=` and `key=`. Without it a connection is plain until `c.startTls()`. |
+| `timeout=` | Milliseconds each read waits unless it says its own: `MOTE_NET_TIMEOUT` (30 s) unsaid. |
+| `max=` | How many connections at once, in all: 1000 unsaid. |
+| `maxIp=` | How many at once from one address (an IPv6 address by its `/64`): 20 unsaid. |
+| `refuse=` | What a connection turned away is told before it is closed (`"421 too busy\r\n"`). Not on a `tls` listener, where it would arrive before any handshake (`H392`). |
+| `limit 20 per minute by ip` | How many connections one address may open: each is counted once, as it is accepted. |
+
+**`c.startTls()`** is TLS from here on, this side the server, with the listener's
+certificate; `c.startTls({cert, key})` with PEM text of the program's own. It waits for the
+handshake (within `timeout`). What the client sent in the clear after its STARTTLS and
+before the handshake is let go, never read as if it came inside TLS. Who the client is is
+not asked.
+
+**Turned away, before the block sees it**: a connection past `max`, past `maxIp`, or past
+its `limit` is told `refuse` (if said) and closed. **A limit is on connections, not on
+lines or commands**: what a client does once in is the block's to count (`c.keep` is there
+for it). **The address is the socket's own**: no proxy stands before a raw TCP port that
+Mote would read (`MOTE_PROXY` is for HTTP), and the PROXY protocol of a load balancer is
+not read; put the back end where clients reach it directly.
+
+**A body read as it comes**: `c.readSome(ms, 65536)` gives at most 64 KB at a time, and a
+line at a time is `c.line(ms, 1000)` (or `c.readUntil("\n", ms, 1000)`, the bytes, for
+text that is not UTF-8). While more than 256 KB waits unread and no read is waiting for
+more, the connection is paused, so that a sender faster than the program is held back by
+TCP and nothing grows without bound (`tests/listen.drive.mjs` sends 60 MB to a block that
+reads nothing for a second and a half, and counts what left the client meanwhile).
+
+**The back end stopping** ([below](#health-and-stopping)): no new connection is taken; on
+each that is open `c.stopping` is true, and a read that would wait fails at once, kind
+`stopping` (what has already come is still read), so that the block can say goodbye and
+end; the blocks are waited for (in `MOTE_STOP_MS`), and what is still open is closed with
+the rest.
+
+**A failure of the other side's doing** (`timeout`, `closed`, `reset`, `toobig`, `tls`,
+`stopping`) that ends the block is a line of the log at `debug`; any other is a fault, as
+for a `server start` block. A port that cannot be listened on (taken, or 25 without the
+right to it) stops the back end at start, with the reason in the log: a mail exchanger that
+takes no mail must not look as if it were up. A program may have only `server listen`
+blocks and no page.
+
+Every listener is in the access report, `CONNECTIONS IT ACCEPTS` (`listens` in `--json`).
+Source: `runtime/server/socket.mote`, part `LSN`. (Bun 1.2's own server-side `upgradeTLS`
+crashes the process when such a connection closes, so TLS on an accepted connection is
+handed, over 127.0.0.1, to a TLS listener of the runtime's own, one for each certificate. Bun
+1.4.5 no longer crashes there; the hand-over stays while the back end's image is Bun 1.2.)
+Recorded in `tests/expect/real_listen.txt`.
 
 ### A WebSocket from the back end
 
@@ -2823,7 +3191,8 @@ column gap=8 padding=16
   queuing it again adds nothing, and gives the id of the one there is.
 - **Queued inside [`atomic`](models.md#atomic), it is queued only if the
   block is kept**: the job is a row in the models' database (`mote_jobs` in
-  `app.sqlite`, a table of the runtime's own), written in the block's turn.
+  `app.sqlite`, or in [Postgres](#models-in-postgres), a table of the
+  runtime's own), written in the block's turn.
   That is what to do for work that must follow a write and only if it was
   made: a request to another service does not belong in the block itself
   ([below](#nothing-but-the-data-waits-inside-atomic)).
@@ -2853,8 +3222,8 @@ column gap=8 padding=16
 | `MOTE_JOBS_FAILED` | The same for one that failed or was cancelled: `30d`. |
 
 - A back end looks for work each second, and at once when a job is queued:
-  in it, or (where [several share a database](#several-apps-one-database))
-  in another back end of the same program.
+  in it, or (where [several share a database](#several-apps-one-database),
+  or [Postgres](#models-in-postgres)) in another back end of the same program.
 - **With several back ends of a program at one database, any of them may run
   a job, and one does.** A job is taken by one statement in a write turn, as
   [`T.take`](models.md#a-queue-the-page-never-sees) takes a row. Another
@@ -3782,7 +4151,9 @@ address answers in its place.
 On `SIGTERM` (or `SIGINT`, `SIGHUP`) the back end stops without dropping
 what it is doing:
 
-1. `/readyz` answers 503, and no new connection is taken.
+1. `/readyz` answers 503, and no new connection is taken (a
+   [`server listen`](#accepting-connections-server-listen)'s neither: on those open, a
+   read that would wait fails, kind `stopping`).
 2. Every open page is told on its line that the back end is going. Each
    comes back after 0.1 s and a random part of `MOTE_BYE_MS` (1000 ms unless
    set), so that they do not all arrive at the next back end in the same
@@ -4123,7 +4494,9 @@ column gap=8 padding=16
 - It is a bucket of that many calls which fills again evenly (`5 per
   minute`: five at once, then one every twelve seconds), kept in the
   process's memory. **Several back ends each keep their own**: two at one
-  database let through twice as many, and a restart empties them.
+  database let through twice as many, and a restart empties them; except
+  with the models in Postgres, where the counts are the database's, one for
+  them all ([accounts and limits in Postgres](#accounts-and-limits-in-postgres)).
 - **Signing in is limited with nothing written.** `auth.signIn`,
   `auth.signUp` and `auth.changePassword` take 10 tries a minute for one
   email and 30 from one address; more is `429` before any password is looked

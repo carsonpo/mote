@@ -103,3 +103,78 @@ fn a_template_takes_a_carriage_return_as_a_string_does() {
     let (_, server) = ok(&back("  let n = 3\n  log(`*${n}\\r\\n`, \"a\\r\\n\", `x\\0y`)"));
     assert!(server.contains("`*${$n}\\r\n`") && server.contains("`x\\x00y`"), "{server}");
 }
+
+fn listen(head: &str) -> String {
+    format!("{head}\n  c.write(\"220 hi\\r\\n\")?\n")
+}
+
+#[test]
+fn a_listener_is_a_block_run_for_each_connection() {
+    let src = "server listen smtp(c) port=2525 cert=\"tls/cert.pem\" key=\"tls/key.pem\" timeout=60000 max=100 maxIp=5 refuse=\"421 busy\\r\\n\" limit 20 per minute by ip\n  c.write(`220 ${c.remote.address}:${c.remote.port} ${c.local.port}\\r\\n`)?\n  let l = c.line(5000, 512)?\n  c.startTls()?\n  let b = c.readSome(1000, 65536)?\n  let d = c.readUntil(\"\\r\\n.\\r\\n\", 1000, 100)?\n  log(l, b?.length, d.length, c.tls, c.stopping)\n";
+    let (page, server) = ok(src);
+    assert!(server.contains("LSN([[\"server listen smtp (line 1)\",\"smtp\",{\"port\":2525,"), "{server}");
+    assert!(server.contains("\"refuse\":\"421 busy\\r\\n\"},[20,60],$listen$smtp$1_1]]);"), "{server}");
+    assert!(
+        server.contains("(await $c.line(5000,512))") && server.contains("(await $c.readSome(1000,65536))"),
+        "{server}"
+    );
+    assert!(!page.contains("LSN"), "the page has none of it");
+    // The port from a setting, TLS from the first byte, no limit.
+    let (_, server) =
+        ok("server listen smtps(c) port=env(\"SMTPS_PORT\") tls cert=env(\"CERT\") key=env(\"KEY\")\n  c.close()\n");
+    assert!(
+        server.contains("{\"port\":") && server.contains("\"tls\":true") && server.contains(",0,$listen$smtps$"),
+        "{server}"
+    );
+    // A connection is a `socket`: a fn may take it.
+    ok("fn greet(c: socket)\n  c.write(\"220\\r\\n\")?\nserver listen smtp(c) port=2525\n  greet(c)?\n");
+}
+
+#[test]
+fn what_a_listener_says_is_checked() {
+    let said_of = |head: &str| said(&listen(head));
+    assert!(said_of("server listen smtp(c)").contains("H390]: `server listen smtp` does not say its port"));
+    assert!(said_of("server listen smtp(c) port=70000").contains("H291]: 70000 is not a port"));
+    assert!(said_of("server listen smtp(c) port=true").contains("H390]: the port of `server listen smtp`"));
+    assert!(said_of("server listen smtp(c) port=25 colour=1").contains("H390]: a `server listen` has no `colour=`"));
+    assert!(said_of("server listen smtp(c) port=25 port=26").contains("H390]: `port=` is said twice"));
+    assert!(
+        said_of("server listen smtp(c, d) port=25").contains("H390]: `server listen smtp` is handed each connection")
+    );
+    assert!(said_of("server listen smtp port=25").contains("H390]"));
+    assert!(said_of("server listen smtp(c) port=25 requires anyone").contains("H390]: this is not something"));
+    assert!(said_of("server listen smtp(c) port=25 cert=\"c.pem\"").contains("H392]: `server listen smtp` says one of"));
+    assert!(
+        said_of("server listen smtp(c) port=25 tls").contains("H392]: `server listen smtp` is TLS from the first byte")
+    );
+    assert!(said_of("server listen smtp(c) port=465 tls cert=\"c\" key=\"k\" refuse=\"no\"").contains("H392]"));
+    assert!(said_of("server listen smtp(c) port=25 timeout=\"long\"").contains("`timeout=` of `server listen smtp`"));
+    assert!(said_of("server listen smtp(c) port=25 limit 5 per minute by me").contains("H391]: `limit … by me`"));
+    assert!(said_of("server listen smtp(c) port=25 limit 5 per fortnight").contains("H391]"));
+    let two = "server listen a(c) port=2525\n  c.close()\nserver listen b(c) port=2525\n  c.close()\n";
+    assert!(said(two).contains("H393]: `server listen b` and `server listen a` both say port 2525"));
+    // `tcp.listen` points at the block.
+    let no = said(&back("  tcp.listen(25)"));
+    assert!(no.contains("tcp has no `listen`") && no.contains("server listen smtp(c) port=2525"), "{no}");
+    // A read's cap is a number.
+    assert!(said(&listen("server listen smtp(c) port=25\n  let l = c.line(1000, \"x\")?"))
+        .contains("the most bytes `line` takes"));
+}
+
+#[test]
+fn the_access_report_names_each_listener() {
+    let src = "server listen smtp(c) port=25 cert=\"c.pem\" key=\"k.pem\" limit 20 per minute by ip\n  c.close()\nserver listen smtps(c) port=465 tls cert=\"c.pem\" key=\"k.pem\"\n  c.close()\n";
+    let o =
+        compile_str(src).unwrap_or_else(|e| panic!("{}", e.iter().map(|d| d.human()).collect::<Vec<_>>().join("\n")));
+    let schema = o.models.as_ref().map(|m| m.schema.clone()).unwrap_or_default();
+    let r = survey(o.program.as_ref().expect("a back end"), &schema, &o.sources, "page.mote");
+    let text = r.text(None);
+    let part = &text[text.find("CONNECTIONS IT ACCEPTS").expect("the part")..];
+    assert!(part.contains("server listen smtp port=25 (STARTTLS may be had)   limit 20 per minute by ip"), "{part}");
+    assert!(part.contains("server listen smtps port=465 (TLS)"), "{part}");
+    assert!(r.json(None).contains("\"listens\""));
+    // (A program with none has no such part, and no such key.)
+    let o = compile_str("server start\n  log(1)\n").ok().expect("it builds");
+    let r = survey(o.program.as_ref().expect("a back end"), &Default::default(), &o.sources, "page.mote");
+    assert!(!r.text(None).contains("CONNECTIONS IT ACCEPTS") && !r.json(None).contains("\"listens\""));
+}

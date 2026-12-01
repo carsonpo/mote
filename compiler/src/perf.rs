@@ -35,6 +35,7 @@ impl Call {
             "ZP" => "zip".into(),
             "SH" => "csv and xlsx".into(),
             "PB" => "pdf".into(),
+            "HT" => "html".into(),
             "A2" => "crypto.argon2id".into(),
             "KEM" => "crypto.mlkem768".into(),
             "POW" => "crypto.pow".into(),

@@ -194,7 +194,8 @@ about the answer beginning: once its body is coming, it is not asked again.
 | `max: 1000000` | The most bytes of body taken; a longer answer is let go of and is a failure. |
 | `public: true` | Back end only. Refuses any address that is not of the open internet, at every step. Below. |
 | `to: {path, folder, resume}` | Back end only. The answer (200 to 299) is written to a file as it arrives, never held whole: [below](#to-and-from-files). |
-| `body: {file, folder, from, length, type}` | Back end only. A file, or `length` bytes of it from `from`, is the body, read from the disk as it is sent: [below](#to-and-from-files). |
+| `body: {file, folder, from, length, type}` | A file, or `length` bytes of it from `from`, is the body, read from the disk as it is sent: [below](#to-and-from-files). In a page, a private file or one picked unread (`folder` is the back end's). |
+| `progress: (sent, total) => moved(sent)` | The page's. Told how much of the body has gone, as it goes: [below](#to-and-from-files). |
 | `allow: ["wiki.corp", "*.corp", "10.1.0.0/16"]` | With `public`: hosts (a name, `*.` and a name's ending), addresses and IPv4 networks let through all the same. |
 
 #### To and from files
@@ -243,8 +244,47 @@ server fn fetchVideo(url: string): number
   a body written out with `file` and nothing a file does not take is a file:
   `{file: "a", name: "b"}` is JSON, and so is `{file: {display_name}}`,
   whose `file` is a record and no path.
-- In a page both are refused when compiled (`H320`): a page has no files of
-  the machine's.
+- **In a page**, `body: {file, from, length, type}` sends a private file
+  (its path) or a file [picked unread](#files-not-read-yet), or a part of
+  one, read from the disk as the browser sends it; `folder` and `to` are
+  the back end's (`H320`).
+- **`progress: (sent, total) => …`**, in a page's `net.send`, is told how
+  many bytes of the body have gone, as they go, and once more at the end
+  (`sent == total`). Its fn is one expression: call an action, which may
+  set state (`progress: (s, t) => moved(s)`). With `progress` the request is
+  made with an `XMLHttpRequest`, whose upload says how far it has got (a
+  `fetch` says nothing of a body as it goes out; one that streams its body
+  needs HTTP/2 and Chrome alone); the answer is the same. On the back end,
+  and on `net.stream`, it is `H412`.
+
+```mote
+// docs: whole
+// A large file sent in parts of 8 MB, each with its progress (to a service that takes parts).
+state f: picked? = none
+state sent = 0
+state said = ""
+
+action choose
+  f = fs.pick("*", {read: false})?
+
+action moved(n: number)
+  sent = n
+
+action upload
+  if f == none return
+  let from = 0
+  while from < f.size
+    sent = 0
+    let a = net.send("PUT", `/parts/${from}`, {body: {file: f, from, length: 8000000}, progress: (s, t) => moved(s), timeout: 120000})?
+    if !a.ok fail(`${a.status}: ${a.text}`)?
+    from += 8000000
+    said = `${Math.min(from, f.size)} of ${f.size} bytes sent`
+
+column gap=8 padding=16
+  button "Choose" press=choose
+  button "Send" press=upload disabled=(f == none || pending(upload))
+  text `${said} (this part: ${sent})`
+```
 - What Mote's own code holds is one piece of the answer at a time (64 KB
   from a file). Bun's `fetch` may read ahead of that when the network is
   faster than the disk, and gives memory back when it collects: a download
@@ -583,7 +623,10 @@ what a model does not say (a count across tables, `like`).
 ```text
 fs.text(path)   fs.bytes(path)   fs.write(path, data)   fs.del(path)   fs.list(dir)
 fs.append(path, text)   fs.exists(path)   fs.info(path)   fs.entries(dir)
-fs.move(from, to)   fs.mkdir(path)   fs.folder(path)       in a server fn only
+fs.move(from, to)   fs.mkdir(path)
+fs.open(file)                       a reader: a file of any size, a piece at a time (below)
+fs.writer(path, {append})           a file written as it is made (below)
+fs.folder(path)                     in a server fn only
 fs.save(data, name)                 downloads it
 fs.pick("image/png,image/jpeg")     a file the user chooses
 fs.pickMany("image/*")              several
@@ -593,8 +636,20 @@ fs.pickMany("image/*", {read: false})         several, not read yet: fs.bytes(f)
 ```
 
 - Private files: the page's are in the origin's private file system, which
-  the user never sees. Folders on the way are made by `fs.write`.
-- `fs.list(dir)` is the names in a folder (`string[]`).
+  the user never sees. Folders on the way are made by `fs.write`,
+  `fs.append`, `fs.move` and `fs.mkdir`.
+- `fs.list(dir)` is the names in a folder (`string[]`); `fs.entries(dir)`
+  each with what `fs.info` says of it, `{name, size, changed, folder}`, in
+  the order of their names (`[]` for a folder that is not there).
+- `fs.info(path)` is `{size, changed, folder}`: bytes, when it last changed
+  (milliseconds), and whether it is a folder (whose time the private file
+  system does not keep: `0`). Nothing there fails, kind `"missing"`.
+  `fs.exists(path)` says whether anything is.
+- `fs.append(path, text)` adds to the end, making the file if it is not
+  there; `fs.move(from, to)` moves a file or a folder over what was there.
+  In a page (not a worker) the browser writes an appended file through a
+  copy of it, swapped in when done: for a file that grows large, append in
+  an `off fn`, or keep an [`fs.writer`](#large-files) open.
 - `fs.save(data, name)` hands the user a file to keep (a download).
 - `fs.pick(accept)` opens the file chooser: `{name, path, data: bytes}`, or
   `none` if they choose nothing. `accept` is what an `<input type=file>`
@@ -620,7 +675,9 @@ rules.
 
 In a `server fn`, `fs` is files in the data folder; `fs.pick`,
 `fs.pickMany`, `fs.pickFolder` and `fs.save` are the page's alone (a picker
-there is `H185`).
+there is `H185`). An `off fn` has the private files too, all but the
+pickers and `fs.save`, which need a window (`H410`): see [Large
+files](#large-files).
 
 ### The camera
 
@@ -693,6 +750,212 @@ column gap=8 padding=16
 - All three pickers take `{read: false}`, and `fs.pick` both it and
   `camera`. `read` is written there (`H185`).
 - A drop and a paste hand over files read.
+
+### Large files
+
+A file of gigabytes is read a piece at a time and never held whole:
+`fs.open` gives a **reader**, and a reader is what a .zip's entry, a .gz
+and a .tar give too. A file is written the same way, as it is made, with
+`fs.writer`.
+
+```mote
+// docs: whole
+// A mail archive of many gigabytes, a message at a time; where it got to is kept, so a reload
+// (or a closed tab) goes on from there once the file is picked again.
+state archive: picked? = none
+state offset = 0 persist
+state count = 0 persist
+state said = ""
+
+shape Read
+  offset: number
+  count: number
+
+// Messages from where `r` is, each from its "From " line to the next one's, a thousand at most.
+fn messages(r: reader, count: number): Read
+  let n = count
+  while n < count + 1000
+    let start = r.at
+    let next = r.find("\nFrom ")?
+    let m = r.read(next == none ? 100000000 : next + 1 - start)?
+    if m == none break
+    n += 1
+  return {offset: r.at, count: n}
+
+action choose
+  archive = fs.pick(".zip", {read: false})?
+
+action more
+  if archive == none return
+  let r = zip.open(archive, "Takeout/Mail/All mail.mbox")?
+  r.seek(offset)?
+  let got = messages(r, count)?
+  r.close()
+  offset = got.offset
+  count = got.count
+  said = `${count} messages, ${Math.round(offset / 1000000)} MB in`
+
+column gap=8 padding=16
+  button "Choose the archive" press=choose
+  button "A thousand more" press=more disabled=(archive == none || pending(more))
+  text said
+```
+
+**`fs.open(file)?`** takes a private file's path (the back end: a path in
+the data folder), a file [picked unread](#files-not-read-yet), or bytes.
+`zip.open`, `zip.gunzipStream` and `tar.entries` give the same kind of
+reader (below). The type is `reader`, for a fn's parameter.
+
+| | |
+|---|---|
+| `r.size` | How many bytes it has (`number?`: `none` where that is not known until the end, as for what gunzip gives). |
+| `r.at` | Where it is: the offset of the next byte it gives. |
+| `r.read(n)?` | The next `n` bytes, fewer at the end; `none` when nothing is left. |
+| `r.readUntil(end)?` | The bytes before `end` (a text or bytes), which is passed over; at the end, what is left; `none` when nothing is. As a socket's `readUntil`, but a file's end is no failure. |
+| `r.line()?` | The text before the next line end (`\n` or `\r\n`); `none` at the end. |
+| `r.find(end)?` | The offset of the next `end` from where it is, or `none`; nothing is passed over. With `r.at` and `r.read(n)`, what cuts a file at a delimiter that belongs to the next part. |
+| `r.seek(offset)?` | Goes there. |
+| `r.readAt(offset, n)?` | `n` bytes from anywhere (fewer at the end), where it is left as it was: a file's, and an entry of a .zip stored as it is. Another (one inflated as it is read) fails, kind `"invalid"`: `seek` and `read` it instead. |
+| `r.close()` | Lets the file go (a private file held in a worker is held until then). |
+
+- What a reader holds is the piece it read last, a megabyte, and what of it
+  is not given yet. `readUntil`, `line` and `find` read on, twice as far
+  each time, until they find what they look for: past 64 MB they fail,
+  kind `"toobig"`.
+- An `r.seek` back, in what is inflated as it is read, inflates it again
+  from its start; forward, it inflates and lets go up to the place. A file
+  and a stored entry go there at once.
+- Failures have kinds: `"missing"` (no such file, no such entry),
+  `"invalid"` (a `seek` past the end, a `readAt` it cannot do),
+  `"damaged"` (a .zip, .gz or .tar that breaks its own rules, a checksum
+  that does not match, data that ends early), `"unsupported"` (an
+  encrypted entry, a method other than stored and deflate, an archive in
+  several parts), `"unreadable"` (a picked file changed or moved since it
+  was picked), `"closed"`, `"toobig"`.
+
+**A mailbox (`.mbox`)** is messages one after another, each beginning at a
+line that begins `From `. Message by message: `let start = r.at`, `let next
+= r.find("\nFrom ")?`, then `r.read(next + 1 - start)?` (all that is left
+when `next` is `none`). The offset to keep, to go on from later, is `r.at`
+after a message, which is where the next one's `From ` is.
+
+#### Archives
+
+```text
+zip.entries(file)               what a .zip holds: {name, size, packed, modified, folder}[]
+zip.open(file, name or entry)   a reader of one entry, inflated as it is read
+zip.gunzipStream(reader)        a reader of what a .gz holds, inflated as it is read
+tar.entries(reader)             a .tar an entry at a time: t.next()?, t.close()
+```
+
+- `zip.entries` reads a .zip from its end: its list, and nothing of what is
+  in it. Zip64 is read (an archive over 4 GB, or of more than 65,535
+  entries). `modified` is in milliseconds (the entry's own UTC time where it
+  has one, else the archive's local time); a name that does not say it is
+  UTF-8 is read as UTF-8, else in the DOS code page.
+- `zip.open(file, entry)` takes the entry by its name or as `zip.entries`
+  gave it (which saves reading the list again). A deflated entry is inflated
+  as it is read, and its CRC-32 and size checked when its end is reached. A
+  stored one is read where it lies, and can be read anywhere (`readAt`); its
+  checksum is not checked.
+- `file` is anything `fs.open` takes, or a reader that can read anywhere (a
+  stored entry, for a .zip inside a .zip).
+- `zip.gunzipStream(r)` reads every member of a .gz, one after another, and
+  checks each one's CRC-32 and size.
+- `tar.entries(r)` gives an entry at a time: `t.next()?` passes over what is
+  left of the one before and gives the next, a reader of its bytes with
+  `name`, `kind` (`"file"`, `"folder"`, `"link"`, `"other"`) and `modified`;
+  `none` at the end. Ustar, with pax's and GNU's long names and sizes.
+
+```mote
+// docs: whole
+state said = ""
+
+// Each entry of a .tgz: its name, and the first line of each text file.
+action look
+  let f = fs.pick(".tgz,.tar.gz", {read: false})?
+  if f == none return
+  let t = tar.entries(zip.gunzipStream(fs.open(f)?)?)?
+  let lines: string[] = []
+  let e = t.next()?
+  while e != none
+    if e.kind == "file" && e.name.endsWith(".txt")
+      lines.push(`${e.name}: ${e.line()? ?? ""}`)
+    else
+      lines.push(`${e.name} (${e.kind}, ${e.size ?? 0} bytes)`)
+    e = t.next()?
+  t.close()
+  said = lines.join("\n")
+
+button "Look inside a .tgz" press=look
+text said white-space=pre-line
+```
+
+#### Writing as it is made
+
+**`fs.writer(path, {append})?`** opens a private file to be written a piece at
+a time (`append: true` goes on at its end; unsaid, it starts empty). The type
+is `writer`.
+
+| | |
+|---|---|
+| `w.write(data)?` | Text (UTF-8) or bytes, added. A full disk fails, kind `"full"`. |
+| `w.close()?` | Done: in a page, this is when what was written takes the file's place. |
+| `w.size` `w.path` | The file's size so far, and its path. |
+
+#### What runs where
+
+Every call above works in a page, in an `off fn` and in a `server fn`.
+
+- **In a page**, a private file is read from the file as the browser hands
+  it over, and written through a writable, which the browser writes beside
+  the file and swaps in when it is closed (so a file opened with `append`
+  is copied first, and a page that closes before `close()` leaves the file
+  as it was).
+- **In an `off fn`** (a worker), a private file is read and written where it
+  lies, through a handle that reads and writes it in place: the fast way.
+  A writer holds its file until it is closed, and nothing else may write it
+  meanwhile (`"busy"`); readers share it where the browser can (Chrome 121
+  on), else each reads it as the page does. A file picked unread goes to an
+  `off fn` as it is; a reader or a writer does not (it stays where it was
+  opened: `H410`). Open the file in the `off fn`.
+- **In a `server fn`**, `path` is in the data folder.
+- What inflates is the zip battery, in Rust: in a page each piece is
+  inflated by the worker pool (the stream's state, its last 32 KiB, goes
+  with the piece and comes back), in a worker and on the back end in place.
+
+#### Going on after a reload
+
+A reader's place is a number: keep `r.at` (a `persist` state, or `db`)
+and `seek` there when the file is opened again.
+
+- A **private file** is still there after a reload: open it by its path,
+  `seek`, read on.
+- A **file picked** must be picked again after a reload: the page is given
+  a hold on it only for as long as it is open. A picked file can be kept in
+  `db` (`db.set("archive", f)`), but the browser then keeps a copy of its
+  bytes in the site's storage: not for a file of gigabytes. Mote has no
+  way to keep a hold on a file of the person's own across a reload without
+  a copy (the File System Access API's handles, which Chrome alone has).
+- To have a large file across reloads without picking it again, copy it in
+  once, a piece at a time: `fs.open(picked)`, `fs.writer(path)` in an
+  `off fn`, then read the private copy.
+
+Tested in `tests/bigfiles/app.mote` (`tests/all.sh real_bigfiles`): a
+.zip of about 3 GB made for the run (a filler stored, then an .mbox of about
+550 MB deflated, past 2^31 bytes, with zip64's records), picked, its list
+read, its mail read message by message to half way, the page reloaded, the
+file picked again and the rest read from the kept offset, every message
+counted and checked in order. Meanwhile the page's JavaScript heap stayed
+at about 2 MB and the tab's process rose by about 200 MB at most (what the
+browser collects later), the same at the end of the read as at its start;
+the numbers of each run are in `tests/out/bigfiles-memory.txt`. Also a
+private file written in a worker and read there across a reload, the same
+read on the page, a .tgz of two gzip members with a pax header, and the back
+end's readers and writers (`tests/bigfiles_server/app.mote`, `mote test`).
+Source: `runtime/shared/files.mote` (parts `RDR`, `FSO`, `ZPS`, `TAR`),
+`runtime/page/storage.mote` (`FSOP`, `FWR`, `FS`), `runtime/server/data.mote`,
+`batteries/flate/core.rs` (`inflate_more`).
 
 ## clipboard
 
@@ -1148,7 +1411,11 @@ zip.gzip(data)   zip.gunzip(b)   zip.deflate(data)   zip.inflate(b)      bytes o
 zip.zlib(data)   zip.unzlib(b)           deflate in the zlib wrapper
 zip.pack([{name: "a.txt", data}])        a .zip, as bytes
 zip.unpack(b)                            its files, as {name, data: bytes}[]
+zip.entries(file)   zip.open(file, entry)   zip.gunzipStream(reader)     a large one, a piece at a time
 ```
+
+For an archive too large to hold (a .zip of gigabytes, a .tgz), and for
+`tar`, see [Large files](#large-files).
 
 Mote's own wasm, in a worker. `deflate` and `inflate` are raw DEFLATE;
 `zlib` and `unzlib` are the same in the zlib wrapper (what a PDF's
@@ -1208,6 +1475,7 @@ text said
 | `notify.ask()` | Asks to show notifications: `true` if allowed. |
 | `notify.allowed()` | `"granted"`, `"denied"` or `"default"` (not asked yet): what the browser holds, as a value the page follows. Does not wait. |
 | `notify.show("Title", "A line")` | Shows one (through the service worker where the app has one, so it outlives the page). The second line is optional. |
+| `notify.show("Ada", "calling", {actions: [{id: "answer", title: "Answer"}], data: {room: "r1"}, tag: "call"})` | With buttons, and what a press hands `on notify.opened` (`action`: the button's `id`); also `url`, `id`, `silent`, `renotify`, `sticky`. ([back-end.md](back-end.md#a-push-the-apps-own-code-opens)) |
 | `push.subscribe(serverPublicKey)` | This device's subscription, as `json`, for a server of your own to send to. The key is the server's VAPID public key, base64url. |
 | `push.unsubscribe()` | Gives it up. |
 
@@ -1216,7 +1484,9 @@ as JSON; and `data`, `tag`, `silent`, `renotify`). On a press it brings the
 app's window forward and tells it (`on notify.opened(n: {title: string, body:
 string, url: string, data: json})`), or opens the app at `url` if it has no
 window. With these calls, sending is
-your server's work. With a Mote back end, `notify.send` and
+your server's work. A push the program opens itself (sealed to a key the
+device keeps) is `on push.received`:
+[back-end.md](back-end.md#a-push-the-apps-own-code-opens). With a Mote back end, `notify.send` and
 `notify.enable()` do all of it ([back-end.md](back-end.md#notifications)).
 
 ## Pitfalls

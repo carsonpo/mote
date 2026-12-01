@@ -41,6 +41,8 @@ const PLOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plot.wasm"));
 const LAYOUTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layouts.wasm"));
 /// PDF files made, read and changed (`batteries/pdf`).
 const PDF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pdf.wasm"));
+/// HTML read as a browser reads it, held to an allow-list, and as text (`batteries/html`).
+const HTMLB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/html.wasm"));
 /// The `re` engine (`batteries/re`), for `re.*` on a page and on the back end.
 const RE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/re.wasm"));
 /// SQLite as its own project builds it, pinned (`batteries/sqlite/README.md`),
@@ -68,7 +70,7 @@ pub struct Battery {
 pub fn batteries() -> &'static [Battery] {
     static ALL: std::sync::OnceLock<Vec<Battery>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let wasm: [(&'static str, &'static [u8]); 18] = [
+        let wasm: [(&'static str, &'static [u8]); 19] = [
             ("argon2", ARGON2),
             ("mlkem", MLKEM),
             ("pow", POW),
@@ -86,6 +88,7 @@ pub fn batteries() -> &'static [Battery] {
             ("layouts", LAYOUTS),
             ("pdf", PDF),
             ("re", RE),
+            ("html", HTMLB),
             ("sqlite", SQLITE),
         ];
         let mut all: Vec<Battery> = wasm
@@ -1746,6 +1749,8 @@ fn finish(
     // `lang="de"`: the language the page is written in (unsaid: English).
     let mut lang = "en".to_string();
     let mut share = crate::share::Share::default();
+    // What the installed app is (`id=`, `scope=`, `share=`, `handles=`, `opens=`, `shortcuts=`): its manifest.
+    let mut installed = pwa::Installed::default();
     for it in &body.items {
         if let Item::App { name, attrs } = it {
             title = name.clone();
@@ -1879,6 +1884,105 @@ fn finish(
                         "`update=` says how a new build takes over: `ask` (it waits until the page says `app.update()`) or `auto` (in the background, as unsaid)",
                         Some("app \"Mail\" update=ask, with `on app.update(u: {build: string, forced: bool})` to hear of one (docs/delivery.md#updates-that-ask)"),
                     ),
+                    // The installed app, in its manifest: a name of its own and the addresses that are its,
+                    // what may be shared into it, the links it handles, the files it opens, its shortcuts.
+                    ("id", Expr::Str(s)) if !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c == '"' || c == '<') => {
+                        installed.id = Some(s.clone())
+                    }
+                    ("scope", Expr::Str(s))
+                        if (s.starts_with('/') || s.starts_with("./")) && s.ends_with('/') && !s.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '?' | '#')) =>
+                    {
+                        installed.scope = Some(s.clone())
+                    }
+                    ("id" | "scope", _) => g.err(
+                        a.pos,
+                        "H430",
+                        &format!("`{}=` is {} the installed app, as a string", a.name, if a.name == "id" { "the name the browser knows" } else { "the path of the addresses that are" }),
+                        Some("app \"Mail\" id=\"mail\" scope=\"/\": an id the app keeps whatever its start address becomes, and a scope that is a path with a `/` at its end (unsaid: \"./\" for both)"),
+                    ),
+                    ("share", Expr::Str(s)) => {
+                        let mut kinds = Vec::new();
+                        let mut said = false;
+                        for w in s.split_whitespace() {
+                            match w {
+                                "text" | "links" => said = true,
+                                w if (w.starts_with('.') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_alphanumeric()))
+                                    || (w.contains('/') && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '*' | '.' | '+' | '-'))) =>
+                                {
+                                    kinds.push(w.to_string())
+                                }
+                                w => g.err(
+                                    a.pos,
+                                    "H431",
+                                    &format!("`share=` says what may be shared into the app, and `{w}` is none of it"),
+                                    Some("words with spaces between: `text`, `links`, and the kinds of files: share=\"text links image/* .eml\""),
+                                ),
+                            }
+                        }
+                        if said || !kinds.is_empty() {
+                            installed.share = Some(kinds);
+                        }
+                    }
+                    ("handles", Expr::Str(s)) => {
+                        for w in s.split_whitespace() {
+                            let plain = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase());
+                            let safe = [
+                                "bitcoin", "ftp", "ftps", "geo", "im", "irc", "ircs", "magnet", "mailto", "matrix", "mms", "news", "nntp",
+                                "openpgp4fpr", "sftp", "sip", "sms", "smsto", "ssh", "tel", "urn", "webcal", "wtai", "xmpp",
+                            ];
+                            if safe.contains(&w) || w.strip_prefix("web+").is_some_and(plain) {
+                                installed.handles.push(w.to_string());
+                            } else {
+                                g.err(
+                                    a.pos,
+                                    "H431",
+                                    &format!("`handles=` names the links the app opens, and a browser lets no site open `{w}` links"),
+                                    Some("a scheme a browser lets a site handle (`mailto`, `tel`, `webcal`, `xmpp`, …), or one of the app's own that begins `web+`: handles=\"mailto web+notes\""),
+                                );
+                            }
+                        }
+                    }
+                    ("opens", Expr::Str(s)) => {
+                        for w in s.split_whitespace() {
+                            if w.starts_with('.') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_alphanumeric()) {
+                                installed.opens.push(w.to_ascii_lowercase());
+                            } else {
+                                g.err(
+                                    a.pos,
+                                    "H431",
+                                    &format!("`opens=` names the endings of the files the app opens, and `{w}` is not one"),
+                                    Some("endings with a dot, spaces between: opens=\".eml .mbox\""),
+                                );
+                            }
+                        }
+                    }
+                    ("share" | "handles" | "opens", _) => g.err(
+                        a.pos,
+                        "H431",
+                        &format!("`{}=` takes a string", a.name),
+                        Some("app \"Mail\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\""),
+                    ),
+                    ("shortcuts", Expr::Str(s)) => {
+                        for one in s.split(';').map(str::trim).filter(|o| !o.is_empty()) {
+                            match one.split_once(": ") {
+                                Some((n, u)) if !n.trim().is_empty() && !u.trim().is_empty() && !u.trim().contains(char::is_whitespace) => {
+                                    installed.shortcuts.push((n.trim().to_string(), u.trim().to_string()))
+                                }
+                                _ => g.err(
+                                    a.pos,
+                                    "H433",
+                                    &format!("a shortcut is a name, `: ` and the address it opens, and `{one}` is not"),
+                                    Some("shortcuts=\"New message: #/compose; Inbox: #/inbox\" (`;` between them)"),
+                                ),
+                            }
+                        }
+                    }
+                    ("shortcuts", _) => g.err(
+                        a.pos,
+                        "H433",
+                        "`shortcuts=` takes a string: names and the addresses they open",
+                        Some("shortcuts=\"New message: #/compose; Inbox: #/inbox\""),
+                    ),
                     ("edges", Expr::Id(s, _)) if s == "cover" => edges = true,
                     // (One file with no back end has nothing to draw it.)
                     ("render", Expr::Id(s, _)) if s == "ahead" => ahead = mode != Mode::Single,
@@ -1927,7 +2031,7 @@ fn finish(
                         a.pos,
                         "H047",
                         &format!("`app` has no setting `{}`", a.name),
-                        Some("settings: accent=#rrggbb scheme=dark (or light) lang=\"de\" toasts=\"top right\" edges=cover routes=paths base=\"/shop/\" agents=off writes=confirmed timeout=30000 usage=on faults=off policy=strict update=ask description=\"…\" image=\"share.png\" url=\"https://…\""),
+                        Some("settings: accent=#rrggbb scheme=dark (or light) lang=\"de\" toasts=\"top right\" edges=cover routes=paths base=\"/shop/\" agents=off writes=confirmed timeout=30000 usage=on faults=off policy=strict update=ask description=\"…\" image=\"share.png\" url=\"https://…\" id=\"mail\" scope=\"/\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\" shortcuts=\"New: #/new\""),
                     ),
                 }
             }
@@ -1940,6 +2044,21 @@ fn finish(
             &format!("`{name}=` is a list of the strict policy, and this app does not say `policy=strict`"),
             Some("app \"Mail\" policy=strict connect=\"https://api.example.com\"; without the policy a page may ask anywhere"),
         );
+    }
+    // (A handler of what the app is given, in an app that takes nothing, would never be called.)
+    if installed.share.is_none() && installed.handles.is_empty() && installed.opens.is_empty() {
+        for it in &body.items {
+            if let Item::Func { name, pos, .. } = it {
+                if name.starts_with("on$app$handed$") {
+                    g.err(
+                        *pos,
+                        "H434",
+                        "`on app.handed` hears what is shared into the installed app, the links it handles and the files it opens, and this app takes none of them",
+                        Some("app \"Mail\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\" (any of the three)"),
+                    );
+                }
+            }
+        }
     }
     if !said.ask_said {
         for it in &body.items {
@@ -2119,6 +2238,50 @@ fn finish(
     g.re_gate = std::rc::Rc::new(re_lazy.gate.clone());
     g.re_warm = std::rc::Rc::new(re_lazy.warm.clone());
     g.items(&body.items, &mut decls);
+    // The program's own push handler, for the service worker's `push.js` (sw.rs): written apart,
+    // with what it uses counted apart, so the page carries none of it.
+    let push_needs = crate::sw::check(&body, &servers, &mut errs);
+    let mut push_js: Option<String> = None;
+    if let (Mode::Pwa, Some(Item::Func { name: handler, .. })) = (mode, crate::sw::handler(&body)) {
+        let items: Vec<Item> = body
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Func { name, .. } if push_needs.contains(name) => Some(it.clone()),
+                // (Written as a fn: it keeps no `pending` for a page.)
+                Item::Func { name, .. } if name == handler => {
+                    let mut it = it.clone();
+                    if let Item::Func { pure, .. } = &mut it {
+                        *pure = true;
+                    }
+                    Some(it)
+                }
+                _ => None,
+            })
+            .collect();
+        let used = std::mem::take(&mut g.used);
+        // (No worker of its own: what would be sent to one runs in the service worker itself.)
+        let off = std::mem::take(&mut g.off_fns);
+        let sent = std::mem::take(&mut g.worker_fns);
+        g.sw = true;
+        let mut code = String::new();
+        // (In a scope of its own: these fns were declared at the top already, for the page.)
+        g.push();
+        g.items(&items, &mut code);
+        g.pop();
+        g.sw = false;
+        let mut parts = std::mem::replace(&mut g.used, used);
+        (g.off_fns, g.worker_fns) = (off, sent);
+        parts.insert("NTW");
+        // (Each part as it stands in a service worker: `if SWORKER`.)
+        let was = asked();
+        ASKED.with(|a| *a.borrow_mut() = format!("{was}W"));
+        let rt = runtime(&parts);
+        ASKED.with(|a| *a.borrow_mut() = was);
+        // (Without the marks of where each line came from: no map is made of this file.)
+        let (js, _) = crate::srcmap::strip(&format!("{rt}{code}"));
+        push_js = Some(crate::sw::file(&js, handler));
+    }
     let worker = |g: &Gen| {
         // The worker's source is these fns' own text, read back at run time.
         let fns: Vec<String> = worker_fns.iter().map(|f| format!("${f}")).collect();
@@ -2140,6 +2303,7 @@ fn finish(
             ("syntax", "SY"),
             ("font", "FT"),
             ("pdf", "PB"),
+            ("html", "HT"),
         ] {
             if g.batteries.contains(name) {
                 helpers.push(format!("{f},{f}W:\"{}\"", carry.of(name)));
@@ -2159,15 +2323,68 @@ fn finish(
             helpers.push("WX".into());
         }
         // What bytes are made from and read as, for the fns that say so.
-        for (part, fns) in [("BY", "BY,TX,HX,B64,BYH,BYB"), ("BYJ", "BYJ"), ("BYN", "BRD,BWR")] {
+        for (part, fns) in [
+            ("BY", "BY,TX,HX,B64,BYH,BYB"),
+            ("BYJ", "BYJ"),
+            ("BYN", "BRD,BWR"),
+            ("BYF", "BYF"),
+            ("BYW", "BYW,BRD,BWR"),
+            ("BY32", "B32,BY32,B64U,BYU"),
+            ("TXC", "TXC,TXA,TXS,TXL,TXT"),
+        ] {
             if g.used.contains(part) {
                 helpers.push(fns.into());
             }
         }
+        // `richtext` in a fn of the workers': its one fn goes with them, by name.
+        if g.used.contains("RXM") && crate::emit::worker_names(&body, &worker_fns, "richtext") {
+            helpers.push("RXM".into());
+        }
         // `crypto` in an `off fn`: what its calls are made of goes to the workers by name, as the
         // batteries' drivers do. (`SHA`'s table of names is no fn, and `CRC` keeps a table of its
         // own: each is written out there for what it is. `W`, in a worker, is the battery itself.)
-        if crate::emit::worker_crypto(&body, &worker_fns) {
+        let crypto = crate::emit::worker_crypto(&body, &worker_fns);
+        // Files in an `off fn` (`fs`, `zip`, `tar`): a reader, its sources and what inflates, and
+        // the private files' own calls, by name as `crypto`'s are (runtime/shared/files.mote).
+        let files = crate::emit::worker_reads(&body, &worker_fns, &["fs", "zip", "tar"]);
+        if files {
+            // (Each with what it needs: a reader's maker and its sources.)
+            let mut sent: Vec<&str> = Vec::new();
+            for (part, names) in [
+                ("FSO", "RDR,RDB,FSO,FSOP"),
+                ("ZPS", "RDR,RDB,FSO,FSOP,ZPD,ZPN,ZPO,ZPI,ZPG"),
+                ("TAR", "RDR,RDB,TRE"),
+                ("FWR", "FWR"),
+                ("FS", "FSP,fsFile,fsRead,FSR,FSB,FSW,FSD,FSL,noRoom"),
+                ("FSM", "FSP,noRoom,FSA,FSE,FSI,FSX,FSM,FSN"),
+            ] {
+                if g.used.contains(part) {
+                    for name in names.split(',') {
+                        if !sent.contains(&name) {
+                            sent.push(name);
+                        }
+                    }
+                }
+            }
+            if !sent.is_empty() {
+                helpers.push(sent.join(","));
+            }
+        }
+        // `html` in an `off fn` (the battery's calls, by name).
+        let html = crate::emit::worker_html(&body, &worker_fns);
+        if !crypto && (files || html) {
+            // (And what such a fn reads a failure with: once, whichever needs it.)
+            if g.used.contains("FK") {
+                helpers.push("FK,FKM".into());
+            }
+            if g.used.contains("ER") || g.used.contains("FK") {
+                helpers.push("ER".into());
+            }
+        }
+        if !crypto && html {
+            helpers.push("W:{toString:()=>\"(n,a)=>T[n](...a)\"}".into());
+        }
+        if crypto {
             for (part, sent) in [
                 ("SHA", "shk:{toString:()=>JSON.stringify(shk)},shn,shb,SHA"),
                 ("MD5", "MD5"),
@@ -2193,7 +2410,14 @@ fn finish(
             if g.used.contains("ER") || g.used.contains("FK") {
                 helpers.push("ER".into());
             }
+        }
+        if crypto || files {
             helpers.push("W:{toString:()=>\"(n,a)=>T[n](...a)\"}".into());
+        }
+        // `search` in an `off fn`: the battery is called in the worker itself (part SK, on a page,
+        // sends a searcher's calls to the search worker).
+        if g.batteries.contains("search") && crate::emit::worker_names(&body, &worker_fns, "search") {
+            helpers.push("SK:{toString:()=>\"a=>SE(...a)\"}".into());
         }
         // (A fn of an `extern js` file that says `off`: the call, and where the page's files are found from.)
         let js_off = body.items.iter().any(|it| {
@@ -2206,7 +2430,14 @@ fn finish(
         if crate::wasm::ROOTS.with(|r| !r.borrow().is_empty()) {
             helpers.push("WSL".into());
         }
-        format!("WK([{}],{{{}}});", fns.join(","), helpers.join(","))
+        // (Each once: what two features both send, `W` or base32's, is one key of the object.)
+        let mut once: Vec<String> = Vec::new();
+        for h in helpers {
+            if !once.contains(&h) {
+                once.push(h);
+            }
+        }
+        format!("WK([{}],{{{}}});", fns.join(","), once.join(","))
     };
     let mark = g.errs.len();
     // Whether the page's start waits for `re`'s engine: its head then asks for the file.
@@ -2737,6 +2968,27 @@ fn finish(
                 }
             }
         }
+        // `server listen name(c) port=…`: [what to call it, its name, what it says, its limit, fn] each,
+        // the listeners opened once the back end has started (runtime/server/socket.mote, part LSN).
+        let mut listens = Vec::new();
+        for it in &body.items {
+            if let Item::Func { name, thread: crate::listen::LISTEN, every, guard, pos, .. } = it {
+                let shown = crate::listen::name_of(name);
+                let label = crate::diag::json_str(&label_of(&format!("server listen {shown}"), pos));
+                s.pos = *pos;
+                let said = every.as_ref().map(|e| s.expr(e)).unwrap_or_else(|| "{}".into());
+                let limit = guard
+                    .as_ref()
+                    .and_then(|g| g.limit.as_ref())
+                    .and_then(|l| crate::listen::limit(shown, l).ok())
+                    .unwrap_or_else(|| "0".into());
+                listens.push(format!("[{label},{},{said},{limit},${name}]", crate::diag::json_str(shown)));
+            }
+        }
+        if !listens.is_empty() {
+            s.u("LSN");
+            code.push_str(&format!("\nLSN([{}]);", listens.join(",")));
+        }
         // Usage: each `server on usage(batch)` block is told what was gathered, on a timer (one more
         // `server every`, so that a test's clock runs it and stopping lets it finish) and once more as
         // the back end stops; the door a page posts what it saw to is one more call.
@@ -2923,6 +3175,12 @@ fn finish(
             if body.items.iter().any(|it| matches!(it, Item::Func { thread: 9, .. })) {
                 code.push_str("\nRTSG($call$guard);");
             }
+            // A ring goes to devices too where the pages show rings and the program notifies
+            // (part RTSP), and a device turns it down with a call of the runtime's own.
+            if g.rings && (g.notes || s.notes) {
+                s.u("RTSP");
+                table.push("\"rtc.decline\":[RTSD,[\"s\"],[\"id\"],\"signedIn\"]".to_string());
+            }
         }
         if g.notes || s.notes {
             s.u("NOTE");
@@ -2974,6 +3232,7 @@ fn finish(
             ("argon2", "A2", ARGON2),
             ("mlkem", "KEM", MLKEM),
             ("pow", "POW", POW),
+            ("html", "HT", HTMLB),
         ] {
             if s.batteries.contains(name) {
                 code = format!("const {f}W=\"{}\";\n{code}", pwa::base64(&crate::flate::deflate(wasm, 9)));
@@ -3152,7 +3411,10 @@ fn finish(
                 files.push((name, pwa::icon(size, &title, &accent)));
             }
         }
-        files.push(("manifest.webmanifest".into(), pwa::manifest(&title, &accent, &icons).into_bytes()));
+        files.push((
+            "manifest.webmanifest".into(),
+            pwa::manifest_with(&title, &accent, &icons, &installed).into_bytes(),
+        ));
         // The files in `assets/` that the page names.
         files.append(&mut g.assets.files);
         // The batteries the page can use, each a file fetched when it is first needed. (They
@@ -3325,6 +3587,9 @@ fn finish(
     match mode {
         Mode::Dev => o.push_str(RELOAD),
         Mode::Pwa => {
+            if let Some(p) = &push_js {
+                files.push((crate::sw::FILE.into(), p.clone().into_bytes()));
+            }
             o.push_str("<script>navigator.serviceWorker?.register(\"sw.js\")</script>");
             moved = strict(&mut o, &files, true);
             let mut parts: Vec<&[u8]> = vec![o.as_bytes()];
@@ -3349,12 +3614,20 @@ fn finish(
                     crate::policy::headers_file(csp, permissions).into_bytes(),
                 ));
             }
+            let more = pwa::More {
+                handler: push_js.is_some(),
+                actions: g.used.contains("NTSO"),
+                share: installed.share.is_some(),
+                rings: g.rings && g.notes,
+            };
             files.push((
                 "sw.js".into(),
                 if said.ask {
-                    pwa::service_worker_ask(&title, g.used.contains("NT"), &back_paths).into_bytes()
+                    pwa::service_worker_ask(&title, g.used.contains("NT") || more.handler, &back_paths, &more)
+                        .into_bytes()
                 } else {
-                    pwa::service_worker(&title, &build, &names, g.used.contains("NT"), ahead).into_bytes()
+                    pwa::service_worker(&title, &build, &names, g.used.contains("NT") || more.handler, ahead, &more)
+                        .into_bytes()
                 },
             ));
             // (A static host that answers an address it has no file for with `404.html` shows the

@@ -25,6 +25,13 @@ webhooks.mote; `MAIL_API` for a stand-in.
 | `mime.mote` | The MIME message of a `MailMessage` (`mailMime`): what SMTP sends, and SES's and Gmail's raw messages. |
 | `markdown.mote` | `mailMarkdown`: HTML with styles in place, and text. |
 | `webhooks.mote` | Resend's events, checked as Svix signs them, into the suppression list; `mailHeard`. |
+| `parse.mote` | Reading a message: `mailParse(reader)` (its header, every part's place), `mailPiece`/`mailSave`/`mailBody` (a body decoded a piece at a time). Page, `off fn`, back end. [docs/mail-library.md](../../docs/mail-library.md) |
+| `mbox.mote` | An mbox, a message at a time: `mailMboxNext(reader)`. |
+| `address.mote` | Addresses, Punycode, the Public Suffix List (`psl.mote`, made by `tools/psl-table.mjs`), `mailOrgDomain`. |
+| `server.mote` | An SMTP server on `server listen`: `smtpServe(c)`, with the program's `smtpRecipient` and `smtpMessage`. |
+| `auth.mote` | DKIM (verify, sign), SPF, DMARC, ARC (verify, seal), `Authentication-Results`. |
+| `deliver.mote` | Delivery to MX hosts, STARTTLS, MTA-STS, a queue tried again (`mailQueue`), bounces (`mailDsnRead`, `mailDsnMake`). |
+| `tests_parse.mote`, `tests_address.mote`, `tests_auth.mote`, `tests_deliver.mote` | The library's tests (tests/mail_lib/unit.mote, `tests/all.sh real_mail_lib`). |
 | `tests.mote` | Its tests: `use "pkg:mail/tests.mote"`, then `mote test`. |
 
 **Not yet run against Resend or Cloudflare**: only against stand-ins of

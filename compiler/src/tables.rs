@@ -50,7 +50,7 @@ pub fn tag(t: &str) -> Option<(&'static str, &'static [(&'static str, &'static s
         // A surface the page's own code draws on (the runtime's `SF`).
         "surface" => ("canvas", NONE),
         // What the runtime builds itself (see `widget`).
-        "editor" | "terminal" | "flow" | "chart" => ("div", NONE),
+        "editor" | "terminal" | "flow" | "chart" | "htmlframe" | "richtext" => ("div", NONE),
         _ => (*HTML_TAGS.iter().find(|h| **h == t)?, NONE),
     })
 }
@@ -182,6 +182,9 @@ pub fn event(name: &str) -> Option<&'static str> {
         "load" => "load",
         // It came into view, or left it (`seen-margin=` beside it reaches further).
         "seen" => "seen",
+        // An `htmlframe`'s: a link in the letter pressed (its address), and the letter cleaned (what was found).
+        "link" => "link",
+        "cleaned" => "cleaned",
         _ => return None,
     })
 }
@@ -695,13 +698,34 @@ pub fn keyframes(name: &str) -> Option<&'static str> {
 
 /// An element the runtime builds and keeps itself: a runtime section, and the
 /// attributes that are its own, each with the type it takes (`s` text, `n` a
-/// number, `b` a bool, `j` anything). The page's expression for each is
-/// handed over as a getter, and for one that can be assigned a setter too, so
-/// the element can write back (an editor's `value`).
+/// number, `b` a bool, `j` anything, `h` a handler). The page's expression for
+/// each is handed over as a getter, and for one that can be assigned a setter
+/// too, so the element can write back (an editor's `value`). A handler is
+/// handed over as the fn itself, which the element calls with what it hands
+/// over (`types.rs`, `widget_payload`).
 pub struct Widget {
     pub sec: &'static str,
     pub props: &'static [(&'static str, char)],
 }
+
+/// The tools a `richtext`'s toolbar may show (`tools="bold italic | bullet"`).
+pub const RICHTEXT_TOOLS: &[&str] = &[
+    "bold",
+    "italic",
+    "code",
+    "link",
+    "heading",
+    "h1",
+    "h2",
+    "h3",
+    "paragraph",
+    "bullet",
+    "number",
+    "quote",
+    "picture",
+    "undo",
+    "redo",
+];
 
 pub fn widget(tag: &str) -> Option<&'static Widget> {
     Some(match tag {
@@ -718,6 +742,22 @@ pub fn widget(tag: &str) -> Option<&'static Widget> {
                 ("placeholder", 's'),
             ],
         },
+        // A rich text editor (runtime/page/richtext.mote): its document is the page's value
+        // (`value`), `edit` and `picture` are handlers (`h`), handed the operations of each edit
+        // and each picture put in as a file.
+        "richtext" => &Widget {
+            sec: "RX",
+            props: &[
+                ("value", 'j'),
+                ("pictures", 'j'),
+                ("placeholder", 's'),
+                ("readonly", 'b'),
+                ("toolbar", 'b'),
+                ("tools", 's'),
+                ("edit", 'h'),
+                ("picture", 'h'),
+            ],
+        },
         // A terminal screen (runtime/page/terminal.mote).
         "terminal" => &Widget {
             sec: "TM",
@@ -727,6 +767,11 @@ pub fn widget(tag: &str) -> Option<&'static Widget> {
         "flow" => {
             &Widget { sec: "FL", props: &[("edges", 'j'), ("zoom", 'n'), ("x", 'n'), ("y", 'n'), ("locked", 'b')] }
         }
+        // A letter's HTML, cleaned and shown in a frame where nothing runs (runtime/page/htmlframe.mote).
+        "htmlframe" => &Widget {
+            sec: "HF",
+            props: &[("html", 's'), ("images", 's'), ("proxy", 's'), ("cid", 'j'), ("styles", 'b')],
+        },
         // A chart drawn from the plot battery's draw list (runtime/page/chart.mote).
         "chart" => &Widget {
             sec: "CH",

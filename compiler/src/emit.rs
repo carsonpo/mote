@@ -277,6 +277,9 @@ pub struct Gen {
     pub(crate) fail_vars: Vec<(String, bool)>,
     /// The fns that run in a worker when called from where that is possible.
     pub off_fns: HashSet<String>,
+    /// What is being written is the service worker's `push.js` (sw.rs): the program's
+    /// `on push.received`, and the fns it calls.
+    pub sw: bool,
     /// Every fn whose text is sent to the workers (the `off` ones, and what they call).
     pub worker_fns: HashSet<String>,
     /// The `server fn`s: a call from the page is sent to the back end.
@@ -313,6 +316,9 @@ pub struct Gen {
     pub rtc: bool,
     /// Notifications go through the back end (`notify.send`, `notify.enable`, the inbox).
     pub notes: bool,
+    /// The page shows the calls offered to its person (`rtc.rings()`): with `notes`, a ring is
+    /// pushed to their devices too (rtc.mote, RTSP; pwa.rs, RING).
+    pub rings: bool,
     /// Which source holds the built-in components (0: none is used), and
     /// the scope below which their bodies cannot see.
     pub kit: u32,
@@ -439,6 +445,7 @@ impl Gen {
             awaited: false,
             fail_vars: Vec::new(),
             off_fns: HashSet::new(),
+            sw: false,
             worker_fns: HashSet::new(),
             server_fns: HashSet::new(),
             peer_fns: HashSet::new(),
@@ -456,6 +463,7 @@ impl Gen {
             live: false,
             rtc: false,
             notes: false,
+            rings: false,
             assets: Default::default(),
             kit: 0,
             wall: 0,
@@ -1142,7 +1150,8 @@ impl Gen {
                 Expr::Id(n, _) => n == "bytes" && self.lookup(n).is_none(),
                 Expr::Member(r, m, _) => match &**r {
                     Expr::Id(ns, _) if self.lookup(ns).is_none() => match ns.as_str() {
-                        "img" | "zip" | "vid" | "aud" => true,
+                        "zip" => !matches!(m.as_str(), "entries" | "open" | "gunzipStream"),
+                        "img" | "vid" | "aud" => true,
                         "xlsx" => m == "write",
                         "paint" => m == "image" || m == "flat",
                         "gl" => m == "image" || m == "filter",
@@ -1647,6 +1656,24 @@ impl Gen {
                 if matches!(ns.as_str(), "csv" | "xlsx") && self.lookup(ns).is_none() {
                     return self.sheets_call(ns, m, args);
                 }
+                // A large .zip read from its end, an entry inflated as it is read, a .gz read through
+                // (runtime/shared/files.mote): what inflates calls the battery a piece at a time.
+                if ns == "zip" && self.lookup(ns).is_none() && matches!(m.as_str(), "entries" | "open" | "gunzipStream")
+                {
+                    self.u("ZPS");
+                    if m != "entries" {
+                        self.u("ZP");
+                        self.off_used = true;
+                        self.batteries.insert("zip");
+                    }
+                    let f = match m.as_str() {
+                        "entries" => "ZPN",
+                        "open" => "ZPO",
+                        _ => "ZPG",
+                    };
+                    let a = self.args(args);
+                    return self.wait(format!("{f}({a})"));
+                }
                 if matches!(ns.as_str(), "zip" | "img") && self.lookup(ns).is_none() {
                     let (f, name, ops): (_, _, &[&str]) = if ns == "zip" {
                         ("ZP", "zip", &["deflate", "inflate", "gzip", "gunzip", "pack", "unpack", "zlib", "unzlib"])
@@ -1764,11 +1791,18 @@ impl Gen {
                     let f = match m.as_str() {
                         "join" => "RTCJ",
                         "devices" => "RTCD",
+                        // (The calls offered to this page's person, and one turned down: neither waits.)
+                        "rings" => "RTCR",
+                        "decline" => "RTCN",
                         _ => return "0".into(),
                     };
                     self.u("RTC");
                     self.rtc = true;
+                    self.rings |= m == "rings";
                     let a = self.args(args);
+                    if matches!(m.as_str(), "rings" | "decline") {
+                        return format!("{f}({a})");
+                    }
                     return self.wait(format!("{f}({a})"));
                 }
                 // A sound with no element (neither waits: what comes back says whether it plays).
@@ -1861,6 +1895,13 @@ impl Gen {
                 if matches!(ns.as_str(), "notify" | "push") && self.lookup(ns).is_none() {
                     let f = match (ns.as_str(), m.as_str()) {
                         ("notify", "ask") => "NTA",
+                        // (With how it is shown, a third value: its own part, so a page that says only a title
+                        // and a line carries what it did before.)
+                        // (In the service worker each is this one: shown through the worker's own registration.)
+                        ("notify", "show") if args.len() > 2 || self.sw => {
+                            self.u("NTSO");
+                            "NTSO"
+                        }
                         ("notify", "show") => "NTS",
                         ("push", "subscribe") => "PSH",
                         ("push", "unsubscribe") => "PSU",
@@ -1927,19 +1968,47 @@ impl Gen {
                     let k = self.token(true);
                     return self.wait(format!("W(\"SY\",[{op},{a}]{k})"));
                 }
+                if ns == "html" && self.lookup(ns).is_none() {
+                    // HTML cleaned, or as text (a battery: wasm, in the worker pool; on the back end, in place).
+                    let op = match m.as_str() {
+                        "clean" => 0,
+                        "text" => 1,
+                        _ => return "0".into(),
+                    };
+                    self.u("HT");
+                    self.batteries.insert("html");
+                    let a = self.args(args);
+                    let a = if args.len() < 2 { format!("{a},undefined") } else { a };
+                    if self.server_mode {
+                        return self.wait(format!("HT({op},{a})"));
+                    }
+                    self.off_used = true;
+                    let k = self.token(true);
+                    return self.wait(format!("W(\"HT\",[{op},{a}]{k})"));
+                }
                 if ns == "search" && self.lookup(ns).is_none() {
                     // Full-text search (a battery: wasm, in the worker pool). The index is bytes the page keeps.
                     let op = match m.as_str() {
                         "index" => 0,
                         "find" => 1,
+                        "merge" => 2,
+                        "open" => 3,
+                        "add" => 4,
+                        "remove" => 5,
+                        "close" => 6,
+                        "marks" => 7,
+                        "count" => 8,
                         _ => return "0".into(),
                     };
+                    // (`SK`: in a page, a searcher's calls go to the search worker, the rest to the
+                    // pool; in a worker and on the back end, the battery is called where it is.)
                     self.u("SE");
+                    self.u("SK");
                     self.off_used = true;
                     self.batteries.insert("search");
                     let a = self.args(args);
                     let k = self.token(true);
-                    return self.wait(format!("W(\"SE\",[{op},{a}]{k})"));
+                    return self.wait(format!("SK([{op},{a}]{k})"));
                 }
                 // `three.*`: records for `canvas scene=`, in three.js's words.
                 if ns == "three" && self.lookup(ns).is_none() {
@@ -1986,6 +2055,21 @@ impl Gen {
                 if ns == "re" && self.lookup(ns).is_none() {
                     self.u("RE");
                     return format!("RE.{m}({})", self.args(args));
+                }
+                // A rich text document, made into mail-safe HTML or text, from text, changed by
+                // operations (runtime/shared/richtext.mote: one fn, whole in itself, both sides).
+                if ns == "richtext" && self.lookup(ns).is_none() {
+                    let op = match m.as_str() {
+                        "html" => 0,
+                        "text" => 1,
+                        "from" => 2,
+                        "apply" => 3,
+                        "pictures" => 4,
+                        _ => 9,
+                    };
+                    self.u("RXM");
+                    let a = self.args(args);
+                    return if a.is_empty() { format!("RXM({op})") } else { format!("RXM({op},{a})") };
                 }
                 if ns == "xml" && self.lookup(ns).is_none() {
                     self.u("XM");
@@ -2060,6 +2144,18 @@ impl Gen {
                 if ns == "screen" && m == "idle" && self.lookup(ns).is_none() {
                     self.u("SCI");
                     return format!("SCI({})", self.args(args));
+                }
+                // `screen.awake(on)`: the screen kept on while the page is in front (runtime/page/screen.mote).
+                if ns == "screen" && m == "awake" && self.lookup(ns).is_none() {
+                    self.u("SCW");
+                    let a = self.args(args);
+                    return self.wait(format!("SCW({a})"));
+                }
+                // `tar.entries(reader)`: an entry at a time (runtime/shared/files.mote).
+                if ns == "tar" && m == "entries" && self.lookup(ns).is_none() {
+                    self.u("TAR");
+                    let a = self.args(args);
+                    return self.wait(format!("TRE({a})"));
                 }
                 if ns == "screen" && self.lookup(ns).is_none() && matches!(m.as_str(), "print" | "fullscreen") {
                     let f = if m == "print" { "SCP" } else { "SCF" };
@@ -2485,14 +2581,11 @@ impl Gen {
                 }
                 if matches!(ns.as_str(), "net" | "db" | "fs") && self.lookup(ns).is_none() {
                     // The machine's own files, past the few a page is given: the back end's alone.
-                    if ns == "fs"
-                        && !self.server_mode
-                        && matches!(m.as_str(), "folder" | "append" | "exists" | "info" | "entries" | "move" | "mkdir")
-                    {
+                    if ns == "fs" && !self.server_mode && m == "folder" {
                         self.err(
                             self.pos,
                             "H092",
-                            &format!("`fs.{m}` is the back end's: a page has text, bytes, write, del, list, save and the pickers"),
+                            "`fs.folder` is the back end's: a page has its private files, and the files a person picks",
                             Some("call it in a `server fn`, and return what the page may know"),
                         );
                         return "0".into();
@@ -2541,6 +2634,26 @@ impl Gen {
                             }
                         }
                     }
+                    // (A page's: a private file or one picked unread, sent from the disk as it is read, and
+                    // `progress`, which an XMLHttpRequest tells: runtime/page/storage.mote, NFP and NXP.)
+                    let mut watched = false;
+                    if ns == "net" && m == "send" && !self.server_mode {
+                        if let Some(Expr::Object(fs)) = args.get_mut(2) {
+                            watched = fs.iter().any(|(k, _)| k == "progress");
+                            for (k, v) in fs.iter_mut() {
+                                if let (true, Expr::Object(bs)) = (k == "body", &*v) {
+                                    if crate::types::file_body(bs) {
+                                        self.u("NFP");
+                                        let spec = self.expr(v);
+                                        *v = Expr::Raw(format!("await NFP({spec})"));
+                                    }
+                                }
+                            }
+                        }
+                        if watched {
+                            self.u("NXP");
+                        }
+                    }
                     let args = &args[..];
                     let a: Vec<String> = args.iter().map(|x| self.expr(x)).collect();
                     let arg = |i: usize| a.get(i).cloned().unwrap_or("void 0".into());
@@ -2553,6 +2666,7 @@ impl Gen {
                     let js = match (ns.as_str(), m.as_str()) {
                         ("net", "send") if self.server_mode => format!("NSS({},{},{})", arg(0), arg(1), arg(2)),
                         ("net", "stream") if self.server_mode => format!("NTS({},{},{})", arg(0), arg(1), arg(2)),
+                        ("net", "send") if watched => format!("NSD({},{},{},NXP)", arg(0), arg(1), arg(2)),
                         ("net", "send") => format!("NSD({},{},{})", arg(0), arg(1), arg(2)),
                         ("net", "stream") => format!("NST({},{},{})", arg(0), arg(1), arg(2)),
                         ("fs", "folder") => format!("FSF({})", arg(0)),
@@ -2585,9 +2699,18 @@ impl Gen {
                         ("fs", "del") => format!("FSD({})", arg(0)),
                         ("fs", "list") => format!("FSL({})", arg(0)),
                         ("fs", "save") => format!("FSS({},{})", arg(0), arg(1)),
+                        ("fs", "open") => format!("FSO({})", arg(0)),
+                        ("fs", "writer") => format!("FWR({},{})", arg(0), arg(1)),
                         _ => "0".to_string(),
                     };
                     self.u(match ns.as_str() {
+                        "fs" if m == "open" => "FSO",
+                        "fs" if m == "writer" => "FWR",
+                        "fs" if !self.server_mode
+                            && matches!(m.as_str(), "append" | "exists" | "info" | "entries" | "move" | "mkdir") =>
+                        {
+                            "FSM"
+                        }
                         "net" => "NET",
                         "db" if matches!(m.as_str(), "persisted" | "room") => "ROOM",
                         "db" => "DB",
@@ -2637,6 +2760,13 @@ impl Gen {
                 self.u("BU");
                 let r = self.expr(recv);
                 return format!("BU({r}{}{})", if args.is_empty() { "" } else { "," }, self.args(args));
+            }
+            // Text in a character set of its label's (`b.text("iso-8859-2")`).
+            // (Not a namespace's `text`, `net.text(url)`; a handle's that waits was written above.)
+            if args.len() == 1 && m == "text" && !matches!(&**recv, Expr::Id(n, _) if self.lookup(n).is_none()) {
+                self.u("TXC");
+                let r = self.expr(recv);
+                return format!("TXC({r},{})", self.expr(&args[0]));
             }
             // What `bytes` can be read as.
             if args.is_empty() && matches!(m.as_str(), "base32" | "base64url") {
@@ -3528,6 +3658,9 @@ impl Gen {
                         u8::from(requires.is_some())
                     ));
                 }
+                // The program's own push handler runs in the service worker, not in the page: it is
+                // written into a file of its own (`push.js`, sw.rs), and the page carries none of it.
+                Item::Func { name, .. } if name.starts_with("on$push$received$") && !self.sw => {}
                 Item::Func { name, params, body, pure, pos, thread, newest, .. } => {
                     self.pos = *pos;
                     let (w, p, c, a) = (self.write_ok, self.pure, self.can_await, self.awaited);
@@ -3630,10 +3763,20 @@ impl Gen {
                         self.u("RTC");
                         self.rtc = true;
                         out.push_str(&format!("RTCH(${name});"));
+                    } else if name.starts_with("on$rtc$answer$") {
+                        // Answer pressed on a ring's notification: heard from the service worker.
+                        self.u("RTCA");
+                        out.push_str(&format!("RTCA(${name});"));
                     } else if name.starts_with("on$app$update$") {
                         // A newer build waits (or the worker that keeps the build was changed): heard from the service worker.
                         self.u("APU");
                         out.push_str(&format!("APU(${name});"));
+                    } else if name.starts_with("on$push$received$") {
+                        // (Heard by the service worker, which calls it by its name: sw.rs.)
+                    } else if name.starts_with("on$app$handed$") {
+                        // A share, a link or files given to the app from outside: heard as the page opens.
+                        self.u("APH");
+                        out.push_str(&format!("APH(${name});"));
                     } else if name.starts_with("on$notify$opened$") {
                         // A notification pressed: heard from the service worker (which `NT` has the build carry).
                         self.u("NT");
@@ -3870,7 +4013,8 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                             hit |= matches!(&**r, Expr::Member(top, w, _) if (w == "jwt" || crate::types::keys::GROUPS.contains(&w.as_str())) && matches!(&**top, Expr::Id(n, _) if n == "crypto" && !locals.contains(n)));
                             hit |= crate::types::call_key(r).is_some_and(|k| waits.contains(&k));
                             hit |= matches!(&**r, Expr::Id(ns, _) if !locals.contains(ns))
-                                && matches!(&**r, Expr::Id(ns, _) if matches!(ns.as_str(), "db" | "fs" | "zip" | "img" | "proc")
+                                && matches!(&**r, Expr::Id(ns, _) if matches!(ns.as_str(), "db" | "fs" | "zip" | "img" | "proc" | "tar")
+                                || (ns == "screen" && m == "awake")
                                 || (ns == "files" && m != "sending")
                                 || (ns == "csv" && m != "write")
                                 || ns == "xlsx"
@@ -3883,12 +4027,14 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                                 || ns == "aud"
                                 || ns == "sql"
                                 || ns == "search"
+                                || ns == "html"
                                 || ns == "font"
                                 || (ns == "pdf" && !crate::types::PDF_PARTS.contains(&m.as_str()))
                                 || ns == "syntax"
                                 || ns == "auth"
                                 || (ns == "notify" && !matches!(m.as_str(), "allowed" | "kind"))
-                                || matches!(ns.as_str(), "push" | "speech" | "mic" | "clipboard" | "rtc")
+                                || matches!(ns.as_str(), "push" | "speech" | "mic" | "clipboard")
+                                || (ns == "rtc" && !matches!(m.as_str(), "rings" | "decline"))
                                 || (ns == "cam" && m == "shot")
                                 || (ns == "time" && m == "sleep"))
                         }
@@ -3942,7 +4088,7 @@ fn picked_how(said: usize, how: Option<&Expr>) -> String {
 }
 
 /// The names a body declares: parameters, `let`s, loop and `=>` variables.
-fn declared(params: &[String], body: &[Stmt]) -> HashSet<String> {
+pub(crate) fn declared(params: &[String], body: &[Stmt]) -> HashSet<String> {
     fn stmts(ss: &[Stmt], out: &mut HashSet<String>) {
         for s in ss {
             match s {
@@ -4086,17 +4232,48 @@ fn loops(ss: &[Stmt]) -> bool {
     })
 }
 
+/// Whether a fn sent to the workers calls `html`: then the battery is called from the worker
+/// itself, and its `W` is the battery's driver.
+pub fn worker_html(body: &Body, sent: &[String]) -> bool {
+    worker_reads(body, sent, &["html"])
+}
+
 /// Whether any of the fns the workers are sent calls `crypto`: its parts go with them then.
 pub fn worker_crypto(body: &Body, sent: &[String]) -> bool {
+    worker_reads(body, sent, &["crypto"])
+}
+
+/// Whether any of the fns the workers are sent names `word` (a namespace) as its own.
+pub fn worker_names(body: &Body, sent: &[String], word: &str) -> bool {
+    worker_reads(body, sent, &[word])
+}
+
+/// Whether any of the fns the workers are sent names one of these namespaces (`fs`, `zip`,
+/// `tar`: what reads and writes files goes with them then).
+pub fn worker_reads(body: &Body, sent: &[String], names: &[&str]) -> bool {
     body.items.iter().any(|it| match it {
         Item::Func { name, params, body, .. } if sent.contains(name) => {
             let own = declared(params, body);
             let mut hit = false;
-            walk_stmts(body, &mut |e| hit |= matches!(e, Expr::Id(n, _) if n == "crypto" && !own.contains(n)));
+            walk_stmts(body, &mut |e| {
+                hit |= matches!(e, Expr::Id(n, _) if names.contains(&n.as_str()) && !own.contains(n))
+            });
             hit
         }
         _ => false,
     })
+}
+
+/// What a worker has no window for: the file chooser, a download, keeping the screen on.
+fn page_only_call(e: &Expr) -> Option<String> {
+    let Expr::Call(c, _) = e else { return None };
+    let Expr::Member(r, m, _) = &**c else { return None };
+    let Expr::Id(ns, _) = &**r else { return None };
+    let page = match ns.as_str() {
+        "fs" => matches!(m.as_str(), "pick" | "pickMany" | "pickFolder" | "save"),
+        _ => false,
+    };
+    page.then(|| format!("{ns}.{m}"))
 }
 
 /// Which fns run in a worker, and every fn the worker needs.
@@ -4122,11 +4299,32 @@ pub fn find_off(
         loops: bool,
         thread: u8,
         pos: Pos,
+        holds: bool,
     }
     let mut fs: Vec<F> = Vec::new();
     let said_once = &body.fns;
+    // (A fn handed a reader or a writer, which hold the file where they were opened, stays where
+    // it is called: an `off fn` that says it is H410.)
+    let holds_file = |types: &[Option<Ty>]| {
+        types.iter().flatten().any(|t| matches!(t, Ty::Name(n, _) if n == "reader" || n == "writer"))
+            && !body
+                .items
+                .iter()
+                .any(|it| matches!(it, Item::Shape { name, .. } if name == "reader" || name == "writer"))
+    };
     for it in &body.items {
-        if let Item::Func { name, params, body, pure: true, thread, pos, .. } = it {
+        if let Item::Func { name, types, thread: 1, pos, pure: true, .. } = it {
+            if holds_file(types) {
+                let msg = format!(
+                    "`{name}` runs in a worker, and is handed a reader or a writer, which stays where it was opened"
+                );
+                errs.push(
+                    Diag::new(*pos, "H410", &msg)
+                        .fix("hand it the file (a path, or a file picked unread) and open it there: fs.open(f)?"),
+                );
+            }
+        }
+        if let Item::Func { name, params, body, pure: true, thread, pos, types, .. } = it {
             let own = declared(params, body);
             let mut free = HashSet::new();
             walk_stmts(body, &mut |e| {
@@ -4141,7 +4339,7 @@ pub fn find_off(
                 0 => said_once.get(name).map_or(0, |said| said + 10),
                 t => t,
             };
-            fs.push(F { name, free, loops: loops(body), thread, pos: *pos });
+            fs.push(F { name, free, loops: loops(body), thread, pos: *pos, holds: holds_file(types) });
         }
     }
     let known = |n: &str| {
@@ -4188,7 +4386,31 @@ pub fn find_off(
         | Item::Func { name, .. } => name == "crypto",
         _ => false,
     });
-    let known = |n: &str| known(n) || (n == "crypto" && !own_crypto);
+    // (And what reads and writes files: `fs`, `zip`, `tar`, whose calls a worker makes as a page
+    // does, the private files read in place there. Not what needs a window: H410. So is `html`,
+    // a battery's, and nothing of the page's. So is `richtext`: one fn of the runtime's, whole
+    // in itself, sent along. And `search`: a battery, which a worker runs where it is.)
+    let own = |word: &str| {
+        body.items.iter().any(|it| match it {
+            Item::State { name, .. }
+            | Item::Derive { name, .. }
+            | Item::Resource { name, .. }
+            | Item::Func { name, .. } => name == word,
+            _ => false,
+        })
+    };
+    let files: Vec<&str> = ["fs", "zip", "tar"].into_iter().filter(|n| !own(n)).collect();
+    let own_html = own("html");
+    let own_rich = own("richtext");
+    let own_search = own("search");
+    let known = |n: &str| {
+        known(n)
+            || (n == "crypto" && !own_crypto)
+            || files.contains(&n)
+            || (n == "html" && !own_html)
+            || (n == "richtext" && !own_rich)
+            || (n == "search" && !own_search)
+    };
     let before_crypto = able;
     let mut able: HashSet<String> = fs.iter().map(|f| f.name.clone()).collect();
     loop {
@@ -4200,6 +4422,20 @@ pub fn find_off(
         }
         if able.len() == before {
             break;
+        }
+    }
+    for it in &body.items {
+        if let Item::Func { name, body: b, thread: 1, pos, pure: true, .. } = it {
+            let mut said: Option<String> = None;
+            walk_stmts(b, &mut |e| {
+                if said.is_none() {
+                    said = page_only_call(e);
+                }
+            });
+            if let Some(call) = said {
+                let msg = format!("`{name}` runs in a worker, which has no window, and `{call}` needs one");
+                errs.push(Diag::new(*pos, "H410", &msg).fix("call it in an action of the page, and hand the off fn what it gave: a file picked unread goes to a worker as it is"));
+            }
         }
     }
     for f in fs.iter().filter(|f| f.thread == 1 && !able.contains(f.name)) {
@@ -4241,6 +4477,7 @@ pub fn find_off(
     let leaves = |f: &&F| {
         (before_crypto.contains(f.name) || (f.thread == 1 && able.contains(f.name)))
             && heavy.contains(f.name)
+            && !f.holds
             && (f.thread < 3 || matches!(f.thread, 11 | 12))
             && !back.contains(f.name)
     };

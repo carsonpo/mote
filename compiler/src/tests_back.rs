@@ -97,7 +97,7 @@ fn a_folder_is_a_handle_and_the_data_folder_has_the_same_calls() {
     assert!(said(&back("  let repo = fs.folder(dir)?\n  repo.text(\"a\")")).contains("H081]"));
     assert!(said(&back("  let repo = fs.folder(dir)?\n  log(repo.root)")).contains("H063]"));
     assert!(said(&back("  let repo: folder = {path: dir}")).contains("H067]"), "a record is not a folder");
-    assert!(said(&back("  fs.chmod(\"x\")?")).contains("append, exists, info, entries, move, mkdir, folder"));
+    assert!(said(&back("  fs.chmod(\"x\")?")).contains("append, exists, info, entries, move, mkdir, open, writer"));
     // A handle is the back end's own: it does not cross to the page.
     let no = said("server fn open(repo: folder): string\n  return repo.path\ntext \"x\"\n");
     assert!(no.contains("H093]: a `folder` stays on the back end: a `server fn` cannot take one (`repo`)"), "{no}");
@@ -170,6 +170,7 @@ fn a_page_is_refused_what_only_the_back_end_can_do() {
     assert!(page("  let run = proc.start([\"ls\"])?").contains("H092]: `proc` is the back end's"));
     assert!(page("  let repo = fs.folder(\"/etc\")?\n  s = repo.text(\"hosts\")?")
         .contains("H092]: `fs.folder` is the back end's"));
+    // (The private files' own calls are the page's too now: runtime/page/storage.mote.)
     for call in [
         "fs.append(\"a\", \"b\")?",
         "fs.mkdir(\"a\")?",
@@ -178,7 +179,7 @@ fn a_page_is_refused_what_only_the_back_end_can_do() {
         "s = `${(fs.info(\"a\")?).size}`",
         "s = `${(fs.entries(\"a\")?).length}`",
     ] {
-        assert!(page(&format!("  {call}")).contains("H092]: `fs."), "{call}");
+        assert!(!page(&format!("  {call}")).contains("H092]"), "{call}");
     }
     let no = said("state s = \"\"\naction work(n: number)\n  s = `${n}`\naction go\n  detach work(1)\nbutton \"go\" press=go\ntext s\n");
     assert!(no.contains("H092]: `detach` is the back end's"), "{no}");

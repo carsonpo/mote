@@ -89,6 +89,8 @@ fn main() {
         // ML-KEM-768 and the proof-of-work search: for speed, as argon2id is (both are small).
         ("mlkem", "opt-level=3"),
         ("pow", "opt-level=3"),
+        // HTML read and cleaned: for size, as a page that shows letters carries it.
+        ("html", "opt-level=s"),
     ] {
         let src = format!("../batteries/{name}/lib.rs");
         // (The fuller chart battery is the plot battery's code with its rarer charts kept: `rare`.)

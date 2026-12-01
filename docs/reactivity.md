@@ -460,10 +460,16 @@ column gap=8 padding=16
   state is refused (`H084`: pass it in as a parameter).
 - An `off fn`, and what it calls, may call [`crypto`](data.md#keys-of-the-pages-own):
   hashes, key derivation, sealing and opening, key exchange, signatures, a
-  proof of work, all in the worker. It then waits, as the call of it does
-  anyway. Nothing else that waits is a worker's (`net`, `db`, a model, a
-  `server fn`). A fn that says nothing is never sent away because it calls
-  `crypto`: say `off fn`.
+  proof of work, all in the worker. And [`search`](text.md#search): the
+  battery runs in that worker, as it would on the back end. It then waits, as
+  the call of it does anyway. So may it read and write files ([`fs`, `zip`,
+  `tar`](data.md#large-files)): private files are read and written in place
+  there, the fast way; the pickers and `fs.save` need a window (`H410`), and
+  a reader or a writer stays where it was opened (`H410`: hand the `off fn`
+  the file, a path or a file picked unread). Nothing else that waits is a
+  worker's (`net`, `db`, a model, a `server fn`). A fn that says nothing is
+  never sent away because it calls `crypto` or `fs`: say `off fn`. (Nor is a
+  fn that is handed a `reader` or a `writer`: it runs where it is called.)
 
 ### Said once, for a file or a package
 

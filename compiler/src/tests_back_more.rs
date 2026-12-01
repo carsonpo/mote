@@ -101,7 +101,7 @@ fn a_page_follows_whether_it_may_notify_and_hears_a_press() {
 
 #[test]
 fn the_service_worker_shows_a_push_and_tells_the_page_of_a_press() {
-    let w = crate::pwa::service_worker("App", "b1", &["index.html".to_string()], true, false);
+    let w = crate::pwa::service_worker("App", "b1", &["index.html".to_string()], true, false, &Default::default());
     // What arrives is kept with the notification; a tag, silence and renotify only where they are sent.
     assert!(w.contains("data:{id:d.id||0,title:String(d.title||\"\"),body:String(d.body||\"\"),url:String(d.url||\"\"),data:d.data??null}"), "{w}");
     assert!(w.contains("if(d.tag){o.tag=String(d.tag);if(d.renotify)o.renotify=true}if(d.silent)o.silent=true"), "{w}");
@@ -114,7 +114,9 @@ fn the_service_worker_shows_a_push_and_tells_the_page_of_a_press() {
     assert!(w.contains("if(!c)return clients.openWindow(d.url||\"./\")"), "{w}");
     // (One shown by an older worker kept its url alone.)
     assert!(w.contains("url:typeof k==\"string\"?k:\"\""), "{w}");
-    assert!(!crate::pwa::service_worker("App", "b1", &[], false, false).contains("notificationclick"));
+    assert!(
+        !crate::pwa::service_worker("App", "b1", &[], false, false, &Default::default()).contains("notificationclick")
+    );
     // (A file named twice is stored once: a list with an address twice is refused whole.)
     let twice = crate::pwa::service_worker(
         "App",
@@ -122,11 +124,12 @@ fn the_service_worker_shows_a_push_and_tells_the_page_of_a_press() {
         &["llms.txt".to_string(), "a.js".to_string(), "llms.txt".to_string()],
         false,
         false,
+        &Default::default(),
     );
     assert_eq!(twice.matches("\"./llms.txt\"").count(), 1, "{twice}");
     // (A page drawn ahead is asked of the back end first: the stored one holds old data.)
-    let plain = crate::pwa::service_worker("App", "b1", &[], false, false);
-    let drawn = crate::pwa::service_worker("App", "b1", &[], false, true);
+    let plain = crate::pwa::service_worker("App", "b1", &[], false, false, &Default::default());
+    let drawn = crate::pwa::service_worker("App", "b1", &[], false, true, &Default::default());
     assert!(
         !plain.contains("r.mode==\"navigate\"){")
             && drawn.contains("if(r.mode==\"navigate\"){e.respondWith(fetch(r).catch(")

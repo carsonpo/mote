@@ -71,6 +71,8 @@ app "Todos" accent=#0a84ff           title and accent · scheme=dark (or light) 
                                      no unsafe-inline, no unsafe-eval; and HSTS, Referrer-Policy, COOP, Permissions-Policy) · update=ask (a new build waits:
                                      on app.update(u: {build: string, forced: bool}) · app.check() · app.update()) · app.build() the build's hash, the SHA-256 of
                                      dist/build.txt · the same source and compiler give the same dist/: mote build app.mote --check dist → docs/delivery.md
+                                     installed: id="mail" scope="/" share="text links image/* .eml" handles="mailto" opens=".eml"
+                                     shortcuts="New: #/compose; Inbox: #/inbox" · on app.handed(h: {how, title, text, url, files: picked[]})
 app "Shop" "Cabinets drawn by you"   a second string is the description · a shared link fills itself in (title, Open Graph, Twitter):
                                      share.png (or .jpg, og.png) beside the entry or in public/ is the picture, else the icon (small card)
                                      image="cover.png" (or an address; never SVG: H169) · url="https://shop.example" for a page no back end
@@ -180,6 +182,7 @@ other   image "hero.jpg" (assets/) · icon "camera" size=20 · `icon glyph` for 
         net.online: a reactive bool, false with no network (not asked of a page on localhost) or while the line to the back end is down (it reopens itself);
         a call that finds nobody there fails (`else`, failure(action)) and logs nothing            → docs/back-end.md
 window  screen.visible (in front) · screen.focused (has the keyboard) · screen.idle(60000) (nobody at it): reactive bools
+        screen.awake(true)? keeps the screen on (taken again whenever the page is seen) · screen.awake(false)?
         screen.filesOver (files held over the window; a file let go outside a `drop=` never leaves the page) ·
         pastefiles=attach: a paste that carries files, in a field inside too; the field keeps the words
 page    root density=density zoom=zoom var-brand=brand motion="less"    values of the whole page, from state, at the top of any file:
@@ -268,7 +271,8 @@ It has sql, fs, net, proc, tcp, ws, env("KEY"), route.origin (where the caller r
 and `requires signedIn` · `server live fn` with `live x = f(a) else []` and `changed("f", a)` · `emit` and
 `on name(e: {…})` · notify.send(userId, {title, body, url}, {data, only: "desk" | "phone" | [device ids], tag, silent, renotify}?)
 · in the page notify.enable() notify.disable() notify.devices() [{id, kind, here}] notify.kind() notify.inbox() notify.read(id) ·
-`on notified(n: {title: string, data: {…}})` · `on notify.opened(n: {url: string, data: json})`: a notification was pressed.
+`on notified(n: {title: string, data: {…}})` · `on notify.opened(n: {url: string, data: json, action: string})`: a notification was pressed (action: its button's id, or "").
+`on push.received(p: {data: {sealed: string}})` in the service worker, no page open: db, crypto, notify.show, server fns; nothing shown → "Something new".
 ```text
 auth.find(email)? {id, email}? · auth.setPassword(userId, password, {keepSessions})? · auth.signInAs(userId)? ·
 auth.signOutAll(userId)?   in a `server fn` only, and unchecked: that fn checks who may (a token kept hashed, a role)
@@ -342,6 +346,9 @@ let c = tcp.open(host, 5432, {tls, servername, ca, pin, cert, key, verify, timeo
   c.readUntil("\r\n")? · c.line()? · c.readSome()? · c.write(data)? · c.startTls({…})? · c.end() half · c.close() ·
   fails refused lookup reset timeout tls closed toobig · TLS checked (chain and name) unless verify: false · closed at the stop ·
   tcp.take(name, {size, idle, wait})? an idle one, or none (room held: tcp.open(…, {pool: name})) · c.give() · c.keep(k, v) c.kept(k)
+server listen smtp(c) port=env("SMTP_PORT") cert= key= tls? timeout= max= maxIp= refuse= limit 20 per minute by ip + a block:
+  each connection a socket (closed as the block ends) · c.remote c.local {address, port} · c.startTls() as the server ·
+  c.line(ms, max) c.readUntil(end, ms, max) c.readSome(ms, max): toobig, the rest let go · c.stopping, reads fail "stopping"   back-end.md#accepting-connections-server-listen
 let w = ws.open("wss://…", {headers, protocols, reconnect: true})?   w.send(data)? · w.next(ms)? {text, bytes, binary, reopened} ·
   w.ping()? ms · w.close(4000, "why") · w.state · both in `mote check --access` CONNECTIONS IT MAY OPEN       back-end.md#connections-of-its-own
 let repo = fs.folder(env("REPO"))?       repo.path · repo.text(p) bytes write append del list entries exists info move mkdir
@@ -349,6 +356,9 @@ let repo = fs.folder(env("REPO"))?       repo.path · repo.text(p) bytes write a
 MOTE_SQL=file:/srv/shop/shared on several apps: one database for their models (declared once, in a package both `use`),
   their files and their accounts; a write in one is in the other's `live` lists; `readonly Price, Staff`: this app only
   reads them · hooks run where the write was made                                   back-end.md#several-apps-one-database
+MOTE_SQL=postgres://…?sslmode=require on several back ends of one program: models, jobs, answered calls, leases in Postgres;
+  writes one turn at a time of all of them; `live` by LISTEN/NOTIFY · behind a pooler (port 6543, ?pooler=transaction):
+  MOTE_SQL_DIRECT for LISTEN, else polled · accounts, sessions, limit counts there too · no fulltext yet  back-end.md#models-in-postgres
 MOTE_BACKUP="backups?every=1h&keep=30": snapshots of every database, the stored files and vapid.json (WAL; several processes),
   a folder a time; `mote restore <snapshot> <data folder>` puts one back (back end stopped)        back-end.md#snapshots
 server start            + a block: once, when the back end is up (nobody is signed in)
@@ -430,6 +440,13 @@ server route POST "/hooks/:token"(req)   + a block: an address for another servi
 ```
 zip and img work in a server fn too: an export packed where the data is (returned as bytes, or served by a route), a thumbnail.
 A plain fn is the back end's when only server fns call it (or nothing does yet); called by the page, it is the page's too.
+use "pkg:mail/parse.mote": mailParse(reader)? {headers, from, to, subject, date, parts [{path, type, charset, name, id, start, end, text}], text, html, problems}
+  · mailPiece/mailSave/mailBody(r, part) a body decoded a piece at a time · pkg:mail/mbox.mote mailMboxNext(r)? {start, from, bodyAt, end, data}
+  · pkg:mail/server.mote: smtpServe(c) in a `server listen` block; the program's smtpRecipient(s, to) and smtpMessage(m) (m.path: the body, spooled) say accept/refuse/defer
+  · pkg:mail/auth.mote (back end): mailDkimVerify(r)? mailDkimSign(r, {domain, selector, key})? mailSpf(ip, from, helo)? mailDmarc(r, spf, dkim)? mailArcVerify(r)?
+  · pkg:mail/deliver.mote (back end): mailDeliver(from, to, path)? [{to, status: delivered|deferred|bounced, code, host, tls}] MX, STARTTLS, MTA-STS
+    · mailQueue(from, to, path)? tried again by a job fn; fn mailDelivered(q, results) · mailDsnRead(r)? a bounce read
+  · pkg:mail/address.mote mailAddrValid mailAddrSame mailDomainAscii (Punycode) mailOrgDomain (the Public Suffix List)   page, off fn, back end → docs/mail-library.md
 Mail is net.send to a mail service's API from a `server fn` (a `job fn`, so that it is not lost), its key a secret() → docs/back-end.md#sending-mail
 A route that changes things must not trust the cookie alone (a GET never changes anything) → docs/back-end.md#routes
 Never put what a page sent into a command or a path unchecked → docs/back-end.md#what-this-lets-a-program-do
@@ -516,6 +533,8 @@ db      db.get(k) db.set(k, v) db.del(k) db.keys() db.all()                     
 sql     sql.open("shop") sql.run(d, "select … where n > ?", [5]) sql.batch      SQLite                 data.md
 fs      fs.text(p) fs.bytes(p) fs.write(p, data) fs.list(dir) fs.pick("image/*") fs.pickMany fs.save(data, name)  data.md
         fs.pick("image/*", {camera: "back"}) a phone's camera · fs.pickMany("image/*", {read: false})? picked[]: {name, size, type} unread, fs.bytes(f)? when wanted
+        fs.append fs.exists fs.info fs.entries fs.move fs.mkdir · fs.open(path or picked)? a reader: r.read(n) readUntil(end) line()
+        find(end) seek(at) readAt(at, n) r.at r.size close() · fs.writer(path, {append})? w.write(data)? w.close()? (an off fn: in place)
 clip    clipboard.text() clipboard.image() clipboard.put(text or picture) · `paste=` hears a paste     data.md
 store   store.get(k) store.set(k, v) store.remove(k)                            localStorage           data.md
 crypto  crypto.hash(data, "sha512"?) crypto.random(n) crypto.argon2id(password, salt)                   data.md
@@ -535,12 +554,14 @@ crypto  crypto.hash(data, "sha512"?) crypto.random(n) crypto.argon2id(password, 
         alg "RS256" "ES256" "EdDSA", a key PEM or JWK · crypto.jwt.verify(token, jwks, {aud, iss, leeway})? its payload,
         checked (signature, exp, nbf, aud, iss; never alg none or HS*) · crypto.jwt.read(token)? {header, payload, …}: unchecked
 zip     zip.gzip(data) zip.gunzip(b) zip.pack([{name, data}]) zip.unpack(b)                             data.md
+        zip.entries(f)? (zip64 too) · zip.open(f, name)? a reader, inflated as read · zip.gunzipStream(r)? · tar.entries(r)? t.next()?
 csv     csv.read(data)? string[][] · csv.records(data, Row, {delimiter, header, decimal, dates})? Row[] ·
         csv.open(file, Row)? r.next()? (rows, none at the end) · csv.write(rows, {delimiter, bom})  text   tables.md
 xlsx    xlsx.sheets(b)? xlsx.rows(b, {sheet})? xlsx.records(b, Row)? xlsx.read(b)? (kinds, formulas, merges) ·
         xlsx.write([{name, rows, columns: [{key, title, format: "currency"}], filter: true}])? bytes   tables.md
 bytes   bytes("text") bytes.new(n) bytes.of([72, 105]) bytes.join([a, b]) bytes.hex(s) bytes.base64(s)
         b[i] b[i] = v b.slice() b.set(other, at) b.read(at, "u32") b.write(at, "u32", v) b.text() b.hex() b.url()  language.md
+        b.text("windows-1251")? any WHATWG label ("unsupported": none such; the CJK sets in a page only)
         bytes.find(b, "\r\n", from?) (-1: nowhere) · let w = bytes.buffer(): w.add(data) w.byte(n) w.put("i32be", n) w.length w.bytes()
 img     img.decode(b) img.decode(b, {fit: 2560}) img.info(b) img.png(p) img.jpeg(p, 85) img.tiff img.resize img.fit img.crop img.blur …  media.md
 paint   paint.new(w, h) paint.line paint.shape paint.text paint.image, shown by `canvas layers=stack`  media.md
@@ -559,14 +580,18 @@ url     url.encode(text) url.decode(text)? · url.parse(text)? {scheme, host, po
         query: {q: "oak door"}}) · url.query("a=1&b=x+y") a record · url.form({…}); page and back end   language.md#addresses
 re      re.test(text, r"\d+") re.find(…)?.named?.year re.all re.at re.replace(text, p, "$1" or m => …) re.split re.check re.escape   text.md
         flags last: "i" "m" "s" "u" "y"; \p{L} \p{sc=Greek} \u{1F600} imply "u"; linear time: no \1, (?=, (?<=
-search  search.index([{id, text}]) search.find(ix, "oak door")                                          text.md
+search  search.index([{id, text}] or [{id, fields: {subject, body}}]) a segment · search.find(segs or s, "oak door \"a phrase\" pre* subject:x",
+        {limit, prefix, all, weights: {subject: 3}, removed}) [{id, score, matches: [{field, words}]}] · search.merge([a, b], {removed})
+        search.open([a, b]) a searcher (loaded once) · search.add(s, seg) remove(s, ids) close(s) count · search.marks(text, q) [{from, to}]  text.md#search
+html    html.clean(text, {images: "block"|"proxy"|"allow", proxy: "/img?u={url}", cid, styles})? {html, images, links, removed, trackers} · html.text(text)?   text.md
+        htmlframe html=letter images="block" link=open cleaned=seen: cleaned, in a frame where nothing runs (policy=strict too)
 syntax  syntax.parse(text, "js") syntax.tokens syntax.lines; "markdown" is a document, ready to draw   text.md
         a language of your own: let g = syntax.grammar(rules)? · syntax.parse(text, g)? is its whole tree · or `grammar Calc from "./calc.grammar"`, checked at the build
 font    font.open(bytes) font.layout(f, "words", {size}) font.outline font.use(f, "Name")              text.md
 pdf     pdf.make([pdf.heading("Invoice"), pdf.text("…"), pdf.table(rows), pdf.image(b)], {title, footer})  pdf.md
         pdf.read(b) (each page's text) pdf.words pdf.info pdf.fields pdf.fill(b, {Name: "Ada"}) pdf.merge([a, b]) pdf.stamp
 screen  screen.phone screen.dark screen.width · scheme("dark" | "light" | "auto") · screen.print()   markup.md
-notify  notify.ask() notify.show("Title", "A line") · notify.allowed() "granted" "denied" "default" · push.subscribe(key)   data.md
+notify  notify.ask() notify.show("Title", "A line", {actions: [{id, title}], data, url, tag}?) · notify.allowed() "granted" "denied" "default" · push.subscribe(key)   data.md
 speech  speech.listen() speech.say(text) · mic.list()                                                 media.md
 mic     state rec: recording? = none · rec = mic.record({levels: true})? · rec.level rec.time rec.state (reactive)
         rec.pause() rec.resume() rec.cancel() · rec.stop()? {bytes, type, length, peaks} · mic.meter()? {level, stop()}
@@ -575,7 +600,10 @@ player  `audio src=url playing=on at=time rate=1 volume=1 duration=length ended=
 sound   sound.play("ping" | bytes | url, {volume, loop, id}) {played, why: "" | "gesture" | "unsupported"} · sound.stop(id?)
         tones: ping pop ring error join leave · sound.ready (false until the page was pressed) · sound.error     media.md
 rtc     state call: call? = none · call = rtc.join(room, {audio: true, video: true, name, levels: true})?   calls.md
-        call.peers call.me: {id, user, name, audio, video, screen, level, speaking, state} · `video of=p` (`screen`)
+        call.peers call.me: {id, user, name, audio, video, screen, level, speaking, state, verified, error, fingerprints} · `video of=p` (`screen`)
+        rtc.join(room, {verify: key})?: each connection proved with a key the back end lacks · {relay: true}: only through TURN
+        call.ring(accounts, {url}) call.rings: {user, state: ringing answered declined missed offline, at} · rtc.rings() rtc.decline(id)
+        with notify: rung on their devices too, Answer and Decline · on rtc.answer(r: {id, room, from, name}) joins
         call.mute(on)? call.camera(on)? call.share(on)? call.use({mic})? call.send(data) call.leave() · rtc.devices()?
         `server call(room: string): bool` says who may join (none declared: nobody) · `on rtc.message(m: {from, data})`
 ```
@@ -598,6 +626,7 @@ Chart data=rows x="day" + children Line y="a" · Bar y="b" axis="right" · Rule 
   ScatterChart HeatMap BoxPlot CandlestickChart SankeyChart TreemapChart GanttChart Sparkline …  a million points; range= picked= group=  charts.md
 Highlight text=code lang="ts" · CodeBlock code=… · Markdown text=answer streaming=busy
 editor value=source lang="ts" · terminal output=out input=typed · flow edges=edges     (docs/widgets.md)
+richtext value=doc edit=ops picture=file · richtext.html(doc) richtext.text(doc) .from .quote .apply   kit/richtext.md
 ```
 
 ## For agents and tests → docs/agents.md, docs/testing.md

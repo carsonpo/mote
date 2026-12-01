@@ -1,0 +1,156 @@
+// Search that grows, measured: 500,000 short mail-like documents in 40 segments, made in workers
+// from a generator (the same every run), loaded once in a searcher, then asked two-word queries
+// and given new segments of 500. bench/search/run.mjs drives it and reads `#out`.
+shape Mail
+  id: string
+  fields: {subject: string, from: string, body: string}
+
+state out = ""
+state phase = "idle"
+state seg: {id: number}? = none
+state sizes: number[] = []
+
+// The words: 60,000 made of syllables, the common ones short (as a language's are); a word's
+// rank is its place in a Zipf distribution (s = 1.07), so a few words are in most documents and
+// most words in a few.
+fn vocabulary(): string[]
+  let syl = ["a", "e", "i", "o", "u", "ka", "ri", "to", "na", "mo", "le", "sa", "ve", "di", "po", "lu", "ne", "ta", "ro", "mi", "be", "so", "ga", "fe", "ki", "lo", "ma", "nu", "pe", "ra", "se", "ti", "vo", "za", "du", "he", "jo", "ku", "ba", "ce", "fi", "go", "hu", "je", "la", "me", "ni", "pu", "re", "si", "tu", "wa", "ye", "zo", "bra", "tri", "sto", "pla", "cre", "dro", "gli", "spe", "fla", "pro"]
+  let words: string[] = []
+  for i in Array.from({length: 60000}, (x, k) => k)
+    let x = Math.imul(i, 2654435761) >>> 0
+    let n = i < 50 ? 1 : i < 800 ? 2 : i < 12000 ? 3 : 4
+    let w = ""
+    for k in [0, 1, 2, 3]
+      if k < n
+        x = (x ^ (x >>> 13)) >>> 0
+        x = Math.imul(x, 1540483477) >>> 0
+        w = w + syl[x % syl.length]
+    words.push(i % 97 == 96 ? `${w}${i % 10}` : w)
+  return words
+
+// One segment of `count` documents, its seed the segment's number: made and indexed in a worker.
+off fn segment(number: number, count: number): bytes
+  let words = vocabulary()
+  let cdf: number[] = []
+  let total = 0
+  for i in Array.from({length: words.length}, (x, k) => k)
+    total += 1 / Math.pow(i + 1, 1.07)
+    cdf.push(total)
+  let s = (number * 7919 + 17) >>> 0
+  let docs: Mail[] = []
+  for i in Array.from({length: count}, (x, k) => k)
+    let parts: string[] = []
+    // subject (3 to 9 words), the sender's two names and address, body (15 to 60 words)
+    for which in [0, 1, 2]
+      s = (s ^ (s << 13)) >>> 0
+      s = (s ^ (s >>> 17)) >>> 0
+      s = (s ^ (s << 5)) >>> 0
+      let n = which == 0 ? 3 + s % 7 : which == 1 ? 2 : 15 + s % 46
+      let ws: string[] = []
+      for k in Array.from({length: n}, (x, j) => j)
+        s = (s ^ (s << 13)) >>> 0
+        s = (s ^ (s >>> 17)) >>> 0
+        s = (s ^ (s << 5)) >>> 0
+        if which == 1
+          ws.push(words[(k == 0 ? 200 : 1000) + s % (k == 0 ? 3000 : 8000)])
+        else
+          let u = s / 4294967296 * total
+          let lo = 0
+          let hi = words.length - 1
+          while lo < hi
+            let mid = (lo + hi) >> 1
+            if cdf[mid] < u
+              lo = mid + 1
+            else
+              hi = mid
+          ws.push(words[lo])
+      parts.push(which == 1 ? `${ws[0]} ${ws[1]} <${ws[0]}.${ws[1]}@${words[50 + s % 400]}.example>` : ws.join(" "))
+    docs.push({id: `m${number}-${i}`, fields: {subject: parts[0], from: parts[1], body: parts[2]}})
+  return search.index(docs)?
+
+// A fixed piece of work in a worker, to tell whether the throttling reaches workers.
+off fn spin(n: number): number
+  let x = 0
+  for i in Array.from({length: n}, (y, k) => k)
+    x = (x + Math.imul(i, i)) >>> 0
+  return x
+
+fn median(xs: number[]): number = [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]
+fn p95(xs: number[]): number = [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * 0.95))]
+
+action build
+  phase = "building"
+  let t = performance.now()
+  let made: bytes[] = []
+  for i in Array.from({length: 40}, (x, k) => k)
+    made.push(segment(i, 12500)?)
+  let builtMs = performance.now() - t
+  sizes = made.map(b => b.length)
+  t = performance.now()
+  seg = search.open(made)?
+  let openMs = performance.now() - t
+  let n = search.count(seg)?
+  out = JSON.stringify({documents: n, segments: made.length, bytes: sizes.reduce((a, b) => a + b, 0), buildMs: Math.round(builtMs), openMs: Math.round(openMs)})
+  phase = "built"
+
+action spinOnce
+  phase = "spinning"
+  let t = performance.now()
+  spin(20000000)
+  out = JSON.stringify({spinMs: Math.round(performance.now() - t)})
+  phase = "spun"
+
+action queries
+  phase = "asking"
+  let s = seg
+  if s == none return
+  let words = vocabulary()
+  // Common and rare; rare and rare; a phrase (two words that follow each other in a document); a prefix.
+  let asked: {kind: string, q: string, prefix: bool}[] = [
+    {kind: "common + rare", q: `${words[2]} ${words[20000]}`, prefix: false},
+    {kind: "rare + rare", q: `${words[5000]} ${words[9000]}`, prefix: false},
+    {kind: "common + common", q: `${words[1]} ${words[4]}`, prefix: false},
+    {kind: "a phrase", q: `"${words[3]} ${words[120]}"`, prefix: false},
+    {kind: "a prefix", q: `${words[3000].slice(0, 4)}*`, prefix: false},
+    {kind: "common + a prefix, as typed", q: `${words[2]} ${words[700].slice(0, 3)}`, prefix: true}
+  ]
+  let results: {kind: string, q: string, hits: number, median: number, p95: number}[] = []
+  for a in asked
+    let times: number[] = []
+    let hits = 0
+    for i in Array.from({length: 31}, (x, k) => k)
+      let t = performance.now()
+      let found = search.find(s, a.q, {limit: 20, prefix: a.prefix})?
+      times.push(performance.now() - t)
+      hits = found.length
+    times = times.slice(1)
+    results.push({kind: a.kind, q: a.q, hits, median: Math.round(median(times) * 10) / 10, p95: Math.round(p95(times) * 10) / 10})
+  out = JSON.stringify(results)
+  phase = "asked"
+
+action addSome
+  phase = "adding"
+  let s = seg
+  if s == none return
+  let made: number[] = []
+  let added: number[] = []
+  for i in Array.from({length: 5}, (x, k) => k)
+    let t = performance.now()
+    let b = segment(100 + i, 500)?
+    made.push(performance.now() - t)
+    t = performance.now()
+    search.add(s, b)?
+    added.push(performance.now() - t)
+  let n = search.count(s)?
+  out = JSON.stringify({made: made.map(x => Math.round(x)), added: added.map(x => Math.round(x)), documents: n})
+  phase = "added"
+
+column gap=8 padding=16
+  row gap=8
+    button "Build" press=build id="build"
+    button "Spin" press=spinOnce id="spin"
+    button "Queries" press=queries id="queries"
+    button "Add" press=addSome id="add"
+  text phase id="phase"
+  text out id="out" font-family="monospace" white-space="pre-wrap"
+  text (failure(build) ?? failure(queries) ?? failure(addSome) ?? "") id="failed"

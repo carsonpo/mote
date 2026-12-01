@@ -172,8 +172,9 @@ fn an_answer_goes_to_a_file_and_a_file_is_a_body_on_the_back_end_alone() {
     // A page writes no file of the machine's, and sends none from it.
     let no = said("action go\n  let a = net.send(\"GET\", \"https://x.test/\", {to: {path: \"a\"}}) else none\nbutton \"go\" press=go\n");
     assert!(no.contains("H320]: `to` is the back end's"), "{no}");
-    let no = said("action go\n  let a = net.send(\"PUT\", \"https://x.test/\", {body: {file: \"a\"}}) else none\nbutton \"go\" press=go\n");
-    assert!(no.contains("H320]: a file as the body"), "{no}");
+    // A page sends a private file, or one picked unread, from the disk as it is read (NFP); not a folder's.
+    let no = said("action go\n  let a = net.send(\"PUT\", \"https://x.test/\", {body: {file: \"a\", folder: none}}) else none\nbutton \"go\" press=go\n");
+    assert!(no.contains("H320]: `folder` is the back end's"), "{no}");
     // A stream has no `to`.
     let no = said("server fn s(url: string): number\n  let a = net.stream(\"GET\", url, {to: {path: \"a\"}})?\n  return a.status\ntext \"x\"\n");
     assert!(no.contains("has no field `to`"), "{no}");

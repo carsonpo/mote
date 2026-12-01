@@ -1,0 +1,109 @@
+// Sending to the world (extensions/mail/deliver.mote), against servers of its own on loopback
+// and a stand-in DNS server (tests/dns_standin.mjs with tests/mail_deliver/dns.json), driven by
+// tests/mail_deliver.drive.mjs (tests/all.sh real_mail_deliver):
+//   mx1.dest.test   this program's SMTP server, with STARTTLS (a certificate for mx1.dest.test)
+//   mx2.dest.test   a server that greets with 421 and hangs up (so mx1, the next MX, is tried)
+//   mx3.sts.test    this program's SMTP server, with no STARTTLS
+// MTA-STS policies are served by a route of its own (stsBase).
+app "Deliver"
+use "pkg:mail/server.mote"
+use "pkg:mail/deliver.mote"
+
+model Taken
+  key: string
+  to: string
+  subject: string
+  tls: bool
+  port: number
+  at: time = now
+
+model Opened
+  name: string key
+
+model Fetched
+  domain: string key
+  times: number = 0
+
+model Done
+  queued: string key
+  results: string
+  bounce: string
+
+fn smtpName(): string = "mx.test"
+
+fn smtpRecipient(s: SmtpSession, to: string): SmtpAnswer
+  let p = mailAddrSplit(to)
+  if p.local == "gone" return smtpRefuse("5.1.1 No such mailbox")
+  if p.local == "later" && Opened.get("later")? == none return smtpDefer("4.2.0 Not now")
+  return smtpAccept()
+
+fn smtpMessage(m: SmtpMessage): SmtpAnswer
+  let parsed = mailParseBytes(fs.bytes(m.path)?)?
+  for to in m.to
+    Taken.add({key: `${m.id} ${to}`, to, subject: parsed.subject, tls: m.session.tls, port: 0})?
+  return smtpAccept()
+
+fn mailDeliverOptions(): MailDeliverOptions = {helo: "sender.test", timeout: 5000, servers: [`127.0.0.1:${env("DNS_PORT")}`], via: [{host: "mx1.dest.test", address: "127.0.0.1", port: Number(env("MX1_PORT"))}, {host: "mx2.dest.test", address: "127.0.0.1", port: Number(env("MX2_PORT"))}, {host: "mx3.sts.test", address: "127.0.0.1", port: Number(env("MX3_PORT"))}, {host: "plain.test", address: "127.0.0.1", port: Number(env("MX1_PORT"))}], ca: env("CA"), stsBase: `http://127.0.0.1:${env("HTTP_PORT")}/t/sts`}
+
+// Once every recipient of a queued message is settled: kept, with the bounce made for those
+// that failed, read back.
+fn mailDelivered(q: MailQueued, results: MailRecipient[]): bool
+  let failed = results.filter(r => r.status != "delivered")
+  let bounce = ""
+  if failed.length > 0
+    let dsn = mailDsnMake("sender.test", q, failed, "Subject: queued\r\nMessage-ID: <q1@sender.test>\r\n")
+    let read = mailDsnRead(fs.open(bytes(dsn))?)?
+    bounce = read == none ? "not read" : `${read.reportingMta} ${read.subject} <${read.messageId}> ${read.recipients.map(x => `${x.recipient} ${x.action} ${x.status}`).join(", ")}`
+  Done.add({queued: q.id, results: results.map(r => `${r.to} ${r.status} ${r.code}`).join(", "), bounce})?
+  return true
+
+server listen mx1(c) port=env("MX1_PORT") cert=env("CERT_FILE") key=env("KEY_FILE") timeout=5000
+  smtpServe(c)?
+
+server listen mx2(c) port=env("MX2_PORT") timeout=5000
+  c.write("421 4.3.2 Too busy: try the next one\r\n")?
+
+server listen mx3(c) port=env("MX3_PORT") timeout=5000
+  smtpServe(c, {tls: false})?
+
+fn message(subject: string): string = `From: shop@sender.test\r\nTo: someone\r\nSubject: ${subject}\r\nMessage-ID: <${subject.replaceAll(" ", ".")}@sender.test>\r\n\r\nHello.\r\n.A line that begins with a dot.\r\n`
+
+server route POST "/t/deliver"(req) requires anyone
+  let b = req.json()?
+  let path = `out/${crypto.random(6)}.eml`
+  fs.write(path, message(`${b.subject}`))?
+  let to: string[] = b.to
+  let got = mailDeliver("shop@sender.test", to, path, mailDeliverOptions())?
+  return {json: got.map(r => ({to: r.to, status: r.status, code: r.code, host: r.host, tls: r.tls, sts: r.sts, text: r.text}))}
+
+server route POST "/t/queue"(req) requires anyone
+  let b = req.json()?
+  let path = `out/${crypto.random(6)}.eml`
+  fs.write(path, message(`${b.subject}`))?
+  let to: string[] = b.to
+  return {json: {id: mailQueue("shop@sender.test", to, path)?}}
+
+server route POST "/t/open"(req) requires anyone
+  Opened.put({name: "later"})?
+  return {json: {ok: true}}
+
+server route GET "/t/state"(req) requires anyone
+  let queued = MailQueued.find({})?.map(q => ({waiting: q.waiting, tries: q.tries, settled: q.settled}))
+  let done = Done.find({})?.map(d => ({results: d.results, bounce: d.bounce}))
+  let taken = Taken.find({}, {order: "at"})?.map(t => `${t.to} "${t.subject}" tls ${t.tls}`)
+  let fetched = Fetched.find({}, {order: "domain"})?.map(f => `${f.domain} ${f.times}`)
+  return {json: {queued, done, taken, fetched, outbox: (fs.list("out") else []).length}}
+
+// MTA-STS policies, as https://mta-sts.<domain>/.well-known/mta-sts.txt would serve them.
+server route GET "/t/sts/:domain"(req) requires anyone
+  let d = req.params.domain
+  let f = Fetched.get(d)?
+  if f == none
+    Fetched.add({domain: d, times: 1})?
+  else
+    Fetched.set(d, {times: f.times + 1})?
+  if d == "sts.test" return {text: "version: STSv1\nmode: enforce\nmx: mx1.dest.test\nmax_age: 86400\n"}
+  if d == "sts-ok.test" return {text: "version: STSv1\nmode: enforce\nmx: *.dest.test\nmax_age: 86400\n"}
+  if d == "sts-plain.test" return {text: "version: STSv1\nmode: enforce\nmx: mx3.sts.test\nmax_age: 86400\n"}
+  if d == "testing.test" return {text: "version: STSv1\nmode: testing\nmx: mx.elsewhere.test\nmax_age: 86400\n"}
+  return {status: 404, text: "no"}

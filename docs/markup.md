@@ -540,6 +540,40 @@ yet until `ms` have passed since it was first asked.
 
 Source: `runtime/page/screen.mote`, parts `SC` and `SCI`.
 
+### Keeping the screen on
+
+`screen.awake(true)?` keeps the screen from dimming and locking while the
+page is in front (the Wake Lock API): for a long import, a recipe being
+cooked from, a call. `screen.awake(false)?` lets it go.
+
+- The browser lets go of it whenever the page is hidden (another tab, the
+  window put away, the phone locked); the page asks for it again each time
+  it is seen, for as long as the program has not said `false`.
+- A browser that has no Wake Lock fails, kind `"unsupported"`; one that
+  says no (Firefox may ask the person; any refuses a hidden page), kind
+  `"refused"`. It is the page's: in a `server fn` it is `H411`.
+
+```mote
+// docs: whole
+state said = ""
+
+action work
+  screen.awake(true) else none
+  said = "working, with the screen kept on"
+
+action done
+  screen.awake(false)?
+  said = "done"
+
+button "Begin" press=work
+button "Done" press=done
+text said
+```
+
+Tested in `tests/all.sh real_bigfiles`: held, let go when the window is put
+away, held again when it is back, let go with `false`. Source:
+`runtime/page/screen.mote`, part `SCW`.
+
 ### Print and the whole screen
 
 ```mote
@@ -592,7 +626,9 @@ translator leaves the words inside as they are (a name, a code, a
 product). With any other value (`translate="10px 4px"`) `translate` is
 CSS's property, which moves the element.
 
-An `iframe` takes `sandbox` (alone: the page in it may do nothing; or
+To show HTML from elsewhere (a letter), use `htmlframe` instead
+([text.md](text.md#htmlframe)): it cleans it and shows it where nothing runs,
+under `policy=strict` too. An `iframe` takes `sandbox` (alone: the page in it may do nothing; or
 the things it may: `sandbox="allow-scripts allow-forms"`), `allow` (what
 of the device it may ask for: `allow="fullscreen; camera"`),
 `allowfullscreen`, and `srcdoc`, a page given as text instead of `src`.

@@ -51,7 +51,7 @@ runs again when the page writes a row that find could give.
   | Written | Kept | The page reaches it by | A `server fn` reaches it by |
   |---|---|---|---|
   | `local model T` | this browser: SQLite in the page's worker, the database `app` in the site's private files ([data.md](data.md#sql)) | a call into the page's own SQLite, no network | not at all (`H113`) |
-  | `model T` | the back end: `app.sqlite` in its data folder | a typed call, `POST /rpc/T.find`, checked by the model's rules | the same operations, in its own process, not checked by rules |
+  | `model T` | the back end: `app.sqlite` in its data folder, or Postgres ([`MOTE_SQL=postgres://…`](back-end.md#models-in-postgres)) | a typed call, `POST /rpc/T.find`, checked by the model's rules | the same operations, in its own process, not checked by rules |
 
   A program may have both kinds. They never meet in one query; a page joins
   them itself. (`synced model` is reserved.)

@@ -15,7 +15,7 @@ short fnName n, args a
 // neither is known), [0, key] (have no row of this key). And what MOTE_ROWS_CHECK sends
 // after, {t: "chk", id, h}: a number for the whole value.)
 
-part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
+part MX needs SQ CTX MDM DATA LOG STOP MSH ANS PGS PGQ PGA uses LIVE FILE MD AUTH
   let modelDb as mxdb = undefined
   // {Model: {"before add": [fn…], "after add": …, "after change": …, "after remove": …}}.
   let modelHookTable as mxh = {}
@@ -43,6 +43,8 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
   // `synchronous = FULL`: a write that was answered is on the disk, as it was
   // before there was a log (the log is synced at every commit).
   fn modelOpen() as MXO
+    if pgSetting()
+      return wait pgOpen()
     let handle = wait sql("open", "app")
     modelDb = opened(handle)
     modelLogged = modelDb.query("PRAGMA journal_mode").get().journal_mode == "wal"
@@ -55,6 +57,8 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
 
   // (`aside`: on the reading connection.)
   fn modelRun(statement, params, aside) as MXR
+    if pgSetting()
+      return wait pgRun(PGQ(statement, params), params, aside)
     let prepared = (aside ? readDb : modelDb).prepare(statement)
     try
       return wait prepared.all(...(params ?? []))
@@ -67,6 +71,8 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
   // long as the setting's `wait` says, and then the caller is told the data is
   // busy, as a failure it can meet (`fail`'s kind: 422 to a page), not a fault.
   fn modelBegin() as MXB
+    if pgSetting()
+      return wait pgBegin()
     let shared = sharedSetting()
     if !shared
       return wait modelRun("BEGIN IMMEDIATE", [])
@@ -89,6 +95,8 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
   // (The statement is run before this returns, and the commits are counted in
   // the same breath: whatever reads after sees both, or neither.)
   fn modelEnd(kept) as MXE
+    if pgSetting()
+      return pgEnd(kept)
     let ended = modelRun(kept ? "COMMIT" : "ROLLBACK", [])
     if kept
       commits += 1
@@ -109,6 +117,8 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
   // (The connection is opened at the first read: the database is at this
   // build's schema by then.)
   fn modelApart(read) as MXP
+    if pgSetting()
+      return wait pgApart(read)
     if !modelLogged
       return
     let release = undefined
@@ -139,6 +149,92 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
     catch
       return
   onStop(58, modelClose)
+
+  // ---- In Postgres (MOTE_SQL=postgres://…: runtime/server/pg.mote)
+  //
+  // A write turn holds one connection of the pool from its BEGIN to its COMMIT, and the
+  // same lock as every other back end's turn at the database, a lock of the transaction
+  // (`pg_advisory_xact_lock`, which a transaction pooler carries): so the turns of all the
+  // back ends are one after another, as SQLite's are, and what one turn reads it can count
+  // on until it ends (a key looked for and then added cannot be added by another between).
+  // A turn that cannot have the lock in MOTE_SQL's `wait` is told the data is busy. A read
+  // that stands in no turn is a transaction of its own on another connection, REPEATABLE
+  // READ: all it reads is the data as it was kept at one moment, and it waits for no turn.
+  let pgTurn as mxpgt = none
+  let pgReading as mxpgr = undefined
+  // The lock's number: 'mote' in ASCII.
+  let pgLock as mxpgl = 1836020837
+
+  // Whether the database answers, before anything else is asked of it.
+  fn pgOpen() as mxpgo
+    let {AsyncLocalStorage} = require("node:async_hooks")
+    pgReading = new AsyncLocalStorage()
+    try
+      wait pgwOnce(pgSetting().cfg, "SELECT 1", [])
+    catch e
+      throw Error("the models' database (MOTE_SQL) cannot be reached: " + (e?.message ?? e))
+
+  // A statement as Postgres has it: in the turn this process holds, if one is open (as
+  // SQLite's one writing connection is); in a read's own transaction, `aside`; else as a
+  // transaction of its own. Its rows.
+  fn pgRun(statement, params, aside) as mxpgx
+    let cfg = pgSetting().cfg
+    let c = aside ? pgReading?.getStore() : pgTurn
+    let out = c ? wait pgwRun(c, cfg, statement, params) : wait pgwOnce(cfg, statement, params)
+    return out.rows
+
+  fn pgBegin() as mxpgb
+    let set = pgSetting()
+    let c = wait pgwTake(set.cfg)
+    try
+      wait pgwSimple(c, "BEGIN; SET LOCAL lock_timeout = " + Math.max(1, set.wait) + "; SELECT pg_advisory_xact_lock(" + pgLock + ")")
+    catch e
+      try
+        wait pgwSimple(c, "ROLLBACK")
+      catch
+        c.close()
+      pgwGive(c)
+      if e?.code == "55P03"
+        throw Object.assign(Error("the data is busy: another back end is writing it. Try again"), {said: 1, busy: 1})
+      throw e
+    pgTurn = c
+
+  // (The commit is counted once it is made: whatever reads after sees both, or neither.)
+  fn pgEnd(kept) as mxpge
+    let c = pgTurn
+    pgTurn = none
+    if !c
+      return
+    let ended = none
+    try
+      ended = wait pgwSimple(c, kept ? "COMMIT" : "ROLLBACK")
+    finally
+      pgwGive(c)
+    // (A COMMIT of a transaction a statement had ended is a ROLLBACK, and says so only by its tag.)
+    if kept && ended.command == "ROLLBACK"
+      throw Error("the turn was not kept: Postgres had refused a statement in it")
+    if kept
+      commits += 1
+
+  // (A read a call makes waits for the turns this back end had begun or queued before it, as
+  // with SQLite, where a turn is kept before the next call is read: what a page wrote and was
+  // not yet told of is in what it reads next. A read with no call around it waits for none:
+  // it may stand inside a turn of its own process, as a hook's does.)
+  fn pgApart(read) as mxpga
+    if context.getStore()
+      wait modelTail
+    let c = wait pgwTake(pgSetting().cfg)
+    try
+      wait pgwSimple(c, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      try
+        return [wait pgReading.run(c, read)]
+      finally
+        try
+          wait pgwSimple(c, "COMMIT")
+        catch
+          c.close()
+    finally
+      pgwGive(c)
 
   // The turn this call already holds: an `atomic` block's, or that of the
   // operation whose hook is running. It is kept with who is calling, so a fn
@@ -214,7 +310,10 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
       if now - answeredPruned > 20000
         answeredPruned = now
         wait modelRun("DELETE FROM mote_answered WHERE at < ?", [now - ANSW])
-      wait modelRun("INSERT OR REPLACE INTO mote_answered (who, id, call, at, answer) VALUES (?, ?, ?, ?, ?)", [once.who, once.id, once.name, now, JSON.stringify(out ?? none)])
+      if pgSetting()
+        wait pgRun("INSERT INTO mote_answered (who, id, call, at, answer) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (who, id) DO UPDATE SET call = excluded.call, at = excluded.at, answer = excluded.answer", [once.who, once.id, once.name, now, JSON.stringify(out ?? none)])
+      else
+        wait modelRun("INSERT OR REPLACE INTO mote_answered (who, id, call, at, answer) VALUES (?, ?, ?, ?, ?)", [once.who, once.id, once.name, now, JSON.stringify(out ?? none)])
     }
 
   // What a turn changed, once it is kept: every `live` value kept on a read
@@ -381,7 +480,7 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
     // (Rows equal in a read's order come as they were added, which is by `rowid`:
     // a row just added has the largest. Not where the key is a whole number, which
     // is then the rowid itself; nor where another process adds rows too.)
-    let fresh = key.kind != "i" && !sharedSetting()
+    let fresh = key.kind != "i" && !sharedSetting() && !pgSetting()
     if op == "get"
       return plainValue(key, args[0]) ? {filter: {[m.key]: args[0]}, withs: [], field: none, fresh} : none
     if op != "one" && op != "find" && op != "count" && op != "has"
@@ -588,7 +687,7 @@ part MX needs SQ CTX MDM DATA LOG STOP MSH ANS uses LIVE FILE MD AUTH
     // Whether the page holds the value just as it was before this turn: not
     // where the turn may or may not be in what was last read, nor where another
     // process writes too (what it wrote may not have been heard yet).
-    let exact = !far && clock > sub.ran[1] && !sharedSetting()
+    let exact = !far && clock > sub.ran[1] && !sharedSetting() && !pgSetting()
     let user = whoOn(socket)
     let origin = socket.data.origin
     let ops = []

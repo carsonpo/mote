@@ -975,6 +975,32 @@ pub fn survey(p: &Program, schema: &Schema, sources: &[PathBuf], entry: &str) ->
                 hooks.push((model, hook, d));
             }
             // (And work that is done later, at a time of day, or once for a database: `c3.rs`.)
+            // A `server listen`: a door below HTTP, which anyone who reaches its port may open.
+            crate::listen::LISTEN => {
+                let said = |k: &str| match every {
+                    Some(Expr::Object(fs)) => fs.iter().find(|(n, _)| n == k).map(|(_, v)| show(v)),
+                    _ => None,
+                };
+                let mut name =
+                    format!("server listen {} port={}", crate::listen::name_of(name), said("port").unwrap_or_default());
+                if said("tls").is_some() {
+                    name.push_str(" (TLS)");
+                } else if said("cert").is_some() {
+                    name.push_str(" (STARTTLS may be had)");
+                }
+                doors.push(Door {
+                    kind: "listen",
+                    name,
+                    params: Vec::new(),
+                    returns: String::new(),
+                    requires: None,
+                    open: false,
+                    at,
+                    does: does(),
+                    out: None,
+                    limit: limit.clone(),
+                })
+            }
             6 | 7 | crate::c3::JOB_RUN | crate::c3::AT | crate::c3::MIGRATE => doors.push(Door {
                 kind: match *thread {
                     6 => "start",
@@ -2281,6 +2307,15 @@ impl Report {
             out.push_str("\nCALL ROOMS\n");
             door_text(g, self.auth, &mut out);
         }
+        let listens: Vec<&Door> = self.doors.iter().filter(|d| d.kind == "listen").collect();
+        if !listens.is_empty() {
+            out.push_str(
+                "\nCONNECTIONS IT ACCEPTS  (`server listen`, below HTTP: anyone who reaches the port may connect)\n",
+            );
+            for d in listens {
+                door_text(d, self.auth, &mut out);
+            }
+        }
         let work: Vec<&Door> =
             self.doors.iter().filter(|d| matches!(d.kind, "start" | "every" | "job" | "at" | "migrate")).collect();
         if !work.is_empty() {
@@ -2470,7 +2505,7 @@ impl Report {
             })
             .collect();
         let runtime = self.runtime.iter().map(|(d, w)| obj(vec![("door", s(d)), ("who", s(w))])).collect();
-        obj(vec![
+        let mut whole = obj(vec![
             ("program", s(&self.entry)),
             ("auth", Json::Bool(self.auth)),
             ("open_calls", num(self.open_calls().0)),
@@ -2513,7 +2548,11 @@ impl Report {
             ),
             ("runtime", Json::Arr(runtime)),
             ("worth_a_look", Json::Arr(looks)),
-        ])
-        .pretty()
+        ]);
+        // (`listens` is there only for a program that has a `server listen`.)
+        if let (Json::Obj(fs), true) = (&mut whole, self.doors.iter().any(|d| d.kind == "listen")) {
+            fs.push(("listens".into(), of(&["listen"])));
+        }
+        whole.pretty()
     }
 }

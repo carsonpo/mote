@@ -1,0 +1,602 @@
+// Large files a piece at a time: `fs.open` (a reader of a file, read as it is
+// asked for), `zip.entries` and `zip.open` (an archive's list read from its
+// end, and an entry read, inflated as it is read), `zip.gunzipStream` and
+// `tar.entries` (a .tgz, an entry at a time).
+//
+// A reader is made of a source: {name, size, pull(want)} and, where the
+// source can, `jump(offset)` (the next pull starts there), `range(offset, n)`
+// (bytes from anywhere, the reader's place untouched), `restart()` (back to
+// the start: what inflates can only go forward) and `close()`. What a reader
+// holds is the piece it read last and what is still to be given of it (a
+// megabyte unless something larger is looked for), never the file.
+//
+// Every fn here is whole in itself, using only its parameters, the host, the
+// others here by the names they ship under (`RDR`, `RDB`, `FSO`, `FSOP`, `ZPD`,
+// `ZPI`) and `W` (a battery's call): an `off fn` that reads a file is sent
+// them by name, as it is sent `crypto`'s.
+
+host Blob, TextEncoder, TextDecoder, DataView, W
+
+part RDR
+  // A reader over a source: what `fs.open`, `zip.open`, `zip.gunzipStream` and
+  // a `tar` entry give.
+  fn reader(source) as RDR
+    let piece = 1 << 20
+    // The most held while looking for an end (`readUntil`, `find`, `line`).
+    let most = 1 << 26
+    let held = new Uint8Array(0)
+    let start = 0
+    let ended = false
+    let closed = false
+    let me = none
+    fn fail(words, kind) = Object.assign(Error(source.name + ": " + words), {said: 1, sort: kind})
+    fn left() = held.length - start
+    fn usable()
+      if closed
+        throw fail("it was closed", "closed")
+    // More from the source, after what is held: at least a piece, and as much as is held
+    // (so a long search reads twice as far each time, not a piece at a time).
+    fn more(want)
+      let got = wait source.pull(Math.max(piece, want, left()))
+      if got == none || !got.length
+        ended = true
+        return
+      if !left()
+        held = got
+      else
+        let joined = new Uint8Array(left() + got.length)
+        joined.set(held.subarray(start))
+        joined.set(got, left())
+        held = joined
+      start = 0
+    fn take(n)
+      let out = held.slice(start, start + n)
+      start += n
+      me.at += n
+      return out
+    // Where `needle` is in what is held, counted from the reader's place and looked for
+    // from `from` on; -1 where it is not.
+    fn seen(needle, from)
+      let first = needle[0]
+      let i = held.indexOf(first, start + from)
+      while i >= 0 && i + needle.length <= held.length
+        let k = 1
+        while k < needle.length && held[i + k] == needle[k]
+          k += 1
+        if k == needle.length
+          return i - start
+        i = held.indexOf(first, i + 1)
+      return -1
+    // How far from the reader's place `end` is, reading on until it is found; -1 if the
+    // source ends first. Gives that and the end's length.
+    fn ahead(end, what)
+      usable()
+      let needle = typeof end == "string" ? new TextEncoder().encode(end) : end
+      if !(needle instanceof Uint8Array) || !needle.length
+        throw fail(what + " takes what to look for: a text or bytes, not empty", "invalid")
+      let from = 0
+      while true
+        let found = seen(needle, from)
+        if found >= 0
+          return [found, needle.length]
+        from = Math.max(0, left() - needle.length + 1)
+        if ended
+          return [-1, 0]
+        if left() > most
+          throw fail(what + " read " + most + " bytes and did not find what it looks for", "toobig")
+        wait more(0)
+    fn count(n, what)
+      if typeof n != "number" || !(n >= 0) || n % 1 != 0
+        throw fail(what + " takes a whole number of bytes, 0 or more, and this is " + n, "invalid")
+    // The next `n` bytes, fewer at the end; none when nothing is left.
+    fn read(n)
+      usable()
+      count(n, "read")
+      while left() < n && !ended
+        wait more(n - left())
+      if !left() && n
+        return none
+      return take(Math.min(n, left()))
+    // The bytes before `end`, which is passed over; at the end of the source what is left;
+    // none when nothing is.
+    fn readUntil(end)
+      let [found, length] = wait ahead(end, "readUntil")
+      if found < 0
+        return left() ? take(left()) : none
+      let part = take(found)
+      start += length
+      me.at += length
+      return part
+    // The text before the next line's end (`\n`, or `\r\n`); none at the end.
+    fn line()
+      let part = wait readUntil("\n")
+      if part == none
+        return none
+      let text = new TextDecoder().decode(part)
+      return text.endsWith("\r") ? text.slice(0, -1) : text
+    // Where `end` next is, from the reader's place on, as an offset of the source; none
+    // if it is not. Nothing is passed over.
+    fn find(end)
+      let [found] = wait ahead(end, "find")
+      return found < 0 ? none : me.at + found
+    // Goes to `offset`. Within what is held, at once; a source that can jump, there; one
+    // that cannot (what is inflated) reads on to it, or from its start if it is behind.
+    fn seek(offset)
+      usable()
+      count(offset, "seek")
+      if source.size != none && offset > source.size
+        throw fail("seek(" + offset + ") is past its end, at " + source.size, "invalid")
+      let first = me.at - start
+      if offset >= first && offset <= me.at + left()
+        start = offset - first
+        me.at = offset
+        return
+      if source.jump || offset < me.at
+        held = new Uint8Array(0)
+        start = 0
+        ended = false
+        if source.jump
+          wait source.jump(offset)
+          me.at = offset
+          return
+        wait source.restart()
+        me.at = 0
+      // (Forward, where the source cannot jump: what is held is passed over first, then read on.)
+      while me.at < offset
+        if !left()
+          if ended
+            throw fail("seek(" + offset + ") is past its end, at " + me.at, "invalid")
+          wait more(0)
+          continue
+        let k = Math.min(left(), offset - me.at)
+        start += k
+        me.at += k
+    // `n` bytes from `offset`, fewer at the end, the reader's place untouched: a file's, and
+    // an entry's stored as it is.
+    fn readAt(offset, n)
+      usable()
+      count(offset, "readAt")
+      count(n, "readAt")
+      if !source.range
+        throw fail("readAt reads a file, or an entry stored as it is, and this one is inflated as it is read: seek(offset) and read(n) instead", "invalid")
+      return wait source.range(offset, n)
+    fn close()
+      if !closed
+        closed = true
+        held = new Uint8Array(0)
+        source.close?.()
+    me = {size: source.size, at: 0, read, readUntil, line, find, seek, readAt, close}
+    return me
+
+  // A source over a Blob: a file picked or dropped, a private file as the browser hands it
+  // over, bytes, a file on the back end (Bun's `Bun.file` is one).
+  fn blobSource(blob, name, close) as RDB
+    let at = 0
+    fn slice(from, n)
+      return blob.slice(from, Math.min(blob.size, from + n)).arrayBuffer().then(b => new Uint8Array(b), e =>
+        throw Object.assign(Error("fs: `" + name + "` could not be read (it may have been changed or moved since it was opened)"), {said: 1, sort: "unreadable"})
+      )
+    return {
+      name
+      size: blob.size
+      pull: async want =>
+        if at >= blob.size
+          return none
+        let got = wait slice(at, want)
+        at += got.length
+        return got
+      jump: async offset => at = offset
+      range: (offset, n) => slice(offset, n)
+      close
+    }
+
+// `fs.open(file)`: a reader of a private file (its path), a file picked unread, or bytes.
+part FSO needs RDR FSOP
+  fn fileOpen(file) as FSO
+    if typeof file == "string"
+      return RDR(wait FSOP(file))
+    if file instanceof Uint8Array
+      return RDR(RDB(new Blob([file]), "bytes"))
+    if file?.file instanceof Blob
+      return RDR(RDB(file.file, file.name))
+    throw Object.assign(Error("fs.open takes a path, a file picked unread, or bytes"), {said: 1, sort: "invalid"})
+
+// A .zip read from its end: the list of what is in it, and an entry read as it is asked
+// for. Zip64 (an archive over 4 GB, or of more than 65,535 entries) is read too.
+part ZPS needs FSO RDR
+  // The archive's list, and the reader it was read with (the one given, or one opened here,
+  // which `own` says is to be closed with what is read from it).
+  fn zipDirectory(file) as ZPD
+    let own = !(file && typeof file.readAt == "function")
+    let r = own ? wait FSO(file) : file
+    fn fail(words, kind)
+      if own
+        r.close()
+      return Object.assign(Error("zip: " + words), {said: 1, sort: kind})
+    let size = r.size
+    let tail = Math.min(size, 65557)
+    let end = wait r.readAt(size - tail, tail)
+    let view = new DataView(end.buffer, end.byteOffset, end.length)
+    // The end-of-archive record, looked for from the end (a comment may follow it).
+    let at = end.length - 22
+    while at >= 0 && view.getUint32(at, true) != 0x06054b50
+      at -= 1
+    if at < 0
+      throw fail("this is not a zip archive (it has no end-of-archive record)", "damaged")
+    let count = view.getUint16(at + 10, true)
+    let listSize = view.getUint32(at + 12, true)
+    let listAt = view.getUint32(at + 16, true)
+    if view.getUint16(at + 4, true) != 0 || view.getUint16(at + 6, true) != 0
+      throw fail("this archive is in several parts, which is not read", "unsupported")
+    // Zip64: its locator stands just before, and says where its own record is.
+    if at >= 20 && view.getUint32(at - 20, true) == 0x07064b50
+      let where = view.getUint32(at - 12, true) + view.getUint32(at - 8, true) * 4294967296
+      let big = wait r.readAt(where, 56)
+      let v = new DataView(big.buffer, big.byteOffset, big.length)
+      if big.length < 56 || v.getUint32(0, true) != 0x06064b50
+        throw fail("its zip64 record is not where its locator says", "damaged")
+      count = v.getUint32(32, true) + v.getUint32(36, true) * 4294967296
+      listSize = v.getUint32(40, true) + v.getUint32(44, true) * 4294967296
+      listAt = v.getUint32(48, true) + v.getUint32(52, true) * 4294967296
+    if listAt + listSize > size
+      throw fail("its list of entries runs past its end: the file is cut short", "damaged")
+    let list = wait r.readAt(listAt, listSize)
+    let lv = new DataView(list.buffer, list.byteOffset, list.length)
+    let utf8 = new TextDecoder("utf-8", {fatal: true})
+    // (The code page of DOS, which a name is in when it does not say it is UTF-8.)
+    let dos = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+    fn u64(at) = lv.getUint32(at, true) + lv.getUint32(at + 4, true) * 4294967296
+    let entries = []
+    let p = 0
+    for i in 0..count
+      if p + 46 > list.length || lv.getUint32(p, true) != 0x02014b50
+        throw fail("its list of entries is damaged", "damaged")
+      let flags = lv.getUint16(p + 8, true)
+      let method = lv.getUint16(p + 10, true)
+      let time = lv.getUint16(p + 12, true)
+      let date = lv.getUint16(p + 14, true)
+      let crc = lv.getUint32(p + 16, true)
+      let packed = lv.getUint32(p + 20, true)
+      let length = lv.getUint32(p + 24, true)
+      let nameLength = lv.getUint16(p + 28, true)
+      let extraLength = lv.getUint16(p + 30, true)
+      let commentLength = lv.getUint16(p + 32, true)
+      let offset = lv.getUint32(p + 42, true)
+      let raw = list.subarray(p + 46, p + 46 + nameLength)
+      let entryName = ""
+      if flags & 0x800
+        entryName = new TextDecoder().decode(raw)
+      else
+        try
+          entryName = utf8.decode(raw)
+        catch
+          entryName = [...raw].map(b => b < 128 ? String.fromCharCode(b) : dos[b - 128]).join("")
+      let modified = new Date(1980 + (date >> 9), ((date >> 5) & 15) - 1, date & 31, time >> 11, (time >> 5) & 63, (time & 31) * 2).getTime()
+      // What the extra fields say: zip64's sizes and place (each there only where its
+      // field above is full), and a time in UTC.
+      let x = p + 46 + nameLength
+      let extraEnd = x + extraLength
+      while x + 4 <= extraEnd
+        let id = lv.getUint16(x, true)
+        let n = lv.getUint16(x + 2, true)
+        let y = x + 4
+        if id == 1
+          if length == 0xffffffff
+            length = u64(y)
+            y += 8
+          if packed == 0xffffffff
+            packed = u64(y)
+            y += 8
+          if offset == 0xffffffff
+            offset = u64(y)
+        else if id == 0x5455 && n >= 5 && (lv.getUint8(y) & 1)
+          modified = lv.getUint32(y + 1, true) * 1000
+        x += 4 + n
+      entries.push({name: entryName, size: length, packed, modified, folder: entryName.endsWith("/"), method, crc, offset, flags})
+      p += 46 + nameLength + extraLength + commentLength
+    return {r, own, entries}
+
+  // `zip.entries(file)`: what is in it, in the order of its list.
+  fn zipEntries(file) as ZPN
+    let dir = wait ZPD(file)
+    if dir.own
+      dir.r.close()
+    return dir.entries
+
+  // `zip.open(file, entry)`: a reader of one entry (by its name, or as `zip.entries` gave
+  // it), inflated as it is read and its CRC-32 checked at its end; one stored as it is is
+  // read from the archive where it lies, and can be read anywhere (`readAt`).
+  fn zipOpen(file, which) as ZPO
+    let r = none
+    let own = false
+    let entry = which
+    if typeof which == "string" || !(which?.offset >= 0)
+      let dir = wait ZPD(file)
+      r = dir.r
+      own = dir.own
+      entry = dir.entries.find(e => e.name == (typeof which == "string" ? which : which?.name))
+    else
+      own = !(file && typeof file.readAt == "function")
+      r = own ? wait FSO(file) : file
+    fn fail(words, kind)
+      if own
+        r.close()
+      return Object.assign(Error("zip: " + words), {said: 1, sort: kind})
+    if !entry
+      throw fail("there is no `" + (typeof which == "string" ? which : which?.name) + "` in the archive", "missing")
+    if entry.flags & 1
+      throw fail("`" + entry.name + "` is encrypted, which is not read", "unsupported")
+    if entry.method != 0 && entry.method != 8
+      throw fail("`" + entry.name + "` is packed in a way that is not read (method " + entry.method + "; stored and deflate are)", "unsupported")
+    let local = wait r.readAt(entry.offset, 30)
+    let lv = new DataView(local.buffer, local.byteOffset, local.length)
+    if local.length < 30 || lv.getUint32(0, true) != 0x04034b50
+      throw fail("`" + entry.name + "` is not where the archive's list says", "damaged")
+    let from = entry.offset + 30 + lv.getUint16(26, true) + lv.getUint16(28, true)
+    let stop = from + entry.packed
+    if stop > r.size
+      throw fail("`" + entry.name + "` runs past the archive's end: the file is cut short", "damaged")
+    let name = "zip: " + entry.name
+    let close = () =>
+      if own
+        r.close()
+    if entry.method == 0
+      let at = from
+      return RDR({
+        name
+        size: entry.size
+        pull: async want =>
+          if at >= stop
+            return none
+          let got = wait r.readAt(at, Math.min(want, stop - at))
+          at += got.length
+          return got
+        jump: async offset => at = from + offset
+        range: (offset, n) => r.readAt(from + offset, Math.max(0, Math.min(n, entry.size - offset)))
+        close
+      })
+    let at = from
+    let input = {
+      pull: async want =>
+        if at >= stop
+          return none
+        let got = wait r.readAt(at, Math.min(want, stop - at))
+        at += got.length
+        return got
+      restart: async () => at = from
+    }
+    let check = (crc, total) =>
+      if total != entry.size || crc != entry.crc
+        throw Object.assign(Error(name + ": a checksum does not match (the archive is damaged)"), {said: 1, sort: "damaged"})
+    return RDR(ZPI(name, entry.size, input, check, 0, close))
+
+  // What inflates as it is read: raw DEFLATE (a zip's entry), or gzip (`gzip` 1: each
+  // member's header and checksums read here, members one after another). `input` gives the
+  // packed bytes in order, and goes back to its start with `restart`.
+  fn inflateSource(name, size, input, check, gzip, close) as ZPI
+    let state = new Uint8Array(0)
+    let pending = new Uint8Array(0)
+    let dry = false
+    let done = false
+    // gzip: before a member's header (0), in its body (1), at its trailer (2).
+    let phase = 0
+    fn fail(words) = Object.assign(Error(name + ": " + words), {said: 1, sort: "damaged"})
+    // At least `n` bytes pending, unless the input ends first.
+    fn want(n)
+      while pending.length < n && !dry
+        let got = wait input.pull(Math.max(1 << 20, n))
+        if got == none || !got.length
+          dry = true
+        else if !pending.length
+          pending = got
+        else
+          let joined = new Uint8Array(pending.length + got.length)
+          joined.set(pending)
+          joined.set(got, pending.length)
+          pending = joined
+      return pending.length >= n
+    // A gzip member's header: its fixed ten bytes, then what its flags say follows.
+    fn header()
+      if !(wait want(10))
+        throw fail("the data ends early")
+      if pending[0] != 0x1f || pending[1] != 0x8b || pending[2] != 8 || (pending[3] & 0xe0)
+        throw fail("this is not gzip")
+      let flags = pending[3]
+      let at = 10
+      if flags & 4
+        if !(wait want(at + 2))
+          throw fail("the data ends early")
+        at += 2 + pending[at] + pending[at + 1] * 256
+      for bit in [8, 16]
+        if flags & bit
+          while true
+            if !(wait want(at + 1))
+              throw fail("the data ends early")
+            at += 1
+            if pending[at - 1] == 0
+              break
+      if flags & 2
+        at += 2
+      if !(wait want(at))
+        throw fail("the data ends early")
+      pending = pending.subarray(at)
+    let source = {
+      name
+      size
+      pull: async most =>
+        while !done
+          if gzip && phase == 0
+            wait header()
+            phase = 1
+            state = new Uint8Array(0)
+          if gzip && phase == 2
+            if !(wait want(8))
+              throw fail("the data ends early")
+            pending = pending.subarray(8)
+            // (Another member may follow: a file of several is read through.)
+            if wait want(1)
+              phase = 0
+            else
+              done = true
+            continue
+          wait want(1 << 16)
+          // (To the battery: the most to give, the state's length, the state, the piece. Moved there.)
+          let given = new Uint8Array(8 + state.length + pending.length)
+          let head = new DataView(given.buffer)
+          head.setUint32(0, Math.max(most, 1 << 20), true)
+          head.setUint32(4, state.length, true)
+          given.set(state, 8)
+          given.set(pending, 8 + state.length)
+          let back = wait W("ZP", [8, given], [1])
+          let v = new DataView(back.buffer, back.byteOffset, 24)
+          let n = v.getUint32(20, true)
+          let step = {used: v.getUint32(0, true), done: v.getUint32(4, true) == 1, crc: v.getUint32(8, true), total: v.getUint32(12, true) + v.getUint32(16, true) * 4294967296, out: back.subarray(24 + n)}
+          state = back.slice(24, 24 + n)
+          pending = pending.subarray(step.used)
+          if step.done
+            if gzip
+              wait want(8)
+              let t = new DataView(pending.buffer, pending.byteOffset, Math.min(8, pending.length))
+              if pending.length < 8
+                throw fail("the data ends early")
+              if t.getUint32(0, true) != step.crc || t.getUint32(4, true) != step.total % 4294967296
+                throw fail("a checksum does not match (the data is damaged)")
+              phase = 2
+            else
+              done = true
+              check?.(step.crc, step.total)
+          else if !step.used && !step.out.length && dry
+            throw fail("the data ends early")
+          if step.out.length
+            return step.out
+        return none
+      restart: async () =>
+        wait input.restart()
+        state = new Uint8Array(0)
+        pending = new Uint8Array(0)
+        dry = false
+        done = false
+        phase = 0
+      close
+    }
+    return source
+
+  // `zip.gunzipStream(reader)`: a reader of what a gzip file holds, inflated as it is read.
+  fn gunzipStream(r) as ZPG
+    if !(r && typeof r.read == "function")
+      throw Object.assign(Error("zip.gunzipStream takes a reader: fs.open(f)?, zip.open(f, entry)?"), {said: 1, sort: "invalid"})
+    let from = r.at
+    let input = {
+      pull: n => r.read(n)
+      restart: () => r.seek(from)
+    }
+    return RDR(ZPI("gunzip", none, input, none, 1, () => r.close()))
+
+// `tar.entries(reader)`: a tar archive (ustar, with pax's and GNU's long names and large
+// sizes), an entry at a time. `next()` passes over what is left of the entry before and
+// gives the next as a reader of its bytes, with its name, kind and time; none at the end.
+part TAR needs RDR
+  fn tarEntries(r) as TRE
+    if !(r && typeof r.read == "function")
+      throw Object.assign(Error("tar.entries takes a reader: zip.gunzipStream(fs.open(f)?)?"), {said: 1, sort: "invalid"})
+    // Where the next header is, in `r`'s bytes.
+    let next = r.at
+    let current = none
+    let global = {}
+    fn fail(words) = Object.assign(Error("tar: " + words), {said: 1, sort: "damaged"})
+    fn text(h, at, n)
+      let end = at
+      while end < at + n && h[end] != 0
+        end += 1
+      return new TextDecoder().decode(h.subarray(at, end))
+    // A number: octal digits, or (for what octal cannot hold) base 256 with its high bit set.
+    fn number(h, at, n)
+      if h[at] & 0x80
+        let v = h[at] & 0x7f
+        for i in at + 1..at + n
+          v = v * 256 + h[i]
+        return v
+      let t = text(h, at, n).trim()
+      return t ? parseInt(t, 8) : 0
+    // A pax record list: "length key=value\n" each.
+    fn pax(bytes)
+      let said = {}
+      let t = new TextDecoder().decode(bytes)
+      let at = 0
+      while at < t.length
+        let space = t.indexOf(" ", at)
+        let length = parseInt(t.slice(at, space), 10)
+        if !(length > 0) || space < 0
+          break
+        let record = t.slice(space + 1, at + length - 1)
+        let eq = record.indexOf("=")
+        said[record.slice(0, eq)] = record.slice(eq + 1)
+        at += length
+      return said
+    fn body(size)
+      let b = wait r.read(size)
+      if (b?.length ?? 0) < size
+        throw fail("the archive ends early")
+      return b
+    fn nextEntry()
+      current?.close()
+      let said = {...global}
+      let longName = none
+      while true
+        wait r.seek(next)
+        let h = wait r.read(512)
+        if h == none || h.every(b => b == 0)
+          return none
+        if h.length < 512
+          throw fail("the archive ends early")
+        let sum = 0
+        for i in 0..512
+          sum += i >= 148 && i < 156 ? 32 : h[i]
+        if sum != number(h, 148, 8)
+          throw fail("a header's checksum does not match (this is not a tar archive, or it is damaged)")
+        let kind = String.fromCharCode(h[156] || 48)
+        let size = number(h, 124, 12)
+        let dataAt = next + 512
+        next = dataAt + Math.ceil(size / 512) * 512
+        if kind == "x" || kind == "g"
+          let more = pax(wait body(size))
+          if kind == "g"
+            global = {...global, ...more}
+          said = {...said, ...more}
+          continue
+        if kind == "L"
+          longName = text(wait body(size), 0, size)
+          continue
+        let name = text(h, 0, 100)
+        if text(h, 257, 5) == "ustar" && h[345]
+          name = text(h, 345, 155) + "/" + name
+        name = said.path ?? longName ?? name
+        if said.size != none
+          size = Number(said.size)
+          next = dataAt + Math.ceil(size / 512) * 512
+        let modified = said.mtime != none ? Math.round(Number(said.mtime) * 1000) : number(h, 136, 12) * 1000
+        let what = kind == "0" || kind == "7" ? "file" : kind == "5" ? "folder" : kind == "1" || kind == "2" ? "link" : "other"
+        if what != "file"
+          size = 0
+        let left = size
+        let started = false
+        current = RDR({
+          name: "tar: " + name
+          size
+          pull: async want =>
+            if !started
+              wait r.seek(dataAt)
+              started = true
+            if left <= 0
+              return none
+            let got = wait r.read(Math.min(want, left))
+            if got == none
+              throw fail("the archive ends early")
+            left -= got.length
+            return got
+          restart: async () =>
+            wait r.seek(dataAt)
+            left = size
+        })
+        return Object.assign(current, {name, kind: what, modified})
+    return {next: nextEntry, close: () => r.close()}

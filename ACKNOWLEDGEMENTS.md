@@ -18,6 +18,14 @@ it is, some data is, and much of it follows what others worked out first.
   under the MIT licence (Emscripten's own terms allow MIT or the University of
   Illinois/NCSA licence). None of the release's JavaScript is used.
 
+- **[The Public Suffix List](https://publicsuffix.org)**, Mozilla Public
+  License 2.0, in `extensions/mail/psl.mote`, made by `tools/psl-table.mjs`
+  from `public_suffix_list.dat` at the commit and SHA-256 written at the top
+  of that file.
+- **The [WHATWG Encoding Standard](https://encoding.spec.whatwg.org)**'s
+  index files and labels, CC BY 4.0, in `runtime/shared/charsets.mote`, made
+  by `tools/charset-tables.mjs` at the commit and SHA-256s written there.
+
 ## Followed
 
 - **JPEG.** The decoder in `batteries/img/jpeg.rs` follows libjpeg's integer

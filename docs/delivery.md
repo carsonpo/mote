@@ -307,7 +307,9 @@ alone; under the policy its hash is in that page's `script-src`, and
   held to the page's own policy as well as its own, so its scripts and its
   inline styles are refused, and what a model wrote shows unstyled. Show
   such a thing from another origin, and list that:
-  `frames="https://sandbox.example.com"`. (This is the one thing the
+  `frames="https://sandbox.example.com"`. HTML that is to be shown and not
+  run (a letter) needs neither: [`htmlframe`](text.md#htmlframe) cleans it
+  and builds it in a frame of the page's own, styled, with nothing refused. (This is the one thing the
   playground's run refuses: its AI code demos.)
 - **`extern js` in a page built `--single`**: such a page loads the file
   from a `data:` address, which the policy does not list. Build it as an app.
@@ -399,6 +401,84 @@ happens until `app.update()`.
   and an answer that is not the build the page runs is told to `on
   app.update` with **`forced: true`** and what it said (or `""`).
 
+### A push handler under `update=ask`
+
+A program's own [`on push.received`](back-end.md#a-push-the-apps-own-code-opens)
+is a file of the build, `push.js`, listed in `build.txt` like the others,
+which the worker loads as it starts (a browser lets a worker load a script
+only then). The worker's own bytes stay the same for every build. Before the
+worker hands a push to the handler it holds the handler's text against the
+copy of `push.js` the build it keeps names (whose SHA-256 the list checked),
+and runs it only if the two are the same: a handler of another build is
+never run. When the browser fetches a `push.js` the server changed (it looks
+when the page is opened), the worker it would make of it is turned away, and
+the one there stays, with the handler of the build the app runs. When the
+person agrees to another build (`app.update()`), the worker asks the browser
+to look again, and the next worker is the new build's. A push that comes in
+between is shown as the default notification, never by a handler of another
+build.
+
+## The installed app
+
+What the browser makes of the app once it is installed, said on the `app`
+line and written into `manifest.webmanifest`:
+
+```mote
+// docs: whole
+app "Mail" id="mail" scope="/" share="text links image/* .eml" handles="mailto" opens=".eml" shortcuts="New message: #/compose; Inbox: #/inbox"
+
+state given = ""
+
+// A share into the app, a mailto: link, or a .eml file opened with it.
+on app.handed(h: {how: string, title: string, text: string, url: string, files: picked[]})
+  let names = h.files.map(f => f.name).join(", ")
+  given = `${h.how}: ${h.title} ${h.text} ${h.url} ${names}`
+
+column gap=8 padding=24
+  text given
+```
+
+| Setting | In the manifest |
+|---|---|
+| `id="mail"` | `id`: the app's name to the browser, which stays when its start address changes. Unsaid, `./` (the start address, as before). |
+| `scope="/"` | `scope`: which addresses are the app's, a path with a `/` at its end. Unsaid, `./`. |
+| `share="text links image/* .eml"` | `share_target`: the app is offered in the system's share sheet. `text` and `links` take a title, a text and an address; each kind (`image/*`, `application/pdf`) or ending (`.eml`) is a kind of file it takes. |
+| `handles="mailto web+notes"` | `protocol_handlers`: the links it opens: a scheme a browser lets a site handle (`mailto`, `tel`, `webcal`, `xmpp`, …) or one of its own that begins `web+`. |
+| `opens=".eml .ics"` | `file_handlers`: the files the system opens with it, by their endings (each with its kind: `.eml` is `message/rfc822`). |
+| `shortcuts="New message: #/compose; Inbox: #/inbox"` | `shortcuts`: on the app's icon (a long press, a right click), a name and the address it opens, `;` between them. |
+
+**`on app.handed(h)`** hears each, as the page opens:
+
+| `h.how` | What came |
+|---|---|
+| `"share"` | `title`, `text`, `url` as the sharing app gave them (an app may put a link in `text`), and `files`. The share is a `POST` to `./mote-share`, which the service worker takes: it keeps what came (in the database `mote:handed`), sends the page to `?mote-handed=<id>`, and the page takes it from there, once. |
+| `"link"` | `url`: the whole link (`mailto:ada@example.com?subject=hi`). The page is opened at `?mote-link=…`. |
+| `"file"` | `files`: what the system opened the app with (the browser's `launchQueue`). |
+
+The files are [picked files](data.md#files-not-read-yet), not read yet:
+`fs.text(f)`, `fs.bytes(f)`, `img.decode(f)` read one. The words the
+address carried are taken out of it before the program runs. An app that
+says none of `share=`, `handles=` and `opens=` and has `on app.handed` is
+refused (`H434`: it would never be called).
+
+**Which browsers.** Each of these works only in an installed app, and only
+where the browser has it (as of late 2026):
+
+| | Chrome, Edge (desktop) | Chrome (Android) | Safari | Firefox |
+|---|---|---|---|---|
+| `id`, `scope`, `shortcuts` | yes | yes | `scope` | no install |
+| `share=` | Windows, ChromeOS | yes | no | no |
+| `handles=` | yes | no | no | no |
+| `opens=` | yes | no | no | no |
+
+What `tests/all.sh real_sw_push` checks is Chrome's (a share posted to the
+worker, a `mailto:` link, the manifest as Chrome reads it); the rest of the
+table is the browsers' own word. A file handed by the system through
+`launchQueue` is not tested: a headless browser installs nothing. Where a
+browser has none of it, the app is what it is in a tab, and the handler is
+never called. The manifest's other fields (`name`, `icons`,
+`start_url`, `display`) are as they were.
+
 ## What this does and does not give
 
 - **The first visit trusts the server.** Whatever it sends is the app.
@@ -453,13 +533,17 @@ happens until `app.update()`.
 
 - `compiler/src/policy.rs`: SHA-256, `build.txt`, the policy read off the
   page, `_headers`.
-- `compiler/src/pwa.rs` (`service_worker_ask`): the worker that keeps a build.
+- `compiler/src/pwa.rs` (`service_worker_ask`): the worker that keeps a build;
+  (`Installed`, `manifest_with`): the installed app's manifest; (`More`): a
+  push handler, buttons and the share target in the worker.
+- `compiler/src/sw.rs`: `push.js`, what a push handler may use.
 - `compiler/src/build.rs` (`delivery`, and where the page's head is made
   whole); `compiler/src/main.rs` (`build.txt`, `--check`).
-- `compiler/src/sys.rs` (`pick`): `if STRICT`, `if ASK`.
+- `compiler/src/sys.rs` (`pick`): `if STRICT`, `if ASK`, `if SWORKER`.
 - `runtime/page/delivery.mote`: `app.build()`, the page's side of
-  `update=ask`, and the strict policy's ways (`CSPA`, `CSPH`).
+  `update=ask`, the strict policy's ways (`CSPA`, `CSPH`), and `on
+  app.handed` (`APH`).
 - `runtime/server/delivery.mote`: the headers, a drawn page under the
   policy, `app.build()` on the back end.
-- Tests: `real_build_same`, `real_update_ask`, `real_policy`,
+- Tests: `real_build_same`, `real_update_ask`, `real_sw_push`, `real_policy`,
   `real_policy_ahead`, `real_policy_kit`, `real_policy_playground`.

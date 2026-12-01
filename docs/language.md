@@ -824,6 +824,7 @@ button "go" press=go
 | `b.length` · `b[i]` | How many · one byte, a number 0 to 255. |
 | `b.slice(from, to)` | A copy of a part; `b.slice()` of it all. |
 | `b.text()` `b.hex()` `b.base64()` `b.base64url()` `b.base32()` | Them as text (base64url with no padding, base32 with it). |
+| `b.text("windows-1251")?` | Them as text in a character set, by any of its WHATWG labels (`latin1`, `iso-8859-2`, `koi8-r`, `cp1252`, `shift_jis`, …). It can fail, `"unsupported"`: a label that names no set, or a set not read where it runs. UTF-8 and UTF-16 everywhere; the 28 single-byte sets by tables of the standard's own, the same in a page, a worker and the back end; the multi-byte ones (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, EUC-KR) in a page and its workers only (Bun has no decoder for them). `runtime/shared/charsets.mote`, made by `node tools/charset-tables.mjs` from the WHATWG Encoding Standard's files at a pinned commit. |
 | `b.read(at, "u32")` | A number of several bytes, starting at `at`. |
 | `a.dot(b)` | Two vectors of 32-bit floats (laid end to end, as `write(at, "f32", v)` lays them; of one length) multiplied number by number and added up: the cosine of two of length 1, all at once and fast. A vector store's search ([ai.md](ai.md#retrieval)). |
 | `b.url()` | An address for them, for `image` and `link`: `image shot.url()`, `link "Get it" href=file.url("text/csv")`. |

@@ -9,12 +9,17 @@
 //                 {t: "rtc", o: "st", r, m}              what is on now (muted, camera, screen)
 //                 {t: "rtc", o: "ice", r}                the servers again (a TURN password runs out)
 //                 {t: "rtc", o: "leave", r}
+//                 {t: "rtc", o: "ring", r, to: [account ids], url}   offers the call to them (a member's to say)
+//                 {t: "rtc", o: "decline", r, id}        the ring `id` is turned down, by one it rang
 //   here → page   {t: "rtc", o: "in", r, u, peers, ice, ttl}   let in: who is there, and the servers
 //                 {t: "rtc", o: "no", r}                 not let in (and nothing else, whatever the room holds)
 //                 {t: "rtc", o: "peer", r, p}            someone came (or came back)
 //                 {t: "rtc", o: "gone", r, id, hard}     someone left (hard), or their line dropped
 //                 {t: "rtc", o: "sig", r, from, d} · {o: "st", r, id, m} · {o: "ice", r, ice, ttl}
 //                 {t: "rtc", o: "out", r}                no longer admitted
+//                 {t: "rtc", o: "ring", r, id, u, n, at} a member (account u, named n) offers this line's person the call
+//                 {t: "rtc", o: "unring", r, id, s}      that ring is over for them (s: why)
+//                 {t: "rtc", o: "rung", r, id, u, s, at} to the one who rang: where the ring to account u stands
 //
 // Who may be in a room is the program's to say: `server call(room: string): bool`,
 // asked as the person on the line when they join, and again every half minute
@@ -22,10 +27,16 @@
 // told "no" and nothing more: the same answer for a room that is empty, full
 // of people or not there, and nothing of a room is ever sent to a line that is
 // not in it.
+//
+// Where the program notifies (part NOTE) and its pages show rings (`rtc.rings()`), a ring also
+// goes to each rung person's devices as a push (part RTSP, below), and the service worker shows
+// it with Answer and Decline (compiler/src/pwa.rs, RING): {ring: {id, s, room, from, name, at,
+// url}} while it rings, {ring: {id, s, name}} once it is over. Decline there is the call
+// `rtc.decline` (POST /rpc/rtc.decline, as the person signed in on that browser).
 
-host process
+host process, crypto
 
-part RTS needs CTX LIVE LOG
+part RTS needs CTX LIVE LOG uses RTSP
   // The rooms that have someone in them: room → (id → member). A member is
   // {socket, id, user, name, m}: the line, the id its page chose for this call,
   // who is signed in on it (their id, or none), the name the page gave, what is on.
@@ -33,6 +44,9 @@ part RTS needs CTX LIVE LOG
   let guard as rtsq = none
   let watching as rtsw = 0
   let idPattern as rtsi = new RegExp("^[a-z0-9]{8,64}$")
+  // The calls offered to people not in the room: id → {id, room, by: the member who rang, url,
+  // to: account → {state, at, lines: the open lines it rang, pushed: devices it was pushed to}, timer}.
+  let rings as rtsn = new Map()
 
   fn setGuard(f) as RTSG
     guard = f
@@ -141,6 +155,7 @@ part RTS needs CTX LIVE LOG
     socket.data.rtc.delete(name)
     if room.get(id)?.socket != socket
       return
+    unrung(room.get(id))
     room.delete(id)
     if !room.size
       rooms.delete(name)
@@ -170,12 +185,82 @@ part RTS needs CTX LIVE LOG
     for name in [...(socket.data.rtc?.keys() ?? [])]
       remove(socket, name, false)
 
+  // ---- Ringing: a call offered to people who are not in its room, over their open lines.
+
+  // Where a ring to one account stands now, told to whoever rang, and, once it is over, to
+  // every line it rang (which stops ringing there).
+  fn ringSays(ring, account, state) as rtss
+    let one = ring.to.get(account)
+    if !one || one.state != "ringing"
+      return
+    one.state = state
+    one.at = Date.now()
+    send(ring.by.socket, {o: "rung", r: ring.room, id: ring.id, u: account, s: state, at: one.at})
+    if state != "ringing"
+      for line in one.lines
+        send(line, {o: "unring", r: ring.room, id: ring.id, s: state})
+      // (And the devices it was pushed to: their notification is closed.)
+      if one.pushed && typeof RTSPU != "undefined"
+        RTSPU(account, {id: ring.id, s: state, name: ring.by.name})
+    if [...ring.to.values()].every(t => t.state != "ringing")
+      clearTimeout(ring.timer)
+      rings.delete(ring.id)
+
+  // `call.ring(accounts, {url})`: each is rung on every line of theirs that is open, not in the
+  // room and admitted to it (the guard, as them), and pushed to their devices where the program
+  // does that (RTSP); one with no such line and no device is "offline" at once.
+  fn ring(member, room, accounts, url)
+    let ring = {id: crypto.randomUUID(), room, by: member, url, to: new Map(), timer: 0}
+    rings.set(ring.id, ring)
+    for account in accounts
+      if typeof account == "string" && account && !ring.to.has(account)
+        ring.to.set(account, {state: "ringing", at: Date.now(), lines: [], pushed: 0})
+    let now = Date.now()
+    for [account, one] in ring.to
+      send(member.socket, {o: "rung", r: room, id: ring.id, u: account, s: "ringing", at: one.at})
+      for line in sockets
+        if line.readyState == 1 && lvwho(line)?.id == account && !line.data.rtc?.has(room) && (wait admitted(line, room))
+          one.lines.push(line)
+          send(line, {o: "ring", r: room, id: ring.id, u: member.user, n: member.name, at: now})
+      // (A device is pushed to only if the guard, as them, admits them: as a line is.)
+      if typeof RTSPU != "undefined" && (wait RTSPA(account, room))
+        one.pushed = RTSPU(account, {id: ring.id, s: "ringing", room, from: member.user, name: member.name, at: now, url: ring.url})
+      if !one.lines.length && !one.pushed
+        ringSays(ring, account, "offline")
+    if rings.has(ring.id)
+      ring.timer = setTimeout(() =>
+        for account in [...ring.to.keys()]
+          ringSays(ring, account, "missed")
+      , Math.max(1, +process.env.MOTE_RING_TIME || 30) * 1000)
+
+  // Someone joined a room: a ring to them there is answered (on whichever of their lines).
+  fn answered(member, room)
+    if member.user == none
+      return
+    for ring in [...rings.values()]
+      if ring.room == room
+        ringSays(ring, member.user, "answered")
+
+  // Whoever rang left the room: what still rings is missed.
+  fn unrung(member)
+    for ring in [...rings.values()]
+      if ring.by == member
+        for account in [...ring.to.keys()]
+          ringSays(ring, account, "missed")
+
   // A message of kind "rtc" from a page.
   fn message(socket, m) as RTSM
     let name = m.r
     if typeof name != "string" || name.length > 200
       return
     socket.data.rtc ??= new Map()
+    // (Turned down by one it rang, on a line it rang: anyone else's word is dropped.)
+    if m.o == "decline"
+      let ring = rings.get(m.id)
+      let account = lvwho(socket)?.id
+      if ring && ring.room == name && account != none && ring.to.get(account)?.lines.includes(socket)
+        ringSays(ring, account, "declined")
+      return
     if m.o == "join"
       let refuse = why => send(socket, {o: "no", r: name, e: why})
       if typeof m.id != "string" || !idPattern.test(m.id)
@@ -205,6 +290,7 @@ part RTS needs CTX LIVE LOG
       send(socket, {o: "in", r: name, u: member.user, peers: others.map(info), ice: iceServers(member), ttl: lasts()})
       for other in others
         send(other.socket, {o: "peer", r: name, p: info(member)})
+      answered(member, name)
       return
     // Everything else is a member's to say, and anyone else's is dropped unanswered.
     let room = rooms.get(name)
@@ -224,3 +310,34 @@ part RTS needs CTX LIVE LOG
       send(socket, {o: "ice", r: name, ice: iceServers(member), ttl: lasts()})
     else if m.o == "leave"
       remove(socket, name, true)
+    else if m.o == "ring" && Array.isArray(m.to) && m.to.length <= 50
+      // (Where Answer opens the app: an address of its own, a path or `#…`, nothing elsewhere.)
+      let url = typeof m.url == "string" && m.url.length <= 500 && new RegExp(r"^(\.?/(?![/\\])|#)").test(m.url) ? m.url : "./"
+      ring(member, name, m.to, url)
+
+// Rings as pushes: a ring goes to each rung person's devices too (part NOTE's `notifyRing`),
+// and a device turns it down with the call `rtc.decline` (in the program's table of calls, put
+// there by the compiler beside this part). Only where the program notifies and its pages show
+// rings: build.rs.
+part RTSP needs RTS NOTE AUTH CTX LOG
+  fn ringPush(account, ring) as RTSPU = NTRING(account, ring)
+
+  // Whether the guard admits this account to the room, asked as them (as a line is, `admitted`).
+  fn admittedAs(account, room) as RTSPA
+    if !rtsq
+      return false
+    try
+      let user = wait auid(account)
+      return (wait context.run({user, cookie: none}, () => rtsq(room))) == true
+    catch e
+      if !e?.said
+        fault("server call", e)
+      return false
+
+  // `rtc.decline`, from a device the ring was pushed to: the browser's own session says who.
+  fn declinePushed(id) as RTSD
+    let account = context.getStore()?.user?.id
+    let ring = rtsn.get(String(id ?? ""))
+    if account != none && ring?.to.get(account)?.pushed
+      rtss(ring, account, "declined")
+    return wait none

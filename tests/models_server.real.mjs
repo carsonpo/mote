@@ -118,6 +118,8 @@ export default async (page) => {
   say("…and neither was kept", `${await ask("ada", "Message.count", [{ room: vault.id }])} messages`);
   await press("unsay", `!document.querySelector('#msgs').textContent.includes('two')`);
   say("Ada removes her last message in the page", await txt("msgs"));
+  // (The page shows the row gone before the back end has answered: what its hook wrote is waited for.)
+  for (let i = 0; i < 40 && !(await ask("ada", "audit", [])).includes("unsaid"); i++) await page.sleep(50);
   say("what the hooks wrote down (none for the rows that were undone)", await ask("ada", "audit", []));
 
   // ---- `live` finds follow writes, by whoever makes them; and say nothing of rows a person may not read.

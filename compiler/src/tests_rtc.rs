@@ -89,8 +89,20 @@ fn joining_is_typed() {
     assert!(said(&join("rtc.join(7)?")).contains("H067]"));
     assert!(said(&join("rtc.join(\"den\", {audio: 1})?")).contains("H067]"));
     assert!(said(&join("rtc.join(\"den\", {sound: true})?")).contains("has no field `sound`"));
+    // A key the connections are proved with, and only relays.
+    ok(&join("rtc.join(\"den\", {verify: bytes(\"sixteen bytes or more\"), relay: true})?"));
+    assert!(said(&join("rtc.join(\"den\", {verify: \"a text\"})?")).contains("H067]"));
+    assert!(said(&join("rtc.join(\"den\", {relay: \"yes\"})?")).contains("H067]"));
+    let peer = "rtc.join(\"den\", {verify: bytes(\"sixteen bytes or more\")})?\n  for p in c.peers\n    log(p.verified, p.error ?? \"\", p.fingerprints.local, p.fingerprints.remote)";
+    ok(&join(peer));
     assert!(said(&join("rtc.join(\"den\")")).contains("H081]"), "it can fail");
-    assert!(said(&join("rtc.call(\"den\")?")).contains("rtc has join, devices"));
+    assert!(said(&join("rtc.call(\"den\")?")).contains("rtc has join, devices, rings, decline"));
+    // Ringing: offered from a call, followed in `call.rings`; heard in `rtc.rings()`, turned down with `rtc.decline`.
+    ok(&join("rtc.join(\"den\")?\n  c.ring([\"u1\", \"u2\"])\n  log(c.rings.map(r => `${r.user} ${r.state} ${r.at}`).join())"));
+    assert!(said(&join("rtc.join(\"den\")?\n  c.ring(\"u1\")")).contains("H067]"));
+    let (page, _) = ok(&format!("{GUARD}action no(id: string)\n  rtc.decline(id)\nfor r in rtc.rings() key=r.id\n  text `${{r.name}} ${{r.from ?? \"\"}} ${{r.room}} ${{r.at}}`\n  button \"no\" press=no(r.id)\n"));
+    assert!(page.contains("RTCR()") && page.contains("RTCN($id)") && !page.contains("await RTCN"), "{page}");
+    assert!(said(&format!("{GUARD}action no\n  rtc.decline()\nbutton \"no\" press=no\n")).contains("H064]"));
     // It waits: not in a binding.
     assert!(said(&format!("{GUARD}text rtc.join(\"den\")?.room\n")).contains("error[H"));
     // And it is the page's: the back end has no microphone.
@@ -130,4 +142,32 @@ fn the_guard_and_the_listener_have_one_shape() {
     // An event of the back end's named `rtc` is still an event.
     let (page, _) = ok("state n = 0\nserver fn f(): number\n  emit(\"rtc\", 1)\n  return 1\non rtc(e: number)\n  n = e\naction go\n  f()?\nbutton \"go\" press=go\ntext `${n}`\n");
     assert!(page.contains("ON(\"rtc\","), "{page}");
+}
+
+#[test]
+fn a_ring_goes_to_devices_where_the_pages_show_rings_and_the_program_notifies() {
+    let shows = "state call: call? = none\nstate heard = \"\"\naction join\n  call = rtc.join(\"den\")?\naction ring\n  call?.ring([\"b\"], {url: \"/#/call/den\"})\naction enable\n  notify.enable()?\non rtc.answer(r: {id: string, room: string, from: string, name: string})\n  heard = r.room\nbutton \"join\" press=join\nbutton \"ring\" press=ring\nbutton \"enable\" press=enable\nfor r in rtc.rings() key=r.id\n  text r.name\ntext heard\n";
+    let (html, server) = ok(&format!("{GUARD}{shows}"));
+    assert!(html.contains("RTCA($on$rtc$answer$"), "{html}");
+    assert!(
+        server.contains("\"rtc.decline\":[RTSD,[\"s\"],[\"id\"],\"signedIn\"]") && server.contains("RTSPU"),
+        "{server}"
+    );
+    // Without notifications, a ring is the open line's alone: no push, no call of the runtime's.
+    let (_, server) = ok(&format!("{GUARD}{}", shows.replace("notify.enable()?", "log(1)")));
+    assert!(!server.contains("rtc.decline") && !server.contains("function RTSPU"), "{server}");
+    // The service worker shows a ring with its buttons only then.
+    let with = |rings| {
+        let more = crate::pwa::More { rings, ..Default::default() };
+        crate::pwa::service_worker("Rings", "b", &[], true, false, &more)
+    };
+    assert!(with(true).contains("mote-ring:") && with(true).contains("/rpc/rtc.decline"));
+    assert!(!with(false).contains("mote-ring"));
+    // What `on rtc.answer` is handed, and what a ring is offered with.
+    let hears = |params: &str| format!("{GUARD}state n = 0\non rtc.answer({params})\n  n += 1\ntext `${{n}}`\n");
+    ok(&hears("r: {id: string, room: string, from: string, name: string}"));
+    ok(&hears("r: {room: string}"));
+    assert!(said(&hears("r: number")).contains("H116]: `on rtc.answer` is handed"));
+    assert!(said(&page("    call?.ring([\"b\"], {url: 3})")).contains("error[H"));
+    assert!(said(&page("    call?.ring([\"b\"], {url: \"/x\"}, 1)")).contains("H064]"));
 }

@@ -2,12 +2,16 @@
 // name it has not does not exist (NXDOMAIN), a kind it has none of is empty (NODATA), and never
 // answers for slow.test (for a time-out).
 //
-//   node tests/dns_standin.mjs <port>
+//   node tests/dns_standin.mjs <port> [table.json]
+//
+// A table of another run's (tests/mail_deliver/dns.json) is read from the file named, in the
+// same form as the one below.
 import dgram from "node:dgram";
+import { readFileSync } from "node:fs";
 
-const [port] = process.argv.slice(2);
+const [port, tableFile] = process.argv.slice(2);
 const TYPES = { A: 1, NS: 2, CNAME: 5, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, CAA: 257 };
-const table = {
+const table = tableFile ? JSON.parse(readFileSync(tableFile, "utf8")) : {
   "shop.example.com": { CNAME: ["custom.myapp.test"] },
   "_myapp.shop.example.com": { TXT: [["myapp-verify=4f1c2a9e"], ["v=other", " joined"]] },
   "example.test": {

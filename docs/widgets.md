@@ -1,7 +1,7 @@
 # Widgets
 
-Elements the runtime builds and keeps itself: `editor`, `terminal`, `flow`,
-`chart`.
+Elements the runtime builds and keeps itself: `editor`, `richtext`,
+`terminal`, `flow`, `chart`, `htmlframe`.
 Also where the other built-in elements are documented. Back to the
 [map](README.md).
 
@@ -48,9 +48,11 @@ Size a widget with styles on the element (`height=300`, `flex=1`).
 | Element | What | Page |
 |---|---|---|
 | `editor` | a code editor | [below](#editor), [kit/editor.md](kit/editor.md) |
+| `richtext` | a rich text editor, for mail and documents | [below](#richtext), [kit/richtext.md](kit/richtext.md) |
 | `terminal` | a terminal emulator screen | [below](#terminal), [kit/terminal.md](kit/terminal.md) |
 | `flow` | a canvas of nodes joined by edges | [below](#flow), [kit/flow.md](kit/flow.md) |
 | `chart` | a chart drawn from the plot battery's numbers | [below](#chart), [charts.md](charts.md) |
+| `htmlframe` | a letter's HTML cleaned and shown where nothing in it runs | [text.md](text.md#htmlframe) |
 | `popover`, `tip` | panels that float beside an element | [markup.md](markup.md#popover-and-tip) |
 | `dialog open=flag` | the browser's modal dialog | [markup.md](markup.md#binding) |
 | `icon "name"` | a Lucide icon | [markup.md](markup.md#icons) |
@@ -93,6 +95,47 @@ is 240px high.
 Keys, find, what it shows and how it holds a long file:
 [kit/editor.md](kit/editor.md). Source: `runtime/page/editor.mote`, part
 `ED`.
+
+## richtext
+
+```mote
+// docs: whole
+state doc: json = richtext.from("Hello Ada,")
+state sent = ""
+
+action send
+  sent = richtext.html(doc)
+
+column gap=8 padding=16
+  richtext value=doc placeholder="Write…" aria-label="Message" height=240
+  button "Send" press=send
+  text sent color=dim
+```
+
+A rich text editor, with a toolbar: bold, italic, code, links, headings,
+lists, quotes, pictures. Its document is the page's value, a list of
+blocks (`{blocks: [{id, kind, text, marks, …}]}`), not the DOM; mail is made
+of it with `richtext.html` (inline styles only) and `richtext.text`, on
+either side.
+
+| Attribute | Type | |
+|---|---|---|
+| `value` | json | The document. Written back on every edit when it is state. |
+| `pictures` | json | `{ref: address}`: where each picture of the document is shown from. |
+| `placeholder` | string | Shown, dim, while the document is empty. |
+| `readonly` | bool | Selectable, not changeable; no toolbar. |
+| `toolbar` | bool | The toolbar (on unless `toolbar=false`). |
+| `tools` | string | Its buttons: `"bold italic link \| heading bullet number quote \| picture"`. |
+
+Events: `input` (every edit) and `change` (left with a different document)
+hand the handler the document; `edit` hands it each edit's operations (to
+apply elsewhere with `richtext.apply`); `picture` a picture put in as a
+file, `{ref, name, type, data}`.
+
+Keys, the document and its operations, mail of it, input methods, paste,
+what a screen reader is told: [kit/richtext.md](kit/richtext.md). Source:
+`runtime/page/richtext.mote`, part `RX`, and `runtime/shared/richtext.mote`,
+part `RXM`.
 
 ## terminal
 

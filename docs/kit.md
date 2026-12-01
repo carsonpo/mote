@@ -171,6 +171,14 @@ Sheet open=menu title="…" side="left"
 Both are the browser's modal dialog: Escape and a click outside close them,
 and `open` is written back. A plain `dialog open=flag` does the same.
 
+Writing mail and documents ([kit/richtext.md](kit/richtext.md)): the
+document is the page's value, and mail is made of it.
+
+```mote
+richtext value=doc placeholder="Write…" aria-label="Message" height=280
+text richtext.html(doc)
+```
+
 Code and documents ([text.md](text.md#highlight-codeblock-and-markdown)):
 
 ```mote
@@ -232,6 +240,7 @@ props, and names its gallery and its test.
 | [kit/markdown.md](kit/markdown.md) | `kit/code.mote` | Markdown: what it reads, how it is laid out, streaming. |
 | [kit/flow.md](kit/flow.md) | `kit/flow.mote`, `runtime/page/flow.mote` | The `flow` element, and Canvas, Node, Controls, Panel, Toolbar over it. |
 | [kit/editor.md](kit/editor.md) | `runtime/page/editor.mote` | The `editor` element: attributes, events, keys, find. |
+| [kit/richtext.md](kit/richtext.md) | `runtime/page/richtext.mote`, `runtime/shared/richtext.mote` | The `richtext` element, a rich text editor: attributes, events, keys, the document and its operations, mail of it (`richtext.html`, `richtext.text`), input methods, paste, what a screen reader is told. |
 | [kit/terminal.md](kit/terminal.md) | `runtime/page/terminal.mote` | The `terminal` element: output, events, what keys send, escape sequences. |
 
 To find a component: `grep -n "^component Name(" kit/*.mote` gives its

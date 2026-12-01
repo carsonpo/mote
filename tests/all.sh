@@ -235,6 +235,49 @@ real_kitall() {
   done
 }
 
+# `richtext` (examples/kit/richtext.mote, tests/richtext): typing, Enter and Backspace at a
+# block's edges, marks, links, lists and quotes, an input method's composition and what a phone
+# keyboard commits, pastes cleaned on the way in, pictures, the keyboard and what a screen reader
+# is told; then the document made into mail in the page, a worker and a server fn alike, and each
+# edit's operations applied to a copy; then the gallery again under `policy=strict`, which is to
+# say the same with nothing refused. Ports 8160 to 8162.
+real_richtext() {
+  out="$here/out"
+  rm -rf "$out/richtext" "$out/richtext-sides" "$out/richtext-sides-data" "$out/richtext-strict"
+  "$mote" build "$here/../examples/kit/richtext.mote" --out "$out/richtext" >/dev/null || return
+  taken 8160 && return
+  "$mote" serve "$out/richtext" --port 8160 >/dev/null 2>&1 &
+  pid=$!
+  sleep 0.4
+  node "$here/real.mjs" http://localhost:8160/ "$here/kit_richtext.real.mjs" > "$out/richtext.out" 2>&1
+  cat "$out/richtext.out"
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "== both sides"
+  "$mote" build "$here/richtext/app.mote" --out "$out/richtext-sides" >/dev/null || return
+  taken 8161 && return
+  (cd "$out/richtext-sides" && MOTE_LOG=off MOTE_DATA="$out/richtext-sides-data" exec bun server/main.js --port 8161 >/dev/null 2>&1) &
+  pid=$!
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do curl -s -o /dev/null http://127.0.0.1:8161/healthz && break; sleep 0.1; done
+  node "$here/real.mjs" http://localhost:8161/ "$here/richtext.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "== under policy=strict"
+  mkdir -p "$out/richtext-strict/src"
+  sed -E 's/^(app "[^"]*")/\1 policy=strict/' "$here/../examples/kit/richtext.mote" > "$out/richtext-strict/src/richtext.mote"
+  "$mote" build "$out/richtext-strict/src/richtext.mote" --out "$out/richtext-strict/build" >/dev/null || return
+  taken 8162 && return
+  "$mote" serve "$out/richtext-strict/build" --port 8162 >/dev/null 2>&1 &
+  pid=$!
+  sleep 0.4
+  VIOLATIONS=1 node "$here/real.mjs" http://localhost:8162/ "$here/kit_richtext.real.mjs" > "$out/richtext-strict/got" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "$(grep -v '^refused by the policy' "$out/richtext-strict/got" | diff "$out/richtext.out" - | grep -c '^[<>]') line(s) not as without the policy"
+  grep -v '^refused by the policy' "$out/richtext-strict/got" | diff "$out/richtext.out" - | grep '^[<>]' | cut -c1-200
+  grep '^refused by the policy' "$out/richtext-strict/got" | cut -c1-240
+}
+
 # Element handles: `ref=`, `el.…`, `resized`.
 real_el() {
   "$mote" build "$here/el/app.mote" --out "$here/out/el" --single >/dev/null
@@ -315,6 +358,20 @@ real_search() {
   pid=$!
   sleep 0.6
   node "$here/real.mjs" http://localhost:4917/ "$here/search.real.mjs"
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
+# Search that grows: segments searched with one set of statistics, merged, ids removed, a searcher
+# kept loaded (the page's search worker, an `off fn`, the back end), fields, phrases, prefixes,
+# folding, CJK pairs, marks. Port 8200.
+real_search_grows() {
+  "$mote" build "$here/search_grows/app.mote" --out "$here/out/search_grows" >/dev/null
+  taken 8200 && return
+  (cd "$here/out/search_grows" && exec bun server/main.js --port 8200 >/dev/null 2>&1) &
+  pid=$!
+  sleep 0.6
+  node "$here/real.mjs" http://localhost:8200/ "$here/search_grows.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
 }
@@ -631,6 +688,55 @@ real_rtc() {
   wait $pid 2>/dev/null
   pkill -f "server/main.js --port 5760" 2>/dev/null
   unset MOTE_DATA MOTE_CALL_RECHECK MOTE_STUN MOTE_TURN MOTE_TURN_SECRET
+}
+
+# A ring pushed to the devices of people whose app is closed (tests/rtc_ring_push): the back end
+# asked directly, with a push service of the test's own that opens what it is sent with the
+# device's key (who is pushed to and what each reads; declined from a device, missed, answered on
+# a line, the caller gone); then the service worker and the page in a full Chrome (shown with
+# Answer and Decline, Answer heard by `on rtc.answer`, Decline the call `rtc.decline`, closed when
+# over). Ports 8270 (the back end) and 8272 (the push service).
+real_rtc_ring_push() {
+  out="$here/out"
+  rm -rf "$out/rtc_ring_push" "$out/rtc_ring_push-data"
+  "$mote" build "$here/rtc_ring_push/app.mote" --out "$out/rtc_ring_push" >/dev/null || return
+  taken 8270 && return
+  taken 8272 && return
+  (cd "$out/rtc_ring_push" && MOTE_PUSH_ALLOW=::1 MOTE_RING_TIME=2 MOTE_DATA="$out/rtc_ring_push-data" exec bun server/main.js --port 8270 >/dev/null 2>"$out/rtc_ring_push.log") &
+  local server=$!
+  sleep 0.6
+  node "$here/rtc_ring_push.real.mjs" 2>&1
+  echo "-- the service worker and the page, in a browser"
+  local full=${CHROME:-}
+  [ -z "$full" ] && full=$(find "$HOME/Library/Caches/ms-playwright" -type f -name "Google Chrome for Testing" 2>/dev/null | head -1)
+  for c in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"; do
+    [ -z "$full" ] && [ -x "$c" ] && full=$c
+  done
+  CHROME="$full" node "$here/real.mjs" http://localhost:8270/ "$here/rtc_ring_push.page.mjs" 2>&1
+  kill $server 2>/dev/null
+  wait $server 2>/dev/null
+  echo "what the back end logged: $(grep -c . "$out/rtc_ring_push.log") lines on standard error"
+}
+
+# Calls that prove their connections with a key the back end never has, and calls only through a
+# relay: two browsers, a relay of the open line that can put Mallory (a third page) in the middle,
+# and a TURN server of the test's own (tests/rtc_verify/relay.mjs). (Ports 8240-8259.)
+real_rtc_verify() {
+  rm -rf "$here/out/rtc-verify" "$here/out/rtc-verify-data"
+  "$mote" build "$here/rtc_verify/app.mote" --out "$here/out/rtc-verify" >/dev/null
+  (cd "$here/out/rtc-verify" && MOTE_DATA="$here/out/rtc-verify-data" MOTE_ORIGINS="http://localhost:8241" \
+    MOTE_TURN="turn:127.0.0.1:8242" MOTE_TURN_SECRET="s3cret-of-the-turn-server" MOTE_RING_TIME=3 \
+    exec bun server/main.js --port 8240 >/dev/null 2>&1) &
+  local server=$!
+  bun "$here/rtc_verify/relay.mjs" 8241 8240 8242 8243 8258 "s3cret-of-the-turn-server" >/dev/null 2>&1 &
+  local relay=$!
+  sleep 0.8
+  GPU=1 RELAY_PORT=8241 \
+    CHROME_FLAGS="--use-fake-device-for-media-stream --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required --disable-features=WebRtcHideLocalIpsWithMdns" \
+    node "$here/real.mjs" http://localhost:8241/ "$here/rtc_verify.real.mjs"
+  kill $server $relay 2>/dev/null
+  wait $server $relay 2>/dev/null
+  rm -rf "$here/out/rtc-verify" "$here/out/rtc-verify-data"
 }
 
 # A page with a back end: built, then run by Bun, which serves the page and answers its calls.
@@ -3012,6 +3118,129 @@ real_pg_live() {
   echo "faults: $(grep -c '"msg":"fault"' "$out/pg_live.log")"
 }
 
+# The same checks as real_pg_live, at a real Postgres of the run's own (tests/pg_cluster.sh,
+# PG_BIN; ports 8100, the program on 8102): signed in by SCRAM-SHA-256, over TLS checked
+# against the server's certificate (verify-full), over TLS checking nothing (require), and
+# without TLS. Then what only a real server shows (tests/svc_postgres/app.mote `/t/real`).
+real_pg_real() {
+  . "$here/pg_cluster.sh"
+  svc_build postgres postgres
+  out="$here/out"
+  taken 8100 && return
+  taken 8102 && return
+  trap 'pg_down "$out/pg-real"' EXIT
+  pg_up "$out/pg-real" 8100 scram || return
+  for how in "verify-full&hostaddr=127.0.0.1" "require" "disable"; do
+    host=127.0.0.1
+    case $how in verify-full*) host=secure.test ;; esac
+    echo "-- sslmode=$how"
+    (cd "$out/svc_postgres" && exec env PG_URL="postgres://mote:pencil@$host:8100/postgres?sslmode=$how" PG_CA="$(cat "$here/fixtures/tls/cert.pem")" \
+      MOTE_DATA="$out/pg_real-data" bun server/main.js --port 8102 >"$out/pg_real.log" 2>&1) &
+    app=$!
+    sleep 0.8
+    curl -s -X POST http://localhost:8102/t/portable | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const l of JSON.parse(t))console.log(l)})'
+    if [ "$how" = require ]; then
+      echo "-- what only a real server shows"
+      curl -s -X POST http://localhost:8102/t/real | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const l of JSON.parse(t))console.log(l)})'
+      node "$here/pg_real.mjs" 8102 "postgres://mote:pencil@127.0.0.1:8100/postgres?sslmode=require" before
+      echo "-- the server restarts under the program"
+      "$PG_BIN/pg_ctl" -D "$out/pg-real/data" -m fast -w restart -o "-p 8100 -k $out/pg-real" >/dev/null 2>&1
+      node "$here/pg_real.mjs" 8102 "postgres://mote:pencil@127.0.0.1:8100/postgres?sslmode=require" after
+    fi
+    kill $app 2>/dev/null
+    wait $app 2>/dev/null
+    echo "faults: $(grep -c '"msg":"fault"' "$out/pg_real.log")"
+    echo "lines that hold the password: $(grep -c 'pencil' "$out/pg_real.log")"
+  done
+  pg_down "$out/pg-real"
+}
+
+# Models kept in Postgres (MOTE_SQL=postgres://…): tests/pg_models/app.mote, three back ends of it at
+# one database of a Postgres the run starts (tests/pg_cluster.sh; 8105), A on 8106 and B on 8107
+# started at the same moment on an empty database, C on 8108 told a transaction pooler stands before
+# it. What the schema and a `migrate` block were made by; a page that follows another back end's
+# writes; create-once races; `atomic` over three back ends; a turn that waits for another's; a LISTEN
+# connection cut; the server restarted under them; then every statement C sent, held against what a
+# transaction pooler forbids
+# (tests/pg_models.real.mjs).
+real_pg_models() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  for p in 8105 8106 8107 8108; do taken $p && return; done
+  rm -rf "$out/pg_models" "$out/pg_models-"* "$out/pg-models"
+  "$mote" build "$here/pg_models/app.mote" --out "$out/pg_models" >/dev/null || echo "the build failed"
+  trap 'pg_down "$out/pg-models"' EXIT
+  PG_CONF="log_statement = 'all'
+log_line_prefix = '%a|'" pg_up "$out/pg-models" 8105 || return
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8105 -U mote -d postgres -c "create database tally"
+  url="postgres://mote@127.0.0.1:8105/tally?sslmode=disable"
+  for one in a:8106 b:8107; do
+    (cd "$out/pg_models" && MOTE_AUTH_LIMIT=4 TALLY_NAME=${one%%:*} MOTE_SQL="$url&application_name=mote-${one%%:*}&wait=500" MOTE_DATA="$out/pg_models-${one%%:*}" exec bun server/main.js --port ${one#*:} >"$out/pg_models-${one%%:*}.log" 2>&1) &
+  done
+  sleep 1.5
+  echo "-- two back ends started at once on an empty database"
+  "$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select 'schema ' || version || ' of ' || app || ', made once' from mote_schema"
+  echo "the migrate block, run by: $("$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select count(*) from mote_migrated") back end; its rows: $("$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select count(*) from \"Tick\" where label = 'seeded'")"
+  echo "tables: $("$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select string_agg(tablename, ' ' order by tablename) from pg_tables where schemaname = 'public'")"
+  (cd "$out/pg_models" && MOTE_AUTH_LIMIT=4 TALLY_NAME=c MOTE_SQL="$url&application_name=mote-c&pooler=transaction&poll=100" MOTE_DATA="$out/pg_models-c" exec bun server/main.js --port 8108 >"$out/pg_models-c.log" 2>&1) &
+  sleep 1
+  PG_CTL="$PG_BIN/pg_ctl" PG_DIR="$out/pg-models" PG_PSQL="$PG_BIN/psql -h 127.0.0.1 -p 8105 -U mote -d tally" node "$here/real.mjs" http://localhost:8106/ "$here/pg_models.real.mjs"
+  kill $(jobs -p) 2>/dev/null
+  wait 2>/dev/null
+  echo "-- what C sent, behind its pooler"
+  grep '^mote-c|' "$out/pg-models/pg.log" > "$out/pg_models-c.sql"
+  echo "statements: over 100: $([ "$(grep -c 'statement:\|execute' "$out/pg_models-c.sql")" -gt 100 ] && echo true)"
+  echo "kept by name (execute m…): $(grep -c 'execute m[0-9]' "$out/pg_models-c.sql")"
+  echo "LISTEN: $(grep -ci 'LISTEN' "$out/pg_models-c.sql")"
+  echo "SET outside a transaction (not SET LOCAL): $(grep -i 'statement: .*\bSET ' "$out/pg_models-c.sql" | grep -vci 'SET LOCAL')"
+  echo "a lock of the session (pg_advisory_lock, not _xact_): $(grep -ci 'pg_advisory_lock(\|pg_try_advisory_lock(\|pg_advisory_unlock' "$out/pg_models-c.sql")"
+  echo "a temporary table: $(grep -ci 'TEMP' "$out/pg_models-c.sql")"
+  echo "-- told a pooler stands before the database, and to hear the others by LISTEN alone"
+  (cd "$out/pg_models" && MOTE_SQL="$url&pooler=transaction&poll=0" MOTE_DATA="$out/pg_models-d" bun server/main.js --port 8108 2>&1 | grep 'mote:')
+  echo "-- and A, which reaches the database directly"
+  echo "kept statements by name: $([ "$(grep -c '^mote-a|.*execute m[0-9]' "$out/pg-models/pg.log")" -gt 10 ] && echo true); LISTENed: $(grep -c '^mote-a|.*LISTEN' "$out/pg-models/pg.log") times"
+  echo "what the back ends logged: $(cat "$out"/pg_models-[abc].log | grep -E '"level":"(warn|error)"' | grep -v '"msg":"listen"\|"msg":"sign-in failed"\|"msg":"auth limited"' | grep -c .) warnings or faults but of LISTEN and of the wrong passwords; A's LISTEN lost: $(grep -c 'administrator command: made again' "$out/pg_models-a.log") times; faults: $(cat "$out"/pg_models-[abc].log | grep -c '"msg":"fault"')"
+  pg_down "$out/pg-models"
+}
+
+# Entries of this file, run again with their models in Postgres: a database of their own in a
+# Postgres the run starts (8109), as MOTE_SQL (and MOTE_TEST_SQL, which the entries that start two
+# back ends of one program at a shared database give them instead of a folder). Each prints what it
+# prints with SQLite (its own tests/expect file), or where it differs. Not here: entries that
+# start two programs at one database (refused in Postgres), that read app.sqlite themselves or
+# write the models' tables with `sql.run`, that count on a new data folder being a new database,
+# or whose rows (FTS5) Postgres cannot keep yet.
+real_pg_suite() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  taken 8109 && return
+  trap 'pg_down "$out/pg-suite"' EXIT
+  rm -rf "$out/pg-suite"
+  pg_up "$out/pg-suite" 8109 || return
+  for e in real_models_server real_lock real_backend3 real_check_access real_store real_form real_offline_writes real_refused_writes real_live_rules real_rule_reads_rows real_passkey_prf real_totp real_limits; do
+    db=$(echo "$e" | tr -d _)
+    "$PG_BIN/psql" -q -h 127.0.0.1 -p 8109 -U mote -d postgres -c "create database $db"
+    lock="${TMPDIR:-/tmp}/mote-test-lock-$e"
+    tries=0
+    until mkdir "$lock" 2>/dev/null; do
+      tries=$((tries + 1))
+      if [ $tries -gt 2400 ] || [ -n "$(find "$lock" -maxdepth 0 -mmin +40 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; fi
+      sleep 1
+    done
+    url="postgres://mote@127.0.0.1:8109/$db?sslmode=disable"
+    got=$(MOTE_SQL="$url" MOTE_TEST_SQL="$url" $e 2>&1)
+    got=$(printf '%s\n' "$got" | sed -E 's/("tomorrow" is read as )[0-9]{4}-[0-9]{2}-[0-9]{2}/\1<the day after today>/; s/\(id [0-9a-f]{24}\)/(id <of the call>)/g')
+    rmdir "$lock" 2>/dev/null
+    if [ "$got" = "$(cat "$here/expect/$e.txt")" ]; then
+      echo "as with SQLite: $e"
+    else
+      echo "not as with SQLite: $e"
+      printf '%s\n' "$got" | diff "$here/expect/$e.txt" - | grep '^[<>]' | cut -c1-240
+    fi
+  done
+  pg_down "$out/pg-suite"
+}
+
 # Redis (extensions/redis): a stand-in (tests/redis_standin.mjs) over TCP on 6876, TLS on 6877 and
 # Upstash's REST API on 6878; the same program three times, at each (6879, 6880, 6881). Then the
 # extension's own tests.
@@ -3099,6 +3328,43 @@ real_sockets() {
   echo "-- mote test crypto.mote"
   "$mote" test "$here/sockets/crypto.mote" 2>&1
   echo "  (exit $?)"
+}
+
+# Connections the back end accepts (`server listen`, runtime/server/socket.mote, part LSN): a
+# program with no page (tests/listen/app.mote) listening on 8120 (lines, STARTTLS), 8121 (TLS
+# from the first byte), 8122 (a limit), its HTTP on 8123; a program that is its client in Mote
+# (tests/listen/client.mote) on 8124; the driver's relay on 8125. The certificates are made here, with openssl, and let go
+# after; tests/listen.drive.mjs is every client, and stops the back end at its end.
+real_listen() {
+  out="$here/out"
+  rm -rf "$out/listen" "$out/listen-client" "$out/listen-tls"
+  for p in 8120 8121 8122 8123 8124 8125; do taken $p && return; done
+  "$mote" build "$here/listen/app.mote" --out "$out/listen" >/dev/null || echo "the build failed"
+  "$mote" build "$here/listen/client.mote" --out "$out/listen-client" >/dev/null || echo "the client's build failed"
+  mkdir -p "$out/listen-tls"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$out/listen-tls/key.pem" \
+    -out "$out/listen-tls/cert.pem" -days 1 -subj "/CN=one.test" -addext "subjectAltName=DNS:one.test" >/dev/null 2>&1 || echo "openssl made no certificate"
+  cp "$out/listen-tls/cert.pem" "$out/listen-tls/ca.pem"
+  (cd "$out/listen" && exec env LINES_PORT=8120 SECURE_PORT=8121 COUNTED_PORT=8122 CERT_FILE="$out/listen-tls/cert.pem" KEY_FILE="$out/listen-tls/key.pem" \
+    MOTE_DATA="$out/listen-data" bun server/main.js --port 8123 >"$out/listen.log" 2>&1) &
+  app=$!
+  (cd "$out/listen-client" && exec env LINES_PORT=8120 CA="$(cat "$out/listen-tls/ca.pem")" MOTE_DATA="$out/listen-client-data" bun server/main.js --port 8124 >"$out/listen-client.log" 2>&1) &
+  client=$!
+  # (Listening is said in the log once each listener is open.)
+  for _ in $(seq 1 50); do [ "$(grep -c '"msg":"listening"' "$out/listen.log" 2>/dev/null)" -ge 4 ] && break; sleep 0.1; done
+  grep '"msg":"listening","block"' "$out/listen.log" | sed -E 's/.*"block":"([^"]*)".*"address":"([^"]*)".*"tls":([a-z]*).*/listening: \1 at \2, tls \3/'
+  MOTE_SERVER_PID=$app node "$here/listen.drive.mjs" 8120 8121 8122 "$out/listen-tls" http://localhost:8124 2>&1 | cut -c1-300
+  # (Stopped by the driver; by this, if the driver did not get that far.)
+  kill -0 $app 2>/dev/null && { echo "the driver did not stop the back end"; kill $app; }
+  wait $app 2>/dev/null
+  echo "the back end's exit status: $?"
+  kill $client 2>/dev/null
+  wait $client 2>/dev/null
+  echo "certificate read again: $(grep -c '"msg":"certificate read again"' "$out/listen.log"), not taken: $(grep -c '"msg":"certificate not taken' "$out/listen.log")"
+  echo "the key's text in the log: $(grep -c 'PRIVATE KEY' "$out/listen.log")"
+  echo "faults: $(grep -c '"msg":"fault"' "$out/listen.log") and $(grep -c '"msg":"fault"' "$out/listen-client.log")"
+  grep '"msg":"fault"' "$out/listen.log" "$out/listen-client.log" | cut -c1-300
+  rm -rf "$out/listen-tls" "$out/listen-data" "$out/listen-client-data"
 }
 
 # Mail by SMTP (extensions/mail/smtp.mote): a stand-in server (tests/smtp_standin.mjs) with STARTTLS
@@ -3264,7 +3530,7 @@ real_store() {
   echo "faults: $(grep -c '"msg":"fault"' "$out/store.log")"
   echo "-- two back ends at one database"
   for port in 7141 7142; do
-    (cd "$out/store" && exec env POW_BITS=10 MOTE_SQL="file:$out/store-shared" MOTE_DATA="$out/store-data-$port" \
+    (cd "$out/store" && exec env POW_BITS=10 MOTE_SQL="${MOTE_TEST_SQL:-file:$out/store-shared}" MOTE_DATA="$out/store-data-$port" \
       bun server/main.js --port $port >"$out/store-$port.log" 2>&1) &
     eval "app$port=$!"
   done
@@ -3545,10 +3811,10 @@ real_lock() {
   mkdir -p "$out/lock-shared"
   node "$here/lock_standin.mjs" 6979 >/dev/null 2>&1 &
   standin=$!
-  (cd "$out/lock" && STANDIN=http://127.0.0.1:6979 MOTE_SQL="file:$out/lock-shared" MOTE_DATA="$out/lock-data-a" exec bun server/main.js --port 6977 >"$out/lock-a.log" 2>&1) &
+  (cd "$out/lock" && STANDIN=http://127.0.0.1:6979 MOTE_SQL="${MOTE_TEST_SQL:-file:$out/lock-shared}" MOTE_DATA="$out/lock-data-a" exec bun server/main.js --port 6977 >"$out/lock-a.log" 2>&1) &
   a=$!
   sleep 0.8
-  (cd "$out/lock" && STANDIN=http://127.0.0.1:6979 MOTE_SQL="file:$out/lock-shared" MOTE_DATA="$out/lock-data-b" exec bun server/main.js --port 6978 >"$out/lock-b.log" 2>&1) &
+  (cd "$out/lock" && STANDIN=http://127.0.0.1:6979 MOTE_SQL="${MOTE_TEST_SQL:-file:$out/lock-shared}" MOTE_DATA="$out/lock-data-b" exec bun server/main.js --port 6978 >"$out/lock-b.log" 2>&1) &
   b=$!
   sleep 0.8
   node -e '
@@ -3727,6 +3993,40 @@ real_build_same() {
   echo "nothing left beside it: $(ls -a "$out/counter/a" | grep -c mote-check)"
 }
 
+# The service worker and the manifest (tests/sw_push): a push sealed to a key the device keeps
+# in IndexedDB, opened by the program's own `on push.received` with no page open, the default
+# shown when it shows nothing, a press on a button heard by `on notify.opened`, a share posted to
+# the worker and a mailto: link heard by `on app.handed`, the manifest as Chrome reads it. Built
+# twice: under `update=ask` and `policy=strict` as written (port 8220; a `push.js` the server
+# changed is not taken), and with neither (port 8221). In a full Chrome, headless: the shell the
+# other tests use never shows a notification.
+real_sw_push() {
+  out="$here/out"
+  rm -rf "$out/sw_push" "$out/sw_push-auto" "$out/sw_push-src"
+  mkdir -p "$out/sw_push-src"
+  sed 's/ update=ask policy=strict//' "$here/sw_push/app.mote" > "$out/sw_push-src/app.mote"
+  "$mote" build "$here/sw_push/app.mote" --out "$out/sw_push" >/dev/null
+  "$mote" build "$out/sw_push-src/app.mote" --out "$out/sw_push-auto" >/dev/null
+  taken 8220 && return
+  taken 8221 && return
+  full=${CHROME:-}
+  [ -z "$full" ] && full=$(find "$HOME/Library/Caches/ms-playwright" -type f -name "Google Chrome for Testing" 2>/dev/null | head -1)
+  for c in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"; do
+    [ -z "$full" ] && [ -x "$c" ] && full=$c
+  done
+  "$mote" serve "$out/sw_push" --port 8220 >/dev/null 2>&1 &
+  pid=$!
+  "$mote" serve "$out/sw_push-auto" --port 8221 >/dev/null 2>&1 &
+  auto=$!
+  sleep 0.4
+  echo "== update=ask, policy=strict"
+  ASK=1 OUT="$out/sw_push" VIOLATIONS=1 CHROME="$full" node "$here/real.mjs" http://localhost:8220/ "$here/sw_push.real.mjs" 2>&1
+  echo "== builds that take over by themselves"
+  CHROME="$full" node "$here/real.mjs" http://localhost:8221/ "$here/sw_push.real.mjs" 2>&1
+  kill $pid $auto 2>/dev/null
+  wait $pid $auto 2>/dev/null
+}
+
 # `update=ask` (tests/update_ask): an installed app keeps its build until the person agrees to
 # another: a newer build on the server waits, and is told to the page with its hash; `app.update()`
 # changes to it, in every window; a build whose files are not the ones its list names is not kept;
@@ -3744,6 +4044,33 @@ real_update_ask() {
   VIOLATIONS=1 MOTE="$mote" SRC="$out/update_ask-src" OUT="$out/update_ask" SERVER_PID=$pid node "$here/real.mjs" http://localhost:7161/ "$here/update_ask.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
+}
+
+# `html.clean`, `html.text` and `htmlframe` (tests/html): the published sets of sanitizer bypasses
+# (fetched first, as the crypto vectors are: tests/html/fetch.sh) shown in the frame under the
+# strict policy, with no script run, no request made, nothing refused, and what the browser reads
+# of the cleaned text held to the allow-list; pictures through a proxy; the hand-written letters
+# drawn as written and as cleaned. Ports 8150 (the page), 8151 (the picture proxy).
+real_html() {
+  out="$here/out"
+  said=$(CORPUS="$here/html/corpus" sh "$here/html/fetch.sh" 2>&1) || {
+    echo "the corpus could not be fetched, so the checks did not run:"
+    echo "$said" | sed 's/^/  /'
+    return 1
+  }
+  rm -rf "$out/html" "$out/html-shots"
+  mkdir -p "$out/html-shots"
+  "$mote" build "$here/html/app.mote" --out "$out/html" >/dev/null || return
+  taken 8150 && return
+  taken 8151 && return
+  "$mote" serve "$out/html" --port 8150 >/dev/null 2>&1 &
+  pid=$!
+  node "$here/html/proxy.mjs" 8151 &
+  proxy=$!
+  sleep 0.5
+  VIOLATIONS=1 CORPUS="$here/html/corpus" LETTERS="$here/html/letters" SHOTS="$out/html-shots" LOG="$out/html.log" node "$here/real.mjs" http://localhost:8150/ "$here/html.real.mjs" 2>&1
+  kill $pid $proxy 2>/dev/null
+  wait $pid $proxy 2>/dev/null
 }
 
 # The same checks as `test` blocks, on the back end (`mote test`), the vectors fetched first.
@@ -3882,6 +4209,132 @@ real_policy_share() {
   echo "the page in a browser: $(grep -c . "$out/policy_share.got") line(s), $(diff "$out/policy_share.want" "$out/policy_share.got" | grep -c '^[<>]') not as without the policy"
   diff "$out/policy_share.want" "$out/policy_share.got" | grep '^[<>]' | cut -c1-200
   grep '^refused by the policy' "$out/policy_share.out" | cut -c1-240
+}
+
+# Large files a piece at a time (tests/bigfiles/app.mote): a .zip of about 3 GB (BIGFILES_GB)
+# holding an .mbox, made here by tests/bigfiles_make.mjs into a folder of its own under out/,
+# read a message at a time with the tab's memory watched, across a reload; a private file read
+# in a worker; a .tgz; the page's own files; a part of a file sent; the screen kept on. The
+# files are deleted when the run ends, however it ends; a disk with less than 8 GB free is
+# not written to. What the memory came to, in numbers: out/bigfiles-memory.txt.
+real_bigfiles() {
+  out="$here/out"
+  files="$out/bigfiles-files"
+  rm -rf "$out/bigfiles" "$out/bigfiles-data" "$files"
+  free=$(df -k "$out" | awk 'NR==2 {print $4}')
+  if [ "$free" -lt 8388608 ]; then
+    echo "refused: $((free / 1048576)) GB free on the disk, and this run wants 8"
+    return
+  fi
+  echo "-- the back end's, in mote test"
+  "$mote" test "$here/bigfiles_server/app.mote" 2>&1
+  echo "-- in a browser"
+  trap 'rm -rf "$files"' EXIT INT TERM
+  node "$here/bigfiles_make.mjs" "$files" "${BIGFILES_GB:-3}" >/dev/null || echo "the files could not be made"
+  "$mote" build "$here/bigfiles/app.mote" --out "$out/bigfiles" >/dev/null || echo "the build failed"
+  taken 8180 && return
+  (cd "$out/bigfiles" && MOTE_DATA="$out/bigfiles-data" exec bun server/main.js --port 8180 >"$out/bigfiles.log" 2>&1) &
+  pid=$!
+  sleep 0.8
+  BIGFILES_DIR="$files" BIGFILES_REPORT="$out/bigfiles-memory.txt" node "$here/real.mjs" http://localhost:8180/ "$here/bigfiles.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  rm -rf "$files"
+  trap - EXIT INT TERM
+}
+
+# The mail extension's library (extensions/mail: parse.mote, mbox.mote, …): its own tests
+# (`mote test` of tests/mail_lib/unit.mote), then a page on 8260 that parses one message on the
+# page, in a worker and on the back end to the same structure, and reads an mbox of 5 GB (1 GB
+# when the disk has less than 12 GB free; MAIL_LIB_GB says another) in a worker, every message
+# parsed, its memory watched (the numbers: tests/out/mail_lib-memory.txt). The mbox is made for
+# the run and deleted after it.
+real_mail_lib() {
+  out="$here/out"
+  src="$out/mail_lib-src"
+  files="$out/mail_lib-files"
+  rm -rf "$src" "$out/mail_lib" "$out/mail_lib-data" "$files"
+  mkdir -p "$src"
+  cp -R "$here/mail_lib/." "$src/"
+  printf '[packages]\nmail = "%s"\n' "$here/../extensions/mail" > "$src/mote.toml"
+  echo "-- mote test (the library's own tests)"
+  "$mote" test "$src/unit.mote" 2>&1
+  echo "  (exit $?)"
+  "$mote" build "$src/app.mote" --out "$out/mail_lib" >/dev/null || echo "the build failed"
+  taken 8260 && return
+  free=$(df -k "$out" | awk 'NR==2 {print $4}')
+  gb=5
+  if [ "$free" -lt 12582912 ]; then gb=1; fi
+  gb=${MAIL_LIB_GB:-$gb}
+  trap 'rm -rf "$files"' EXIT INT TERM
+  node "$here/mail_lib_make.mjs" "$files" "$gb" >"$out/mail_lib-make.txt" || echo "the mbox could not be made"
+  (cd "$out/mail_lib" && MOTE_DATA="$out/mail_lib-data" exec bun server/main.js --port 8260 >"$out/mail_lib.log" 2>&1) &
+  pid=$!
+  sleep 0.8
+  MAIL_LIB_DIR="$files" MAIL_LIB_REPORT="$out/mail_lib-memory.txt" node "$here/real.mjs" http://localhost:8260/ "$here/mail_lib.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  rm -rf "$files" "$out/mail_lib-data"
+  trap - EXIT INT TERM
+  echo "faults: $(grep -c '"msg":"fault"' "$out/mail_lib.log")"
+}
+
+# The mail extension's SMTP server (extensions/mail/server.mote) on `server listen`: SMTP on 8261,
+# the program's routes on 8262; tests/mail_server.drive.mjs talks to it with raw sockets and
+# through the extension's own SMTP client (STARTTLS to a certificate made for the run).
+real_mail_server() {
+  out="$here/out"
+  src="$out/mail_server-src"
+  rm -rf "$src" "$out/mail_server" "$out/mail_server-data" "$out/mail_server-tls"
+  for p in 8261 8262; do taken $p && return; done
+  mkdir -p "$src" "$out/mail_server-tls"
+  cp -R "$here/mail_server/." "$src/"
+  printf '[packages]\nmail = "%s"\n' "$here/../extensions/mail" > "$src/mote.toml"
+  "$mote" build "$src/app.mote" --out "$out/mail_server" >/dev/null || echo "the build failed"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$out/mail_server-tls/key.pem" \
+    -out "$out/mail_server-tls/cert.pem" -days 1 -subj "/CN=mx.test" -addext "subjectAltName=DNS:mx.test" >/dev/null 2>&1 || echo "openssl made no certificate"
+  (cd "$out/mail_server" && exec env SMTP_PORT=8261 SMTP_NAME=mx.test SMTP_MAX=100000 CERT_FILE="$out/mail_server-tls/cert.pem" KEY_FILE="$out/mail_server-tls/key.pem" \
+    MAIL_PROVIDER=smtp MAIL_SMTP="smtp://mx.test:8261?addr=127.0.0.1&helo=client.test" MAIL_SMTP_CA="$(cat "$out/mail_server-tls/cert.pem")" MAIL_FROM="Shop <shop@sender.example>" \
+    MOTE_DATA="$out/mail_server-data" bun server/main.js --port 8262 >"$out/mail_server.log" 2>&1) &
+  app=$!
+  for _ in $(seq 1 50); do [ "$(grep -c '"msg":"listening"' "$out/mail_server.log" 2>/dev/null)" -ge 2 ] && break; sleep 0.1; done
+  node "$here/mail_server.drive.mjs" 8261 http://localhost:8262 "$out/mail_server-tls/cert.pem" 2>&1 | cut -c1-400
+  kill $app 2>/dev/null
+  wait $app 2>/dev/null
+  echo "faults: $(grep -c '"msg":"fault"' "$out/mail_server.log")"
+  grep '"msg":"fault"' "$out/mail_server.log" | cut -c1-300
+  echo "the key's text in the log: $(grep -c 'PRIVATE KEY' "$out/mail_server.log")"
+  rm -rf "$out/mail_server-tls" "$out/mail_server-data"
+}
+
+# Sending to the world (extensions/mail/deliver.mote): a program with three SMTP servers of its
+# own on loopback (8263 with STARTTLS, 8264 that turns all away, 8267 with none), its routes on
+# 8265, DNS from a stand-in on 8266 (UDP) answering from tests/mail_deliver/dns.json; driven by
+# tests/mail_deliver.drive.mjs.
+real_mail_deliver() {
+  out="$here/out"
+  src="$out/mail_deliver-src"
+  rm -rf "$src" "$out/mail_deliver" "$out/mail_deliver-data" "$out/mail_deliver-tls"
+  for p in 8263 8264 8265 8267; do taken $p && return; done
+  mkdir -p "$src" "$out/mail_deliver-tls"
+  cp -R "$here/mail_deliver/." "$src/"
+  printf '[packages]\nmail = "%s"\n' "$here/../extensions/mail" > "$src/mote.toml"
+  "$mote" build "$src/app.mote" --out "$out/mail_deliver" >/dev/null || echo "the build failed"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$out/mail_deliver-tls/key.pem" \
+    -out "$out/mail_deliver-tls/cert.pem" -days 1 -subj "/CN=mx1.dest.test" -addext "subjectAltName=DNS:mx1.dest.test" >/dev/null 2>&1 || echo "openssl made no certificate"
+  node "$here/dns_standin.mjs" 8266 "$here/mail_deliver/dns.json" >/dev/null 2>&1 &
+  dns=$!
+  (cd "$out/mail_deliver" && exec env MX1_PORT=8263 MX2_PORT=8264 MX3_PORT=8267 HTTP_PORT=8265 DNS_PORT=8266 MAIL_RETRY=1500,1500 \
+    CERT_FILE="$out/mail_deliver-tls/cert.pem" KEY_FILE="$out/mail_deliver-tls/key.pem" CA="$(cat "$out/mail_deliver-tls/cert.pem")" \
+    MOTE_DATA="$out/mail_deliver-data" bun server/main.js --port 8265 >"$out/mail_deliver.log" 2>&1) &
+  app=$!
+  for _ in $(seq 1 50); do [ "$(grep -c '"msg":"listening"' "$out/mail_deliver.log" 2>/dev/null)" -ge 4 ] && break; sleep 0.1; done
+  node "$here/mail_deliver.drive.mjs" http://localhost:8265 2>&1 | cut -c1-500
+  kill $app $dns 2>/dev/null
+  wait $app $dns 2>/dev/null
+  echo "faults: $(grep -c '"msg":"fault"' "$out/mail_deliver.log")"
+  grep '"msg":"fault"' "$out/mail_deliver.log" | cut -c1-300
+  rm -rf "$out/mail_deliver-tls" "$out/mail_deliver-data"
 }
 
 # Which to run: every one, or only those named (`tests/all.sh real_boxes

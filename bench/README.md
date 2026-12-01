@@ -15,6 +15,7 @@ Numbers are from one machine and one day; run them on yours before leaning on th
 | [conduit/](conduit/) | the RealWorld "Conduit" app five ways (Mote, Exact, a React SPA, Next.js, SvelteKit) on one API: bytes, loads, a press made early, interactions, memory |
 | [charts/](charts/) | charts of large data: a million points, 200,000, 50,000 bars, 1000 × 1000 cells, a fed line, sparklines in a long list; frames, first picture, memory, bytes |
 | [textures/](textures/) | the 3D canvas with pictures on materials: 2,000 panels wearing 20 materials, a frame of them as colours and as pictures |
+| [search/](search/) | `search` over 500,000 generated mail-like documents in 40 segments: two-word queries, a phrase, a prefix, on a main thread slowed down four times and in the page's search worker; a new segment of 500; memory |
 
 ## wasm fn against JavaScript
 
@@ -248,3 +249,61 @@ thing, in colours as in pictures; that, not the pictures, is what a larger scene
 arithmetic), the first drawing while pictures are still being decoded, the lit picture
 (`render=`: its time is the tracer's), Safari, Firefox and phones. Run `bench/textures/run.sh`
 again after a change to `runtime/page/boxes.mote` or `pictures.mote`.
+
+## Search that grows
+
+`MOTE_BIN=compiler/target/release/mote node bench/search/run.mjs` builds
+[app.mote](search/app.mote) and measures it twice in Chrome's headless shell (through
+`tests/real.mjs`): as a program uses it ([steps.mjs](search/steps.mjs): 40 segments of 12,500
+documents made in workers by `off fn segment`, opened as a searcher in the page's search worker,
+asked from an action, five segments of 500 made and added), and with the battery the build
+carries and the runtime's own driver (part `SE`) on the page's main thread, slowed down four
+times by `Emulation.setCPUThrottlingRate` ([main.steps.mjs](search/main.steps.mjs) over
+[main.html](search/run.mjs), the same documents from [docs.js](search/docs.js)).
+
+**The documents** are made by a generator, the same every run, nothing copied: a vocabulary of
+60,000 words built of syllables, the common ones short; each word drawn by its rank from a Zipf
+distribution (s = 1.07), so a few words are in most documents and most words in few. A document
+is a mail's: a subject of 3 to 9 words, a sender (two names and an address), a body of 15 to 60
+words; about fifty words in all. The queries: a common word and a rare one, two rare words, two
+of the commonest, a phrase in quotes, a prefix (`nagl*`), and a common word and the first three
+letters of another as typed (`prefix: true`); each asked 31 times, the first not counted, for
+the 20 best.
+
+**Four times slower is a stand-in for a mid-range phone**, as Chrome's DevTools offers it; it is
+not a phone. Chrome slows only a page's main thread this way: a worker is not slowed (the
+protocol answers "Operation is only supported for pages, not workers", and the same loop takes
+the same time in a worker either way: `spin` in the results), so the searcher's own worker
+cannot be measured slowed down. The slowed figures are the battery and its driver on the main
+thread, where the slowing is real (a loop of 7 ms takes 30): the same work the search worker
+does, less the message to it and back (about 0.2 ms at full speed: the two right-hand columns).
+
+Measured 2026-12-01 on an Apple M3 Ultra (macOS 26.5), Chrome's headless shell:
+
+| Query | Main thread, slowed 4×: median / p95 | Main thread | From the page to the search worker |
+|---|---|---|---|
+| common + rare (`pla mecrepunu`) | 29.5 / 30.6 ms | 6.6 / 6.9 ms | 6.8 / 7.1 ms |
+| rare + rare (`baeu dimema`) | 3.2 / 3.7 ms | 0.7 / 0.8 ms | 0.7 / 0.8 ms |
+| common + common (`ro to`) | 53.1 / 54.2 ms | 12.5 / 12.9 ms | 12.7 / 13.0 ms |
+| a phrase (`"vo rei"`) | 24.4 / 26.0 ms | 5.8 / 6.1 ms | 5.8 / 6.1 ms |
+| a prefix (`nagl*`) | 4.3 / 5.1 ms | 0.9 / 1.1 ms | 1.0 / 1.2 ms |
+| common + a prefix, as typed (`pla mep`) | 32.6 / 33.5 ms | 7.6 / 8.0 ms | 7.6 / 8.0 ms |
+
+| | |
+|---|---|
+| Adding a segment of 500, slowed 4× | `search.index`: 24 to 28 ms; `search.add`: under 1 ms |
+| The same from the page, at full speed | made in a worker (its 500 documents generated too): 14 ms; `search.add`: under 1 ms |
+| 500,000 documents in 40 segments | 104.5 MB of segments; the searcher's memory 105.6 MB (its segments, and room for a query) |
+| Making them, one segment after another in an `off fn` | 8.4 s; opening the searcher: 57 ms |
+
+**What this says.** Every query asked is under the 100 ms aimed at slowed down four times, the
+slowest (two of the commonest words, each in about half the documents) at 54 ms; queries with a
+rare word are a few milliseconds. The time goes with how many documents hold the words, not
+with how many segments there are: each segment costs a few lookups. A segment of 500 is made in
+about 25 ms slowed down, and adding it costs nothing but copying it. Memory is the price: about
+210 bytes a document of fifty words, with every word's position kept (for phrases and for
+`matches`). **Not measured here:** real phones (Safari's and Android's engines, a phone's
+memory); queries of three words and more; a word in nearly every document; merging (`search.merge` of these 40 into one); the first query after opening,
+which finds its memory not yet grown. Run it again after a change to `batteries/search/lib.rs`
+or part `SE`.
+

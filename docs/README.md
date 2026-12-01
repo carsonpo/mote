@@ -144,8 +144,8 @@ What is on the screen, and what it hears.
 | [markup.md](markup.md) | Tags, text, values, styles, colour roles, conditional styles and `group`, binding, `if`/`for`/`match`, `try` / `else err` / `again` (a part of the page that fails shows a fallback), routes, components and slots, named slots, popovers, icons, assets. |
 | [events.md](events.md) | Every event and what it hands a handler, `it` in a block, dragging (`drag=`, `dropped=`), every drag ending once (`pointercancel`), swiping (`swipe=`), paste, keys and chords, `shortcut` for the whole page, `ref=` and `el.…`. |
 | [kit.md](kit.md) | How the kit works, the everyday components, the index into [kit/](kit/). |
-| [kit/*.md](kit/) | Every kit component, by family: [base](kit/base.md), [more](kit/more.md), [chat](kit/chat.md), [ai](kit/ai.md), [code](kit/code.md), [markdown](kit/markdown.md), [flow](kit/flow.md), [editor](kit/editor.md), [terminal](kit/terminal.md). |
-| [widgets.md](widgets.md) | `editor`, `terminal`, `flow`; where every built-in element is documented. |
+| [kit/*.md](kit/) | Every kit component, by family: [base](kit/base.md), [more](kit/more.md), [chat](kit/chat.md), [ai](kit/ai.md), [code](kit/code.md), [markdown](kit/markdown.md), [flow](kit/flow.md), [editor](kit/editor.md), [richtext](kit/richtext.md), [terminal](kit/terminal.md). |
+| [widgets.md](widgets.md) | `editor`, `richtext`, `terminal`, `flow`; where every built-in element is documented. |
 | [agents.md](agents.md) | Pages agents can use: `data-mote`, the `mote-agent` block, `agents.mote`, `llms.txt`. |
 
 ### Data
@@ -202,6 +202,7 @@ Packages of ordinary Mote shipped beside the compiler, taken with one `use` line
 | [paypal.md](paypal.md) | Payments and subscriptions with PayPal, an extension: orders (approve, capture once, authorize, refund), subscriptions, payouts; the kinds of failure; events checked by PayPal's verify call, each once; checking it against PayPal's sandbox; why there is no one billing facade. |
 | [paddle.md](paddle.md) | Paddle Billing, a merchant of record, an extension: transactions and checkout links, customers, subscriptions (proration, pause, resume, cancel), refunds as adjustments, the portal; `Paddle-Signature` events, each once; checking it in Paddle's sandbox. |
 | [polar.md](polar.md) | Polar, a merchant of record for software, an extension: checkouts and checkout links, customers by `external_id`, subscriptions, benefits (`polarCan`), orders, refunds, the portal; Standard Webhooks (`webhook.check`), each once; checking it in Polar's sandbox. |
+| [mail-library.md](mail-library.md) | The mail extension's library: a message parsed (RFC 5322, MIME, encoded words, RFC 2231, nested parts, legacy character sets) from a reader with each body a piece at a time, in a page, a worker or the back end alike; mbox files a message at a time; addresses, Punycode, the Public Suffix List. |
 | [mail.md](mail.md) | Mail through Resend or Cloudflare Email Service, an extension: `mailSend` and its fields, batches, a message for later, the suppression list, Resend's events (Svix signatures), bodies from Markdown, checking it against the services. |
 | [replicate.md](replicate.md) | Running models on Replicate, an extension: a prediction by its version, waited for or streamed; a run kept as a row and followed by a job and the webhook until it ends; files in and out; the kinds of failure. |
 | [postgres.md](postgres.md) | Postgres, an extension: its wire protocol written out on `tcp.open`, TLS and SCRAM-SHA-256, parameters never in the text, values by type, a pool, transactions and savepoints, LISTEN/NOTIFY, COPY, a cancel; Supabase, Neon, RDS and poolers; checking it against a real server. |
@@ -298,6 +299,7 @@ Building, checking, testing, and working on Mote itself.
 | take payments, sell a subscription, bill by usage, pay sellers, hear Stripe's webhooks | [stripe.md](stripe.md) |
 | take payments with PayPal, or sell through a merchant of record (Paddle, Polar) | [paypal.md](paypal.md), [paddle.md](paddle.md), [polar.md](polar.md) |
 | send mail (Resend, Cloudflare), keep a suppression list, write a mail in Markdown | [mail.md](mail.md) |
+| read a mail message or an mbox, in a page or on the back end; compare addresses, find a domain's organisational domain | [mail-library.md](mail-library.md) |
 | run a model on Replicate, stream its output, follow a long run across restarts | [replicate.md](replicate.md) |
 | keep files in S3, R2, B2 or MinIO; let a browser upload straight to a bucket | [s3.md](s3.md) |
 | read and write a Postgres database (Supabase, Neon, RDS, one of your own) | [postgres.md](postgres.md) |
@@ -394,6 +396,7 @@ Building, checking, testing, and working on Mote itself.
 | search text (a list the page has; for a model's rows, [models.md](models.md#full-text-search)) | [text.md](text.md#search) |
 | colour code; show Markdown | [text.md](text.md#highlight-codeblock-and-markdown) |
 | embed a code editor, a terminal, a node canvas | [widgets.md](widgets.md) |
+| write mail: bold, lists, links, quotes, pictures, as HTML and plain text | [kit/richtext.md](kit/richtext.md) |
 | measure or scroll an element | [events.md](events.md#the-element-itself) |
 | split a program over files; use another project's | [language.md](language.md#files-and-use), [language.md](language.md#packages) |
 | build, serve, check | [cli.md](cli.md) |
@@ -449,11 +452,12 @@ in a derive or a binding.
 | `webhook` | another service's webhook: `check` (its signature, over the bytes sent), `once` (each event once) | yes | only there | [back-end.md](back-end.md#webhooks) |
 | `db` | keys to values, in IndexedDB; `persist`, `persisted`, `room`: whether the site's data stays, and how much fits | yes | no | [data.md](data.md#db) |
 | `sql` | SQLite | yes | yes | [data.md](data.md#sql) |
-| `fs` | private files; pick (one, many, a folder) and save; `folder` | yes | yes (not pick, save); `folder`, `append`, `exists`, `info`, `entries`, `move`, `mkdir` only there | [data.md](data.md#fs), [back-end.md](back-end.md#folders) |
+| `fs` | private files; `open` (a reader, a piece at a time) and `writer`; pick (one, many, a folder) and save; `folder` | yes | yes (not pick, save); `folder` only there | [data.md](data.md#fs), [back-end.md](back-end.md#folders) |
 | `clipboard` | the system's clipboard: `text`, `image`, `put` | yes | no | [data.md](data.md#clipboard) |
 | `store` | `localStorage` | no | no | [data.md](data.md#persist-and-store) |
 | `crypto` | `hash` (SHA-2, SHA-3, BLAKE2b), `hmac`, `hkdf`, `pbkdf2`, `argon2id`, `random`, `randomBytes`, `equal`; a page's own keys: `aes.seal` and `open` (AES-256-GCM), `x25519`, `ed25519`, `mlkem768`, `pow` | yes (`random`, `randomBytes`, `equal`, `crc32`: no) | yes, all of these; `sign`, `verify`, `seal`, `open`, `jwt` only there | [data.md](data.md#crypto), [data.md](data.md#keys-of-the-pages-own) |
-| `zip` | gzip, deflate, zlib, .zip files | yes | yes | [data.md](data.md#zip) |
+| `zip` | gzip, deflate, zlib, .zip files; `entries`, `open`, `gunzipStream` for large ones, a piece at a time | yes | yes | [data.md](data.md#zip) |
+| `tar` | a .tar (a .tgz through `zip.gunzipStream`), an entry at a time: `entries` | yes | yes | [data.md](data.md#archives) |
 | `csv` | CSV read (typed, or a piece at a time with `open`) and written | yes (`write`: no) | yes | [tables.md](tables.md#csv) |
 | `xlsx` | Excel workbooks read and written | yes | yes | [tables.md](tables.md#xlsx) |
 | `files` | a model's files: `upload`, `sending` (the page), `keep`, `bytes`, `path` (the back end); `files.progress` | yes (`progress`, `sending`: no) | `keep`, `bytes`, `path` | [models.md](models.md#files) |
@@ -470,7 +474,9 @@ in a derive or a binding.
 | `gl` | the WebGL pen of a `surface gl`; `pen`, `image`, `filter` | no | no | [drawing.md](drawing.md#surface-gl) |
 | `three` | records for `canvas scene=` | no | no | [scene.md](scene.md) |
 | `re` | patterns | no | yes | [text.md](text.md#patterns) |
+| `richtext` | a rich text document as mail: `html` (inline styles), `text`; `from` text, `quote`, `apply` an edit's operations, `pictures` | no | yes (and in an `off fn`) | [kit/richtext.md](kit/richtext.md#mail-of-it) |
 | `search` | full-text search | yes | yes | [text.md](text.md#search) |
+| `html` | HTML from elsewhere held to an allow-list (`clean`) or as plain text (`text`); the `htmlframe` element shows it | yes | yes | [text.md](text.md#html) |
 | `syntax` | text to a tree | yes | yes | [text.md](text.md#syntax) |
 | `font` | font files: facts, layout, outlines, subsets | yes | yes (not `use`) | [text.md](text.md#font) |
 | `pdf` | PDF files: `make` from parts (`text`, `table`, `image`, …), `info`, `read`, `words`, `images`, `fields`, `fill`, `flatten`, `merge`, `pages`, `rotate`, `stamp` | yes (the parts: no) | yes | [pdf.md](pdf.md) |

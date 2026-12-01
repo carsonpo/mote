@@ -1,0 +1,382 @@
+// An SMTP server (RFC 5321) on `server listen`: ESMTP with STARTTLS (RFC 3207), SIZE (RFC 1870),
+// PIPELINING (RFC 2920), 8BITMIME (RFC 6152), SMTPUTF8 (RFC 6531), CHUNKING (BDAT, RFC 3030) and
+// ENHANCEDSTATUSCODES (RFC 2034). The program says who it takes mail for and what becomes of a
+// message; the body is written to a file in the data folder as it comes, never held whole.
+//
+//   use "pkg:mail/server.mote"
+//
+//   fn smtpRecipient(s: SmtpSession, to: string): SmtpAnswer
+//     if mailAddrSplit(to).domain == "example.com" return smtpAccept()
+//     return smtpRefuse("5.1.1 no such mailbox here")
+//
+//   fn smtpMessage(m: SmtpMessage): SmtpAnswer
+//     let r = fs.open(m.path)?
+//     let parsed = mailParse(r)?
+//     …
+//     return smtpAccept()
+//
+//   server listen smtp(c) port=env("SMTP_PORT") cert=env("TLS_CERT") key=env("TLS_KEY") timeout=300000 maxIp=10 refuse="421 4.7.0 too many connections\r\n" limit 60 per minute by ip
+//     smtpServe(c)?
+use "./parse.mote"
+use "./address.mote"
+
+// A session: who is connected, what they said they are, and the envelope so far.
+shape SmtpSession
+  // The connection's own: the client's address and port.
+  remote: string
+  port: number
+  // What EHLO or HELO said ("" before it), and whether it was EHLO.
+  helo: string
+  ehlo: bool
+  tls: bool
+  // MAIL FROM's address ("" for a bounce, `<>`), and what it asked for.
+  from: string
+  utf8: bool
+  body: string
+  size: number
+  // The recipients taken so far.
+  to: string[]
+
+// A message taken whole: its envelope, and its bytes in a file of the data folder (`path`),
+// a `Received:` field first. The file is deleted once `smtpMessage` has answered: move it
+// (`fs.move`) or copy what is wanted before.
+shape SmtpMessage
+  id: string
+  session: SmtpSession
+  from: string
+  to: string[]
+  path: string
+  size: number
+  at: number
+
+// An answer: a code and its words (the enhanced status code first, "2.0.0 Ok").
+shape SmtpAnswer
+  code: number
+  text: string
+
+fn smtpAccept(text: string?): SmtpAnswer = {code: 250, text: text ?? "2.0.0 Ok"}
+fn smtpRefuse(text: string?): SmtpAnswer = {code: 550, text: text ?? "5.7.1 Refused"}
+fn smtpDefer(text: string?): SmtpAnswer = {code: 451, text: text ?? "4.3.0 Try again later"}
+
+// Who this server takes mail for: each recipient of RCPT TO, said accept, refuse or defer
+// (an answer of 2xx, 5xx or 4xx). Nothing is taken that this does not accept.
+wants fn smtpRecipient(s: SmtpSession, to: string): SmtpAnswer
+
+// A message taken: what is said to the client is what this answers (2xx: taken; 4xx: try again
+// later; 5xx: refused). A failure is a 451 and the log.
+wants fn smtpMessage(m: SmtpMessage): SmtpAnswer
+
+// MAIL FROM, before anything is taken: refuse or defer a sender here (SPF, a list of one's own).
+wants fn smtpSender(s: SmtpSession, from: string): SmtpAnswer = smtpAccept()
+
+// The name it says in its greeting and to EHLO (SMTP_NAME, else "mote.localhost").
+wants fn smtpName(): string = env("SMTP_NAME") == "" ? "mote.localhost" : env("SMTP_NAME")
+
+// The largest message it takes, in bytes (SMTP_MAX, else 25 MB): said in EHLO, refused past it.
+wants fn smtpMax(): number = Number(env("SMTP_MAX")) > 0 ? Number(env("SMTP_MAX")) : 26214400
+
+// Whether STARTTLS is offered (the listener has a certificate: SMTP_TLS=off says it has none),
+// and whether mail is taken only after it (SMTP_REQUIRE_TLS=1: a submission port's rule; never
+// for port 25, where a sender may have none).
+wants fn smtpTls(): bool = env("SMTP_TLS") != "off"
+wants fn smtpRequireTls(): bool = env("SMTP_REQUIRE_TLS") == "1"
+
+// Commands and lines: their longest, and how many recipients a message may have.
+fn smtpLineMax(): number = 4096
+fn smtpRcptMax(): number = 100
+
+fn smtpSay(c: socket, code: number, text: string)
+  let lines = text.split("\n")
+  let out: string[] = []
+  for l, i in lines
+    out.push(`${code}${i == lines.length - 1 ? " " : "-"}${l}\r\n`)
+  c.write(out.join(""))?
+
+// The address in `FROM:<a@b> SIZE=1` or `TO:<a@b>`: what is between the brackets, and the
+// parameters after; none when it is not written so.
+shape SmtpPath
+  address: string
+  params: string[]
+
+fn smtpPath(rest: string): SmtpPath?
+  let open = rest.indexOf("<")
+  let close = rest.indexOf(">", open + 1)
+  if open < 0 || close < 0
+    // (Some write it with no brackets: `MAIL FROM: a@b`.)
+    let words = rest.trim().split(" ").filter(w => w != "")
+    if words.length == 0 return none
+    return {address: words[0], params: words.slice(1)}
+  let a = rest.slice(open + 1, close).trim()
+  // (A source route, `<@a,@b:c@d>`, is passed over: RFC 5321 4.1.1.3.)
+  let colon = a.indexOf(":")
+  if a.startsWith("@") && colon > 0 a = a.slice(colon + 1)
+  return {address: a, params: rest.slice(close + 1).trim().split(" ").filter(w => w != "")}
+
+fn smtpAscii(text: string): bool
+  let i = 0
+  while i < text.length
+    if text.charCodeAt(i) > 126 return false
+    i += 1
+  return true
+
+// What one listener says otherwise than the program's fns: `tls: false` for a listener with
+// no certificate beside one that has.
+shape SmtpOptions
+  tls: bool?
+
+// A session from the greeting to QUIT: what the block of a `server listen` calls with its
+// connection. Every read waits at most the listener's `timeout`.
+fn smtpServe(c: socket, o: SmtpOptions?)
+  let offerTls = smtpTls() && (o?.tls ?? true)
+  let name = smtpName()
+  let max = smtpMax()
+  let s: SmtpSession = {remote: c.remote.address, port: c.remote.port, helo: "", ehlo: false, tls: c.tls, from: "", utf8: false, body: "", size: 0, to: []}
+  let inMail = false
+  let bad = 0
+  // BDAT: the chunks so far, to a spool file of the message.
+  let chunked: writer? = none
+  let chunkedPath = ""
+  let chunkedSize = 0
+  let chunkedOver = false
+  smtpSay(c, 220, `${name} ESMTP ready`)?
+  while true
+    // (A failure is a "line" that begins with a line end, which no line has.)
+    let got = c.line(none, smtpLineMax()) else err => "\n" + err.kind
+    if got == none return
+    let l = got
+    if l.startsWith("\n")
+      let kind = l.slice(1)
+      if kind == "toobig"
+        smtpSay(c, 500, "5.5.2 Line too long")?
+        bad += 1
+        if bad >= 10 return
+        continue
+      if kind == "timeout"
+        smtpSay(c, 421, `4.4.2 ${name} nothing came in time: closing`) else none
+      if kind == "stopping"
+        smtpSay(c, 421, `4.3.2 ${name} is going away: try again later`) else none
+      return
+    let space = l.indexOf(" ")
+    let verb = (space < 0 ? l : l.slice(0, space)).toUpperCase()
+    let rest = space < 0 ? "" : l.slice(space + 1)
+    if verb == "EHLO" || verb == "HELO"
+      if rest.trim() == ""
+        smtpSay(c, 501, "5.5.4 Say who you are")?
+        continue
+      s = {...s, helo: rest.trim(), ehlo: verb == "EHLO", from: "", to: [], utf8: false, body: "", size: 0}
+      inMail = false
+      if verb == "HELO"
+        smtpSay(c, 250, `${name}`)?
+        continue
+      let lines = [`${name} greets ${s.helo}`, `SIZE ${max}`, "PIPELINING", "8BITMIME", "SMTPUTF8", "CHUNKING", "ENHANCEDSTATUSCODES"]
+      if offerTls && !c.tls lines.push("STARTTLS")
+      smtpSay(c, 250, lines.join("\n"))?
+      continue
+    if verb == "NOOP"
+      smtpSay(c, 250, "2.0.0 Ok")?
+      continue
+    if verb == "RSET"
+      s = {...s, from: "", to: [], utf8: false, body: "", size: 0}
+      inMail = false
+      smtpSay(c, 250, "2.0.0 Ok")?
+      continue
+    if verb == "QUIT"
+      smtpSay(c, 221, `2.0.0 ${name} closing`) else none
+      return
+    if verb == "VRFY" || verb == "EXPN"
+      smtpSay(c, 252, "2.5.0 Not said here: send, and see")?
+      continue
+    if verb == "HELP"
+      smtpSay(c, 214, "2.0.0 EHLO HELO MAIL RCPT DATA BDAT RSET NOOP QUIT STARTTLS")?
+      continue
+    if verb == "STARTTLS"
+      if c.tls || !offerTls
+        smtpSay(c, 503, "5.5.1 TLS is not offered here now")?
+        continue
+      smtpSay(c, 220, "2.0.0 Go ahead")?
+      c.startTls()?
+      // (Everything said before is forgotten: RFC 3207 4.2.)
+      s = {...s, tls: true, helo: "", ehlo: false, from: "", to: [], utf8: false, body: "", size: 0}
+      inMail = false
+      continue
+    if verb == "MAIL"
+      if s.helo == ""
+        smtpSay(c, 503, "5.5.1 EHLO first")?
+        continue
+      if inMail
+        smtpSay(c, 503, "5.5.1 One message at a time: RSET first")?
+        continue
+      if smtpRequireTls() && !c.tls
+        smtpSay(c, 530, "5.7.0 STARTTLS first")?
+        continue
+      let colon = rest.indexOf(":")
+      let p = colon < 0 || rest.slice(0, colon).trim().toUpperCase() != "FROM" ? none : smtpPath(rest.slice(colon + 1))
+      if p == none
+        smtpSay(c, 501, "5.5.4 MAIL FROM:<address>")?
+        bad += 1
+        continue
+      let utf8 = false
+      let body = "7BIT"
+      let size = 0
+      let wrong = ""
+      for param in p.params
+        let eq = param.indexOf("=")
+        let key = (eq < 0 ? param : param.slice(0, eq)).toUpperCase()
+        let value = eq < 0 ? "" : param.slice(eq + 1)
+        if key == "SIZE"
+          size = Number(value)
+          if !(size >= 0) wrong = "5.5.4 SIZE is a number"
+        else if key == "BODY"
+          body = value.toUpperCase()
+          if body != "7BIT" && body != "8BITMIME" && body != "BINARYMIME" wrong = "5.5.4 BODY is 7BIT or 8BITMIME"
+        else if key == "SMTPUTF8"
+          utf8 = true
+        else if key != "AUTH" && key != "RET" && key != "ENVID"
+          wrong = `5.5.4 ${key} is not known here`
+      if wrong != ""
+        smtpSay(c, 555, wrong)?
+        continue
+      if size > max
+        smtpSay(c, 552, `5.3.4 That is larger than ${max} bytes`)?
+        continue
+      if p.address != "" && (!mailAddrValid(p.address) || (!utf8 && !smtpAscii(p.address)))
+        smtpSay(c, 553, utf8 || smtpAscii(p.address) ? "5.1.7 That is not an address" : "5.6.7 An address in UTF-8 needs SMTPUTF8")?
+        continue
+      let said = smtpSender({...s, from: p.address, utf8, body, size}, p.address) else err => smtpDefer()
+      if said.code >= 300
+        smtpSay(c, said.code, said.text)?
+        continue
+      s = {...s, from: p.address, utf8, body, size, to: []}
+      inMail = true
+      smtpSay(c, 250, said.text)?
+      continue
+    if verb == "RCPT"
+      if !inMail
+        smtpSay(c, 503, "5.5.1 MAIL first")?
+        continue
+      let colon = rest.indexOf(":")
+      let p = colon < 0 || rest.slice(0, colon).trim().toUpperCase() != "TO" ? none : smtpPath(rest.slice(colon + 1))
+      if p == none || p.address == ""
+        smtpSay(c, 501, "5.5.4 RCPT TO:<address>")?
+        bad += 1
+        continue
+      if !mailAddrValid(p.address) || (!s.utf8 && !smtpAscii(p.address))
+        smtpSay(c, 553, s.utf8 || smtpAscii(p.address) ? "5.1.3 That is not an address" : "5.6.7 An address in UTF-8 needs SMTPUTF8")?
+        continue
+      if s.to.length >= smtpRcptMax()
+        smtpSay(c, 452, "4.5.3 Too many recipients")?
+        continue
+      let said = smtpRecipient(s, p.address) else err => smtpDefer()
+      if said.code < 300
+        s = {...s, to: [...s.to, p.address]}
+      smtpSay(c, said.code, said.text)?
+      continue
+    if verb == "DATA"
+      if !inMail || s.to.length == 0
+        smtpSay(c, 503, inMail ? "5.5.1 No recipient was taken" : "5.5.1 MAIL first")?
+        continue
+      if chunked != none
+        smtpSay(c, 503, "5.5.1 BDAT has begun: end it with BDAT n LAST")?
+        continue
+      smtpSay(c, 354, "Go ahead: end with a line of one dot")?
+      let id = `${now()}-${crypto.random(6)}`
+      let path = `smtp/spool/${id}.eml`
+      let w = fs.writer(path)?
+      w.write(smtpReceived(s, name, id, c.tls))?
+      let size = 0
+      let over = false
+      let ended = false
+      while true
+        let line = c.readUntil("\n", none, 1048576) else err => none
+        if line == none break
+        let n = line.length
+        let body = n > 0 && line[n - 1] == 13 ? line.slice(0, n - 1) : line
+        if body.length == 1 && body[0] == 46
+          ended = true
+          break
+        // (A line that began with a dot was given another: RFC 5321 4.5.2.)
+        let out = body.length > 0 && body[0] == 46 ? body.slice(1) : body
+        size += out.length + 2
+        if size > max
+          over = true
+          continue
+        w.write(out)?
+        w.write("\r\n")?
+      w.close()?
+      if !ended
+        fs.del(path) else none
+        return
+      let answer = over ? {code: 552, text: `5.3.4 That is larger than ${max} bytes`} : smtpTake(s, id, path, w.size)
+      fs.del(path) else none
+      smtpSay(c, answer.code, answer.text)?
+      s = {...s, from: "", to: [], utf8: false, body: "", size: 0}
+      inMail = false
+      continue
+    if verb == "BDAT"
+      let words = rest.trim().split(" ").filter(w => w != "")
+      let n = words.length > 0 ? Number(words[0]) : -1
+      let last = words.length > 1 && words[1].toUpperCase() == "LAST"
+      if !(n >= 0) || Math.floor(n) != n
+        smtpSay(c, 501, "5.5.4 BDAT size [LAST]")?
+        return
+      if !inMail || s.to.length == 0
+        // (The chunk is read and let go, so that the next command is a command.)
+        smtpSkip(c, n)?
+        smtpSay(c, 503, inMail ? "5.5.1 No recipient was taken" : "5.5.1 MAIL first")?
+        continue
+      let id = `${now()}-${crypto.random(6)}`
+      if chunked == none
+        chunkedPath = `smtp/spool/${id}.eml`
+        let w = fs.writer(chunkedPath)?
+        w.write(smtpReceived(s, name, id, c.tls))?
+        chunked = w
+        chunkedSize = 0
+        chunkedOver = false
+      let w = chunked
+      if w == none continue
+      let left = n
+      while left > 0
+        let piece = c.read(Math.min(left, 65536))?
+        left -= piece.length
+        chunkedSize += piece.length
+        if chunkedSize > max
+          chunkedOver = true
+        else
+          w.write(piece)?
+      if !last
+        smtpSay(c, 250, `2.0.0 ${n} bytes taken`)?
+        continue
+      w.close()?
+      let answer = chunkedOver ? {code: 552, text: `5.3.4 That is larger than ${max} bytes`} : smtpTake(s, id, chunkedPath, w.size)
+      fs.del(chunkedPath) else none
+      chunked = none
+      smtpSay(c, answer.code, answer.text)?
+      s = {...s, from: "", to: [], utf8: false, body: "", size: 0}
+      inMail = false
+      continue
+    bad += 1
+    smtpSay(c, 500, "5.5.2 That is not a command here")?
+    if bad >= 10
+      smtpSay(c, 421, "4.7.0 Too many errors: closing") else none
+      return
+
+fn smtpSkip(c: socket, n: number)
+  let left = n
+  while left > 0
+    let piece = c.read(Math.min(left, 65536))?
+    left -= piece.length
+
+// The message, handed to the program: its answer, or a 451 when it failed.
+fn smtpTake(s: SmtpSession, id: string, path: string, size: number): SmtpAnswer
+  let m: SmtpMessage = {id, session: s, from: s.from, to: s.to, path, size, at: now()}
+  let said = smtpMessage(m) else err => smtpFailed(id, err)
+  return said
+
+fn smtpFailed(id: string, words: string): SmtpAnswer
+  log.warn("smtp: the program's smtpMessage failed", {id, words})
+  return smtpDefer("4.3.0 The message could not be kept: try again later")
+
+// The `Received:` field this server writes first (RFC 5321 4.4).
+fn smtpReceived(s: SmtpSession, name: string, id: string, tls: bool): string
+  let with = `${s.utf8 ? "UTF8" : ""}${s.ehlo ? "ESMTP" : "SMTP"}${tls ? "S" : ""}`
+  return `Received: from ${s.helo} ([${s.remote}])\r\n\tby ${name} with ${with} id ${id}\r\n\t${s.to.length == 1 ? `for <${s.to[0]}>` : ""}; ${mailDateOf(now())}\r\n`

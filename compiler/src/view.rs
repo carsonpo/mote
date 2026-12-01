@@ -1431,6 +1431,12 @@ impl Gen {
                     self.chart_layouts = true;
                 }
             }
+            // A letter is cleaned by the `html` battery, in the worker pool.
+            if w.sec == "HF" {
+                self.u("HT");
+                self.off_used = true;
+                self.batteries.insert("html");
+            }
             // The editor colours its text with the `syntax` battery, in the worker pool.
             if w.sec == "ED" {
                 self.u("SY");
@@ -1442,11 +1448,23 @@ impl Gen {
             for r in ["fg", "bg", "dim", "card", "line", "accent", "danger", "ok", "warn"] {
                 self.css.roles.insert(r.into());
             }
+            if w.sec == "RX" {
+                self.richtext_said(el);
+                // A paste of HTML is cleaned by the `html` battery first, in the worker pool.
+                self.u("HT");
+                self.off_used = true;
+                self.batteries.insert("html");
+            }
             let mut gets = Vec::new();
             let mut sets = Vec::new();
             for d in &p.dyns {
                 if let Dyn::Reel(n, e, pos) = d {
                     self.pos = *pos;
+                    // A handler the widget calls itself, with what it hands over (`w`).
+                    if w.props.iter().any(|(name, kind)| name == n && *kind == 'h') {
+                        gets.push(format!("{n}:w=>{{{}}}", self.handler(e, Some("w"), *pos)));
+                        continue;
+                    }
                     gets.push(format!("{n}:()=>{}", self.body(e)));
                     if self.assignable(e) {
                         let set = Stmt::Assign(e.clone(), "=", Expr::Raw("v".into()), *pos);
@@ -1454,6 +1472,10 @@ impl Gen {
                         sets.push(format!("{n}:v=>{{{body}}}"));
                     }
                 }
+            }
+            // (An `htmlframe` with a `link=` of the page's leaves links to it.)
+            if w.sec == "HF" && p.dyns.iter().any(|d| matches!(d, Dyn::Event(n, ..) if n == "link")) {
+                gets.push("linked:()=>1".into());
             }
             out.push_str(&format!("{}({v},{{{}}},{{{}}});", w.sec, gets.join(","), sets.join(",")));
         }
@@ -1559,6 +1581,29 @@ impl Gen {
         format!("DD({v},()=>{val}{kind});")
     }
 
+    /// What a `richtext` is given that can be refused as the program is built: a document that
+    /// nothing would keep (`H400`), a tool it has not (`H401`).
+    fn richtext_said(&mut self, el: &El) {
+        let said = |n: &str| el.attrs.iter().find(|a| a.name == n);
+        if let Some(a) = said("value") {
+            let heard = ["input", "change", "edit"].iter().any(|n| said(n).is_some());
+            if !self.assignable(&a.val) && !heard {
+                let msg = "the `richtext`'s `value=` cannot be written, and nothing hears its edits: every edit would be lost";
+                let fix = "give it a state (`state doc: json = none`, `richtext value=doc`), or hear it: `input=`, `change=` or `edit=`";
+                self.err(a.pos, "H400", msg, Some(fix));
+            }
+        }
+        if let Some(Attr { val: Expr::Str(t), pos, .. }) = said("tools") {
+            for word in t.split_whitespace() {
+                if word != "|" && !tables::RICHTEXT_TOOLS.contains(&word) {
+                    let msg = format!("`{word}` is not a tool of the `richtext`'s toolbar");
+                    let fix = format!("one of {}, and `|` between groups", tables::RICHTEXT_TOOLS.join(", "));
+                    self.err(*pos, "H401", &msg, Some(&fix));
+                }
+            }
+        }
+    }
+
     /// `pointerdown=` and what ends it, on one element: the runtime sees to it that each press ends once.
     fn drags(&mut self, v: &str, evs: &[(String, Expr, Pos)]) -> String {
         self.u("PCD");
@@ -1596,6 +1641,8 @@ impl Gen {
                 self.u("WH");
                 Some("WH(e)".to_string())
             }
+            // An `htmlframe`'s: a link's address, what cleaning found.
+            "link" | "cleaned" => Some("e.detail".to_string()),
             // A file let go over the element, or something of the page's carried to it (`d`, below).
             "drop" | "paste" | "pastefiles" | "dropped" | "over" | "pinch" | "swipe" | "seen" => Some("d".to_string()),
             "resized" => Some(format!("{{width:{v}.clientWidth,height:{v}.clientHeight}}")),

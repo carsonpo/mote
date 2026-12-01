@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 mod c3;
 mod e3;
+mod files;
 pub mod keys;
 mod outside;
 mod pdf;
@@ -450,6 +451,11 @@ fn peer() -> Type {
         ("level".into(), Y::Num),
         ("speaking".into(), Y::Bool),
         ("state".into(), Y::Str),
+        // Whether it proved it holds the call's `verify` key; why it was refused; the
+        // fingerprints of the connection to it (this page's, and theirs).
+        ("verified".into(), Y::Bool),
+        ("error".into(), opt(Y::Str)),
+        ("fingerprints".into(), Y::Rec(vec![("local".into(), Y::Str), ("remote".into(), Y::Str)])),
         ("$peer".into(), Y::Num),
     ])
 }
@@ -462,6 +468,11 @@ fn call() -> Type {
         ("me".into(), peer()),
         ("state".into(), Y::Str),
         ("error".into(), opt(Y::Str)),
+        // Where each ring this call made stands (`call.ring`).
+        (
+            "rings".into(),
+            Y::Array(Box::new(Y::Rec(vec![("user".into(), Y::Str), ("state".into(), Y::Str), ("at".into(), Y::Num)]))),
+        ),
         ("$call".into(), Y::Num),
     ])
 }
@@ -475,6 +486,8 @@ fn call_options() -> Type {
         ("mic".into(), opt(Y::Str)),
         ("camera".into(), opt(Y::Str)),
         ("speaker".into(), opt(Y::Str)),
+        ("verify".into(), opt(Y::Bytes)),
+        ("relay".into(), opt(Y::Bool)),
     ])
 }
 
@@ -513,6 +526,11 @@ fn server_fault() -> Type {
 
 fn call_message() -> Type {
     Y::Rec(vec![("room".into(), Y::Str), ("from".into(), Y::Str), ("data".into(), Y::Unknown)])
+}
+
+/// A ring answered from its notification, as `on rtc.answer` is handed it.
+fn ring_answered() -> Type {
+    Y::Rec(vec![("id".into(), Y::Str), ("room".into(), Y::Str), ("from".into(), Y::Str), ("name".into(), Y::Str)])
 }
 
 const CALL_HAS: &str = "a call has room, peers, me, state, error, mute, camera, share, use, send, stats, leave";
@@ -572,6 +590,9 @@ fn handle_of(t: &Type) -> Option<&'static str> {
         "$sending" => Some("sending"),
         "$picked" => Some("picked"),
         "$reader" => Some("reader"),
+        "$opened" => Some("opened"),
+        "$writer" => Some("writer"),
+        "$tar" => Some("tar"),
         _ => None,
     })
 }
@@ -629,6 +650,8 @@ fn net_options(bytes: bool) -> Type {
         // The back end's: over HTTP/2 (a service that speaks nothing else: Apple's push service).
         ("http2".into(), opt(Y::Bool)),
         ("retryOn".into(), opt(Y::Array(Box::new(Y::Num)))),
+        // The page's: told (sent, total) as the body goes out.
+        ("progress".into(), opt(Y::Fn(vec![Y::Num, Y::Num], Box::new(Y::Unknown)))),
     ];
     if bytes {
         fs.push(("bytes".into(), opt(Y::Bool)));
@@ -730,6 +753,22 @@ fn image_info() -> Type {
 
 /// A file from outside: one the reader chose, dropped or pasted. Its path is
 /// its name, or where it is in the folder that was chosen or dropped.
+/// What a widget's handler (a prop of kind `h`) is handed.
+fn widget_payload(tag: &str, name: &str) -> Option<Type> {
+    match (tag, name) {
+        // The operations of one edit, as records (runtime/shared/richtext.mote).
+        ("richtext", "edit") => Some(Y::Array(Box::new(Y::Unknown))),
+        // A picture put in as a file: the ref its block was given, and the file.
+        ("richtext", "picture") => Some(Y::Rec(vec![
+            ("ref".into(), Y::Str),
+            ("name".into(), Y::Str),
+            ("type".into(), Y::Str),
+            ("data".into(), Y::Bytes),
+        ])),
+        _ => None,
+    }
+}
+
 fn file() -> Type {
     Y::Rec(vec![("name".into(), Y::Str), ("path".into(), Y::Str), ("data".into(), Y::Bytes)])
 }
@@ -825,6 +864,11 @@ fn levels() -> Type {
 
 /// A sound that `aud.open` has decoded.
 fn database() -> Type {
+    Y::Rec(vec![("id".into(), Y::Num)])
+}
+
+/// Segments of a full-text index loaded once (`search.open`), where it was opened.
+fn searcher() -> Type {
     Y::Rec(vec![("id".into(), Y::Num)])
 }
 
@@ -1302,6 +1346,7 @@ impl Checker {
                 "sound" => sound(),
                 "font" => font(),
                 "database" => database(),
+                "searcher" if !self.shapes.contains_key(n) => searcher(),
                 // The back end's handles: a folder (`fs.folder`), a started program (`proc.start`),
                 // an answer still arriving (`net.stream`).
                 "folder" if !self.shapes.contains_key(n) => folder(),
@@ -1331,6 +1376,9 @@ impl Checker {
                 "sending" if !self.shapes.contains_key(n) => sending(),
                 // A file chosen and not yet read (`fs.pickMany(kinds, {read: false})`).
                 "picked" if !self.shapes.contains_key(n) => picks::picked(),
+                // A file read a piece at a time (`fs.open`, `zip.open`), and one written as it is made.
+                "reader" if !self.shapes.contains_key(n) => files::reader(),
+                "writer" if !self.shapes.contains_key(n) => files::writer(),
                 // An element of the page, held through `ref=`.
                 "element" => Y::Rec(vec![("element".into(), Y::Num)]),
                 // What a `surface`'s draw fn draws with.
@@ -2636,6 +2684,9 @@ impl Checker {
                     if let Some(t) = self.sockets_call(g, m, args, p) {
                         return t;
                     }
+                    if let Some(t) = self.files_call(g, m, args, p) {
+                        return t;
+                    }
                     return match (g.as_str(), m.as_str()) {
                         ("Math", _) | ("Date", "now") | ("performance", "now") => Y::Num,
                         // A line of the log: the message, and fields if there are any.
@@ -3194,7 +3245,7 @@ impl Checker {
                                 p,
                                 "H063",
                                 &format!("screen has no `{m}` to call"),
-                                Some("screen has print(), fullscreen(on), idle(ms)"),
+                                Some("screen has print(), fullscreen(on), idle(ms), awake(on)"),
                             );
                             Y::Unknown
                         }
@@ -3757,11 +3808,31 @@ impl Checker {
                         ]))))),
                         ("notify", "read") => Y::Fail(Box::new(Y::None)),
                         ("notify", "show") => {
-                            if args.is_empty() || args.len() > 2 {
-                                self.err(p, "H064", "`notify.show` takes a title, and a line under it if wanted", None);
+                            if args.is_empty() || args.len() > 3 {
+                                self.err(p, "H064", "`notify.show` takes a title, and a line under it if wanted", Some("notify.show(\"Ada\", \"lunch?\"), and how it is shown: notify.show(\"Ada\", \"calling\", {actions: [{id: \"answer\", title: \"Answer\"}], data: {room: \"r1\"}, tag: \"call\"})"));
                             }
-                            for a in args {
+                            for a in args.iter().take(2) {
                                 self.fit(a, &Y::Str, "what `notify.show` says");
+                            }
+                            // How it is shown, and what a press on it hands `on notify.opened`.
+                            if let Some(a) = args.get(2) {
+                                let how = Y::Rec(vec![
+                                    ("id".into(), opt(Y::Num)),
+                                    ("url".into(), opt(Y::Str)),
+                                    ("data".into(), Y::Opt(Box::new(Y::Unknown))),
+                                    ("tag".into(), opt(Y::Str)),
+                                    ("silent".into(), opt(Y::Bool)),
+                                    ("renotify".into(), opt(Y::Bool)),
+                                    ("sticky".into(), opt(Y::Bool)),
+                                    (
+                                        "actions".into(),
+                                        opt(Y::Array(Box::new(Y::Rec(vec![
+                                            ("id".into(), Y::Str),
+                                            ("title".into(), Y::Str),
+                                        ])))),
+                                    ),
+                                ]);
+                                self.fit(a, &how, "how `notify.show` shows it");
                             }
                             Y::Fail(Box::new(Y::None))
                         }
@@ -3836,8 +3907,43 @@ impl Checker {
                                 vec![("mics".into(), some()), ("cameras".into(), some()), ("speakers".into(), some())];
                             Y::Fail(Box::new(Y::Rec(all)))
                         }
+                        // The calls offered to this page's person, and one turned down.
+                        ("rtc", "rings") => {
+                            if !args.is_empty() {
+                                self.err(p, "H064", "`rtc.rings()` takes nothing", Some("rtc.rings()"));
+                            }
+                            let one = vec![
+                                ("id".into(), Y::Str),
+                                ("room".into(), Y::Str),
+                                ("from".into(), opt(Y::Str)),
+                                ("name".into(), Y::Str),
+                                ("at".into(), Y::Num),
+                            ];
+                            Y::Array(Box::new(Y::Rec(one)))
+                        }
+                        ("rtc", "decline") => {
+                            match args.first() {
+                                Some(a) if args.len() == 1 => {
+                                    self.fit(a, &Y::Str, "the ring `rtc.decline` turns down");
+                                }
+                                _ => {
+                                    self.err(
+                                        p,
+                                        "H064",
+                                        "`rtc.decline` takes the id of a ring",
+                                        Some("rtc.decline(r.id)"),
+                                    );
+                                }
+                            }
+                            Y::None
+                        }
                         ("rtc", _) => {
-                            self.err(p, "H063", &format!("rtc has no `{m}`"), Some("rtc has join, devices"));
+                            self.err(
+                                p,
+                                "H063",
+                                &format!("rtc has no `{m}`"),
+                                Some("rtc has join, devices, rings, decline"),
+                            );
                             Y::Unknown
                         }
                         // A sound with no element: bytes, an address, or one of the tones.
@@ -4107,7 +4213,7 @@ impl Checker {
                             Y::Fail(Box::new(Y::Bytes))
                         }
                         ("zip", _) => {
-                            let fix = "zip has gzip, gunzip, deflate, inflate, zlib, unzlib, pack, unpack";
+                            let fix = "zip has gzip, gunzip, deflate, inflate, zlib, unzlib, pack, unpack; and for large files entries, open, gunzipStream";
                             self.err(p, "H063", &format!("zip has no `{m}`"), Some(fix));
                             Y::Unknown
                         }
@@ -4393,15 +4499,87 @@ impl Checker {
                             }
                             Y::Fail(Box::new(out))
                         }
-                        // Full-text search: an index made from {id, text} documents, and the best matches for a query.
-                        ("search", "index") => Y::Fail(Box::new(Y::Bytes)),
-                        ("search", "find") => Y::Fail(Box::new(Y::Array(Box::new(Y::Rec(vec![
-                            ("id".into(), Y::Str),
-                            ("score".into(), Y::Num),
-                        ]))))),
-                        ("search", _) => {
-                            self.err(p, "H063", &format!("search has no `{m}`"), Some("search has index, find"));
+                        // HTML read as a browser reads it: held to an allow-list, or as plain text (batteries/html).
+                        ("html", "clean" | "text") => {
+                            let clean = m == "clean";
+                            let form = if clean {
+                                "html.clean(text) or html.clean(text, {images: \"block\", proxy, cid, styles})"
+                            } else {
+                                "html.text(text) or html.text(text, {links: false})"
+                            };
+                            if args.is_empty() || args.len() > 2 {
+                                self.err(p, "H064", &format!("`html.{m}` is called another way"), Some(form));
+                            }
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, &format!("the HTML `html.{m}` takes"));
+                            }
+                            if let Some(o) = args.get(1) {
+                                self.html_options(o, clean);
+                            }
+                            Y::Fail(Box::new(if clean {
+                                Y::Rec(vec![
+                                    ("html".into(), Y::Str),
+                                    ("images".into(), Y::Array(Box::new(Y::Str))),
+                                    ("links".into(), Y::Array(Box::new(Y::Str))),
+                                    ("removed".into(), Y::Array(Box::new(Y::Str))),
+                                    ("trackers".into(), Y::Num),
+                                ])
+                            } else {
+                                Y::Str
+                            }))
+                        }
+                        ("html", _) => {
+                            self.err(p, "H063", &format!("html has no `{m}`"), Some("html has clean, text"));
                             Y::Unknown
+                        }
+                        // Full-text search: segments made from documents, searched together (as bytes, or
+                        // loaded once in a searcher), merged, and where a query's words are in a text.
+                        ("search", _) => {
+                            let hits = Y::Array(Box::new(Y::Rec(vec![
+                                ("id".into(), Y::Str),
+                                ("score".into(), Y::Num),
+                                (
+                                    "matches".into(),
+                                    Y::Array(Box::new(Y::Rec(vec![
+                                        ("field".into(), Y::Str),
+                                        ("words".into(), Y::Array(Box::new(Y::Num))),
+                                    ]))),
+                                ),
+                            ])));
+                            let marks =
+                                Y::Array(Box::new(Y::Rec(vec![("from".into(), Y::Num), ("to".into(), Y::Num)])));
+                            let segs = Y::Array(Box::new(Y::Bytes));
+                            // (What `find` and `count` search is a segment, a list of them or a searcher:
+                            // the run time tells which.)
+                            let (least, takes, out, form): (usize, Vec<Type>, Type, &str) = match m.as_str() {
+                                "index" => (1, vec![Y::Unknown], Y::Bytes, "search.index([{id, text}]) or search.index([{id, fields: {subject, body}}]): a segment"),
+                                "find" => (2, vec![Y::Unknown, Y::Str, Y::Unknown], hits, "search.find(segments or a searcher, \"words\", {limit, prefix, all, weights, removed})"),
+                                "merge" => (1, vec![segs.clone(), Y::Unknown], Y::Bytes, "search.merge([a, b], {removed: [ids]}): one segment"),
+                                "open" => (1, vec![segs, Y::Unknown], searcher(), "search.open([a, b], {removed: [ids]}): a searcher, its segments loaded once"),
+                                "add" => (2, vec![searcher(), Y::Bytes], Y::None, "search.add(searcher, segment)"),
+                                "remove" => (2, vec![searcher(), Y::Array(Box::new(Y::Str))], Y::None, "search.remove(searcher, [ids])"),
+                                "close" => (1, vec![searcher()], Y::None, "search.close(searcher)"),
+                                "marks" => (2, vec![Y::Str, Y::Str, Y::Unknown], marks, "search.marks(text, \"words\", {field, prefix}): where the words are, as {from, to}"),
+                                "count" => (1, vec![Y::Unknown], Y::Num, "search.count(segments or a searcher): how many documents"),
+                                _ => {
+                                    self.err(
+                                        p,
+                                        "H063",
+                                        &format!("search has no `{m}`"),
+                                        Some("search has index, find, merge, open, add, remove, close, marks, count"),
+                                    );
+                                    return Y::Unknown;
+                                }
+                            };
+                            if args.len() < least || args.len() > takes.len() {
+                                self.err(p, "H064", &format!("`search.{m}` is called another way"), Some(form));
+                            }
+                            for (a, t) in args.iter().zip(takes) {
+                                if !matches!(t, Y::Unknown) {
+                                    self.fit(a, &t, &format!("what `search.{m}` takes"));
+                                }
+                            }
+                            Y::Fail(Box::new(out))
                         }
                         // Records for `canvas scene=`.
                         (
@@ -4542,6 +4720,40 @@ impl Checker {
                                 "query" => Y::Unknown,
                                 _ => Y::Str,
                             }
+                        }
+                        // A rich text document (runtime/shared/richtext.mote), as mail-safe HTML or
+                        // plain text, from plain text, with operations applied, quoted.
+                        ("richtext", _) => {
+                            let (takes, out, form): (Vec<Type>, Type, &str) = match m.as_str() {
+                                "html" => (
+                                    vec![Y::Unknown, opt(Y::Unknown)],
+                                    Y::Str,
+                                    "richtext.html(doc), or richtext.html(doc, {pictures: {ref: \"cid:…\"}})",
+                                ),
+                                "text" => (vec![Y::Unknown], Y::Str, "richtext.text(doc)"),
+                                "from" => (vec![Y::Str], Y::Unknown, "richtext.from(\"Plain text\\n> quoted\")"),
+                                "apply" => (vec![Y::Unknown, Y::Unknown], Y::Unknown, "richtext.apply(doc, ops)"),
+                                "pictures" => (vec![Y::Unknown], Y::Array(Box::new(Y::Str)), "richtext.pictures(doc)"),
+                                "quote" => (vec![Y::Unknown], Y::Unknown, "richtext.quote(doc)"),
+                                _ => {
+                                    let fix = "richtext has html, text, from, apply, pictures, quote";
+                                    self.err(p, "H063", &format!("richtext has no `{m}`"), Some(fix));
+                                    return Y::Unknown;
+                                }
+                            };
+                            let least = if m == "html" { 1 } else { takes.len() };
+                            if args.len() < least || args.len() > takes.len() {
+                                let msg = format!(
+                                    "`richtext.{m}` does not take {} value{}",
+                                    args.len(),
+                                    if args.len() == 1 { "" } else { "s" }
+                                );
+                                self.err(p, "H064", &msg, Some(form));
+                            }
+                            for (a, t) in args.iter().zip(&takes) {
+                                self.fit(a, t, &format!("what `richtext.{m}` takes"));
+                            }
+                            out
                         }
                         // XML, read and written (runtime/shared/xml.mote): a node is
                         // {name, local, ns, attrs, children, text}.
@@ -4885,11 +5097,36 @@ impl Checker {
                                                 self.err(p, "H320", msg, Some("make the request in a `server fn`, and give the page what it needs of the file"));
                                             }
                                             ("body", Expr::Object(bs)) if outside::file_body(bs) => {
-                                                if !self.server {
-                                                    let msg = "a file as the body (`body: {file}`) is the back end's: a page sends what it has, as bytes";
-                                                    self.err(p, "H320", msg, Some("body: await fs.bytes(path), or make the request in a `server fn`"));
+                                                // (In a page the file is a private file's path, or one picked unread.)
+                                                let picked = !self.server
+                                                    && bs.iter().any(|(k, f)| {
+                                                        k == "file" && picks::is_picked(&self.infer(f, None))
+                                                    });
+                                                if picked {
+                                                    for (k, f) in bs.iter().filter(|(k, _)| k != "file") {
+                                                        let want = if k == "type" { Y::Str } else { Y::Num };
+                                                        self.fit(
+                                                            f,
+                                                            &want,
+                                                            &format!("the `{k}` of a file sent as the body"),
+                                                        );
+                                                    }
+                                                } else {
+                                                    self.fit(v, &outside::file_sent(), "a file sent as the body");
                                                 }
-                                                self.fit(v, &outside::file_sent(), "a file sent as the body");
+                                                if !self.server && bs.iter().any(|(k, _)| k == "folder") {
+                                                    let msg = "`folder` is the back end's: a page sends a private file by its path, or a file picked unread";
+                                                    self.err(
+                                                        p,
+                                                        "H320",
+                                                        msg,
+                                                        Some("body: {file: picked, from, length}"),
+                                                    );
+                                                }
+                                            }
+                                            ("progress", _) if self.server || m == "stream" => {
+                                                let msg = "`progress` is the page's `net.send`'s: it tells how much of the body the browser has sent";
+                                                self.err(p, "H412", msg, Some("send from the page with {body: {file: f}, progress: (sent, total) => …}, or count the pieces you send"));
                                             }
                                             ("public" | "allow", _) if !self.server => {
                                                 let msg = format!("`{k}` is the back end's: a page's requests are made by the browser, which decides where they may go");
@@ -4926,7 +5163,7 @@ impl Checker {
                             let fix = match g.as_str() {
                                 "net" => "net has get, text, bytes, post, put, del, send, stream, form; and on the back end lookup, public",
                                 "db" => "db has get, set, del, keys, all, persist, persisted, room",
-                                _ => "fs has text, bytes, write, del, list, save, pick, pickMany, pickFolder; and on the back end append, exists, info, entries, move, mkdir, folder",
+                                _ => "fs has text, bytes, write, del, list, append, exists, info, entries, move, mkdir, open, writer, save, pick, pickMany, pickFolder; and on the back end folder",
                             };
                             self.err(p, "H063", &format!("{g} has no `{m}`"), Some(fix));
                             Y::Unknown
@@ -4948,6 +5185,7 @@ impl Checker {
                         (self.folder_call(m, args, p, "a folder's"), true)
                     }
                     "socket" | "websocket" | "buffer" => self.socket_method(handle, m, args, p),
+                    "opened" | "writer" | "tar" => self.files_method(handle, m, args, p),
                     "child" => match m.as_str() {
                         "line" => (opt(Y::Str), true),
                         "done" => (Y::Fail(Box::new(proc_result())), true),
@@ -5097,11 +5335,21 @@ impl Checker {
                         "sending" => SENDING_HAS,
                         "picked" => picks::PICKED_HAS,
                         "reader" => sheets::READER_HAS,
+                        "opened" => files::READER_HAS,
+                        "writer" => files::WRITER_HAS,
+                        "tar" => files::TAR_HAS,
                         _ => STREAM_HAS,
                     };
-                    self.err(p, "H063", &format!("a {handle} has no `{m}`"), Some(has));
-                } else if !matches!(handle, "folder" | "call" | "socket" | "websocket" | "buffer")
-                    && !args.is_empty()
+                    let what = match handle {
+                        "opened" => "reader",
+                        "tar" => "tar list",
+                        h => h,
+                    };
+                    self.err(p, "H063", &format!("a {what} has no `{m}`"), Some(has));
+                } else if !matches!(
+                    handle,
+                    "folder" | "call" | "socket" | "websocket" | "buffer" | "opened" | "writer" | "tar"
+                ) && !args.is_empty()
                     && !named
                 {
                     self.err(p, "H064", &format!("a {handle}'s `{m}` takes nothing"), None);
@@ -6726,6 +6974,12 @@ impl Checker {
                             Y::None
                         }
                     }
+                    // `b.text("windows-1251")`: in a character set by its WHATWG label, which can
+                    // fail ("unsupported": a label it does not know, or cannot read where it runs).
+                    "text" if !args.is_empty() => {
+                        self.fit(&args[0], &Y::Str, "the character set `text` reads them in");
+                        Y::Fail(Box::new(Y::Str))
+                    }
                     "text" | "hex" | "base64" | "base32" | "base64url" | "url" => Y::Str,
                     // `a.dot(b)`: two runs of 32-bit floats (a vector each, as `write(at, "f32", v)`
                     // lays one), multiplied number by number and added up.
@@ -7221,22 +7475,10 @@ impl Checker {
             }
         }
         let mut guards = 0;
+        let mut listen_ports = Vec::new();
         for it in &b.items {
             match it {
-                Item::Func {
-                    name,
-                    params,
-                    types,
-                    ret,
-                    body,
-                    pos,
-                    pure,
-                    thread,
-                    requires,
-                    every,
-                    guard: _,
-                    newest: _,
-                } => {
+                Item::Func { name, params, types, ret, body, pos, pure, thread, requires, every, guard, newest: _ } => {
                     self.pos = *pos;
                     // A fn of an `extern js` file: its types are what is checked (js.rs).
                     if crate::js::of(body).is_some() {
@@ -7287,6 +7529,14 @@ impl Checker {
                             self.err(*pos, "H116", msg, Some(fix));
                         }
                     }
+                    if name.starts_with("on$rtc$answer$") {
+                        let quiet = Checker { errs: Vec::new(), ..self.shallow() }.params(params, types, *pos);
+                        if quiet.len() != 1 || !self.fits(&ring_answered(), &quiet[0]) {
+                            let msg = "`on rtc.answer` is handed the ring that was answered: one value";
+                            let fix = "on rtc.answer(r: {id: string, room: string, from: string, name: string})";
+                            self.err(*pos, "H116", msg, Some(fix));
+                        }
+                    }
                     if name.starts_with("on$app$update$") {
                         let quiet = Checker { errs: Vec::new(), ..self.shallow() }.params(params, types, *pos);
                         let heard = Y::Rec(vec![("build".into(), Y::Str), ("forced".into(), Y::Bool)]);
@@ -7294,6 +7544,26 @@ impl Checker {
                             let msg = "`on app.update` is handed the build that waits: one value";
                             let fix = "on app.update(u: {build: string, forced: bool})";
                             self.err(*pos, "H369", msg, Some(fix));
+                        }
+                    }
+                    if name.starts_with("on$push$received$") && params.len() != 1 {
+                        let msg = "`on push.received` is handed what the push carries: one value";
+                        let fix = "on push.received(p: {id: number, title: string, body: string, url: string, data: {sealed: string}})";
+                        self.err(*pos, "H425", msg, Some(fix));
+                    }
+                    if name.starts_with("on$app$handed$") {
+                        let quiet = Checker { errs: Vec::new(), ..self.shallow() }.params(params, types, *pos);
+                        let heard = Y::Rec(vec![
+                            ("how".into(), Y::Str),
+                            ("title".into(), Y::Str),
+                            ("text".into(), Y::Str),
+                            ("url".into(), Y::Str),
+                            ("files".into(), Y::Array(Box::new(picks::picked()))),
+                        ]);
+                        if quiet.len() != 1 || !self.fits(&heard, &quiet[0]) {
+                            let msg = "`on app.handed` is handed what was given to the app (a share, a link, files): one value";
+                            let fix = "on app.handed(h: {how: string, title: string, text: string, url: string, files: picked[]})";
+                            self.err(*pos, "H432", msg, Some(fix));
                         }
                     }
                     if name.starts_with("on$notify$opened$") && params.len() != 1 {
@@ -7407,6 +7677,10 @@ impl Checker {
                     // `server on usage(batch)`: handed what was gathered.
                     if *thread == crate::usage::ON_USAGE {
                         pt = self.usage_block(params, *pos);
+                    }
+                    // `server listen smtp(c) port=…`: handed each connection it accepts.
+                    if *thread == crate::listen::LISTEN {
+                        pt = self.listen_block(name, params, every.as_ref(), guard.as_deref(), &mut listen_ports, *pos);
                     }
                     let limbo = self.depth == 0 && *thread < 3 && *pure && self.limbo.contains(name);
                     let mark = self.errs.len();
@@ -7535,6 +7809,18 @@ impl Checker {
             }
             "leave" => {
                 takes(self, &[], 0);
+                (Y::None, false)
+            }
+            "ring" => {
+                let how = Y::Rec(vec![("url".into(), opt(Y::Str))]);
+                takes(
+                    self,
+                    &[
+                        (Y::Array(Box::new(Y::Str)), "the accounts a call is offered to"),
+                        (how, "how it is offered: {url}"),
+                    ],
+                    1,
+                );
                 (Y::None, false)
             }
             _ => {
@@ -7921,6 +8207,10 @@ impl Checker {
                     'b' => {
                         self.fit(&a.val, &opt(Y::Bool), &what);
                     }
+                    'h' => {
+                        let payload = widget_payload(&el.tag, name);
+                        self.handler(payload, a);
+                    }
                     _ => {
                         self.infer(&a.val, None);
                     }
@@ -8102,7 +8392,7 @@ impl Checker {
         let space = |n: &str| el.attrs.iter().any(|a| a.name == n) || inner(n);
         let own = match tag {
             "input" | "textarea" | "select" => Some("a drag there is the field's own (its words, its thumb)"),
-            "editor" | "terminal" | "flow" | "chart" => {
+            "editor" | "terminal" | "flow" | "chart" | "htmlframe" | "richtext" => {
                 Some("a drag there is its own (words are chosen, the view is moved)")
             }
             "canvas" if space("boxes") || space("scene") => Some("a drag there turns the view"),
@@ -8170,6 +8460,61 @@ impl Checker {
     }
 
     /// What an event hands its handler after the captured arguments.
+    /// The options of `html.clean` (`clean`) or `html.text`, where they are written out: the
+    /// names it takes, and the words `images` takes (H395).
+    fn html_options(&mut self, o: &Expr, clean: bool) {
+        let Expr::Object(fields) = o else {
+            self.infer(o, None);
+            return;
+        };
+        let names: &[&str] = if clean { &["images", "proxy", "cid", "styles"] } else { &["links"] };
+        let p = self.at(o);
+        for (k, v) in fields {
+            if !names.contains(&k.as_str()) {
+                let fix = if clean {
+                    "it takes images (\"block\", \"proxy\" or \"allow\"), proxy, cid and styles"
+                } else {
+                    "it takes links"
+                };
+                self.err(
+                    p,
+                    "H395",
+                    &format!("`html.{}` takes no `{k}`", if clean { "clean" } else { "text" }),
+                    Some(fix),
+                );
+                continue;
+            }
+            match k.as_str() {
+                "images" => {
+                    if let Expr::Str(w) = v {
+                        if !matches!(w.as_str(), "block" | "proxy" | "allow") {
+                            let msg = format!("`images` is \"block\", \"proxy\" or \"allow\", not \"{w}\"");
+                            self.err(p, "H395", &msg, Some("images: \"block\" leaves remote pictures out"));
+                        } else if w == "proxy" && !fields.iter().any(|f| f.0 == "proxy") {
+                            self.err(
+                                p,
+                                "H395",
+                                "`images: \"proxy\"` needs the proxy's address",
+                                Some("proxy: \"https://img.example.com/?u={url}\""),
+                            );
+                        }
+                    } else {
+                        self.fit(v, &Y::Str, "`images`");
+                    }
+                }
+                "proxy" => {
+                    self.fit(v, &Y::Str, "`proxy` (an address with {url} in it)");
+                }
+                "styles" | "links" => {
+                    self.fit(v, &Y::Bool, &format!("`{k}`"));
+                }
+                _ => {
+                    self.infer(v, None);
+                }
+            }
+        }
+    }
+
     fn payload(&self, el: &El, event: &str) -> Option<Type> {
         match event {
             "key" | "keyup" => Some(Y::Str),
@@ -8189,6 +8534,15 @@ impl Checker {
                 Some(Y::Rec(vec![("text".into(), Y::Str), ("files".into(), Y::Array(Box::new(file())))]))
             }
             "resized" => Some(Y::Rec(vec![("width".into(), Y::Num), ("height".into(), Y::Num)])),
+            // An `htmlframe`'s: the address of a link pressed in the letter, and what cleaning it found.
+            "link" if el.tag == "htmlframe" => Some(Y::Str),
+            "cleaned" if el.tag == "htmlframe" => Some(Y::Rec(vec![
+                ("html".into(), Y::Str),
+                ("images".into(), Y::Array(Box::new(Y::Str))),
+                ("links".into(), Y::Array(Box::new(Y::Str))),
+                ("removed".into(), Y::Array(Box::new(Y::Str))),
+                ("trackers".into(), Y::Num),
+            ])),
             // Whether it is in view now, and how much of it shows (0 to 1).
             "seen" => Some(Y::Rec(vec![("visible".into(), Y::Bool), ("ratio".into(), Y::Num)])),
             "pinch" => Some(Y::Rec(vec![

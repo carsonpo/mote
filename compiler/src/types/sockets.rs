@@ -2,8 +2,8 @@
 //! `ws.open`, the pools of `tcp.take`), of `bytes.buffer()` and `bytes.find`, and of
 //! `crypto.pbkdf2`: what each takes, and what the handles they give can do.
 
-use super::{opt, Checker, Type, Y};
-use crate::ast::{Expr, Pos};
+use super::{opt, strip, Checker, Type, Y};
+use crate::ast::{Expr, Guard, Pos};
 
 /// A connection `tcp.open` made (runtime/server/socket.mote, part `TCP`).
 pub(super) fn socket() -> Type {
@@ -13,8 +13,19 @@ pub(super) fn socket() -> Type {
         ("tls".into(), Y::Bool),
         ("open".into(), Y::Bool),
         ("pool".into(), Y::Str),
+        // Who is at the other end, and the address of this side it came to (a listened one's
+        // `local` says which of the machine's addresses and ports was reached).
+        ("remote".into(), end()),
+        ("local".into(), end()),
+        // A listened connection, once the back end has begun to stop (always false for one opened).
+        ("stopping".into(), Y::Bool),
         ("$socket".into(), Y::Num),
     ])
+}
+
+/// An end of a connection: `{address, port}`.
+fn end() -> Type {
+    Y::Rec(vec![("address".into(), Y::Str), ("port".into(), Y::Num)])
 }
 
 /// A WebSocket the back end opened (`ws.open`).
@@ -94,7 +105,7 @@ fn number(e: &Expr) -> Option<f64> {
 
 const TCP_FIX: &str = "tcp.open(host, 5432, {tls: true, timeout: 10000})?: read(n), readUntil(\"\\r\\n\"), readSome(), line(), write(data), end(), close()";
 const WS_FIX: &str = "ws.open(\"wss://stream.example/v1\", {headers: {authorization: key}, reconnect: true})?: then send(text), next(30000)?, ping(), close()";
-pub(super) const SOCKET_HAS: &str = "a socket has host, port, tls, open, pool, read(n), readUntil(end), readSome(), line(), write(data), startTls({…}), end(), close(), give(), keep(key, value), kept(key)";
+pub(super) const SOCKET_HAS: &str = "a socket has host, port, tls, open, pool, remote, local, stopping, read(n), readUntil(end), readSome(), line(), write(data), startTls({…}), end(), close(), give(), keep(key, value), kept(key)";
 pub(super) const WEBSOCKET_HAS: &str =
     "a websocket has url, state, protocol, code, reason, opens, dropped, send(data), next(ms), ping(ms), close(code, reason)";
 pub(super) const BUFFER_HAS: &str = "a buffer has length, add(data), byte(n), put(kind, n), bytes(), clear()";
@@ -159,12 +170,18 @@ impl Checker {
                 Y::Array(Box::new(one))
             }
             ("tcp", _) => {
-                self.err(
-                    p,
-                    "H063",
-                    &format!("tcp has no `{m}`"),
-                    Some("tcp has open(host, port, {…}), take(pool, {…}), pools()"),
-                );
+                let msg = if m == "listen" {
+                    "tcp has no `listen`: connections are accepted by a block of the program's own, `server listen`"
+                        .to_string()
+                } else {
+                    format!("tcp has no `{m}`")
+                };
+                let fix = if m == "listen" {
+                    "tcp has open(host, port, {…}), take(pool, {…}), pools(); to accept connections: server listen smtp(c) port=2525, and the block under it is run for each"
+                } else {
+                    "tcp has open(host, port, {…}), take(pool, {…}), pools()"
+                };
+                self.err(p, "H063", &msg, Some(fix));
                 Y::Unknown
             }
             ("ws", "open") => {
@@ -308,6 +325,86 @@ impl Checker {
         })
     }
 
+    /// A `server listen` block: what it says after its name (its `every`), its `limit`, and
+    /// the one parameter it is handed, a `socket`. `ports` holds the ports written out so far.
+    pub(super) fn listen_block(
+        &mut self,
+        name: &str,
+        params: &[String],
+        every: Option<&Expr>,
+        guard: Option<&Guard>,
+        ports: &mut Vec<(f64, String)>,
+        p: Pos,
+    ) -> Vec<Type> {
+        let shown = crate::listen::name_of(name).to_string();
+        let fix = crate::listen::FIX;
+        if params.len() != 1 {
+            let msg = format!("`server listen {shown}` is handed each connection: one name for it, `{shown}(c)`");
+            self.err(p, "H390", &msg, Some(fix));
+        }
+        let fs: Vec<(String, Expr)> = match every {
+            Some(Expr::Object(fs)) => fs.clone(),
+            _ => Vec::new(),
+        };
+        let has = |k: &str| fs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        match has("port") {
+            None => {
+                let msg =
+                    format!("`server listen {shown}` does not say its port: `port=2525`, or `port=env(\"SMTP_PORT\")`");
+                self.err(p, "H390", &msg, Some(fix));
+            }
+            Some(e) => {
+                let t = self.infer(&e, None);
+                if !matches!(strip(&t), Y::Num | Y::Str | Y::Unknown) {
+                    let msg =
+                        format!("the port of `server listen {shown}` is a number, or a setting's text that is one");
+                    self.err(p, "H390", &msg, Some(fix));
+                }
+                if let Some(n) = number(&e) {
+                    if !(1.0..=65535.0).contains(&n) || n.fract() != 0.0 {
+                        let msg = format!("{n} is not a port: a port is a whole number from 1 to 65535");
+                        self.err(p, "H291", &msg, Some(fix));
+                    } else if let Some((_, other)) = ports.iter().find(|(q, _)| *q == n) {
+                        let msg = format!("`server listen {shown}` and `server listen {other}` both say port {n}: one port is one listener's");
+                        self.err(p, "H393", &msg, Some("give each its own port"));
+                    } else {
+                        ports.push((n, shown.clone()));
+                    }
+                }
+            }
+        }
+        for (k, want) in [
+            ("host", Y::Str),
+            ("cert", Y::Str),
+            ("key", Y::Str),
+            ("timeout", Y::Num),
+            ("max", Y::Num),
+            ("maxIp", Y::Num),
+            ("refuse", Y::Str),
+        ] {
+            if let Some(e) = has(k) {
+                self.fit(&e, &want, &format!("`{k}=` of `server listen {shown}`"));
+            }
+        }
+        if has("cert").is_some() != has("key").is_some() {
+            let msg = format!("`server listen {shown}` says one of `cert=` and `key=`: TLS needs both files");
+            self.err(p, "H392", &msg, Some("cert=\"tls/cert.pem\" key=\"tls/key.pem\": the certificate (with its chain) and its private key, PEM files"));
+        } else if has("tls").is_some() && has("cert").is_none() {
+            let msg = format!("`server listen {shown}` is TLS from the first byte (`tls`) and says no certificate");
+            self.err(p, "H392", &msg, Some("add cert=\"tls/cert.pem\" key=\"tls/key.pem\""));
+        }
+        if has("tls").is_some() && has("refuse").is_some() {
+            let msg = format!("`server listen {shown}` is TLS from the first byte: one it turns away cannot be told anything before a handshake, so `refuse=` would reach it as noise");
+            self.err(p, "H392", &msg, Some("leave `refuse=` out: a connection turned away is closed"));
+        }
+        if let Some(l) = guard.and_then(|g| g.limit.as_ref()) {
+            if let Err(d) = crate::listen::limit(&shown, l) {
+                self.errs.push(d);
+            }
+        }
+        params.iter().map(|_| socket()).collect()
+    }
+
     /// `verify: false` written out turns every check of the certificate off: said, so it is a choice.
     fn no_check_written(&mut self, o: &Expr, p: Pos) {
         let Expr::Object(fs) = o else { return };
@@ -343,6 +440,11 @@ impl Checker {
                 c.fit(a, &opt(Y::Num), &format!("how long `{what}` waits, in ms"));
             }
         };
+        let cap = |c: &mut Self, a: Option<&Expr>, what: &str| {
+            if let Some(a) = a {
+                c.fit(a, &opt(Y::Num), &format!("the most bytes `{what}` takes"));
+            }
+        };
         let most = |c: &mut Self, n: usize, form: &str| {
             if args.len() > n {
                 c.err(p, "H064", &format!("`{m}` takes {form}"), None);
@@ -373,17 +475,20 @@ impl Checker {
                     }
                 }
                 ms(self, args.get(1), "readUntil");
-                most(self, 2, "what ends the part, and how long to wait");
+                cap(self, args.get(2), "readUntil");
+                most(self, 3, "what ends the part, how long to wait, and the most bytes it may be");
                 (Y::Fail(Box::new(Y::Bytes)), true)
             }
             ("socket", "readSome") => {
                 ms(self, args.first(), "readSome");
-                most(self, 1, "how long to wait, if anything");
+                cap(self, args.get(1), "readSome");
+                most(self, 2, "how long to wait, and the most bytes it gives");
                 (Y::Fail(Box::new(opt(Y::Bytes))), true)
             }
             ("socket", "line") => {
                 ms(self, args.first(), "line");
-                most(self, 1, "how long to wait, if anything");
+                cap(self, args.get(1), "line");
+                most(self, 2, "how long to wait, and the most bytes a line may be");
                 (Y::Fail(Box::new(opt(Y::Str))), true)
             }
             ("socket", "write") => {
