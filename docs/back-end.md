@@ -163,20 +163,21 @@ Its parameters, its own variables, other fns, and what the back end has:
 | `time` | A moment in a zone and a language; the zone is said here ([language.md](language.md#time)). |
 | `auth.me()` | Who made this call ([below](#signing-in)). |
 | `auth.find` `auth.setPassword` `auth.signInAs` `auth.signOutAll` | Accounts, from the program's own code ([below](#passwords-from-the-programs-own-code)). |
-| `auth.create` `auth.setEmail` `auth.verified` `auth.setVerified` | An account with no password; its address; whether that address was shown to be theirs ([below](#accounts-made-by-the-programs-own-code)). |
+| `auth.create` `auth.setEmail` `auth.verified` `auth.setVerified` | An account with no password, and perhaps no address; its address; whether that address was shown to be theirs ([below](#accounts-made-by-the-programs-own-code)). |
+| `auth.limit(key)` | A try at a sign-in of the program's own, counted as `auth.signIn` counts its own ([below](#a-sign-in-of-the-programs-own)). |
 | `auth.as` `auth.actor` `auth.asEnd` | Acting as someone, and who is really there ([below](#acting-as-someone)). |
 | `changed(…)` `emit(…)` `emitTo(…)` | Telling pages ([below](#live-values)). |
 | `notify.send(…)` `notify.devices(…)` | A notification to a person, to all their devices or to some; the devices they have ([below](#notifications)). |
 | `bytes(…)`, `b.base64()`, …, `now()`, `uid()`, `log()`, `fail()` | As in the page. (`now()` and `Date.now()` are the back end's one clock, which a [test](testing.md#tests-in-the-program) can set.) |
 
 Anything that is only the page's is refused in a `server fn` (`H091`):
-`db`, `paint`, `vid`, `crypto.argon2id`, `fs.pick`, `fs.save`.
+`db`, `paint`, `vid`, `fs.pick`, `fs.save`.
 And what is only the back end's is refused in the page (`H092`): `env`,
 `proc`, `tcp`, `ws`, `fs.folder`, the `fs` calls a page has not (`append`, `entries`,
 `exists`, `info`, `move`, `mkdir`), `net.lookup`, `net.public` and
 `net.send`'s `public` and `allow`, `detach`, `secret`, and `auth.find`,
 `auth.setPassword`, `auth.signInAs`, `auth.signOutAll`, `auth.create`,
-`auth.setEmail`, `auth.verified`, `auth.setVerified`, `auth.as`,
+`auth.setEmail`, `auth.limit`, `auth.verified`, `auth.setVerified`, `auth.as`,
 `auth.actor`.
 
 **The data folder** is what `MOTE_DATA` names. Default: `./data` where the
@@ -348,7 +349,9 @@ call. Four more are the back end's alone:
 `auth.find`, `auth.setPassword`, `auth.signInAs`, `auth.signOutAll`
 ([below](#passwords-from-the-programs-own-code)), and four more for accounts
 that do not begin with a password
-([below](#accounts-made-by-the-programs-own-code)).
+([below](#accounts-made-by-the-programs-own-code)). An account need be
+neither an email nor a password: one that is found and let in by the
+program's own check is [further down](#a-sign-in-of-the-programs-own).
 
 **Continue with Google** is an extension over those calls: a package line,
 a `use`, two settings and `GoogleButton`, into the same accounts and
@@ -394,14 +397,17 @@ What the back end does (`runtime/server/auth.mote`):
   or in the folder `MOTE_ACCOUNTS` names
   ([accounts several apps share](#accounts-several-apps-share)).
 - A password is at least 8 characters, and is kept as an argon2id hash.
-- An email is trimmed and lower-cased; it must be unique.
+- An email is trimmed and lower-cased; it must be unique. An account the
+  program made may have none (`auth.create()`): any number do.
 - A session is a random id in a cookie (`mote_sid`) that scripts cannot read
   (`HttpOnly`, `SameSite=Lax`), good for thirty days. It is `Secure` when
   the call came over https: the request itself, or an `X-Forwarded-Proto:
   https` from the proxy in front. Over plain http (localhost) it is not.
 - Every call looks the session up, so a session that was ended (signed out,
   here or elsewhere; a password reset) is nobody at the very next call.
-- A wrong password and an unknown email are told the same way.
+- A wrong password and an unknown email are told the same way, and take
+  the same time: for an address with no account the password is still
+  checked, against a hash that is nobody's.
 - Tries are [limited](#limits) with nothing written: 10 a minute for one
   email, 30 from one address, for signing in, signing up and changing a
   password.
@@ -422,7 +428,7 @@ Only Mote writes a password's hash. A reset link, an invitation, an admin's
 | `auth.setPassword(userId, password)` | Nothing. Fails as `signUp` does for a password too short, and with "there is no such account". Their sessions end, everywhere (but the one making this call, if it is theirs). `auth.setPassword(id, password, {keepSessions: true})` leaves them. |
 | `auth.signInAs(userId)` | `{id, email}`: whoever made this call is signed in as that person, as `signIn` would have done. Fails with "there is no such account". |
 | `auth.signOutAll(userId)` | Nothing. Every session of theirs ends. |
-| `auth.list({search, after, limit})` | The accounts there are, by email: `{rows: [{id, email, made, sessions}], total, next}`. `search`: those whose email holds it. `limit`: how many (50; 200 at most). `after`: the `next` the page before gave (an email), or nothing. `total`: how many `search` finds in all. `sessions`: how many of theirs still hold. |
+| `auth.list({search, after, limit})` | The accounts there are, by email (those with [no address](#a-sign-in-of-the-programs-own) first, by id, their `email` `""`): `{rows: [{id, email, made, sessions}], total, next}`. `search`: those whose email holds it. `limit`: how many (50; 200 at most). `after`: the `next` the page before gave, or nothing. `total`: how many `search` finds in all. `sessions`: how many of theirs still hold. |
 | `auth.sessions(userId)` | `{who, sessions, actedAs, actingAs}`: the account (`{id, email}`, or `none`); their sessions that still hold, newest first, each `{made, until, here}` (`here`: this call came on it); and who is [acting](#acting-as-someone) as them, and as whom they are, in any app: each `{who: {id, email}, look, until, app}`. Never a session's id: it is the cookie. |
 
 All can fail. All but the first are **the back end's alone**: in the page they
@@ -542,11 +548,12 @@ there), which Mote itself never does: signing up proves nothing.
 | Call | Gives |
 |---|---|
 | `auth.create(email)` | A new account with **no password**, `{id, email}`. Nobody is signed in by it. Fails as `signUp` does: "that is not an email address", "there is already an account for that email". `auth.signIn` fails for it as for any wrong password, and takes as long, until a password is set (`auth.setPassword`). |
-| `auth.setEmail(userId, email)` | Nothing. The account's address is now that one. Fails with "there is already an account for that email", "there is no such account". The new address is not verified (below) until the program says so. |
+| `auth.create()` | The same with **no address** either: `{id, email: ""}`. For accounts that are found some other way, or get their address later ([below](#a-sign-in-of-the-programs-own)). |
+| `auth.setEmail(userId, email)` | Nothing. The account's address is now that one. Fails with "there is already an account for that email", "there is no such account". The new address is not verified (below) until the program says so. `auth.setEmail(userId, none)`: it has no address, and the one it had is free for another account. |
 | `auth.verified(userId)` | Whether the account's address has been shown to be its holder's: a `bool`. False until `auth.setVerified`. |
 | `auth.setVerified(userId)` | Nothing. Says so. `auth.setVerified(userId, false)` takes it back. |
 
-All four can fail, and all four are the back end's alone (`H092` in a
+All of them can fail, and all are the back end's alone (`H092` in a
 page; the back end answers no call by those names). Like the calls above
 they **ask nothing of who is calling**: the fn that calls them is the
 check.
@@ -615,6 +622,117 @@ column gap=8 padding=16 max-width=320
   `auth.signInAs` a `signin` (one that follows `auth.create` of the same
   person in the same call is not told twice).
 
+### A sign-in of the program's own
+
+An account need be neither an email nor a password. A program whose people
+prove who they are some other way (a signature by a key only they hold, a
+passkey, a card reader's word) makes its accounts with `auth.create()`,
+finds one at sign-in by a row of its own, checks what it was shown, and
+calls `auth.signInAs`. No password reaches the back end, and none is kept.
+
+```mote
+// docs: whole
+// How an account is found and checked at sign-in: by an id its holder's own
+// secrets give, with the public half of a key those secrets give too. No
+// rules, so no page reads it.
+model Login
+  loginId: string key
+  user: string
+  key: string
+
+// A challenge handed out: for which sign-in id, until when, whether spent.
+model Challenge
+  hash: string key
+  loginId: string
+  until: time
+  used: bool = false
+
+model Note
+  text: string
+  owner: id = me
+  read, add if owner == me
+
+// A public key that is nobody's, for a try at an id nobody has.
+fn decoy(): string = "T1PNoYwrqgwDVLtfmj7L5IEf1fFYDSNLUuRJ4vWNJnk"
+
+server fn signUp(loginId: string, key: string): string requires anyone limit 5 per hour by ip
+  if Login.get(loginId)? != none
+    fail("that sign-in id is taken")?
+  let made = auth.create()?
+  Login.add({loginId, user: made.id, key})?
+  auth.signInAs(made.id)?
+  return made.id
+
+// The same answer whether or not anyone has the id.
+server fn begin(loginId: string): string requires anyone limit 30 per minute by ip
+  let challenge = crypto.random(32)
+  Challenge.add({hash: crypto.hash(challenge)?, loginId, until: now() + 120000})?
+  return challenge
+
+server fn finish(loginId: string, challenge: string, signature: string): string requires anyone
+  auth.limit(loginId)?
+  let fresh = Challenge.setAll({hash: crypto.hash(challenge)?, loginId, used: false, until: after(now())}, {used: true})? == 1
+  let login = Login.get(loginId)?
+  let holds = crypto.verify({kty: "OKP", crv: "Ed25519", x: login?.key ?? decoy()}, `login ${challenge}`, signature, {alg: "EdDSA"}) else false
+  if !fresh || login == none || !holds
+    log.warn("sign-in failed", {loginId: loginId.slice(0, 4)})
+    fail("that sign-in did not hold")?
+  return (auth.signInAs(login?.user ?? "")?).id
+
+text "Sign in"
+```
+
+**An account with no address** is an account like any other: it has an id,
+sessions, [second factors](second-factor.md), API keys, and `= me` fields
+and `me` rules read it as they read anyone.
+
+- **Its `email` is `""`** wherever a program reads one: `auth.me()`,
+  `auth.signInAs`, `auth.sessions(id).who`, `auth.list`. In a
+  [rule](#a-rule-that-reads-a-setting) `me.email` is `none` for it, as for
+  nobody, so `me.email == setting("ADMIN")` is not true of it while the
+  setting is unset.
+- **Any number of accounts have none.** `auth.find("")` finds nobody, and
+  `auth.signIn` never signs one in, whatever is typed.
+- **It gets one with `auth.setEmail(id, address)`**, and loses it with
+  `auth.setEmail(id, none)`. The account has one address at a time; where a
+  person has several that come and go, they are rows of the program's own
+  (a model keyed by the address), and `auth.setEmail` says which one the
+  account is known by. `auth.find` looks at that one only.
+- `auth.signOutAll`, `auth.sessions`, `auth.as`, `requires signedIn`, and
+  [accounts several apps share](#accounts-several-apps-share) are the same
+  for it. `auth.list` shows such accounts first, by id, and the
+  [admin panel](admin.md) shows the id where an address would be.
+  `auth.setPassword` gives one a password, which nothing can then be signed
+  in with until it has an address too.
+
+**What `auth.signIn` does for itself, and how a fn of yours gets each.**
+
+| `auth.signIn` | In a `server fn` of the program's |
+|---|---|
+| Counts each try, right or wrong, before anything is looked up: 10 a minute for one email, 30 from one caller's address ([limits](#limits)); more is `429`, kind `limited`, and a line of the log at `warn`. | **`auth.limit(key)?`** as the fn's first line: the same two buckets (`key` is what the try is for, trimmed and lower-cased as an email is: a try through `auth.signIn("ada@x.example", …)` and one through `auth.limit("ada@x.example")` are counted together), the same `MOTE_AUTH_LIMIT`, the same failure and line. A [`limit … per … by …`](#limits) on the fn's own line is a bucket of the fn's alone, with numbers of its own: `begin` above has one, by address. |
+| Has no lockout: an account is never closed for wrong tries, only slowed. Someone guessing can hold its owner out for as long as they keep guessing, and no longer. | The same with `auth.limit`. A lockout is a row of the program's (`fails`, `until`) read before the check. |
+| One answer for an unknown email and a wrong password: "that email and password do not match". | One `fail` for every way the check does not hold, as `finish` has: an id nobody has, a wrong signature, a challenge that was spent. And a first step (`begin`) that answers the same for an id nobody has. |
+| Takes as long for an unknown email as for a wrong password: a hash is checked either way. | Do the costly check either way: `finish` verifies against a key that is nobody's. Compare secrets with [`crypto.equal`](data.md#crypto), never `==`. |
+| Says a failed try in the log, the email in part (`a…@example.com`). | `log.warn(…)`, with no more of what was sent than tells the tries apart. |
+| A second factor is owed where the account has one ([second-factor.md](second-factor.md)). | `auth.signInAs(id)` owes it too, and fails with the kind `"second"`. Where the program's check was itself two factors, `auth.signInAs(id, {second: true})`. |
+| The session: a new random id, the cookie `HttpOnly` and `SameSite=Lax`, `Secure` over https; calls that ride on it come from the app's own pages ([origins](#the-open-line-origins-and-frames)). | `auth.signInAs` makes the same session. |
+
+- **A challenge is good once and not for long**, and is spent whether or
+  not the signature held: one `setAll` tests and spends it, so two calls at
+  once cannot both pass. It is kept as its hash, and bound to the sign-in
+  id it was asked for.
+- **What is signed says what it is for** (`login ` and the challenge, here):
+  a key that signs other things too is never made to sign a sign-in by
+  being handed something else.
+- `auth.limit` is the back end's alone (`H092` in a page). It counts in the
+  memory of one process, as every [limit](#limits) does.
+- With [usage](usage.md) on, `auth.create()` is a `signup` and
+  `auth.signInAs` a `signin`, as above.
+
+Recorded in `tests/expect/real_accounts_shared.txt`: the program's own `mote
+test`, then two apps on sibling subdomains in one browser
+(`tests/accounts_shared/`).
+
 ### Accounts several apps share
 
 Each app keeps its accounts in its own data folder, so three apps are three
@@ -653,7 +771,7 @@ MOTE_ACCOUNTS=/srv/accounts MOTE_DATA=/srv/shop/data bun shop/server/main.js --p
 | The apps are at | Do |
 |---|---|
 | one host, different ports or paths (`localhost:4870` and `:4871`; one domain behind a proxy) | Nothing: a cookie is not scoped by port, so `mote_sid` already goes to all of them. |
-| sibling subdomains (`desk.example.com`, `shop.example.com`) | Give every one of them `MOTE_COOKIE_DOMAIN=.example.com`. |
+| sibling subdomains (`desk.example.com`, `shop.example.com`) | Give every one of them `MOTE_COOKIE_DOMAIN=.example.com`. (Two apps so placed, in one browser: `tests/expect/real_accounts_shared.txt`.) |
 | unrelated domains | Not with a cookie: a browser will not send one site's to another. |
 
 `MOTE_COOKIE_DOMAIN` is the cookie's `Domain`, on setting it and on taking
@@ -1428,20 +1546,22 @@ for p in posts key=p.id
 curl -X POST localhost:4870/hooks/3f9c… -d '{"text": "deployed"}'
 ```
 
-`server route METHOD "/path"(req)` + a block. The method is `GET`, `POST`,
-`PUT`, `PATCH`, `DELETE` or `OPTIONS`. Each part of the path is a word or
-`:name`; a `:name` matches any one part that is not empty.
+`server route METHOD "/path"(req)` + a block. The method is `GET`, `HEAD`,
+`POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`. Each part of the path is a
+word or `:name`; a `:name` matches any one part that is not empty. A `GET`
+route answers `HEAD` too ([below](#head)), and a route may say which other
+origins' pages may ask it ([`cors=`](#other-origins-cors)).
 
 **What it is given**, `req`:
 
 | | |
 |---|---|
-| `req.method` `req.path` | As it arrived; the path decoded. |
+| `req.method` `req.path` | As it arrived; the path decoded. (`"HEAD"` in a `GET` route asked with `HEAD`.) |
 | `req.url` | The whole address as the caller wrote it: the origin a proxy in front says (`Forwarded`, `X-Forwarded-Proto`, `X-Forwarded-Host`), the path and the query. What Twilio and Square sign. |
 | `req.params.token` | The `:name` parts of the path, decoded: text. A name the path has not is refused when compiled (`H063`). |
 | `req.query("page")` | One value of the query (`?page=2`), or none. |
 | `req.header("x-signature")` | One header, or none. The name's case does not count. |
-| `req.text()` `req.json()` `req.bytes()` | The body as it was sent: text, JSON (not checked: it is `json`), or bytes. Each waits and can fail: `?` or `else`. |
+| `req.text()` `req.json()` `req.bytes()` | The body as it was sent: text, JSON (not checked: it is `json`), or bytes, exactly those that arrived (nothing is decoded, trimmed or parsed). Each waits and can fail: `?` or `else`. |
 | `req.form({file, files})` | A form's body (`multipart/form-data`, or `application/x-www-form-urlencoded`) as `{fields, files}`: `fields` each text field (`json`; a name sent twice is a list), `files` each file in the order sent, `{field, name, type, data}` with `data` as bytes. `file` is the most bytes one file may be (the body's cap unsaid), `files` how many there may be (100 unsaid): past either it fails as `"toobig"` (a 413); a body that is no form, or whose parts cannot be read, as `"invalid"` (a 400). |
 | `req.lastEventId` | The `Last-Event-ID` header (`""` when none): the id of the last event a client that comes back had ([below](#events-out-of-a-route)). |
 | `req.event(name?, data, id?)` | The answer as server-sent events from this one on ([below](#events-out-of-a-route)): a `bool`, whether the one asking is still there. |
@@ -1508,7 +1628,10 @@ and off requests from inside their pages). So:
 
 1. its own: `/live`, `/rpc/…`, `/file/…`; nothing under `/server` is served;
 2. the routes, in the order written: the first whose method and path match.
-   A path that matches a route under another method is a 405;
+   A `HEAD` no route takes is the `GET` route's of that path; an `OPTIONS`
+   no route takes, at a path whose routes say `cors=`, is the preflight's
+   answer. A path that matches a route under another method is a 405, with
+   `allow` and `cache-control: no-store`;
 3. a file that ships with the page (`public/…`, the manifest, the icons);
 4. the page, for any other address without an extension.
 
@@ -1527,6 +1650,151 @@ leave the data folder or a `folder` (`fs` refuses a path with `..` in it, or
 one that starts with `/`); used in SQL it is a parameter. Check it anyway.
 
 Source: `compiler/src/routes.rs`, `runtime/server/serve.mote` (part `RTE`).
+
+### HEAD
+
+**A `GET` route answers `HEAD`**: the route runs as it is, and its status
+and headers are sent with no body. A client that asks whether something is
+there, or how large it is, needs no route of its own.
+
+```mote
+// docs: whole
+model Block
+  path: string key
+  data: bytes
+
+server route GET "/blocks/:path"(req) requires anyone
+  let block = Block.get(req.params.path)?
+  if block == none
+    return {status: 404, text: "not found"}
+  return {bytes: block.data}
+
+text "Blocks"
+```
+
+```sh
+curl -I localhost:4870/blocks/abc     # HEAD: 200, content-length: 4096, no body; or 404
+```
+
+- The headers are the `GET`'s: its `content-type`, its `content-length`
+  (the body's, which is not sent), what the route set, and
+  `cache-control: no-store` unless the route said another. A refusal (401,
+  403, 422, 429) and a fault (500) are the same statuses, without their
+  words.
+- `req.method` is `"HEAD"` in the route, for one that would rather not make
+  a body nobody reads: `if req.method == "HEAD" return {status: 200}`.
+- An answer that goes as it is made
+  ([below](#answers-that-go-as-they-are-made)) sends its head and stops:
+  `req.event` and `req.write` give `false` from the first (the one asking
+  wants nothing more), a `net.stream` passed on is let go of, a file is not
+  sent. An answer made of events, of pieces or of a stream passed on says no
+  `content-length`, as its `GET` says none.
+- **`server route HEAD "/path"(req)`** is asked first, where one is written:
+  for a `HEAD` that must not do what the `GET` does. What it returns as a
+  body is not sent. `HEAD "/"` and a `HEAD` at a file's or a page's address
+  are refused as a `GET` there is (`H120`).
+- A path with routes but no `GET` answers `HEAD` with 405.
+
+**What is not a route answers `HEAD` as it answers `GET`, with no body**:
+the page (`/` and every address of the app: 200, its `etag`, `no-cache`),
+and a file that ships with it (its type, its length, `no-cache`, or
+`immutable` under a hashed name). `mote serve` and `mote dev` answer a
+`HEAD` for a page or a file the same way.
+
+**Who may keep an answer.** `cache-control` is what says, and a `HEAD`'s is
+its `GET`'s:
+
+| | |
+|---|---|
+| A route | `no-store` unless the route sets another: neither a browser, nor a proxy or a CDN in front, may keep the answer, a `HEAD`'s or a `GET`'s, a 200 or a 404. A client that probes with `HEAD` and a random query (`?n=…`) is answered afresh each time; the query is not needed for that, and does no harm. |
+| The service worker | Never keeps or answers a `HEAD`, or any request that is not a `GET`: they go to the network. Of `GET`s it answers only what the build listed (the page and its files), so a route's answer is never its. |
+| Bun | Keeps nothing: every request reaches the route. |
+| A proxy or a CDN in front | Is to obey `cache-control`. One set to keep everything whatever the headers say would keep a 404 for something that has since been made: do not set it so for a route's paths. |
+
+Run: `tests/all.sh real_routes_head`.
+
+### Other origins: cors=
+
+A page of another origin (`https://app.example` calling
+`https://api.example`) is stopped by its browser unless the answer says it
+may ask. `cors=` on a route says so:
+
+```mote
+// docs: whole
+model Block
+  path: string key
+  data: bytes
+
+server route GET "/v1/:path"(req) requires anyone cors="*"
+  let block = Block.get(req.params.path)?
+  return block == none ? {status: 404} : {bytes: block.data}
+
+server route PUT "/v1/:path"(req) requires anyone limit 60 per minute by ip cors={origins: setting.list("APP_ORIGINS"), headers: ["content-type", "x-proof"], maxAge: 86400}
+  Block.add({path: req.params.path, data: req.bytes()?})?
+  return {status: 201}
+
+text "A store"
+```
+
+`cors=` comes last on the route's line, after `requires` and `limit`.
+
+| | |
+|---|---|
+| `cors="*"` | A page of any origin may ask. |
+| `cors="https://app.example"` | A page of that origin: scheme, host and port, with no path. |
+| `cors=["https://a.example", "https://b.example"]` | Any of them. |
+| `cors=setting.list("APP_ORIGINS")` | The origins a setting lists, with commas between ([as a rule reads one](#a-rule-that-reads-a-setting)): read once, as the back end starts, and written into `.env.example`. |
+| `cors={origins: …, headers: […], expose: […], maxAge: 600, credentials: true}` | `origins` as above, and any of: `headers`, the request headers such a page may send (unsaid: whatever its preflight asks for); `expose`, the answer's headers its script may read beyond the few a browser always shows; `maxAge`, how many seconds a browser may keep the preflight's answer (600 unsaid, 86400 at most); `credentials`, below. |
+
+**What it does.**
+
+- **Every answer of the route** to a request whose `Origin` may ask carries
+  `access-control-allow-origin` (that origin, or `*`), `vary: Origin` where
+  the answer depends on it, and `access-control-expose-headers` if `expose`
+  is said. A refusal (401, 403, 422, 429), a fault and a `HEAD`'s answer
+  carry them too, so the page's script can read why.
+- **A request from an origin that may not ask is answered all the same**,
+  without the header: the browser then keeps the answer from that page's
+  script. CORS is a rule browsers keep, and no gate: a program that is not
+  a browser never asks. What stands at the route's door is its `requires`,
+  its `limit`, and what the route itself checks.
+- **The preflight is written for it.** Before a request that is not a plain
+  `GET`, `HEAD` or form `POST`, a browser asks `OPTIONS` at the path. Where
+  no `server route OPTIONS` of the program's own takes it, a path with a
+  route that says `cors=` answers 204: for an origin that may ask the
+  method it names, `access-control-allow-origin`,
+  `access-control-allow-methods` (the methods of the path's routes that say
+  `cors=`, and `HEAD` beside `GET`), `access-control-allow-headers` (the
+  `headers` said, or those the preflight asks for) and
+  `access-control-max-age`; for any other origin, none of them. A preflight
+  for a method whose route says no `cors=` is the 405 it always was. A
+  preflight never reaches the route, and is not counted by its `limit`.
+- **The session's cookie is not heard from another origin.** At a route
+  that says `cors=`, a request with another origin's `Origin` is nobody's,
+  whatever cookie it carries: `auth.me()` is none and `requires signedIn`
+  is a 401. `credentials: true` is the one way a page of another origin
+  asks as the person signed in here: only for the origins named (`*` with
+  it is refused, `H356`), with `access-control-allow-credentials: true`,
+  and only if the browser sends the cookie at all (browsers do to a host of
+  the same site, `app.example.com` to `id.example.com`; not across sites,
+  where `SameSite=Lax` keeps it back). A bearer token, where the route's
+  `requires` takes one, is said on purpose and is heard.
+- Origins are compared whole and exactly, without regard to case: the
+  scheme, the host and the port. `null` (what a page from a file or a
+  sandboxed frame says) is never one.
+- What is wrong with a `cors=` is said when compiled (`H356`): an origin
+  with a path or no scheme, a part it has not, `*` with `credentials`, one
+  on an `OPTIONS` route.
+- **A call of a `server fn` is not a route**: `/rpc/…` and the open line
+  are taken from the app's own pages only, whatever any route says
+  (`MOTE_ORIGINS` lists other origins of the same app:
+  [the open line, origins and frames](#the-open-line-origins-and-frames)).
+
+Source: `compiler/src/routes.rs` (`cors_plan`), `runtime/server/serve.mote`
+(part `RTE`: `routeCors`). Run: `tests/all.sh real_routes_head`; and
+`tests/all.sh real_store`, a store of blocks that other origins read and
+write (`tests/store/app.mote`: a block made once, two `PUT`s at once of
+which one is told 409, deleted by a token, proof of work).
 
 ### Answers that go as they are made
 
@@ -3781,7 +4049,8 @@ text "Notes"
 ```
 
 - **`me.email`**: the address of whoever is signed in (of whom an admin
-  [acts as](#acting-as-someone), while they do), or none. Accounts keep
+  [acts as](#acting-as-someone), while they do), or none: for nobody, and
+  for an account that [has no address](#a-sign-in-of-the-programs-own). Accounts keep
   addresses in lower case (`auth.signUp("Ada@Shop.example", …)` is
   `ada@shop.example`), so `me.email` always is: an address written out
   against it with a capital in it would never match, and is refused
@@ -3864,6 +4133,9 @@ column gap=8 padding=16
   in part (`a…@example.com`), and so is a try that was refused. The limit
   is on tries, right or wrong: someone guessing at an account can hold its
   owner out for as long as they keep guessing, which is the lesser harm.
+  **`auth.limit(key)?`** in a `server fn` counts a try at a
+  [sign-in of the program's own](#a-sign-in-of-the-programs-own) in the
+  same buckets.
 
 **The caller's address** is the socket's own, unless a setting says a proxy
 stands in front:
@@ -4514,7 +4786,7 @@ How the page's files are sent:
 | A text file, or a battery's `.wasm`, with a `.gz` beside it | the `.gz`, with `content-encoding: gzip` and the file's own `content-type`, to a request whose `accept-encoding` takes gzip; `vary: accept-encoding` either way. A `.gz` older than its file is not used. |
 | `Range: bytes=…` | `206` with that part of the file itself (never of the `.gz`), `416` for a part that is not there. |
 | Every answer the back end gives | `x-content-type-options: nosniff`. |
-| The page | `content-security-policy: frame-ancestors 'self'` ([`MOTE_FRAME`](#the-open-line-origins-and-frames) says otherwise). |
+| The page | `content-security-policy: frame-ancestors 'self'` ([`MOTE_FRAME`](#the-open-line-origins-and-frames) says otherwise). With [`policy=strict`](delivery.md#the-strict-policy): the whole policy made from the build, `strict-transport-security` (over https), `referrer-policy: no-referrer`, `cross-origin-opener-policy: same-origin` and `permissions-policy`. |
 
 There is no Brotli: gzip is what the compiler can write with nothing added.
 

@@ -228,6 +228,33 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
+thread_local! {
+    /// The headers a built folder's `_headers` file asks for at every address (a build with
+    /// `policy=strict` and no back end writes one): what `mote serve` adds to each answer, as a
+    /// host that reads the file does. Empty under `mote dev`.
+    static EXTRA: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn extra() -> String {
+    EXTRA.with(|e| e.borrow().clone())
+}
+
+/// The lines under `/*` of a `_headers` file, as header lines.
+fn headers_of(root: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(root.join(crate::policy::HEADERS_FILE)) else { return String::new() };
+    let mut out = String::new();
+    let mut every = false;
+    for line in text.lines() {
+        if !line.starts_with([' ', '\t']) {
+            every = line.trim() == "/*";
+        } else if every && line.contains(':') && !line.contains(['\r', '\n']) {
+            out.push_str(line.trim());
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
 /// A file of a build, as `mote serve` sends it: one whose name has its contents' hash in it
 /// (`assets/logo.1a2b3c4d.png`, a battery's `assets/zip.1a2b3c4d.wasm`) to be kept for good,
 /// as the back end and a static host send it, and anything else never kept; text
@@ -250,20 +277,34 @@ fn respond_file(mut s: TcpStream, root: &Path, name: &str, body: &[u8], gzip: bo
             .unwrap_or_else(|| crate::flate::gzip(body, 6))
     });
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nVary: Accept-Encoding\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nVary: Accept-Encoding\r\n{}{}Connection: close\r\n\r\n",
         content_type(name),
         packed.as_ref().map_or(body.len(), |p| p.len()),
         if hashed { "public, max-age=31536000, immutable" } else { "no-store" },
-        if packed.is_some() { "Content-Encoding: gzip\r\n" } else { "" }
+        if packed.is_some() { "Content-Encoding: gzip\r\n" } else { "" },
+        extra()
     );
-    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(packed.as_deref().unwrap_or(body)));
+    let body = if head_asked() { &[][..] } else { packed.as_deref().unwrap_or(body) };
+    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
+}
+
+thread_local! {
+    /// Whether the request this thread is answering is a `HEAD`: its answer is the `GET`'s
+    /// status and headers (the length too), and no body.
+    static HEAD_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn head_asked() -> bool {
+    HEAD_ASKED.with(|h| h.get())
 }
 
 fn respond(mut s: TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+        body.len(),
+        extra()
     );
+    let body = if head_asked() { &[][..] } else { body };
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
 }
 
@@ -313,14 +354,19 @@ pub fn serve_dir(root: &Path, port: u16) -> ExitCode {
                 }
             }
             drop(reader);
+            HEAD_ASKED.with(|h| h.set(line.starts_with("HEAD ")));
+            // (What the build's `_headers` asks of a host, this one does.)
+            EXTRA.with(|e| *e.borrow_mut() = headers_of(&root));
             let path = line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
             let mut name = path.trim_start_matches('/').to_string();
             if name.is_empty() || name.ends_with('/') {
                 name.push_str("index.html");
             }
-            // (What a build writes for whoever runs the back end is not the page's: `Dockerfile`, `.env.example`.)
-            let kept =
-                name == "Dockerfile" || name.split('/').any(|part| part.starts_with('.') && part != ".well-known");
+            // (What a build writes for whoever runs the back end is not the page's: `Dockerfile`, `.env.example`;
+            // nor is what it writes for the host: `_headers`.)
+            let kept = name == "Dockerfile"
+                || name == crate::policy::HEADERS_FILE
+                || name.split('/').any(|part| part.starts_with('.') && part != ".well-known");
             match std::fs::read(root.join(&name)) {
                 Ok(bytes) if !name.contains("..") && !kept => respond_file(s, &root, &name, &bytes, gzip),
                 _ if kept => respond(s, "404 Not Found", "text/plain", b"not found"),
@@ -354,6 +400,7 @@ fn handle(s: TcpStream, shared: &Shared, root: &Path) {
     if reader.read_line(&mut line).is_err() {
         return;
     }
+    HEAD_ASKED.with(|h| h.set(line.starts_with("HEAD ")));
     let path = line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
     // What is the back end's to answer: a call, a model's file, its health (`/healthz`,
     // `/readyz`), one of the program's routes.

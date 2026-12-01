@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 /// The argon2id battery, built from `batteries/argon2` by `build.rs`.
 const ARGON2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/argon2.wasm"));
+/// ML-KEM-768 (`batteries/mlkem`) and the proof-of-work search (`batteries/pow`), for `crypto`.
+const MLKEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mlkem.wasm"));
+const POW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pow.wasm"));
 const ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zip.wasm"));
 const XLSX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xlsx.wasm"));
 const IMG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/img.wasm"));
@@ -65,8 +68,10 @@ pub struct Battery {
 pub fn batteries() -> &'static [Battery] {
     static ALL: std::sync::OnceLock<Vec<Battery>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let wasm: [(&'static str, &'static [u8]); 16] = [
+        let wasm: [(&'static str, &'static [u8]); 18] = [
             ("argon2", ARGON2),
+            ("mlkem", MLKEM),
+            ("pow", POW),
             ("zip", ZIP),
             ("xlsx", XLSX),
             ("img", IMG),
@@ -337,6 +342,16 @@ fn sections(server: bool) -> Vec<&'static crate::sys::Part> {
     out
 }
 
+thread_local! {
+    /// What the program being built asked of how it is delivered, as the letters the runtime's
+    /// own `if STRICT` and `if ASK` are settled by (`sys::pick`): "S", "A", both or neither.
+    static ASKED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn asked() -> String {
+    ASKED.with(|a| a.borrow().clone())
+}
+
 /// The parts `used` names, with all they need, as JavaScript; and the names asked for that no part has.
 fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<String>) {
     let secs = sections(server);
@@ -358,7 +373,7 @@ fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<Stri
     let mut js: String = secs
         .iter()
         .filter(|s| want.contains(s.name.as_str()))
-        .map(|s| format!("{}{}\n", crate::srcmap::part(&s.name), s.js))
+        .map(|s| format!("{}{}\n", crate::srcmap::part(&s.name), crate::sys::pick(&s.js, &asked())))
         .collect();
     // `re` runs its own engine where it is called, not in a worker. Part REI makes it from the
     // wasm, deflated, as base64, beside it: on the back end, and in a page that is one file. (A
@@ -378,6 +393,8 @@ fn part_place(name: &str, server: bool) -> Option<(String, u32)> {
 
 /// Where the build's name and the access report are put into a back end that asks for them.
 const BUILD_MARK: &str = "@@mote-build@@";
+/// Where the strict policy's words are put into a back end that sends them (`POLS(…)`, runtime/server/delivery.mote).
+const POLICY_MARK: &str = "/*@@mote-policy@@*/null";
 const ACCESS_MARK: &str = "/*@@mote-access@@*/null";
 
 /// The back end's runtime (`runtime/server/` and `runtime/shared/`). A name that is no part of
@@ -1093,6 +1110,9 @@ fn public_files(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
     }
 }
 
+/// The first script of a page that calls `route.takeFragment()`: see where it is written out.
+pub const TAKE_FRAGMENT: &str = "<script>{const f=self.MOTEF={got:[],told:null},t=()=>{const h=location.hash;if(h.length>1&&location.protocol!=\"file:\"){f.got.push(h.slice(1));history.replaceState(history.state,\"\",location.pathname+location.search);f.told&&f.told()}};t();addEventListener(\"hashchange\",t,true)}</script>";
+
 /// What a build is for.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -1249,6 +1269,39 @@ fn covers(body: &Body) -> bool {
         matches!(it, Item::App { attrs, .. }
             if attrs.iter().any(|a| a.name == "edges" && matches!(&a.val, Expr::Id(v, _) if v == "cover")))
     })
+}
+
+/// What the program says of how it is delivered (`policy.rs`): `policy=strict` with its lists
+/// (`connect=`, `images=`, `media=`, `frames=`), and `update=ask`. (Read before anything is
+/// written, as the runtime's own parts differ by it. What is said wrongly is told where the
+/// app's other settings are read.) `mote dev` serves the page as it always has: the policy and
+/// the asking are a build's.
+fn delivery(body: &Body, mode: Mode) -> crate::policy::Said {
+    let mut said = crate::policy::Said::default();
+    for it in &body.items {
+        let Item::App { attrs, .. } = it else { continue };
+        for a in attrs {
+            match (a.name.as_str(), &a.val) {
+                ("policy", Expr::Id(s, _)) if s == "strict" => said.strict = mode != Mode::Dev && mode != Mode::Test,
+                ("update", Expr::Id(s, _)) if s == "ask" => {
+                    said.ask = mode == Mode::Pwa;
+                    said.ask_said = true;
+                }
+                ("connect" | "images" | "media" | "frames", Expr::Str(s)) => {
+                    let list: Vec<String> =
+                        s.split_whitespace().filter(|w| crate::policy::source_ok(w)).map(str::to_string).collect();
+                    match a.name.as_str() {
+                        "connect" => said.connect = list,
+                        "images" => said.images = list,
+                        "media" => said.media = list,
+                        _ => said.frames = list,
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    said
 }
 
 /// The kit's parts that touch the screen's edges say what they leave free there, in attributes
@@ -1564,6 +1617,11 @@ fn finish(
         finish(body.clone(), shown, title.clone(), errs.clone(), sources.clone(), Mode::Test, dir, drops)?;
         crate::c3::without_tests(&mut body);
     }
+    // How it is delivered: settled first, as the runtime's own parts are written by it.
+    let said = delivery(&body, mode);
+    ASKED.with(|a| {
+        *a.borrow_mut() = format!("{}{}", if said.strict { "S" } else { "" }, if said.ask { "A" } else { "" })
+    });
     // What the program says of itself, for agents (`agents.rs`), before the kit joins it.
     fill_slots(&mut body, &sources, shown, &mut errs);
     let agents_off = body.items.iter().any(|it| matches!(it, Item::App { attrs, .. } if attrs.iter().any(|a| a.name == "agents" && matches!(&a.val, Expr::Id(v, _) if v == "off"))));
@@ -1647,6 +1705,7 @@ fn finish(
     g.el_ids = std::rc::Rc::new(door.ids.clone());
     g.plain = std::rc::Rc::new(door.plain.clone());
     g.kit = kit;
+    g.ask_said = said.ask_said;
     g.schema = std::rc::Rc::new(schema.clone());
     // (`server before T.add`, `server before T.change`: the row kept may not be the row given.)
     for it in &body.items {
@@ -1669,6 +1728,10 @@ fn finish(
     let mut scheme: Option<String> = None;
     // `toasts="top"`: where the notes of `toast(…)` stand.
     let mut toasts: Option<String> = None;
+    // Where the app says `policy=strict`, one of the policy's lists, and `update=ask`.
+    let mut policy_at: Option<Pos> = None;
+    let mut lists_at: Option<(Pos, String)> = None;
+    let mut ask_at: Option<Pos> = None;
     // `edges=cover`: the page goes under a phone's notch and home bar.
     let mut edges = false;
     // `render=ahead`: the back end draws the page it sends (runtime/server/ahead.mote).
@@ -1779,6 +1842,43 @@ fn finish(
                         "`base=` is the path the page lives at on its host, with a `/` at each end",
                         Some("base=\"/shop/\" for a page served at https://example.com/shop/; unsaid, it is the host's root, \"/\""),
                     ),
+                    // How the app is delivered (read above, `delivery`): the strict policy and its lists,
+                    // and a new build that waits for the person's word.
+                    ("policy", Expr::Id(s, _)) if s == "strict" => policy_at = Some(a.pos),
+                    ("policy", _) => g.err(
+                        a.pos,
+                        "H365",
+                        "`policy=strict` is the one word `policy` takes: the page is sent with a Content-Security-Policy made from its own build, and the headers that go with it",
+                        Some("app \"Mail\" policy=strict connect=\"https://api.example.com\"; or leave it out (docs/delivery.md#the-strict-policy)"),
+                    ),
+                    ("connect" | "images" | "media" | "frames", Expr::Str(s)) => {
+                        lists_at = lists_at.or(Some((a.pos, a.name.clone())));
+                        if let Some(bad) = s.split_whitespace().find(|w| !crate::policy::source_ok(w)) {
+                            g.err(
+                                a.pos,
+                                "H366",
+                                &format!("`{}=` lists origins, and `{bad}` is not one", a.name),
+                                Some("origins with spaces between: \"https://api.example.com wss://relay.example.com:8443 https://*.example.com\"; or a scheme alone: \"https:\", \"data:\". The page's own origin is always there; a path, a `*` alone and a word in quotes are not taken"),
+                            );
+                        }
+                    }
+                    ("connect" | "images" | "media" | "frames", _) => g.err(
+                        a.pos,
+                        "H366",
+                        &format!("`{}=` is a list of origins, in one string", a.name),
+                        Some("connect=\"https://api.example.com wss://relay.example.com\""),
+                    ),
+                    ("update", Expr::Id(s, _)) if s == "ask" || s == "auto" => {
+                        if s == "ask" {
+                            ask_at = Some(a.pos);
+                        }
+                    }
+                    ("update", _) => g.err(
+                        a.pos,
+                        "H367",
+                        "`update=` says how a new build takes over: `ask` (it waits until the page says `app.update()`) or `auto` (in the background, as unsaid)",
+                        Some("app \"Mail\" update=ask, with `on app.update(u: {build: string, forced: bool})` to hear of one (docs/delivery.md#updates-that-ask)"),
+                    ),
                     ("edges", Expr::Id(s, _)) if s == "cover" => edges = true,
                     // (One file with no back end has nothing to draw it.)
                     ("render", Expr::Id(s, _)) if s == "ahead" => ahead = mode != Mode::Single,
@@ -1827,11 +1927,41 @@ fn finish(
                         a.pos,
                         "H047",
                         &format!("`app` has no setting `{}`", a.name),
-                        Some("settings: accent=#rrggbb scheme=dark (or light) lang=\"de\" toasts=\"top right\" edges=cover routes=paths base=\"/shop/\" agents=off writes=confirmed timeout=30000 usage=on faults=off description=\"…\" image=\"share.png\" url=\"https://…\""),
+                        Some("settings: accent=#rrggbb scheme=dark (or light) lang=\"de\" toasts=\"top right\" edges=cover routes=paths base=\"/shop/\" agents=off writes=confirmed timeout=30000 usage=on faults=off policy=strict update=ask description=\"…\" image=\"share.png\" url=\"https://…\""),
                     ),
                 }
             }
         }
+    }
+    if let (None, Some((at, name))) = (policy_at, &lists_at) {
+        g.err(
+            *at,
+            "H366",
+            &format!("`{name}=` is a list of the strict policy, and this app does not say `policy=strict`"),
+            Some("app \"Mail\" policy=strict connect=\"https://api.example.com\"; without the policy a page may ask anywhere"),
+        );
+    }
+    if !said.ask_said {
+        for it in &body.items {
+            if let Item::Func { name, pos, .. } = it {
+                if name.starts_with("on$app$update$") {
+                    g.err(
+                        *pos,
+                        "H369",
+                        "`on app.update` hears of a build that waits to be asked for, and this app's builds take over by themselves",
+                        Some("app \"Mail\" update=ask"),
+                    );
+                }
+            }
+        }
+    }
+    if let (Some(at), true) = (ask_at, ahead) {
+        g.err(
+            at,
+            "H368",
+            "`update=ask` keeps the build a person agreed to, and `render=ahead` has the back end draw each page as it is asked for: an app says one or the other",
+            Some("leave out `render=ahead` (the page is then drawn in the browser, from the build it keeps), or `update=ask`"),
+        );
     }
     if base.is_some() && !g.paths {
         let fix = "app \"Shop\" routes=paths base=\"/shop/\"; a page whose routes are after `#` finds its files beside itself, wherever it is";
@@ -1863,6 +1993,34 @@ fn finish(
             share.find(d, icon, first, &mut g.errs);
         }
         share.routes(&body, own, &mut g.errs);
+    }
+
+    // `route.fragment`, `route.setFragment`, `route.takeFragment`: where routes are after `#`,
+    // what stands after `#` is the route, and there is no fragment beside it.
+    // (A program with a value of its own called `route` means that one.)
+    fn own_route(b: &Body) -> bool {
+        b.items.iter().any(|it| match it {
+            Item::State { name, .. } | Item::Derive { name, .. } => name == "route",
+            Item::Component { body, .. } => own_route(body),
+            _ => false,
+        })
+    }
+    if !g.paths && !own_route(&body) {
+        let mut found: Vec<(Pos, String)> = Vec::new();
+        crate::ast::walk_body(&body, &mut |e| {
+            if let Expr::Member(o, name, _) = e {
+                if let (Expr::Id(r, pos), "fragment" | "setFragment" | "takeFragment") = (&**o, name.as_str()) {
+                    if r == "route" && !found.iter().any(|(p, _)| p == pos) {
+                        found.push((*pos, name.clone()));
+                    }
+                }
+            }
+        });
+        for (pos, what) in found {
+            let msg = format!("`route.{what}`: this app's routes are after `#`, so what stands after `#` is the route, and there is no fragment beside it");
+            let fix = "say `app \"Name\" routes=paths`: the route is then the address's own path, and what stands after `#` is free (docs/markup.md#the-fragment). A host with no back end answers every path with 404.html, which the build writes";
+            g.err(pos, "H355", &msg, Some(fix));
+        }
     }
 
     // (What a route that says nothing of itself puts back in the tab and the description.)
@@ -1939,6 +2097,7 @@ fn finish(
         }
     }
     g.off_fns = off;
+    g.worker_fns = worker_fns.iter().cloned().collect();
     g.locals = crate::emit::local_names(&body);
     let mut decls = String::new();
     crate::view::markup_lets(&body.view, &mut g.markup_lets);
@@ -1970,6 +2129,8 @@ fn finish(
         // A battery: the fn that drives it, and its wasm (its file's path, or itself: `Carry`).
         for (name, f) in [
             ("argon2", "A2"),
+            ("mlkem", "KEM"),
+            ("pow", "POW"),
             ("zip", "ZP"),
             ("img", "IM"),
             ("mp4", "MP"),
@@ -2002,6 +2163,37 @@ fn finish(
             if g.used.contains(part) {
                 helpers.push(fns.into());
             }
+        }
+        // `crypto` in an `off fn`: what its calls are made of goes to the workers by name, as the
+        // batteries' drivers do. (`SHA`'s table of names is no fn, and `CRC` keeps a table of its
+        // own: each is written out there for what it is. `W`, in a worker, is the battery itself.)
+        if crate::emit::worker_crypto(&body, &worker_fns) {
+            for (part, sent) in [
+                ("SHA", "shk:{toString:()=>JSON.stringify(shk)},shn,shb,SHA"),
+                ("MD5", "MD5"),
+                ("HMAC", "HMAC"),
+                ("PBK", "PBK"),
+                ("HKDF", "HKDF"),
+                ("CEQ", "CEQ"),
+                ("CRC", "CRC:{toString:()=>\"(()=>{let crt=null;return \"+CRC+\"})()\"}"),
+                ("RND", "RND"),
+                ("RNB", "RNB"),
+                ("AES", "AES"),
+                ("X25", "X25"),
+                ("EDS", "EDS"),
+                // (And what such a fn reads a failure with, and writes base32 with: a fn that
+                // could wait for nothing had no failure to read.)
+                ("FK", "FK,FKM"),
+                ("BY32", "B32,BY32,B64U,BYU"),
+            ] {
+                if g.used.contains(part) {
+                    helpers.push(sent.into());
+                }
+            }
+            if g.used.contains("ER") || g.used.contains("FK") {
+                helpers.push("ER".into());
+            }
+            helpers.push("W:{toString:()=>\"(n,a)=>T[n](...a)\"}".into());
         }
         // (A fn of an `extern js` file that says `off`: the call, and where the page's files are found from.)
         let js_off = body.items.iter().any(|it| {
@@ -2116,6 +2308,15 @@ fn finish(
             {
                 g.u("FR");
             }
+            // (What the runtime does another way under the strict policy; and, where a new build
+            // waits to be asked for, every page listens for one and for the word to change.)
+            if said.strict {
+                g.u("CSP");
+            }
+            if said.ask {
+                g.u("APU");
+                start.push_str("APUI();");
+            }
             if let Some(ms) = call_timeout.as_ref().filter(|_| g.used.contains("RPC")) {
                 start.push_str(&format!("RPCT({ms});"));
             }
@@ -2179,6 +2380,8 @@ fn finish(
     }
     // (And what the back end does in a loop, and the `live` fns that cannot be shared: perf.rs.)
     notes.extend(crate::perf::back_end_notes(&body, &schema, &server_only));
+    // (The paths the back end answers itself, `server route`s: never the page, as a service worker that keeps the build must know.)
+    let mut back_paths: Vec<String> = Vec::new();
     // The back end: the `server fn`s and what they reach, as one module for Bun.
     let mut server = None;
     let mut server_segs = Vec::new();
@@ -2580,11 +2783,21 @@ fn finish(
                 }
             }
         }
+        // (The page is sent with the strict policy's headers: the words are put in once the page is whole.)
+        if said.strict {
+            s.u("POL");
+            code.push_str(&format!("\nPOLS({POLICY_MARK});"));
+        }
         // The routes, in the order written: [method, path, fn, who may call].
         let mut routes = Vec::new();
         for it in &body.items {
-            if let Item::Func { name, thread: 8, every, requires, .. } = it {
+            if let Item::Func { name, thread: 8, every, requires, guard, .. } = it {
                 let (method, path) = crate::routes::of(name, every);
+                // (`cors=`: what the route says of other origins' pages, the sixth of its row.)
+                let cors = guard
+                    .as_ref()
+                    .and_then(|g| g.cors.as_ref())
+                    .and_then(|(said, _)| crate::routes::cors_plan(said, &method).ok());
                 let word = match requires.as_deref() {
                     Some(r @ ("signedIn" | "anyone")) => Some(r),
                     _ if guards.signed.contains(name) => Some("signedIn"),
@@ -2594,12 +2807,26 @@ fn finish(
                 if let Some(g) = guards.guards.get(name) {
                     rule = format!("{},{g}", if rule.is_empty() { ",null" } else { &rule });
                 }
+                // (A row with no `cors=` is as it always was.)
+                if let Some(c) = cors {
+                    let before = if rule.is_empty() {
+                        ",null,null".to_string()
+                    } else if guards.guards.contains_key(name) {
+                        rule.clone()
+                    } else {
+                        format!("{rule},null")
+                    };
+                    rule = format!("{before},{c}");
+                }
                 routes.push(format!(
                     "[{},{},${name}{rule}]",
                     crate::diag::json_str(&method),
                     crate::diag::json_str(&path)
                 ));
                 names.push(format!("{method} {path}"));
+                if !back_paths.contains(&path) {
+                    back_paths.push(path);
+                }
             }
         }
         if !routes.is_empty() {
@@ -2729,9 +2956,10 @@ fn finish(
         }
         if !missing.is_empty() {
             let msg = format!("a `server fn` uses something only a page has (runtime `{}`)", missing.join("`, `"));
-            s.errs.push(Diag::new(first, "H091", &msg).fix(
-                "the back end has sql, fs, net, proc, env, crypto.hash and crypto.random; do the rest in the page",
-            ));
+            s.errs.push(
+                Diag::new(first, "H091", &msg)
+                    .fix("the back end has sql, fs, net, proc, env and crypto; do the rest in the page"),
+            );
         }
         errs.append(&mut s.errs);
         // A battery the back end uses: its wasm, deflated, as base64, for the back end's own loader.
@@ -2743,6 +2971,9 @@ fn finish(
             ("img", "IM", IMG),
             ("xlsx", "XL", XLSX),
             ("pdf", "PB", PDF),
+            ("argon2", "A2", ARGON2),
+            ("mlkem", "KEM", MLKEM),
+            ("pow", "POW", POW),
         ] {
             if s.batteries.contains(name) {
                 code = format!("const {f}W=\"{}\";\n{code}", pwa::base64(&crate::flate::deflate(wasm, 9)));
@@ -2866,6 +3097,14 @@ fn finish(
         Some(s) => format!("<!doctype html><html lang={lang} data-scheme={s}{placed}><meta charset=utf-8>"),
         None => format!("<!doctype html><html lang={lang}{placed}><meta charset=utf-8>"),
     };
+    // A page that takes what its address has after `#` (`route.takeFragment()`): the first script
+    // of the page takes it out of the address and the history, before any other script runs and
+    // before the page asks for anything more; and again whenever one arrives while the page is
+    // open (an address pasted over this one). Part `RTT` (runtime/page/routes.mote) hands it over.
+    // (A page opened from a file has its routes after `#`: nothing is taken there.)
+    if g.used.contains("RTT") {
+        o.push_str(TAKE_FRAGMENT);
+    }
     // A scheme chosen with `scheme(…)` on an earlier visit, before anything is drawn.
     if g.used.contains("SC") && g.css.schemed {
         o.push_str("<script>try{const s=localStorage.getItem(\"mote:scheme\");s&&(document.documentElement.dataset.scheme=s)}catch{}</script>");
@@ -3040,12 +3279,13 @@ fn finish(
         sources.get(f as usize).and_then(|p| std::fs::read_to_string(p).ok())
     };
     let mut page_map = None;
+    // (Where the page's script begins in the page: its map is written once the page's head is whole.)
+    let mut module_at = None;
+    let parts = |n: &str| part_place(n, false);
     if !js.is_empty() {
         o.push_str("<script type=module>");
         o.push_str(HARDEN);
-        let shift = crate::srcmap::place(&o, o.len());
-        let parts = |n: &str| part_place(n, false);
-        page_map = Some(crate::srcmap::write("index.html", &page_segs, shift, &name_of, &parts, None));
+        module_at = Some(o.len());
         o.push_str(&js);
         // Under `mote dev` the browser's own tools are given the map too, inline: they show `.mote` lines.
         if mode == Mode::Dev {
@@ -3057,27 +3297,65 @@ fn finish(
         }
         o.push_str("</script>");
     }
-    let server_map = server
-        .as_ref()
-        .map(|_| crate::srcmap::write("main.js", &server_segs, (0, 0), &name_of, &|n: &str| part_place(n, true), None));
+    // The strict policy (`policy=strict`, policy.rs): made from the page as it now stands, each
+    // inline script and style by its hash, and carried by the page itself in a `<meta>` at the
+    // top of its head. `policy`: the words of it, and of `Permissions-Policy`, for whatever
+    // serves the page to say as headers.
+    let mut policy: Option<(String, String)> = None;
+    let mut strict = |o: &mut String, files: &[(String, Vec<u8>)], worker: bool| {
+        if !said.strict {
+            return 0;
+        }
+        let needs = crate::policy::Needs {
+            own_scripts: files
+                .iter()
+                .any(|f| f.0.ends_with(".js") && !f.0.starts_with("server/") && !f.0.starts_with("assets/")),
+            scripts: body.scripts.iter().map(|s| s.0.clone()).collect(),
+            worker,
+            base: g.paths,
+        };
+        let csp = crate::policy::csp(o, &said, &needs);
+        let meta = crate::policy::meta(&csp);
+        policy = Some((csp, crate::policy::permissions(o)));
+        let at = o.find("<meta charset=utf-8>").map(|i| i + "<meta charset=utf-8>".len()).unwrap_or(0);
+        o.insert_str(at, &meta);
+        meta.len()
+    };
+    let mut moved = 0;
     match mode {
         Mode::Dev => o.push_str(RELOAD),
         Mode::Pwa => {
             o.push_str("<script>navigator.serviceWorker?.register(\"sw.js\")</script>");
+            moved = strict(&mut o, &files, true);
             let mut parts: Vec<&[u8]> = vec![o.as_bytes()];
             parts.extend(files.iter().map(|f| f.1.as_slice()));
             let build = pwa::hash(&parts);
             // (A shared link's picture is fetched by the site showing the link, never by the page: not kept.)
             let pictures = share.pictures();
             // (Nor is what is beside the back end: never served.)
-            let names: Vec<String> = files
+            let mut names: Vec<String> = files
                 .iter()
                 .map(|f| f.0.clone())
                 .filter(|f| !pictures.contains(f) && !f.starts_with("server/") && f != "mote.js")
                 .collect();
+            // (A page that says `app.build()` is given the list of the build it came from: kept with it.)
+            if g.build_asked {
+                names.push(crate::policy::BUILD_FILE.into());
+            }
+            // A host that only serves files is told the headers in a file of its own (`_headers`).
+            if let (Some((csp, permissions)), false) = (&policy, own_back_end) {
+                files.push((
+                    crate::policy::HEADERS_FILE.into(),
+                    crate::policy::headers_file(csp, permissions).into_bytes(),
+                ));
+            }
             files.push((
                 "sw.js".into(),
-                pwa::service_worker(&title, &build, &names, g.used.contains("NT"), ahead).into_bytes(),
+                if said.ask {
+                    pwa::service_worker_ask(&title, g.used.contains("NT"), &back_paths).into_bytes()
+                } else {
+                    pwa::service_worker(&title, &build, &names, g.used.contains("NT"), ahead).into_bytes()
+                },
             ));
             // (A static host that answers an address it has no file for with `404.html` shows the
             // page there, and the page reads its route from the path: GitHub Pages, and most others.)
@@ -3085,7 +3363,15 @@ fn finish(
                 files.push(("404.html".into(), o.clone().into_bytes()));
             }
         }
-        Mode::Single | Mode::Test => {}
+        Mode::Single => moved = strict(&mut o, &files, false),
+        Mode::Test => {}
+    }
+    let server_map = server
+        .as_ref()
+        .map(|_| crate::srcmap::write("main.js", &server_segs, (0, 0), &name_of, &|n: &str| part_place(n, true), None));
+    if let Some(at) = module_at {
+        let shift = crate::srcmap::place(&o, at + moved);
+        page_map = Some(crate::srcmap::write("index.html", &page_segs, shift, &name_of, &parts, None));
     }
     notes.sort();
     notes.dedup();
@@ -3116,10 +3402,21 @@ fn finish(
         if code.contains(BUILD_MARK) {
             *code = code.replace(BUILD_MARK, build);
         }
+        if code.contains(POLICY_MARK) {
+            let (csp, permissions) = policy.clone().unwrap_or_default();
+            let given =
+                format!("{{csp:{},permissions:{}}}", crate::diag::json_str(&csp), crate::diag::json_str(&permissions));
+            *code = code.replace(POLICY_MARK, &given);
+        }
         if code.contains(ACCESS_MARK) {
             let report = program
                 .as_ref()
-                .map(|p| crate::access::survey(p, &schema, &sources, shown).json(None))
+                // (Named by its file alone: the folder it was built in, and how the command line said
+                // it, are not the program's, and a build is the same bytes wherever it is made.)
+                .map(|p| {
+                    let entry = Path::new(shown).file_name().map(|n| n.to_string_lossy().into_owned());
+                    crate::access::survey(p, &schema, &sources, entry.as_deref().unwrap_or(shown)).json(None)
+                })
                 .unwrap_or_else(|| "null".into());
             // (Line by line without what it is indented by: a string of JSON holds no line end of its own.)
             let report: String = report.lines().map(str::trim_start).collect();

@@ -62,6 +62,7 @@ written), 2 for a wrong command line.
 mote build app.mote
 dist/index.html  6262 bytes (4486 of JavaScript)
 dist  9651 bytes in all, with icon-192.png, icon-512.png, manifest.webmanifest, agent.json, llms.txt, sw.js
+dist/build.txt  the build's hash: 9c1f6f0c64c3a6b9a54d2a4f0c1f0e1d7b1b3f9d2f0a8c5e6d7b8a9c0d1e2f3a
 ```
 
 Writes an installable app into `dist` (or `--out dir`):
@@ -76,6 +77,8 @@ Writes an installable app into `dist` (or `--out dir`):
 | `assets/<battery>.<hash>.wasm` | Each battery the program can use (`zip`, `img`, `pdf`, `syntax`, `search`, `re`, a chart's `plot`, `sqlite` with its glue as `assets/sqlite.<hash>.js`, …): the wasm as it is, under a name with its contents' hash in it. The page holds none of it and fetches each when something first calls it, once; a page that never calls a battery never downloads it. They are in the service worker's store, so an installed app has them offline. Serve them as `application/wasm`, compressed, and to be kept for good (`cache-control: public, max-age=31536000, immutable`), as the back end and `mote serve` do. |
 | everything under `public/` | As it is, under the names it has. |
 | `agent.json`, `llms.txt` | What agents are told ([agents.md](agents.md)). |
+| `build.txt` | What names the build: a line for each file a browser is sent, with its SHA-256, as `shasum -a 256` writes it. The SHA-256 of this file is **the build's hash**, which `mote build` prints and `app.build()` gives ([delivery.md](delivery.md#buildtxt-and-the-builds-hash)). |
+| `_headers` | Only with `policy=strict` and no back end of the program's own: the policy's headers, for a host that only serves files ([delivery.md](delivery.md#who-sends-it)). `mote serve` sends them, and never the file. |
 | `server/main.js` | The back end, if the program has one ([back-end.md](back-end.md)). |
 | `<route>/index.html`, `server/index.html` | For a program that says `render=ahead` and has no back end of its own: `index.html` and each written-out route's page are written drawn, with their words, for a host that only serves files; `server/index.html` is the page as built ([back-end.md](back-end.md#a-page-drawn-ahead)). Needs Bun where the build runs. |
 | `server/main.js.map`, `server/page.map` | Source maps (version 3) of the back end and of the page's script, with a back end: what a fault's stack is read through, so that it names `.mote` lines ([back-end.md](back-end.md#where-a-fault-was-written)). Never served, and no `.gz`. |
@@ -104,6 +107,13 @@ from the program: nothing is downloaded, nothing is run.
 The back end never serves `Dockerfile`, nor any file whose name begins with
 a dot; `mote serve` does not either. Both files are written again by every
 build.
+
+**The same source and the same compiler give the same bytes**, in any
+folder, on any day ([delivery.md](delivery.md#the-same-build-every-time)).
+**`--check dir`** builds the program apart and says whether `dir` is that
+build, byte for byte, with nothing more in it: status 0 and a line, or
+status 1 and a line for each file that `differs`, is `missing` or is
+`extra`. It writes nothing into `dir`.
 
 **`--single`** writes one HTML file and nothing else: no manifest, no
 service worker, no icons. Assets are carried inside the page, and so is
@@ -423,6 +433,8 @@ are kept in a file in the system's temporary folder, per entry. With
 | `H247` | [Routes as paths](markup.md#routes-as-paths): `routes=` that is not `paths` or `hash`; a `base=` that is not a path with a `/` at each end, or one in an app whose routes are after `#`. |
 | `H248`–`H252`, `H254` | [Languages and formats](words.md): `t(…)` whose key is not written out or not one the first `words` has, or whose values are not exactly its `{name}`s, or in an app with no words or on the back end, and `words.choose` likewise (`H248`); a `words` whose language is not a language tag or is said twice, a key said twice, a count's forms with one that is not `zero one two few many other` or without `other` (`H249`); a later language that says a key or a `{name}` the first does not (`H250`); a warning, a key a later language does not say yet (`H251`); `fmt` with no such call, a currency that is not three letters, a `type`, `sign` or `lang` that is not one (`H252`); a line of words that is not `key = "text"` or forms, and a `from` file that is not there (`H254`). |
 | `H253` | [Unsaved work](markup.md#unsaved-work): `root unsaved=` that is not a bool or the words to ask with. |
+| `H355` | [The fragment](markup.md#the-fragment): `route.fragment`, `route.setFragment` or `route.takeFragment` in an app whose routes are after `#`, where what stands after `#` is the route. |
+| `H356` | [`cors=`](back-end.md#other-origins-cors) on a route: an origin that is not a scheme, a host and perhaps a port (or `*`), origins that are neither written out nor a setting's list, a part it has not, a `maxAge` that is not a whole number of seconds up to 86400, `*` with `credentials: true`, one on an `OPTIONS` route. |
 | `H170`, `H171` | [`try`](markup.md#try) in markup: a `try` with nothing under it, an `else` that follows no `if` or `try` (`H170`); `again` outside a `try`'s `else` (`H171`). |
 | `H180` | `swipe=` and `pointermove=` on one element (or a component whose first element has the other): each would take the pointer from the other ([events.md](events.md#swiping)). |
 | `H181`–`H183` | `swipes=` with no `swipe=` beside it (`H181`); a way that is not `x`, `y`, `left`, `right`, `up` or `down` (`H182`); `swipe=` where a drag is the element's own: a field, an `editor`, a `terminal`, a `flow`, a canvas of boxes (`H183`). |
@@ -457,7 +469,10 @@ are kept in a file in the system's temporary folder, per entry. With
 | `H327`–`H332` | [`window: n`](models.md#a-long-list-a-window-at-a-time), a model's read kept a window at a time: written in a read that is not a `live` value's own (a `resource`, a `server fn`, a read inside another's arguments: `H327`); no `order`, or one not written out (`H328`); a `local model` (`H329`); beside `limit`, `last`, `after` or `with` (`H330`); a window that is not a whole number from 10 to 1000 (`H331`); no index of the model in that order, after the filter's fields (`H332`). |
 | `H333`, `H334` | [`data name from "file.json"`](data.md#a-file-read-as-the-program-is-built): the file cannot be read, or the line names none (`H333`); it is not JSON (`H334`, said of the file). |
 | `H335` | [`render=`](back-end.md#a-page-drawn-ahead) takes `ahead` or `page`. |
+| `H365`–`H368` | [How the app is delivered](delivery.md): `policy=` that is not `strict` (`H365`); a list of the policy (`connect=`, `images=`, `media=`, `frames=`) with something that is not an origin or a scheme, that is not a string, or in an app that does not say `policy=strict` (`H366`); `update=` that is not `ask` or `auto` (`H367`); `update=ask` with `render=ahead` (`H368`). |
+| `H369`, `H370` | [`on app.update`, `app.check()`, `app.update()`](delivery.md#updates-that-ask) in an app that does not say `update=ask`, or `on app.update` handed something other than `{build: string, forced: bool}` (`H369`); `app.build()`, `app.check()` or `app.update()` given something, or the last two on the back end (`H370`). |
 | `H336` | `page` is the browser of a [test of the page](testing.md#a-test-of-the-page): the test says `test "…" page`. |
+| `H340`, `H341` | [`crypto`'s own keys](data.md#keys-of-the-pages-own): `crypto.argon2id`'s `bytes` is not written out as `true` or `false`, and what the call gives (bytes, or hex) depends on it (`H340`); `crypto.pow` is asked, in a number written out, for more than 40 zero bits or for a number that is not whole (`H341`). |
 | `P001`–`P004` | Notes from `--perf`, not errors: a value copied to a worker; a `live` list with no bound; a query in a loop on the back end; a `server live fn` that reads who is asking. |
 
 ## mote tree
@@ -534,6 +549,8 @@ For work on the runtime itself ([internals.md](internals.md),
   size and what it needs; `ok: 73 parts, 183018 bytes`.
 - `mote runtime core` prints one part's JavaScript.
 - `--server`: the back end's parts instead of the page's.
+- `--strict`: the part as a program that says `policy=strict` and
+  `update=ask` carries it ([the dialect's `if STRICT`](../runtime/README.md#the-dialect)).
 
 With `MOTE_RUNTIME=/some/folder` the compiler reads the runtime from that
 folder (with `page/`, `shared/` and `server/` inside) instead of the one

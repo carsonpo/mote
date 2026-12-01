@@ -1,0 +1,309 @@
+// Cryptography a page does for itself, and the back end the same: AES-256-GCM with the nonce
+// and the bound data the caller gives (`crypto.aes`), X25519 (`crypto.x25519`), Ed25519 from a
+// seed (`crypto.ed25519`), ML-KEM-768 (`crypto.mlkem768`), random bytes, argon2id, and the search
+// a proof of work is (`crypto.pow`).
+//
+// Whose code each is:
+// - AES-GCM, X25519 and Ed25519 are the host's (WebCrypto; X25519 on the back end is
+//   `node:crypto`'s, as Bun's WebCrypto has none). A host that has no X25519 or Ed25519 fails the
+//   call, kind "unsupported": nothing here stands in for it.
+// - ML-KEM-768, argon2id and the proof-of-work search are Mote's own, in wasm (batteries/mlkem,
+//   argon2, pow). A driver that held a key or a password zeroes its module's whole memory after
+//   the call and starts the module afresh for the next.
+//
+// A key here is its raw bytes, as the standards write it. No failure says anything of a key or
+// of what was sealed: each is a sentence written out below.
+//
+// Each fn here is sent to a worker as its own text when an `off fn` calls it (and a battery's
+// driver always): it uses only its parameters, its locals, itself, `WX` and the host.
+
+host crypto, TextEncoder, CryptoKey, Bun, require, Buffer, atob
+host WX, A2W, KEMW, POWW     // from parts not in this file; each battery's wasm, beside its fn
+
+// What `WX` keeps on a battery's fn.
+short instance x
+
+// `crypto.aes.seal(key, nonce, data, {aad})`: the ciphertext and then its 16-byte tag.
+// `crypto.aes.open(key, nonce, sealed, {aad})`: what was sealed, or a failure of kind "invalid".
+// `crypto.aes.key(raw)` (op 2): the key as the host keeps it, which cannot be read back out.
+part AES
+  fn aes(op, key, nonce, data, options) as AES
+    let said = why => Object.assign(Error(`crypto.aes.${["seal", "open", "key"][op]}: ${why}`), {said: 1, sort: "invalid"})
+    let held = typeof CryptoKey != "undefined" && key instanceof CryptoKey
+    if !held && (!(key instanceof Uint8Array) || key.length != 32)
+      throw said("the key is 32 bytes (AES-256), or what crypto.aes.key gave")
+    let made = held ? key : wait crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt", "decrypt"])
+    if op == 2
+      return made
+    if !(nonce instanceof Uint8Array) || nonce.length != 12
+      throw said("the nonce is 12 bytes")
+    let encoder = new TextEncoder()
+    let given = typeof data == "string" ? encoder.encode(data) : data
+    if !(given instanceof Uint8Array)
+      throw said(op ? "what was sealed is bytes" : "what is sealed is a text or bytes")
+    let how = {name: "AES-GCM", iv: nonce, tagLength: 128}
+    let bound = options?.aad
+    if bound != none
+      how.additionalData = typeof bound == "string" ? encoder.encode(bound) : bound
+    let wrong = "that was not sealed with this key, this nonce and this aad, or it was changed since"
+    if op && given.length < 16
+      throw said(wrong)
+    try
+      return new Uint8Array(wait (op ? crypto.subtle.decrypt(how, made, given) : crypto.subtle.encrypt(how, made, given)))
+    catch
+      throw said(op ? wrong : "it could not be sealed")
+
+// `crypto.x25519.keyPair(seed?)` (op 0): {private, public}, 32 bytes each (RFC 7748); the private
+// key is the seed itself, or 32 random bytes. `crypto.x25519.shared(private, public)` (op 1): the
+// 32 bytes both sides come to; refused where they are all zero (a public key of small order, which
+// gives every private key the same secret).
+part X25
+  fn x25519(op, mine, theirs) as X25
+    let said = (why, kind) => Object.assign(Error(`crypto.x25519.${op ? "shared" : "keyPair"}: ${why}`), {said: 1, sort: kind ?? "invalid"})
+    let secret = mine ?? (op ? none : crypto.getRandomValues(new Uint8Array(32)))
+    if !(secret instanceof Uint8Array) || secret.length != 32
+      throw said(op ? "a private key is 32 bytes" : "a seed is 32 bytes")
+    let point = theirs
+    if !op
+      // (The public key is the private one times the base point, 9.)
+      point = new Uint8Array(32)
+      point[0] = 9
+    if !(point instanceof Uint8Array) || point.length != 32
+      throw said("a public key is 32 bytes")
+    // The private key as PKCS #8 writes it, and a public one as SPKI does (RFC 8410).
+    let wrapped = Uint8Array.from([48, 46, 2, 1, 0, 48, 5, 6, 3, 43, 101, 110, 4, 34, 4, 32, ...secret])
+    let out = none
+    let lacking = false
+    try
+      let key = wait crypto.subtle.importKey("pkcs8", wrapped, {name: "X25519"}, false, ["deriveBits"])
+      let other = wait crypto.subtle.importKey("raw", point, {name: "X25519"}, false, [])
+      out = new Uint8Array(wait crypto.subtle.deriveBits({name: "X25519", public: other}, key, 256))
+    catch e
+      lacking = e?.name == "NotSupportedError"
+    if lacking && typeof Bun != "undefined"
+      // (Bun's WebCrypto has no X25519; its `node:crypto` has.)
+      let node = require("node:crypto")
+      try
+        out = new Uint8Array(node.diffieHellman({
+          privateKey: node.createPrivateKey({key: Buffer.from(wrapped), format: "der", type: "pkcs8"})
+          publicKey: node.createPublicKey({key: Buffer.from([48, 42, 48, 5, 6, 3, 43, 101, 110, 3, 33, 0, ...point]), format: "der", type: "spki"})
+        }))
+      catch
+        out = none
+    else if lacking
+      throw said("this browser has no X25519", "unsupported")
+    wrapped.fill(0)
+    let any = 0
+    for b in out ?? []
+      any |= b
+    if !any
+      out?.fill(0)
+      throw said(op ? "that public key gives every private key the same secret (all zeros): it is refused" : "that seed could not be made a key of")
+    return op ? out : {private: secret.slice(), public: out}
+
+// `crypto.ed25519.keyPair(seed?)` (op 0): {private, public}, 32 bytes each (RFC 8032); the private
+// key is the seed itself, or 32 random bytes. `crypto.ed25519.sign(private, data)` (op 1): the
+// signature, 64 bytes. `crypto.ed25519.verify(public, data, signature)` (op 2): whether it holds.
+part EDS
+  fn ed25519(op, key, data, signature) as EDS
+    let said = (why, kind) => Object.assign(Error(`crypto.ed25519.${["keyPair", "sign", "verify"][op]}: ${why}`), {said: 1, sort: kind ?? "invalid"})
+    let given = typeof data == "string" ? new TextEncoder().encode(data) : data
+    if op && !(given instanceof Uint8Array)
+      throw said("what is signed is a text or bytes")
+    try
+      if op == 2
+        if !(key instanceof Uint8Array) || key.length != 32
+          throw said("a public key is 32 bytes")
+        if !(signature instanceof Uint8Array) || signature.length != 64
+          return false
+        let open = none
+        try
+          open = wait crypto.subtle.importKey("raw", key, {name: "Ed25519"}, false, ["verify"])
+        catch e
+          if e?.name == "NotSupportedError"
+            throw e
+          // (Not a point of the curve: nothing is signed by it.)
+          return false
+        return wait crypto.subtle.verify("Ed25519", open, signature, given)
+      let seed = key ?? (op ? none : crypto.getRandomValues(new Uint8Array(32)))
+      if !(seed instanceof Uint8Array) || seed.length != 32
+        throw said(op ? "a private key is 32 bytes" : "a seed is 32 bytes")
+      let wrapped = Uint8Array.from([48, 46, 2, 1, 0, 48, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32, ...seed])
+      try
+        if op
+          let secret = wait crypto.subtle.importKey("pkcs8", wrapped, {name: "Ed25519"}, false, ["sign"])
+          return new Uint8Array(wait crypto.subtle.sign("Ed25519", secret, given))
+        // (The public key is read off the private one as the host writes the pair out.)
+        let whole = wait crypto.subtle.exportKey("jwk", wait crypto.subtle.importKey("pkcs8", wrapped, {name: "Ed25519"}, true, ["sign"]))
+        let plain = atob(whole.x.replaceAll("-", "+").replaceAll("_", "/"))
+        return {private: seed.slice(), public: Uint8Array.from(plain, c => c.charCodeAt(0))}
+      finally
+        wrapped.fill(0)
+    catch e
+      if e?.said
+        throw e
+      if e?.name == "NotSupportedError"
+        throw said("this browser has no Ed25519", "unsupported")
+      throw said("it could not be done with that key")
+
+// `crypto.randomBytes(n)`: n random bytes. (The host gives 65536 at most at a time.)
+part RNB
+  fn randomBytes(n) as RNB
+    let out = new Uint8Array(n)
+    for from in 0..out.length by 65536
+      crypto.getRandomValues(out.subarray(from, from + 65536))
+    return out
+
+// `crypto.argon2id(password, salt, options)`: the hash, in hex, or as bytes with `bytes: true`.
+// The password and the salt are texts (taken as UTF-8) or bytes; `secret` and `data` in the
+// options are Argon2's own K and X (RFC 9106), each a text or bytes, none unsaid.
+// With `{blake2b: {length, key}}` as its options it is `crypto.hash(data, "blake2b", {length, key})`
+// instead: BLAKE2b (RFC 7693) of the first, 64 bytes of it unless `length` says, in hex. (Argon2id is made of
+// BLAKE2b: the one battery has both.)
+part A2 needs WX
+  fn argon2id(password, salt, options) as A2
+    let wasm = wait WX(argon2id, A2W)
+    let encoder = new TextEncoder()
+    fn bytesOf(v) = typeof v == "string" ? encoder.encode(v) : (v ?? new Uint8Array(0))
+    let passwordBytes = bytesOf(password)
+    let hashed = options?.blake2b
+    let saltBytes = bytesOf(hashed ? hashed.key : salt)
+    let length = hashed ? hashed.length ?? 64 : options?.length ?? 32
+    // Copies bytes into the module's memory and says where they are.
+    fn put(bytes)
+      let at = wasm.alloc(bytes.length)
+      new Uint8Array(wasm.memory.buffer, at, bytes.length).set(bytes)
+      return at
+    fn written(at) = [...new Uint8Array(wasm.memory.buffer, at, length)].map(b => b.toString(16).padStart(2, "0")).join("")
+    wasm.reset()
+    try
+      let passwordAt = put(passwordBytes)
+      let saltAt = put(saltBytes)
+      if hashed
+        if !Number.isInteger(length) || length < 1 || length > 64 || saltBytes.length > 64
+          throw Object.assign(Error("crypto.hash: BLAKE2b gives 1 to 64 bytes (`length`), and takes a key of 64 bytes at most"), {said: 1, sort: "invalid"})
+        let digestAt = wasm.alloc(length)
+        wasm.blake2b(passwordAt, passwordBytes.length, saltAt, saltBytes.length, digestAt, length)
+        return written(digestAt)
+      let secretBytes = bytesOf(options?.secret)
+      let dataBytes = bytesOf(options?.data)
+      let secretAt = put(secretBytes)
+      let dataAt = put(dataBytes)
+      let hashAt = wasm.alloc(length)
+      let failed = wasm.hash(
+        passwordAt, passwordBytes.length, saltAt, saltBytes.length
+        options?.time ?? 2, options?.memory ?? 19456, options?.parallelism ?? 1
+        hashAt, length, secretAt, secretBytes.length, dataAt, dataBytes.length
+      )
+      if failed
+        throw Error("argon2id: " + [
+          ""
+          "the salt is under 8 bytes"
+          "time, memory or parallelism is out of range"
+          "not enough memory"
+          "the length is under 4 bytes"
+        ][failed])
+      return options?.bytes ? new Uint8Array(wasm.memory.buffer, hashAt, length).slice() : written(hashAt)
+    finally
+      // (The password and what was made of it are in the module's memory: all of it is zeroed, and
+      // the module started afresh next time. A wasm memory never shrinks, either.)
+      new Uint8Array(wasm.memory.buffer).fill(0)
+      argon2id.instance = 0
+
+// `crypto.mlkem768`: op 0 `keyPair(seed?)` is {decaps, encaps, seed} (2400, 1184 and 64 bytes;
+// the seed is FIPS 203's d then z, given or 64 random bytes); op 1 `encaps(encapsKey, {random})`
+// is {ciphertext, shared} (1088 and 32 bytes; `random` is the 32 bytes a call draws itself, given
+// only to hold it to a published answer); op 2 `decaps(decapsKey, ciphertext)` is the 32 shared
+// bytes. Where each thing stands in the module's memory is said in batteries/mlkem/lib.rs.
+// (A wasm memory that was grown is not kept: the module is started afresh after every call.)
+part KEM needs WX
+  fn mlkem(op, first, second, third) as KEM
+    let said = why => Object.assign(Error(`${op == 3 ? "crypto.hash" : "crypto.mlkem768." + ["keyPair", "encaps", "decaps"][op]}: ${why}`), {said: 1, sort: "invalid"})
+    // Op 3, `crypto.hash(data, "sha3-256" …)`: `second` is which of the four (0 SHA3-256,
+    // 1 SHA3-512, 2 SHAKE128, 3 SHAKE256) and `third` how many bytes of a SHAKE; in hex.
+    // (ML-KEM is made of these: the one battery has both.)
+    if op == 3
+      let given = typeof first == "string" ? new TextEncoder().encode(first) : first
+      if !(given instanceof Uint8Array)
+        throw said("what is hashed is a text or bytes")
+      let length = second == 0 ? 32 : second == 1 ? 64 : third ?? (second == 2 ? 32 : 64)
+      if !Number.isInteger(length) || length < 0 || length > 65536
+        throw said("`length` is how many bytes of the SHAKE, 0 to 65536")
+      let hasher = wait WX(mlkem, KEMW)
+      // (The data is hashed where it is written, and the hash written after it.)
+      let at = hasher.heap()
+      let needed = at + given.length + length - hasher.memory.buffer.byteLength
+      if needed > 0
+        hasher.memory.grow(Math.ceil(needed / 65536))
+      new Uint8Array(hasher.memory.buffer, at, given.length).set(given)
+      hasher.digest(second, given.length, length)
+      let out = [...new Uint8Array(hasher.memory.buffer, at + given.length, length)].map(b => b.toString(16).padStart(2, "0")).join("")
+      new Uint8Array(hasher.memory.buffer).fill(0)
+      mlkem.instance = 0
+      return out
+    let sized = (v, n) => v instanceof Uint8Array && v.length == n
+    let seed = first
+    if op == 0
+      seed ??= crypto.getRandomValues(new Uint8Array(64))
+      if !sized(seed, 64)
+        throw said("a seed is 64 bytes (FIPS 203's d, then z)")
+    let random = second?.random
+    if op == 1
+      if !sized(first, 1184)
+        throw said("an encapsulation key is 1184 bytes")
+      random ??= crypto.getRandomValues(new Uint8Array(32))
+      if !sized(random, 32)
+        throw said("`random` is 32 bytes")
+    if op == 2
+      if !sized(first, 2400)
+        throw said("a decapsulation key is 2400 bytes")
+      if !sized(second, 1088)
+        throw said("a ciphertext is 1088 bytes")
+    let wasm = wait WX(mlkem, KEMW)
+    try
+      let room = new Uint8Array(wasm.memory.buffer, wasm.buffer(), 4096)
+      if op == 0
+        room.set(seed, 0)
+        wasm.pair()
+        return {decaps: room.slice(1248, 3648), encaps: room.slice(64, 1248), seed: seed.slice()}
+      room.set(first, 0)
+      if op == 1
+        room.set(random, 1184)
+        if !wasm.seal()
+          throw said("that is not an encapsulation key (FIPS 203's check of one fails)")
+        return {ciphertext: room.slice(1216, 2304), shared: room.slice(2304, 2336)}
+      room.set(second, 2400)
+      if !wasm.open()
+        throw said("that is not a decapsulation key (FIPS 203's check of one fails)")
+      return room.slice(3488, 3520)
+    finally
+      new Uint8Array(wasm.memory.buffer).fill(0)
+      mlkem.instance = 0
+
+// `crypto.pow(prefix, {bits, length})`: `length` bytes (16 unsaid, 4 to 64) that, after `prefix`
+// (a text or bytes), give the two a SHA-256 beginning with `bits` zero bits: random bytes and then
+// a count of four, the big end first, which is what is searched (batteries/pow/core.rs).
+part POW needs WX
+  fn pow(prefix, options) as POW
+    let said = why => Object.assign(Error(`crypto.pow: ${why}`), {said: 1, sort: "invalid"})
+    let head = typeof prefix == "string" ? new TextEncoder().encode(prefix) : prefix
+    if !(head instanceof Uint8Array)
+      throw said("what the hash begins with is a text or bytes")
+    let bits = options?.bits
+    if !Number.isInteger(bits) || bits < 0 || bits > 40
+      throw said("`bits` is how many zero bits the hash begins with, 0 to 40 (each one more doubles the work)")
+    let length = options?.length ?? 16
+    if !Number.isInteger(length) || length < 4 || length > 64
+      throw said("`length` is how many bytes are found, 4 to 64")
+    let wasm = wait WX(pow, POWW)
+    let total = head.length + length
+    if total > wasm.room()
+      throw said("that is too long to search (65536 bytes with what is found, at most)")
+    let message = new Uint8Array(wasm.memory.buffer, wasm.buffer(), total)
+    message.set(head, 0)
+    while true
+      crypto.getRandomValues(message.subarray(head.length, total - 4))
+      // (Sixteen million counts at a time, all four thousand million of them before new random bytes.)
+      for from in 0..4294967296 by 16777216
+        if wasm.find(total, bits, from, 16777216)
+          return message.slice(head.length)

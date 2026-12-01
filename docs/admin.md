@@ -101,7 +101,7 @@ width.
 | | |
 |---|---|
 | `AdminPanel` | Everything, in tabs. `trusted=true`: Data opens on every row (where `ADMIN_READ_ALL` allows). `write=true`: People offers acting to write (where `ADMIN_ACT_WRITE` allows). |
-| `AdminPeople` | Accounts by email, fifty at a time, with how many sessions each has. A person: their sessions (when made, until when), who is acting as whom, "Sign out everywhere", "See what they see". `write=true` as above. |
+| `AdminPeople` | Accounts by email, fifty at a time, with how many sessions each has (one with [no address](back-end.md#a-sign-in-of-the-programs-own) is shown by its id, before the others). A person: their sessions (when made, until when), who is acting as whom, "Sign out everywhere", "See what they see". `write=true` as above. |
 | `AdminData` | Every model. `AdminData model="Order"`: one. `trusted=true` as above. |
 | `AdminJobs` | The program's [jobs](back-end.md#later-job-fn) (the newest thousand, which is what `jobs.list` gives), newest first, by state and name; "Try again" for one that failed or was cancelled, "Cancel" for one waiting. |
 | `AdminHealth` | Build, time up, pages on the open line, databases and sizes, snapshots, settings, the hosts the program paces or guards with a breaker ([`net.pace`, `net.breaker`](back-end.md#a-host-paced-and-a-breaker)), the last faults. |

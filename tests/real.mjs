@@ -270,6 +270,15 @@ const page = {
 };
 await send("Page.enable");
 await send("Runtime.enable");
+// VIOLATIONS=1: what the page's Content-Security-Policy refused is gathered, in the page (the
+// `securitypolicyviolation` event) and from the browser's own log (which has a worker's too),
+// and said at the end, a line each: a run under `policy=strict` is to say none.
+if (process.env.VIOLATIONS) {
+  await send("Log.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `self.__moteRefused=[];addEventListener("securitypolicyviolation",e=>self.__moteRefused.push(e.effectiveDirective+" "+(e.blockedURI||"inline")+(e.sample?" "+e.sample.slice(0,60):"")))`,
+  });
+}
 await send("Emulation.setDeviceMetricsOverride", { width: 900, height: 600, deviceScaleFactor: 1, mobile: false });
 pages.push(page);
 return page;
@@ -284,6 +293,20 @@ try {
   lines = await (await import(pathToFileURL(resolve(steps)).href)).default(page);
 } catch (e) {
   lines = ["threw: " + e.message];
+}
+if (process.env.VIOLATIONS) {
+  const refused = new Set();
+  for (const p of pages) {
+    try {
+      // (A page that was closed answers nothing: it is not waited for.)
+      for (const one of await Promise.race([p.eval(`self.__moteRefused||[]`), sleep(2000).then(() => [])])) refused.add(one);
+    } catch {}
+    for (const e of p.events)
+      if (e.method === "Log.entryAdded" && /Content Security Policy|Refused to/.test(e.params.entry.text))
+        refused.add("log: " + e.params.entry.text.replace(/\s+/g, " ").replace(/'sha256-[A-Za-z0-9+\/=]+'/g, "'sha256-…'").replace(/ Either the .*$| The action has been blocked\.$/, "").slice(0, 160));
+  }
+  for (const one of [...refused].sort()) lines.push("refused by the policy: " + one);
+  lines.push("refused by the policy: " + refused.size + " in all");
 }
 for (const e of pages.flatMap((p) => p.events)) {
   if (e.method === "Runtime.exceptionThrown") lines.push("page error: " + e.params.exceptionDetails.exception?.description);

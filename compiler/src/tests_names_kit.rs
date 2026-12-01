@@ -345,8 +345,9 @@ fn zip_and_img_are_the_back_ends_too() {
     assert!(s.contains("(await W(\"ZP\",[4,") && s.contains("(await W(\"IM\",[0,"), "{s}");
     assert!(s.contains("const ZPW=\"") && s.contains("const IMW=\""), "{s}");
     assert!(s.contains("ZP:typeof ZP!==\"undefined\"?ZP:0"), "{s}");
-    // What is still the page's alone says so.
-    assert!(said(&format!("server fn pack(words: string): bytes\n  let h = crypto.argon2id(words, \"saltsalt\")?\n  return bytes(h)\n{page}")).contains("H091"));
+    // (argon2id is the back end's too now: tests_crypto.rs.) What is still the page's alone says so.
+    assert!(said(&format!("server fn pack(words: string): bytes\n  copy(words)\n  return bytes(words)\n{page}"))
+        .contains("H091"));
 }
 
 #[test]

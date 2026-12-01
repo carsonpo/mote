@@ -253,16 +253,80 @@ e.respondWith(caches.open(C).then(c=>c.match(r,{{ignoreSearch:true}})).then(m=>m
         // What arrives is shown, and keeps what it was sent with ({id, title, body, url, data}). A press
         // closes it; then the window in front (or any) is told which one was pressed and brought forward,
         // or, with no window, the app is opened at the note's `url`.
-        "addEventListener(\"push\",e=>{let d={};try{d=e.data.json()}catch{d={title:e.data?e.data.text():\"\"}}if(!d||typeof d!=\"object\")d={title:String(d??\"\")};\
+        PUSH
+    } else {
+        ""
+    }
+}
+
+/// What a service worker does with a notification a server pushed, and with a press on one.
+const PUSH: &str = "addEventListener(\"push\",e=>{let d={};try{d=e.data.json()}catch{d={title:e.data?e.data.text():\"\"}}if(!d||typeof d!=\"object\")d={title:String(d??\"\")};\
 const o={body:d.body,data:{id:d.id||0,title:String(d.title||\"\"),body:String(d.body||\"\"),url:String(d.url||\"\"),data:d.data??null}};\
 if(d.tag){o.tag=String(d.tag);if(d.renotify)o.renotify=true}if(d.silent)o.silent=true;\
 e.waitUntil(registration.showNotification(d.title||\"\",o))});\
 addEventListener(\"notificationclick\",e=>{const n=e.notification,k=n.data,d=k&&typeof k==\"object\"?k:{id:0,title:n.title,body:n.body||\"\",url:typeof k==\"string\"?k:\"\",data:null};n.close();\
 e.waitUntil(clients.matchAll({type:\"window\",includeUncontrolled:true}).then(w=>{const c=w.find(c=>c.focused)||w.find(c=>c.visibilityState==\"visible\")||w[0];\
-if(!c)return clients.openWindow(d.url||\"./\");c.postMessage({mote:\"opened\",note:d});return c.focus().catch(()=>{})}))});"
-    } else {
-        ""
-    }
+if(!c)return clients.openWindow(d.url||\"./\");c.postMessage({mote:\"opened\",note:d});return c.focus().catch(()=>{})}))});";
+
+/// The service worker of an app that says `update=ask`. It holds no build's name and no list of
+/// files: it is the same bytes for every build of the program (by one compiler), so a new build
+/// is not a new worker, and the browser has nothing to install over the old one.
+///
+/// What it keeps (the Cache API, under `mote:<app>:`): one store a build, named by the build's
+/// hash (the SHA-256 of `build.txt`); and in the store `@`, which build is the app's now (`now`)
+/// and which waits (`next`). A build is kept only whole and only as listed: each file of
+/// `build.txt` is fetched and its SHA-256 held against the list's, and one that differs keeps
+/// the build out.
+///
+/// It answers from the build that is the app's now, and from no other; an address in the app
+/// (one with no file) is that build's page. Each time the page is opened it asks the server for
+/// `build.txt`; a list that is neither build's is fetched beside them, and the windows are told
+/// (`{mote:"update",build}`). A window's `{mote:"update"}` makes the waiting build the app's,
+/// drops the old one and tells every window (`{mote:"switched"}`), which load again.
+///
+/// `back`: the paths the back end answers itself (`server route`s, as written: `/hooks/:token`),
+/// which are never the page.
+pub fn service_worker_ask(title: &str, push: bool, back: &[String]) -> String {
+    let slug: String =
+        title.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let prefix = format!("mote:{slug}:");
+    let back: Vec<String> = back.iter().map(|b| json_str(b)).collect();
+    format!(
+        "const P={p},M=P+\"@\",B=[{b}];\
+const X=async b=>[...new Uint8Array(await crypto.subtle.digest(\"SHA-256\",b))].map(x=>x.toString(16).padStart(2,\"0\")).join(\"\");\
+const G=async k=>(await(await caches.open(M)).match(k))?.text()||\"\";\
+const K=async(k,v)=>{{const c=await caches.open(M);return v?c.put(k,new Response(v)):c.delete(k)}};\
+const T=async m=>{{for(const c of await clients.matchAll({{type:\"window\",includeUncontrolled:true}}))c.postMessage(m)}};\
+const F=async t=>{{const h=await X(new TextEncoder().encode(t)),c=await caches.open(P+h);\
+try{{await Promise.all(t.split(\"\\n\").filter(Boolean).map(async l=>{{const n=l.slice(66),r=await fetch(n,{{cache:\"no-store\",headers:{{\"x-mote-built\":\"1\"}}}});\
+if(!r.ok)throw Error(\"mote: \"+n+\" could not be fetched (\"+r.status+\")\");const b=await r.arrayBuffer();\
+if(await X(b)!=l.slice(0,64))throw Error(\"mote: \"+n+\" is not the file build.txt names\");\
+const d=new Headers(r.headers);d.delete(\"content-encoding\");d.delete(\"content-length\");await c.put(n,new Response(b,{{headers:d}}))}}));\
+await c.put(\"build.txt\",new Response(t,{{headers:{{\"content-type\":\"text/plain; charset=utf-8\"}}}}))}}catch(e){{await caches.delete(P+h);throw e}}return h}};\
+const L=async()=>(await fetch(\"build.txt\",{{cache:\"no-store\"}}).then(r=>r.ok?r.text():\"\")).replace(/^(?![0-9a-f]{{64}}  \\S)[^]*$/,\"\");\
+let W;const U=()=>W||=(async()=>{{const t=await L();if(!t)return G(\"next\");const h=await X(new TextEncoder().encode(t)),n=await G(\"now\"),w=await G(\"next\");\
+if(h==n){{if(w){{await K(\"next\");await caches.delete(P+w)}}return\"\"}}\
+if(h!=w){{await F(t);await K(\"next\",h);if(w)await caches.delete(P+w)}}await T({{mote:\"update\",build:h}});return h}})().finally(()=>W=0);\
+addEventListener(\"install\",e=>e.waitUntil((async()=>{{if(!await G(\"now\")){{const t=await L();if(!t)throw Error(\"mote: no build.txt\");await K(\"now\",await F(t))}}await skipWaiting()}})()));\
+addEventListener(\"activate\",e=>e.waitUntil((async()=>{{const n=await G(\"now\"),w=await G(\"next\");\
+await Promise.all((await caches.keys()).filter(k=>k.startsWith(P)&&k!=M&&k!=P+n&&k!=P+w).map(k=>caches.delete(k)));await clients.claim()}})()));\
+const S=new URL(registration.scope).pathname;\
+const A=u=>{{const p=u.pathname.slice(S.length-1),s=p.split(\"/\");if(s.pop().includes(\".\")||/^\\/(rpc|file)\\/|^\\/(live|healthz|readyz)$/.test(p))return 0;\
+const g=p.split(\"/\");return!B.some(b=>{{const q=b.split(\"/\");return q.length==g.length&&q.every((x,i)=>x[0]==\":\"?g[i]!=\"\":x==g[i])}})}};\
+addEventListener(\"fetch\",e=>{{const r=e.request,u=new URL(r.url);if(r.method!=\"GET\"||u.origin!=location.origin||!u.pathname.startsWith(S))return;\
+e.respondWith((async()=>{{const n=await G(\"now\"),c=n&&await caches.open(P+n);let f=u.pathname.slice(S.length);if(!f||f.endsWith(\"/\"))f+=\"index.html\";\
+let m=c&&await c.match(f);if(!m&&c&&r.mode==\"navigate\"&&A(u))m=await c.match(\"index.html\");\
+if(m){{if(r.mode==\"navigate\")e.waitUntil(U().catch(()=>0));return m}}\
+return fetch(r).catch(()=>r.mode==\"navigate\"&&c?c.match(\"index.html\"):Response.error())}})())}});\
+addEventListener(\"message\",e=>{{const d=e.data,p=e.ports[0];if(!d||!p)return;e.waitUntil((async()=>{{\
+if(d.mote==\"check\")p.postMessage(await U().catch(()=>\"\"));\
+else if(d.mote==\"waiting\")p.postMessage(await G(\"next\"));\
+else if(d.mote==\"build\")p.postMessage(await G(\"now\"));\
+else if(d.mote==\"update\"){{const w=await G(\"next\"),n=await G(\"now\");if(!w)return p.postMessage(false);\
+await K(\"now\",w);await K(\"next\");await caches.delete(P+n);p.postMessage(true);await T({{mote:\"switched\",build:w}})}}}})())}});",
+        p = json_str(&prefix),
+        b = back.join(",")
+    ) + if push { PUSH } else { "" }
 }
 
 /// Standard base64, for wasm carried inside a page.

@@ -239,6 +239,8 @@ pub struct Guard {
     /// The `requires` test, when one was written.
     pub test: Option<Expr>,
     pub limit: Option<Limit>,
+    /// `cors=…` on a `server route`: which other origins' pages may ask it (`routes.rs`).
+    pub cors: Option<(Expr, Pos)>,
 }
 
 /// `rollup daily by name, day count, uniq(who)`: a fact's table of counts kept as rows come in.

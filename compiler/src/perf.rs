@@ -36,6 +36,8 @@ impl Call {
             "SH" => "csv and xlsx".into(),
             "PB" => "pdf".into(),
             "A2" => "crypto.argon2id".into(),
+            "KEM" => "crypto.mlkem768".into(),
+            "POW" => "crypto.pow".into(),
             "MP" => "vid (reading and writing MP4)".into(),
             n => format!("fn {}", n.trim_start_matches('$')),
         }

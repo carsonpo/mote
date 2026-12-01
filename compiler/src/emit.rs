@@ -198,6 +198,10 @@ pub struct Gen {
     pub c3: c3::State,
     /// The program asks for `app.access()`: the build keeps the access report in the back end.
     pub e3_access: bool,
+    /// The app says `update=ask` (`app.check()`, `app.update()` and `on app.update` are its words);
+    /// and the page says `app.build()`: the service worker then keeps the build's list too.
+    pub ask_said: bool,
+    pub build_asked: bool,
     pub errs: Vec<Diag>,
     scopes: Vec<HashMap<String, K>>,
     /// A number for each scope, never given twice.
@@ -273,6 +277,8 @@ pub struct Gen {
     pub(crate) fail_vars: Vec<(String, bool)>,
     /// The fns that run in a worker when called from where that is possible.
     pub off_fns: HashSet<String>,
+    /// Every fn whose text is sent to the workers (the `off` ones, and what they call).
+    pub worker_fns: HashSet<String>,
     /// The `server fn`s: a call from the page is sent to the back end.
     pub server_fns: HashSet<String>,
     /// The fns the page may not call at all: an `extern server fn` (another back end answers
@@ -390,6 +396,8 @@ impl Gen {
         Gen {
             c3: Default::default(),
             e3_access: false,
+            ask_said: false,
+            build_asked: false,
             errs: Vec::new(),
             scopes: vec![HashMap::new()],
             serials: vec![0],
@@ -431,6 +439,7 @@ impl Gen {
             awaited: false,
             fail_vars: Vec::new(),
             off_fns: HashSet::new(),
+            worker_fns: HashSet::new(),
             server_fns: HashSet::new(),
             peer_fns: HashSet::new(),
             extern_rets: HashMap::new(),
@@ -849,6 +858,17 @@ impl Gen {
             {
                 self.u("RT");
                 "RT.v".into()
+            }
+            // `route.fragment`: what stands after `#` in the address, followed. Where routes are after
+            // `#` it is the route, and there is none.
+            Expr::Member(o, name, _)
+                if name == "fragment" && matches!(&**o, Expr::Id(r, _) if r == "route" && self.lookup(r).is_none()) =>
+            {
+                if self.server_mode {
+                    return "\"\"".into();
+                }
+                self.u("RTF");
+                "RTF.v".into()
             }
             // `route.origin`, `route.url`: where the page is. On the back end `route.origin`
             // is where the caller reached it.
@@ -1516,6 +1536,31 @@ impl Gen {
             if let Some((model, as_me)) = self.model_recv(recv) {
                 return self.model_call(&model, m, args, as_me);
             }
+            // `crypto.aes.…`, `crypto.x25519.…`, `crypto.ed25519.…`, `crypto.mlkem768.…`: a page's and
+            // the back end's alike (runtime/shared/keys.mote). The first three are the host's, called
+            // where they are written; ML-KEM is a battery.
+            if let Expr::Member(top, group, _) = &**recv {
+                if crate::types::keys::GROUPS.contains(&group.as_str())
+                    && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none())
+                {
+                    let a = self.args(args);
+                    let op = |ops: &[&str]| ops.iter().position(|o| o == m).unwrap_or(0);
+                    let (part, op) = match group.as_str() {
+                        "aes" => ("AES", op(&["seal", "open", "key"])),
+                        "x25519" => ("X25", op(&["keyPair", "shared"])),
+                        "ed25519" => ("EDS", op(&["keyPair", "sign", "verify"])),
+                        _ => ("KEM", op(&["keyPair", "encaps", "decaps"])),
+                    };
+                    self.u(part);
+                    if part == "KEM" {
+                        self.off_used = true;
+                        self.batteries.insert("mlkem");
+                        let k = self.token(true);
+                        return self.wait(format!("W(\"KEM\",[{op},{a}]{k})"));
+                    }
+                    return self.wait(format!("{part}({op},{a})"));
+                }
+            }
             // `crypto.jwt.read(token)`, `crypto.jwt.verify(token, keys, {…})`: the back end's (sign.mote).
             if matches!(&**recv, Expr::Member(top, word, _) if word == "jwt" && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none()))
             {
@@ -1583,6 +1628,7 @@ impl Gen {
                     let a = self.args(args);
                     return match m.as_str() {
                         "supported" => "PKS()".into(),
+                        "prfSupported" => self.wait("PKP()".into()),
                         "create" => self.wait(format!("PKC({a})")),
                         _ => self.wait(format!("PKG({a})")),
                     };
@@ -1990,6 +2036,17 @@ impl Gen {
                     self.u("RTA");
                     return format!("RTL({})", self.args(args));
                 }
+                // `route.setFragment(text)`: what stands after `#`, changed where it stands;
+                // `route.takeFragment()`: what the address had there, which the page took out of it
+                // before anything else ran (the script `build.rs` writes first in a page that asks).
+                if ns == "route" && matches!(m.as_str(), "setFragment" | "takeFragment") && self.lookup(ns).is_none() {
+                    if self.server_mode {
+                        return "\"\"".into();
+                    }
+                    let f = if m == "setFragment" { "RTFS" } else { "RTT" };
+                    self.u(if m == "setFragment" { "RTF" } else { "RTT" });
+                    return format!("{f}({})", self.args(args));
+                }
                 // `route.query("q")`: a value of the address's query, followed; `route.setQuery({q})` changes it.
                 if ns == "route" && matches!(m.as_str(), "query" | "setQuery") && self.lookup(ns).is_none() {
                     if self.server_mode {
@@ -2095,6 +2152,7 @@ impl Gen {
                         "signOutAll" => "AUX",
                         "create" => "AUCR",
                         "setEmail" => "AUSE",
+                        "limit" => "AULT",
                         "verified" => "AUVQ",
                         "setVerified" => "AUVS",
                         // Acting as someone: begun by the back end, ended by either side.
@@ -2129,6 +2187,7 @@ impl Gen {
                                 | "actor"
                                 | "create"
                                 | "setEmail"
+                                | "limit"
                                 | "verified"
                                 | "setVerified"
                                 | "secondFactor"
@@ -2259,6 +2318,26 @@ impl Gen {
                                 let data = self.expr(&args[0]);
                                 return self.wait(format!("MD5({data})"));
                             }
+                            // (SHA-3, SHAKE and BLAKE2b, written out: the ML-KEM battery's and argon2id's,
+                            // which are made of them. runtime/shared/keys.mote)
+                            if let Some(Expr::Str(k)) = args.get(1) {
+                                if let Some(which) = crate::types::keys::WRITTEN_HASHES.iter().position(|w| w == k) {
+                                    let data = self.expr(&args[0]);
+                                    let how = args.get(2).map(|h| self.expr(h));
+                                    self.off_used = true;
+                                    let t = self.token(true);
+                                    if which == 4 {
+                                        self.u("A2");
+                                        self.batteries.insert("argon2");
+                                        let how = how.unwrap_or("{}".into());
+                                        return self.wait(format!("W(\"A2\",[{data},0,{{blake2b:{how}}}]{t})"));
+                                    }
+                                    self.u("KEM");
+                                    self.batteries.insert("mlkem");
+                                    let length = how.map(|h| format!(",({h}).length")).unwrap_or_default();
+                                    return self.wait(format!("W(\"KEM\",[3,{data},{which}{length}]{t})"));
+                                }
+                            }
                             self.u("SHA");
                             return self.wait(format!("SHA({a})"));
                         }
@@ -2300,6 +2379,18 @@ impl Gen {
                         "random" => {
                             self.u("RND");
                             return format!("RND({a})");
+                        }
+                        "randomBytes" => {
+                            self.u("RNB");
+                            return format!("RNB({a})");
+                        }
+                        // The search a proof of work is: a battery, as argon2id is.
+                        "pow" => {
+                            self.u("POW");
+                            self.off_used = true;
+                            self.batteries.insert("pow");
+                            let k = self.token(true);
+                            return self.wait(format!("W(\"POW\",[{a}]{k})"));
                         }
                         _ => return "0".into(),
                     }
@@ -3449,6 +3540,11 @@ impl Gen {
                         _ => 0,
                     };
                     self.tok = *pure || self.newest == 1;
+                    // (A fn the workers are sent is the same text there, where no run of an action
+                    // is: what it waits for, a `crypto` call, is waited for plainly.)
+                    if self.worker_fns.contains(name) {
+                        (self.newest, self.tok) = (0, false);
+                    }
                     let me = self.bid(name, |k| matches!(k, K::Func));
                     self.cur = Summary::default();
                     self.push();
@@ -3534,6 +3630,10 @@ impl Gen {
                         self.u("RTC");
                         self.rtc = true;
                         out.push_str(&format!("RTCH(${name});"));
+                    } else if name.starts_with("on$app$update$") {
+                        // A newer build waits (or the worker that keeps the build was changed): heard from the service worker.
+                        self.u("APU");
+                        out.push_str(&format!("APU(${name});"));
                     } else if name.starts_with("on$notify$opened$") {
                         // A notification pressed: heard from the service worker (which `NT` has the build carry).
                         self.u("NT");
@@ -3767,7 +3867,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                             hit |= e3::waits(r, &locals);
                             hit |= outside::waits(r, &locals);
                             // (`crypto.jwt.read(…)`, `crypto.jwt.verify(…)`.)
-                            hit |= matches!(&**r, Expr::Member(top, w, _) if w == "jwt" && matches!(&**top, Expr::Id(n, _) if n == "crypto" && !locals.contains(n)));
+                            hit |= matches!(&**r, Expr::Member(top, w, _) if (w == "jwt" || crate::types::keys::GROUPS.contains(&w.as_str())) && matches!(&**top, Expr::Id(n, _) if n == "crypto" && !locals.contains(n)));
                             hit |= crate::types::call_key(r).is_some_and(|k| waits.contains(&k));
                             hit |= matches!(&**r, Expr::Id(ns, _) if !locals.contains(ns))
                                 && matches!(&**r, Expr::Id(ns, _) if matches!(ns.as_str(), "db" | "fs" | "zip" | "img" | "proc")
@@ -3777,7 +3877,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                                 || (ns == "net" && m != "public")
                                 || (ns == "tcp" && m != "pools")
                                 || ns == "ws"
-                                || (ns == "crypto" && !matches!(m.as_str(), "random" | "equal" | "crc32"))
+                                || (ns == "crypto" && !matches!(m.as_str(), "random" | "randomBytes" | "equal" | "crc32"))
                                 || (ns == "vid" && m != "close")
                                 || (ns == "scan" && m == "read")
                                 || ns == "aud"
@@ -3986,6 +4086,19 @@ fn loops(ss: &[Stmt]) -> bool {
     })
 }
 
+/// Whether any of the fns the workers are sent calls `crypto`: its parts go with them then.
+pub fn worker_crypto(body: &Body, sent: &[String]) -> bool {
+    body.items.iter().any(|it| match it {
+        Item::Func { name, params, body, .. } if sent.contains(name) => {
+            let own = declared(params, body);
+            let mut hit = false;
+            walk_stmts(body, &mut |e| hit |= matches!(e, Expr::Id(n, _) if n == "crypto" && !own.contains(n)));
+            hit
+        }
+        _ => false,
+    })
+}
+
 /// Which fns run in a worker, and every fn the worker needs.
 ///
 /// A fn can leave the main thread when it uses only its parameters, its own
@@ -4065,6 +4178,30 @@ pub fn find_off(
             break;
         }
     }
+    // `crypto` is a worker's too, for a fn written `off fn` and for what it calls: its calls are
+    // the host's own or a battery's, and none touches the page. (A fn that says nothing is not
+    // sent away for it: only one that would have left before leaves by itself.)
+    let own_crypto = body.items.iter().any(|it| match it {
+        Item::State { name, .. }
+        | Item::Derive { name, .. }
+        | Item::Resource { name, .. }
+        | Item::Func { name, .. } => name == "crypto",
+        _ => false,
+    });
+    let known = |n: &str| known(n) || (n == "crypto" && !own_crypto);
+    let before_crypto = able;
+    let mut able: HashSet<String> = fs.iter().map(|f| f.name.clone()).collect();
+    loop {
+        let before = able.len();
+        for f in &fs {
+            if !f.free.iter().all(|n| known(n) || able.contains(n)) {
+                able.remove(f.name);
+            }
+        }
+        if able.len() == before {
+            break;
+        }
+    }
     for f in fs.iter().filter(|f| f.thread == 1 && !able.contains(f.name)) {
         let mut bad: Vec<&String> = f.free.iter().filter(|n| !known(n) && !able.contains(*n)).collect();
         bad.sort();
@@ -4102,7 +4239,7 @@ pub fn find_off(
         }
     }
     let leaves = |f: &&F| {
-        able.contains(f.name)
+        (before_crypto.contains(f.name) || (f.thread == 1 && able.contains(f.name)))
             && heavy.contains(f.name)
             && (f.thread < 3 || matches!(f.thread, 11 | 12))
             && !back.contains(f.name)

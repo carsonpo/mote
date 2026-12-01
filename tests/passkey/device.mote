@@ -1,0 +1,161 @@
+// A device record: a key the device remembers, kept under secrets that only a passkey's PRF
+// output releases, so that either of two passkeys unlocks it. Written in Mote with `crypto.aes`
+// and `crypto.hkdf`, and round-tripped: `mote test device.mote`, part of tests/all.sh
+// real_passkey_prf. No browser is in it: an authenticator's PRF is HMAC-SHA-256 of a secret of
+// the credential's and the salt (CTAP2 hmac-secret, as WebAuthn asks it), which `pretendPrf`
+// does; the same record made from a real passkey's output is tests/passkey/local.mote in Chrome.
+//
+//   lock(secret, info, label, data) = { nonce, ct = AES-256-GCM(HKDF(secret, "device record", info, 32), nonce, data,
+//                                                               aad = "device record/" ‖ label ‖ hex(salt)) }
+app "Device record"
+
+shape DeviceLock
+  nonce: string
+  ct: string
+
+shape DevicePasskey
+  id: string
+  kind: string
+  created: number
+  lock: DeviceLock
+
+shape DeviceRecord
+  // 32 random bytes, shared by all of the record's authenticators (base64).
+  prfSalt: string
+  passkeys: DevicePasskey[]
+  dk: DeviceLock
+  sealed: DeviceLock
+  quick: bool
+
+shape DeviceSecrets
+  accountKey: bytes
+  loc: bytes?
+  enc: bytes?
+
+fn deviceRandom(n: number): bytes = crypto.randomBytes(n)
+
+// HKDF(secret, "device record", info, 32): one key for each layer of the record.
+fn deviceKey(secret: bytes, info: string): bytes = crypto.hkdf(secret, {salt: "device record", info, length: 32})?
+
+// "device record/" ‖ label ‖ hex(salt): what binds a record to one account.
+fn deviceAad(label: string, saltHex: string): string = `device record/${label}${saltHex}`
+
+// AES-256-GCM under the key and a fresh 12-byte nonce, both kept as base64.
+fn deviceWrap(key: bytes, data: bytes, aad: string): DeviceLock
+  let nonce = crypto.randomBytes(12)
+  return {nonce: nonce.base64(), ct: (crypto.aes.seal(key, nonce, data, {aad})?).base64()}
+
+fn deviceUnwrap(key: bytes, lock: DeviceLock, aad: string): bytes?
+  let nonce = bytes.base64(lock.nonce) else none
+  let sealed = bytes.base64(lock.ct) else none
+  if nonce == none || sealed == none || nonce.length != 12 return none
+  return crypto.aes.open(key, nonce, sealed, {aad}) else none
+
+fn deviceLock(secret: bytes, info: string, label: string, data: bytes, saltHex: string): DeviceLock = deviceWrap(deviceKey(secret, info)?, data, deviceAad(label, saltHex))?
+
+fn deviceUnlock(secret: bytes, info: string, label: string, lock: DeviceLock, saltHex: string): bytes? = deviceUnwrap(deviceKey(secret, info)?, lock, deviceAad(label, saltHex))
+
+// The device key under one authenticator's PRF output; under the vault key (the escrow).
+fn deviceWrapKey(prf: bytes, dk: bytes, saltHex: string): DeviceLock = deviceLock(prf, "device-wrap", "device-key", dk, saltHex)?
+
+fn deviceUnwrapKey(prf: bytes, lock: DeviceLock, saltHex: string): bytes?
+  let dk = deviceUnlock(prf, "device-wrap", "device-key", lock, saltHex)?
+  return dk == none || dk.length != 32 ? none : dk
+
+fn deviceEscrow(enc: bytes, dk: bytes, saltHex: string): DeviceLock = deviceLock(enc, "device-escrow", "device-escrow", dk, saltHex)?
+
+fn deviceRecover(enc: bytes, lock: DeviceLock, saltHex: string): bytes?
+  let dk = deviceUnlock(enc, "device-escrow", "device-escrow", lock, saltHex)?
+  return dk == none || dk.length != 32 ? none : dk
+
+// The account's key, or it and two more keys (for an unlock with no password).
+fn deviceSeal(dk: bytes, accountKey: bytes, loc: bytes?, enc: bytes?, saltHex: string): DeviceLock = deviceLock(dk, "device-secrets", "device-secrets", loc == none || enc == none ? accountKey : bytes.join([accountKey, loc, enc]), saltHex)?
+
+fn deviceOpen(dk: bytes, lock: DeviceLock, saltHex: string): DeviceSecrets?
+  let d = deviceUnlock(dk, "device-secrets", "device-secrets", lock, saltHex)?
+  if d == none return none
+  if d.length == 16 return {accountKey: d, loc: none, enc: none}
+  if d.length == 80 return {accountKey: d.slice(0, 16), loc: d.slice(16, 48), enc: d.slice(48)}
+  return none
+
+// A record's first passkey: a new device key, wrapped by it, escrowed, and sealing the account's key.
+fn deviceNew(id: string, kind: string, prf: bytes, prfSalt: bytes, accountKey: bytes, loc: bytes?, enc: bytes, saltHex: string): DeviceRecord
+  let dk = deviceRandom(32)
+  return {prfSalt: prfSalt.base64(), passkeys: [{id, kind, created: 1767225600, lock: deviceWrapKey(prf, dk, saltHex)?}], dk: deviceEscrow(enc, dk, saltHex)?, sealed: deviceSeal(dk, accountKey, loc, loc == none ? none : enc, saltHex)?, quick: loc != none}
+
+// Another passkey, in an unlocked session: the escrow gives the device key, so only the new
+// authenticator is touched.
+fn deviceAdd(record: DeviceRecord, id: string, kind: string, prf: bytes, enc: bytes, saltHex: string): DeviceRecord?
+  let dk = deviceRecover(enc, record.dk, saltHex)?
+  if dk == none return none
+  return {...record, passkeys: [...record.passkeys, {id, kind, created: 1767225600, lock: deviceWrapKey(prf, dk, saltHex)?}]}
+
+// To unlock: the record of whichever passkey answered, its PRF output, the device key, the secrets.
+fn deviceUnlocked(record: DeviceRecord, id: string, prf: bytes, saltHex: string): DeviceSecrets?
+  let found = record.passkeys.find(p => p.id == id)
+  if found == none return none
+  let dk = deviceUnwrapKey(prf, found.lock, saltHex)?
+  return dk == none ? none : deviceOpen(dk, record.sealed, saltHex)?
+
+// What an authenticator makes of a salt (WebAuthn's PRF over CTAP2 hmac-secret):
+// HMAC-SHA-256(the credential's secret, SHA-256("WebAuthn PRF" ‖ 0x00 ‖ salt)).
+fn pretendPrf(credential: bytes, salt: bytes): bytes = crypto.hmac(credential, bytes.hex(crypto.hash(bytes.join([bytes("WebAuthn PRF"), bytes.new(1), salt]))?)?)?
+
+// hex(salt) of two accounts (16 bytes of each account's own).
+fn saltOne(): string = "abababababababababababababababab"
+fn saltOther(): string = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+
+test "the device record round-trips: two passkeys, either unlocks, with and without the vault keys"
+  let face = deviceRandom(32)
+  let yubikey = deviceRandom(32)
+  let prfSalt = deviceRandom(32)
+  let accountKey = deviceRandom(16)
+  let loc = deviceRandom(32)
+  let enc = deviceRandom(32)
+  for quick in [false, true]
+    let first = deviceNew("face-id", "platform", pretendPrf(face, prfSalt)?, prfSalt, accountKey, quick ? loc : none, enc, saltOne())?
+    let both = deviceAdd(first, "yubikey-id", "security-key", pretendPrf(yubikey, prfSalt)?, enc, saltOne())?
+    // Kept as the device keeps it (JSON), and read back.
+    let kept = JSON.stringify(both)
+    let record: DeviceRecord = JSON.parse(kept)?
+    expect [record.passkeys.map(p => `${p.id} ${p.kind}`).join(", "), record.quick] == ["face-id platform, yubikey-id security-key", quick]
+    // (Nothing of what it protects is in what is kept.)
+    expect [kept.includes(accountKey.base64()), kept.includes(accountKey.hex()), kept.includes(enc.base64())] == [false, false, false]
+    let salt = bytes.base64(record.prfSalt)?
+    for answer in [["face-id", face.hex()], ["yubikey-id", yubikey.hex()]]
+      let open = deviceUnlocked(record, answer[0], pretendPrf(bytes.hex(answer[1])?, salt)?, saltOne())?
+      expect open != none
+      expect open?.accountKey?.hex() == accountKey.hex()
+      expect [open?.loc?.hex() ?? "", open?.enc?.hex() ?? ""] == (quick ? [loc.hex(), enc.hex()] : ["", ""])
+    // A passkey's lock opens with its own authenticator only; another salt of the PRF is another key.
+    expect deviceUnlocked(record, "face-id", pretendPrf(yubikey, salt)?, saltOne()) == none
+    expect deviceUnlocked(record, "face-id", pretendPrf(face, deviceRandom(32))?, saltOne()) == none
+    expect deviceUnlocked(record, "nobody's", pretendPrf(face, salt)?, saltOne()) == none
+    // Bound to the account's salt.
+    expect deviceUnlocked(record, "face-id", pretendPrf(face, salt)?, saltOther()) == none
+
+test "the escrow needs the vault key; removing a passkey takes only its copy"
+  let dk = deviceRandom(32)
+  let enc = deviceRandom(32)
+  let lock = deviceEscrow(enc, dk, saltOne())?
+  expect deviceRecover(enc, lock, saltOne())?.hex() == dk.hex()
+  expect deviceRecover(deviceRandom(32), lock, saltOne()) == none
+  expect deviceRecover(enc, lock, saltOther()) == none
+  let prfSalt = deviceRandom(32)
+  let a = deviceRandom(32)
+  let b = deviceRandom(32)
+  let accountKey = deviceRandom(16)
+  let one = deviceNew("a", "platform", pretendPrf(a, prfSalt)?, prfSalt, accountKey, none, enc, saltOne())?
+  // (Without the vault key, no passkey is added.)
+  expect deviceAdd(one, "b", "security-key", pretendPrf(b, prfSalt)?, deviceRandom(32), saltOne()) == none
+  let two = deviceAdd(one, "b", "security-key", pretendPrf(b, prfSalt)?, enc, saltOne())?
+  let left: DeviceRecord = {...two, passkeys: two?.passkeys?.filter(p => p.id != "a") ?? []}
+  expect deviceUnlocked(left, "a", pretendPrf(a, prfSalt)?, saltOne()) == none
+  expect deviceUnlocked(left, "b", pretendPrf(b, prfSalt)?, saltOne())?.accountKey?.hex() == accountKey.hex()
+
+test "the layers are apart: one secret opens no other layer's record"
+  let x = deviceRandom(32)
+  let wrapped = deviceWrapKey(x, deviceRandom(32), saltOne())?
+  expect deviceUnwrapKey(x, wrapped, saltOne()) != none
+  expect deviceRecover(x, wrapped, saltOne()) == none
+  expect deviceOpen(x, wrapped, saltOne()) == none

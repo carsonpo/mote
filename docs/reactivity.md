@@ -408,7 +408,7 @@ before the wait (what is written there stays), or use an ordinary action.
 
 Heavy work leaves the main thread without the program saying so.
 
-**Batteries** (`img`, `zip`, `crypto.argon2id`, `scan`, `search`, `syntax`,
+**Batteries** (`img`, `zip`, `crypto.argon2id`, `crypto.mlkem768`, `crypto.pow`, `scan`, `search`, `syntax`,
 `font`, `vid`'s file work) always run in a worker ([internals.md](internals.md#batteries)).
 
 **A fn of your own** runs in a worker when all of these hold
@@ -458,6 +458,12 @@ column gap=8 padding=16
 - `main fn` keeps a fn on the main thread whatever it does.
 - `off fn` sends it to a worker even if it is light. An `off fn` that reads
   state is refused (`H084`: pass it in as a parameter).
+- An `off fn`, and what it calls, may call [`crypto`](data.md#keys-of-the-pages-own):
+  hashes, key derivation, sealing and opening, key exchange, signatures, a
+  proof of work, all in the worker. It then waits, as the call of it does
+  anyway. Nothing else that waits is a worker's (`net`, `db`, a model, a
+  `server fn`). A fn that says nothing is never sent away because it calls
+  `crypto`: say `off fn`.
 
 ### Said once, for a file or a package
 

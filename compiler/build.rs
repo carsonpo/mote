@@ -86,6 +86,9 @@ fn main() {
         // round ones, the statistical and financial ones, treemap, sunburst and Sankey.
         ("plot", "opt-level=z"),
         ("layouts", "opt-level=z"),
+        // ML-KEM-768 and the proof-of-work search: for speed, as argon2id is (both are small).
+        ("mlkem", "opt-level=3"),
+        ("pow", "opt-level=3"),
     ] {
         let src = format!("../batteries/{name}/lib.rs");
         // (The fuller chart battery is the plot battery's code with its rarer charts kept: `rare`.)

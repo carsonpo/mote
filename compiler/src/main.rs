@@ -57,6 +57,7 @@ mod perf;
 #[path = "../../batteries/plot/core.rs"]
 #[allow(dead_code)]
 mod plot;
+mod policy;
 mod pwa;
 // The `re` engine: the compiler reads written-out patterns with it.
 #[path = "../../batteries/re/core.rs"]
@@ -91,6 +92,8 @@ mod tests_back;
 mod tests_back_more;
 #[cfg(test)]
 mod tests_batteries;
+#[cfg(test)]
+mod tests_crypto;
 #[cfg(test)]
 mod tests_data;
 #[cfg(test)]
@@ -202,6 +205,8 @@ const HELP: &str = "mote: .mote in, static HTML out
   mote build [entry] [--out dir]   write an installable app into dir (default: app.mote, dist)
              [--single]            one HTML file: no manifest, no service worker
              [--api]               beside server/api.json (always written), openapi.json and client.ts
+             [--check dir]         build it apart, and say whether dir (a build someone else made, or
+                                   the files a server sends) is the same, byte for byte; writes nothing there
   mote serve [dir] [--port n]      serve a built directory (default: dist, 4870)
   mote dev   [entry] [--port n]    serve it and reload on every save (default: 4870)
   mote check [entry] [--json]      report what is wrong, and the fix
@@ -238,6 +243,7 @@ fn main() -> ExitCode {
     let mut strict = false;
     let (mut api, mut against) = (false, Vec::new());
     let (mut access, mut access_name): (bool, Option<String>) = (false, None);
+    let mut check_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -262,6 +268,16 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 against.push(PathBuf::from(v));
+                i += 1;
+            }
+            "--check" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!(
+                        "mote: --check needs the folder to hold the build against: `mote build app.mote --check dist`"
+                    );
+                    return ExitCode::from(2);
+                };
+                check_dir = Some(PathBuf::from(v));
                 i += 1;
             }
             "--drop" => {
@@ -297,6 +313,7 @@ fn main() -> ExitCode {
     }
     let entry = PathBuf::from(pos.first().map(|s| s.as_str()).unwrap_or("app.mote"));
     match args.first().map(|s| s.as_str()) {
+        Some("build") if check_dir.is_some() => check_build(&entry, &check_dir.unwrap_or_default(), single, api),
         Some("build") => match build::compile(&entry, if single { Mode::Single } else { Mode::Pwa }) {
             Ok(o) => {
                 if let Err(e) = build::keep_lock(&o) {
@@ -434,6 +451,49 @@ fn main() -> ExitCode {
                         ),
                         Err(why) => eprintln!("mote: the pages were not written drawn ({why}); the back end still draws them when it runs"),
                     }
+                }
+                // What names the build (policy.rs): `build.txt`, a line for each file a browser is sent
+                // with its SHA-256, as the files now stand in the folder; the build's hash is the
+                // SHA-256 of that list. (A page that is one file is its own list: nothing is written.)
+                if !single {
+                    let mut names: Vec<String> = all.iter().map(|f| f.0.clone()).collect();
+                    names.extend(
+                        o.drawn
+                            .iter()
+                            .filter(|p| p.as_str() != "/")
+                            .map(|p| format!("{}/index.html", p.trim_matches('/'))),
+                    );
+                    let mut listed: Vec<(String, Vec<u8>)> = Vec::new();
+                    for name in names.into_iter().filter(|n| policy::listed(n)) {
+                        if let Ok(bytes) = std::fs::read(out.join(&name)) {
+                            listed.push((name, bytes));
+                        }
+                    }
+                    // (The pages a build wrote drawn carry the hash of their drawing's styles: a host that
+                    // reads `_headers` is told them too, or its header would refuse what the page's own allows.)
+                    let headers = out.join(policy::HEADERS_FILE);
+                    if let Ok(was) = std::fs::read_to_string(&headers) {
+                        let mut now = was.clone();
+                        for (name, bytes) in listed.iter().filter(|f| f.0.ends_with(".html")) {
+                            let _ = name;
+                            now = policy::with_styles_of(&now, &String::from_utf8_lossy(bytes));
+                        }
+                        if now != was {
+                            let _ = std::fs::write(&headers, now);
+                        }
+                    }
+                    let list = policy::build_list(&listed);
+                    let path = out.join(policy::BUILD_FILE);
+                    if let Err(e) = std::fs::write(&path, &list) {
+                        eprintln!("mote: can't write {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                    println!("{}  the build's hash: {}", path.display(), policy::build_hash(&list));
+                } else {
+                    println!(
+                        "the build's hash (the page's own SHA-256): {}",
+                        policy::hex(&policy::sha256(o.html.as_bytes()))
+                    );
                 }
                 // The models: who may do what from the page, so that it is seen.
                 if let Some(m) = &o.models {
@@ -625,7 +685,8 @@ fn main() -> ExitCode {
             Ok(parts) => {
                 match pos.first() {
                     Some(name) => match parts.iter().find(|p| &p.name == name) {
-                        Some(p) => println!("{}", p.js),
+                        // (`--strict`: as a page that says `policy=strict` and `update=ask` carries it.)
+                        Some(p) => println!("{}", sys::pick(&p.js, if strict { "SA" } else { "" })),
                         None => {
                             eprintln!("mote: no part `{name}` is written in Mote");
                             return ExitCode::FAILURE;
@@ -633,12 +694,17 @@ fn main() -> ExitCode {
                     },
                     None => {
                         for p in &parts {
-                            println!("{:8} {:6} bytes  needs {}", p.name, p.js.len(), p.needs.join(" "));
+                            println!(
+                                "{:8} {:6} bytes  needs {}",
+                                p.name,
+                                sys::pick(&p.js, "").len(),
+                                p.needs.join(" ")
+                            );
                         }
                         println!(
                             "ok: {} parts, {} bytes",
                             parts.len(),
-                            parts.iter().map(|p| p.js.len()).sum::<usize>()
+                            parts.iter().map(|p| sys::pick(&p.js, "").len()).sum::<usize>()
                         );
                     }
                 }
@@ -1016,6 +1082,35 @@ fn get_page(port: u16, path: &str) -> Result<(u16, Vec<u8>), String> {
 /// moment at a port of its own, asked for each address, and what it sends is the file at that
 /// address (`index.html`, `about/index.html`). The page as built is kept as `server/index.html`,
 /// which the back end draws from when it is run. How many were written.
+/// A page drawn where it was built, without the address it was drawn at. The back end that
+/// draws it writes each page's whole address into what a shared link shows (`og:url`, the
+/// canonical link, the picture's address): here that is this machine's, at a port taken for
+/// the moment, which is no address of the site's and another one at every build. The tags of
+/// the page's head that name it are left out. (A build that knows where the site will live
+/// says so: `url=` on `app`, or MOTE_URL set as it is built, and then no tag names this one.)
+fn unaddressed(page: Vec<u8>, port: u16) -> Vec<u8> {
+    let Ok(text) = String::from_utf8(page.clone()) else { return page };
+    let here = format!("http://127.0.0.1:{port}");
+    let head_end = text.find("<style>").unwrap_or(0);
+    if !text[..head_end].contains(&here) {
+        return page;
+    }
+    let (head, rest) = text.split_at(head_end);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(open) = head[at..].find('<').map(|i| at + i) {
+        let close = head[open..].find('>').map(|i| open + i + 1).unwrap_or(head.len());
+        out.push_str(&head[at..open]);
+        if !head[open..close].contains(&here) {
+            out.push_str(&head[open..close]);
+        }
+        at = close;
+    }
+    out.push_str(&head[at..]);
+    out.push_str(rest);
+    out.into_bytes()
+}
+
 fn draw_pages(out: &std::path::Path, paths: &[String]) -> Result<usize, String> {
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|l| l.local_addr())
@@ -1051,7 +1146,7 @@ fn draw_pages(out: &std::path::Path, paths: &[String]) -> Result<usize, String> 
             let (status, body) = get_page(port, path)?;
             // (One that was not drawn there goes as built: nothing is written for it.)
             if status == 200 && body.windows(18).any(|w| w == b"<div id=mote-ahead") {
-                pages.push((path, body));
+                pages.push((path, unaddressed(body, port)));
             }
         }
         Ok(pages)
@@ -1074,6 +1169,90 @@ fn draw_pages(out: &std::path::Path, paths: &[String]) -> Result<usize, String> 
         }
     }
     Ok(pages.len())
+}
+
+/// `mote build app.mote --check dir`: the program is built apart (by this same compiler, into a
+/// folder beside `dir` that is removed after), and every file of the two is held against the
+/// other. Status 0 when `dir` is that build, byte for byte, with nothing more in it; 1 with a line
+/// for each file that differs, is missing, or is there and is no file of the build.
+fn check_build(entry: &std::path::Path, dir: &std::path::Path, single: bool, api: bool) -> ExitCode {
+    fn walk(root: &std::path::Path, rel: &str, all: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(root.join(rel)) else { return };
+        for e in rd.flatten() {
+            let name = format!("{rel}{}", e.file_name().to_string_lossy());
+            if e.path().is_dir() {
+                walk(root, &format!("{name}/"), all);
+            } else {
+                all.push(name);
+            }
+        }
+    }
+    if !dir.is_dir() {
+        eprintln!("mote: --check: {} is no folder", dir.display());
+        return ExitCode::from(2);
+    }
+    let apart = dir.with_file_name(format!(
+        ".mote-check-{}-{}",
+        dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
+    ));
+    let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mote"));
+    let mut build = std::process::Command::new(me);
+    build.arg("build").arg(entry).arg("--out").arg(&apart);
+    if single {
+        build.arg("--single");
+    }
+    if api {
+        build.arg("--api");
+    }
+    let built = build.stdout(std::process::Stdio::null()).status();
+    if !matches!(built, Ok(s) if s.success()) {
+        let _ = std::fs::remove_dir_all(&apart);
+        eprintln!("mote: --check: {} did not build", entry.display());
+        return ExitCode::FAILURE;
+    }
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    walk(&apart, "", &mut ours);
+    walk(dir, "", &mut theirs);
+    ours.sort();
+    theirs.sort();
+    let mut wrong = Vec::new();
+    for name in &ours {
+        match (std::fs::read(apart.join(name)), std::fs::read(dir.join(name))) {
+            (Ok(a), Ok(b)) if a == b => {}
+            (Ok(a), Ok(b)) => wrong.push(format!(
+                "differs  {name}  (this build {}, there {})",
+                &policy::hex(&policy::sha256(&a))[..16],
+                &policy::hex(&policy::sha256(&b))[..16]
+            )),
+            _ => wrong.push(format!("missing  {name}")),
+        }
+    }
+    for name in theirs.iter().filter(|n| !ours.contains(n)) {
+        wrong.push(format!("extra    {name}  (no file of this build)"));
+    }
+    let hash = std::fs::read_to_string(apart.join(policy::BUILD_FILE)).map(|l| policy::build_hash(&l)).ok();
+    let _ = std::fs::remove_dir_all(&apart);
+    if wrong.is_empty() {
+        println!(
+            "{} is this build of {}, byte for byte: {} file(s){}",
+            dir.display(),
+            entry.display(),
+            ours.len(),
+            hash.map(|h| format!("; the build's hash: {h}")).unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+    for line in &wrong {
+        println!("{line}");
+    }
+    println!(
+        "{} is not this build of {}: {} file(s) differ, are missing or are extra",
+        dir.display(),
+        entry.display(),
+        wrong.len()
+    );
+    ExitCode::FAILURE
 }
 
 fn report(errs: &[diag::Diag], json: bool) -> ExitCode {

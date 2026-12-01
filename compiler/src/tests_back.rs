@@ -446,3 +446,46 @@ fn a_fn_that_sleeps_waits_and_so_do_its_callers() {
     let (_, server) = ok("fn slow(n: number): number\n  time.sleep(5)\n  return n\nfn told(): string = `${slow(2)}`\nserver fn f(): string requires anyone\n  return told()\naction go\n  log(f()?)\nbutton \"go\" press=go\n");
     assert!(server.contains("async function $told(){return `${(await $slow.call(this,2))}`;}"), "{server}");
 }
+
+#[test]
+fn a_route_answers_head_and_says_which_origins_may_ask() {
+    // HEAD is a method a route may take; a GET route's row is as it always was.
+    let (_, server) = ok(&route("HEAD \"/api/x\"(req)", "  return {status: 200}"));
+    assert!(server.contains("[[\"HEAD\",\"/api/x\",$route$HEAD$1_1]]"), "{server}");
+    let no = |line: &str| said(&route(line, "  return {text: \"x\"}"));
+    assert!(no("HEAD \"/\"(req)").contains("H120]: `HEAD /` is the page itself"), "{}", no("HEAD \"/\"(req)"));
+    assert!(no("TRACE \"/api/x\"(req)").contains("GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS"));
+    // `cors=`: the sixth of the route's row, after its word and its guard (none where there is none).
+    let row = |line: &str| {
+        let (_, server) = ok(&route(line, "  return {text: \"x\"}"));
+        server[server.find("SRV(").unwrap()..].lines().next().unwrap_or("").to_string()
+    };
+    assert!(row("GET \"/api/x\"(req) cors=\"*\"").contains("$route$GET$1_1,null,null,{\"o\":[\"*\"]}]"));
+    assert!(row("GET \"/api/x\"(req) requires anyone cors=\"https://app.example\"")
+        .contains("$route$GET$1_1,\"anyone\",null,{\"o\":[\"https://app.example\"]}]"));
+    assert!(row("PUT \"/api/x\"(req) requires signedIn limit 5 per minute cors=[\"https://a.example\", \"http://localhost:5173\"]")
+        .contains("\"signedIn\",{l:[5,60,0]},{\"o\":[\"https://a.example\",\"http://localhost:5173\"]}]"));
+    assert!(row("GET \"/api/x\"(req) cors=setting.list(\"APP_ORIGINS\")").contains("{\"o\":{\"s\":\"APP_ORIGINS\"}}]"));
+    assert!(row("POST \"/api/x\"(req) cors={origins: [\"https://a.example\"], headers: [\"Content-Type\", \"x-key\"], expose: [\"ETag\"], maxAge: 120, credentials: true}")
+        .contains("{\"o\":[\"https://a.example\"],\"h\":[\"content-type\",\"x-key\"],\"x\":[\"etag\"],\"a\":120,\"c\":1}]"));
+    // What is wrong with one is said, with the forms it has.
+    let bad = no("GET \"/api/x\"(req) cors=\"app.example\"");
+    assert!(
+        bad.contains("H356]: `app.example` is not an origin") && bad.contains("cors=setting.list(\"APP_ORIGINS\")"),
+        "{bad}"
+    );
+    assert!(no("GET \"/api/x\"(req) cors=\"https://app.example/path\"").contains("H356]"));
+    assert!(no("GET \"/api/x\"(req) cors=env(\"ORIGIN\")").contains("H356]: `cors=` says which origins may ask"));
+    assert!(no("GET \"/api/x\"(req) cors={headers: [\"x-key\"]}")
+        .contains("H356]: `cors=` says which origins may ask: `origins` is missing"));
+    assert!(no("GET \"/api/x\"(req) cors={origins: \"*\", credentials: true}")
+        .contains("H356]: `cors=` with `credentials: true` names its origins"));
+    assert!(no("GET \"/api/x\"(req) cors={origins: \"*\", maxAge: 100000}").contains("H356]: `maxAge` of `cors=`"));
+    assert!(
+        no("GET \"/api/x\"(req) cors={origins: \"*\", methods: [\"GET\"]}").contains("H356]: `cors=` has no `methods`")
+    );
+    assert!(
+        no("GET \"/api/x\"(req) cors={origins: \"*\", headers: [\"x key\"]}").contains("H356]: `headers` of `cors=`")
+    );
+    assert!(no("OPTIONS \"/api/x\"(req) cors=\"*\"").contains("H356]: an `OPTIONS` route answers the preflight itself"));
+}

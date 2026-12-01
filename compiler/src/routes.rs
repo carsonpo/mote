@@ -11,7 +11,7 @@
 use crate::ast::*;
 use crate::diag::Diag;
 
-pub const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+pub const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 /// What the back end answers itself, before any route: a route cannot start with these.
 pub const OWN: &[&str] = &["rpc", "live", "file", "server"];
 
@@ -69,13 +69,18 @@ pub fn check(body: &Body, files: &[String], errs: &mut Vec<Diag>) {
     }
     let mut seen: Vec<(String, String, u32)> = Vec::new();
     for it in &body.items {
-        let Item::Func { name, thread: 8, every, params: ps, pos, .. } = it else { continue };
+        let Item::Func { name, thread: 8, every, params: ps, guard, pos, .. } = it else { continue };
         let (method, pattern) = of(name, every);
+        if let Some((said, at)) = guard.as_ref().and_then(|g| g.cors.as_ref()) {
+            if let Err((msg, fix)) = cors_plan(said, &method) {
+                errs.push(Diag::new(*at, "H356", &msg).fix(fix));
+            }
+        }
         let mut bad = |msg: String, fix: &str| errs.push(Diag::new(*pos, "H120", &msg).fix(fix));
         if !METHODS.contains(&method.as_str()) {
             bad(
                 format!("`{method}` is not a method a route answers"),
-                "GET, POST, PUT, PATCH, DELETE or OPTIONS, in capitals",
+                "GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS, in capitals (a `GET` route answers `HEAD` too, with no body)",
             );
             continue;
         }
@@ -134,17 +139,23 @@ pub fn check(body: &Body, files: &[String], errs: &mut Vec<Diag>) {
             );
         }
         seen.push((method.clone(), pattern.clone(), pos.0));
-        // A GET is also how a browser asks for the page and for a file.
-        if method == "GET" {
+        // A GET is also how a browser asks for the page and for a file (and a HEAD asks after one).
+        if method == "GET" || method == "HEAD" {
             let mine = pattern.trim_start_matches('/');
             if pattern == "/" || mine == "index.html" {
-                bad(format!("`GET {pattern}` is the page itself"), "give the route a path of its own: `\"/api/…\"`");
+                bad(
+                    format!("`{method} {pattern}` is the page itself"),
+                    "give the route a path of its own: `\"/api/…\"`",
+                );
             } else if let Some(f) = files.iter().find(|f| overlap(&format!("/{f}"), &pattern)) {
                 let fix = "a route is asked before a file is looked for, so the file would never be served: give the route a first part of its own (`\"/api/:name\"`)";
-                bad(format!("`GET {pattern}` would stand in front of the file `/{f}`, which ships with the page"), fix);
+                bad(
+                    format!("`{method} {pattern}` would stand in front of the file `/{f}`, which ships with the page"),
+                    fix,
+                );
             } else if let Some(p) = pages.iter().find(|p| p.as_str() != "*" && overlap(p, &pattern)) {
                 let fix = "someone who opens that address would be given the route's answer and not the page: give the route a first part of its own (`\"/api/…\"`)";
-                bad(format!("`GET {pattern}` is also an address of the page (`route \"{p}\"`)"), fix);
+                bad(format!("`{method} {pattern}` is also an address of the page (`route \"{p}\"`)"), fix);
             }
         }
     }
@@ -154,4 +165,142 @@ pub fn check(body: &Body, files: &[String], errs: &mut Vec<Diag>) {
 fn same_shape(a: &str, b: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x == y || (x.starts_with(':') && y.starts_with(':')))
+}
+
+const CORS_FIX: &str = "cors=\"*\" (any origin), cors=\"https://app.example\", cors=[\"https://a.example\", \"https://b.example\"], cors=setting.list(\"APP_ORIGINS\") (a setting's list, read as the back end starts), or a record: cors={origins: …, headers: [\"content-type\"], expose: [\"etag\"], maxAge: 600, credentials: true}";
+
+/// One origin written out: `*`, or a scheme, a host and perhaps a port, and nothing after.
+fn origin_ok(o: &str) -> bool {
+    if o == "*" {
+        return true;
+    }
+    let Some((scheme, rest)) = o.split_once("://") else { return false };
+    !scheme.is_empty()
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+}
+
+/// A header's name: a token of HTTP.
+fn header_ok(h: &str) -> bool {
+    !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+}
+
+/// A list of texts written out (`["a", "b"]`), each passing `ok`.
+fn texts(e: &Expr, ok: fn(&str) -> bool) -> Option<Vec<String>> {
+    let Expr::Array(items) = e else { return None };
+    items
+        .iter()
+        .map(|i| match i {
+            Expr::Str(s) if ok(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The origins of a `cors=`: `(their JSON, whether `*` is written among them)`.
+fn cors_origins(e: &Expr) -> Result<(String, bool), (String, &'static str)> {
+    let bad = |o: &str| {
+        (
+            format!("`{o}` is not an origin: a scheme, a host and perhaps a port, with no path (`https://app.example`), or `*`"),
+            CORS_FIX,
+        )
+    };
+    match e {
+        Expr::Str(o) => {
+            if !origin_ok(o) {
+                return Err(bad(o));
+            }
+            Ok((format!("[{}]", crate::diag::json_str(o)), o == "*"))
+        }
+        Expr::Array(items) => {
+            let mut out = Vec::new();
+            for i in items {
+                match i {
+                    Expr::Str(o) if origin_ok(o) => out.push(crate::diag::json_str(o)),
+                    Expr::Str(o) => return Err(bad(o)),
+                    _ => return Err(("the origins of `cors=` are written out, each in quotes".into(), CORS_FIX)),
+                }
+            }
+            let any = items.iter().any(|i| matches!(i, Expr::Str(o) if o == "*"));
+            Ok((format!("[{}]", out.join(",")), any))
+        }
+        // `setting.list("APP_ORIGINS")`: read as the back end starts, as a rule reads one.
+        Expr::Call(c, args) if matches!(&**c, Expr::Member(o, f, false) if f == "list" && matches!(&**o, Expr::Id(n, _) if n == "setting")) => {
+            match args.as_slice() {
+                [Expr::Str(key)] if !key.is_empty() => Ok((format!("{{\"s\":{}}}", crate::diag::json_str(key)), false)),
+                _ => Err(("`setting.list` takes a setting's name written out".into(), CORS_FIX)),
+            }
+        }
+        _ => Err(("`cors=` says which origins may ask: written out, or a setting's list".into(), CORS_FIX)),
+    }
+}
+
+/// What a route's `cors=` says, as the runtime reads it (part `RTE` of `runtime/server/serve.mote`):
+/// `{"o": origins, "h": headers a request may carry, "x": headers a script may read, "a": seconds
+/// a preflight's answer is kept, "c": 1 with the cookie}`. Or what is wrong with it, and the fix.
+pub fn cors_plan(said: &Expr, method: &str) -> Result<String, (String, &'static str)> {
+    if method == "OPTIONS" {
+        return Err((
+            "an `OPTIONS` route answers the preflight itself: `cors=` goes on the routes it is asked about".into(),
+            "take `cors=` off this route (its answer's headers are its own), or take the route away: a path whose routes say `cors=` answers `OPTIONS` by itself",
+        ));
+    }
+    let Expr::Object(fields) = said else {
+        let (o, _) = cors_origins(said)?;
+        return Ok(format!("{{\"o\":{o}}}"));
+    };
+    let mut parts = Vec::new();
+    let (mut any, mut cookie, mut origins) = (false, false, false);
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("origins", v) => {
+                let (o, star) = cors_origins(v)?;
+                any = star;
+                origins = true;
+                parts.push(format!("\"o\":{o}"));
+            }
+            ("headers" | "expose", v) => {
+                let Some(names) = texts(v, header_ok) else {
+                    return Err((format!("`{k}` of `cors=` is a list of headers' names, written out"), CORS_FIX));
+                };
+                let names: Vec<String> = names.iter().map(|n| crate::diag::json_str(&n.to_ascii_lowercase())).collect();
+                parts.push(format!("\"{}\":[{}]", if k == "headers" { "h" } else { "x" }, names.join(",")));
+            }
+            ("maxAge", Expr::Num(n))
+                if n.parse::<f64>().is_ok_and(|n| n >= 0.0 && n.fract() == 0.0 && n <= 86400.0) =>
+            {
+                parts.push(format!("\"a\":{n}"));
+            }
+            ("maxAge", _) => {
+                return Err((
+                    "`maxAge` of `cors=` is how many seconds a browser may keep a preflight's answer: a whole number, 86400 at most".into(),
+                    CORS_FIX,
+                ));
+            }
+            ("credentials", Expr::Bool(b)) => {
+                cookie = *b;
+                if *b {
+                    parts.push("\"c\":1".into());
+                }
+            }
+            ("credentials", _) => return Err(("`credentials` of `cors=` is `true` or `false`".into(), CORS_FIX)),
+            _ => {
+                return Err((
+                    format!("`cors=` has no `{k}`: it has origins, headers, expose, maxAge and credentials"),
+                    CORS_FIX,
+                ))
+            }
+        }
+    }
+    if !origins {
+        return Err(("`cors=` says which origins may ask: `origins` is missing".into(), CORS_FIX));
+    }
+    if any && cookie {
+        return Err((
+            "`cors=` with `credentials: true` names its origins: a browser refuses the cookie's answer to `*`, and any site's page could ask as the person signed in".into(),
+            "name the origins that may ask as the person signed in: origins: [\"https://app.example\"], or a setting's list",
+        ));
+    }
+    Ok(format!("{{{}}}", parts.join(",")))
 }

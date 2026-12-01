@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 mod c3;
 mod e3;
+pub mod keys;
 mod outside;
 mod pdf;
 mod picks;
@@ -1593,7 +1594,7 @@ impl Checker {
             }
             Expr::Member(o, name, _) if matches!(&**o, Expr::Id(r, _) if r == "route" && self.lookup(r).is_none()) => {
                 match name.as_str() {
-                    "path" | "url" if self.server => {
+                    "path" | "url" | "fragment" if self.server => {
                         let fix = "the back end has `route.origin` (where the caller reached it); pass the rest as an argument";
                         self.err(
                             self.at(e),
@@ -1602,9 +1603,9 @@ impl Checker {
                             Some(fix),
                         );
                     }
-                    "path" | "url" | "origin" => {}
+                    "path" | "url" | "origin" | "fragment" => {}
                     _ => {
-                        let fix = "route has path, url, origin, link(path), query(name) and setQuery({name: value})";
+                        let fix = "route has path, url, origin, fragment, link(path), query(name), setQuery({name: value}), setFragment(text) and takeFragment()";
                         self.err(self.at(e), "H063", &format!("route has no field `{name}`"), Some(fix));
                     }
                 }
@@ -2455,6 +2456,15 @@ impl Checker {
             if let Some((model, as_me)) = self.model_recv(recv) {
                 return self.model_call(&model, m, args, p, as_me);
             }
+            // `crypto.aes.seal(…)`, `crypto.x25519.shared(…)`, `crypto.ed25519.sign(…)`,
+            // `crypto.mlkem768.encaps(…)`: types/keys.rs.
+            if let Expr::Member(top, group, _) = &**recv {
+                if keys::GROUPS.contains(&group.as_str())
+                    && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none())
+                {
+                    return self.keys_call(group, m, args, p);
+                }
+            }
             // `crypto.jwt.read(token)`, `crypto.jwt.verify(token, keys, {aud, iss, leeway})`: a token another
             // service signed, taken apart (nothing checked), or checked and then its payload.
             if matches!(&**recv, Expr::Member(top, word, _) if word == "jwt" && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none()))
@@ -2873,21 +2883,39 @@ impl Checker {
                         // An account with no password, made by the back end's own code; its address
                         // changed; whether that address was shown to be theirs. The back end's alone.
                         ("auth", "create") => {
-                            self.auth_texts(
-                                args,
-                                1,
-                                "`auth.create` takes an email",
-                                "auth.create(email): a new account with no password, {id, email}; nobody is signed in by it",
-                                p,
-                            );
+                            // (`auth.create()`: an account with no address either.)
+                            if !args.is_empty() {
+                                self.auth_texts(
+                                    args,
+                                    1,
+                                    "`auth.create` takes an email, or nothing",
+                                    "auth.create(email): a new account with no password, {id, email}; nobody is signed in by it. auth.create(): one with no address either",
+                                    p,
+                                );
+                            }
                             Y::Fail(Box::new(Y::Rec(vec![("id".into(), Y::Str), ("email".into(), Y::Str)])))
                         }
                         ("auth", "setEmail") => {
+                            // (`auth.setEmail(userId, none)`: no address at all.)
+                            let fix = "auth.setEmail(userId, email): the account's address is now that one; auth.setEmail(userId, none): it has none";
+                            if args.len() != 2 {
+                                self.err(p, "H064", "`auth.setEmail` takes someone's id and an email", Some(fix));
+                            }
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "what an `auth` call takes");
+                            }
+                            if let Some(a) = args.get(1) {
+                                self.fit(a, &opt(Y::Str), "what an `auth` call takes");
+                            }
+                            Y::Fail(Box::new(Y::None))
+                        }
+                        // A try at a sign-in of the program's own, counted as `auth.signIn` counts its own.
+                        ("auth", "limit") => {
                             self.auth_texts(
                                 args,
-                                2,
-                                "`auth.setEmail` takes someone's id and an email",
-                                "auth.setEmail(userId, email): the account's address is now that one",
+                                1,
+                                "`auth.limit` takes what the try is for",
+                                "auth.limit(key)?: a try at signing in is counted, by the caller's address and by `key` (an address, a sign-in name), as auth.signIn counts its own; over the limit it fails with kind \"limited\"",
                                 p,
                             );
                             Y::Fail(Box::new(Y::None))
@@ -2961,7 +2989,7 @@ impl Checker {
                                 p,
                                 "H063",
                                 &format!("auth has no `{m}`"),
-                                Some("auth has signUp, signIn, signOut, me, owed, changePassword; and in a `server fn` find, setPassword, signInAs, signOutAll, create, setEmail, verified, setVerified, secondFactor, hasSecondFactor, secondPassed, secondAt, keyMake, keys, keyRevoke, token, jwks, rotateKeys, bearer, importUsers; and for acting as someone `auth.as` and `auth.actor` there, `auth.asEnd` and `auth.acting` in a page"),
+                                Some("auth has signUp, signIn, signOut, me, owed, changePassword; and in a `server fn` find, setPassword, signInAs, signOutAll, create, setEmail, verified, setVerified, limit, secondFactor, hasSecondFactor, secondPassed, secondAt, keyMake, keys, keyRevoke, token, jwks, rotateKeys, bearer, importUsers; and for acting as someone `auth.as` and `auth.actor` there, `auth.asEnd` and `auth.acting` in a page"),
                             );
                             Y::Unknown
                         }
@@ -3116,12 +3144,48 @@ impl Checker {
                                 Y::None
                             }
                         }
+                        // What stands after `#` in the address: put there (`setFragment`), or read and
+                        // taken out of the address in one step (`takeFragment`).
+                        ("route", "setFragment" | "takeFragment") => {
+                            let fix = if m == "setFragment" {
+                                "route.setFragment(\"plans\"), or route.setFragment(\"\") to take it away: the entry of the history is changed where it stands"
+                            } else {
+                                "let key = route.takeFragment(): what the address had after `#`, which the page took out of it as it opened; \"\" when there was none"
+                            };
+                            match (m.as_str(), args) {
+                                ("setFragment", [a]) => {
+                                    self.fit(a, &Y::Str, "the text to stand after `#`");
+                                }
+                                ("takeFragment", []) => {}
+                                ("setFragment", _) => self.err(
+                                    p,
+                                    "H064",
+                                    "`route.setFragment` takes one thing: the text to stand after `#`",
+                                    Some(fix),
+                                ),
+                                _ => self.err(p, "H064", "`route.takeFragment` takes nothing", Some(fix)),
+                            }
+                            if self.server {
+                                let fix = "what stands after `#` never reaches a back end: read it in the page, and pass on what the back end may know";
+                                self.err(
+                                    p,
+                                    "H092",
+                                    &format!("`route.{m}` is the page's: a `server fn` has none"),
+                                    Some(fix),
+                                );
+                            }
+                            if m == "setFragment" {
+                                Y::None
+                            } else {
+                                Y::Str
+                            }
+                        }
                         ("route", _) => {
                             self.err(
                                 p,
                                 "H063",
                                 &format!("route has no `{m}` to call"),
-                                Some("route has link(path), query(name), setQuery({name: value}), and the values path, url, origin"),
+                                Some("route has link(path), query(name), setQuery({name: value}), setFragment(text), takeFragment(), and the values path, url, origin, fragment"),
                             );
                             Y::Unknown
                         }
@@ -3217,22 +3281,35 @@ impl Checker {
                         }
                         // Passkeys in the page: made, used, and whether there are any.
                         ("passkey", "create" | "get") => {
-                            let fix = "passkey.create(options)? with the options a `server fn` made (passkeyRegisterBegin); passkey.get(options)? likewise (passkeySignInBegin)";
+                            let fix = "passkey.create(options)? with the options a `server fn` made (passkeyRegisterBegin) or the page's own; passkey.get(options)? likewise (passkeySignInBegin)";
                             if args.len() != 1 {
                                 self.err(
                                     p,
                                     "H064",
-                                    &format!("`passkey.{m}` takes the options the back end made"),
+                                    &format!("`passkey.{m}` takes its options, and nothing else"),
                                     Some(fix),
                                 );
                             }
                             self.each(args);
+                            // (What the PRF extension gave: bytes, or none where it was not asked or not had.)
+                            let prf = |made: bool| {
+                                let mut fields =
+                                    vec![("first".to_string(), opt(Y::Bytes)), ("second".to_string(), opt(Y::Bytes))];
+                                if made {
+                                    fields.insert(0, ("enabled".into(), Y::Bool));
+                                }
+                                ("prf".to_string(), Y::Rec(fields))
+                            };
                             Y::Fail(Box::new(if m == "create" {
                                 Y::Rec(vec![
                                     ("id".into(), Y::Str),
                                     ("clientData".into(), Y::Str),
                                     ("attestation".into(), Y::Str),
                                     ("transports".into(), Y::Array(Box::new(Y::Str))),
+                                    ("authenticator".into(), Y::Str),
+                                    ("aaguid".into(), Y::Str),
+                                    ("attachment".into(), Y::Str),
+                                    prf(true),
                                 ])
                             } else {
                                 Y::Rec(vec![
@@ -3241,8 +3318,16 @@ impl Checker {
                                     ("authenticator".into(), Y::Str),
                                     ("signature".into(), Y::Str),
                                     ("userHandle".into(), Y::Str),
+                                    ("attachment".into(), Y::Str),
+                                    prf(false),
                                 ])
                             }))
+                        }
+                        ("passkey", "prfSupported") => {
+                            if !args.is_empty() {
+                                self.err(p, "H064", "`passkey.prfSupported` takes nothing", None);
+                            }
+                            Y::Fail(Box::new(Y::Bool))
                         }
                         ("passkey", "supported") => {
                             if !args.is_empty() {
@@ -3255,7 +3340,7 @@ impl Checker {
                                 p,
                                 "H063",
                                 &format!("passkey has no `{m}`"),
-                                Some("passkey has create, get, supported"),
+                                Some("passkey has create, get, supported, prfSupported"),
                             );
                             Y::Unknown
                         }
@@ -4055,11 +4140,23 @@ impl Checker {
                             }
                             if m == "hash" {
                                 self.hash_kind(args.get(1), "crypto.hash(data, \"sha512\")", p, true);
-                                if args.len() > 2 {
+                                // (A SHAKE's length, BLAKE2b's length and key: only where that hash is written out.)
+                                let more = matches!(args.get(1), Some(Expr::Str(k)) if matches!(k.as_str(), "shake128" | "shake256" | "blake2b"));
+                                if let (true, Some(how)) = (more, args.get(2)) {
+                                    let t = Y::Rec(vec![
+                                        ("length".into(), opt(Y::Num)),
+                                        ("key".into(), Y::Opt(Box::new(Y::Unknown))),
+                                    ]);
+                                    self.fit(how, &t, "how `crypto.hash` is made");
+                                }
+                                if args.len() > if more { 3 } else { 2 } {
                                     self.err(p, "H064", "`crypto.hash` takes a text or bytes, and which hash", None);
                                 }
+                                Y::Fail(Box::new(Y::Str))
+                            } else {
+                                // (Hex, or bytes where its options say `bytes: true`: types/keys.rs.)
+                                Y::Fail(Box::new(self.argon2_gives(args.get(2), p)))
                             }
-                            Y::Fail(Box::new(Y::Str))
                         }
                         // A keyed hash (RFC 2104), as bytes: `.hex()` writes it out.
                         ("crypto", "hmac") => {
@@ -4203,6 +4300,7 @@ impl Checker {
                             Y::Num
                         }
                         ("crypto", "random") => Y::Str,
+                        ("crypto", "randomBytes" | "pow") => self.keys_plain(m, args, p),
                         // An element held through `ref=`: where it is scrolled to, how big it and its content are.
                         // Text to a tree: {kind, value, from, to, text, children}, or its leaves in order.
                         ("syntax", "parse" | "grammar") => Y::Fail(Box::new(Y::Unknown)),
@@ -4604,7 +4702,7 @@ impl Checker {
                                 p,
                                 "H063",
                                 &format!("crypto has no `{m}`"),
-                                Some("crypto has argon2id, hash, hmac, equal, crc32, random, pbkdf2, hkdf; and on the back end sign, verify, keyPair, thumbprint, cert, seal, open, encrypt, decrypt, and jwt.read, jwt.verify, jwt.sign"),
+                                Some("crypto has argon2id, hash, hmac, equal, crc32, random, randomBytes, pbkdf2, hkdf, pow, aes.seal, aes.open, aes.key, x25519.keyPair, x25519.shared, ed25519.keyPair, ed25519.sign, ed25519.verify, mlkem768.keyPair, mlkem768.encaps, mlkem768.decaps; and on the back end sign, verify, keyPair, thumbprint, cert, seal, open, encrypt, decrypt, and jwt.read, jwt.verify, jwt.sign"),
                             );
                             Y::Unknown
                         }
@@ -6433,10 +6531,16 @@ impl Checker {
             if k == "md5" && !md5 {
                 let msg = "MD5 is only `crypto.hash`'s, for a protocol that still asks for it: it is broken for anything that is signed";
                 self.err(p, "H064", msg, Some(fix));
+            } else if md5 && crate::types::keys::WRITTEN_HASHES.contains(&k.as_str()) {
+                // (SHA-3, SHAKE and BLAKE2b: `crypto.hash`'s, where they are written out. types/keys.rs)
             } else if k != "md5" && !["sha1", "sha256", "sha384", "sha512"].contains(&k.as_str()) {
                 let msg = format!(
                     "`\"{k}\"` is not a hash: there are sha1, sha256, sha384 and sha512{}",
-                    if md5 { ", and md5" } else { "" }
+                    if md5 {
+                        ", and for crypto.hash sha3-256, sha3-512, shake128, shake256, blake2b and md5"
+                    } else {
+                        ""
+                    }
                 );
                 self.err(p, "H064", &msg, Some(fix));
             }
@@ -7181,6 +7285,15 @@ impl Checker {
                             let msg = "`on rtc.message` is handed what a peer sent, and who: one value";
                             let fix = "on rtc.message(m: {room: string, from: string, data: json})";
                             self.err(*pos, "H116", msg, Some(fix));
+                        }
+                    }
+                    if name.starts_with("on$app$update$") {
+                        let quiet = Checker { errs: Vec::new(), ..self.shallow() }.params(params, types, *pos);
+                        let heard = Y::Rec(vec![("build".into(), Y::Str), ("forced".into(), Y::Bool)]);
+                        if quiet.len() != 1 || !self.fits(&heard, &quiet[0]) {
+                            let msg = "`on app.update` is handed the build that waits: one value";
+                            let fix = "on app.update(u: {build: string, forced: bool})";
+                            self.err(*pos, "H369", msg, Some(fix));
                         }
                     }
                     if name.starts_with("on$notify$opened$") && params.len() != 1 {

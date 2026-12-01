@@ -40,9 +40,24 @@ pub unsafe extern "C" fn alloc(n: usize) -> usize {
 }
 
 /// 0, or why not: 1 the salt is under 8 bytes, 2 a parameter is out of range,
-/// 3 there is not enough memory, 4 the tag is under 4 bytes.
+/// 3 there is not enough memory, 4 the tag is under 4 bytes. `key` is Argon2's secret value K
+/// and `ad` its associated data X (RFC 9106 section 3.1): each may be of no bytes.
 #[no_mangle]
-pub unsafe extern "C" fn hash(pwd: *const u8, pwd_len: usize, salt: *const u8, salt_len: usize, t: u32, m: u32, p: u32, out: *mut u8, out_len: usize) -> i32 {
+pub unsafe extern "C" fn hash(
+    pwd: *const u8,
+    pwd_len: usize,
+    salt: *const u8,
+    salt_len: usize,
+    t: u32,
+    m: u32,
+    p: u32,
+    out: *mut u8,
+    out_len: usize,
+    key: *const u8,
+    key_len: usize,
+    ad: *const u8,
+    ad_len: usize,
+) -> i32 {
     if salt_len < 8 {
         return 1;
     }
@@ -60,13 +75,33 @@ pub unsafe extern "C" fn hash(pwd: *const u8, pwd_len: usize, salt: *const u8, s
     argon2id(
         core::slice::from_raw_parts(pwd, pwd_len),
         core::slice::from_raw_parts(salt, salt_len),
-        &[],
-        &[],
+        core::slice::from_raw_parts(key, key_len),
+        core::slice::from_raw_parts(ad, ad_len),
         t,
         m,
         p,
         core::slice::from_raw_parts_mut(mem as *mut u64, words),
         core::slice::from_raw_parts_mut(out, out_len),
     );
+    0
+}
+
+/// BLAKE2b (RFC 7693) of `data`, `out_len` bytes of it (1 to 64), with a key of 0 to 64 bytes.
+/// 0, or 1 where a length is out of range.
+#[no_mangle]
+pub unsafe extern "C" fn blake2b(
+    data: *const u8,
+    len: usize,
+    key: *const u8,
+    key_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    if out_len < 1 || out_len > 64 || key_len > 64 {
+        return 1;
+    }
+    let mut b = Blake2b::keyed(out_len, core::slice::from_raw_parts(key, key_len));
+    b.update(core::slice::from_raw_parts(data, len));
+    b.finish(core::slice::from_raw_parts_mut(out, out_len));
     0
 }

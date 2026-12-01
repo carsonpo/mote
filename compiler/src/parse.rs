@@ -355,12 +355,18 @@ impl Parser {
                 "on" if (matches!(&self.at(1).t, T::Id(k) if k == "rtc")
                     && matches!(&self.at(3).t, T::Id(k) if k == "message")
                     || matches!(&self.at(1).t, T::Id(k) if k == "notify")
-                        && matches!(&self.at(3).t, T::Id(k) if k == "opened"))
+                        && matches!(&self.at(3).t, T::Id(k) if k == "opened")
+                    || matches!(&self.at(1).t, T::Id(k) if k == "app")
+                        && matches!(&self.at(3).t, T::Id(k) if k == "update"))
                     && matches!(self.at(2).t, T::P("."))
                     && matches!(self.at(4).t, T::P("(")) =>
                 {
-                    let what =
-                        if matches!(&self.at(1).t, T::Id(k) if k == "rtc") { "rtc$message" } else { "notify$opened" };
+                    // (And a newer build that waits, where the app says `update=ask`: `on app.update(u: {build: string, forced: bool})`.)
+                    let what = match &self.at(1).t {
+                        T::Id(k) if k == "rtc" => "rtc$message",
+                        T::Id(k) if k == "app" => "app$update",
+                        _ => "notify$opened",
+                    };
                     for _ in 0..4 {
                         self.bump();
                     }
@@ -678,7 +684,15 @@ impl Parser {
                         _ => String::new(),
                     };
                     let (params, _) = self.typed_params();
-                    let (requires, guard) = self.guard();
+                    let (requires, mut guard) = self.guard();
+                    // `cors=…`: the other origins whose pages may ask this route (`routes.rs`).
+                    if matches!(&self.at(0).t, T::Id(k) if k == "cors") && matches!(self.at(1).t, T::P("=")) {
+                        let at = self.pos();
+                        self.bump();
+                        self.bump();
+                        let said = self.bin(1);
+                        guard.get_or_insert_with(Default::default).cors = Some((said, at));
+                    }
                     let body = self.block();
                     let types = params.iter().map(|_| Some(Ty::Name("request".into(), pos))).collect();
                     b.items.push(Item::Func {

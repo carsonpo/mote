@@ -73,6 +73,23 @@ What is added to the logic:
 | lists, objects and arguments over several lines | a line end may stand for the comma; there a line that starts with `-`, `+`, `(` or `[` is the next item, not more of the one above |
 | `0xff`, `12n` | numbers |
 
+**What a build asked for.** Two names are settled when a program is built,
+not when it runs: `STRICT` (the app says [`policy=strict`](../docs/delivery.md#the-strict-policy))
+and `ASK` ([`update=ask`](../docs/delivery.md#updates-that-ask)).
+
+| | |
+|---|---|
+| `if STRICT` + a block, and an `else` block or none | The lines of one side are written where the `if` stands, and the other side is not there at all. No `let` and no `fn` under either (a side has no block of its own): call a fn of a part. `if ASK` is the same. |
+| `STRICT ? a : b` | The same in an expression: one of the two is written. |
+| `node.strictHTML = text` | `node.innerHTML = text`; under `STRICT`, `CSPH(node, text)` (part CSP, [page/delivery.mote](page/delivery.mote)), which makes the text's `style=` and `<style>` count under the policy. For text the runtime wrote itself. The part says `uses CSP`. |
+
+A part's JavaScript holds both sides between marks, and `sys::pick` keeps
+one when a program's runtime is put together. So a program that asked for
+neither carries the bytes it carried before these words were there: when
+you add a side, hold `mote runtime <part>` against what it printed before
+(`mote runtime <part> --strict` prints the other side). Write new behaviour
+this way whenever it must cost a page that does not ask for it nothing.
+
 Not there, on purpose: `x++` (write `x += 1`), assignment inside an
 expression, the comma operator, `this`, classes, `switch`, `do…while`, labels,
 regular-expression literals (`new RegExp(r"\s+", "g")`, made once at the

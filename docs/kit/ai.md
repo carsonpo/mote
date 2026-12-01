@@ -240,7 +240,9 @@ Differs, plainly: it takes `html`, not `jsx`. There are no `components` or
 was refused, not a parse error, and there is no `onError`. The frame is
 built with `src="data:…"` and a policy, not `srcdoc` and `sandbox`, which
 Mote's `iframe` does not take: a link inside it opens in a new tab, and
-nothing but the policy stops a form posting.
+nothing but the policy stops a form posting. In an app that says
+[`policy=strict`](../delivery.md#what-is-refused) the frame is refused:
+show such previews from another origin there.
 
 ### Package Info
 

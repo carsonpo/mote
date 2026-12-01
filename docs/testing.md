@@ -479,7 +479,15 @@ Environment:
 | `GPU` | Set to leave the GPU on (WebGL tests). |
 
 What the tests need on the machine: Node, a Chromium (see `CHROME`), and
-Bun for the tests with a back end.
+Bun for the tests with a back end. Two entries need the network once:
+`real_crypto` and `real_crypto_vectors` first run `tests/crypto/fetch.sh`,
+which fetches the published vectors of `crypto`'s standards (NIST's ACVP,
+C2SP's CCTV, BLAKE2's, the Keccak team's, the Argon2 reference's; some 11 MB)
+at pinned commits, checks each file's SHA-256, and keeps them in
+`tests/crypto/vectors/`, which git ignores. Offline, with nothing fetched,
+those two say why and fail; `cargo test` runs without them, and its five
+tests that read them say on one line each that they did not run
+(`tests/crypto/README.md`).
 
 ## Driving a page with no waits
 
@@ -540,6 +548,25 @@ The driver module default-exports `async (page) => string[]`. `page` has:
 After the driver returns, every uncaught exception adds a line
 `page error: …` and every `console.error` a line `console.error: …`. So a
 page that logs an error fails its test without the driver saying anything.
+
+### Violations of a policy
+
+With `VIOLATIONS=1` in its environment, `tests/real.mjs` also gathers what
+the page's Content-Security-Policy refused: every `securitypolicyviolation`
+event of each page it opened, and what the browser's own log says of one
+(which has a worker's too). After the driver's lines it prints a line
+`refused by the policy: <directive> <what>` for each distinct one, and
+`refused by the policy: N in all`. A run of a page built with
+[`policy=strict`](delivery.md#the-strict-policy) is to end `0 in all`.
+
+| Run | What it holds |
+|---|---|
+| `real_policy` | A page under the policy (`tests/policy`): what it sends, what stays open (its own script and styles, a worker, a battery, a listed origin), what is refused (another origin, a script, a `style=`, a `<style>`, text run as code), from a host that sends the headers and from one that sends none. |
+| `real_policy_kit` | The kit's page and its eight galleries (`examples/kit`), built with the policy: each says what `real_kit` and `real_kitall` record, and nothing is refused. |
+| `real_policy_playground` | The playground with its back end, built with the policy: what `real_pg_playground` records, and what is refused, each with its cause. |
+| `real_policy_ahead`, `real_policy_share` | A page the back end draws, and one it sends at a route's own path, under the policy. |
+| `real_update_ask` | [`update=ask`](delivery.md#updates-that-ask): a build kept until the page agrees, a build that is not what its list names, a worker of other bytes, the server gone. |
+| `real_build_same` | [The same build twice](delivery.md#the-same-build-every-time): two folders, two times, two users, homes, locales and time zones; and `mote build --check`. |
 
 ## tests/slowproxy.mjs
 

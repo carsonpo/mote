@@ -332,6 +332,10 @@ pub fn settings_read(body: &Body) -> Vec<(String, Pos)> {
                 if let Some(t) = &g.test {
                     look(t, *pos);
                 }
+                // (A route's `cors=setting.list("APP_ORIGINS")` reads one too.)
+                if let Some((c, at)) = &g.cors {
+                    look(c, *at);
+                }
             }
             _ => {}
         }
@@ -930,6 +934,10 @@ pub fn plan(body: &Body, schema: &Schema, errs: &mut Vec<Diag>) -> Plan {
                 }
             };
             parts.push(format!("l:[{},{},{by}]", l.count, per.unwrap_or(60)));
+        }
+        // (A route that says only `cors=` has nothing at its door: `routes.rs` reads that.)
+        if parts.is_empty() {
+            continue;
         }
         out.guards.insert(name.clone(), format!("{{{}}}", parts.join(",")));
     }

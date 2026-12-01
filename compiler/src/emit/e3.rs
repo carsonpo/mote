@@ -46,6 +46,38 @@ impl Gen {
             let tx = self.atomic.as_ref().map(|t| format!(",{t}")).unwrap_or_default();
             return Some(self.wait(format!("MDGO({name},{},[{parts}],{}{tx})", json_str(m), as_me as u8)));
         }
+        // How the app was delivered (runtime/page/delivery.mote, runtime/server/delivery.mote):
+        // `app.build()` anywhere but a worker; `app.check()` and `app.update()` in a page.
+        if self.e3_free(o, "app") && matches!(m.as_str(), "build" | "check" | "update") {
+            if self.server_mode {
+                if m == "build" {
+                    self.u("APBS");
+                    return Some(self.wait("APBS()".into()));
+                }
+                return Some("0".into());
+            }
+            let f = match m.as_str() {
+                "build" => {
+                    self.u("APB");
+                    self.build_asked = true;
+                    "APB()"
+                }
+                "check" => "APUC()",
+                _ => "APUS()",
+            };
+            if m != "build" {
+                self.u("APU");
+                if !self.ask_said {
+                    self.err(
+                        self.pos,
+                        "H369",
+                        &format!("`app.{m}` is for a build that waits to be asked for, and this app's builds take over by themselves"),
+                        Some("app \"Mail\" update=ask"),
+                    );
+                }
+            }
+            return Some(self.wait(f.into()));
+        }
         let ns = ["models", "app", "auth"].into_iter().find(|ns| self.e3_free(o, ns))?;
         let (part, f): (&'static str, &str) = match (ns, m.as_str()) {
             ("models", "list") => ("MDG", "MDGL"),

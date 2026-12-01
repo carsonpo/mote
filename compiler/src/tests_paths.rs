@@ -92,3 +92,37 @@ fn unsaved_work_is_asked_about() {
     let s = says("root unsaved=3\ntext \"x\"\n");
     assert!(s.contains("H253") && s.contains("a bool, or the words to ask with"), "{s}");
 }
+
+#[test]
+fn what_stands_after_the_hash_is_read_set_and_taken() {
+    let h = ok("app \"X\" routes=paths\nstate key = \"\"\ntask\n  key = route.takeFragment()\ntext route.fragment\nbutton \"x\" press={route.setFragment(\"plans\")}\n");
+    assert!(h.contains("RTT()") && h.contains("RTF.v") && h.contains("RTFS(\"plans\")"), "{h}");
+    // The script that takes it is the page's first, before its `<base>` and every other script.
+    let first = h.find("<script").unwrap_or(0);
+    assert!(
+        h[first..].starts_with(crate::build::TAKE_FRAGMENT) && h.find("<meta charset=utf-8>").unwrap() < first,
+        "{h}"
+    );
+    // A page that only reads or sets it has no such script.
+    let h = ok("app \"X\" routes=paths\ntext route.fragment\n");
+    assert!(!h.contains("MOTEF") && h.contains("RTF.v"), "{h}");
+    // Where routes are after `#`, there is no fragment beside the route.
+    for use_ in [
+        "text route.fragment\n",
+        "button \"x\" press={route.setFragment(\"a\")}\n",
+        "state k = route.takeFragment()\ntext k\n",
+    ] {
+        let s = says(use_);
+        assert!(s.contains("H355") && s.contains("routes are after `#`") && s.contains("routes=paths"), "{s}");
+        let s = says(&format!("app \"X\" routes=hash\n{use_}"));
+        assert!(s.contains("H355"), "{s}");
+    }
+    // (A value of the program's own called `route` is that value.)
+    ok("state route = {fragment: \"x\"}\ntext route.fragment\n");
+    let s = says("app \"X\" routes=paths\nbutton \"x\" press={route.setFragment(3)}\n");
+    assert!(s.contains("H067") && s.contains("the text to stand after `#`"), "{s}");
+    let s = says("app \"X\" routes=paths\nstate k = route.takeFragment(1)\ntext k\n");
+    assert!(s.contains("H064") && s.contains("takes nothing"), "{s}");
+    let s = says("app \"X\" routes=paths\nserver fn f(): string = route.fragment\nserver fn g(): string = route.takeFragment()\ntext \"x\"\n");
+    assert!(s.matches("H092").count() == 2 && s.contains("never reaches a back end"), "{s}");
+}

@@ -169,7 +169,8 @@ fn keyed_hashes_and_a_compare_that_does_not_tell() {
     assert!(bad("crypto.hmac(\"k\", \"d\")?.length.nope").contains("H0"));
     assert!(bad("crypto.equal(\"a\", \"b\").length").contains("H0"));
     assert!(bad("crypto.crc32(\"a\").length").contains("H0"));
-    assert!(bad("crypto.nope()").contains("crypto has argon2id, hash, hmac, equal, crc32, random"));
+    assert!(bad("crypto.nope()")
+        .contains("crypto has argon2id, hash, hmac, equal, crc32, random, randomBytes, pbkdf2, hkdf, pow, aes.seal"));
 }
 
 #[test]

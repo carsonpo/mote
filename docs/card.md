@@ -67,6 +67,10 @@ app "Todos" accent=#0a84ff           title and accent · scheme=dark (or light) 
                                      edges=cover (under a phone's notch and home bar: padding-bottom="max(16px, env(safe-area-inset-bottom))")
                                      render=ahead (the back end sends each page drawn, with its data: back-end.md#a-page-drawn-ahead; with no back end of its own, `mote build` writes `/` and each written-out route drawn, as files)
                                      writes=confirmed (a model's writes from the page wait) · timeout=30000 (ms a call may take; unsaid: no limit)
+                                     policy=strict connect="https://api.x.com wss://relay.x.com" (a Content-Security-Policy made from the build: scripts and styles by hash,
+                                     no unsafe-inline, no unsafe-eval; and HSTS, Referrer-Policy, COOP, Permissions-Policy) · update=ask (a new build waits:
+                                     on app.update(u: {build: string, forced: bool}) · app.check() · app.update()) · app.build() the build's hash, the SHA-256 of
+                                     dist/build.txt · the same source and compiler give the same dist/: mote build app.mote --check dist → docs/delivery.md
 app "Shop" "Cabinets drawn by you"   a second string is the description · a shared link fills itself in (title, Open Graph, Twitter):
                                      share.png (or .jpg, og.png) beside the entry or in public/ is the picture, else the icon (small card)
                                      image="cover.png" (or an address; never SVG: H169) · url="https://shop.example" for a page no back end
@@ -166,6 +170,9 @@ routes  route "/planet/:id" (id is in scope) · route "*" · link "About" href="
         app "X" routes=paths: /planet/mars with the History API (back, forward, scroll put back, href="#id" scrolls); the
         host answers every path with the page (back end, mote dev/serve do; a build writes 404.html) · base="/shop/" below a
         path · from file:// routes stay after # · root unsaved=(dirty) (or the words): beforeunload, and in-app moves ask
+        with routes=paths (else H355): route.fragment what stands after # (reactive) · route.setFragment("x") ("": none; no new
+        entry) · route.takeFragment() read and taken out of the address and the history before any other script of the page
+        runs, handed over once: for a secret another site hands over with go("https://there.example/#…")   markup.md#the-fragment
         lines=2 (two lines, then an ellipsis) · -webkit-line-clamp=3 (a browser's own property) · on a style a word that
         names a fn or an action is CSS's word (flex-wrap=wrap) · preload=none decoding=async fetchpriority=low inputmode=numeric
         enterkeyhint=send · an attribute whose value is none is not written · a popover is its element's next sibling
@@ -266,9 +273,19 @@ and `requires signedIn` · `server live fn` with `live x = f(a) else []` and `ch
 auth.find(email)? {id, email}? · auth.setPassword(userId, password, {keepSessions})? · auth.signInAs(userId)? ·
 auth.signOutAll(userId)?   in a `server fn` only, and unchecked: that fn checks who may (a token kept hashed, a role)
 auth.create(email)? {id, email}: an account with no password (no sign-in by one until `setPassword`) · auth.setEmail(userId, email)? ·
+auth.create()? an account with no address either (email "", `me.email` none in a rule; any number of them) · auth.setEmail(userId, none)? ·
+auth.limit(key)? first in a sign-in fn of the program's own: its tries counted as auth.signIn's are, in the same buckets ·
 auth.verified(userId)? bool: the address was shown to be theirs, which only the program says: auth.setVerified(userId, yes?)?
 use "pkg:google/google.mote" · GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET · GoogleButton (or press=googleSignIn): Continue with Google, into the
   same accounts and sessions; by Google's `sub`; `fn googleMay(who: OidcWho): bool` (false or fail) says who may not → docs/google.md
+use "pkg:passkey/passkey.mote" · press=passkeyAdd press=passkeySignIn · passkeyCheck (a second factor) · passkeyList()? [{id, name, aaguid, backup…}] ·
+  the program may say: fn passkeyMax(user: string): number (how many an account) · fn passkeyPrf(): bool · fn passkeyAttestation(): string
+  (kept, NOT checked) · fn passkeyMay(about: PasskeyAbout): bool                                            second-factor.md#passkeys
+page: passkey.create(options)? {id, clientData, attestation, transports, authenticator, aaguid, attachment, prf {enabled, first?, second?}} ·
+  passkey.get(options)? {id, clientData, authenticator, signature, userHandle, attachment, prf {first?, second?}} · passkey.supported() ·
+  passkey.prfSupported()? · options are WebAuthn's, binary as base64url or bytes; no `server fn` needed (challenge, rp, user.id default) ·
+  extensions: {prf: {eval: {first: salt}}} or {prf: {evalByCredential: {[id]: {first}}}}: prf.first is 32 secret bytes, the same for the same
+  passkey and salt, not enumerable (never sent, logged or kept by accident)                                 second-factor.md#a-key-from-a-passkey-the-prf-extension
 auth.list({search, after, limit})? {rows: [{id, email, made, sessions}], total, next} · auth.sessions(userId)? {who, sessions, actedAs, actingAs}: likewise
 models.list()? · models.of(name).find(f, o)? (past the rules) · models.of(name).as(me).set(key, changes)? (under them): a model named as the program
   runs, rows as json; get one find count has search searchCount add set del · app.info()? {name, build, started, data, snapshots, settings…} · app.access()?
@@ -406,6 +423,10 @@ mote check app.mote --access [Name] [--json]   who may do what: each model opera
 server route POST "/hooks/:token"(req)   + a block: an address for another service; no session assumed
   req.params.token req.query("n") req.header("x-key") req.text()? req.json()? req.bytes()? req.method req.path
   return {status: 201, json: {ok: true}}   or text: / bytes: / headers: {…}; nothing returned is a 204
+  GET HEAD POST PUT PATCH DELETE OPTIONS · a GET route answers HEAD: its status and headers, no body (req.method == "HEAD")
+  · answers are cache-control: no-store unless the route says · cors="*" | "https://app.example" | [origins] |
+  setting.list("APP_ORIGINS") | {origins, headers, expose, maxAge, credentials} last on the line: allow-origin on every
+  answer, the OPTIONS preflight written; from another origin the cookie is nobody's unless credentials (H356)   back-end.md#head
 ```
 zip and img work in a server fn too: an export packed where the data is (returned as bytes, or served by a route), a thumbnail.
 A plain fn is the back end's when only server fns call it (or nothing does yet); called by the page, it is the page's too.
@@ -498,6 +519,14 @@ fs      fs.text(p) fs.bytes(p) fs.write(p, data) fs.list(dir) fs.pick("image/*")
 clip    clipboard.text() clipboard.image() clipboard.put(text or picture) · `paste=` hears a paste     data.md
 store   store.get(k) store.set(k, v) store.remove(k)                            localStorage           data.md
 crypto  crypto.hash(data, "sha512"?) crypto.random(n) crypto.argon2id(password, salt)                   data.md
+        crypto.argon2id(pw, salt, {memory, time, parallelism, length, bytes: true})? bytes · crypto.randomBytes(n) bytes
+        a page's own keys (raw bytes; page, `off fn` and `server fn` alike):                                 data.md#keys-of-the-pages-own
+        crypto.aes.seal(key32, nonce12, data, {aad})? ciphertext then tag (AES-256-GCM; a nonce never twice) · crypto.aes.open(…)?
+        crypto.aes.key(raw)? a key nothing reads back (db.set keeps it) · crypto.x25519.keyPair(seed?)? {private, public} ·
+        crypto.x25519.shared(private, public)? · crypto.ed25519.keyPair(seed?)? · .sign(private, data)? · .verify(public, data, sig)?
+        crypto.mlkem768.keyPair(seed?)? {decaps, encaps, seed} · .encaps(encapsKey)? {ciphertext, shared} · .decaps(decapsKey, ct)?
+        crypto.pow(prefix, {bits: 18})? 16 bytes that give prefix + them a SHA-256 of 18 zero bits · crypto.hash(d, "sha3-256")
+        ("sha3-512" "shake128" "shake256" {length} "blake2b" {length, key}) · an old browser: kind "unsupported" (x25519, ed25519)
         crypto.hash(data, "md5") (a protocol's, never security) · crypto.pbkdf2(pw, salt, {iterations, length})? bytes ·
         crypto.hkdf(key, {salt, info, length})? ·
         back end: crypto.seal(secret("KEY"), data, {aad})? (AES-256-GCM) · crypto.open(…)? · crypto.encrypt(publicKey, data, {alg: "RSA-OAEP-256"})? · crypto.decrypt(privateKey, data, {alg})?

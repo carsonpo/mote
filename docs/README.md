@@ -165,6 +165,7 @@ The server a program brings with it.
 | Page | What it answers |
 |---|---|
 | [back-end.md](back-end.md) | `server fn`, signing in, `live` values, events, notifications, `proc`, `fs.folder`; who may do what (`rule`, `requires`, `limit`, `--access`), `secret()`, acting as someone; `job fn`, `server at`, `server every`; logs, failure kinds, `on failure`, stacks by `.mote` lines, health and stopping; a call answered once; calls to another Mote back end, `api.json`; snapshots, one database for several apps; running it. |
+| [delivery.md](delivery.md) | How a build reaches a browser: the same source and compiler give the same bytes (`mote build --check`), `build.txt` and the build's hash (`app.build()`), `policy=strict` (a Content-Security-Policy made from the build, with HSTS, Referrer-Policy, COOP and Permissions-Policy; `connect=`), `update=ask` (`on app.update`, `app.check()`, `app.update()`), and what none of it protects from. |
 | [calls.md](calls.md) | Calls between browsers: `rtc.join`, a call's peers, mute, camera, screen sharing, messages, `video of=`; `server call` (who may be in a room); STUN and TURN. |
 
 ### Media and drawing
@@ -192,7 +193,7 @@ Packages of ordinary Mote shipped beside the compiler, taken with one `use` line
 | [usage.md](usage.md) | What people do in a program, in its own admin page: `usage=on`, what is collected and what never is, cookies and consent, the web's numbers (visitors, visits, bounces, sources, countries, devices, goals, speed), `track`, the usage extension's panel and questions, several apps in one panel, `server on usage`. |
 | [google.md](google.md) | Continue with Google, an extension: the console's steps, the settings, `GoogleButton`, what is kept, whose account someone from Google is and why, a Workspace domain, `googleMay` (who may come in), shared accounts, running behind a proxy. |
 | [oauth.md](oauth.md) | Signing in with GitHub, Microsoft (tenants, work addresses), Apple, Discord, GitLab, LinkedIn, Slack, any OpenID provider by its issuer, and a connection for each customer (B2B single sign-on); a provider's tokens sealed and refreshed for its API (`oauthToken`); client credentials and the device code; how to check each against the real provider. |
-| [second-factor.md](second-factor.md) | Second factors in `auth` (`auth.owed`, `auth.secondPassed`, `requires secondFactor(10)`); codes from an app (TOTP, recovery codes, a QR code writer); passkeys checked on the back end, and `passkey.create` / `passkey.get` in a page. |
+| [second-factor.md](second-factor.md) | Second factors in `auth` (`auth.owed`, `auth.secondPassed`, `requires secondFactor(10)`); codes from an app (TOTP, recovery codes, a QR code writer); passkeys checked on the back end (how many an account, AAGUIDs, attestation asked for and not checked), and `passkey.create` / `passkey.get` in a page, with or without a back end; a key from a passkey (the PRF extension, `passkey.prfSupported`). |
 | [jwt.md](jwt.md) | A public API's door: API keys (shown once, kept as a hash, scopes, last used, taken back), tokens the back end signs, `/.well-known/jwks.json` and rotation, `requires scope("…")` and `apiCall`. |
 | [magic.md](magic.md) | Signing in by a link or a code in a mail, over the mail extension. |
 | [saml.md](saml.md) | SAML and SCIM: not built, why, what a B2B product loses, what OIDC by issuer covers, and the design they would have. |
@@ -262,6 +263,8 @@ Building, checking, testing, and working on Mote itself.
 | know whether the page is in front, or the person is away | [markup.md](markup.md#in-front-and-at-it) |
 | say what a shared link shows (title, description, picture); open the share sheet | [markup.md](markup.md#a-shared-link), [data.md](data.md#share) (`share()`) |
 | make a link to this page that someone else can open | [markup.md](markup.md#routes) (`route.link`), [back-end.md](back-end.md#what-a-server-fn-can-use) (`route.origin`) |
+| hand a secret to a page of another site, or be handed one, after `#` | [markup.md](markup.md#the-fragment) (`go("https://…/#…")`, `route.takeFragment()`) |
+| let another site's page call a route; answer `HEAD` | [back-end.md](back-end.md#other-origins-cors) (`cors=`), [back-end.md](back-end.md#head) |
 | do something when a value changes | [reactivity.md](reactivity.md#watch) |
 | style something; follow light and dark | [markup.md](markup.md#styles), [markup.md](markup.md#colour-roles) |
 | style on hover, or by the window's width | [markup.md](markup.md#conditional-styles) |
@@ -289,6 +292,7 @@ Building, checking, testing, and working on Mote itself.
 | let people sign in with Google | [google.md](google.md) |
 | let people sign in with GitHub, Microsoft, Apple, Slack, their company's Okta | [oauth.md](oauth.md) |
 | ask for a code from an app, or a passkey | [second-factor.md](second-factor.md) |
+| keep a key under a passkey (the PRF extension), with or without a back end | [second-factor.md](second-factor.md#a-key-from-a-passkey-the-prf-extension) |
 | give a public API keys and tokens | [jwt.md](jwt.md) |
 | let people sign in by a link or a code in a mail | [magic.md](magic.md) |
 | take payments, sell a subscription, bill by usage, pay sellers, hear Stripe's webhooks | [stripe.md](stripe.md) |
@@ -360,6 +364,7 @@ Building, checking, testing, and working on Mote itself.
 | make bytes, write numbers into them, read a binary file | [language.md](language.md#bytes) |
 | read or write a CSV or an Excel workbook; import a spreadsheet into a shape; export one | [tables.md](tables.md) |
 | zip, gzip, zlib, hash | [data.md](data.md#zip), [data.md](data.md#crypto) |
+| encrypt in the page before anything leaves it; exchange keys (X25519, ML-KEM-768); sign (Ed25519); derive a key from a password; a proof of work | [data.md](data.md#keys-of-the-pages-own) |
 | make an invoice or a report as a PDF; read a PDF's text; fill a PDF form; merge or split PDFs | [pdf.md](pdf.md) |
 | show a picture; ship an asset; use an icon | [markup.md](markup.md#pictures-and-assets), [markup.md](markup.md#icons) |
 | resize, crop or encode a picture | [media.md](media.md#img) |
@@ -396,6 +401,10 @@ Building, checking, testing, and working on Mote itself.
 | write a declaration's documentation, shown on hover | [editor-plugin.md](editor-plugin.md#comments-that-document) |
 | see a file's syntax tree; know where a diagnostic ends | [cli.md](cli.md#mote-tree) (`mote tree`, `mote check --json`) |
 | make an installable, offline app | [cli.md](cli.md#mote-build) |
+| build the same bytes twice, and check a folder or a site against the source | [delivery.md](delivery.md#the-same-build-every-time) (`mote build --check`, `build.txt`) |
+| show which build the app is | [delivery.md](delivery.md#buildtxt-and-the-builds-hash) (`app.build()`) |
+| send the page with a strict Content-Security-Policy and the other security headers | [delivery.md](delivery.md#the-strict-policy) (`policy=strict`, `connect=`) |
+| keep an installed app on its build until the person agrees to a new one | [delivery.md](delivery.md#updates-that-ask) (`update=ask`) |
 | make a page agents can use | [agents.md](agents.md) |
 | test a page | [testing.md](testing.md#writing-a-test) |
 | test the back end: rules, hooks, `server fn`s, jobs, with the clock set | [testing.md](testing.md#tests-in-the-program) |
@@ -443,7 +452,7 @@ in a derive or a binding.
 | `fs` | private files; pick (one, many, a folder) and save; `folder` | yes | yes (not pick, save); `folder`, `append`, `exists`, `info`, `entries`, `move`, `mkdir` only there | [data.md](data.md#fs), [back-end.md](back-end.md#folders) |
 | `clipboard` | the system's clipboard: `text`, `image`, `put` | yes | no | [data.md](data.md#clipboard) |
 | `store` | `localStorage` | no | no | [data.md](data.md#persist-and-store) |
-| `crypto` | `hash`, `random`, `argon2id` | yes (`random`: no) | `hash`, `random` | [data.md](data.md#crypto) |
+| `crypto` | `hash` (SHA-2, SHA-3, BLAKE2b), `hmac`, `hkdf`, `pbkdf2`, `argon2id`, `random`, `randomBytes`, `equal`; a page's own keys: `aes.seal` and `open` (AES-256-GCM), `x25519`, `ed25519`, `mlkem768`, `pow` | yes (`random`, `randomBytes`, `equal`, `crc32`: no) | yes, all of these; `sign`, `verify`, `seal`, `open`, `jwt` only there | [data.md](data.md#crypto), [data.md](data.md#keys-of-the-pages-own) |
 | `zip` | gzip, deflate, zlib, .zip files | yes | yes | [data.md](data.md#zip) |
 | `csv` | CSV read (typed, or a piece at a time with `open`) and written | yes (`write`: no) | yes | [tables.md](tables.md#csv) |
 | `xlsx` | Excel workbooks read and written | yes | yes | [tables.md](tables.md#xlsx) |
@@ -465,6 +474,7 @@ in a derive or a binding.
 | `syntax` | text to a tree | yes | yes | [text.md](text.md#syntax) |
 | `font` | font files: facts, layout, outlines, subsets | yes | yes (not `use`) | [text.md](text.md#font) |
 | `pdf` | PDF files: `make` from parts (`text`, `table`, `image`, …), `info`, `read`, `words`, `images`, `fields`, `fill`, `flatten`, `merge`, `pages`, `rotate`, `stamp` | yes (the parts: no) | yes | [pdf.md](pdf.md) |
+| `app` | the app itself: `build` (the build's hash); in a page of an app that says `update=ask`, `check` and `update`; on the back end `info`, `access` | yes | `build`, `info`, `access` | [delivery.md](delivery.md), [back-end.md](back-end.md#what-the-back-end-is) |
 | `auth` | signing in | yes | `me` | [back-end.md](back-end.md#signing-in) |
 | `notify`, `push` | notifications: `allowed`, `enable`, `devices`, `inbox`; to some devices, with data | yes | `notify.send`, `notify.devices` | [back-end.md](back-end.md#notifications), [data.md](data.md#notifications-without-a-back-end) |
 | `el` | an element held through `ref=`; a field's caret and selection | no | no | [events.md](events.md#the-element-itself), [events.md](events.md#a-fields-caret-and-selection) |

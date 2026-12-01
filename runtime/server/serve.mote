@@ -179,7 +179,9 @@ part CTX uses LOG
   let ownOrigins as ctxoo = (process.env.MOTE_ORIGINS ?? "").split(",").map(one => one.trim().replace(new RegExp("/+$"), "").toLowerCase()).filter(one => one)
   let originTold as ctxot = false
 
-  fn originOk(req) as CTXK
+  // (`originOwn`: the same question, and nothing said in the log: a route that says `cors=`
+  // is meant to be asked from other origins.)
+  fn originOwn(req) as CTXW
     let from = req.headers.get("origin")
     if from == none
       return true
@@ -194,6 +196,13 @@ part CTX uses LOG
         return true
     catch
       from = from
+    return false
+
+  fn originOk(req) as CTXK
+    if originOwn(req)
+      return true
+    let from = (req.headers.get("origin") ?? "").toLowerCase()
+    let here = originOf(req).toLowerCase()
     if !originTold && typeof LOG != "undefined"
       originTold = true
       LOG("warn", "a request with the session's cookie came from another origin, and was refused", none, {from, here, words: "if `from` is this app's own address (a proxy in front that changes the host, a second domain), list it in MOTE_ORIGINS; requests like it are refused from here on, and said only at debug"})
@@ -217,15 +226,58 @@ part CTX uses LOG
     return data
 
 // `server route POST "/hooks/:token"(req)`: the addresses the program answers itself.
-// `table` is [[method, path, fn, who may call]…], in the order written: the first whose
-// method and path match answers. A path's `:name` parts are given decoded, as `req.params`.
+// `table` is [[method, path, fn, who may call, its guard, its cors]…], in the order written: the
+// first whose method and path match answers. A path's `:name` parts are given decoded, as
+// `req.params`.
+//
+// HEAD. A `HEAD` is answered by the `server route HEAD` of its path, if one is written; else by
+// the `GET` route there, run as it is (`req.method` is "HEAD") and sent with its status and its
+// headers and no body.
+//
+// `cors=`. What a route says of pages of other origins (routes.rs writes it): {o: the origins
+// that may ask (["*"]: any; {s: KEY}: a setting's list), h: the request headers they may send
+// (none: whatever the preflight asks for), x: the answer's headers their script may read,
+// a: how many seconds a preflight's answer may be kept, c: 1 when the browser may send the
+// session's cookie}. Every answer of such a route, a refusal too, carries
+// `access-control-allow-origin` for an origin that may ask (and never for another: the route
+// still runs, since CORS is the browser's rule and no gate), and an `OPTIONS` at its path that
+// no route of the program's own takes is the preflight's answer, written here. A request from
+// another origin is nobody's, whatever cookie it carries, unless the route says credentials.
 part RTE needs CTX LOG FS DATA uses GRD AUTH
   let routeTable as rtt = none
 
   fn routeParts(table) as rtp
     if !routeTable
-      routeTable = table.map(([method, path, run, rule, guard]) => ({method, path, run, rule, guard, parts: path.split("/")}))
+      routeTable = table.map(([method, path, run, rule, guard, cors]) => ({method, path, run, rule, guard, cors: routeCorsPlan(cors), parts: path.split("/")}))
     return routeTable
+
+  // A route's `cors=`, read once: its origins in lower case with no `/` at the end.
+  fn routeCorsPlan(said) as rtcp
+    if !said
+      return none
+    let listed = Array.isArray(said.o) ? said.o : String(process.env[said.o.s] ?? "").split(",")
+    let origins = listed.map(one => String(one).trim().replace(new RegExp("/+$"), "").toLowerCase()).filter(one => one)
+    // (With the cookie, `*` is no origin: a browser refuses the pair, and so does this.)
+    // (Nor is `null`, which a page from a file or a sandboxed frame says: it names nobody.)
+    return {any: origins.includes("*") && !said.c, origins: origins.filter(one => one != "*" && one != "null"), heads: said.h ?? none, shown: said.x ?? [], age: said.a ?? 600, cookie: !!said.c}
+
+  // Whether the request's origin is one the route's `cors=` lets ask.
+  fn routeCorsMay(cors, req) as rtcm
+    let from = req.headers.get("origin")
+    return from != none && (cors.any || cors.origins.includes(from.toLowerCase()))
+
+  // The headers `cors=` puts on an answer (`pre`: on a preflight's), and whether the origin may ask.
+  fn routeCors(cors, req, headers, pre) as rtco
+    if !cors.any
+      headers.append("vary", "Origin")
+    if !routeCorsMay(cors, req)
+      return false
+    headers.set("access-control-allow-origin", cors.any ? "*" : req.headers.get("origin"))
+    if cors.cookie
+      headers.set("access-control-allow-credentials", "true")
+    if !pre && cors.shown.length
+      headers.set("access-control-expose-headers", cors.shown.join(", "))
+    return true
 
   // What a route returned, as an answer: {status, headers, text | json | bytes | stream | file}.
   // (`req`: the request, whose `range` and `if-…` headers a file's answer reads.)
@@ -264,6 +316,9 @@ part RTE needs CTX LOG FS DATA uses GRD AUTH
     if !Number.isInteger(status) || status < 200 || status > 599
       throw Error(`a route's status is a whole number from 200 to 599, and this is ${status}`)
     return new Response(status == 204 || status == 304 ? none : body, {status, headers})
+
+  // The body of a HEAD's answer where the GET's arrives as it is made: nothing, of no length said.
+  fn routeNoBody() as rtnb = new ReadableStream({start: c => c.close()})
 
   // Whether a text is only digits (and not empty unless `empty`).
   fn routeDigits(text, empty) as rtd
@@ -429,6 +484,12 @@ part RTE needs CTX LOG FS DATA uses GRD AUTH
   // (`given`: the path's parts, each decoded.)
   fn route(table, req, url, given, ctx, who) as RTE
     let allowed = []
+    // (`found`: the route that answers, with its path's values; `got`: the GET of this path, for
+    // a HEAD no route takes; `shared`: the routes of this path that say `cors=`.)
+    let found = none
+    let got = none
+    let shared = []
+    let bare = req.method == "HEAD"
     for entry in routeParts(table)
       let parts = entry.parts
       if parts.length != given.length
@@ -444,14 +505,25 @@ part RTE needs CTX LOG FS DATA uses GRD AUTH
           fits = fits && parts[i] == given[i]
       if !fits
         continue
-      if entry.method != req.method
-        allowed.push(entry.method)
+      if entry.cors
+        shared.push(entry)
+      if entry.method == req.method
+        found ??= [entry, params]
         continue
+      allowed.push(entry.method)
+      if bare && entry.method == "GET"
+        got ??= [entry, params]
+    found ??= got
+    fn answered(entry, params)
       let label = `${entry.method} ${entry.path}`
       let began = Date.now()
       ctx.name = label
       ctx.route = true
-      ctx.user = who(req, ctx)
+      // (From another origin, at a route that says `cors=`, the cookie is not heard: whoever asks
+      // is nobody. Unless the route says credentials, and the origin is one it names. A bearer
+      // is said on purpose, and is heard.)
+      let foreign = entry.cors && !originOwn(req) && !(entry.cors.cookie && routeCorsMay(entry.cors, req))
+      ctx.user = foreign ? none : who(req, ctx)
       // (A bearer, an API key or a token, is someone only at a route whose `requires` names a scope.)
       if !ctx.user && entry.guard?.b && typeof AUB != "undefined"
         ctx.user = wait AUB(req, ctx)
@@ -504,6 +576,9 @@ part RTE needs CTX LOG FS DATA uses GRD AUTH
         if events && events.kind != kind
           throw Error(events.kind == "events" ? "a route that has begun sending events cannot write pieces as well: send each as an event" : "a route that has begun writing its body in pieces cannot send events as well")
         events ??= routeEvents(ctx, begun, kind, head, first)
+        // (A HEAD: the head is all that is wanted, and the route is told the one asking has gone.)
+        if bare
+          events.end()
         return events
       request.lastEventId = req.headers.get("last-event-id") ?? ""
       request.event = (...said) =>
@@ -521,6 +596,11 @@ part RTE needs CTX LOG FS DATA uses GRD AUTH
         let first = wait Promise.race([running.then(v => ({v})), opened])
         if first.opened
           told("ok", first.opened.status)
+          // (A HEAD: the head of what would have been sent. Its body is one that says no length, as
+          // the GET's does, and Bun sends none of it.)
+          if bare
+            running.catch(e => e?.said ? none : context.run(ctx, () => fault("route", e)))
+            return new Response(routeNoBody(), {status: first.opened.status, headers: first.opened.headers})
           // (A route that fails once its answer has begun can no longer say so with a status:
           // events end with one more, `error`; a body in pieces ends where it was (Bun ends the
           // answer cleanly even then, so its reader cannot tell). A fault is logged as any other.)
@@ -536,6 +616,11 @@ part RTE needs CTX LOG FS DATA uses GRD AUTH
           return first.opened
         let answer = wait routeAnswer(first.v, ctx, req)
         told("ok", answer.status)
+        // (A HEAD: a body that arrives as it is made is let go of; any other is left out by Bun,
+        // which says its length.)
+        if bare && first.v?.stream != none
+          answer.body?.cancel()
+          return new Response(routeNoBody(), {status: answer.status, headers: answer.headers})
         return answer
       catch e
         if e?.said
@@ -544,13 +629,45 @@ part RTE needs CTX LOG FS DATA uses GRD AUTH
         // the id the log has it under.)
         context.run(ctx, () => fault("route", e))
         return refuse(process.env.MOTE_DEV ? String(e?.message ?? e) : `${label} could not be done (id ${ctx.id})`, 500, "fault")
+    if found
+      let answer = wait answered(found[0], found[1])
+      if found[0].cors
+        routeCors(found[0].cors, req, answer.headers, false)
+      return answer
+    // A preflight (`OPTIONS`, from a browser about to ask from another origin) at a path where a
+    // route says `cors=`: the answer of the route it asks about. An origin that may not ask is
+    // told so by what is missing.
+    if req.method == "OPTIONS" && shared.length
+      let asked = (req.headers.get("access-control-request-method") ?? "").toUpperCase()
+      let entry = shared.find(one => one.method == asked) ?? (asked == "HEAD" ? shared.find(one => one.method == "GET") : none) ?? (asked == "" ? shared[0] : none)
+      if entry
+        let headers = new Headers({"cache-control": "no-store", "x-mote-call": ctx.id})
+        if routeCors(entry.cors, req, headers, true)
+          let methods = [...new Set(shared.map(one => one.method))]
+          if methods.includes("GET") && !methods.includes("HEAD")
+            methods.splice(methods.indexOf("GET") + 1, 0, "HEAD")
+          headers.set("access-control-allow-methods", methods.join(", "))
+          let wanted = req.headers.get("access-control-request-headers")
+          if entry.cors.heads
+            if entry.cors.heads.length
+              headers.set("access-control-allow-headers", entry.cors.heads.join(", "))
+          else if wanted
+            headers.set("access-control-allow-headers", wanted)
+            headers.append("vary", "Access-Control-Request-Headers")
+          headers.set("access-control-max-age", String(entry.cors.age))
+        ctx.name = `OPTIONS ${entry.path}`
+        context.run(ctx, () => logLine("debug", "route", none, {status: "ok", code: 204}))
+        return new Response(none, {status: 204, headers})
     if allowed.length
-      return new Response(JSON.stringify({why: "that address does not take " + req.method}), {status: 405, headers: {"content-type": "application/json", allow: [...new Set(allowed)].join(", ")}})
+      let takes = [...new Set(allowed)]
+      if takes.includes("GET") && !takes.includes("HEAD")
+        takes.splice(takes.indexOf("GET") + 1, 0, "HEAD")
+      return new Response(JSON.stringify({why: "that address does not take " + req.method}), {status: 405, headers: {"content-type": "application/json", "cache-control": "no-store", allow: takes.join(", ")}})
 
 // The server itself. `fns` is {name: [fn, [type of each parameter], [their names], who may call]}.
 // (AUF, AUC, NTF and LVW are there only when the program signs people in,
 // notifies or has `live` values: each is asked for with `typeof` first.)
-part SRV needs VAL CTX KEPT LOG STOP ANS uses AUTH NOTE LIVE RTE WB FILE MD SQ PEER GRD LIM SHP AHD
+part SRV needs VAL CTX KEPT LOG STOP ANS uses AUTH NOTE LIVE RTE WB FILE MD SQ PEER GRD LIM SHP AHD POL
   fn serve(fns, shapes, plans, routes) as SRV
     // (Calls to other back ends check what comes back against the program's shapes: peer.mote.)
     if typeof PEERK != "undefined"
@@ -628,6 +745,12 @@ part SRV needs VAL CTX KEPT LOG STOP ANS uses AUTH NOTE LIVE RTE WB FILE MD SQ P
         // (And drawn, where the program asks for that: ahead.mote.)
         if typeof AHD != "undefined"
           made = (wait AHD(req, file, made, asked => server.fetch(asked), line ? hear => aheadLine(req, hear) : none)) ?? made
+        // (As built, to the service worker of an app that says `update=ask`: it keeps the file the build's list names.)
+        if ASK
+          if req.headers.get("x-mote-built")
+            made = none
+        if STRICT
+          POLH(headers, frameRule, req, made)
         let tag = made ? made.tag : wait tagOf(file)
         headers.set("etag", tag)
         let has = (req.headers.get("if-none-match") ?? "").split(",").map(one => one.trim().replace(new RegExp("^W/"), ""))

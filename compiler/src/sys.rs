@@ -1450,6 +1450,37 @@ impl Parser {
 
 // ---- emitting ----
 
+/// The names an `if` may test that are settled when a program is built, and the letter each is
+/// marked with in a part's JavaScript.
+const SWITCHES: &[(&str, char)] = &[("STRICT", 'S'), ("ASK", 'A')];
+const SWITCH_OPEN: char = '\u{1}';
+const SWITCH_ELSE: char = '\u{2}';
+const SWITCH_SHUT: char = '\u{3}';
+
+/// A part's JavaScript with each `if STRICT` / `if ASK` settled: the side kept, the marks gone.
+/// `on` holds the letters of what the program asked for.
+pub fn pick(js: &str, on: &str) -> String {
+    if !js.contains(SWITCH_OPEN) {
+        return js.to_string();
+    }
+    let mut out = String::with_capacity(js.len());
+    let mut rest = js;
+    while let Some(open) = rest.find(SWITCH_OPEN) {
+        out.push_str(&rest[..open]);
+        let body = &rest[open + 1..];
+        let flag = body.chars().next().unwrap_or('S');
+        let (Some(mid), Some(shut)) = (body.find(SWITCH_ELSE), body.find(SWITCH_SHUT)) else { break };
+        out.push_str(if on.contains(flag) { &body[flag.len_utf8()..mid] } else { &body[mid + 1..shut] });
+        rest = &body[shut + 1..];
+        // (A block's last line ends with no `;`, as `stmts` leaves it.)
+        if rest.starts_with('}') && out.ends_with(';') {
+            out.pop();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A compiled part: its name, the parts that must come with it, and its JavaScript.
 pub struct Part {
     pub name: String,
@@ -1855,6 +1886,16 @@ impl Gen<'_> {
 
     /// `e` written out, in parentheses if it binds less tightly than `min`.
     fn expr(&mut self, e: &E, min: u8) -> String {
+        // `STRICT ? a : b` (and `ASK ? a : b`): both written between marks, each as it would
+        // stand here alone, and one kept when a program's runtime is put together (`pick`).
+        if let E::Cond(c, a, b) = e {
+            if let E::Id(flag, _) = &**c {
+                if let Some(mark) = SWITCHES.iter().find(|s| s.0 == flag).map(|s| s.1) {
+                    let (yes, no) = (self.expr(a, min), self.expr(b, min));
+                    return format!("{SWITCH_OPEN}{mark}{yes}{SWITCH_ELSE}{no}{SWITCH_SHUT}");
+                }
+            }
+        }
         let (s, p) = self.expr_p(e);
         if p < min {
             format!("({s})")
@@ -2086,6 +2127,16 @@ impl Gen<'_> {
     fn stmt(&mut self, s: &S) -> String {
         match s {
             S::Let(..) | S::Fn(..) => unreachable!(),
+            // `node.strictHTML = text`: `node.innerHTML = text`, and under the strict policy the
+            // part CSP's way of doing the same (which a `style=` or a `<style>` in the text survives).
+            S::Assign(E::Member(node, field, false), "=", text) if field == "strictHTML" => {
+                let plain =
+                    self.stmt(&S::Assign(E::Member(node.clone(), "innerHTML".into(), false), "=", text.clone()));
+                let node = self.expr(node, P_LOW);
+                let text = self.expr(text, P_LOW);
+                let helper = self.name("CSPH", 0);
+                format!("{SWITCH_OPEN}S{helper}({node},{text});{SWITCH_ELSE}{plain}{SWITCH_SHUT}")
+            }
             S::Assign(t, op, v) => {
                 let t = match t {
                     // `[a, b] = …` and `{a, b} = …` take a value apart.
@@ -2106,6 +2157,32 @@ impl Gen<'_> {
                 } else {
                     format!("{x};")
                 }
+            }
+            // What a build that asked for something carries, and no other: `if STRICT` (the app says
+            // `policy=strict`) and `if ASK` (`update=ask`). Both sides are written, between marks,
+            // and `pick` keeps one when a program's runtime is put together: so a page that asked
+            // for neither is the bytes it was before there was anything to ask for. (The lines of
+            // either side are written where the `if` stands, in no block of their own: a `let` or
+            // a `fn` there would be the enclosing block's, and is refused.)
+            S::If(E::Id(flag, line), then, els) if SWITCHES.iter().any(|s| s.0 == flag) => {
+                let mark = SWITCHES.iter().find(|s| s.0 == flag).map(|s| s.1).unwrap_or('S');
+                let side = |g: &mut Self, ss: &[S]| -> String {
+                    let mut o = String::new();
+                    for s in ss {
+                        if matches!(s, S::Let(..) | S::Fn(..)) {
+                            g.errs.push((
+                                *line,
+                                format!("a `let` or a `fn` under `if {flag}`: give it a fn of its own in a part"),
+                            ));
+                            continue;
+                        }
+                        o.push_str(&g.stmt(s));
+                    }
+                    o
+                };
+                let yes = side(self, then);
+                let no = side(self, els.as_deref().unwrap_or(&[]));
+                format!("{SWITCH_OPEN}{mark}{yes}{SWITCH_ELSE}{no}{SWITCH_SHUT}")
             }
             S::If(c, then, els) => {
                 let c = self.expr(c, P_LOW);

@@ -146,12 +146,25 @@ impl Checker {
                 }
             });
         }
+        // How the app was delivered: `app.build()` (the page's and the back end's), and in a page
+        // `app.check()` and `app.update()`.
+        if self.e3_free(o, "app") && matches!(m.as_str(), "build" | "check" | "update") {
+            self.each(args);
+            let fix = "app.build(): the hash of the build this is, a string; app.check(): asks now whether a newer build waits, and gives its hash or \"\"; app.update(): changes to it, and loads the app's windows again (docs/delivery.md)";
+            if !args.is_empty() {
+                self.err(p, "H370", &format!("`app.{m}` takes nothing"), Some(fix));
+            } else if self.server && m != "build" {
+                let msg = format!("`app.{m}` is the page's: it is about the build a person's browser keeps");
+                self.err(p, "H370", &msg, Some(fix));
+            }
+            return Some(if m == "update" { Y::Bool } else { Y::Str });
+        }
         if self.e3_free(o, "app") {
             if self.e3_page(p, &format!("app.{m}"), "H161", args) {
                 return Some(Y::Unknown);
             }
             self.each(args);
-            let fix = "app.info(): what this back end is and stands on; app.access(): what `mote check --access --json` says of the program";
+            let fix = "app.info(): what this back end is and stands on; app.access(): what `mote check --access --json` says of the program; app.build(): the hash of the build";
             if !args.is_empty() || (m != "info" && m != "access") {
                 let msg = if m == "info" || m == "access" {
                     format!("`app.{m}` takes nothing")

@@ -16,7 +16,7 @@ runtime/      Mote, in the runtime dialect. What a page and the back end run on.
   shared/       parts both sides use: bytes, patterns, net, the search, syntax and font drivers
   server/       the back end's parts: the server, auth, live, data, push
   README.md     the dialect's reference
-batteries/    Rust, built to wasm with `rustc` alone: argon2 zip img mp4 aud scan search syntax font xlsx pdf re plot layouts
+batteries/    Rust, built to wasm with `rustc` alone: argon2 mlkem pow zip img mp4 aud scan search syntax font xlsx pdf re plot layouts
   rt.rs         the allocator and how data crosses, shared by all
   sqlite/       SQLite's own wasm, pinned, with glue.js (the one thing that is not Mote's own Rust)
 kit/          Mote. The components that come with it.
@@ -154,14 +154,16 @@ everyone only after `cargo build`.
 | `page/events.mote` | `EV` `WA` `DR` `PST` `PT` `WH` `WHW` `KM` `KF` `KS` | Timers, `watch`, drop, paste, pointer, wheel, `keys`, which keys typed in a field are heard around it, `shortcut` lines. |
 | `page/drag.mote` | `DD` | `drag=`, `dropped=`, `over=`. |
 | `page/touch.mote` | `PH` `PCD` `SW` `TF` | A pointer held from its press to its one end, however that comes; `pointerdown=` with `pointermove=` or `pointercancel=`; `swipe=`; `el.transform`. |
-| `page/routes.mote` | `RT` `RTA` `RS` `HR` | Routes; the page's whole address, origin and links. |
+| `page/routes.mote` | `RT` `RTA` `RS` `HR` `RTP` `RTQ` `RTF` `RTT` | Routes, after `#` or as paths; the page's whole address, origin and links; its query; what stands after `#` (`RTF`), and that taken out of the address by the page's first script (`RTT`, with `TAKE_FRAGMENT` in `build.rs`). |
 | `page/virtual.mote` | `VR` `VLS` `SEEN` | `for … virtual`: the rows in view drawn, spacers for the rest, sizes in Fenwick trees over the lines, the row at the top held still, keys, aria, a place kept for coming back; a row of one by key or place, `el.inView`, `el.shown`; `seen=`. |
 | `page/screen.mote` | `RO` `SC` `SCI` `SCP` `SCF` | `root` (values of the whole page, less motion); `screen`, `scheme`, in front and focused; `screen.idle`; print; the whole screen. |
 | `page/workers.mote` | `WK` `NWS` `WX` | The worker pool; ending a call in a worker that a `newest` action called off; a battery's wasm in a worker, asked of the page or unpacked there. |
+| `page/delivery.mote` | `APB` `APU` `CSP` | How the app was delivered ([delivery.md](delivery.md)): `app.build()`; the page's side of `update=ask` (`on app.update`, `app.check()`, `app.update()`); and, only in a page that says `policy=strict`, a sheet handed over as a constructed style sheet (`CSPA`) and text made into elements with its `style=` set through each element (`CSPH`). |
 | `page/lazy.mote` | `BL` `WXL` `REQ` | The batteries as files of the build ([Batteries](#batteries)): fetched and compiled by the page when first asked for, and handed to the workers; `re`'s engine fetched before a pattern can run. |
-| `page/batteries.mote` | `A2` `BU` `MP` `AU` | The drivers of argon2, mp4, aud; `b.url()`. |
+| `page/batteries.mote` | `BU` `MP` `AU` | The drivers of mp4, aud; `b.url()`. |
 | `page/chart.mote` | `CH` | The `chart` element: data into columns, the charts' own worker and the plot battery in it, painting the draw list, the axes' words, the pointer, zoom and brush, the keyboard, groups ([charts.md](charts.md)). |
 | `shared/batteries.mote` | `SY` `SE` `FT` `ZP` `IM` | The drivers of syntax, search, font, zip and img: the back end has them too. |
+| `shared/keys.mote` | `AES` `X25` `EDS` `RNB` `A2` `KEM` `POW` | `crypto`'s own keys ([data.md](data.md#keys-of-the-pages-own)): AES-256-GCM, X25519 and Ed25519 over the host's WebCrypto (X25519 on the back end over `node:crypto`); the drivers of argon2 (with BLAKE2b), mlkem (with SHA-3) and pow, each of which zeroes its module's memory after a call that held a secret. Every fn here is whole in itself, so that a worker can be sent it when an `off fn` calls `crypto`. |
 | `shared/sheets.mote` | `SH` | `csv` (read and written here, in a worker for a whole file) and the driver of the xlsx battery, which uses `zip`'s and `flate`'s Rust as modules of its own. |
 | `shared/pdf.mote` | `PDP` `PDF` `PB` | `pdf`: the parts of a document, a call (its bytes beside its JSON, pictures decoded by img first), the driver. |
 | `page/font.mote` | `UFT` | `font.use`. |
@@ -389,7 +391,7 @@ needs from outside it.
 ## Batteries
 
 A battery is a piece of Mote's standard library written in Rust and run as
-wasm: `argon2`, `zip`, `img`, `mp4`, `aud`, `scan`, `search`, `syntax`,
+wasm: `argon2`, `mlkem`, `pow`, `zip`, `img`, `mp4`, `aud`, `scan`, `search`, `syntax`,
 `font`, `xlsx`, `pdf`, `re`, `plot`, `layouts`. (`batteries/flate/` is not one: it is the inflate and deflate that
 `zip`, `img`, `font` and `pdf` share; `pdf` takes `font`'s reading of a font
 file, `batteries/font/face.rs` and its parts, by `#[path]` too.)
@@ -450,7 +452,7 @@ for. A file that cannot be fetched fails the call (`[0, path, 0, words,
 not be reached for), is forgotten, and is asked for again by the next call.
 
 **On the back end** there is no pool: `runtime/server/batteries.mote` runs
-the same wasm in place. `search`, `syntax`, `font`, `zip`, `img`, `xlsx` and `pdf` are offered there
+the same wasm in place. `search`, `syntax`, `font`, `zip`, `img`, `xlsx`, `pdf`, `argon2`, `mlkem` and `pow` are offered there
 (`finish` in `build.rs` lists them).
 
 **`re` is called where it is used**, not in a worker: a pattern runs in a
@@ -651,6 +653,12 @@ with `self.u("NAME")` wherever it emits a call to it. A part that reads
 another part's names must reach it through `needs` (or `uses`), or `sys.rs`
 refuses it.
 
+What only some builds are to carry (and the rest not one byte of) is
+written under `if STRICT` or `if ASK`, which are settled when a program is
+built ([the dialect](../runtime/README.md#the-dialect); `sys::pick`): the
+runtime's other way of writing styles under `policy=strict`, the headers a
+back end then sends.
+
 ### Adding a tag, an attribute, a style, an event
 
 `compiler/src/tables.rs` is the vocabulary: `tag`, `HTML_ATTRS`, `CSS` and
@@ -707,6 +715,7 @@ is wrong in one line and give the fix as text to write.
 | `compiler/src/access.rs` | `mote check --access`: who may do what ([back-end.md](back-end.md#who-may-do-what)). |
 | `compiler/src/agents.rs` | Pages for agents. |
 | `compiler/src/assets.rs`, `icons.rs`, `pwa.rs` | Assets, icons, what makes a build installable. |
+| `compiler/src/policy.rs` | How a build is delivered ([delivery.md](delivery.md)): SHA-256, `build.txt` and the build's hash, the strict policy read off the page as built, `_headers`. |
 | `compiler/src/dev.rs` | `mote dev`, `mote serve`. |
 | `compiler/src/sys.rs` | The runtime dialect's compiler. |
 | `compiler/src/diag.rs` | Diagnostics. |

@@ -26,7 +26,7 @@ const SIGMA: [[usize; 16]; 10] = [
     [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
 ];
 
-/// BLAKE2b with no key, for a digest of 1 to 64 bytes.
+/// BLAKE2b, for a digest of 1 to 64 bytes (`new`: with no key, as Argon2id asks; `keyed`: with one).
 pub struct Blake2b {
     h: [u64; 8],
     buf: [u8; 128],
@@ -83,6 +83,18 @@ impl Blake2b {
         let mut h = IV;
         h[0] ^= 0x0101_0000 ^ out as u64;
         Blake2b { h, buf: [0; 128], n: 0, t: 0, out }
+    }
+
+    /// With a key of 64 bytes at most (RFC 7693 section 3.3): the key, filled out with zeros, is
+    /// the first block.
+    pub fn keyed(out: usize, key: &[u8]) -> Blake2b {
+        let mut b = Blake2b::new(out);
+        if !key.is_empty() {
+            b.h[0] ^= (key.len() as u64) << 8;
+            b.buf[..key.len()].copy_from_slice(key);
+            b.n = 128;
+        }
+        b
     }
 
     pub fn update(&mut self, mut data: &[u8]) {

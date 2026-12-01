@@ -803,16 +803,23 @@ Source: `runtime/page/share.mote`, part `SHR`. Recorded in
 | Call | Gives |
 |---|---|
 | `crypto.hash(data, kind?)` | SHA-256, as hex. `kind` asks for another: `"sha1"`, `"sha256"`, `"sha384"`, `"sha512"`; and `"md5"`, **not for security** (MD5 is broken: anyone can make two inputs of one MD5), only for a protocol that still asks for it (Postgres's `md5` password exchange, an old checksum). Written out where it is asked for: `"md5"` in a value fails. |
+| `crypto.hash(data, "sha3-256")` | SHA-3 (FIPS 202): `"sha3-256"`, `"sha3-512"`; the two SHAKEs, `crypto.hash(data, "shake256", {length: 64})` (`length` bytes of it: 32 unsaid for `"shake128"`, 64 for `"shake256"`); and BLAKE2b (RFC 7693), `crypto.hash(data, "blake2b", {length: 32, key})` (1 to 64 bytes, 64 unsaid; a key of 64 bytes at most). All as hex. Written out where it is asked for, as `"md5"` is: each is a battery's (the one ML-KEM is made of, the one argon2id is made of), and only a page that says the word fetches it. |
 | `crypto.hmac(key, data, kind?)` | The HMAC (RFC 2104) of `data` under `key`, as `bytes`: `.hex()` writes it out, `.base64()` too. Key and data are each a text (taken as UTF-8) or bytes; SHA-256 unless `kind` says otherwise. |
 | `crypto.equal(a, b)` | Whether two texts, or two byte arrays, are the same: a `bool`. It looks at every byte whatever it finds, so how long it takes tells nobody where they differ (only how long they are). This one cannot fail and does not wait. |
 | `crypto.crc32(data)` | The CRC-32 of bytes or of a text (the one zip, gzip and PNG use): a number from 0 to 4294967295. `crypto.crc32("123456789")` is `0xcbf43926`. Cannot fail, does not wait. |
 | `crypto.random(n)` | n random bytes, as hex. This one cannot fail and does not wait. |
+| `crypto.randomBytes(n)` | n random bytes, as `bytes`: a key, a nonce, a salt. Cannot fail, does not wait. |
 | `crypto.pbkdf2(password, salt, {iterations, length, kind})` | PBKDF2 (RFC 8018) with an HMAC of SHA-256 (or `kind`), `length` bytes (32 unsaid), as `bytes`. `iterations` must be said: what the other side asks (SCRAM says it), or 600000 for a password kept today. |
 | `crypto.hkdf(key, {salt, info, length, kind})` | HKDF (RFC 5869) with an HMAC of SHA-256 (or `kind`): `length` bytes (32 unsaid) from key material, a salt and a label (text or bytes, each optional), as `bytes`. A key for each use from one secret: `crypto.hkdf(secret("MASTER"), {info: "sessions"})`. |
-| `crypto.argon2id(password, salt, {memory: 19456, time: 2, parallelism: 1, length: 32})` | The argon2id hash, as hex. The options are optional and those are their defaults (memory in KiB). Mote's own wasm, run in a worker. |
+| `crypto.argon2id(password, salt, {memory: 19456, time: 2, parallelism: 1, length: 32})` | The argon2id hash (RFC 9106), as hex. The options are optional and those are their defaults (memory in KiB). `bytes: true`, written out, gives `bytes` instead of hex (a key to derive others from: `H340` where the word is not written out, since what the call gives depends on it). `secret` and `data` are Argon2's own secret value and associated data, each a text or bytes. Mote's own wasm, run in a worker. |
 
-All but `crypto.argon2id` work in a `server fn` too, the same. Sealing a value at
-rest (`crypto.seal`, `crypto.open`) is the back end's: it is [below](#signatures-with-a-key-pair), beside its keys.
+All of them work in a `server fn` too, the same (there `crypto.argon2id` runs
+where it is called, and the back end answers nobody else until it is done:
+64 MiB and three passes are a tenth of a second on a fast machine and several
+on a slow one; an ML-KEM call is a millisecond or two). A page's own
+encryption, key exchange and signatures are [next](#keys-of-the-pages-own).
+Sealing a value at rest with a key the back end keeps (`crypto.seal`,
+`crypto.open`) is the back end's: it is [below](#signatures-with-a-key-pair), beside its keys.
 
 A secret is compared with `crypto.equal`, never with `==`, which stops at
 the first letter that differs and so tells an attacker, by how long it
@@ -830,6 +837,144 @@ server route POST "/hooks/orders"(req)
 
 `crypto.hash` and `crypto.hmac` with a `kind` that is not one of the four are
 refused where it is written out (`H064`), and fail when it is a value.
+
+### Keys of the page's own
+
+For a page that encrypts before anything leaves it (the back end stores what
+it cannot read), and for the back end the same calls. Keys, nonces, seeds
+and signatures are raw `bytes`, as the standards write them.
+
+```mote
+// docs: whole
+state sealed = ""
+state opened = ""
+
+// A key from a passphrase, a nonce that is new each time, and the note bound to its id.
+fn seal(passphrase: string, id: string, note: string): string
+  let key = crypto.argon2id(passphrase, "a salt of this user's", {bytes: true})?
+  let nonce = crypto.randomBytes(12)
+  let made = crypto.aes.seal(key, nonce, note, {aad: id})?
+  return bytes.join([nonce, made]).base64()
+
+fn open(passphrase: string, id: string, kept: string): string
+  let key = crypto.argon2id(passphrase, "a salt of this user's", {bytes: true})?
+  let all = bytes.base64(kept)?
+  return crypto.aes.open(key, all.slice(0, 12), all.slice(12), {aad: id})?.text()
+
+action go
+  sealed = seal("correct horse", "note-1", "the plan")?
+  opened = open("correct horse", "note-1", sealed)?
+
+button "Seal and open" press=go
+text sealed
+text `${opened}${failure(go) ?? ""}`
+```
+
+| Call | Gives |
+|---|---|
+| `crypto.aes.seal(key, nonce, data, {aad})` | AES-256-GCM (NIST SP 800-38D): the ciphertext and then its 16-byte tag, as `bytes`, 16 longer than `data` (a text, taken as UTF-8, or bytes). `key` is 32 bytes; `nonce` is 12, and is **never used twice with one key** (`crypto.randomBytes(12)` each time, or a count); `aad` (a text or bytes, optional) is what the sealing is bound to and must be given again to open. Nothing is added or derived: the bytes are AES-GCM's own, so another implementation opens them. |
+| `crypto.aes.open(key, nonce, sealed, {aad})` | What was sealed, as `bytes`. Fails, kind `"invalid"`, for one changed bit of the ciphertext, the tag, the `aad`, the nonce or the key, in the same words whichever it was. |
+| `crypto.aes.key(raw)` | The key as the browser keeps it (WebCrypto's non-extractable key): `crypto.aes.seal` and `crypto.aes.open` take it wherever they take the 32 bytes, and nothing reads its bytes back out. For a key that lives long: see [below](#a-key-that-cannot-be-read-back). |
+| `crypto.x25519.keyPair(seed?)` | `{private, public}`, 32 bytes each (RFC 7748). With a 32-byte `seed` the private key is the seed, the same pair each time; with none, 32 random bytes. |
+| `crypto.x25519.shared(private, public)` | The 32 bytes both sides come to. Fails (`"invalid"`) where they would be all zeros: a public key of small order, which gives every private key the same secret. Make a key of them with `crypto.hkdf`; never use them as they are. |
+| `crypto.ed25519.keyPair(seed?)` | `{private, public}`, 32 bytes each (RFC 8032): the private key is the 32-byte seed (given, or random), so the pair of a seed is the same each time. |
+| `crypto.ed25519.sign(private, data)` | The signature, 64 bytes, of a text (as UTF-8) or bytes. The same each time (Ed25519 is deterministic). |
+| `crypto.ed25519.verify(public, data, signature)` | Whether that key signed it: a `bool`. A signature that is not 64 bytes, or a key that is no point of the curve, is `false`, not a failure. |
+| `crypto.mlkem768.keyPair(seed?)` | ML-KEM-768 (FIPS 203): `{decaps, encaps, seed}`, of 2400, 1184 and 64 bytes. `seed` is FIPS 203's `d` then `z`, given or random: keep the seed, from which `keyPair(seed)` makes the pair again, and publish `encaps`. |
+| `crypto.mlkem768.encaps(encapsKey)` | `{ciphertext, shared}`, of 1088 and 32 bytes: send the ciphertext, keep the shared bytes. Fails (`"invalid"`) for a key that fails FIPS 203's check of one (a wrong length, a coefficient out of range). |
+| `crypto.mlkem768.decaps(decapsKey, ciphertext)` | The 32 shared bytes. A ciphertext that was changed, or made for another key, gives 32 bytes all the same (FIPS 203's implicit rejection): bytes nobody else has, so whatever was sealed under them fails to open. Fails (`"invalid"`) for a key whose own hash check fails. |
+| `crypto.pow(prefix, {bits, length})` | A proof of work: `length` bytes (16 unsaid, 4 to 64) that, written after `prefix` (a text or bytes), give the two a SHA-256 beginning with `bits` zero bits (0 to 40: `H341` for more, written out). What it gives is random bytes and then a count of four, the big end first. 18 bits are a quarter of a million hashes on average, some tens of milliseconds; each bit more doubles it. Checked with `crypto.hash`. |
+
+All of them wait and can fail (`crypto.randomBytes` does neither).
+
+**Where they run.** In a page, in a worker and on the back end, with the same
+answers:
+
+- on the page, where they are written: AES-GCM, X25519 and Ed25519 are the
+  browser's own and run off the main thread by themselves; ML-KEM, argon2id
+  and the proof of work are batteries, which the page sends to its workers;
+- in an [`off fn`](reactivity.md#workers), which may call anything of
+  `crypto` that a page may: a fn that derives keys and opens a thousand
+  blocks does it all in a worker, and the page waits once. (Nothing else
+  that waits is an `off fn`'s: `net`, `db` and the models stay the page's.)
+- in a `server fn`, a route, a job, a test.
+
+**Whose code each is.**
+
+| | Code | In constant time |
+|---|---|---|
+| AES-256-GCM, X25519, Ed25519; SHA-2, HMAC, HKDF, PBKDF2 | The host's: WebCrypto in a browser and in Bun (X25519 on the back end is `node:crypto`'s, since Bun's WebCrypto has none). | The host's own care. |
+| ML-KEM-768, with SHA-3 and SHAKE | Mote's, in Rust, as wasm (`batteries/mlkem`, 17 KB, 6 KB gzipped). | Written to be: no branch, no index into memory and no division depends on a secret; every reduction modulo q, and the division in Compress, is a multiplication and a shift (held to the true division over every value by a test); decapsulation compares the two ciphertexts whole and picks the key with a mask. The one loop whose length depends on data reads the public seed (FIPS 203's rejection sampling). What a wasm engine makes of that code is the engine's: it is given nothing secret to branch on, and no more than that can be promised of code that runs in a browser. |
+| Argon2id, with BLAKE2b | Mote's (`batteries/argon2`). | Argon2id's first half-pass reads memory by position alone, by design; its later passes read it by what it holds, as the `d` in its name says. |
+| The proof-of-work search | Mote's (`batteries/pow`, 2.4 KB). | Not, and need not be: nothing in it is secret. |
+
+A battery that held a key or a password has its whole memory set to zero
+after each call, and is started afresh for the next. What a program itself
+holds (the bytes these calls gave it) is the program's, for as long as it
+keeps them, and JavaScript gives no way to wipe that.
+
+**A browser without them.** X25519 and Ed25519 came to WebCrypto in Safari 17
+(2023), Firefox 130 (2024) and Chrome 133 and 137 (2025). In an older
+browser `crypto.x25519.…` and `crypto.ed25519.…` fail, kind `"unsupported"`
+(`crypto.x25519.shared: this browser has no X25519`): Mote carries no curve
+code of its own to stand in. AES-GCM, ML-KEM, argon2id and the rest are in
+every browser Mote runs in. Ask once as the page starts, and say so:
+
+```text
+resource curves = crypto.x25519.keyPair() else none
+if curves == none
+  text "This browser is too old to keep your data private here. Please update it."
+```
+
+**What a failure says.** The call, and one sentence written out in the
+runtime: never a key, a nonce, what was sealed or what was to be opened.
+`crypto.aes.open` says the same of every way a sealing can be wrong.
+
+#### A key that cannot be read back
+
+`crypto.aes.key(raw)` hands the 32 bytes to the browser and gives a handle
+in their place:
+
+```text
+let vaultKey = crypto.aes.key(crypto.hkdf(material, {salt: "app/v1", info: "enc"})?)?
+let sealed = crypto.aes.seal(vaultKey, nonce, note, {aad: id})?
+db.set("vault-key", vaultKey)?        // kept as a key, in IndexedDB
+```
+
+- Nothing in the page reads its bytes: not the program, not a script that
+  got into the page. Written as JSON (a `persist` state, a `log`, an
+  argument of a `server fn`) it is `{}`.
+- `db.set` keeps it as it is, and `db.get` gives it back, still unreadable
+  (IndexedDB stores WebCrypto keys whole). A `persist` state cannot: it would
+  keep `{}`. An `off fn` may be handed one.
+- The bytes it was made from are still wherever the program left them: drop
+  them (let the name go) once the handle is made.
+- Only AES has one. X25519, Ed25519 and ML-KEM keys are bytes: a page that
+  must show a public key, or keep an identity in a vault it encrypts, needs
+  them as bytes, and ML-KEM's are Mote's own code's, which a browser's key
+  store cannot hold.
+
+**Not written by Mote's `secret` machinery.** [`secret("KEY")`](back-end.md#secrets)
+is the back end's: its value is cut out of every log line there, and the
+compiler refuses a `server fn` that returns it. A key a page derives is a
+value like any other in the page, and nothing follows it. What keeps it in
+is the shape of the calls: they give `bytes`, which a text never shows by
+accident; failures never quote them; and a key that lives long can be a
+handle.
+
+**Tested** against the standards' own vectors, each on the page, in a
+worker and on the back end: RFC 7748 (5.2, 6.1), RFC 8032 (7.1, TEST 1024
+among them), RFC 9106 (5.3), GCM's own test cases 13, 14 and 16; and the
+published sets: NIST's ACVP vectors for ML-KEM-768 and C2SP's CCTV
+(`strcmp`, `unluckysample`, and every encapsulation key with a coefficient
+out of range), the Keccak team's ShortMsgKAT for SHA3-256, SHA3-512,
+SHAKE128 and SHAKE256, BLAKE2's own known answers for BLAKE2b (with and
+without a key), and the Argon2 reference implementation's known answer and
+Argon2id tests (up to 256 MiB). `tests/crypto/` (`tests/all.sh real_crypto
+real_crypto_vectors`; recorded in `tests/expect/real_crypto.txt`), and
+natively in `compiler/src/tests_crypto.rs`. The published sets are fetched,
+not kept in the repository: `tests/crypto/fetch.sh` takes each from its
+source at a pinned commit and checks its SHA-256 (tests/crypto/README.md).
 
 ### Signatures with a key pair
 
@@ -878,8 +1023,12 @@ text `${said}${failure(ask) ?? ""}`
 | `crypto.open(key, sealed, {aad})` | The bytes that were sealed (`.text()` for a text). Fails for anything this key and this `aad` did not seal, or that was changed by one bit. |
 
 All of them wait and can fail; all are the back end's (`H092` in a page: what a
-page checked proves nothing to the back end, and a private key is never the
-page's).
+page checked proves nothing to the back end, and a private key the back end
+keeps is never the page's). A page that signs with a key of its own, or
+seals with one, has [`crypto.ed25519` and `crypto.aes`](#keys-of-the-pages-own),
+whose keys are raw bytes and whose sealing is AES-GCM's own bytes;
+`crypto.seal` keeps its own form (a form byte, a nonce it draws, a key made
+with HKDF), for what the back end alone seals and opens.
 
 - **`alg`** is `"RS256"`, `"RS384"`, `"RS512"` (RSA, PKCS #1 v1.5, with
   SHA-256, -384, -512), `"PS256"` (RSA-PSS, SHA-256, a salt of 32 bytes),
@@ -1106,6 +1255,7 @@ fetches data gets a `##` heading of its own here, and a line in the
 | `sql`, `fs` on the back end | `runtime/server/data.mote` (`SQS` cuts SQL into statements) |
 | `net` | `runtime/shared/net.mote`; the back end's `public: true`, `net.lookup`, `net.public`: `runtime/server/net.mote` (part `NETS`); tested by `tests/server_net.real.mjs` |
 | `crypto.hash`, `crypto.random`, bytes | `runtime/shared/bytes.mote` |
+| `crypto.aes`, `crypto.x25519`, `crypto.ed25519`, `crypto.mlkem768`, `crypto.pow`, `crypto.randomBytes`, `crypto.argon2id`, SHA-3 and BLAKE2b | `runtime/shared/keys.mote`: parts `AES` `X25` `EDS` `KEM` `POW` `RNB` `A2`; `batteries/mlkem`, `batteries/pow`, `batteries/argon2`; `compiler/src/types/keys.rs`; `crypto` in an `off fn`: `find_off` in `compiler/src/emit.rs`, and the worker's helpers in `build.rs`; tested by `tests/crypto/` and `compiler/src/tests_crypto.rs` |
 | `xml` | `runtime/shared/xml.mote`: part `XM`; tested by `tests/xml/unit.mote` (`tests/all.sh real_xml`) |
 | `crypto.sign`, `crypto.verify`, `crypto.jwt` | `runtime/server/sign.mote`: part `SIG`; tested by `tests/signatures.real.mjs` (keys made there, RFC 8037 A.4, RFC 7515 A.3, and every token refused) |
 | `crypto.argon2id`, `zip` | `runtime/page/batteries.mote`: parts `A2`, `ZP`; `batteries/argon2`, `batteries/zip` |

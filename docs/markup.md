@@ -1110,7 +1110,9 @@ column gap=12 padding=16
   | `route.origin` | `"https://chat.example.com"` (`"file://"` for a page opened from a file) |
   | `route.link("/join/abc")` | `"https://chat.example.com/app/#/join/abc"`: the whole address of a path of this page |
 
-  All are strings and read-only: `go` is how the address changes.
+  All are strings and read-only: `go` is how the address changes. (What
+  stands after `#` where routes are paths, `route.fragment`, is
+  [below](#the-fragment).)
   `copy(route.link(`/join/${code}`))` is an invitation someone else can
   open. In a `server fn`, `route.origin` is the origin the caller reached
   the back end at ([back-end.md](back-end.md#what-a-server-fn-can-use)).
@@ -1165,7 +1167,9 @@ Everything said above holds; what differs:
   at the top of the window; back and forward put the window back where it
   was scrolled to. `href="#plans"` scrolls to `id=plans` (and is in the
   address, `…/#plans`, so it can be shared); opened at such an address,
-  the page goes there once it is drawn.
+  the page goes there once it is drawn. What stands after `#` is never
+  taken for a route: changed by hand, or by a move back over such a link,
+  the route stays ([the fragment](#the-fragment)).
 - **An address from before.** One kept from when the app's routes were
   after `#` (`https://shop.example/#/planet/mars`, in a bookmark or on
   another site) opens at that path, and the address becomes the path; a
@@ -1196,6 +1200,104 @@ Everything said above holds; what differs:
 - `route.url` and `route.link("/join/abc")` give `https://shop.example/join/abc`.
 - Unsaid, or `routes=hash`, routes are after `#` and nothing here
   applies. `base=` is only for `routes=paths` (`H247`).
+
+### The fragment
+
+What stands after `#` in an address never reaches a server: the browser
+keeps it. Where routes are paths it is free, and a page can read it, change
+it, or be handed a value in it by another site.
+
+```mote
+// docs: whole
+app "Vault" routes=paths
+
+// Held by the page, in memory, and nowhere else.
+state key = ""
+
+task
+  key = route.takeFragment()
+
+column gap=8 padding=16
+  text (key == "" ? "Open your link to unlock" : "Unlocked")
+  button "Send it on" press={go(`https://mail.example.com/#${key}`)}
+```
+
+| | For a page at `https://vault.example.com/open#k1.c2Vj` |
+|---|---|
+| `route.fragment` | `"k1.c2Vj"`: what stands after `#`, as the address holds it (not decoded), and reactive. `""` when there is none. |
+| `route.setFragment("plans")` | Changes it where it stands: the entry of the history is replaced, none is added, nothing is scrolled to. `route.setFragment("")` takes the `#` away too. |
+| `route.takeFragment()` | `"k1.c2Vj"`, **which is no longer in the address**: read and removed in one step, for a value that is a secret. |
+
+- **`go("https://id.example.com/#k1.c2Vj")` leaves the page with the fragment
+  as written**, as a link to that address does, whichever way this app's
+  routes stand. That is how one site's page hands a value to another's
+  without either server seeing it.
+- **`route.takeFragment()` is taken before anything else runs.** A page whose
+  program calls it anywhere is built with one more script, the first of the
+  page, before its `<base>`, its styles and every other script. That script
+  takes what stands after `#` out of the address and out of the entry of the
+  history (`history.replaceState`) and keeps it in memory. So by the time
+  the page's own code, the service worker's registration, or anything that
+  reads the address runs, the address has no fragment, and `route.url`,
+  `route.fragment`, `share()` and the agent's reading of the page have none
+  either. `route.takeFragment()` then hands the value over **once**: the
+  next call gives `""`. Where it goes from there is the program's.
+- **One that arrives while the page is open** (an address pasted over this
+  one, which loads nothing) is taken the same way, at once, and
+  `route.takeFragment()` is followed: a `derive` that calls it is worked out
+  again and holds the new one.
+
+  ```mote
+  // docs: whole
+  app "Vault" routes=paths
+
+  state key = ""
+  derive arrived = route.takeFragment()
+
+  task
+    key = arrived
+
+  watch arrived
+    if arrived != ""
+      key = arrived
+
+  text (key == "" ? "Locked" : "Unlocked")
+  ```
+- In a page that takes it, every fragment an address arrives with is taken,
+  `#plans` too: such a page does not scroll to an `id` it was opened at. A
+  link of its own to `#plans`, and `go("#plans")`, work as anywhere.
+- **Where the routes are after `#`** (unsaid, or `routes=hash`), what stands
+  after `#` is the route, and there is no fragment beside it: all three are
+  refused when compiled (`H355`), with the fix, `routes=paths`. A page
+  opened from a file (`file://`, `mote build --single`) has its routes
+  after `#` whatever it says: there `route.fragment` and
+  `route.takeFragment()` are `""` and `route.setFragment` does nothing.
+- None of the three is in a `server fn` (`H092`): a fragment never reaches a
+  back end.
+
+**Where a value taken this way can and cannot be found afterwards.** With
+`route.takeFragment()`, and a program that keeps what it was handed in
+`state` (not `persist`) and shows it nowhere:
+
+| | |
+|---|---|
+| The address bar, `route.url`, `location` | Not there: removed before any other script ran. |
+| The tab's history (back, forward, a reload) | Not there: the entry was replaced. Going back to the page that sent it and forward again arrives with no fragment. The sending page's own entry never had it: `go` leaves from where it was. |
+| The back end: its log, a page [drawn ahead](back-end.md#a-page-drawn-ahead), `Referer` | Never there: a browser sends no fragment, in a request or in the `Referer` of a later one. |
+| The service worker and its caches | Not there: it keeps the files of the build by their addresses, and matches a request without its fragment. |
+| [Usage](usage.md) | Not there: it sends the path, never the query or the fragment (with `paths=full` too), and reads the address after the fragment is gone. |
+| A fault told to the back end (`on failure`, `mote.fault`) | Not there: the page's scripts were read after the address was changed, so a stack names the address without it. |
+| The [agent's block](agents.md) and `mote.read()` | Not there: they hold what the page shows and its address as it now is. |
+| `persist`, `store`, `db` | Only if the program puts it there. Nothing of Mote's does. |
+| The browser's record of the load (`performance.getEntriesByType("navigation")[0].name`) | **Still there**, until the page is closed or loaded again: the browser writes it, and no script can change it. Only a script of this page can read it, Mote's runtime does not, and a program with no `extern js` or `extern script` has no other script. |
+| The browser's own list of pages visited (`chrome://history`) | Not checked by Mote's tests: a browser may have written the address down as it arrived, before any page's script ran. |
+
+`route.fragment` alone leaves the fragment in the address, where each of the
+above that reads the address finds it: for an `#id` or a filter, not for a
+secret.
+
+Source: `runtime/page/routes.mote` (parts `RTF`, `RTT`), `TAKE_FRAGMENT` in
+`compiler/src/build.rs`. Run: `tests/all.sh real_fragment` (two origins).
 
 ### Unsaved work
 

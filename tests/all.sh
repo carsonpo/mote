@@ -567,6 +567,37 @@ real_accounts() {
   (cd "$out/accounts-shop" && MOTE_COOKIE_DOMAIN="example.test; Secure" MOTE_DATA="$out/accounts-wide-data" bun server/main.js --port 5733 2>&1 | grep "mote:")
 }
 
+# Accounts that are not an email and a password, in two apps on sibling subdomains that share
+# them (tests/accounts_shared/id.mote at id.suite.localhost:7180, mail.mote at mail.suite.localhost:7181; one
+# MOTE_ACCOUNTS folder, MOTE_COOKIE_DOMAIN=.suite.localhost: every name under localhost is this
+# machine to a browser, and a secure context, which a page asks for). First the identity app's own `mote test`: an account with no address, signed in by
+# the program's own check, reading a model under a `me` rule. Then both apps in one browser.
+real_accounts_shared() {
+  out="$here/out"
+  rm -rf "$out"/accounts_shared-*
+  for app in id mail; do
+    mkdir -p "$out/accounts_shared-$app-src"
+    cp "$here/accounts_shared/$app.mote" "$out/accounts_shared-$app-src/app.mote"
+  done
+  echo "-- mote test (the identity app's own)"
+  "$mote" test "$out/accounts_shared-id-src/app.mote" 2>&1
+  echo "  (exit $?)"
+  echo "-- two apps, one browser"
+  for app in id mail; do
+    "$mote" build "$out/accounts_shared-$app-src/app.mote" --out "$out/accounts_shared-$app" >/dev/null
+  done
+  taken 7180 && return
+  taken 7181 && return
+  (cd "$out/accounts_shared-id" && MOTE_COOKIE_DOMAIN=.suite.localhost MOTE_ACCOUNTS="$out/accounts_shared-shared" MOTE_DATA="$out/accounts_shared-id-data" exec bun server/main.js --port 7180 >/dev/null 2>&1) &
+  one=$!
+  (cd "$out/accounts_shared-mail" && MOTE_COOKIE_DOMAIN=.suite.localhost MOTE_ACCOUNTS="$out/accounts_shared-shared" MOTE_DATA="$out/accounts_shared-mail-data" exec bun server/main.js --port 7181 >/dev/null 2>&1) &
+  two=$!
+  sleep 0.8
+  node "$here/real.mjs" http://id.suite.localhost:7180/ "$here/accounts_shared.real.mjs" 2>&1
+  kill $one $two 2>/dev/null
+  wait $one $two 2>/dev/null
+}
+
 # A page the back end keeps current: `live` values and events over one WebSocket.
 real_live() {
   "$mote" build "$here/live/app.mote" --out "$here/out/live" >/dev/null
@@ -1562,6 +1593,47 @@ real_passkey() {
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
   echo "faults: $(grep -c '"msg":"fault"' "$out/passkey.log")"
+}
+
+# The PRF extension (CTAP2 hmac-secret) and what a program says of its passkeys. A device record
+# (a key kept under two passkeys' PRF outputs) round-tripped (tests/passkey/device.mote, `mote test`); the extension's
+# tests under a program that keeps at most two passkeys an account, asks each for a PRF output and
+# refuses a make and model (tests/passkey/prf.mote); then Chrome with two virtual authenticators
+# that have the PRF: a page with NO back end (tests/passkey/local.mote, served as files on 7120)
+# and the page with one (7121), two passkeys made, either answering, the same key each time.
+real_passkey_prf() {
+  out="$here/out"
+  rm -rf "$out/passkey-prf-src" "$out/passkey-prf" "$out/passkey-prf-data" "$out/passkey-local"
+  mkdir -p "$out/passkey-prf-src"
+  cp "$here/passkey/prf.mote" "$here/passkey/device.mote" "$here/passkey/local.mote" "$out/passkey-prf-src/"
+  printf '[packages]\npasskey = "%s"\n' "$here/../extensions/passkey" > "$out/passkey-prf-src/mote.toml"
+  echo "-- the device record"
+  "$mote" test "$out/passkey-prf-src/device.mote" 2>&1
+  echo "  (exit $?)"
+  echo "-- what a program says of its passkeys"
+  "$mote" test "$out/passkey-prf-src/prf.mote" 2>&1
+  echo "  (exit $?)"
+  echo "-- in Chrome, a page with no back end"
+  "$mote" build "$out/passkey-prf-src/local.mote" --out "$out/passkey-local" >/dev/null || echo "the build failed"
+  echo "the build has a back end: $([ -e "$out/passkey-local/server" ] && echo yes || echo no)"
+  taken 7120 && return
+  "$mote" serve "$out/passkey-local" --port 7120 >/dev/null 2>&1 &
+  pid=$!
+  sleep 0.5
+  node "$here/real.mjs" http://localhost:7120/ "$here/passkey_local.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "-- in Chrome, a page with a back end"
+  "$mote" build "$out/passkey-prf-src/prf.mote" --out "$out/passkey-prf" >/dev/null || echo "the build failed"
+  taken 7121 && return
+  (cd "$out/passkey-prf" && MOTE_DATA="$out/passkey-prf-data" exec bun server/main.js --port 7121 >"$out/passkey-prf.log" 2>&1) &
+  pid=$!
+  sleep 0.8
+  node "$here/real.mjs" http://localhost:7121/ "$here/passkey_prf.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "faults: $(grep -c '"msg":"fault"' "$out/passkey-prf.log")"
+  echo "lines of the log that say prf: $(grep -ci 'prf' "$out/passkey-prf.log")"
 }
 
 # extensions/oauth over HTTP, in a shop that has GitHub, Microsoft and Google side by side, against
@@ -3096,6 +3168,117 @@ real_routes_stream() {
   echo "faults: $(grep -c '"msg":"fault"' "$out/routes_stream.log")"
 }
 
+# A value handed from one origin's page to another's after `#` (tests/fragment): the sender
+# (routes after `#`) on http://localhost:7144 leaves with `go` for the receiver (`routes=paths`,
+# drawn ahead, with a service worker, usage with addresses in full, and faults told to its back
+# end) on http://127.0.0.1:7145, which takes it as it opens (`route.takeFragment()`). The run
+# (tests/fragment.real.mjs) then looks for the value in the address, the history, the page's
+# storage, the worker's caches and what the agent reads; and here in the back end's log and data.
+real_fragment() {
+  out="$here/out"
+  rm -rf "$out/fragment-sender" "$out/fragment-receiver" "$out/fragment-src" "$out/fragment-data"
+  mkdir -p "$out/fragment-src"
+  cp "$here/fragment/receiver/app.mote" "$out/fragment-src/app.mote"
+  printf '[packages]\nusage = "%s"\n' "$here/../extensions/usage" > "$out/fragment-src/mote.toml"
+  "$mote" build "$here/fragment/sender/app.mote" --out "$out/fragment-sender" >/dev/null || echo "the build failed (sender)"
+  "$mote" build "$out/fragment-src/app.mote" --out "$out/fragment-receiver" >/dev/null || echo "the build failed (receiver)"
+  taken 7144 && return
+  taken 7145 && return
+  "$mote" serve "$out/fragment-sender" --port 7144 >/dev/null 2>&1 &
+  sender=$!
+  (cd "$out/fragment-receiver" && exec env USAGE_AUTOMATION=count MOTE_LOG=debug MOTE_DATA="$out/fragment-data" bun server/main.js --port 7145 >"$out/fragment.log" 2>&1) &
+  app=$!
+  sleep 0.8
+  node "$here/real.mjs" "http://localhost:7144/" "$here/fragment.real.mjs" 2>&1
+  kill $sender $app 2>/dev/null
+  wait $sender $app 2>/dev/null
+  echo "-- the receiver's back end"
+  echo "  lines of its log with the value: $(grep -c 'c2VjcmV0' "$out/fragment.log"); faults told by the page: $(grep -c '"msg":"page fault"' "$out/fragment.log")"
+  echo "  usage was sent: $([ "$(grep -c '"msg":"call","call":"usage.send"' "$out/fragment.log")" -gt 0 ] && echo yes || echo no); files of its data with the value: $(grep -arl 'c2VjcmV0' "$out/fragment-data" 2>/dev/null | wc -l | tr -d ' ')"
+  echo "-- compiled"
+  echo "  the built page's first script takes it: $(grep -o '<meta charset=utf-8><script>{const f=self.MOTEF' "$out/fragment-receiver/index.html" | wc -l | tr -d ' '); the sender's page has no such script: $(grep -c 'MOTEF' "$out/fragment-sender/index.html")"
+}
+
+# HEAD and other origins at a `server route` (tests/routes_head/app.mote), on 7143, asked by plain
+# fetch (tests/routes_head.mjs): a GET route answering HEAD with its status and headers and no
+# body, in each way a route answers; a HEAD route of its own; a page and a file asked with HEAD;
+# `cors=` in each form, the preflight it writes, and the session's cookie from another origin.
+real_routes_head() {
+  out="$here/out"
+  rm -rf "$out/routes_head" "$out/routes_head-data"
+  "$mote" build "$here/routes_head/app.mote" --out "$out/routes_head" >/dev/null || echo "the build failed"
+  taken 7143 && return
+  (cd "$out/routes_head" && exec env PORT_SELF=7143 HEADS_ORIGINS="https://a.example, https://b.example/" MOTE_DATA="$out/routes_head-data" \
+    bun server/main.js --port 7143 >"$out/routes_head.log" 2>&1) &
+  app=$!
+  sleep 0.8
+  node "$here/routes_head.mjs" 7143 2>&1
+  kill $app 2>/dev/null
+  wait $app 2>/dev/null
+  echo "-- the program's log"
+  echo "faults: $(grep -c '"msg":"fault"' "$out/routes_head.log") (the route that breaks)"
+  echo "preflights said at info: $(grep -c '"route":"OPTIONS /c/any"' "$out/routes_head.log")"
+  echo "-- mote serve (a static host): a HEAD is the GET's head, and no body"
+  taken 7149 && return
+  "$mote" serve "$out/routes_head" --port 7149 >/dev/null 2>&1 &
+  app=$!
+  sleep 0.4
+  for p in / /sw.js /none.txt; do
+    echo "  $p: $(curl -s -o /dev/null -I -w '%{http_code}' "http://localhost:7149$p"); a length said: $(curl -s -I "http://localhost:7149$p" | grep -ci '^content-length: [1-9]'); body $(curl -s -m 2 -X HEAD "http://localhost:7149$p" | wc -c | tr -d ' ') bytes; the GET's $([ "$(curl -s "http://localhost:7149$p" | wc -c | tr -d ' ')" -gt 0 ] && echo "has one" || echo "is empty")"
+  done
+  kill $app 2>/dev/null
+  wait $app 2>/dev/null
+}
+
+# A store of sealed blocks as a Mote back end (tests/store/app.mote), on 7141, asked by plain
+# fetch (tests/store.mjs) at each endpoint: a block made once (two PUTs
+# at once: one 201, one 409), read, deleted by its token; HEAD answered by the GET route with no
+# body and never to be kept; what is not ciphertext, a wrong size, a wrong path, weak or borrowed
+# work and a wrong tag refused; a handle's record replaced in one turn; `cors=` and the preflight
+# it writes, and what a real browser's page of another origin is let do (tests/store.real.mjs, a
+# static page on 7150). Then two back ends at one database (7141 and 7142), a PUT to each at once. Then the
+# program's own tests (`mote test`): the checks with no request, and the hourly sweep.
+real_store() {
+  out="$here/out"
+  rm -rf "$out/store" "$out/store-data" "$out/store-shared"
+  "$mote" build "$here/store/app.mote" --out "$out/store" >/dev/null || echo "the build failed"
+  taken 7141 && return
+  taken 7142 && return
+  taken 7150 && return
+  (cd "$out/store" && exec env APP_ORIGINS="https://app.example, https://vault.example, http://localhost:7150" POW_BITS=10 MOTE_DATA="$out/store-data" \
+    bun server/main.js --port 7141 >"$out/store.log" 2>&1) &
+  app=$!
+  sleep 0.8
+  node "$here/store.mjs" 7141 10 2>&1
+  # (A browser's page of an origin the store names, and one of another: the same static page, reached two ways.)
+  echo "-- asked by a browser's page of another origin"
+  "$mote" serve "$out/store" --port 7150 >/dev/null 2>&1 &
+  page=$!
+  sleep 0.4
+  for origin in http://localhost:7150 http://127.0.0.1:7150; do
+    node "$here/real.mjs" "$origin/" "$here/store.real.mjs" 2>&1 | grep '^  '
+  done
+  kill $app $page 2>/dev/null
+  wait $app $page 2>/dev/null
+  echo "-- the program's log"
+  echo "faults: $(grep -c '"msg":"fault"' "$out/store.log")"
+  echo "-- two back ends at one database"
+  for port in 7141 7142; do
+    (cd "$out/store" && exec env POW_BITS=10 MOTE_SQL="file:$out/store-shared" MOTE_DATA="$out/store-data-$port" \
+      bun server/main.js --port $port >"$out/store-$port.log" 2>&1) &
+    eval "app$port=$!"
+  done
+  sleep 1
+  node "$here/store.mjs" 7141 10 7142 2>&1
+  kill $app7141 $app7142 2>/dev/null
+  wait $app7141 $app7142 2>/dev/null
+  echo "faults: $(cat "$out/store-7141.log" "$out/store-7142.log" | grep -c '"msg":"fault"')"
+  rm -rf "$out/store-data-7141" "$out/store-data-7142"
+  echo "-- mote test (the store's own tests)"
+  "$mote" test "$here/store/app.mote" 2>&1
+  echo "  (exit $?)"
+}
+
 # MCP (extensions/mcp): a program that is an MCP server at /mcp and a client of itself, on 6960,
 # asked by a plain fetch client that speaks the protocol (tests/svc_mcp.mjs) and through its own
 # routes. Then the extension's own tests.
@@ -3466,6 +3649,239 @@ real_batteries() {
   PHASE=start node "$here/real.mjs" http://127.0.0.1:6167/ "$here/batteries.real.mjs" 2>&1
   kill $pid $start 2>/dev/null
   wait $pid $start 2>/dev/null
+}
+
+# `crypto`'s own cryptography against its vectors (tests/crypto): on the page, in a worker (an
+# `off fn`) and through a `server fn`, each the same eleven checks: RFC 7748, 8032 and 9106,
+# AES-256-GCM, and the published vectors tests/crypto/fetch.sh fetches (Argon2's reference, BLAKE2's,
+# the Keccak team's SHA-3 and SHAKE, NIST's ACVP and C2SP's CCTV for ML-KEM-768); X25519 and
+# ML-KEM-768 together, a sealed record and a proof of work. Then how long a proof of work of 18
+# bits takes, that a page which calls none of it fetches no battery, and that an old browser with
+# no X25519 or Ed25519 is told so. The vectors are fetched first (over the network, once: then
+# they are kept); where they cannot be, the entry says why and fails.
+crypto_vectors() {
+  said=$(VECTORS="$here/crypto/vectors" sh "$here/crypto/fetch.sh" 2>&1) && return 0
+  echo "the vectors could not be fetched, so the checks did not run:"
+  echo "$said" | sed 's/^/  /'
+  return 1
+}
+
+real_crypto() {
+  out="$here/out"
+  crypto_vectors || return
+  rm -rf "$out/crypto" "$out/crypto-data"
+  "$mote" build "$here/crypto/app.mote" --out "$out/crypto" >/dev/null || return
+  taken 7100 && return
+  (cd "$out/crypto" && VECTORS="$here/crypto/vectors" MOTE_LOG=off MOTE_DATA="$out/crypto-data" exec bun server/main.js --port 7100 >/dev/null 2>&1) &
+  pid=$!
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do curl -s -o /dev/null http://127.0.0.1:7100/healthz && break; sleep 0.1; done
+  DIR="$out/crypto" node "$here/real.mjs" http://localhost:7100/ "$here/crypto.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
+# How the app is delivered (docs/delivery.md). Ports 7160 to 7169.
+
+# The same program built twice is the same bytes: from two copies in two folders (the second
+# made in the other order), at two times, as two users with two homes, two temporary folders,
+# two locales and two time zones, one named from its own folder and one by its whole path.
+# A small page, the same as one file, the kit's page, the playground (a back end, packages,
+# every battery), and one drawn ahead for a host that only serves files. Then `--check`: a
+# folder held against the program's build.
+real_build_same() {
+  out="$here/out/build_same"
+  rm -rf "$out"
+  mkdir -p "$out/tree/tests"
+  cp -R "$here/../examples" "$here/../extensions" "$out/tree/"
+  cp -R "$here/pages" "$here/ahead_static" "$out/tree/tests/"
+  twice() {
+    a="$out/$1/a"; b="$out/$1/deeper/down/b"
+    mkdir -p "$a/src" "$b/src" "$out/$1/home" "$out/$1/tmp"
+    (cd "$out/tree" && find . -type d | sort | while read -r d; do mkdir -p "$a/src/$d"; done; find . -type f | sort | while read -r f; do cp "$f" "$a/src/$f"; done)
+    (cd "$out/tree" && find . -type d | sort -r | while read -r d; do mkdir -p "$b/src/$d"; done; find . -type f | sort -r | while read -r f; do cp "$f" "$b/src/$f"; done)
+    (cd "$a/src/$(dirname "$2")" && "$mote" build "$(basename "$2")" --out "$a/dist" $3 >/dev/null 2>&1)
+    sleep 1
+    (cd / && env -i PATH="$PATH" HOME="$out/$1/home" TMPDIR="$out/$1/tmp" LANG=de_DE.UTF-8 LC_ALL=de_DE.UTF-8 TZ=Asia/Tokyo USER=other "$mote" build "$b/src/$2" --out "$b/dist" $3 >/dev/null 2>&1)
+    if [ ! -f "$a/dist/index.html" ]; then echo "$1: did not build"
+    elif diff -r "$a/dist" "$b/dist" >"$out/$1/diff.txt" 2>&1; then echo "$1: the same, $(find "$a/dist" -type f | wc -l | tr -d ' ') file(s)$( [ -f "$a/dist/build.txt" ] && echo "; build.txt lists $(grep -c . "$a/dist/build.txt"), and shasum -c finds $(cd "$a/dist" && shasum -a 256 -c build.txt 2>/dev/null | grep -vc ': OK$') wrong")"
+    else echo "$1: DIFFERENT"; sed 's/^/  /' "$out/$1/diff.txt" | cut -c1-200 | head -5
+    fi
+    rm -rf "$a/src" "$b/src"
+  }
+  twice counter tests/pages/counter/app.mote ""
+  twice counter-single tests/pages/counter/app.mote --single
+  twice kit examples/kit/app.mote ""
+  twice playground examples/playground/app.mote ""
+  twice kreative-photos examples/kreative/photos/app.mote ""
+  twice drawn-ahead tests/ahead_static/app.mote ""
+  # `mote build --check`: the folder is this program's build, or it says what is not.
+  kept="$out/counter/a/dist"
+  said=$(cd "$here/pages/counter" && "$mote" build app.mote --check "$kept")
+  echo "status $?: $said" | sed "s|$kept|dist|"
+  printf 'x' >> "$kept/index.html"
+  echo 'alert(1)' > "$kept/more.js"
+  rm "$kept/icon-192.png"
+  said=$(cd "$here/pages/counter" && "$mote" build app.mote --check "$kept")
+  echo "status $?:"
+  echo "$said" | sed "s|$kept|dist|; s/(this build [0-9a-f]*, there [0-9a-f]*)/(this build <hash>, there <hash>)/"
+  echo "nothing left beside it: $(ls -a "$out/counter/a" | grep -c mote-check)"
+}
+
+# `update=ask` (tests/update_ask): an installed app keeps its build until the person agrees to
+# another: a newer build on the server waits, and is told to the page with its hash; `app.update()`
+# changes to it, in every window; a build whose files are not the ones its list names is not kept;
+# a service worker of other bytes; and the server gone. Under the strict policy. Port 7161.
+real_update_ask() {
+  out="$here/out"
+  rm -rf "$out/update_ask" "$out/update_ask-src"
+  mkdir -p "$out/update_ask-src"
+  cp "$here/update_ask/app.mote" "$out/update_ask-src/"
+  "$mote" build "$out/update_ask-src/app.mote" --out "$out/update_ask" >/dev/null
+  taken 7161 && return
+  "$mote" serve "$out/update_ask" --port 7161 >/dev/null 2>&1 &
+  pid=$!
+  sleep 0.4
+  VIOLATIONS=1 MOTE="$mote" SRC="$out/update_ask-src" OUT="$out/update_ask" SERVER_PID=$pid node "$here/real.mjs" http://localhost:7161/ "$here/update_ask.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
+# The same checks as `test` blocks, on the back end (`mote test`), the vectors fetched first.
+real_crypto_vectors() {
+  crypto_vectors || return
+  VECTORS="$here/crypto/vectors" "$mote" test "$here/crypto/app.mote" 2>&1
+  echo "  (exit $?)"
+}
+
+# `policy=strict` (tests/policy): a page under the policy made from its own build: what it
+# sends, what it leaves open (the page's script and styles, a worker, a battery, an origin the
+# program lists) and what it refuses; then the same folder from a host that sends no header,
+# where the page's `<meta>` is the policy. Ports 7165 (the page), 7166 (the listed origin), 7168 (no headers).
+real_policy() {
+  out="$here/out"
+  rm -rf "$out/policy" "$out/policy-bare"
+  "$mote" build "$here/policy/app.mote" --out "$out/policy" | grep -c "the build's hash: [0-9a-f]\{64\}$" | sed 's/^/the build says its hash: /'
+  echo "_headers: $(sed -E "s/'sha256-[^']*'/'sha256-…'/g" "$out/policy/_headers" | cut -c1-160 | tr '\n' '|')"
+  taken 7165 && return
+  taken 7166 && return
+  taken 7168 && return
+  "$mote" serve "$out/policy" --port 7165 >/dev/null 2>&1 &
+  pid=$!
+  "$mote" serve "$out/policy" --port 7166 >/dev/null 2>&1 &
+  listed=$!
+  # (A host that knows nothing of `_headers`: the folder without the file.)
+  cp -R "$out/policy" "$out/policy-bare"
+  rm "$out/policy-bare/_headers"
+  "$mote" serve "$out/policy-bare" --port 7168 >/dev/null 2>&1 &
+  bare=$!
+  sleep 0.4
+  echo "_headers itself is not served: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:7165/_headers)"
+  OUT="$out/policy" VIOLATIONS=1 node "$here/real.mjs" http://localhost:7165/ "$here/policy.real.mjs" 2>&1
+  echo "== with no header: the page's own <meta>"
+  PHASE=meta OUT="$out/policy" VIOLATIONS=1 node "$here/real.mjs" http://localhost:7168/ "$here/policy.real.mjs" 2>&1
+  kill $pid $listed $bare 2>/dev/null
+  wait $pid $listed $bare 2>/dev/null
+}
+
+# The kit under the strict policy: the kit's page and each of its galleries (examples/kit),
+# built with `policy=strict` and served by `mote serve`, each driven by its own test (the ones
+# `real_kit` and `real_kitall` run), which is to say what it says without the policy, with
+# nothing refused. Port 7162.
+real_policy_kit() {
+  out="$here/out/policy_kit"
+  rm -rf "$out"
+  mkdir -p "$out"
+  cp -R "$here/../examples/kit" "$out/src"
+  for f in "$out"/src/*.mote; do sed -i.bak -E 's/^(app "[^"]*")/\1 policy=strict/' "$f"; done
+  for g in app base more chat code flow editor markdown terminal; do
+    "$mote" build "$out/src/$g.mote" --out "$out/$g" >/dev/null 2>&1 || { echo "== $g: did not build"; continue; }
+    taken 7162 && return
+    "$mote" serve "$out/$g" --port 7162 >/dev/null 2>&1 &
+    pid=$!
+    sleep 0.5
+    steps="$here/kit_$g.real.mjs"
+    [ "$g" = app ] && steps="$here/kit.real.mjs"
+    VIOLATIONS=1 GPU=1 CHROME_FLAGS="--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" node "$here/real.mjs" http://localhost:7162/ "$steps" > "$out/$g.out" 2>&1
+    kill $pid 2>/dev/null
+    wait $pid 2>/dev/null
+    # (What the same test says without the policy: its own expectation.)
+    if [ "$g" = app ]; then cp "$here/expect/real_kit.txt" "$out/$g.want"; else awk -v g="== $g" '$0==g{on=1;next} /^== /{on=0} on' "$here/expect/real_kitall.txt" > "$out/$g.want"; fi
+    grep -v '^refused by the policy' "$out/$g.out" | sed -E 's/("tomorrow" is read as )[0-9]{4}-[0-9]{2}-[0-9]{2}/\1<the day after today>/' > "$out/$g.got"
+    echo "== $g: $(grep -c . "$out/$g.got") line(s), $(diff "$out/$g.want" "$out/$g.got" | grep -c '^[<>]') not as without the policy"
+    diff "$out/$g.want" "$out/$g.got" | grep '^[<>]' | cut -c1-200
+    grep '^refused by the policy' "$out/$g.out" | cut -c1-240
+  done
+}
+
+# A page drawn ahead under the strict policy (tests/policy_ahead): no
+# `style=` is sent, the drawing's styles are a sheet whose hash the page's policy names, and
+# nothing is refused, before the page's script runs or after. Port 7163.
+real_policy_ahead() {
+  out="$here/out"
+  rm -rf "$out/policy_ahead" "$out/policy_ahead-data"
+  "$mote" build "$here/policy_ahead/app.mote" --out "$out/policy_ahead" >/dev/null
+  taken 7163 && return
+  (cd "$out/policy_ahead" && MOTE_DATA="$out/policy_ahead-data" exec bun server/main.js --port 7163 >/dev/null 2>&1) &
+  pid=$!
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do curl -s -o /dev/null http://127.0.0.1:7163/healthz && break; sleep 0.1; done
+  echo "the page's headers: $(curl -s -o /dev/null -D - http://127.0.0.1:7163/ | tr -d '\r' | grep -i '^content-security-policy\|^referrer-policy\|^cross-origin-opener-policy\|^permissions-policy\|^strict-transport-security\|^x-content-type-options' | sed -E "s/'sha256-[^']*'/'sha256-…'/g" | sort | tr '\n' '|')"
+  echo "over https (a proxy in front says so): $(curl -s -o /dev/null -D - -H 'x-forwarded-proto: https' http://127.0.0.1:7163/ | tr -d '\r' | grep -i '^strict-transport-security')"
+  echo "a call's answer has no page's policy: $(curl -s -o /dev/null -D - -X POST http://127.0.0.1:7163/rpc/bars -H 'content-type: application/json' -d '[]' | tr -d '\r' | grep -ci '^content-security-policy')"
+  VIOLATIONS=1 node "$here/real.mjs" http://127.0.0.1:7163/ "$here/policy_ahead.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
+# The playground under the strict policy (examples/playground, built with `policy=strict`),
+# served by its back end: the run `real_pg_playground` makes, which is to say what it says
+# without the policy; and what the policy refused, each with its cause (docs/delivery.md). Port 7164.
+real_policy_playground() {
+  out="$here/out/policy_playground"
+  rm -rf "$out"
+  mkdir -p "$out/tree"
+  cp -R "$here/../examples" "$here/../extensions" "$out/tree/"
+  sed -i.bak -E 's/^(app "Mote playground" .*)$/\1 policy=strict/' "$out/tree/examples/playground/app.mote"
+  "$mote" build "$out/tree/examples/playground/app.mote" --out "$out/dist" 2>&1 | grep -E 'warning|error' | sed 's/ ([0-9]* bytes.*//'
+  taken 7164 && return
+  (cd "$out/dist" && PLAYGROUND_ADMINS="ada@playground.test" USAGE_AUTOMATION=count MOTE_PEER_SECRET=pg-test-secret-0123456789abcdef0123456789abcdef MOTE_URL=https://playground.motelang.com MOTE_DATA="$out/data" exec bun server/main.js --port 7164 >"$out/back.out" 2>"$out/back.log") &
+  pid=$!
+  sleep 0.8
+  VIOLATIONS=1 node "$here/real.mjs" http://localhost:7164/ "$here/playground.real.mjs" > "$out/run.out" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  grep -v '^refused by the policy' "$out/run.out" > "$out/run.got"
+  grep -v '^what the back end logged' "$here/expect/real_pg_playground.txt" > "$out/run.want"
+  echo "the playground's run: $(grep -c . "$out/run.got") line(s), $(diff "$out/run.want" "$out/run.got" | grep -c '^[<>]') not as without the policy"
+  diff "$out/run.want" "$out/run.got" | grep '^[<>]' | cut -c1-200
+  grep '^refused by the policy' "$out/run.out" | cut -c1-260
+}
+
+# A page sent at a route's own path under the strict policy (tests/share, built with
+# `policy=strict`): where routes are after `#` the back end puts a `<base>` and a line of script
+# at the head of such a page, and both stand under that page's policy. The browser's part of
+# `real_share`, which is to say what it says without the policy, with nothing refused. Port 7169.
+real_policy_share() {
+  out="$here/out"
+  rm -rf "$out/policy_share-src" "$out/policy_share" "$out/policy_share-data"
+  mkdir -p "$out/policy_share-src"
+  cp "$here/share/app.mote" "$here/share/share.png" "$here/share/pricing.png" "$out/policy_share-src/"
+  sed -i.bak -E 's/^(app "Shop" .*)$/\1 policy=strict/' "$out/policy_share-src/app.mote"
+  "$mote" build "$out/policy_share-src/app.mote" --out "$out/policy_share" >/dev/null
+  taken 7169 && return
+  (cd "$out/policy_share" && MOTE_DATA="$out/policy_share-data" exec bun server/main.js --port 7169 >/dev/null 2>&1) &
+  pid=$!
+  sleep 0.8
+  for p in / /pricing; do
+    echo "$p: $(curl -s -D - "http://localhost:7169$p" | tr -d '\r' | awk 'BEGIN{h=1} h&&tolower($0)~/^content-security-policy:/{n=gsub(/sha256-/,"");print n" hashes in the header; base-uri " ($0~/base-uri .self./?"self":"none")} /^$/{h=0}') $(curl -s "http://localhost:7169$p" | grep -c '<base href="./"><script>history.replaceState') line(s) of the back end's own at its head"
+  done
+  VIOLATIONS=1 node "$here/real.mjs" http://localhost:7169/pricing "$here/share.page.mjs" > "$out/policy_share.out" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  grep -v '^refused by the policy' "$out/policy_share.out" | sed 's/localhost:7169/localhost:5971/g' > "$out/policy_share.got"
+  sed -n '/^-- the page, in a browser$/,$p' "$here/expect/real_share.txt" | sed 1d > "$out/policy_share.want"
+  echo "the page in a browser: $(grep -c . "$out/policy_share.got") line(s), $(diff "$out/policy_share.want" "$out/policy_share.got" | grep -c '^[<>]') not as without the policy"
+  diff "$out/policy_share.want" "$out/policy_share.got" | grep '^[<>]' | cut -c1-200
+  grep '^refused by the policy' "$out/policy_share.out" | cut -c1-240
 }
 
 # Which to run: every one, or only those named (`tests/all.sh real_boxes

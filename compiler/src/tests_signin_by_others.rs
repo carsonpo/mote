@@ -54,6 +54,8 @@ fn they_are_the_back_ends_alone_and_say_what_they_take() {
         "auth.setEmail(\"id\", \"a@b.c\")",
         "auth.verified(\"id\")",
         "auth.setVerified(\"id\")",
+        "auth.create()",
+        "auth.limit(\"ada@b.c\")",
     ] {
         let no = said(&format!("action go1\n  let x = {call}?\n  log(x)\nbutton \"x\" press=go1\n"));
         assert!(
@@ -64,9 +66,15 @@ fn they_are_the_back_ends_alone_and_say_what_they_take() {
     let wrong = |body: &str| {
         said(&format!("server fn f(id: string): string requires signedIn\n{body}\n  return id\ntext \"x\"\n"))
     };
-    assert!(wrong("  auth.create()?").contains("H064]: `auth.create` takes an email"));
+    // (`auth.create()` is an account with no address; `auth.setEmail(id, none)` takes one away;
+    // `auth.limit(key)` counts a try of the program's own sign-in.)
+    assert_eq!(wrong("  auth.create()?\n  auth.setEmail(id, none)?\n  auth.limit(id)?"), "");
+    assert!(wrong("  auth.create(id, id)?").contains("H064]: `auth.create` takes an email, or nothing"));
     assert!(wrong("  auth.create(id, id)?").contains("auth.create(email): a new account with no password"));
+    assert!(wrong("  auth.create(1)?").contains("error["));
     assert!(wrong("  auth.setEmail(id)?").contains("H064]: `auth.setEmail` takes someone's id and an email"));
+    assert!(wrong("  auth.setEmail(id, 1)?").contains("error["));
+    assert!(wrong("  auth.limit()?").contains("H064]: `auth.limit` takes what the try is for"));
     assert!(wrong("  auth.verified()?").contains("H064]: `auth.verified` takes someone's id"));
     assert!(
         wrong("  auth.setVerified()?").contains("H064]: `auth.setVerified` takes someone's id, and perhaps yes or no")

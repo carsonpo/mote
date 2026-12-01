@@ -353,6 +353,8 @@ runs.
 | `agents=off` | Leaves out everything written for agents ([agents.md](agents.md)). |
 | `writes=confirmed` | Every write of a model from the page waits for the back end before it shows ([models.md](models.md#a-write-shows-at-once)). Unsaid: they show at once. |
 | `timeout=30000` | How long a call to the back end may take, in ms, before it counts as unanswered ([back-end.md](back-end.md#a-call-is-answered-once)). Unsaid, or `timeout=0`: no limit. |
+| `policy=strict` | The page is sent with a Content-Security-Policy made from its own build, and the headers that go with it; `connect="…"`, `images="…"`, `media="…"`, `frames="…"` list the other origins it may reach ([delivery.md](delivery.md#the-strict-policy)). |
+| `update=ask` | An installed app keeps its build until the page says `app.update()` ([delivery.md](delivery.md#updates-that-ask)). Unsaid, or `update=auto`: a new build takes over by itself. |
 
 Any other setting is refused (`H047`). Without `app`, the title is the entry
 file's name (or its folder's, for `app.mote` and `index.mote`), capitalised.
@@ -548,6 +550,7 @@ or a derive is refused, because it changes the list: write `toSorted()`
 | `store.get(k)` `store.set(k, v)` `store.remove(k)` | `localStorage`, values as JSON. `store.get` gives `none` when there is nothing. |
 | `go("/path")` `back()` `forward()` `route.path` | Addresses ([markup.md](markup.md#routes)). |
 | `route.url` `route.origin` `route.link("/path")` | The page's whole address, its origin, and the whole address of one of its paths ([markup.md](markup.md#routes)). |
+| `route.fragment` `route.setFragment(text)` `route.takeFragment()` | What stands after `#` where routes are paths: read, changed, or read and taken out of the address ([markup.md](markup.md#the-fragment)). |
 | `net.online` | Whether the page can reach out: the browser's word (not for a page served from this machine), and the line to the back end ([back-end.md](back-end.md#is-there-a-line-netonline)). Reactive. |
 | `screen.visible` `screen.focused` `screen.idle(ms)` | Whether the page is in front, has the keyboard, and has been left alone ([markup.md](markup.md#in-front-and-at-it)). |
 | `toast("Saved", "A second line", "error")` | A note in the corner for four seconds; the last two are optional. Which corner: `app … toasts="top"` ([app](#app)). Three notes show at most; more wait their turn (and hurry the oldest along). A note stays while the pointer is on it, and only a note's own box takes presses: what is beside and between the notes can still be pressed. |
