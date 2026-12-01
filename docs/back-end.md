@@ -1164,11 +1164,13 @@ others. Unset, or `file:`, nothing here applies.
 | What one back end tells the others (the rows a turn changed, `changed`, `emit`) | `mote_changes`, a minute at a time |
 | Accounts and sessions: passwords' hashes, second factors' marks, acting as someone, API keys, the keys tokens are signed with | `mote_user`, `mote_session`, `mote_acting`, `mote_factor`, `mote_proven`, `mote_apikey`, `mote_tokenkey`, in place of `mote_auth.sqlite` |
 | The counts of [`limit`](#limits) and of sign-in tries (`auth.limit`, `MOTE_AUTH_LIMIT`) | `mote_limits`: counted once for every back end ([below](#accounts-and-limits-in-postgres)) |
+| The inbox and devices of [`notify`](#notifications) | `mote_inbox`, `mote_device`, in place of `mote_notify.sqlite` ([below](#notifications-and-calls-in-postgres)) |
+| Who is in which [call](calls.md), and the notes between back ends that set the calls up | `mote_rtc_member`, `mote_rtc_proc`, `mote_rtc_note` ([calls across back ends](calls.md#more-than-one-process)) |
 
-**Not in Postgres yet**: the inbox and devices of `notify`
-(`mote_notify.sqlite`), and stored files (a model's `file` fields: `files/`
-in the data folder). A program with accounts and no models keeps them in
-`mote_auth.sqlite`, whatever `MOTE_SQL` says.
+**Not in Postgres yet**: stored files (a model's `file` fields: `files/`
+in the data folder). A program with accounts, notifications or calls and
+no models keeps them as it always did (`mote_auth.sqlite`,
+`mote_notify.sqlite`, the back end's memory), whatever `MOTE_SQL` says.
 
 ### Settings
 
@@ -1253,6 +1255,9 @@ an idle timeout) the back end says so in its log (`listen`, a warning),
 looks every `poll` ms meanwhile, and connects again after a second, then
 longer, up to 30 s. Nothing is missed: the records are kept a minute, and a
 back end that stood still for longer than 30 s works out every value again.
+While the database cannot be reached at all, that is said the same way
+(`listen`, a warning every ten seconds at most); the `job fn` queue, which
+looks for work every second, waits for it without a line of its own.
 
 ### Accounts and limits in Postgres
 
@@ -1274,6 +1279,21 @@ back end that stood still for longer than 30 s works out every value again.
   five calls a minute between them, not fifteen.
 - Each statement of the accounts is a transaction of its own, beside the
   models' turns, as `mote_auth.sqlite` was a database of its own.
+
+### Notifications and calls in Postgres
+
+- **`notify.send` on any back end reaches every device**, wherever it was
+  enabled: the devices are rows of `mote_device`, and the inbox of
+  `mote_inbox`, read and written by every back end (made on first use;
+  each statement a transaction of its own, as the accounts'). The
+  `notified` event reaches the person's open pages on every back end, as
+  every `emitTo` does ([what another back end
+  wrote](#what-another-back-end-wrote)).
+- **A call's members may be on different back ends**: who is in which
+  room is in the database, and what their pages say to each other goes
+  from back end to back end over `LISTEN`/`NOTIFY` ([calls across back
+  ends](calls.md#more-than-one-process)). A ring reaches the person's lines
+  and devices whichever back end holds them.
 
 ### Behind a transaction pooler
 
@@ -1642,7 +1662,8 @@ In the page, for whoever is signed in:
 - `notify.send` in the page is refused (`H097`), and so are `notify.enable`,
   `notify.disable`, `notify.allowed` and `notify.kind` in a `server fn`.
 - The inbox and the devices are rows in `mote_notify.sqlite` in the data
-  folder. A push needs a built app (`mote build`, not `--single`): its
+  folder, or, with the models in Postgres, in `mote_inbox` and `mote_device`
+  there ([notifications in Postgres](#notifications-and-calls-in-postgres)). A push needs a built app (`mote build`, not `--single`): its
   service worker shows what arrives. `MOTE_CONTACT` (a `mailto:` address) is
   what the push service is told about who sends.
 
@@ -1855,7 +1876,8 @@ origins' pages may ask it ([`cors=`](#other-origins-cors)).
   [log](#logs), and every answer carries the hit's id in `x-mote-call`. A body that is not JSON where
   `req.json()` is asked is a 400; a body over the cap is a 413.
 - **A body is 16 MB at most** (`MOTE_MAX_BODY`, in bytes, changes it; it is
-  the cap of a call's arguments too, and of a form's files together).
+  the cap of a call's arguments too, and of a form's files together). A
+  route or a fn that says **`body=`** has its own ([below](#how-much-may-be-sent-body)).
 - A form posted from another site's page, or by a program, is a route like
   any other:
 
@@ -1903,7 +1925,16 @@ and off requests from inside their pages). So:
    answer. A path that matches a route under another method is a 405, with
    `allow` and `cache-control: no-store`;
 3. a file that ships with the page (`public/…`, the manifest, the icons);
-4. the page, for any other address without an extension.
+4. the page, for any other address without an extension; in a program with
+   **no page** (no markup, and no code of the page's: a back end alone),
+   404 instead. Its `/` is still the built `index.html`, which shows nothing.
+   An address with an extension and no file is 404 in every program.
+
+A program with a page answers every address of the app with the page,
+whether its routes are after `#` or are paths: the page's own `route "*"`
+(or its view of `route.path`) says what is there, and an address no route of
+the page names is answered 200 with it, as a host that only serves files
+answers its `404.html`.
 
 A route cannot be put where it would hide one of the others, and is refused
 when compiled (`H120`): one under `/rpc`, `/live`, `/file` or `/server`;
@@ -1920,6 +1951,46 @@ leave the data folder or a `folder` (`fs` refuses a path with `..` in it, or
 one that starts with `/`); used in SQL it is a parameter. Check it anyway.
 
 Source: `compiler/src/routes.rs`, `runtime/server/serve.mote` (part `RTE`).
+
+### How much may be sent: body=
+
+`body=` after a route's path (or a `server fn`'s `requires` and `limit`)
+is the most bytes it may be sent, in place of `MOTE_MAX_BODY`:
+
+```mote
+// docs: whole
+model Block
+  path: string key
+  data: bytes
+
+server route PUT "/blocks/:path"(req) requires anyone limit 600 per minute by ip body=4096
+  let data = req.bytes()?
+  Block.put({path: req.params.path, data})?
+  return {status: 201}
+
+server fn note(words: string): number requires anyone body=2000
+  return words.length
+
+text "Blocks"
+```
+
+- **A route** is answered 413 (`{"e": "what was sent is more than 4096
+  bytes"}`) before it runs when the request says a longer `content-length`;
+  one sent in pieces with no length said is read no further than the cap,
+  and `req.bytes()`, `req.text()`, `req.json()` or `req.form()` fails with
+  413 there (as a route's own failure would, so the route says nothing
+  more). A route that never reads its body, sent a longer one with its
+  length said, is refused all the same.
+- **A `server fn`**: its arguments, as sent, at most that many bytes (413,
+  kind `"toobig"` in the page), asked where `MOTE_MAX_BODY` is
+  ([what stands at a call's door](#a-call-is-answered-once): step 5).
+- It may be more than `MOTE_MAX_BODY` (an upload route, where every other
+  is kept small) or less. Bun's own cap is raised to let the largest through.
+- A whole number of bytes, written out, from 1 to 2147483647; only on a
+  route that takes a body (not `GET`, `HEAD`, `OPTIONS`) or a `server fn`
+  (`H480`). A program that says none is built as it was.
+
+Run: `tests/all.sh real_back_edges`.
 
 ### HEAD
 
@@ -1958,7 +2029,10 @@ curl -I localhost:4870/blocks/abc     # HEAD: 200, content-length: 4096, no body
   `req.event` and `req.write` give `false` from the first (the one asking
   wants nothing more), a `net.stream` passed on is let go of, a file is not
   sent. An answer made of events, of pieces or of a stream passed on says no
-  `content-length`, as its `GET` says none.
+  `content-length`, as its `GET` says none (RFC 9110: a `HEAD`'s length is
+  the `GET`'s, or none).
+- A 204 says no `content-length`, to a `GET` or a `HEAD` (RFC 9110 forbids
+  one). Under Bun 1.2 it says `content-length: 0`, which Bun adds itself.
 - **`server route HEAD "/path"(req)`** is asked first, where one is written:
   for a `HEAD` that must not do what the `GET` does. What it returns as a
   body is not sent. `HEAD "/"` and a `HEAD` at a file's or a page's address
@@ -2426,8 +2500,8 @@ for d in mine key=d.name
 Tested in `tests/dns/app.mote`: `mote test` with `given dns`, then against
 a stand-in DNS server that answers each kind, says a name does not exist,
 and does not answer at all (`tests/all.sh real_dns`, `tests/dns_standin.mjs`).
-Under Bun 1.2 a TXT record of several strings (a long DKIM key) comes back
-as several records, one a string: join them yourself where it matters.
+Under Bun (1.2.20 and 1.4.5 alike) a TXT record of several strings (a long DKIM
+key) comes back as several records, one a string: join them yourself where it matters.
 Source: `runtime/server/net.mote` (part `NRC`).
 
 ## Sending mail
@@ -2662,7 +2736,9 @@ after it closed), `toobig`, `busy` (a pool's), `auth` (a proxy's).
 **TLS is checked by default**: the certificate's chain against this machine's authorities
 (or `ca`), and its name against `servername` (or `host`). Bun goes on through a certificate
 it could not verify; the runtime looks at the handshake itself and closes a connection that
-fails it before a byte is read or written (`runtime/server/socket.mote`).
+fails it before a byte is read or written (`runtime/server/socket.mote`). The checks and their
+words are the runtime's own, the same under Bun 1.2 and Bun 1.4 (Bun 1.4 calls a finished
+handshake failed when the name is wrong; the runtime reads past that to its own checks).
 
 **A connection is the back end's alone.** A page cannot open one (`H092`), a `server fn`
 cannot take or return one (`H093`), and a `job fn` cannot be handed one. **Every
@@ -2789,7 +2865,8 @@ Every listener is in the access report, `CONNECTIONS IT ACCEPTS` (`listens` in `
 Source: `runtime/server/socket.mote`, part `LSN`. (Bun 1.2's own server-side `upgradeTLS`
 crashes the process when such a connection closes, so TLS on an accepted connection is
 handed, over 127.0.0.1, to a TLS listener of the runtime's own, one for each certificate. Bun
-1.4.5 no longer crashes there; the hand-over stays while the back end's image is Bun 1.2.)
+1.4.5, the image a build's `Dockerfile` names, no longer crashes there; the hand-over stays so that
+a back end run on Bun 1.2 is safe too.)
 Recorded in `tests/expect/real_listen.txt`.
 
 ### A WebSocket from the back end
@@ -2832,6 +2909,7 @@ text last
 | `w.close(code?, reason?)` | Closed by this side: 1000, or a code of the program's own, 3000 to 4999 (`H294` otherwise). |
 | `w.state` | `"open"`, `"reconnecting"` or `"closed"`. |
 | `w.code` `w.reason` | How the other side closed it (0 until then). |
+| `w.protocol` | The one of `protocols` the other side chose, `""` for none. Under Bun 1.2 it is always `""`: its `WebSocket` does not say. |
 | `w.opens` `w.dropped` | How many times it has opened; how many messages were let go (more than `max` waiting, 10 000 unsaid). |
 
 **`reconnect`**: `true`, or `{tries, wait, most}` (10 tries, 500 ms first, 30 s at most;
@@ -3858,6 +3936,10 @@ column gap=8 padding=16
   fn, then the file (from the entry's folder), line and column. A block's
   fn is named for what it is (`route GET`, `every`). `in Mote's runtime:
   SRV, RTE` stands for the runtime's frames, by the parts they are of.
+  Bun 1.4 also writes the awaits that led to a fault (`at async …`); the
+  runtime's and Bun's among them are left out, so the same fault reads the
+  same under Bun 1.2 and 1.4, and only the program's own fns that awaited
+  it may add lines under 1.4.
 - **`f.at`** (and the log's `at`) is where the program's first frame was
   written, `app.mote:6`; `none` where no frame of the program's is in the
   stack. `server on failure` has it, and so does the page's `on failure`
@@ -4014,10 +4096,65 @@ column gap=8 padding=16
 | Field | |
 |---|---|
 | `words` | What to show a person. A failure written into text is its words: `text err`, `` `${failure(save) ?? ""}` `` are what they were. The words of each kind are [below](#the-words-of-each-kind). |
-| `kind` | `"offline"` (nothing answered: no network, or no back end, after the call was [tried again](#a-call-is-answered-once)), `"timeout"` (a call that took longer than the program's `app … timeout=` allows, where it says one; a [call to another back end](#another-back-end) that gave up waiting), `"limited"` (429: called too often, a [`limit`](#limits)), `"signin"` (401: `requires signedIn`, and nobody is), `"refused"` (403: a [rule](#rules) said no, or the call did not come from the app's own pages), `"invalid"` (400: an argument of the wrong type; 404: no such call), `"toobig"` (413), `"full"` (in a page: [no room left on the device](data.md#storage-that-stays)), `"memory"` (`img`: [no memory for the picture](media.md#a-photo-that-fits)), `"fault"` (500: the back end broke; in a page, an error nobody made on purpose), `"said"` (the program said no with `fail`, or a model's rule or check did), or the program's own word. |
+| `kind` | `"offline"` (nothing answered: no network, or no back end, after the call was [tried again](#a-call-is-answered-once)), `"timeout"` (a call that took longer than the program's `app … timeout=` allows, where it says one; a [call to another back end](#another-back-end) that gave up waiting), `"limited"` (429: called too often, a [`limit`](#limits)), `"signin"` (401: `requires signedIn`, and nobody is), `"refused"` (403: a [rule](#rules) said no, or the call did not come from the app's own pages), `"invalid"` (400: an argument of the wrong type; 404: no such call), `"toobig"` (413), `"full"` (in a page: [no room left on the device](data.md#storage-that-stays)), `"memory"` (`img`: [no memory for the picture](media.md#a-photo-that-fits)), `"taken"` (a row's key, or a `unique` value, another row has: [a create that loses](#a-create-that-loses-taken)), `"fault"` (500: the back end broke; in a page, an error nobody made on purpose), `"said"` (the program said no with `fail`, or a model's rule or check did), or the program's own word. |
 | `id` | The [call's id](#the-calls-id), for a failure that came from a call. `""` otherwise. |
 | `data` | What `fail` was given as `data` (`json`). |
 | `where` | The call it came from, else the action; `"resource"`, `"live"`, `"page"`. |
+
+### A create that loses: taken
+
+Two people ask for one name at once; a client sends a block that must be
+made once, twice. The second **fails with the kind `"taken"`**, with
+`data: {model, fields}` (the fields whose values were there; never the
+values), wherever the write is made:
+
+```mote
+// docs: whole
+model Account
+  handle: string unique
+  email: string
+
+fn made(handle: string, email: string): string
+  Account.add({handle, email})?
+  return "made"
+
+server route PUT "/accounts/:handle"(req) requires anyone body=256
+  let row = Account.add({handle: req.params.handle, email: req.text()?}) else err => (err.kind == "taken" ? none : err?)
+  return row != none ? {status: 201} : {status: 409, text: "taken"}
+
+server fn claim(handle: string): string requires anyone
+  return made(handle, "") else err => (err.kind == "taken" ? `${err.data.fields.join(", ")} is someone else's` : "")
+
+text "Accounts"
+```
+
+- **Every write that can lose to a key**: `add`, `set` (a change to a
+  `unique` value another row has), `put` (an add, or a change, that does),
+  an `atomic` block (the whole turn is undone, and the failure is the
+  block's), and `auth.create`, `auth.signUp`, `auth.setEmail` for an address
+  another account has (`data: {fields: ["email"]}`). In SQLite and in
+  Postgres alike: a turn looks for the key before it writes, and turns are
+  one at a time across every back end at the database, so of two at once
+  the second always sees the first's row
+  ([writes take turns](#what-a-write-and-a-read-are)). A key the database
+  itself refuses (a write that did not look first, as `put` with `inc` on a
+  `unique` number) is the same `taken`.
+- **`else err => … err? …`** passes a failure on as it came, its kind, data
+  and id with it (a fault stays a fault, whose words the caller is not
+  told), where `fail(err)?` makes a new one of the kind `"said"` from its
+  words. So a create can answer 409 for `taken` and let anything else go to
+  the caller.
+- **In a page**, a write that [showed at once](models.md#a-write-shows-at-once)
+  and loses is taken back, and the failure is `taken` there too
+  (`failure(add)?.kind`, the `else` beside it).
+- A row of a model the page may not read is a refusal (`"refused"`'s words,
+  kind `"said"`), not `taken`: that would tell it the row is there.
+- **What changed.** These failures were of the kind `"said"`, with the same
+  words. A program that asked `err.kind == "said"` to find them is to ask
+  `"taken"`; one that asked by the words still finds them. (Nothing in the
+  examples, the extensions or the tests asked `"said"` of them.)
+
+Run: `tests/all.sh real_back_edges`.
 
 ### The words of each kind
 
@@ -4037,6 +4174,7 @@ by their words still does.
 | `"toobig"` | `save: what was sent is more than 16777216 bytes` | 413. |
 | `"limited"` | `too many tries: wait 30 seconds and try again` | 429. |
 | `"fault"` | `save could not be done (id 3f9c2e0b71aa4c55d0e1b9f2)` | 500. (It was `save could not be done` before a fault had an id: test for the beginning, or the kind.) An answer that is not the back end's own (a proxy's page, say) is its status line: `500 Internal Server Error`. |
+| `"taken"` | `there is already a Note with that id`; `email is taken`; `room and seat is taken`; `there is already an account for that email` | 422: a row's key, or a value of a `unique` field or set, another row has ([a create that loses](#a-create-that-loses-taken)). `data` is `{model, fields}`. |
 | `"said"`, or the program's own | what `fail` was given | 422. |
 
 **What changed for an unanswered call.** A call nobody answered used to fail
@@ -4540,7 +4678,10 @@ the links say `http://`.
   messages a second from a page, and ten seconds' worth in one burst, as a
   page sends when it opens its line (more closes the line with code 1008,
   and a line of the log at `warn`; `MOTE_LIVE_RATE`); 1 MB a message (longer
-  closes the line; `MOTE_LIVE_MESSAGE`, bytes); 1000 lines held open from
+  closes the line with code 1009, "message too big", and a line of the log at
+  `warn`; `MOTE_LIVE_MESSAGE`, bytes; one of more than twice that, and 64 KB
+  more, is not read at all: Bun closes the line itself, with 1009 under Bun
+  1.4 and with no code, 1006, under Bun 1.2, and nothing is logged); 1000 lines held open from
   one address (one more is `429`; `MOTE_LIVE_SOCKETS`).
 - **Calls that ride on the cookie come from the app's own pages.** A `POST
   /rpc/…` that carries the session's cookie, a file sent (`POST /file`), and

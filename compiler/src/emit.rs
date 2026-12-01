@@ -346,6 +346,12 @@ pub struct Gen {
     /// be written) that the component now being written is already under its `if REQ()`.
     pub re_gate: std::rc::Rc<HashSet<String>>,
     pub re_warm: std::rc::Rc<HashSet<String>>,
+    /// The same for the charsets battery (a `b.text` that can read a legacy multi-byte set).
+    pub cs_gate: std::rc::Rc<HashSet<String>>,
+    pub cs_warm: std::rc::Rc<HashSet<String>>,
+    /// The fns that can read a legacy multi-byte set: a call of an `off fn` among them asks for
+    /// the charsets battery first, in its worker (`CSR`, build.rs).
+    pub cs_fns: std::rc::Rc<HashSet<String>>,
     pub(crate) re_open: bool,
     /// The program's shapes as written, for what a typed read of a table is told (`emit/sheets.rs`).
     pub shape_tys: HashMap<String, Vec<(String, Ty)>>,
@@ -476,6 +482,9 @@ impl Gen {
             batteries: BTreeSet::new(),
             re_gate: Default::default(),
             re_warm: Default::default(),
+            cs_gate: Default::default(),
+            cs_warm: Default::default(),
+            cs_fns: Default::default(),
             re_open: false,
             shape_tys: HashMap::new(),
             outside: Default::default(),
@@ -1067,6 +1076,14 @@ impl Gen {
             Expr::Spread(a) => format!("...{}", self.expr(a)),
             // A failure is a JavaScript exception underneath: `?` lets it go
             // on, `else` catches it.
+            // `err?` under `else err => …`: the failure itself is thrown again, as it came.
+            Expr::Try(a) if matches!(&**a, Expr::Id(r, _) if self.fail_vars.iter().any(|v| &v.0 == r)) => {
+                let Expr::Id(r, _) = &**a else { unreachable!() };
+                if let Some(v) = self.fail_vars.iter_mut().rev().find(|v| &v.0 == r) {
+                    v.1 = true;
+                }
+                format!("(()=>{{throw ${r}$f}})()")
+            }
             Expr::Try(a) | Expr::Typed(a, _) => self.expr(a),
             Expr::Else(a, b) if self.shows_at_once(a, true, !self.bare) => {
                 // The handler is a fn of the failure: called here if the write fails before it is
@@ -1553,6 +1570,11 @@ impl Gen {
                     && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none())
                 {
                     let a = self.args(args);
+                    // (`crypto.hkdf.key(raw)`: HKDF's own part, told to give the handle.)
+                    if group == "hkdf" {
+                        self.u("HKDF");
+                        return self.wait(format!("HKDF({a},0,1)"));
+                    }
                     let op = |ops: &[&str]| ops.iter().position(|o| o == m).unwrap_or(0);
                     let (part, op) = match group.as_str() {
                         "aes" => ("AES", op(&["seal", "open", "key"])),
@@ -1569,6 +1591,24 @@ impl Gen {
                     }
                     return self.wait(format!("{part}({op},{a})"));
                 }
+            }
+            // `crypto.cert.chain(leaf, intermediates, roots, {at})`: the back end's (sign.mote, X509).
+            if matches!(&**recv, Expr::Member(top, word, _) if word == "cert" && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none()))
+            {
+                if !self.server_mode {
+                    self.err(
+                        self.pos,
+                        "H092",
+                        &format!(
+                            "`crypto.cert.{m}` is the back end's: what a page checked proves nothing to the back end"
+                        ),
+                        Some("do it in a `server fn`, and return what the page may know"),
+                    );
+                    return "0".into();
+                }
+                self.u("X509");
+                let a = self.args(args);
+                return self.wait(format!("CRTC({a})"));
             }
             // `crypto.jwt.read(token)`, `crypto.jwt.verify(token, keys, {…})`: the back end's (sign.mote).
             if matches!(&**recv, Expr::Member(top, word, _) if word == "jwt" && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none()))
@@ -2059,6 +2099,21 @@ impl Gen {
                 // A rich text document, made into mail-safe HTML or text, from text, changed by
                 // operations (runtime/shared/richtext.mote: one fn, whole in itself, both sides).
                 if ns == "richtext" && self.lookup(ns).is_none() {
+                    // (The merge of edits made at once is a part of its own, RXO, over RXM.)
+                    let merge = match m.as_str() {
+                        "transform" => Some(0),
+                        "copy" => Some(1),
+                        "edit" => Some(2),
+                        "take" => Some(3),
+                        "snapshot" => Some(4),
+                        _ => None,
+                    };
+                    if let Some(op) = merge {
+                        self.u("RXO");
+                        self.u("RXM");
+                        let a = self.args(args);
+                        return if a.is_empty() { format!("RXO({op})") } else { format!("RXO({op},{a})") };
+                    }
                     let op = match m.as_str() {
                         "html" => 0,
                         "text" => 1,
@@ -2389,11 +2444,12 @@ impl Gen {
                                 );
                                 return "0".into();
                             }
-                            self.u("SIG");
+                            // (A certificate read whole is a part of its own: sign.mote's X509.)
+                            self.u(if m == "cert" { "X509" } else { "SIG" });
                             let f = match m.as_str() {
                                 "keyPair" => "KEYP",
                                 "thumbprint" => "KEYT",
-                                "cert" => "CERT",
+                                "cert" => "CRTX",
                                 "seal" => "SEAL",
                                 _ => "OPEN",
                             };
@@ -2449,6 +2505,8 @@ impl Gen {
                             self.u("HKDF");
                             return self.wait(format!("HKDF({a})"));
                         }
+                        // The value as it is: what it says is the key check's (keyflow.rs).
+                        "reveal" => return format!("({a})"),
                         // RSA-OAEP: the back end's, as a private key is.
                         "encrypt" | "decrypt" => {
                             if !self.server_mode {
@@ -2655,6 +2713,13 @@ impl Gen {
                         }
                     }
                     let args = &args[..];
+                    // A sealed file (`fs.open` and `fs.writer` with `seal` written out).
+                    let sealed = ns == "fs"
+                        && matches!(m.as_str(), "open" | "writer")
+                        && matches!(args.get(1), Some(Expr::Object(fs)) if fs.iter().any(|f| f.0 == "seal"));
+                    if sealed {
+                        self.u("SLD");
+                    }
                     let a: Vec<String> = args.iter().map(|x| self.expr(x)).collect();
                     let arg = |i: usize| a.get(i).cloned().unwrap_or("void 0".into());
                     // (The back end's own `send` and `stream`: the same, and `public: true`.)
@@ -2699,6 +2764,9 @@ impl Gen {
                         ("fs", "del") => format!("FSD({})", arg(0)),
                         ("fs", "list") => format!("FSL({})", arg(0)),
                         ("fs", "save") => format!("FSS({},{})", arg(0), arg(1)),
+                        // (A sealed file's: runtime/shared/files.mote, part SLD.)
+                        ("fs", "open") if sealed => format!("SLO({},{})", arg(0), arg(1)),
+                        ("fs", "writer") if sealed => format!("SLW({},{})", arg(0), arg(1)),
                         ("fs", "open") => format!("FSO({})", arg(0)),
                         ("fs", "writer") => format!("FWR({},{})", arg(0), arg(1)),
                         _ => "0".to_string(),
@@ -2765,6 +2833,13 @@ impl Gen {
             // (Not a namespace's `text`, `net.text(url)`; a handle's that waits was written above.)
             if args.len() == 1 && m == "text" && !matches!(&**recv, Expr::Id(n, _) if self.lookup(n).is_none()) {
                 self.u("TXC");
+                // (One that can be given a legacy multi-byte set's label: the charsets battery.)
+                // (And what it is inflated with where it is carried inside: asked for here, not
+                // by its `needs`, which would move that part for programs that have it anyway.)
+                if crate::lazy::label_may_be_multibyte(&args[0]) {
+                    self.u("TXB");
+                    self.u("INF");
+                }
                 let r = self.expr(recv);
                 return format!("TXC({r},{})", self.expr(&args[0]));
             }
@@ -4010,7 +4085,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                             hit |= e3::waits(r, &locals);
                             hit |= outside::waits(r, &locals);
                             // (`crypto.jwt.read(…)`, `crypto.jwt.verify(…)`.)
-                            hit |= matches!(&**r, Expr::Member(top, w, _) if (w == "jwt" || crate::types::keys::GROUPS.contains(&w.as_str())) && matches!(&**top, Expr::Id(n, _) if n == "crypto" && !locals.contains(n)));
+                            hit |= matches!(&**r, Expr::Member(top, w, _) if (w == "jwt" || w == "cert" || crate::types::keys::GROUPS.contains(&w.as_str())) && matches!(&**top, Expr::Id(n, _) if n == "crypto" && !locals.contains(n)));
                             hit |= crate::types::call_key(r).is_some_and(|k| waits.contains(&k));
                             hit |= matches!(&**r, Expr::Id(ns, _) if !locals.contains(ns))
                                 && matches!(&**r, Expr::Id(ns, _) if matches!(ns.as_str(), "db" | "fs" | "zip" | "img" | "proc" | "tar")
@@ -4021,7 +4096,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                                 || (ns == "net" && m != "public")
                                 || (ns == "tcp" && m != "pools")
                                 || ns == "ws"
-                                || (ns == "crypto" && !matches!(m.as_str(), "random" | "randomBytes" | "equal" | "crc32"))
+                                || (ns == "crypto" && !matches!(m.as_str(), "random" | "randomBytes" | "equal" | "crc32" | "reveal"))
                                 || (ns == "vid" && m != "close")
                                 || (ns == "scan" && m == "read")
                                 || ns == "aud"

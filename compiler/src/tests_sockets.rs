@@ -56,7 +56,7 @@ fn what_is_written_out_is_checked_where_it_is_written() {
 #[test]
 fn a_websocket_a_buffer_and_the_crypto_beside_them() {
     let (_, server) = ok(&back(
-        "  let w = ws.open(\"wss://stream.example/v1\", {headers: {a: \"b\"}, protocols: [\"p\"], reconnect: {tries: 3}})?\n  w.send(\"hi\")?\n  let m = w.next(1000)?\n  log(m?.text, w.ping()?, w.state)\n  w.close(4000, \"done\")\n  let b = bytes.buffer()\n  b.add(\"x\").byte(0).put(\"u32be\", 7)\n  log(bytes.find(b.bytes(), \"x\"), crypto.pbkdf2(\"p\", \"s\", {iterations: 2})?.hex(), crypto.hash(\"a\", \"md5\")?)\n  let k = crypto.hkdf(\"k\", {info: \"i\"})?\n  let s = crypto.seal(k, \"x\", {aad: \"r\"})?\n  log(crypto.open(k, s)?.text(), crypto.encrypt(\"pem\", \"x\", {alg: \"RSA-OAEP-256\"})?.length)",
+        "  let w = ws.open(\"wss://stream.example/v1\", {headers: {a: \"b\"}, protocols: [\"p\"], reconnect: {tries: 3}})?\n  w.send(\"hi\")?\n  let m = w.next(1000)?\n  log(m?.text, w.ping()?, w.state)\n  w.close(4000, \"done\")\n  let b = bytes.buffer()\n  b.add(\"x\").byte(0).put(\"u32be\", 7)\n  log(bytes.find(b.bytes(), \"x\"), crypto.reveal(crypto.pbkdf2(\"p\", \"s\", {iterations: 2})?).hex(), crypto.hash(\"a\", \"md5\")?)\n  let k = crypto.hkdf(\"k\", {info: \"i\"})?\n  let s = crypto.seal(k, \"x\", {aad: \"r\"})?\n  log(crypto.open(k, s)?.text(), crypto.encrypt(\"pem\", \"x\", {alg: \"RSA-OAEP-256\"})?.length)",
     ));
     assert!(server.contains("(await WSO(\"wss://stream.example/v1\""), "{server}");
     assert!(server.contains("(await $w.next(1000))") && server.contains("$w.close(4000,\"done\")"), "{server}");

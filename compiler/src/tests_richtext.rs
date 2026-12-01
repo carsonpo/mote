@@ -99,3 +99,57 @@ fn the_document_is_made_into_mail_on_either_side_and_in_a_worker() {
     let sent = &page[page.find("WK([").expect("the worker pool")..];
     assert!(sent.contains("RXM"), "{sent}");
 }
+
+const TOGETHER: &str = "state doc: json = none\nstate entries: json[] = []\naction post(u: json)\n  log(u)\n";
+
+#[test]
+fn a_list_of_edits_others_make_brings_the_merge_and_the_hooks_and_only_then() {
+    let h = ok(&format!("{TOGETHER}richtext value=doc log=entries send=post\n"));
+    // The merge (RXO), the editor's part for the list (RXL), and the editor's hooks for it.
+    assert!(h.contains("let RXO=") && h.contains("let RXL="), "{h}");
+    assert!(h.contains(".rxl"), "{h}");
+    assert!(h.contains("log:()=>$entries.v") && h.contains("send:w=>{$post(w);}"), "{h}");
+    // One that says nothing of it carries none of it: not the parts, not the hooks.
+    let alone = ok("state doc: json = none\nrichtext value=doc\n");
+    assert!(!alone.contains("let RXO=") && !alone.contains("let RXL=") && !alone.contains(".rxl"), "{alone}");
+    // A component's `richtext` with `log=` counts as the page's.
+    let inner = ok(&format!(
+        "{TOGETHER}component Doc(d: json, l: json[])\n  richtext value=d log=l send=post\nDoc d=doc l=entries\n"
+    ));
+    assert!(inner.contains(".rxl"), "{inner}");
+}
+
+#[test]
+fn a_list_with_nothing_to_send_to_it_or_the_other_way_round_is_refused() {
+    assert_eq!(ids(&format!("{TOGETHER}richtext value=doc log=entries\n")), ["H500"]);
+    assert!(said(&format!("{TOGETHER}richtext value=doc log=entries\n")).contains("they would never reach the others"));
+    assert_eq!(ids(&format!("{TOGETHER}richtext value=doc send=post\n")), ["H500"]);
+    assert!(said(&format!("{TOGETHER}richtext value=doc send=post\n")).contains("wait for ever"));
+}
+
+#[test]
+fn the_merges_calls_are_typed_and_go_to_their_own_part() {
+    let h = ok("state c: json = richtext.copy()\nstate t: json = none\naction go(ops: json[], es: json[])\n  c = richtext.edit(c, ops)\n  c = richtext.take(c, es)\n  t = [richtext.transform(ops, ops), richtext.snapshot(c), richtext.copy(c.doc)]\nbutton \"Go\" press={go([], [])}\ntext JSON.stringify(t)\n");
+    assert!(
+        h.contains("RXO(1)")
+            && h.contains("RXO(2,")
+            && h.contains("RXO(3,")
+            && h.contains("RXO(0,")
+            && h.contains("RXO(4,"),
+        "{h}"
+    );
+    assert!(h.contains("let RXO=") && h.contains("let RXM=") && !h.contains("let RXL="), "{h}");
+    assert_eq!(ids("state c: json = none\ntext `${richtext.take(c)}`\n"), ["H064"]);
+    assert_eq!(ids("state c: json = none\ntext `${richtext.snapshot()}`\n"), ["H064"]);
+    assert!(said("state doc: json = none\ntext richtext.nope(doc)\n").contains("transform, copy, edit, take, snapshot"));
+}
+
+#[test]
+fn the_merge_is_the_same_on_either_side_and_in_a_worker() {
+    let src = "state es: json[] = []\nstate a: json = none\nstate b: json = none\nserver fn back(e: json[]): json\n  return richtext.take(richtext.copy(), e).doc\noff fn away(e: json[]): json\n  return richtext.take(richtext.copy(), e).doc\naction go\n  a = back(es)?\n  b = away(es)\nbutton \"Go\" press=go\n";
+    let (page, server) = built("merge", src);
+    assert!(server.contains("RXO=") && server.contains("RXM=") && server.contains("RXO(3,"), "{server}");
+    // The worker is sent both fns by name.
+    let sent = &page[page.find("WK([").expect("the worker pool")..];
+    assert!(sent.contains("RXM") && sent.contains("RXO"), "{sent}");
+}

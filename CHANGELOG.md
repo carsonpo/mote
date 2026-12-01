@@ -6,6 +6,235 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **The image is Bun 1.4.5**: a build's `Dockerfile` says `FROM oven/bun:1.4.5-slim`
+  (it said 1.2.20). The back end passes the same checks under 1.4.5 and 1.2.20
+  ([back-end.md](docs/back-end.md)); an app already deployed is unchanged until it is
+  built again.
+- **Sealed files and derived keys** ([data.md](docs/data.md#sealed-files)):
+  a key `crypto.hkdf(…, {as: "aes"})` derives seals and opens files, and
+  the bytes the same derivation gives open them too. The file key stays
+  made by AES-GCM over the file's nonce, not by HKDF, since an AES key the
+  host keeps cannot be HKDF's material; data.md says why. The format is
+  unchanged (version 1).
+
+- **The back end under Bun 1.4 as under Bun 1.2.** `tcp.open` and
+  `startTls` check a certificate as before under both (Bun 1.4 calls a
+  handshake failed when the name is wrong, and the runtime had taken that
+  for a broken handshake: a connection given its authority as `ca`, a
+  pinned one, one with `verify: false`, STARTTLS, Postgres over TLS and
+  opportunistic STARTTLS in mail failed). A message on the open line over
+  `MOTE_LIVE_MESSAGE` closes it with 1009 ("message too big") and a line of
+  the log under both (Bun 1.2 closed it unlogged, with no code). A `HEAD`
+  of an answer that goes as it is made says no `content-length` under both
+  (Bun 1.4 said 0). A 204 says no `content-length` (RFC 9110), but under Bun
+  1.2, which adds one itself. `w.protocol` of `ws.open` is now documented
+  (always `""` under Bun 1.2).
+- **`crypto.jwt.verify` takes an Ed25519 JWK whose `alg` is `"Ed25519"`**
+  (RFC 9864's name for it, which Bun 1.4's WebCrypto writes when it exports
+  one) for an `EdDSA` token, as one whose `alg` is `"EdDSA"`.
+
+- **A back end's stacks read the same under Bun 1.4 as under Bun 1.2**: the
+  frames Bun 1.4 adds for the awaits that led to a fault are left out where
+  they are the runtime's or Bun's (an `every` block's fault no longer gains
+  an `in Mote's runtime: BG` line).
+
+- **The `job fn` queue in Postgres waits out a database that cannot be
+  reached** (a restart) without logging a fault each time it looks: the
+  back end already says it, as a `listen` warning every ten seconds at most.
+
+- **Key bytes are refused where they would be kept or seen**
+  ([data.md](docs/data.md#key-bytes-kept-or-shown)). The compiler follows
+  what `crypto.hkdf`, `crypto.pbkdf2`, `crypto.argon2id(…, {bytes: true})`,
+  `crypto.x25519.shared` and `crypto.mlkem768.decaps` give, the private
+  parts of key pairs, a passkey's PRF output, and random bytes the program
+  uses as a key, through `let`s, text, slices, joins, records and the
+  program's own fns and components, and refuses them in a `persist` state,
+  `store.set`, `db.set`, `log`, `toast`, `fail`, the page's text and the
+  arguments of a `server fn` (`H460`), in a page, a worker and the back end.
+  Ciphertexts, signatures, hashes, public keys and handles go anywhere.
+  `crypto.reveal(x)` says a value is meant to be seen (a recovery key shown
+  once). **A program that kept or showed such bytes no longer builds**: seal
+  them, keep a handle, or say `crypto.reveal`.
+
+- **HKDF into a key the host keeps** ([data.md](docs/data.md#a-derived-key-that-is-never-bytes)).
+  `crypto.hkdf(material, {salt, info, as: "aes"})` derives an AES-GCM key
+  with WebCrypto's `deriveKey`, which `crypto.aes.seal` and `open` take and
+  nothing reads back: the derived key is never bytes. `crypto.hkdf.key(raw)`
+  holds key material the same way, and `crypto.hkdf` derives from it;
+  `as: "hkdf"` gives material to derive from again. In a page, a worker and
+  on the back end; `H461`–`H463`. Tested against RFC 5869's cases
+  (`tests/all.sh real_derived`). And an `off fn` that calls `crypto.hmac`,
+  `crypto.pbkdf2` or `crypto.hkdf` but not `crypto.hash` no longer fails
+  in its worker (`shb is not defined`).
+
+- **A create that loses fails with the kind `taken`**
+  ([back-end.md](docs/back-end.md#a-create-that-loses-taken)). A row whose
+  key, or a value of a `unique` field or set, another row has (`add`, `set`,
+  `put`, inside `atomic`, and what the database itself refused), and an
+  address another account has (`auth.create`, `auth.signUp`,
+  `auth.setEmail`), fail with `err.kind == "taken"` and `err.data` `{model,
+  fields}`, in SQLite and Postgres, and in the page where a write that
+  showed at once is taken back. The words are as they were. **What changed:**
+  these were of the kind `"said"`; a program that asked `"said"` to find
+  them asks `"taken"`. Two `auth.signUp`s at once for one address: the
+  second is `taken`, where it could be a fault. A Postgres statement that
+  was parsed and then refused (a key there) keeps its prepared name, so the
+  next statement on that connection is not refused for reusing it.
+- **`err?` in an `else` handler** passes the failure on as it came, kind,
+  data and id with it: `T.add(row) else err => (err.kind == "taken" ? none :
+  err?)` ([language.md](docs/language.md#a-call-that-can-fail)). It was
+  refused (`H080`) before.
+- **`body=` on a route or a `server fn`**: the most bytes it may be sent, in
+  place of `MOTE_MAX_BODY`, more or less. A route is answered 413 before it
+  runs when the request says it is longer, and a body sent with no length is
+  read no further than the cap
+  ([back-end.md](docs/back-end.md#how-much-may-be-sent-body); `H480`). A
+  program that says none is built as it was.
+- **A back end with no page answers 404** at an address that no route and
+  no file is ([back-end.md](docs/back-end.md#routes)). It answered with its
+  empty page, 200. A program with a page (routes after `#` or paths) answers
+  such an address with the page, as before. The example store
+  (`tests/store`) makes a block once with `taken`, where it asked `has` and
+  then added in an `atomic` block, and caps its PUTs and DELETEs with
+  `body=4096`. `tests/all.sh real_back_edges`.
+
+- **Calls across back ends, and `notify` in Postgres**
+  ([calls.md](docs/calls.md#more-than-one-process),
+  [back-end.md](docs/back-end.md#notifications-and-calls-in-postgres)).
+  With the models in Postgres (`MOTE_SQL=postgres://…`), several back ends
+  behind one address share their calls' rooms: members whose lines are held
+  by different back ends see each other, connect, prove each other
+  (`verify`) and ring each other. Who is in which room is a table
+  (`mote_rtc_member`; joining counts the room, `MOTE_CALL_MAX`, under a
+  lock of the room's); what a page says to a member another back end holds
+  goes to that back end with `NOTIFY` on a channel of its own (a note
+  longer than 8000 bytes in a row the notification names; behind a pooler
+  with no `MOTE_SQL_DIRECT`, every note a row, looked for every `poll` ms);
+  each back end beats every `MOTE_CALL_BEAT` seconds (5) and one silent for
+  three beats is gone with its members, which the others' pages are told.
+  A line that comes back on another back end is let in again as the same
+  peer, and the call goes on. A ring reaches the lines and devices of the
+  person rung on any back end, and is declined, answered or missed there.
+  `notify`'s inbox and devices are kept there too (`mote_inbox`,
+  `mote_device`, in place of `mote_notify.sqlite`), so every back end sends
+  to the same devices. Unset, or in a program with no models, nothing
+  changes; a program with neither calls nor `notify` builds to the same
+  bytes. `tests/all.sh real_pg_rooms`.
+
+- **Sealed files, and an SMTP spool that is never plain on the disk**
+  ([data.md](docs/data.md#sealed-files),
+  [mail-library.md](docs/mail-library.md#where-an-arriving-body-is-kept-the-spool)).
+  `fs.writer(path, {seal: key})` writes a file encrypted as it is made, and
+  `fs.open(file, {seal: key})` reads it back a chunk at a time with every
+  call a reader has: AES-256-GCM in chunks of 64 KiB (the STREAM
+  construction, a key of the file's own drawn from the one given, the
+  chunk's number and the last chunk marked in each nonce), its format
+  written down for other programs to read. A bit changed, a chunk moved,
+  dropped or added, a file cut short or another key are refused, kind
+  `"damaged"`. The key is 32 bytes or what `crypto.aes.key` gave. In a page,
+  an `off fn` and a `server fn`. `seal` is written out where the call is
+  (`H475`) and never with `append` (`H476`). The mail extension's SMTP
+  server takes `fn smtpSpool()` (or `SMTP_SPOOL`): `"file"` as before
+  (unsaid), `"sealed"` (under `fn smtpSpoolKey()`, else a key of each
+  message's own that nothing keeps), or `"memory"` up to `SIZE` (past it,
+  552, never written to the disk instead); `smtpOpen(m)` reads a message
+  whichever it is, and the parser and DKIM read through it.
+  `SmtpMessage` has `spool`, `data` and `key` besides. `tests/all.sh
+  real_mail_spool`.
+
+- **Fixed: a back end's `c.readUntil` could miss what it looked for**
+  ([back-end.md](docs/back-end.md#connections-of-its-own)) when part of
+  what it had already searched was read before more came: it looked again
+  from a place counted in the bytes held before, past the end it was
+  waiting for, and waited on (to its time-out, or for ever). An SMTP
+  session whose last line came in a packet of its own, after one read from
+  the packet before, never ended. `tests/all.sh real_mail_spool` ("a line
+  cut in two by a pause").
+
+- **The legacy multi-byte character sets alike everywhere**
+  ([language.md](docs/language.md#the-legacy-multi-byte-sets)).
+  `b.text(label)` reads Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030 (its
+  four-byte ranges too), Big5 (with Hong Kong's extensions) and EUC-KR with
+  a battery of Mote's own, `batteries/charsets`: the WHATWG Encoding
+  Standard's decoders as it writes them, error handling and all, over tables
+  made from its index files at a pinned commit (`tools/charset-tables.mjs`,
+  with each file's SHA-256). The same in a page, a worker and a `server fn`,
+  so a message parses the same everywhere: before, the back end read a part
+  in one of these as UTF-8, else windows-1252, and a page used the browser's
+  decoder, which in Chrome parts from the standard on some malformed Big5
+  and ISO-2022-JP. Only a program whose `b.text` can be given one of these
+  labels carries it: inside the back end (about 90 KB deflated), and as a
+  file a page fetches before the code that reads one runs (178 KB, 88 KB
+  gzipped), as `re`'s engine is; `b.text("latin1")` brings nothing, and a
+  program that reads none of these builds to the same bytes as before.
+  `tests/all.sh real_charsets` reads every pointer of every index and every
+  code point the standard's encoder writes, and some hundreds of thousands
+  of malformed records, in all three places, and compares the browser's own
+  decoder record by record; `real_mail_lib`'s message has a Shift_JIS and a
+  Big5 part.
+
+- **Passkeys' attestation checked** ([second-factor.md](docs/second-factor.md#attestation-checked)).
+  Where a program asks for attestation (`passkeyAttestation()` other than
+  `"none"`), the passkey extension checks the statement as WebAuthn Level 3
+  section 8 has each format (`packed` with `x5c` and self, `fido-u2f`,
+  `tpm`, `android-key`, `apple`, `none`), refuses a passkey whose statement
+  does not hold, and follows its certificates up to the roots the program
+  names for its make and model (`fn passkeyRoots(aaguid: string):
+  string[]`, PEM or folders). `passkeyMay` is told `about.attested` and
+  `about.attestation` (`{fmt, trust, root, rootSubject, aaguid, why}`), so
+  a rule of security keys only is `about.attested && !about.backup`; each
+  passkey keeps its `trust` and `root` (`passkeyList()`). The FIDO Metadata
+  Service's BLOB is read by `pkg:passkey/metadata.mote` (`passkeyMdsLoad(blob,
+  root)`, `passkeyMdsRoots(aaguid)`), checked up to the root the program
+  pins. A program that asks for no attestation is checked as before; one
+  that asked for it before and named no roots now has its statements
+  checked, and none `attested`. Revocation is not checked. `tests/all.sh
+  real_attest`.
+- **`crypto.cert` reads a certificate whole, and `crypto.cert.chain`
+  checks one up to a root** ([data.md](docs/data.md#certificates-read-whole-and-their-chains)).
+  `crypto.cert` takes PEM or DER `bytes` and gives, beside what it gave,
+  the signed part (`tbs`), its `signature` and `sigAlg`, the names as DER,
+  the basic constraints (`ca`, `pathLen`), `keyUsage`, `extKeyUsage`,
+  `altNames`, the FIDO extensions (`aaguid`, `transports`), Android's key
+  description, Apple's nonce, and every extension as it came.
+  `crypto.cert.chain(leaf, intermediates, roots, {at})` checks each
+  signature (ECDSA P-256/P-384/P-521, RSA PKCS #1 v1.5 and PSS, Ed25519;
+  SHA-1 refused), each certificate's dates at `at`, and that each
+  certificate between leaf and root is a CA that may sign and whose path
+  length allows what is below it. The back end's; a program that reads no
+  certificate carries none of it.
+
+- **Several people editing one `richtext` at once**
+  ([kit/richtext.md](docs/kit/richtext.md#several-people-at-once)).
+  `richtext value=doc log=entries send=post`: the editor hands `send=` its
+  edits as units to store (seal them with `crypto.aes`; the server only
+  keeps them in order and numbers them), takes the list's entries from
+  `log=` as they come, draws the others' edits where they fall with the
+  caret, the selection and the undo history moved past them (Mod+Z takes
+  back only one's own edits), and leaves a word being composed alone until
+  it ends. Operational transformation over the server's order, done by every
+  copy alike, so every copy that has taken the same list holds the same
+  document; a page offline for a while sends its edits when it is back.
+  The same merge as values in a page, a worker and a `server fn`:
+  `richtext.copy`, `richtext.edit`, `richtext.take`, `richtext.snapshot`,
+  `richtext.transform`. `log=` with no `send=`, or the other way round, is
+  refused (`H500`). A program whose `richtext`s say no `log=` is built to the
+  same bytes as before. `tests/all.sh real_richtext_merge real_together`.
+
+- **The browser tests, quicker to run** ([testing.md](docs/testing.md#tests-all-sh)).
+  `tests/all.sh -j N` runs N tests at once and never two that share a port,
+  a folder under `tests/out/` or a thing of the machine (the clipboard, a
+  full Chrome); the output is the same, in the same order. Each line says
+  how long its test took, and `TIMES=<file>` keeps the times.
+  `tests/all.sh --affected <git-ref>` runs only the tests that the changes
+  since that ref touch (`node tests/entries.mjs affected <ref> --why` says
+  why each). Ports are locked across checkouts (`/tmp/mote-test-ports`),
+  whatever `TMPDIR` a run has. A test waits for its back end's `/readyz` (or
+  for a listener) in place of a fixed sleep after starting it. Without
+  `MOTE_BIN`, an up-to-date `compiler/target/release/mote` is used as it is,
+  and a run of more than ten tests builds that one rather than the debug
+  compiler. `MOTE_TEST_SIZE=quick` makes `real_mail_lib`'s mbox 1 GB.
+
 - **A call rung on people's devices** ([calls.md](docs/calls.md#ringing)).
   Where the program notifies through the back end and its pages show rings,
   `call.ring` also pushes the ring to every device of each person rung, as

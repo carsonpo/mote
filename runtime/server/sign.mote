@@ -497,7 +497,10 @@ part SIG needs CLK
       catch
         throw signSaid("the keys are a JWKS, a list of JWKs, a JWK, or a key in PEM")
     let list = Array.isArray(all) ? all : [all]
-    let fits = list.filter(key => typeof key == "string" || (key && key.kty == alg.kty && (key.alg == none || key.alg == name) && (key.use == none || key.use == "sig") && (read.header.kid == none || key.kid == none || key.kid == read.header.kid)))
+    // (A key's `alg` may name the same signing by its fully specified name, RFC 9864: "Ed25519"
+    // for EdDSA, as Bun 1.4's WebCrypto writes it when it exports a key.)
+    let named = name == "EdDSA" ? ["EdDSA", "Ed25519"] : [name]
+    let fits = list.filter(key => typeof key == "string" || (key && key.kty == alg.kty && (key.alg == none || named.includes(key.alg)) && (key.use == none || key.use == "sig") && (read.header.kid == none || key.kid == none || key.kid == read.header.kid)))
     // (A token that names a key is checked against that key, when the keys have names.)
     if read.header.kid != none && fits.some(key => key.kid == read.header.kid)
       fits = fits.filter(key => typeof key == "string" || key.kid == read.header.kid)
@@ -511,3 +514,366 @@ part SIG needs CLK
         break
     if !good
       throw signSaid(fits.length ? "this token's signature is not one of these keys'" : "none of these keys is one this token could be signed with (" + name + (read.header.kid != none ? ", kid " + JSON.stringify(read.header.kid) : "") + ")")
+
+// ---- Certificates (X.509) read whole, and a chain of them checked up to a root
+//
+// `crypto.cert(pem or der)` (this part, where a program reads one): what SIG's reader gives,
+// and what a chain is checked by: the signed part (`tbs`), its signature and how it was made,
+// the names as DER beside their text, the basic constraints, the key usage, the names it is
+// also for, the extensions as they came, and the few that WebAuthn's attestation reads (the
+// AAGUID, the FIDO transports, Android's key description, Apple's nonce).
+// `crypto.cert.chain(leaf, intermediates, roots, {at})`: the path from the leaf to one of the
+// roots, each signature checked, each certificate in force at `at`, each issuer between them a
+// CA that may sign certificates and whose path length allows what is below it (a root is
+// taken as a name and a key: RFC 5280 6.1). Revocation is not checked.
+part X509 needs SIG
+  // How a certificate's signature was made: the WebCrypto name, the hash, and the alg's name.
+  let x509Sigs as xsig = {
+    "1.2.840.10045.4.3.2": {name: "ECDSA", hash: "SHA-256", alg: "ES256"}
+    "1.2.840.10045.4.3.3": {name: "ECDSA", hash: "SHA-384", alg: "ES384"}
+    "1.2.840.10045.4.3.4": {name: "ECDSA", hash: "SHA-512", alg: "ES512"}
+    "1.2.840.113549.1.1.11": {name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", alg: "RS256"}
+    "1.2.840.113549.1.1.12": {name: "RSASSA-PKCS1-v1_5", hash: "SHA-384", alg: "RS384"}
+    "1.2.840.113549.1.1.13": {name: "RSASSA-PKCS1-v1_5", hash: "SHA-512", alg: "RS512"}
+    "1.2.840.113549.1.1.5": {name: "RSASSA-PKCS1-v1_5", hash: "SHA-1", alg: "RS1", weak: 1}
+    "1.3.101.112": {name: "Ed25519", alg: "EdDSA"}
+  }
+  let x509Hashes as xhsh = {"2.16.840.1.101.3.4.2.1": "SHA-256", "2.16.840.1.101.3.4.2.2": "SHA-384", "2.16.840.1.101.3.4.2.3": "SHA-512", "1.3.14.3.2.26": "SHA-1"}
+  let x509Curves as xcrv = {"1.2.840.10045.3.1.7": ["P-256", 32], "1.3.132.0.34": ["P-384", 48], "1.3.132.0.35": ["P-521", 66]}
+  let x509Usages as xusg = ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement", "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"]
+  let x509Transports as xtrn = ["bt", "ble", "usb", "nfc", "internal"]
+  // The extensions a chain is checked with knowing what they say (a critical one of any other
+  // kind is refused, as RFC 5280 4.2 asks).
+  let x509Known as xknw = ["2.5.29.15", "2.5.29.19", "2.5.29.37", "2.5.29.17", "2.5.29.32", "2.5.29.14", "2.5.29.35", "2.5.29.31", "1.3.6.1.5.5.7.1.1"]
+
+  // An element, with a tag number of any size (Android's key description has [702]):
+  // {tag (the first byte), num (the tag's number), at, start, end}.
+  fn x509At(der, at) as xat
+    if at + 2 > der.length
+      throw signSaid("that is not DER: it ends too soon")
+    let tag = der[at]
+    let num = tag & 0x1f
+    let i = at + 1
+    if num == 0x1f
+      num = 0
+      while i < der.length && der[i] & 0x80
+        num = num * 128 + (der[i] & 0x7f)
+        i += 1
+      if i >= der.length
+        throw signSaid("that is not DER: it ends too soon")
+      num = num * 128 + der[i]
+      i += 1
+    if i >= der.length
+      throw signSaid("that is not DER: it ends too soon")
+    let len = der[i]
+    let start = i + 1
+    if len & 0x80
+      let count = len & 0x7f
+      if count < 1 || count > 4 || start + count > der.length
+        throw signSaid("that is not DER: a length it cannot have")
+      len = 0
+      for k in 0..count
+        len = len * 256 + der[start + k]
+      start += count
+    if start + len > der.length
+      throw signSaid("that is not DER: it ends too soon")
+    return {tag, num, at, start, end: start + len}
+
+  fn x509Items(der, el) as xits
+    let out = []
+    let at = el.start
+    while at < el.end
+      let one = x509At(der, at)
+      out.push(one)
+      at = one.end
+    return out
+
+  // A DER INTEGER as a number (small ones: versions, lengths, enumerations).
+  fn x509Int(der, el) as xint
+    let n = 0
+    for i in el.start..el.end
+      n = n * 256 + der[i]
+    return el.end > el.start && der[el.start] & 0x80 ? n - 2 ** (8 * (el.end - el.start)) : n
+  // A BIT STRING's bits, as the names they stand for (bit 0 the first byte's high bit).
+  fn x509Bits(der, el, names) as xbit
+    let out = []
+    for k in 0..names.length
+      let byte = el.start + 1 + (k >> 3)
+      if byte < el.end && der[byte] & (0x80 >> (k & 7))
+        out.push(names[k])
+    return out
+
+  // The certificates given: a PEM text of one or more, DER bytes, or a list of either.
+  fn x509List(given) as xlst
+    let out = []
+    for one in [].concat(given ?? [])
+      if one instanceof Uint8Array
+        out.push(one)
+      else if typeof one == "string"
+        let found = [...one.matchAll(new RegExp("-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\\s]+)-----END CERTIFICATE-----", "g"))]
+        if !found.length
+          throw signSaid("a certificate is PEM (-----BEGIN CERTIFICATE-----) or DER bytes")
+        for f in found
+          out.push(Uint8Array.from(atob(f[1].replace(new RegExp("\\s", "g"), "")), c => c.charCodeAt(0)))
+      else if one != none
+        throw signSaid("a certificate is PEM (-----BEGIN CERTIFICATE-----) or DER bytes")
+    return out
+
+  fn x509Pem(der) as xpem
+    let text = ""
+    for byte in der
+      text += String.fromCharCode(byte)
+    return "-----BEGIN CERTIFICATE-----\n" + btoa(text).match(new RegExp(".{1,64}", "g")).join("\n") + "\n-----END CERTIFICATE-----\n"
+
+  // GeneralNames (RFC 5280 4.2.1.6) as text: "dns:shop.example", "email:…", "uri:…",
+  // "ip:…", "dir:C=US, 2.23.133.2.1=id:…" (a directory name as a Name is written).
+  fn x509Alt(der, el) as xalt
+    let out = []
+    for one in x509Items(der, el)
+      let text = new TextDecoder().decode(der.subarray(one.start, one.end))
+      if one.tag == 0x82
+        out.push("dns:" + text)
+      else if one.tag == 0x81
+        out.push("email:" + text)
+      else if one.tag == 0x86
+        out.push("uri:" + text)
+      else if one.tag == 0x87
+        out.push("ip:" + [...der.subarray(one.start, one.end)].join("."))
+      else if one.tag == 0xa4
+        out.push("dir:" + certName(der, derAt(der, one.start)))
+    return out
+
+  // Android's key description (1.3.6.1.4.1.11129.2.1.17), as much as WebAuthn 8.4 asks of it.
+  fn x509Android(der, el) as xand
+    let top = x509Items(der, el)
+    if top.length < 8
+      throw signSaid("that certificate's Android key description cannot be read")
+    let list = one =>
+      let got = {purposes: [], origin: none, allApplications: false}
+      for f in x509Items(der, one)
+        if f.num == 1
+          for v in x509Items(der, x509Items(der, f)[0])
+            got.purposes.push(x509Int(der, v))
+        else if f.num == 702
+          got.origin = x509Int(der, x509Items(der, f)[0])
+        else if f.num == 600
+          got.allApplications = true
+      return got
+    return {version: x509Int(der, top[0]), securityLevel: x509Int(der, top[1]), challenge: der.slice(top[4].start, top[4].end), software: list(top[6]), tee: list(top[7])}
+
+  // A certificate's DER read whole.
+  fn x509Read(der) as xrd
+    let outer = derAt(der, 0)
+    let parts = derItems(der, outer)
+    if outer.tag != 0x30 || outer.end != der.length || parts.length != 3 || parts[0].tag != 0x30
+      throw signSaid("that is not a certificate")
+    let tbs = parts[0]
+    let fields = derItems(der, tbs)
+    let i = fields[0]?.tag == 0xa0 ? 1 : 0
+    if fields.length < i + 6
+      throw signSaid("that is not a certificate")
+    let version = i ? x509Int(der, derAt(der, fields[0].start)) + 1 : 1
+    let algOf = el =>
+      let items = derItems(der, el)
+      return {oid: derOid(der, items[0]), params: items[1], der: der.slice(el.at, el.end)}
+    let outerAlg = algOf(parts[1])
+    if !sameSig(outerAlg.der, algOf(fields[i + 1]).der)
+      throw signSaid("that certificate's signature algorithm is not the one it signed")
+    let validity = derItems(der, fields[i + 3])
+    let spki = fields[i + 5]
+    let keyAlg = derItems(der, derItems(der, spki)[0])
+    let sigBits = parts[2]
+    let out = {der, version, tbs: der.slice(tbs.at, tbs.end), serial: hexOf(der.subarray(fields[i].start, fields[i].end)), issuer: certName(der, fields[i + 2]), issuerDer: der.slice(fields[i + 2].at, fields[i + 2].end), subject: certName(der, fields[i + 4]), subjectDer: der.slice(fields[i + 4].at, fields[i + 4].end), notBefore: certTime(der, validity[0]), notAfter: certTime(der, validity[1]), spki: der.slice(spki.at, spki.end), keyOid: derOid(der, keyAlg[0]), curve: keyAlg[1]?.tag == 6 ? derOid(der, keyAlg[1]) : "", sigOid: outerAlg.oid, sigParams: outerAlg.params ? der.slice(outerAlg.params.at, outerAlg.params.end) : none, signature: der.slice(sigBits.start + 1, sigBits.end), ca: false, pathLen: -1, keyUsage: none, extKeyUsage: [], altNames: [], aaguid: "", transports: [], android: none, appleNonce: none, extensions: []}
+    let ext = fields.slice(i + 6).find(f => f.tag == 0xa3)
+    if ext
+      for e in derItems(der, derAt(der, ext.start))
+        let items = derItems(der, e)
+        let oid = derOid(der, items[0])
+        let critical = items.length == 3 && der[items[1].start] != 0
+        let value = items[items.length - 1]
+        if out.extensions.some(x => x.oid == oid)
+          throw signSaid("that certificate has the extension " + oid + " twice")
+        out.extensions.push({oid, critical, value: der.slice(value.start, value.end)})
+        let inner = value.end > value.start ? derAt(der, value.start) : none
+        if oid == "2.5.29.19"
+          for b in derItems(der, inner)
+            if b.tag == 1
+              out.ca = der[b.start] != 0
+            else if b.tag == 2
+              out.pathLen = x509Int(der, b)
+        else if oid == "2.5.29.15"
+          out.keyUsage = x509Bits(der, inner, x509Usages)
+        else if oid == "2.5.29.37"
+          out.extKeyUsage = derItems(der, inner).map(o => derOid(der, o))
+        else if oid == "2.5.29.17"
+          out.altNames = x509Alt(der, inner)
+        else if oid == "1.3.6.1.4.1.45724.1.1.4"
+          let got = inner.tag == 4 ? der.subarray(inner.start, inner.end) : new Uint8Array(0)
+          if got.length != 16
+            throw signSaid("that certificate's AAGUID is not sixteen bytes")
+          let h = hexOf(got)
+          out.aaguid = h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20)
+        else if oid == "1.3.6.1.4.1.45724.2.1.1"
+          out.transports = x509Bits(der, inner, x509Transports)
+        else if oid == "1.3.6.1.4.1.11129.2.1.17"
+          out.android = x509Android(der, x509At(der, value.start))
+        else if oid == "1.2.840.113635.100.8.2"
+          let tagged = derItems(der, inner).find(t => t.tag == 0xa1)
+          let octets = tagged ? derAt(der, tagged.start) : none
+          out.appleNonce = octets?.tag == 4 ? der.slice(octets.start, octets.end) : none
+    return out
+
+  // RSASSA-PSS: its hash and salt are in its parameters (RFC 4055 3.1; SHA-1 and 20 unsaid).
+  fn x509Pss(sigParams) as xpss
+    let p = sigParams ? derItems(sigParams, derAt(sigParams, 0)) : []
+    let hash = "SHA-1"
+    let salt = 20
+    for one in p
+      if one.tag == 0xa0
+        hash = x509Hashes[derOid(sigParams, derItems(sigParams, derAt(sigParams, one.start))[0])] ?? "?"
+      else if one.tag == 0xa2
+        salt = x509Int(sigParams, derAt(sigParams, one.start))
+    return {name: "RSA-PSS", hash, alg: "PS" + hash.slice(4), salt}
+
+  // How the key of `spki` is imported to check a signature `how` describes; and the signature
+  // as WebCrypto takes it.
+  fn x509Check(issuer, sigOid, sigParams, signature, data) as xchk
+    let how = x509Sigs[sigOid]
+    if sigOid == "1.2.840.113549.1.1.10"
+      how = x509Pss(sigParams)
+    if !how
+      throw signSaid("a certificate signed with " + sigOid + " is not checked here")
+    if how.hash == "SHA-1"
+      throw signSaid("a certificate signed with SHA-1 is not taken")
+    let given = signature
+    let imp = {name: how.name, hash: how.hash}
+    if how.name == "ECDSA"
+      let curve = x509Curves[issuer.curve]
+      if issuer.keyOid != "1.2.840.10045.2.1" || !curve
+        throw signSaid("an ECDSA signature by a key that is not ECDSA's")
+      imp = {name: "ECDSA", namedCurve: curve[0]}
+      given = derToRaw(signature, curve[1])
+    else if how.name == "Ed25519"
+      imp = {name: "Ed25519"}
+    else if issuer.keyOid != "1.2.840.113549.1.1.1" && issuer.keyOid != "1.2.840.113549.1.1.10"
+      throw signSaid("an RSA signature by a key that is not RSA's")
+    let key = none
+    try
+      key = wait crypto.subtle.importKey("spki", issuer.spki, imp, false, ["verify"])
+    catch
+      throw signSaid("the key of " + (issuer.subject || "a certificate") + " cannot be read for " + how.alg)
+    let params = how.name == "ECDSA" ? {name: "ECDSA", hash: how.hash} : how.name == "RSA-PSS" ? {name: "RSA-PSS", saltLength: how.salt} : {name: how.name}
+    return wait crypto.subtle.verify(params, key, given, data)
+
+  // The key of a certificate as a JWK: {kty, crv, x, y} or {kty, n, e}.
+  fn x509Jwk(c) as xjwk
+    let curve = x509Curves[c.curve]
+    let imp = c.keyOid == "1.2.840.10045.2.1" && curve ? {name: "ECDSA", namedCurve: curve[0]} : c.keyOid == "1.3.101.112" ? {name: "Ed25519"} : c.keyOid == "1.2.840.113549.1.1.1" ? {name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"} : none
+    if !imp
+      return none
+    try
+      let {kty, crv, x, y, n, e} = wait crypto.subtle.exportKey("jwk", wait crypto.subtle.importKey("spki", c.spki, imp, true, ["verify"]))
+      return JSON.parse(JSON.stringify({kty, crv, x, y, n, e}))
+    catch
+      return none
+
+  // `crypto.cert(pem or der)`.
+  fn x509Cert(given) as CRTX
+    if typeof given == "string" && !given.includes("-----BEGIN CERTIFICATE-----")
+      throw signSaid("a certificate in PEM begins -----BEGIN CERTIFICATE-----")
+    let list = x509List(given)
+    if list.length != 1
+      throw signSaid("that is not one certificate")
+    let c = x509Read(list[0])
+    let alg = c.sigOid == "1.2.840.113549.1.1.10" ? x509Pss(c.sigParams).alg : x509Sigs[c.sigOid]?.alg ?? c.sigOid
+    let sha1 = hexOf(new Uint8Array(wait crypto.subtle.digest("SHA-1", c.der)))
+    let sha256 = hexOf(new Uint8Array(wait crypto.subtle.digest("SHA-256", c.der)))
+    return {publicKey: spkiPem(c.spki), jwk: wait x509Jwk(c), subject: c.subject, issuer: c.issuer, subjectDer: c.subjectDer, issuerDer: c.issuerDer, notBefore: c.notBefore, notAfter: c.notAfter, serial: c.serial, sha1, sha256, version: c.version, der: c.der, pem: x509Pem(c.der), tbs: c.tbs, sigAlg: alg, signature: c.signature, ca: c.ca, pathLen: c.pathLen, keyUsage: c.keyUsage ?? [], extKeyUsage: c.extKeyUsage, altNames: c.altNames, aaguid: c.aaguid, transports: c.transports, android: c.android, appleNonce: c.appleNonce, extensions: c.extensions}
+
+  fn x509When(ms) as xwhn = new Date(ms).toISOString().slice(0, 19) + "Z"
+
+  // Whether `c` may sign `below` certificates under it that are not self-issued.
+  fn x509CanSign(c, below) as xcan
+    if c.version == 3 && !c.ca
+      return "it is not a CA (its basic constraints say so, or it has none)"
+    if c.keyUsage && !c.keyUsage.includes("keyCertSign")
+      return "its key usage does not let it sign certificates"
+    if c.pathLen >= 0 && below > c.pathLen
+      return "its path length (" + c.pathLen + ") does not allow " + below + " certificates below it"
+    return ""
+
+  fn x509Critical(c) as xcrt
+    let odd = c.extensions.find(e => e.critical && !x509Known.includes(e.oid))
+    return odd ? "it has a critical extension that is not understood here (" + odd.oid + ")" : ""
+
+  // `crypto.cert.chain(leaf, intermediates, roots, {at})`: {root, rootSubject, path}: the
+  // root's fingerprint (SHA-256, hex) and name, and every certificate's fingerprint from the
+  // leaf to the root. Fails (kind "invalid") saying why, where no path holds.
+  fn x509Chain(leaf, intermediates, roots, options) as CRTC
+    let at = options?.at ?? NOW()
+    if typeof at != "number" || !Number.isFinite(at)
+      throw signSaid("`at` is a time (ms)")
+    let leafs = x509List(leaf)
+    if leafs.length != 1
+      throw signSaid("the leaf is one certificate")
+    let given = x509List(intermediates).map(x509Read)
+    let anchors = x509List(roots).map(x509Read)
+    if !anchors.length
+      throw signSaid("no roots were given: a chain is checked up to one of the roots the program trusts")
+    let first = x509Read(leafs[0])
+    let why = ""
+    let named = c => "\"" + (c.subject || "a certificate with no name") + "\""
+    let inForce = c => at < c.notBefore ? named(c) + " is not in force until " + x509When(c.notBefore) : at > c.notAfter ? named(c) + " ended at " + x509When(c.notAfter) : ""
+    // (Depth first, at most eight long; `below` counts the CAs under the one being looked for.)
+    fn walk(c, path, below)
+      let said = inForce(c) || (x509Critical(c) ? named(c) + ": " + x509Critical(c) : "")
+      if said
+        why ||= said
+        return none
+      if anchors.some(r => sameSig(r.der, c.der))
+        return [...path, c]
+      if path.length >= 8
+        why ||= "the chain is longer than eight"
+        return none
+      let found = false
+      for issuer in [...anchors, ...given]
+        if !sameSig(issuer.subjectDer, c.issuerDer) || path.some(p => sameSig(p.der, issuer.der)) || sameSig(issuer.der, c.der)
+          continue
+        found = true
+        // (A root is a name and a key the program trusts, as RFC 5280 6.1 has a trust anchor:
+        // its own constraints are not asked of it, so a maker's self-signed batch certificate
+        // may be named as a root. Every certificate between it and the leaf is held to them.)
+        let isRoot = anchors.includes(issuer)
+        let refused = isRoot ? "" : x509CanSign(issuer, below)
+        if refused
+          why ||= named(issuer) + " signed " + named(c) + ", and " + refused
+          continue
+        let good = false
+        try
+          good = wait x509Check(issuer, c.sigOid, c.sigParams, c.signature, c.tbs)
+        catch e
+          why ||= named(c) + ": " + e.message
+          continue
+        if !good
+          why ||= "the signature of " + named(c) + " is not " + named(issuer) + "'s"
+          continue
+        if isRoot
+          let late = inForce(issuer) || (x509Critical(issuer) ? named(issuer) + ": " + x509Critical(issuer) : "")
+          if late
+            why ||= late
+            continue
+          return [...path, c, issuer]
+        let next = wait walk(issuer, [...path, c], below + (sameSig(issuer.subjectDer, issuer.issuerDer) ? 0 : 1))
+        if next
+          return next
+      if !found
+        why ||= "nothing given issued " + named(c) + " (its issuer is \"" + c.issuer + "\")"
+      return none
+    let path = wait walk(first, [], 0)
+    if !path
+      throw signSaid("that certificate's chain does not hold: " + why)
+    let prints = []
+    for c in path
+      prints.push(hexOf(new Uint8Array(wait crypto.subtle.digest("SHA-256", c.der))))
+    let top = path[path.length - 1]
+    return {root: prints[prints.length - 1], rootSubject: top.subject, path: prints}

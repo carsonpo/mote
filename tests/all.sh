@@ -1,13 +1,13 @@
 #!/bin/sh
 # Every example with a driver, in a headless browser, against what it should
 # print (tests/expect/<name>.txt). `tests/all.sh --accept` rewrites those.
+#   tests/all.sh [--accept] [-j N] [--affected <git-ref>] [name …]
+# (docs/testing.md: which compiler is used, -j, TIMES=, --affected, and the sizes of the big runs.)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-# (With MOTE_BIN, that compiler is used as it is; MOTE_RUNTIME, if set, is the
-# runtime folder it reads instead of the one built into it.)
-[ -n "${MOTE_BIN:-}" ] || (cd "$here/../compiler" && cargo build --quiet) || exit 1
 fail=0
-mote="${MOTE_BIN:-$here/../compiler/target/debug/mote}"
+# (The compiler is chosen, and built if it has to be, once it is known what runs: the end of this file.)
+mote="${MOTE_BIN:-}"
 
 # Whether a port a run is about to start a back end on is free. A back end left from a run that
 # was cut short (its driver stopped before `kill`) keeps the port, the new one cannot start, and
@@ -16,6 +16,39 @@ taken() {
   who=$(lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | head -1)
   [ -n "$who" ] || return 1
   echo "port $1 is held by another process (pid $who, in $(lsof -a -p "$who" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')): stop it, and run this again"
+}
+
+# Under Bun 1.2 (what a built app's Dockerfile pins, compiler/src/ops.rs BUN_IMAGE): the few
+# things Bun 1.2 itself does wrong and Mote cannot set right from inside it, written as Bun 1.4
+# does them, so that one expectation holds under both. Each use says what it covers; a line of
+# any other form passes through as it is. Under any other Bun, nothing is changed.
+bun12=$(bun --version 2>/dev/null | grep -c '^1\.2\.')
+bun12_as_14() {
+  if [ "$bun12" = 1 ]; then sed "$@"; else cat; fi
+}
+
+# `ready <pid> <port>`: waits until the back end of Mote's that is <pid> answers /readyz on <port>
+# (it is up, and its data is open); `listening <pid> <port>`: until anything listens there (a
+# `mote serve`, a stand-in). Either gives up when <pid> ("" for none known) has stopped, or after
+# 20 seconds; the driver then says what it found. (In place of a fixed sleep that only "gave it
+# time": too long on a quiet machine, too short on a busy one.)
+ready() {
+  i=0
+  until curl -s -f -o /dev/null -m 1 "http://localhost:$2/readyz"; do
+    if [ -n "$1" ] && ! kill -0 "$1" 2>/dev/null; then return 1; fi
+    i=$((i + 1))
+    [ $i -ge 200 ] && return 1
+    sleep 0.1
+  done
+}
+listening() {
+  i=0
+  until lsof -nP -iTCP:"$2" -sTCP:LISTEN >/dev/null 2>&1; do
+    if [ -n "$1" ] && ! kill -0 "$1" 2>/dev/null; then return 1; fi
+    i=$((i + 1))
+    [ $i -ge 200 ] && return 1
+    sleep 0.1
+  done
 }
 
 # `action name newest`: a later run calls an earlier one off, where it waits: for a worker (which
@@ -27,7 +60,7 @@ real_newest() {
   taken 6640 && return
   (cd "$out/newest" && MOTE_DATA="$out/newest-data" exec bun server/main.js --port 6640 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6640
   node "$here/real.mjs" http://localhost:6640/ "$here/newest.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -48,9 +81,11 @@ real_notes() {
 # The todo example as an installed app: served, cached, then the server stopped.
 real_pwa() {
   "$mote" build "$here/pages/todo/app.mote" --out "$here/out/pwa-todo" >/dev/null
+  # (Another process on 4872 would be driven in its place, and the run would wait on it.)
+  taken 4872 && return
   "$mote" serve "$here/out/pwa-todo" --port 4872 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4872
   MOTE_SERVER_PID=$pid node "$here/real.mjs" http://localhost:4872/ "$here/pwa.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -60,7 +95,7 @@ real_feed() {
   "$mote" build "$here/pages/feed/app.mote" --out "$here/out/feed" >/dev/null
   "$mote" serve "$here/out/feed" --port 4873 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4873
   node "$here/real.mjs" http://localhost:4873/ "$here/feed.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -70,7 +105,7 @@ real_atlas() {
   "$mote" build "$here/pages/atlas/app.mote" --out "$here/out/atlas" >/dev/null
   "$mote" serve "$here/out/atlas" --port 4874 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4874
   MOTE_SERVER_PID=$pid node "$here/real.mjs" http://localhost:4874/ "$here/atlas.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -92,7 +127,7 @@ real_pack() {
   "$mote" build "$here/pages/pack/app.mote" --out "$here/out/pack" >/dev/null
   "$mote" serve "$here/out/pack" --port 4875 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4875
   node "$here/real.mjs" http://localhost:4875/ "$here/pack.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -102,7 +137,7 @@ real_darkroom() {
   "$mote" build "$here/pages/darkroom/app.mote" --out "$here/out/darkroom" >/dev/null
   "$mote" serve "$here/out/darkroom" --port 4876 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4876
   node "$here/real.mjs" http://localhost:4876/ "$here/darkroom.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -116,7 +151,7 @@ real_vid() {
   "$mote" build "$here/out/vid-src/app.mote" --out "$here/out/vid" >/dev/null
   "$mote" serve "$here/out/vid" --port 4877 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4877
   node "$here/real.mjs" http://localhost:4877/ "$here/vid.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -131,7 +166,7 @@ real_film() {
   "$mote" build "$here/out/film-src/app.mote" --out "$here/out/film" >/dev/null
   "$mote" serve "$here/out/film" --port 5480 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 5480
   # (Grades are worked by the graphics card: the browser is given one, in software.)
   GPU=1 CHROME_FLAGS="--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" node "$here/real.mjs" http://localhost:5480/ "$here/film.real.mjs"
   kill $pid 2>/dev/null
@@ -142,7 +177,7 @@ real_cut() {
   "$mote" build "$here/pages/cut/app.mote" --out "$here/out/cut" >/dev/null
   "$mote" serve "$here/out/cut" --port 4878 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4878
   node "$here/real.mjs" http://localhost:4878/ "$here/cut.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -150,9 +185,10 @@ real_cut() {
 # The kit example over HTTP: built-in components, icons, assets, widths and schemes.
 real_kit() {
   "$mote" build "$here/../examples/kit/app.mote" --out "$here/out/kit" >/dev/null
+  taken 4880 && return
   "$mote" serve "$here/out/kit" --port 4880 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4880
   node "$here/real.mjs" http://localhost:4880/ "$here/kit.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -167,7 +203,7 @@ real_scan() {
   "$mote" build "$here/out/scan-src/app.mote" --out "$here/out/scan" >/dev/null
   "$mote" serve "$here/out/scan" --port 4881 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4881
   # The headless shell the other tests use takes a camera but never shows
   # its frames, so this one runs in a full Chrome where there is one.
   full=${CHROME:-}
@@ -190,7 +226,7 @@ real_shelf() {
   "$mote" build "$here/pages/shelf/app.mote" --out "$here/out/shelf" >/dev/null
   "$mote" serve "$here/out/shelf" --port 4883 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4883
   node "$here/real.mjs" http://localhost:4883/ "$here/shelf.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -211,7 +247,7 @@ real_studio() {
 real_sql() {
   "$mote" dev "$here/sql/app.mote" --port 4887 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.5
+  listening "$pid" 4887
   node "$here/real.mjs" http://localhost:4887/ "$here/sql.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -227,7 +263,7 @@ real_kitall() {
   for g in base more chat code flow editor markdown terminal; do
     "$mote" dev "$here/../examples/kit/$g.mote" --port 4910 >/dev/null 2>&1 &
     pid=$!
-    sleep 0.8
+    listening "$pid" 4910
     echo "== $g"
     GPU=1 CHROME_FLAGS="--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" node "$here/real.mjs" http://localhost:4910/ "$here/kit_$g.real.mjs"
     kill $pid 2>/dev/null
@@ -248,7 +284,7 @@ real_richtext() {
   taken 8160 && return
   "$mote" serve "$out/richtext" --port 8160 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 8160
   node "$here/real.mjs" http://localhost:8160/ "$here/kit_richtext.real.mjs" > "$out/richtext.out" 2>&1
   cat "$out/richtext.out"
   kill $pid 2>/dev/null
@@ -269,13 +305,48 @@ real_richtext() {
   taken 8162 && return
   "$mote" serve "$out/richtext-strict/build" --port 8162 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 8162
   VIOLATIONS=1 node "$here/real.mjs" http://localhost:8162/ "$here/kit_richtext.real.mjs" > "$out/richtext-strict/got" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
   echo "$(grep -v '^refused by the policy' "$out/richtext-strict/got" | diff "$out/richtext.out" - | grep -c '^[<>]') line(s) not as without the policy"
   grep -v '^refused by the policy' "$out/richtext-strict/got" | diff "$out/richtext.out" - | grep '^[<>]' | cut -c1-200
   grep '^refused by the policy' "$out/richtext-strict/got" | cut -c1-240
+}
+
+# Edits made at once in a `richtext`, merged (runtime/shared/richmerge.mote, part RXO, over the
+# document's part RXM), alone in Node as `mote runtime` prints them: pairs of edits made on one
+# document, each done after the other both ways; ten thousand seeded runs of 3 to 5 copies
+# editing at once, going offline and back, units lost and stored twice, ending the same as the
+# server's list replayed from nothing; a copy away past the window; a copy started from a
+# snapshot; the cases the literature names; undo of one's own edit after others'.
+real_richtext_merge() {
+  out="$here/out"
+  mkdir -p "$out"
+  { "$mote" runtime RXM && "$mote" runtime RXO; } >"$out/richtext_merge.js" 2>&1 || { cat "$out/richtext_merge.js"; return; }
+  node "$here/richtext_merge.mjs" "$out/richtext_merge.js" 10000 1 2>&1
+}
+
+# Three pages editing one `richtext` at once (tests/together): sealed with crypto.aes, stored and
+# numbered by a back end that cannot read them, fanned out by `live`, one page offline (its
+# network cut by the driver's relay, on the next port) and back; undo after others' edits, a word
+# composed while another's edit comes, the merge alike in a worker and a server fn; then whether
+# a word of the document is anywhere in the back end's data. Ports 8421 and 8422.
+real_together() {
+  out="$here/out"
+  rm -rf "$out/together" "$out/together-data"
+  "$mote" build "$here/together/app.mote" --out "$out/together" >/dev/null || return
+  taken 8421 && return
+  taken 8422 && return
+  (cd "$out/together" && MOTE_LOG=off MOTE_DATA="$out/together-data" exec bun server/main.js --port 8421 >/dev/null 2>&1) &
+  pid=$!
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do curl -s -o /dev/null http://127.0.0.1:8421/healthz && break; sleep 0.1; done
+  node "$here/real.mjs" http://localhost:8421/ "$here/together.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "units the back end stored: $(cd "$out/together-data" && bun -e 'const {Database}=require("bun:sqlite");const d=new Database("rooms.sqlite");const r=d.query("select count(*) n, sum(blob like \"%plans%\" or blob like \"%Monday%\") plain from unit").get();console.log(r.n > 20 ? "more than 20" : r.n, "of them readable:", r.plain)')"
+  echo "files of its data with a word of the document in them: $(grep -rl -e 'Monday' -e 'Written offline' -e 'Bring the plans' "$out/together-data" | wc -l | tr -d ' ')"
+  rm -rf "$out/together-data"
 }
 
 # Element handles: `ref=`, `el.…`, `resized`.
@@ -307,7 +378,7 @@ real_re() {
   "$mote" build "$here/re/app.mote" --out "$here/out/re" >/dev/null
   (cd "$here/out/re" && exec bun server/main.js --port 4916 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 4916
   node "$here/real.mjs" http://localhost:4916/ "$here/re.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -319,7 +390,7 @@ real_re2() {
   "$mote" build "$here/re2/app.mote" --out "$here/out/re2" >/dev/null || return
   (cd "$here/out/re2" && exec bun server/main.js --port 6840 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6840
   node "$here/real.mjs" http://localhost:6840/ "$here/re2.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -332,7 +403,7 @@ real_font() {
   cp "$here"/fixtures/font/mote-test* "$here/out/font/"
   (cd "$here/out/font" && exec bun server/main.js --port 5500 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5500
   node "$here/real.mjs" http://localhost:5500/ "$here/font.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -345,7 +416,7 @@ real_pdf() {
   cp "$here"/fixtures/pdf/*.pdf "$here"/fixtures/font/mote-test.ttf "$here/out/pdf/"
   (cd "$here/out/pdf" && exec bun server/main.js --port 6770 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6770
   node "$here/real.mjs" http://localhost:6770/ "$here/pdf.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -356,7 +427,7 @@ real_search() {
   "$mote" build "$here/search/app.mote" --out "$here/out/search" >/dev/null
   (cd "$here/out/search" && exec bun server/main.js --port 4917 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 4917
   node "$here/real.mjs" http://localhost:4917/ "$here/search.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -370,7 +441,7 @@ real_search_grows() {
   taken 8200 && return
   (cd "$here/out/search_grows" && exec bun server/main.js --port 8200 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 8200
   node "$here/real.mjs" http://localhost:8200/ "$here/search_grows.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -381,7 +452,7 @@ real_syntax() {
   "$mote" build "$here/syntax/app.mote" --out "$here/out/syntax" >/dev/null
   (cd "$here/out/syntax" && exec bun server/main.js --port 4918 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 4918
   node "$here/real.mjs" http://localhost:4918/ "$here/syntax.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -394,7 +465,7 @@ real_slick() {
   rm -rf "$here/out/slick-data"
   (cd "$here/out/slick" && MOTE_DATA="$here/out/slick-data" exec bun server/main.js --port 4915 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 4915
   node "$here/real.mjs" http://localhost:4915/ "$here/slick.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -409,7 +480,7 @@ real_slick_extras() {
   rm -rf "$here/out/slick_extras-data"
   (cd "$here/out/slick_extras" && MOTE_DATA="$here/out/slick_extras-data" SLICK_PREVIEW_ALLOW=127.0.0.1:5771 exec bun server/main.js --port 5770 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5770
   BACK_PID=$pid BACK_DIR="$here/out/slick_extras" BACK_DATA="$here/out/slick_extras-data" node "$here/real.mjs" http://localhost:5770/ "$here/slick_extras.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -425,7 +496,7 @@ real_slick_people() {
   rm -rf "$here/out/slick-people-data"
   (cd "$here/out/slick-people" && MOTE_DATA="$here/out/slick-people-data" SLICK_URL=http://localhost:5780 exec bun server/main.js --port 5780 >"$here/out/slick-people.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5780
   SLICK_LOG="$here/out/slick-people.log" node "$here/real.mjs" http://localhost:5780/ "$here/slick_people.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -439,7 +510,7 @@ real_slick_search() {
   rm -rf "$here/out/slick-search-data"
   (cd "$here/out/slick-search" && MOTE_DATA="$here/out/slick-search-data" exec bun server/main.js --port 5775 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5775
   node "$here/real.mjs" http://localhost:5775/ "$here/slick_search.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -455,13 +526,13 @@ real_slick_files() {
   rm -rf "$here/out/slick-files-data" "$here/out/slick-canvas-data"
   (cd "$here/out/slick-files" && MOTE_DATA="$here/out/slick-files-data" SLICK_MAX_FILE=400000 exec bun server/main.js --port 5785 >"$here/out/slick-files.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5785
   node "$here/real.mjs" http://localhost:5785/ "$here/slick_files.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
   (cd "$here/out/slick-files" && MOTE_DATA="$here/out/slick-canvas-data" SLICK_SNAPSHOT_MS=1500 SLICK_PREVIEW_ALLOW=127.0.0.1:5788 exec bun server/main.js --port 5786 >"$here/out/slick-canvas.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5786
   node "$here/real.mjs" http://localhost:5786/ "$here/slick_canvas.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -477,7 +548,7 @@ real_slick_core() {
   rm -rf "$here/out/slick-core-data"
   (cd "$here/out/slick-core" && MOTE_DATA="$here/out/slick-core-data" exec bun server/main.js --port 5795 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5795
   node "$here/real.mjs" http://localhost:5795/ "$here/slick_core.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -494,7 +565,7 @@ real_slick_auto() {
   export MOTE_CALL_RECHECK=2 SLICK_HOOK_ALLOW=127.0.0.1:5791 SLICK_HOOK_RATE=8 SLICK_HOOK_RETRY_MS=400 SLICK_WELCOME=on SLICK_URL=http://localhost:5790
   (cd "$here/out/slick_auto" && MOTE_DATA="$here/out/slick_auto-data" exec bun server/main.js --port 5790 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5790
   GPU=1 BACK_PID=$pid BACK_DIR="$here/out/slick_auto" BACK_DATA="$here/out/slick_auto-data" \
     CHROME_FLAGS="--use-fake-device-for-media-stream --use-fake-ui-for-media-stream --auto-select-desktop-capture-source=Entire --autoplay-policy=no-user-gesture-required --disable-features=WebRtcHideLocalIpsWithMdns" \
     node "$here/real.mjs" http://localhost:5790/ "$here/slick_auto.real.mjs"
@@ -515,7 +586,7 @@ real_models() {
   pid=$!
   "$mote" serve "$here/out/models-mig" --port 5701 >/dev/null 2>&1 &
   pid2=$!
-  sleep 0.4
+  listening "$pid" 5700; listening "$pid2" 5701
   MOTE="$mote" MODELS_SRC="$here/models" MODELS_OUT="$here/out" node "$here/real.mjs" http://localhost:5700/ "$here/models.real.mjs"
   kill $pid $pid2 2>/dev/null
 }
@@ -531,7 +602,7 @@ real_models_server() {
   cp -R "$here/out/models_server" "$here/out/models_server-old"
   (cd "$here/out/models_server" && MOTE_DATA="$here/out/models_server-data" exec bun server/main.js --port 5710 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5710
   node "$here/real.mjs" http://localhost:5710/ "$here/models_server.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -541,7 +612,7 @@ real_models_server() {
   "$mote" build "$here/out/models_server-src/app.mote" --out "$here/out/models_server" >/dev/null
   (cd "$here/out/models_server" && MOTE_DATA="$here/out/models_server-data" exec bun server/main.js --port 5710 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5710
   node "$here/models_server.after.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -557,7 +628,7 @@ real_models_server() {
   for build in models_server: models_server-v2:older models_server:newer; do
     (cd "$here/out/${build%%:*}" && MOTE_DATA="$here/out/models_server-data" exec bun server/main.js --port 5710 >"$here/out/models_server.log" 2>&1) &
     pid=$!
-    sleep 0.6
+    ready "$pid" 5710
     node "$here/models_server.v3.mjs" "${build#*:}"
     kill $pid 2>/dev/null
     wait $pid 2>/dev/null
@@ -573,7 +644,7 @@ real_tabs() {
   "$mote" build "$here/out/tabs-src/app.mote" --out "$here/out/tabs" --single >/dev/null
   "$mote" serve "$here/out/tabs" --port 5755 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 5755
   node "$here/real.mjs" http://localhost:5755/ "$here/tabs.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -591,7 +662,7 @@ real_backend3() {
   "$mote" build "$out/backend3-src/app.mote" --out "$out/backend3" | sed -n 's/^.*: the back end, answering/the back end answers/p;/^models/,$p'
   (cd "$out/backend3" && MAIL_URL=http://localhost:5751 MAIL_KEY=a-key-from-the-service MAIL_FROM=rookery@example.test SITE=https://rookery.example.test MOTE_MAX_BODY=200000 MOTE_MAX_FILE=3000000 MOTE_DATA="$out/backend3/data" exec bun server/main.js --port 5750 >/dev/null 2>"$out/backend3.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5750
   node "$here/backend3.real.mjs" "$out/backend3/data" 2>&1
   echo "-- the page, in a browser"
   node "$here/real.mjs" http://localhost:5750/ "$here/backend3.page.mjs"
@@ -649,7 +720,7 @@ real_accounts_shared() {
   one=$!
   (cd "$out/accounts_shared-mail" && MOTE_COOKIE_DOMAIN=.suite.localhost MOTE_ACCOUNTS="$out/accounts_shared-shared" MOTE_DATA="$out/accounts_shared-mail-data" exec bun server/main.js --port 7181 >/dev/null 2>&1) &
   two=$!
-  sleep 0.8
+  ready "$one" 7180; ready "$two" 7181
   node "$here/real.mjs" http://id.suite.localhost:7180/ "$here/accounts_shared.real.mjs" 2>&1
   kill $one $two 2>/dev/null
   wait $one $two 2>/dev/null
@@ -661,7 +732,7 @@ real_live() {
   rm -rf "$here/out/live-data"
   (cd "$here/out/live" && MOTE_DATA="$here/out/live-data" exec bun server/main.js --port 4914 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 4914
   node "$here/real.mjs" http://localhost:4914/ "$here/live.real.mjs"
   # (Web Push itself, with no push service: sealed as the back end seals it, opened as a browser would.)
   bun "$here/push_check.mjs" "$here/out/live/server/main.js" 2>&1
@@ -680,7 +751,7 @@ real_rtc() {
   export MOTE_STUN="stun:127.0.0.1:5761" MOTE_TURN="turn:127.0.0.1:5762,turn:127.0.0.1:5762?transport=tcp" MOTE_TURN_SECRET="s3cret-of-the-turn-server"
   (cd "$here/out/rtc" && exec bun server/main.js --port 5760 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5760
   GPU=1 MOTE_SERVER_PID=$pid RTC_OUT="$here/out/rtc" \
     CHROME_FLAGS="--use-fake-device-for-media-stream --use-fake-ui-for-media-stream --auto-select-desktop-capture-source=Entire --autoplay-policy=no-user-gesture-required --disable-features=WebRtcHideLocalIpsWithMdns" \
     node "$here/real.mjs" http://localhost:5760/ "$here/rtc.real.mjs"
@@ -704,7 +775,7 @@ real_rtc_ring_push() {
   taken 8272 && return
   (cd "$out/rtc_ring_push" && MOTE_PUSH_ALLOW=::1 MOTE_RING_TIME=2 MOTE_DATA="$out/rtc_ring_push-data" exec bun server/main.js --port 8270 >/dev/null 2>"$out/rtc_ring_push.log") &
   local server=$!
-  sleep 0.6
+  ready "$server" 8270
   node "$here/rtc_ring_push.real.mjs" 2>&1
   echo "-- the service worker and the page, in a browser"
   local full=${CHROME:-}
@@ -745,7 +816,7 @@ real_server() {
   rm -rf "$here/out/server-data"
   (cd "$here/out/server" && MARGIN_RULE=A7 MOTE_DATA="$here/out/server-data" exec bun server/main.js --port 4912 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 4912
   node "$here/real.mjs" http://localhost:4912/ "$here/server.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -761,7 +832,7 @@ real_tools() {
   "$mote" build "$here/out/tools-src/app.mote" --out "$here/out/tools" >/dev/null
   (cd "$here/out/tools" && MOTE_DATA="$here/out/tools-data" exec bun server/main.js --port 5720 >"$here/out/tools.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5720
   node "$here/tools.real.mjs" first "$here/out/tools-work"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -772,7 +843,7 @@ real_tools() {
   done
   (cd "$here/out/tools" && MOTE_DATA="$here/out/tools-data" exec bun server/main.js --port 5720 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5720
   node "$here/tools.real.mjs" again "$here/out/tools-work"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -783,7 +854,7 @@ real_tools() {
 real_perf() {
   "$mote" dev "$here/perf/app.mote" --port 4879 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4879
   (cd "$here" && "$mote" check perf/app.mote --perf)
   node "$here/real.mjs" http://localhost:4879/ "$here/perf.real.mjs"
   kill $pid 2>/dev/null
@@ -842,7 +913,7 @@ real_agents() {
   "$mote" build "$here/agents/app.mote" --out "$here/out/agents" >/dev/null
   "$mote" serve "$here/out/agents" --port 4921 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 4921
   node "$here/real.mjs" http://localhost:4921/ "$here/agents.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -875,7 +946,7 @@ real_virtual_paged() {
   taken 6852 && return
   (cd "$out/virtual_paged" && MOTE_DATA="$out/virtual_paged-data" exec bun server/main.js --port 6852 >/dev/null 2>&1) &
   pid=$!
-  sleep 2
+  ready "$pid" 6852
   node "$here/real.mjs" http://localhost:6852/ "$here/virtual_paged.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -912,7 +983,7 @@ real_bytes() {
   "$mote" build "$here/bytes/app.mote" --out "$here/out/bytes" >/dev/null
   (cd "$here/out/bytes" && exec bun server/main.js --port 5400 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5400
   node "$here/real.mjs" http://localhost:5400/ "$here/bytes.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -925,7 +996,7 @@ real_sheets() {
   rm -rf "$here/out/sheets-data"
   (cd "$here/out/sheets" && MOTE_DATA="$here/out/sheets-data" exec bun server/main.js --port 6780 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6780
   node "$here/real.mjs" http://localhost:6780/ "$here/sheets.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -936,7 +1007,7 @@ real_desk() {
   "$mote" build "$here/desk/app.mote" --out "$here/out/desk" >/dev/null
   "$mote" serve "$here/out/desk" --port 5401 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 5401
   node "$here/real.mjs" http://localhost:5401/ "$here/desk.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -953,7 +1024,7 @@ real_formats() {
   "$mote" build "$here/out/formats-src/app.mote" --out "$here/out/formats" >/dev/null
   "$mote" serve "$here/out/formats" --port 5520 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 5520
   node "$here/real.mjs" http://localhost:5520/ "$here/formats.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -965,7 +1036,7 @@ real_input2() {
   rm -rf "$here/out/input2-data"
   (cd "$here/out/input2" && MOTE_DATA="$here/out/input2-data" exec bun server/main.js --port 5740 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5740
   node "$here/real.mjs" http://localhost:5740/ "$here/input2.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -977,7 +1048,7 @@ real_zone_lang_page() {
   "$mote" build "$here/zone_lang_page/app.mote" --out "$here/out/zone_lang_page" >/dev/null
   "$mote" serve "$here/out/zone_lang_page" --port 5805 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 5805
   node "$here/real.mjs" http://localhost:5805/ "$here/zone_lang_page.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -1009,7 +1080,7 @@ real_slots_page() {
   "$mote" build "$here/slots_page/app.mote" --out "$here/out/slots_page" >/dev/null
   "$mote" serve "$here/out/slots_page" --port 5810 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 5810
   node "$here/real.mjs" http://localhost:5810/ "$here/slots_page.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -1022,7 +1093,7 @@ real_page_backend() {
   export MOTE_DATA="$here/out/page_backend-data"
   (cd "$here/out/page_backend" && exec bun server/main.js --port 5811 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5811
   MOTE_SERVER_PID=$pid PAGE_BACKEND_OUT="$here/out/page_backend" node "$here/real.mjs" http://localhost:5811/ "$here/page_backend.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1043,7 +1114,7 @@ real_media_page() {
   "$mote" build "$out/media_page-src/app.mote" --out "$out/media_page" >/dev/null
   (cd "$out/media_page" && MOTE_DATA="$out/media_page-data" exec bun server/main.js --port 5830 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5830
   CHROME_FLAGS="--use-fake-device-for-media-stream --use-fake-ui-for-media-stream" \
     node "$here/real.mjs" http://localhost:5830/ "$here/media_page.real.mjs"
   kill $pid 2>/dev/null
@@ -1065,7 +1136,7 @@ real_engine_scale() {
   "$mote" build "$out/engine_scale-src/app.mote" --out "$out/engine_scale" | sed -n '/^models/,$p'
   (cd "$out/engine_scale" && MOTE_DATA="$out/engine_scale-data" exec bun server/main.js --port 5840 >/dev/null 2>"$out/engine_scale.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5840
   node "$here/engine_scale.real.mjs" "$out/engine_scale-data" "$out/engine_scale.times" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1073,7 +1144,7 @@ real_engine_scale() {
   "$mote" build "$out/engine_scale-src/names/app.mote" --out "$out/engine_scale-names" >/dev/null
   (cd "$out/engine_scale-names" && MOTE_DATA="$out/engine_scale-names-data" exec bun server/main.js --port 5842 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5842
   node "$here/engine_scale.names.mjs" 2>&1
   node "$here/real.mjs" http://localhost:5842/ "$here/engine_scale.page.mjs"
   kill $pid 2>/dev/null
@@ -1120,7 +1191,7 @@ real_shared_db() {
   pid=$!
   (cd "$out/shared_db-customer" && MOTE_SQL="file:$out/shared_db-db" MOTE_DATA="$out/shared_db-customer-data" exec bun server/main.js --port 5873 >/dev/null 2>&1) &
   pid2=$!
-  sleep 0.8
+  ready "$pid" 5872; ready "$pid2" 5873
   node "$here/real.mjs" http://localhost:5873/ "$here/shared_db.page.mjs"
   kill $pid $pid2 2>/dev/null
   wait $pid $pid2 2>/dev/null
@@ -1140,7 +1211,7 @@ notify_part() {
   "$mote" build "$out/notify-src/app.mote" --out "$out/notify" >/dev/null
   (cd "$out/notify" && MOTE_PUSH_ALLOW=::1 MOTE_MAX_FILE=3000 MOTE_DATA="$out/notify-data" exec bun server/main.js --port 5817 >/dev/null 2>"$out/notify.log") &
   n3pid=$!
-  sleep 0.6
+  ready "$n3pid" 5817
   node "$here/notify.real.mjs" "$out/notify-data" 2>&1
   echo "-- the page, in a browser"
   # (The headless shell the other tests use never shows a notification, whatever it is allowed:
@@ -1173,7 +1244,7 @@ real_fulltext_server() {
   "$mote" build "$out/fulltext_server-src/app.mote" --out "$out/fulltext_server" | sed -n '/^models/,$p'
   (cd "$out/fulltext_server" && MOTE_DATA="$out/fulltext_server-data" exec bun server/main.js --port 5815 >/dev/null 2>"$out/fulltext_server.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5815
   MOTE="$mote" node "$here/fulltext_server.real.mjs" 2>&1
   echo "-- the page, in a browser"
   node "$here/real.mjs" http://localhost:5815/ "$here/fulltext_server.page.mjs"
@@ -1187,7 +1258,7 @@ real_fulltext_server() {
   "$mote" build "$out/fulltext_server-src/app.mote" --out "$out/fulltext_server" >/dev/null
   (cd "$out/fulltext_server" && MOTE_DATA="$out/fulltext_server-data" exec bun server/main.js --port 5815 >/dev/null 2>>"$out/fulltext_server.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5815
   node "$here/fulltext_server.after.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1289,7 +1360,7 @@ real_server_log() {
   "$mote" build "$out/server_log-src/app.mote" --out "$out/server_log" | sed -n 's/^.*: the back end, answering/the back end answers/p'
   (cd "$out/server_log" && MOTE_DATA="$out/server_log-data" API_KEY=example-key-0123456789 SHORT=12345 exec bun server/main.js --port 5960 >"$out/server_log.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5960
   C1_LOG="$out/server_log.log" node "$here/real.mjs" http://localhost:5960/ "$here/server_log.page.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1307,7 +1378,7 @@ real_failure_kinds() {
   "$mote" build "$out/failure_kinds-src/app.mote" --out "$out/failure_kinds" | sed -n 's/^.*: the back end, answering/the back end answers/p'
   (cd "$out/failure_kinds" && MOTE_DATA="$out/failure_kinds-data" MOTE_MAX_BODY=20000 exec bun server/main.js --port 5951 >"$out/failure_kinds.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5951
   MOTE_SERVER_PID=$pid node "$here/real.mjs" http://localhost:5951/ "$here/failure_kinds.page.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1328,7 +1399,7 @@ real_stopping() {
   echo "-- a page, while its back end is stopped and another started"
   (cd "$out/stopping" && MOTE_DATA="$out/stopping-page-data" MOTE_BYE_MS=3000 exec bun server/main.js --port 5962 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5962
   MOTE_SERVER_PID=$pid C1_DIST="$out/stopping" C1_DATA="$out/stopping-page-data" node "$here/real.mjs" http://localhost:5962/ "$here/stopping.page.mjs"
   wait $pid 2>/dev/null
   echo "the first back end's exit code: $?"
@@ -1349,14 +1420,14 @@ real_static_serve() {
   printf 'GREETING=salut\n' > "$out/static_serve/.env"
   (cd "$out/static_serve" && exec bun server/main.js --port 5953 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5953
   node "$here/static_serve.real.mjs" "$out/static_serve" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
   echo "-- mote serve, of the same folder"
   "$mote" serve "$out/static_serve" --port 5954 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 5954
   for path in /Dockerfile /.env.example /.env /notes.txt; do
     echo "$path: $(curl -s -o /dev/null -w '%{http_code}' "http://localhost:5954$path")"
   done
@@ -1389,7 +1460,7 @@ d1b_run() {
   "$mote" build "$out/$1-src/app.mote" --out "$out/$1" | sed -n '/^models/,$p'
   (cd "$out/$1" && MOTE_ROWS_CHECK=1 MOTE_DATA="$out/$1-data" exec bun server/main.js --port $2 >"$out/$1.out" 2>"$out/$1.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" $2
   node "$here/real.mjs" http://localhost:$2/ "$here/$1.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1419,10 +1490,10 @@ real_live_shared() {
   # (The floor's first: it declares a field the desk's does not, and makes the tables.)
   (cd "$out/live_shared-floor" && MOTE_ROWS_CHECK=1 MOTE_SQL="file:$out/live_shared-db" MOTE_DATA="$out/live_shared-floor-data" exec bun server/main.js --port 5885 >"$out/live_shared-floor.out" 2>"$out/live_shared-floor.log") &
   pid2=$!
-  sleep 0.5
+  ready "$pid2" 5885
   (cd "$out/live_shared-desk" && MOTE_ROWS_CHECK=1 MOTE_SQL="file:$out/live_shared-db" MOTE_DATA="$out/live_shared-desk-data" exec bun server/main.js --port 5884 >"$out/live_shared-desk.out" 2>"$out/live_shared-desk.log") &
   pid=$!
-  sleep 0.8
+  ready "$pid" 5884
   node "$here/real.mjs" http://localhost:5884/ "$here/live_shared.real.mjs"
   kill $pid $pid2 2>/dev/null
   wait $pid $pid2 2>/dev/null
@@ -1534,7 +1605,7 @@ real_e2_usage() {
     "$mote" build "$out/e2_usage-src/$mode/app.mote" --out "$out/e2_usage-$mode" >/dev/null || echo "the build failed ($mode)"
     (cd "$out/e2_usage-$mode" && MOTE_DATA="$out/e2_usage-data/$mode" MOTE_USAGE_MS=150 USAGE_AUTOMATION=count exec bun server/main.js --port $port >"$out/e2_usage-$mode.log" 2>&1) &
     pid=$!
-    sleep 0.6
+    ready "$pid" $port
     E2_MODE=$mode E2_URL="http://localhost:$port/" node "$here/real.mjs" "http://localhost:$port/" "$here/e2_usage.real.mjs"
     kill $pid 2>/dev/null
     wait $pid 2>/dev/null
@@ -1652,7 +1723,7 @@ real_totp() {
   taken 6890 && return
   "$mote" serve "$out/totp-qr" --port 6890 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.5
+  listening "$pid" 6890
   node "$here/real.mjs" http://localhost:6890/ "$here/totp_qr.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1670,7 +1741,7 @@ real_identity_api() {
   taken 6891 && return
   (cd "$out/identity_api" && MOTE_DATA="$out/identity_api-data" exec bun server/main.js --port 6891 >"$out/identity_api.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6891
   node "$here/identity_api.mjs" 6891 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1694,11 +1765,56 @@ real_passkey() {
   taken 6892 && return
   (cd "$out/passkey" && MOTE_DATA="$out/passkey-data" exec bun server/main.js --port 6892 >"$out/passkey.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6892
   node "$here/real.mjs" http://localhost:6892/ "$here/passkey.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
   echo "faults: $(grep -c '"msg":"fault"' "$out/passkey.log")"
+}
+
+# Attestation: `crypto.cert` read whole and `crypto.cert.chain` (tests/attest/certs.mote), and
+# extensions/passkey's checks of each statement format with a pretend authenticator
+# (tests/attest/app.mote) and its reader of the FIDO Metadata Service's BLOB (tests/attest/mds.mote),
+# all against certificates OpenSSL makes for this run
+# (tests/attest/make.sh, into out/attest-certs); then Chrome's virtual authenticators through
+# the extension (tests/attest/real.mote, tests/attest.real.mjs, on 8400); then published
+# attestation objects of real authenticators (tests/attest/fetch.sh, git-ignored).
+real_attest() {
+  out="$here/out"
+  rm -rf "$out/attest-certs" "$out/attest-src" "$out/attest-real-src" "$out/attest-vectors-src" "$out/attest" "$out/attest-data"
+  sh "$here/attest/make.sh" "$out/attest-certs" >/dev/null || { echo "the certificates could not be made"; return; }
+  # (Each program its own folder: a build keeps what its models were beside its source.)
+  for d in attest-src attest-real-src attest-vectors-src; do
+    mkdir -p "$out/$d"
+    printf '[packages]\npasskey = "%s"\n' "$here/../extensions/passkey" > "$out/$d/mote.toml"
+  done
+  cp "$here/attest/app.mote" "$here/attest/mds.mote" "$out/attest-src/"
+  cp "$here/attest/real.mote" "$out/attest-real-src/"
+  cp "$here/attest/vectors.mote" "$out/attest-vectors-src/"
+  echo "-- certificates and chains"
+  CERTS="$out/attest-certs" "$mote" test "$here/attest/certs.mote" 2>&1
+  echo "  (exit $?)"
+  echo "-- each format, through the extension"
+  CERTS="$out/attest-certs" "$mote" test "$out/attest-src/app.mote" 2>&1
+  echo "  (exit $?)"
+  echo "-- the FIDO Metadata Service's BLOB, made and signed here"
+  CERTS="$out/attest-certs" "$mote" test "$out/attest-src/mds.mote" 2>&1
+  echo "  (exit $?)"
+  echo "-- in Chrome, with its virtual authenticators"
+  "$mote" build "$out/attest-real-src/real.mote" --out "$out/attest" >/dev/null || echo "the build failed"
+  taken 8400 && return
+  (cd "$out/attest" && MOTE_DATA="$out/attest-data" exec bun server/main.js --port 8400 >"$out/attest.log" 2>&1) &
+  pid=$!
+  for _ in $(seq 1 50); do grep -q '"msg":"listening"' "$out/attest.log" 2>/dev/null && break; sleep 0.1; done
+  node "$here/real.mjs" http://localhost:8400/ "$here/attest.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "faults: $(grep -c '"msg":"fault"' "$out/attest.log")"
+  rm -rf "$out/attest-certs" "$out/attest-data"
+  echo "-- published attestation objects"
+  said=$(VECTORS="$here/attest/vectors" sh "$here/attest/fetch.sh" 2>&1) || { echo "they could not be fetched, so their checks did not run:"; echo "$said" | sed 's/^/  /'; return; }
+  VECTORS="$here/attest/vectors" "$mote" test "$out/attest-vectors-src/vectors.mote" 2>&1
+  echo "  (exit $?)"
 }
 
 # The PRF extension (CTAP2 hmac-secret) and what a program says of its passkeys. A device record
@@ -1725,7 +1841,7 @@ real_passkey_prf() {
   taken 7120 && return
   "$mote" serve "$out/passkey-local" --port 7120 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.5
+  listening "$pid" 7120
   node "$here/real.mjs" http://localhost:7120/ "$here/passkey_local.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1734,7 +1850,7 @@ real_passkey_prf() {
   taken 7121 && return
   (cd "$out/passkey-prf" && MOTE_DATA="$out/passkey-prf-data" exec bun server/main.js --port 7121 >"$out/passkey-prf.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 7121
   node "$here/real.mjs" http://localhost:7121/ "$here/passkey_prf.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -1763,7 +1879,7 @@ real_oauth_flows() {
     MICROSOFT_CLIENT_ID=client-1 MICROSOFT_CLIENT_SECRET=secret-0123456789abcdef MICROSOFT_AUTHORITY=$i/ms MICROSOFT_TRUSTED_TENANTS=11111111-1111-1111-1111-111111111111 \
     MOTE_DATA="$out/oauth_flows-data" bun server/main.js --port 6894 >"$out/oauth_flows.log" 2>&1) &
   shop=$!
-  sleep 0.8
+  ready "$shop" 6894
   RUN_OUT="$out" node "$here/oauth_flows.mjs" 2>&1
   kill $idp $shop 2>/dev/null
   wait $idp $shop 2>/dev/null
@@ -1858,13 +1974,13 @@ real_admin() {
   full=$!
   (cd "$out/admin-plain" && ADMIN_EMAILS="$admins" MOTE_ACCOUNTS="$out/admin-accounts" MOTE_DATA="$out/admin-data/plain" exec bun server/main.js --port 6162 >"$out/admin-plain.log" 2>&1) &
   plain=$!
-  sleep 1.5
+  ready "$full" 6160; ready "$plain" 6162
   E3_MODE=rules E3_URL="http://localhost:6160/" E3_PLAIN="http://localhost:6162/" E3_API="$out/admin-full/server/api.json" E3_ACCOUNTS="$out/admin-accounts" E3_LOOKS="$looks" node "$here/real.mjs" "http://localhost:6160/" "$here/admin.real.mjs"
   kill $full $plain 2>/dev/null
   wait $full $plain 2>/dev/null
   (cd "$out/admin-full" && ADMIN_EMAILS="$admins" ADMIN_READ_ALL=1 ADMIN_ACT_WRITE=1 MOTE_BACKUP="snaps?every=3s&keep=3" MOTE_DATA="$out/admin-data/all" MOTE_USAGE_MS=150 USAGE_AUTOMATION=count exec bun server/main.js --port 6161 >"$out/admin-all.log" 2>&1) &
   all=$!
-  sleep 1.5
+  ready "$all" 6161
   E3_MODE=all E3_URL="http://localhost:6161/" node "$here/real.mjs" "http://localhost:6161/" "$here/admin.real.mjs"
   kill $all 2>/dev/null
   wait $all 2>/dev/null
@@ -2172,7 +2288,7 @@ real_loopback() {
   "$mote" build "$here/loopback/app.mote" --out "$out/loopback" >/dev/null
   (cd "$out/loopback" && MOTE_DATA="$out/loopback-data" exec bun server/main.js --port 5974 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 5974
   CHROME_FLAGS="--host-resolver-rules=MAP%20shop.test%20127.0.0.1" LOOPBACK_OTHER=http://shop.test:5974/ node "$here/real.mjs" http://localhost:5974/ "$here/loopback.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2213,7 +2329,7 @@ real_rule_reads_rows() {
   "$mote" build "$out/rule_reads_rows-src/app.mote" --out "$out/rule_reads_rows" | sed -n '/^models/,$p'
   (cd "$out/rule_reads_rows" && G1_STAFF=" Ada@Counters.test" MOTE_ROWS_CHECK=1 MOTE_DATA="$out/rule_reads_rows-data" exec bun server/main.js --port 6500 >"$out/rule_reads_rows.out" 2>"$out/rule_reads_rows.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6500
   node "$here/real.mjs" http://localhost:6500/ "$here/rule_reads_rows.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2242,7 +2358,7 @@ real_rules() {
   bun -e 'const a=JSON.parse(require("fs").readFileSync(process.argv[1]+"/server/api.json","utf8"));console.log(JSON.stringify(a.rules));for(const c of a.calls)console.log(c.name+": requires "+JSON.stringify(c.requires));console.log("Message, for a page: "+JSON.stringify(a.models.find(m=>m.name=="Message").page))' "$out/rules"
   (cd "$out/rules" && MOTE_DATA="$out/rules-data" exec bun server/main.js --port 6020 >"$out/rules.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6020
   bun "$here/rules.real.mjs" 6020 "$out/rules-data" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2271,7 +2387,7 @@ real_limits() {
   a=$!
   (cd "$out/limits" && MOTE_DATA="$out/limits-data-b" PAY_KEY=example-key-0123456789 MOTE_PROXY=1 MOTE_ORIGINS="https://partner.example" MOTE_AUTH_LIMIT=3 MOTE_FRAME="https://frame.example" exec bun server/main.js --port 6023 >/dev/null 2>&1) &
   b=$!
-  sleep 0.7
+  ready "$a" 6022; ready "$b" 6023
   bun "$here/limits.real.mjs" 6022 6023 "$out/limits.log" 2>&1
   kill $a $b 2>/dev/null
   wait $a $b 2>/dev/null
@@ -2294,7 +2410,7 @@ real_acting_as() {
   desk=$!
   (cd "$out/acting_as-shop" && MOTE_ACCOUNTS="$out/acting_as-accounts" MOTE_DATA="$out/acting_as-shop-data" exec bun server/main.js --port 6027 >/dev/null 2>&1) &
   shop=$!
-  sleep 0.7
+  ready "$desk" 6026; ready "$shop" 6027
   bun "$here/acting_as.real.mjs" 6026 6027 "$out/acting_as-accounts" "$out/acting_as-desk.log" 2>&1
   echo "== in a browser"
   node "$here/real.mjs" http://localhost:6026/ "$here/acting_as.page.mjs"
@@ -2314,7 +2430,7 @@ real_signatures() {
   "$mote" build "$out/signatures-src/app.mote" --out "$out/signatures" >/dev/null
   (cd "$out/signatures" && MOTE_DATA="$out/signatures-data" exec bun server/main.js --port 6028 >"$out/signatures.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6028
   bun "$here/signatures.real.mjs" 6028 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2360,7 +2476,7 @@ real_markup_try() {
   "$mote" build "$out/markup_try-src/app.mote" --out "$out/markup_try" >/dev/null
   (cd "$out/markup_try" && MOTE_DATA="$out/markup_try-data" exec bun server/main.js --port 6520 >"$out/markup_try.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6520
   node "$here/real.mjs" http://localhost:6520/ "$here/markup_try.page.mjs" 2>&1 | grep -v '^console.error: \(TypeError\|Error\|live: \|Failed to load\)\|^page error\|^    at '
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2380,7 +2496,7 @@ real_stacks() {
   "$mote" build "$out/stacks-src/app.mote" --out "$out/stacks" >/dev/null
   (cd "$out/stacks" && MOTE_DATA="$out/stacks-data" exec bun server/main.js --port 6522 >"$out/stacks.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6522
   node "$here/real.mjs" http://localhost:6522/ "$here/stacks.page.mjs" 2>&1 | grep -v '^\(console.error\|page error\|    at \)'
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2397,7 +2513,7 @@ real_pg_playground() {
   "$mote" build "$here/../examples/playground/app.mote" --out "$out/pg_playground" 2>&1 | grep -E 'warning|error' | sed 's/ ([0-9]* bytes.*//'
   (cd "$out/pg_playground" && PLAYGROUND_ADMINS="ada@playground.test" USAGE_AUTOMATION=count MOTE_PEER_SECRET=pg-test-secret-0123456789abcdef0123456789abcdef MOTE_URL=https://playground.motelang.com MOTE_DATA="$out/pg_playground-data" exec bun server/main.js --port 6541 >"$out/pg_playground.out" 2>"$out/pg_playground.log") &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6541
   node "$here/real.mjs" http://localhost:6541/ "$here/playground.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2415,7 +2531,7 @@ real_pg_site() {
   rm -rf "$out/pg_site-data"
   (cd "$out/pg_site" && MOTE_URL=https://motelang.com MOTE_PEER_SECRET=pg-test-secret-0123456789abcdef0123456789abcdef MOTE_DATA="$out/pg_site-data" exec bun server/main.js --port 6540 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6540
   node "$here/real.mjs" http://localhost:6540/ "$here/pg_site.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2439,7 +2555,7 @@ real_e2c_live() {
     "$mote" build "$out/e2c_live-src/$mode/app.mote" --out "$out/e2c_live-$mode" >/dev/null || echo "the build failed ($mode)"
     (cd "$out/e2c_live-$mode" && MOTE_DATA="$out/e2c_live-data-$mode" MOTE_USAGE_MS=150 MOTE_USAGE_GRACE=1500 USAGE_AUTOMATION=count exec bun server/main.js --port $port >"$out/e2c_live-$mode.log" 2>&1) &
     pid=$!
-    sleep 0.6
+    ready "$pid" $port
     E2_MODE=$mode E2_URL="http://localhost:$port/" node "$here/real.mjs" "http://localhost:$port/" "$here/e2c_live.real.mjs"
     kill $pid 2>/dev/null
     wait $pid 2>/dev/null
@@ -2474,7 +2590,7 @@ real_e2d_analytics() {
   "$mote" build "$out/e2d_analytics-src/shop.mote" --out "$out/e2d_analytics-shop" >/dev/null || echo "the build failed"
   (cd "$out/e2d_analytics-shop" && MOTE_DATA="$out/e2d_analytics-data" MOTE_CAPTURE_KEYS="site:pk_test_site1" MOTE_CAPTURE_RATE=100 MOTE_USAGE_MS=150 USAGE_AUTOMATION=count exec bun server/main.js --port 6710 >"$out/e2d_analytics-sqlite.log" 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6710
   E2_URL="http://localhost:6710/" node "$here/real.mjs" "http://localhost:6710/" "$here/e2d_analytics.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2521,7 +2637,7 @@ real_e2b_web() {
     esac
     (cd "$out/e2b_web-$kind" && exec env "$@" USAGE_SESSION_MINUTES=0.05 MOTE_DATA="$out/e2b_web-data-$mode" MOTE_USAGE_MS=150 bun server/main.js --port $port >"$out/e2b_web-$mode.log" 2>&1) &
     pid=$!
-    sleep 0.7
+    ready "$pid" $port
     E2B_MODE=$mode E2B_URL="http://localhost:$port/" node "$here/real.mjs" "http://localhost:$port/" "$here/e2b_web.real.mjs"
     kill $pid 2>/dev/null
     wait $pid 2>/dev/null
@@ -2541,13 +2657,13 @@ real_e2b_web() {
   echo "-- a file of ranges that overlap: the back end does not start"
   (cd "$out/e2b_web-country" && MOTE_PROXY=1 MOTE_GEO_DB="$here/e2b_web/bad.csv" MOTE_DATA="$out/e2b_web-data-bad" exec bun server/main.js --port $port >"$out/e2b_web-bad.log" 2>&1) &
   pid=$!
-  sleep 1
+  ready "$pid" $port
   if kill -0 $pid 2>/dev/null; then echo "it started"; kill $pid; fi
   wait $pid 2>/dev/null
   echo "what it said: $(grep -o 'MOTE_GEO_DB [^"]*line [0-9]*: [^"\\]*' "$out/e2b_web-bad.log" | sed "s#$here/##" | head -1)"
   (cd "$out/e2b_web-country" && MOTE_GEO_HEADER=x-real-ip MOTE_DATA="$out/e2b_web-data-bad" exec bun server/main.js --port $port >"$out/e2b_web-bad2.log" 2>&1) &
   pid=$!
-  sleep 1
+  ready "$pid" $port
   if kill -0 $pid 2>/dev/null; then echo "it started"; kill $pid; fi
   wait $pid 2>/dev/null
   echo "a header that is not a country's: $(grep -o 'MOTE_GEO_HEADER is the header[^"\\]*' "$out/e2b_web-bad2.log" | head -1)"
@@ -2574,7 +2690,7 @@ real_e2b_apps() {
   site=$!
   (cd "$out/e2b_apps-site" && MOTE_PEER_SECRET=$secret USAGE_TO=http://localhost:6570/ USAGE_APP=planner MOTE_USAGE_MS=150 MOTE_DATA="$out/e2b_apps-data-planner" exec bun server/main.js --port 6572 >"$out/e2b_apps-planner.log" 2>&1) &
   planner=$!
-  sleep 0.8
+  ready "$keeper" 6570; ready "$site" 6571; ready "$planner" 6572
   E2B_PLANNER=http://localhost:6572/ E2B_KEEPER=http://localhost:6570/ node "$here/real.mjs" http://localhost:6571/ "$here/e2b_apps.real.mjs"
   kill $keeper $site $planner 2>/dev/null
   wait $keeper $site $planner 2>/dev/null
@@ -2596,7 +2712,7 @@ real_share() {
   two=$!
   (cd "$out/share" && MOTE_URL=https://shop.example/ MOTE_DATA="$out/share-data-3" exec bun server/main.js --port 5973 >/dev/null 2>"$out/share-3.log") &
   three=$!
-  sleep 0.8
+  ready "$one" 5971; ready "$two" 5972; ready "$three" 5973
   node "$here/share.real.mjs" "$out/share" 2>&1
   echo "-- the page, in a browser"
   node "$here/real.mjs" http://localhost:5971/pricing "$here/share.page.mjs"
@@ -2610,7 +2726,7 @@ real_photos() {
   "$mote" build "$here/photos/app.mote" --out "$here/out/photos" >/dev/null 2>&1
   (cd "$here/out/photos" && MOTE_DATA="$here/out/photos-data" exec bun server/main.js --port 6620 >/dev/null 2>"$here/out/photos.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6620
   node "$here/real.mjs" http://localhost:6620/ "$here/photos.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2622,7 +2738,7 @@ real_photos_fit() {
   "$mote" build "$here/photos_fit/app.mote" --out "$here/out/photos_fit" >/dev/null 2>&1
   (cd "$here/out/photos_fit" && MOTE_DATA="$here/out/photos_fit-data" exec bun server/main.js --port 6621 >/dev/null 2>"$here/out/photos_fit.log") &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6621
   node "$here/real.mjs" http://localhost:6621/ "$here/photos_fit.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2633,7 +2749,7 @@ real_room() {
   "$mote" build "$here/room/app.mote" --out "$here/out/room" >/dev/null
   "$mote" serve "$here/out/room" --port 6622 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 6622
   node "$here/real.mjs" http://localhost:6622/ "$here/room.real.mjs"
   kill $pid 2>/dev/null
 }
@@ -2657,7 +2773,7 @@ real_externjs() {
   "$mote" build "$here/externjs/app.mote" --out "$out/externjs" >/dev/null
   (cd "$out/externjs" && MOTE_DATA="$out/externjs-data" exec bun server/main.js --port 6740 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6740
   node "$here/real.mjs" http://localhost:6740/ "$here/externjs.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -2672,7 +2788,7 @@ real_paths() {
   "$mote" build "$here/paths/app.mote" --out "$out/paths" >/dev/null
   (cd "$out/paths" && MOTE_DATA="$out/paths-data" exec bun server/main.js --port 6745 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 6745
   echo "-- the back end: every route's path is the page, a route's own tags, no move to #"
   for p in /notes/3 /notes "/no/such/place"; do
     page=$(curl -s "http://localhost:6745$p")
@@ -2685,7 +2801,7 @@ real_paths() {
   cmp -s "$out/paths/index.html" "$out/paths/404.html" && echo "404.html is the page"
   "$mote" serve "$out/paths" --port 6742 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 6742
   echo "mote serve /notes/3: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:6742/notes/3) $(curl -s http://localhost:6742/notes/3 | grep -c 'data-routes=paths')"
   node "$here/real.mjs" "http://localhost:6742/notes/3?q=fir" "$here/paths.real.mjs" 2>&1 | grep -E "^(opened|a link|go|back|reloaded)"
   kill $pid 2>/dev/null
@@ -2764,7 +2880,7 @@ real_svc_stripe() {
     STRIPE_CONNECT_WEBHOOK_SECRET=whsec_standin_connect STRIPE_FILES_API=http://localhost:6800 \
     MOTE_DATA="$out/svc_stripe-data" bun server/main.js --port 6801 >"$out/svc_stripe.log" 2>&1) &
   shop=$!
-  sleep 0.8
+  listening "$standin" 6800; ready "$shop" 6801
   node "$here/svc_stripe.mjs" 6801 6800 whsec_standin_abcdef whsec_standin_connect 2>&1
   kill $standin $shop 2>/dev/null
   wait $standin $shop 2>/dev/null
@@ -2792,7 +2908,7 @@ real_svc_mail() {
   (cd "$out/svc_mail" && exec env MAIL_FROM=hello@shop.test MAIL_PROVIDER=cloudflare MAIL_ACCOUNT=acc_standin MAIL_API=http://localhost:6804/client/v4 MAIL_KEY=cf_standin_0123456789 MAIL_WEBHOOK_SECRET=whsec_c3RhbmRpbi1zZWNyZXQtMDEyMzQ1Njc4OQ== \
     MOTE_DATA="$out/svc_mail-data-c" bun server/main.js --port 6805 >"$out/svc_mail-c.log" 2>&1) &
   cs=$!
-  sleep 0.8
+  ready "$rs" 6803; ready "$cs" 6805
   node "$here/svc_mail.mjs" 6803 6802 6805 6804 whsec_c3RhbmRpbi1zZWNyZXQtMDEyMzQ1Njc4OQ== 2>&1
   kill $r $c $rs $cs 2>/dev/null
   wait $r $c $rs $cs 2>/dev/null
@@ -2820,7 +2936,7 @@ real_svc_paypal() {
   (cd "$out/svc_paypal" && exec env PAYPAL_API=http://localhost:6912 PAYPAL_CLIENT_ID=paypal-client-standin PAYPAL_SECRET=paypal-secret-standin PAYPAL_WEBHOOK_ID=WH-STANDIN-HOOK PAYPAL_VERIFY=cert \
     MOTE_DATA="$out/svc_paypal-data-c" bun server/main.js --port 6914 >"$out/svc_paypal-c.log" 2>&1) &
   certs=$!
-  sleep 0.8
+  ready "$shop" 6913; ready "$certs" 6914
   node "$here/svc_paypal.mjs" 6913 6914 6912 2>&1
   kill $standin $shop $certs 2>/dev/null
   wait $standin $shop $certs 2>/dev/null
@@ -2842,7 +2958,7 @@ real_svc_paddle() {
   (cd "$out/svc_paddle" && exec env PADDLE_API=http://localhost:6915 PADDLE_KEY=pdl_sdbx_apikey_standin_0123456789 PADDLE_WEBHOOK_SECRET=pdl_ntfset_standin_secret \
     MOTE_DATA="$out/svc_paddle-data" bun server/main.js --port 6916 >"$out/svc_paddle.log" 2>&1) &
   shop=$!
-  sleep 0.8
+  listening "$standin" 6915; ready "$shop" 6916
   node "$here/svc_paddle.mjs" 6916 6915 2>&1
   kill $standin $shop 2>/dev/null
   wait $standin $shop 2>/dev/null
@@ -2865,7 +2981,7 @@ real_svc_polar() {
   (cd "$out/svc_polar" && exec env POLAR_API=http://localhost:6917 POLAR_TOKEN=polar_oat_standin_0123456789 POLAR_WEBHOOK_SECRET=polar_whs_standin_secret \
     MOTE_DATA="$out/svc_polar-data" bun server/main.js --port 6918 >"$out/svc_polar.log" 2>&1) &
   shop=$!
-  sleep 0.8
+  listening "$standin" 6917; ready "$shop" 6918
   node "$here/svc_polar.mjs" 6918 6917 2>&1
   kill $standin $shop 2>/dev/null
   wait $standin $shop 2>/dev/null
@@ -2887,7 +3003,7 @@ real_svc_replicate() {
   (cd "$out/svc_replicate" && exec env REPLICATE_API=http://localhost:6806 REPLICATE_KEY=r8_standin_0123456789 REPLICATE_WEBHOOK=http://localhost:6807/replicate/webhook \
     REPLICATE_SECRET=whsec_cmVwbGljYXRlLXN0YW5kaW4tc2VjcmV0 MOTE_DATA="$out/svc_replicate-data" bun server/main.js --port 6807 >"$out/svc_replicate.log" 2>&1) &
   studio=$!
-  sleep 0.8
+  listening "$standin" 6806; ready "$studio" 6807
   node "$here/svc_replicate.mjs" 6807 6806 2>&1
   kill $standin $studio 2>/dev/null
   wait $standin $studio 2>/dev/null
@@ -2935,7 +3051,7 @@ real_svc_aws() {
     MAIL_PROVIDER=ses MAIL_FROM=hello@shop.test AWS_SNS_TOPICS=arn:aws:sns:us-east-1:123456789012:mail-events AI_PROVIDER=bedrock AI_MODEL=us.anthropic.claude-standin-v1:0 \
     MOTE_DATA="$out/svc_aws-data" bun server/main.js --port 6931 >"$out/svc_aws.log" 2>&1) &
   app=$!
-  sleep 0.8
+  listening "$standin" 6930; ready "$app" 6931
   node "$here/svc_aws.mjs" 6931 6930 2>&1
   kill $standin $app 2>/dev/null; wait $standin $app 2>/dev/null
   echo "-- the program's log"
@@ -2965,14 +3081,14 @@ real_svc_gcloud() {
   rm -rf "$out/svc_gcloud-keys"; mkdir -p "$out/svc_gcloud-keys"
   node "$here/svc_gcloud_standin.mjs" 6940 "$out/svc_gcloud-keys" >/dev/null 2>&1 &
   standin=$!
-  sleep 0.8
+  listening "$standin" 6940
   (cd "$out/svc_gcloud" && exec env GOOGLE_SERVICE_ACCOUNT="$(cat "$out/svc_gcloud-keys/sa.json")" GOOGLE_API_URL=http://localhost:6940 GCS_BUCKET=shop GCS_CHUNK_SIZE=262144 GOOGLE_PROJECT=proj \
     MAIL_PROVIDER=gmail MAIL_FROM=ada@shop.test GMAIL_SENDER=ada@shop.test AI_PROVIDER=vertex AI_MODEL=gemini-2.5-flash \
     GOOGLE_CERTS_URL=http://localhost:6940/oauth2/v3/certs PUBSUB_PUSH_EMAIL=push@proj.iam.gserviceaccount.com \
     APNS_API=http://localhost:6942 MOTE_HTTP2_PLAIN=1 APNS_KEY="$(cat "$out/svc_gcloud-keys/apns.p8")" APNS_KEY_ID=APNSKEY001 APNS_TEAM_ID=TEAM000001 APNS_TOPIC=test.shop.app \
     MOTE_DATA="$out/svc_gcloud-data" bun server/main.js --port 6941 >"$out/svc_gcloud.log" 2>&1) &
   app=$!
-  sleep 0.8
+  ready "$app" 6941
   node "$here/svc_gcloud.mjs" 6941 6940 2>&1
   kill $standin $app 2>/dev/null; wait $standin $app 2>/dev/null
   echo "-- the program's log"
@@ -3000,7 +3116,7 @@ real_svc_ai() {
   (cd "$out/svc_ai" && exec env AI_PROVIDER=openai AI_MODEL=standin-model AI_API=http://localhost:6812/v1 AI_KEY=sk-standin-0123456789 \
     MOTE_DATA="$out/svc_ai-data-o" bun server/main.js --port 6813 >"$out/svc_ai-o.log" 2>&1) &
   os=$!
-  sleep 0.8
+  ready "$as" 6811; ready "$os" 6813
   node "$here/svc_ai.mjs" 6811 6810 6813 6812 2>&1
   echo "-- AiChat in a browser"
   node "$here/real.mjs" http://localhost:6811/ "$here/svc_ai.real.mjs" 2>&1
@@ -3032,7 +3148,7 @@ real_svc_ai2() {
   (cd "$out/svc_ai2" && exec env AI_PROVIDER=gemini AI_API=http://localhost:6952 AI_KEY=g-standin-0123456789 \
     MOTE_DATA="$out/svc_ai2-data-g" bun server/main.js --port 6953 >"$out/svc_ai2-g.log" 2>&1) &
   gs=$!
-  sleep 0.8
+  ready "$rs" 6951; ready "$gs" 6953
   node "$here/svc_ai2.mjs" 6951 6950 6953 6952 2>&1
   kill $r $g $rs $gs 2>/dev/null
   wait $r $g $rs $gs 2>/dev/null
@@ -3058,7 +3174,7 @@ real_svc_more() {
     CAPTCHA_SECRET=turnstile-secret-standin CAPTCHA_API=http://localhost:6814/turnstile/v0/siteverify CAPTCHA_HOSTNAME=shop.test \
     MOTE_DATA="$out/svc_more-data" bun server/main.js --port 6815 >"$out/svc_more.log" 2>&1) &
   shop=$!
-  sleep 0.8
+  listening "$standin" 6814; ready "$shop" 6815
   node "$here/svc_more.mjs" 6815 6814 2>&1
   kill $standin $shop 2>/dev/null
   wait $standin $shop 2>/dev/null
@@ -3082,7 +3198,7 @@ real_svc_postgres() {
   (cd "$out/svc_postgres" && exec env PG_URL="postgres://mote_scram:pencil@127.0.0.1:6871/shop?sslmode=require" PG_CA="$(cat "$here/fixtures/tls/cert.pem")" \
     MOTE_DATA="$out/svc_postgres-data" bun server/main.js --port 6873 >"$out/svc_postgres.log" 2>&1) &
   app=$!
-  sleep 0.8
+  listening "$a" 6871; listening "$b" 6872; ready "$app" 6873
   node "$here/svc_postgres.mjs" 6873 6871 6872 "$out/svc_postgres-standin.log" 2>&1
   kill $a $b $app 2>/dev/null
   wait $a $b $app 2>/dev/null
@@ -3111,7 +3227,7 @@ real_pg_live() {
   fi
   (cd "$out/svc_postgres" && exec env PG_URL="$url" MOTE_DATA="$out/pg_live-data" bun server/main.js --port 6875 >"$out/pg_live.log" 2>&1) &
   app=$!
-  sleep 0.8
+  ready "$app" 6875
   curl -s -X POST http://localhost:6875/t/portable | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const l of JSON.parse(t))console.log(l)})'
   kill $app $s 2>/dev/null
   wait $app $s 2>/dev/null
@@ -3137,7 +3253,7 @@ real_pg_real() {
     (cd "$out/svc_postgres" && exec env PG_URL="postgres://mote:pencil@$host:8100/postgres?sslmode=$how" PG_CA="$(cat "$here/fixtures/tls/cert.pem")" \
       MOTE_DATA="$out/pg_real-data" bun server/main.js --port 8102 >"$out/pg_real.log" 2>&1) &
     app=$!
-    sleep 0.8
+    ready "$app" 8102
     curl -s -X POST http://localhost:8102/t/portable | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const l of JSON.parse(t))console.log(l)})'
     if [ "$how" = require ]; then
       echo "-- what only a real server shows"
@@ -3177,13 +3293,13 @@ log_line_prefix = '%a|'" pg_up "$out/pg-models" 8105 || return
   for one in a:8106 b:8107; do
     (cd "$out/pg_models" && MOTE_AUTH_LIMIT=4 TALLY_NAME=${one%%:*} MOTE_SQL="$url&application_name=mote-${one%%:*}&wait=500" MOTE_DATA="$out/pg_models-${one%%:*}" exec bun server/main.js --port ${one#*:} >"$out/pg_models-${one%%:*}.log" 2>&1) &
   done
-  sleep 1.5
+  ready "" 8106; ready "" 8107
   echo "-- two back ends started at once on an empty database"
   "$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select 'schema ' || version || ' of ' || app || ', made once' from mote_schema"
   echo "the migrate block, run by: $("$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select count(*) from mote_migrated") back end; its rows: $("$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select count(*) from \"Tick\" where label = 'seeded'")"
   echo "tables: $("$PG_BIN/psql" -h 127.0.0.1 -p 8105 -U mote -d tally -tAc "select string_agg(tablename, ' ' order by tablename) from pg_tables where schemaname = 'public'")"
   (cd "$out/pg_models" && MOTE_AUTH_LIMIT=4 TALLY_NAME=c MOTE_SQL="$url&application_name=mote-c&pooler=transaction&poll=100" MOTE_DATA="$out/pg_models-c" exec bun server/main.js --port 8108 >"$out/pg_models-c.log" 2>&1) &
-  sleep 1
+  ready "" 8108
   PG_CTL="$PG_BIN/pg_ctl" PG_DIR="$out/pg-models" PG_PSQL="$PG_BIN/psql -h 127.0.0.1 -p 8105 -U mote -d tally" node "$here/real.mjs" http://localhost:8106/ "$here/pg_models.real.mjs"
   kill $(jobs -p) 2>/dev/null
   wait 2>/dev/null
@@ -3203,6 +3319,38 @@ log_line_prefix = '%a|'" pg_up "$out/pg-models" 8105 || return
   pg_down "$out/pg-models"
 }
 
+# Calls across back ends (tests/pg_rooms): three back ends of one program at one Postgres
+# database of the run's own (8320), A on 8321, B on 8322, C on 8323; three browsers on different
+# back ends in one call that each proves (real WebRTC, as real_rtc); `emit` and `notify` reaching
+# pages and devices from another back end; an offer too long for NOTIFY; rings to a line on
+# another back end, to a device, to nobody; then B killed mid-call (tests/pg_rooms.real.mjs:
+# 8324 a push service, 8325 the one address, a TCP proxy that is pointed at A once B is gone).
+real_pg_rooms() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  for p in 8320 8321 8322 8323 8324 8325; do taken $p && return; done
+  rm -rf "$out/pg_rooms" "$out/pg_rooms-"* "$out/pg-rooms"
+  "$mote" build "$here/pg_rooms/app.mote" --out "$out/pg_rooms" >/dev/null || { echo "the build failed"; return; }
+  trap 'pg_down "$out/pg-rooms"' EXIT
+  pg_up "$out/pg-rooms" 8320 || return
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8320 -U mote -d postgres -c "create database rooms"
+  url="postgres://mote@127.0.0.1:8320/rooms?sslmode=disable"
+  for one in a:8321 b:8322 c:8323; do
+    (cd "$out/pg_rooms" && ROOMS_NAME=${one%%:*} MOTE_SQL="$url&application_name=mote-${one%%:*}" MOTE_DATA="$out/pg_rooms-${one%%:*}" \
+      MOTE_CALL_BEAT=1 MOTE_CALL_MAX=4 MOTE_RING_TIME=6 MOTE_PUSH_ALLOW=::1 exec bun server/main.js --port ${one#*:} >"$out/pg_rooms-${one%%:*}.log" 2>&1) &
+    eval "pid_${one%%:*}=\$!"
+  done
+  ready "$pid_a" 8321; ready "$pid_b" 8322; ready "$pid_c" 8323
+  GPU=1 ROOMS_B_PID=$pid_b PG_PSQL_BIN="$PG_BIN/psql" PG_PSQL_ARGS="-h 127.0.0.1 -p 8320 -U mote -d rooms" \
+    CHROME_FLAGS="--use-fake-device-for-media-stream --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required --disable-features=WebRtcHideLocalIpsWithMdns" \
+    node "$here/real.mjs" http://localhost:8321/ "$here/pg_rooms.real.mjs"
+  kill $pid_a $pid_c 2>/dev/null
+  wait $pid_a $pid_b $pid_c 2>/dev/null
+  echo "what the back ends logged: $(cat "$out"/pg_rooms-[abc].log | grep -E '"level":"(warn|error)"' | grep -c .) warnings or faults; faults: $(cat "$out"/pg_rooms-[abc].log | grep -c '"msg":"fault"')"
+  pg_down "$out/pg-rooms"
+  rm -rf "$out/pg_rooms" "$out/pg_rooms-"[abc] "$out/pg-rooms"
+}
+
 # Entries of this file, run again with their models in Postgres: a database of their own in a
 # Postgres the run starts (8109), as MOTE_SQL (and MOTE_TEST_SQL, which the entries that start two
 # back ends of one program at a shared database give them instead of a folder). Each prints what it
@@ -3217,20 +3365,15 @@ real_pg_suite() {
   trap 'pg_down "$out/pg-suite"' EXIT
   rm -rf "$out/pg-suite"
   pg_up "$out/pg-suite" 8109 || return
-  for e in real_models_server real_lock real_backend3 real_check_access real_store real_form real_offline_writes real_refused_writes real_live_rules real_rule_reads_rows real_passkey_prf real_totp real_limits; do
+  for e in real_models_server real_lock real_backend3 real_check_access real_store real_form real_offline_writes real_refused_writes real_live_rules real_rule_reads_rows real_passkey_prf real_totp real_limits real_rtc real_notify; do
     db=$(echo "$e" | tr -d _)
     "$PG_BIN/psql" -q -h 127.0.0.1 -p 8109 -U mote -d postgres -c "create database $db"
-    lock="${TMPDIR:-/tmp}/mote-test-lock-$e"
-    tries=0
-    until mkdir "$lock" 2>/dev/null; do
-      tries=$((tries + 1))
-      if [ $tries -gt 2400 ] || [ -n "$(find "$lock" -maxdepth 0 -mmin +40 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; fi
-      sleep 1
-    done
+    # (Its own run of the entry: no other of this checkout's may be under way. The ports are held already, as this entry's.)
+    until take_lock "$here/out/.locks/$e"; do sleep 1; done
     url="postgres://mote@127.0.0.1:8109/$db?sslmode=disable"
     got=$(MOTE_SQL="$url" MOTE_TEST_SQL="$url" $e 2>&1)
     got=$(printf '%s\n' "$got" | sed -E 's/("tomorrow" is read as )[0-9]{4}-[0-9]{2}-[0-9]{2}/\1<the day after today>/; s/\(id [0-9a-f]{24}\)/(id <of the call>)/g')
-    rmdir "$lock" 2>/dev/null
+    rm -rf "$here/out/.locks/$e"
     if [ "$got" = "$(cat "$here/expect/$e.txt")" ]; then
       echo "as with SQLite: $e"
     else
@@ -3255,7 +3398,7 @@ real_svc_redis() {
   b=$!
   (cd "$out/svc_redis" && exec env REDIS_URL="http://:upstash-token@127.0.0.1:6878" MOTE_DATA="$out/svc_redis-data3" bun server/main.js --port 6881 >"$out/svc_redis-3.log" 2>&1) &
   c=$!
-  sleep 0.8
+  listening "$s" 6876; ready "$a" 6879; ready "$b" 6880; ready "$c" 6881
   node "$here/svc_redis.mjs" 6879 6880 6881 "$out/svc_redis-standin.log" 2>&1
   kill $s $a $b $c 2>/dev/null
   wait $s $a $b $c 2>/dev/null
@@ -3283,7 +3426,7 @@ real_redis_live() {
   fi
   (cd "$out/svc_redis" && exec env REDIS_URL="$url" MOTE_DATA="$out/redis_live-data" bun server/main.js --port 6883 >"$out/redis_live.log" 2>&1) &
   app=$!
-  sleep 0.8
+  ready "$app" 6883
   prefix="mote_test_$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
   for path in common sub wait; do
     curl -s -X POST http://localhost:6883/t/$path -d "{\"prefix\":\"$prefix\"}" | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const l of JSON.parse(t))console.log(l)})'
@@ -3311,8 +3454,10 @@ real_sockets() {
   (cd "$out/sockets" && exec env PLAIN_PORT=6886 TLS_PORT=6887 WS_PORT=6888 NOBODY_PORT="$nobody" PIN="$pin" CA="$(cat "$here/fixtures/tls/cert.pem")" CLIENT_KEY="$(cat "$here/fixtures/tls/key.pem")" \
     MOTE_DATA="$out/sockets-data" bun server/main.js --port 6889 >"$out/sockets.log" 2>&1) &
   app=$!
-  sleep 0.8
-  curl -s -X POST http://localhost:6889/t/run | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const l of JSON.parse(t))console.log(l)})'
+  ready "$app" 6889
+  # (Bun 1.2's WebSocket client never says the protocol the server chose: its `protocol` is "".)
+  curl -s -X POST http://localhost:6889/t/run | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const l of JSON.parse(t))console.log(l)})' \
+    | bun12_as_14 's/^\(opened: hi k1 graphql-ws, state open, protocol \)$/\1graphql-ws/'
   echo "-- a connection held when the back end stops"
   curl -s -X POST http://localhost:6889/t/hold >/dev/null
   sleep 0.3
@@ -3381,7 +3526,7 @@ real_svc_smtp() {
   b=$!
   (cd "$out/svc_smtp" && exec env MAIL_PROVIDER=smtp MAIL_SMTP="smtp://shop@secure.test:6888?addr=127.0.0.1" MAIL_SMTP_CA="$ca" MAIL_KEY=smtp-pass MOTE_DATA="$out/svc_smtp-data3" bun server/main.js --port 6884 >"$out/svc_smtp-3.log" 2>&1) &
   c=$!
-  sleep 0.8
+  ready "$a" 6889; ready "$b" 6885; ready "$c" 6884
   node "$here/svc_smtp.mjs" 6889 6885 6884 "$out/svc_smtp-standin.log" 2>&1
   kill $s $a $b $c 2>/dev/null
   wait $s $a $b $c 2>/dev/null
@@ -3402,7 +3547,7 @@ real_svc_chat() {
     DISCORD_PUBLIC_KEY=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a \
     MOTE_DATA="$out/svc_chat-data" bun server/main.js --port 6957 >"$out/svc_chat.log" 2>&1) &
   desk=$!
-  sleep 0.8
+  listening "$standin" 6956; ready "$desk" 6957
   node "$here/svc_chat.mjs" 6957 6956 slack-signing-standin-0123 2>&1
   kill $standin $desk 2>/dev/null
   wait $standin $desk 2>/dev/null
@@ -3426,7 +3571,7 @@ real_routes_stream() {
   (cd "$out/routes_stream" && exec env PORT_SELF=6958 SHARED="$out/routes_stream-shared" MOTE_DATA="$out/routes_stream-data" \
     bun server/main.js --port 6958 >"$out/routes_stream.log" 2>&1) &
   app=$!
-  sleep 0.8
+  ready "$app" 6958
   node "$here/routes_stream.mjs" 6958 2>&1
   kill $app 2>/dev/null
   wait $app 2>/dev/null
@@ -3454,7 +3599,7 @@ real_fragment() {
   sender=$!
   (cd "$out/fragment-receiver" && exec env USAGE_AUTOMATION=count MOTE_LOG=debug MOTE_DATA="$out/fragment-data" bun server/main.js --port 7145 >"$out/fragment.log" 2>&1) &
   app=$!
-  sleep 0.8
+  listening "$sender" 7144; ready "$app" 7145
   node "$here/real.mjs" "http://localhost:7144/" "$here/fragment.real.mjs" 2>&1
   kill $sender $app 2>/dev/null
   wait $sender $app 2>/dev/null
@@ -3477,8 +3622,9 @@ real_routes_head() {
   (cd "$out/routes_head" && exec env PORT_SELF=7143 HEADS_ORIGINS="https://a.example, https://b.example/" MOTE_DATA="$out/routes_head-data" \
     bun server/main.js --port 7143 >"$out/routes_head.log" 2>&1) &
   app=$!
-  sleep 0.8
-  node "$here/routes_head.mjs" 7143 2>&1
+  ready "$app" 7143
+  # (Bun 1.2 says `content-length: 0` in a 204, which RFC 9110 (8.6) forbids, and cannot be told not to.)
+  node "$here/routes_head.mjs" 7143 2>&1 | bun12_as_14 's/^\(  \/h\/none: GET 204 (0 bytes), HEAD 204; content-type: null; content-length: \)0;/\1null;/'
   kill $app 2>/dev/null
   wait $app 2>/dev/null
   echo "-- the program's log"
@@ -3488,7 +3634,7 @@ real_routes_head() {
   taken 7149 && return
   "$mote" serve "$out/routes_head" --port 7149 >/dev/null 2>&1 &
   app=$!
-  sleep 0.4
+  listening "$app" 7149
   for p in / /sw.js /none.txt; do
     echo "  $p: $(curl -s -o /dev/null -I -w '%{http_code}' "http://localhost:7149$p"); a length said: $(curl -s -I "http://localhost:7149$p" | grep -ci '^content-length: [1-9]'); body $(curl -s -m 2 -X HEAD "http://localhost:7149$p" | wc -c | tr -d ' ') bytes; the GET's $([ "$(curl -s "http://localhost:7149$p" | wc -c | tr -d ' ')" -gt 0 ] && echo "has one" || echo "is empty")"
   done
@@ -3514,13 +3660,13 @@ real_store() {
   (cd "$out/store" && exec env APP_ORIGINS="https://app.example, https://vault.example, http://localhost:7150" POW_BITS=10 MOTE_DATA="$out/store-data" \
     bun server/main.js --port 7141 >"$out/store.log" 2>&1) &
   app=$!
-  sleep 0.8
+  ready "$app" 7141
   node "$here/store.mjs" 7141 10 2>&1
   # (A browser's page of an origin the store names, and one of another: the same static page, reached two ways.)
   echo "-- asked by a browser's page of another origin"
   "$mote" serve "$out/store" --port 7150 >/dev/null 2>&1 &
   page=$!
-  sleep 0.4
+  listening "$page" 7150
   for origin in http://localhost:7150 http://127.0.0.1:7150; do
     node "$here/real.mjs" "$origin/" "$here/store.real.mjs" 2>&1 | grep '^  '
   done
@@ -3534,7 +3680,7 @@ real_store() {
       bun server/main.js --port $port >"$out/store-$port.log" 2>&1) &
     eval "app$port=$!"
   done
-  sleep 1
+  ready "" 7141; ready "" 7142
   node "$here/store.mjs" 7141 10 7142 2>&1
   kill $app7141 $app7142 2>/dev/null
   wait $app7141 $app7142 2>/dev/null
@@ -3542,6 +3688,61 @@ real_store() {
   rm -rf "$out/store-data-7141" "$out/store-data-7142"
   echo "-- mote test (the store's own tests)"
   "$mote" test "$here/store/app.mote" 2>&1
+  echo "  (exit $?)"
+}
+
+# A back end's edges (tests/back_edges), on 8380-8387: a program with no page answers 404 at an
+# address that no route and no file is (one with a page, routes after `#` or paths, answers the
+# page); a create that loses fails with the kind `taken` and says which fields (add, set, put, a
+# unique pair, an `atomic` block, what the database itself refused, `auth.create`, `err?` passing
+# it on), and two PUTs of one handle at once are one 201 and one 409, also from two back ends at
+# one database; `body=` on a route (refused before it runs, and as it arrives) and on a fn, above
+# and below MOTE_MAX_BODY. Then the same with the models in Postgres (8384), and the page's
+# write that loses, in a browser (tests/back_edges.real.mjs).
+real_back_edges() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  for p in 8380 8381 8382 8383 8384 8385 8386 8387; do taken $p && return; done
+  rm -rf "$out/back_edges"* "$out/pg-back-edges"
+  "$mote" build "$here/back_edges/app.mote" --out "$out/back_edges" >/dev/null || echo "the build failed"
+  "$mote" build "$here/back_edges_hash/app.mote" --out "$out/back_edges-hash" >/dev/null || echo "the build failed"
+  "$mote" build "$here/back_edges_paths/app.mote" --out "$out/back_edges-paths" >/dev/null || echo "the build failed"
+  for port in 8380 8381; do
+    (cd "$out/back_edges" && exec env MOTE_MAX_BODY=40 MOTE_SQL="file:$out/back_edges-shared" MOTE_DATA="$out/back_edges-data-$port" \
+      bun server/main.js --port $port >"$out/back_edges-$port.log" 2>&1) &
+  done
+  (cd "$out/back_edges-hash" && exec env MOTE_DATA="$out/back_edges-hash-data" bun server/main.js --port 8382 >"$out/back_edges-hash.log" 2>&1) &
+  (cd "$out/back_edges-paths" && exec env MOTE_DATA="$out/back_edges-paths-data" bun server/main.js --port 8383 >"$out/back_edges-paths.log" 2>&1) &
+  for p in 8380 8381 8382 8383; do ready "" $p; done
+  node "$here/back_edges.mjs" 8380 8381 2>&1
+  echo "-- a program with a page: an address with no file is the page's"
+  for p in / /nope /a/b /x.png /api/v /api/nope; do
+    echo "  routes after #: GET $p: $(curl -s -o /dev/null -w '%{http_code} %{content_type}' "http://localhost:8382$p"); routes as paths: $(curl -s -o /dev/null -w '%{http_code} %{content_type}' "http://localhost:8383$p")"
+  done
+  echo "-- the page's own write that loses (on a line 400 ms there and back: 8387)"
+  node "$here/slowproxy.mjs" 8387 8383 &
+  listening "$!" 8387
+  A2_PROXY=http://127.0.0.1:8387 node "$here/real.mjs" http://127.0.0.1:8387/ "$here/back_edges.real.mjs" 2>&1
+  kill $(jobs -p) 2>/dev/null
+  wait 2>/dev/null
+  echo "faults: $(cat "$out"/back_edges-*.log | grep -c '"msg":"fault"')"
+  echo "-- the same, the models in Postgres"
+  trap 'pg_down "$out/pg-back-edges"' EXIT
+  pg_up "$out/pg-back-edges" 8384 || return
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8384 -U mote -d postgres -c "create database edges"
+  url="postgres://mote@127.0.0.1:8384/edges?sslmode=disable"
+  for port in 8385 8386; do
+    (cd "$out/back_edges" && exec env MOTE_MAX_BODY=40 MOTE_SQL="$url" MOTE_DATA="$out/back_edges-pg-$port" \
+      bun server/main.js --port $port >"$out/back_edges-pg-$port.log" 2>&1) &
+  done
+  ready "" 8385; ready "" 8386
+  node "$here/back_edges.mjs" 8385 8386 2>&1
+  kill $(jobs -p) 2>/dev/null
+  wait 2>/dev/null
+  echo "faults: $(cat "$out"/back_edges-pg-*.log | grep -c '"msg":"fault"')"
+  pg_down "$out/pg-back-edges"
+  echo "-- mote test (its own tests: fails kind \"taken\")"
+  "$mote" test "$here/back_edges/app.mote" 2>&1
   echo "  (exit $?)"
 }
 
@@ -3553,7 +3754,7 @@ real_svc_mcp() {
   out="$here/out"
   (cd "$out/svc_mcp" && exec env PORT_SELF=6960 MOTE_DATA="$out/svc_mcp-data" bun server/main.js --port 6960 >"$out/svc_mcp.log" 2>&1) &
   app=$!
-  sleep 0.8
+  ready "$app" 6960
   node "$here/svc_mcp.mjs" 6960 2>&1
   kill $app 2>/dev/null
   wait $app 2>/dev/null
@@ -3578,7 +3779,7 @@ real_svc_work() {
     LINEAR_API=http://localhost:6966/graphql LINEAR_KEY=lin_api_standin_0123456789 LINEAR_WEBHOOK_SECRET=lin_wh_standin_0123456789 \
     MOTE_DATA="$out/svc_work-data" bun server/main.js --port 6967 >"$out/svc_work.log" 2>&1) &
   desk=$!
-  sleep 0.8
+  listening "$standin" 6966; ready "$desk" 6967
   node "$here/svc_work.mjs" 6967 6966 lin_wh_standin_0123456789 2>&1
   kill $standin $desk 2>/dev/null
   wait $standin $desk 2>/dev/null
@@ -3602,7 +3803,7 @@ real_svc_code() {
     GITHUB_WEBHOOK_SECRET=gh-hook-standin-secret GITHUB_WAIT=5 TELEGRAM_API=http://localhost:6962 TELEGRAM_TOKEN=123456:standin-token-abc \
     TELEGRAM_WEBHOOK_SECRET=the_webhook_secret-1 TELEGRAM_POLL=on MOTE_DATA="$out/svc_code-data" bun server/main.js --port 6963 >"$out/svc_code.log" 2>&1) &
   app=$!
-  sleep 0.8
+  listening "$standin" 6962; ready "$app" 6963
   node "$here/svc_code.mjs" 6963 6962 gh-hook-standin-secret the_webhook_secret-1 2>&1
   kill $standin $app 2>/dev/null
   wait $standin $app 2>/dev/null
@@ -3626,7 +3827,7 @@ real_webhook() {
   taken 6970 && return
   (cd "$out/webhook" && STRIPE_WEBHOOK_SECRET=whsec_run_abcdef TWILIO_TOKEN=twilio-run-token MOTE_DATA="$out/webhook-data" exec bun server/main.js --port 6970 >"$out/webhook.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6970
   node "$here/webhook.mjs" 6970 whsec_run_abcdef twilio-run-token 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -3647,7 +3848,7 @@ real_shapecheck() {
   taken 6971 && return
   (cd "$out/shapecheck" && MOTE_DATA="$out/shapecheck-data" exec bun server/main.js --port 6971 >"$out/shapecheck.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6971
   node -e '
     const base = "http://localhost:6971";
     const post = async (b) => { const r = await fetch(base + "/t/batch", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(b)}); return `${r.status} ${await r.text()}`; };
@@ -3680,7 +3881,7 @@ real_dns() {
   standin=$!
   (cd "$out/dns" && DNS_SERVER=127.0.0.1:6972 MOTE_DATA="$out/dns-data" exec bun server/main.js --port 6973 >"$out/dns.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6973
   node -e '
     const base = "http://localhost:6973";
     const get = async (p) => { const r = await fetch(base + p); return `${r.status} ${await r.text()}`; };
@@ -3708,7 +3909,7 @@ real_form() {
   taken 6974 && return
   (cd "$out/form" && MOTE_MAX_BODY=300000 MOTE_DATA="$out/form-data" exec bun server/main.js --port 6974 >"$out/form.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6974
   node -e '
     const crypto = require("node:crypto");
     const base = "http://localhost:6974/t/form";
@@ -3758,7 +3959,7 @@ real_netfiles() {
   mkdir -p "$out/netfiles-data"
   (cd "$out/netfiles" && STANDIN=http://127.0.0.1:6975 MOTE_DATA="$out/netfiles-data" exec bun server/main.js --port 6976 >"$out/netfiles.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6976
   post() { curl -s -X POST "http://localhost:6976$1"; echo; }
   echo "big: $(post /t/fetch/big)"
   # (Written as it arrives: halfway through a slow answer, part of it is on the disk already.)
@@ -3785,7 +3986,8 @@ real_netfiles() {
   echo "one broken off, not resumed, leaves nothing: $(post /t/fetch/cut)"
   echo "sent whole: $(post /t/send/broken)"
   echo "sent in part: $(post '/t/send/broken?from=1048576&length=65536')"
-  echo "the stand-in saw: $(curl -s http://127.0.0.1:6975/_seen | sed -E "s/bytes=$kept-/bytes=<the part kept>-/")"
+  # (Bun 1.2's fetch sends a GET whose connection broke once more by itself, to a host it has asked before.)
+  echo "the stand-in saw: $(curl -s http://127.0.0.1:6975/_seen | sed -E "s/bytes=$kept-/bytes=<the part kept>-/" | bun12_as_14 's/"cut whole","cut whole"\]$/"cut whole"]/')"
   echo "into a folder: $(post /t/folder)"
   node -e '
     const crypto = require("node:crypto"); const b = Buffer.alloc(65536); for (let i = 0; i < b.length; i++) b[i] = ((1048576 + i) * 31 + 7) & 255;
@@ -3813,10 +4015,10 @@ real_lock() {
   standin=$!
   (cd "$out/lock" && STANDIN=http://127.0.0.1:6979 MOTE_SQL="${MOTE_TEST_SQL:-file:$out/lock-shared}" MOTE_DATA="$out/lock-data-a" exec bun server/main.js --port 6977 >"$out/lock-a.log" 2>&1) &
   a=$!
-  sleep 0.8
+  listening "$standin" 6979; ready "$a" 6977
   (cd "$out/lock" && STANDIN=http://127.0.0.1:6979 MOTE_SQL="${MOTE_TEST_SQL:-file:$out/lock-shared}" MOTE_DATA="$out/lock-data-b" exec bun server/main.js --port 6978 >"$out/lock-b.log" 2>&1) &
   b=$!
-  sleep 0.8
+  ready "$b" 6978
   node -e '
     const post = async (port, p) => (await fetch(`http://localhost:${port}${p}`, {method: "POST"})).text();
     const get = async (port, p) => (await fetch(`http://localhost:${port}${p}`)).text();
@@ -3859,7 +4061,7 @@ real_openapi() {
   taken 6981 && return
   (cd "$out/openapi" && HARBOR_API=http://localhost:6980/v1 HARBOR_KEY=hk_run_secret MOTE_DATA="$out/openapi-data" exec bun server/main.js --port 6981 >"$out/openapi.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 6981
   node "$here/openapi.mjs" 6981 6980 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -3884,7 +4086,7 @@ real_batteries() {
   pid=$!
   "$mote" serve "$out/batteries-broken" --port 6165 >/dev/null 2>&1 &
   broken=$!
-  sleep 0.4
+  listening "$pid" 6164; listening "$broken" 6165
   MOTE_SERVER_PID=$pid WHOLE=http://localhost:6164/ BROKEN=http://localhost:6165/ WHOLE_DIR="$out/batteries" BROKEN_DIR="$out/batteries-broken" \
     node "$here/real.mjs" http://localhost:6164/ "$here/batteries.real.mjs" 2>&1
   kill $pid $broken 2>/dev/null
@@ -4018,7 +4220,7 @@ real_sw_push() {
   pid=$!
   "$mote" serve "$out/sw_push-auto" --port 8221 >/dev/null 2>&1 &
   auto=$!
-  sleep 0.4
+  listening "$pid" 8220; listening "$auto" 8221
   echo "== update=ask, policy=strict"
   ASK=1 OUT="$out/sw_push" VIOLATIONS=1 CHROME="$full" node "$here/real.mjs" http://localhost:8220/ "$here/sw_push.real.mjs" 2>&1
   echo "== builds that take over by themselves"
@@ -4040,7 +4242,7 @@ real_update_ask() {
   taken 7161 && return
   "$mote" serve "$out/update_ask" --port 7161 >/dev/null 2>&1 &
   pid=$!
-  sleep 0.4
+  listening "$pid" 7161
   VIOLATIONS=1 MOTE="$mote" SRC="$out/update_ask-src" OUT="$out/update_ask" SERVER_PID=$pid node "$here/real.mjs" http://localhost:7161/ "$here/update_ask.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -4067,7 +4269,7 @@ real_html() {
   pid=$!
   node "$here/html/proxy.mjs" 8151 &
   proxy=$!
-  sleep 0.5
+  listening "$pid" 8150; listening "$proxy" 8151
   VIOLATIONS=1 CORPUS="$here/html/corpus" LETTERS="$here/html/letters" SHOTS="$out/html-shots" LOG="$out/html.log" node "$here/real.mjs" http://localhost:8150/ "$here/html.real.mjs" 2>&1
   kill $pid $proxy 2>/dev/null
   wait $pid $proxy 2>/dev/null
@@ -4078,6 +4280,24 @@ real_crypto_vectors() {
   crypto_vectors || return
   VECTORS="$here/crypto/vectors" "$mote" test "$here/crypto/app.mote" 2>&1
   echo "  (exit $?)"
+}
+
+# `crypto.hkdf` into a key the host keeps (tests/derived): RFC 5869's cases as bytes and as
+# handles, on the page, in a worker and on the back end, then as `test` blocks. Port 8300.
+real_derived() {
+  out="$here/out"
+  rm -rf "$out/derived" "$out/derived-data"
+  "$mote" build "$here/derived/app.mote" --out "$out/derived" >/dev/null || return
+  taken 8300 && return
+  (cd "$out/derived" && MOTE_LOG=off MOTE_DATA="$out/derived-data" exec bun server/main.js --port 8300 >/dev/null 2>&1) &
+  pid=$!
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do curl -s -o /dev/null http://127.0.0.1:8300/healthz && break; sleep 0.1; done
+  node "$here/real.mjs" http://localhost:8300/ "$here/derived.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  "$mote" test "$here/derived/app.mote" 2>&1
+  echo "  (exit $?)"
+  rm -rf "$out/derived" "$out/derived-data"
 }
 
 # `policy=strict` (tests/policy): a page under the policy made from its own build: what it
@@ -4101,7 +4321,7 @@ real_policy() {
   rm "$out/policy-bare/_headers"
   "$mote" serve "$out/policy-bare" --port 7168 >/dev/null 2>&1 &
   bare=$!
-  sleep 0.4
+  listening "$bare" 7168
   echo "_headers itself is not served: $(curl -s -o /dev/null -w '%{http_code}' http://localhost:7165/_headers)"
   OUT="$out/policy" VIOLATIONS=1 node "$here/real.mjs" http://localhost:7165/ "$here/policy.real.mjs" 2>&1
   echo "== with no header: the page's own <meta>"
@@ -4125,7 +4345,7 @@ real_policy_kit() {
     taken 7162 && return
     "$mote" serve "$out/$g" --port 7162 >/dev/null 2>&1 &
     pid=$!
-    sleep 0.5
+    listening "$pid" 7162
     steps="$here/kit_$g.real.mjs"
     [ "$g" = app ] && steps="$here/kit.real.mjs"
     VIOLATIONS=1 GPU=1 CHROME_FLAGS="--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" node "$here/real.mjs" http://localhost:7162/ "$steps" > "$out/$g.out" 2>&1
@@ -4172,7 +4392,7 @@ real_policy_playground() {
   taken 7164 && return
   (cd "$out/dist" && PLAYGROUND_ADMINS="ada@playground.test" USAGE_AUTOMATION=count MOTE_PEER_SECRET=pg-test-secret-0123456789abcdef0123456789abcdef MOTE_URL=https://playground.motelang.com MOTE_DATA="$out/data" exec bun server/main.js --port 7164 >"$out/back.out" 2>"$out/back.log") &
   pid=$!
-  sleep 0.8
+  ready "$pid" 7164
   VIOLATIONS=1 node "$here/real.mjs" http://localhost:7164/ "$here/playground.real.mjs" > "$out/run.out" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -4197,7 +4417,7 @@ real_policy_share() {
   taken 7169 && return
   (cd "$out/policy_share" && MOTE_DATA="$out/policy_share-data" exec bun server/main.js --port 7169 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 7169
   for p in / /pricing; do
     echo "$p: $(curl -s -D - "http://localhost:7169$p" | tr -d '\r' | awk 'BEGIN{h=1} h&&tolower($0)~/^content-security-policy:/{n=gsub(/sha256-/,"");print n" hashes in the header; base-uri " ($0~/base-uri .self./?"self":"none")} /^$/{h=0}') $(curl -s "http://localhost:7169$p" | grep -c '<base href="./"><script>history.replaceState') line(s) of the back end's own at its head"
   done
@@ -4235,7 +4455,7 @@ real_bigfiles() {
   taken 8180 && return
   (cd "$out/bigfiles" && MOTE_DATA="$out/bigfiles-data" exec bun server/main.js --port 8180 >"$out/bigfiles.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 8180
   BIGFILES_DIR="$files" BIGFILES_REPORT="$out/bigfiles-memory.txt" node "$here/real.mjs" http://localhost:8180/ "$here/bigfiles.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
@@ -4248,7 +4468,8 @@ real_bigfiles() {
 # page, in a worker and on the back end to the same structure, and reads an mbox of 5 GB (1 GB
 # when the disk has less than 12 GB free; MAIL_LIB_GB says another) in a worker, every message
 # parsed, its memory watched (the numbers: tests/out/mail_lib-memory.txt). The mbox is made for
-# the run and deleted after it.
+# the run and deleted after it. MOTE_TEST_SIZE=quick makes it 1 GB (what is printed is the same:
+# every message read, the memory flat; what is not shown is that it stays flat for 5).
 real_mail_lib() {
   out="$here/out"
   src="$out/mail_lib-src"
@@ -4264,19 +4485,47 @@ real_mail_lib() {
   taken 8260 && return
   free=$(df -k "$out" | awk 'NR==2 {print $4}')
   gb=5
-  if [ "$free" -lt 12582912 ]; then gb=1; fi
+  if [ "$free" -lt 12582912 ] || [ "${MOTE_TEST_SIZE:-full}" = quick ]; then gb=1; fi
   gb=${MAIL_LIB_GB:-$gb}
   trap 'rm -rf "$files"' EXIT INT TERM
   node "$here/mail_lib_make.mjs" "$files" "$gb" >"$out/mail_lib-make.txt" || echo "the mbox could not be made"
   (cd "$out/mail_lib" && MOTE_DATA="$out/mail_lib-data" exec bun server/main.js --port 8260 >"$out/mail_lib.log" 2>&1) &
   pid=$!
-  sleep 0.8
+  ready "$pid" 8260
   MAIL_LIB_DIR="$files" MAIL_LIB_REPORT="$out/mail_lib-memory.txt" node "$here/real.mjs" http://localhost:8260/ "$here/mail_lib.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
   rm -rf "$files" "$out/mail_lib-data"
   trap - EXIT INT TERM
   echo "faults: $(grep -c '"msg":"fault"' "$out/mail_lib.log")"
+}
+
+# The legacy multi-byte character sets (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5,
+# EUC-KR): every code point each index maps and some hundreds of thousands of malformed records,
+# read by `b.text` on the page, in a worker and by the back end (the charsets battery in all
+# three), held to the standard's index and to each other; then to the browser's own TextDecoder,
+# record by record. The corpora are made from the WHATWG index files, fetched at a pinned commit
+# with their SHA-256s checked (tests/charsets_make.mjs; a failed fetch fails the run). Also: a
+# program whose labels are all written out and none of these builds with no battery at all.
+real_charsets() {
+  out="$here/out"
+  rm -rf "$out/charsets" "$out/charsets-data" "$out/charsets-latin"
+  "$mote" build "$here/charsets/app.mote" --out "$out/charsets" >/dev/null || echo "the build failed"
+  node "$here/charsets_make.mjs" "$out/charsets/corpus" >/dev/null || { echo "the corpora could not be made"; return; }
+  # (A program that reads only sets it names, none of them multi-byte: nothing of the battery.)
+  mkdir -p "$out/charsets-latin-src"
+  printf 'app "Latin"\nstate b = bytes.of([233])\ntext (b.text("latin1") else "?")\ntext (b.text("koi8-r") else "?")\n' > "$out/charsets-latin-src/app.mote"
+  "$mote" build "$out/charsets-latin-src/app.mote" --out "$out/charsets-latin" >/dev/null || echo "the second build failed"
+  echo "a program that names only single-byte sets: battery files $(ls "$out/charsets-latin/assets" 2>/dev/null | grep -c charsets), CSW in its page $(grep -c CSW "$out/charsets-latin/index.html")"
+  taken 8340 && return
+  (cd "$out/charsets" && MOTE_DATA="$out/charsets-data" exec bun server/main.js --port 8340 >"$out/charsets.log" 2>&1) &
+  pid=$!
+  for _ in $(seq 1 50); do curl -fs http://localhost:8340/ >/dev/null 2>&1 && break; sleep 0.1; done
+  CHARSETS_DIR="$out/charsets" node "$here/real.mjs" http://localhost:8340/ "$here/charsets.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  rm -rf "$out/charsets/corpus" "$out/charsets-data" "$out/charsets-latin-src"
+  echo "faults: $(grep -c '"msg":"fault"' "$out/charsets.log")"
 }
 
 # The mail extension's SMTP server (extensions/mail/server.mote) on `server listen`: SMTP on 8261,
@@ -4305,6 +4554,49 @@ real_mail_server() {
   grep '"msg":"fault"' "$out/mail_server.log" | cut -c1-300
   echo "the key's text in the log: $(grep -c 'PRIVATE KEY' "$out/mail_server.log")"
   rm -rf "$out/mail_server-tls" "$out/mail_server-data"
+}
+
+# The SMTP server's spool (extensions/mail/server.mote, `smtpSpool`) and sealed files
+# (`fs.writer(path, {seal})`, `fs.open(path, {seal})`): first the sealed files' own tests
+# (tests/sealed/app.mote, `mote test`); then tests/mail_spool/app.mote run three times, SMTP on
+# 8360 and its routes on 8361, DNS for its DKIM key from a stand-in on 8362 (UDP): sealed with the
+# program's key, sealed with a key of each message's own, and in memory with SIZE just over
+# 20 MB. tests/mail_spool.drive.mjs sends 20 MB by DATA and 3 MB by BDAT in each, scanning the
+# data folder for the body in the clear the while.
+real_mail_spool() {
+  out="$here/out"
+  src="$out/mail_spool-src"
+  rm -rf "$src" "$out/mail_spool" "$out/mail_spool-data"
+  echo "-- sealed files, in mote test"
+  "$mote" test "$here/sealed/app.mote" 2>&1
+  for p in 8360 8361; do taken $p && return; done
+  mkdir -p "$src"
+  cp -R "$here/mail_spool/." "$src/"
+  printf '[packages]\nmail = "%s"\n' "$here/../extensions/mail" > "$src/mote.toml"
+  "$mote" build "$src/app.mote" --out "$out/mail_spool" >/dev/null || echo "the build failed"
+  node "$here/dns_standin.mjs" 8362 "$here/mail_spool/dns.json" >/dev/null 2>&1 &
+  dns=$!
+  key=$(node -e 'console.log(require("crypto").randomBytes(32).toString("hex"))')
+  for run in "sealed $key 26214400" "sealed-own - 26214400" "memory - 21000000"; do
+    set -- $run
+    spool=${1%-own}
+    k=$2
+    [ "$k" = "-" ] && k=""
+    rm -rf "$out/mail_spool-data"
+    (cd "$out/mail_spool" && exec env SMTP_PORT=8360 SMTP_NAME=mx.test SMTP_TLS=off SMTP_MAX="$3" SMTP_SPOOL="$spool" SPOOL_KEY="$k" DNS_PORT=8362 \
+      MOTE_DATA="$out/mail_spool-data" bun server/main.js --port 8361 >"$out/mail_spool-$1.log" 2>&1) &
+    app=$!
+    for _ in $(seq 1 50); do [ "$(grep -c '"msg":"listening"' "$out/mail_spool-$1.log" 2>/dev/null)" -ge 2 ] && break; sleep 0.1; done
+    node "$here/mail_spool.drive.mjs" 8360 http://localhost:8361 "$out/mail_spool-data" "$1" "$k" 2>&1 | cut -c1-400
+    kill $app 2>/dev/null
+    wait $app 2>/dev/null
+    echo "faults: $(grep -c '"msg":"fault"' "$out/mail_spool-$1.log")"
+    grep '"msg":"fault"' "$out/mail_spool-$1.log" | cut -c1-300
+    [ -n "$k" ] && echo "the key in the log: $(grep -c "$k" "$out/mail_spool-$1.log")"
+    rm -rf "$out/mail_spool-data"
+  done
+  kill $dns 2>/dev/null
+  wait $dns 2>/dev/null
 }
 
 # Sending to the world (extensions/mail/deliver.mote): a program with three SMTP servers of its
@@ -4337,51 +4629,166 @@ real_mail_deliver() {
   rm -rf "$out/mail_deliver-tls" "$out/mail_deliver-data"
 }
 
-# Which to run: every one, or only those named (`tests/all.sh real_boxes
-# counter`, `tests/all.sh --accept real_kit`). A change to one example needs
-# only that example's runs.
+# Which to run: every one, or only those named (`tests/all.sh real_boxes counter`,
+# `tests/all.sh --accept real_kit`), or those a change since a git ref touches
+# (`tests/all.sh --affected main`: tests/entries.mjs reads what each entry builds and drives).
+# `-j N` runs N at once (tests/parallel.mjs): two that share a port or a folder never together.
+# `TIMES=<file>` appends `name seconds status` for each run.
 accept=0
-if [ "${1:-}" = "--accept" ]; then accept=1; shift; fi
+jobs=1
+affected=""
+one=0
 wanted=""
-for w in "$@"; do
-  case $w in
-    *) wanted="$wanted $w" ;;
+while [ $# -gt 0 ]; do
+  case $1 in
+    --accept) accept=1 ;;
+    -j) jobs=${2:-1}; shift ;;
+    -j*) jobs=${1#-j} ;;
+    --affected) affected=${2:-}; shift ;;
+    --affected=*) affected=${1#--affected=} ;;
+    # (One entry, run by tests/parallel.mjs: the compiler and the ports are its.)
+    --one) one=1 ;;
+    -*) echo "all.sh: no option $1 (--accept, -j N, --affected <git-ref>)" >&2; exit 2 ;;
+    *) wanted="$wanted $1" ;;
   esac
+  shift
 done
-# (Every `real_<name>()` above is a run, in the order written.)
+case $jobs in ''|*[!0-9]*|0) echo "all.sh: -j takes a number" >&2; exit 2 ;; esac
+# (TIMES is the runner's, not the entries': a driver may read a TIMES of its own. The runs of -j are given it as MOTE_TEST_TIMES.)
+times_file=${TIMES:-${MOTE_TEST_TIMES:-}}
+unset TIMES
+[ -n "$times_file" ] && export MOTE_TEST_TIMES="$times_file"
+if [ -n "$affected" ]; then
+  picked=$(node "$here/entries.mjs" affected "$affected") || exit 2
+  if [ -z "$picked" ]; then echo "nothing that tests/all.sh runs is touched by the changes since $affected"; exit 0; fi
+  wanted="$wanted $(echo $picked)"
+  echo "since $affected: $(echo $picked | wc -w | tr -d ' ') entries ($(echo $picked | cut -c1-200)…)"
+fi
+# What runs, in order: the .drive.html pages, then every `real_<name>()` above as written.
+all=""
 for drive in "$here"/*.drive.html $(grep -o '^real_[a-z0-9_]*()' "$0" | tr -d '()'); do
+  case $drive in real_*) name=$drive ;; *) name=$(basename "$drive" .drive.html) ;; esac
   if [ -n "$wanted" ]; then
-    case $drive in real_*) one=$drive ;; *) one=$(basename "$drive" .drive.html) ;; esac
-    case " $wanted " in *" $one "*) ;; *) continue ;; esac
+    case " $wanted " in *" $name "*) ;; *) continue ;; esac
   fi
-  # One run of a name at a time, whoever starts it: a run has its own port and its own
-  # folder under out/, and two at once would trample both. (A lock forty minutes old is stale: the longest run takes over ten.)
-  case $drive in real_*) lockname=$drive ;; *) lockname=$(basename "$drive" .drive.html) ;; esac
-  # (The lock is outside the tree: several checkouts of it share the ports.)
-  lock="${TMPDIR:-/tmp}/mote-test-lock-$lockname"
-  mkdir -p "$here/out"
-  tries=0
-  until mkdir "$lock" 2>/dev/null; do
-    tries=$((tries + 1))
-    if [ $tries -gt 2400 ] || [ -n "$(find "$lock" -maxdepth 0 -mmin +40 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; fi
+  all="$all $name"
+done
+for w in $wanted; do
+  case " $all " in *" $w "*) ;; *) echo "all.sh: no entry called $w" >&2; exit 2 ;; esac
+done
+count=$(echo $all | wc -w | tr -d ' ')
+
+# The compiler. MOTE_BIN is used as it is (MOTE_RUNTIME, if set, is the runtime folder it reads
+# instead of the one built into it). Otherwise compiler/target/release/mote when it is up to date:
+# nothing it was built from (target/release/mote.d lists it: the compiler's sources, the runtime,
+# the batteries, the kit, the icons) is newer than it. When it is not, a run of more than ten
+# entries builds it (a minute once; then each program builds two to four times faster than with
+# a debug compiler), and a run of ten or fewer builds the debug one, as quick to make as it is
+# slow to use. MOTE_PROFILE=release or debug says which instead.
+if [ -z "$mote" ]; then
+  rel="$here/../compiler/target/release/mote"
+  profile=${MOTE_PROFILE:-}
+  if [ -z "$profile" ]; then
+    if [ -x "$rel" ] && [ -f "$rel.d" ] && [ -z "$(find $(sed 's/^[^:]*: //; s/\\ /?/g' "$rel.d") -newer "$rel" -type f 2>/dev/null | head -1)" ]; then
+      profile=fresh
+    elif [ "$count" -gt 10 ]; then profile=release
+    else profile=debug
+    fi
+  fi
+  case $profile in
+    fresh) mote=$rel ;;
+    release) (cd "$here/../compiler" && cargo build --release --quiet) || exit 1; mote=$rel ;;
+    *) (cd "$here/../compiler" && cargo build --quiet) || exit 1; mote="$here/../compiler/target/debug/mote" ;;
+  esac
+fi
+# (tests/browser.sh and the drivers that build use the same one.)
+export MOTE_BIN="$mote"
+
+# Locks. A lock is a folder holding the pid of the run that made it; one whose run is gone is
+# taken over. One run of an entry at a time in this checkout (tests/out/.locks/<name>: two at once
+# would trample its folders under out/), and one run on a port at a time on this machine, whatever
+# checkout it is from or what TMPDIR it has (/tmp/mote-test-ports/<port>).
+portlocks=/tmp/mote-test-ports
+mkdir -p "$here/out/.locks" "$portlocks" 2>/dev/null
+chmod 1777 "$portlocks" 2>/dev/null
+take_lock() {
+  if mkdir "$1" 2>/dev/null; then echo $$ > "$1/pid"; return 0; fi
+  holder=$(cat "$1/pid" 2>/dev/null)
+  # (No pid yet: it is being made, or it was left by an older runner; an hour old, it is stale.)
+  if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || [ -n "$(find "$1" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
+    rm -rf "$1"
+    mkdir "$1" 2>/dev/null && { echo $$ > "$1/pid"; return 0; }
+  fi
+  return 1
+}
+held=""
+release_held() {
+  for l in $held; do rm -rf "$l"; done
+  held=""
+}
+trap 'release_held' EXIT
+trap 'release_held; exit 130' INT TERM
+# The ports each entry uses (tests/entries.mjs reads them off this file and the drivers), once a run.
+if [ -z "${MOTE_TEST_PORTS:-}" ] || [ ! -f "$MOTE_TEST_PORTS" ]; then
+  MOTE_TEST_PORTS="$here/out/.ports"
+  node "$here/entries.mjs" ports > "$MOTE_TEST_PORTS.$$" && mv "$MOTE_TEST_PORTS.$$" "$MOTE_TEST_PORTS"
+fi
+export MOTE_TEST_PORTS
+# `acquire name`: the entry's lock and its ports' all at once, or none and wait (in order, so two
+# runs that want the same two never hold one each).
+acquire() {
+  waited=0
+  while :; do
+    got=""
+    ok=1
+    for l in "$here/out/.locks/$1" $(sed -n "s/^$1 //p" "$MOTE_TEST_PORTS" | tr ' ' '\n' | sort -n | sed "s|^|$portlocks/|"); do
+      if take_lock "$l"; then got="$got $l"; else ok=0; break; fi
+    done
+    if [ $ok = 1 ]; then held=$got; return; fi
+    for l in $got; do rm -rf "$l"; done
+    if [ $waited = 0 ]; then echo "($1 waits for $l, held by pid $(cat "$l/pid" 2>/dev/null))" >&2; fi
+    waited=$((waited + 1))
     sleep 1
   done
-  case $drive in
+}
+now() { perl -MTime::HiRes=time -e 'printf "%.1f", time' 2>/dev/null || date +%s; }
+
+if [ "$jobs" -gt 1 ] && [ "$count" -gt 1 ] && [ $one = 0 ]; then
+  trap - EXIT INT TERM
+  set -- $all
+  [ $accept = 1 ] && set -- --accept "$@"
+  exec node "$here/parallel.mjs" -j "$jobs" "$@"
+fi
+
+started=$(now)
+failed=0
+for name in $all; do
+  acquire "$name"
+  t0=$(now)
+  case $name in
     # (One kit check reads "tomorrow" as a date, which is a different one every day: the day is not what is tested.)
     # (And a fault is told with the id its call had, which is a new one every time.)
-    real_*) name=$drive; got=$($drive 2>&1); got=$(printf '%s\n' "$got" | sed -E 's/("tomorrow" is read as )[0-9]{4}-[0-9]{2}-[0-9]{2}/\1<the day after today>/; s/\(id [0-9a-f]{24}\)/(id <of the call>)/g') ;;
-    *) name=$(basename "$drive" .drive.html); got=$("$here/browser.sh" "$name" 2>&1) ;;
+    real_*) got=$($name 2>&1); got=$(printf '%s\n' "$got" | sed -E 's/("tomorrow" is read as )[0-9]{4}-[0-9]{2}-[0-9]{2}/\1<the day after today>/; s/\(id [0-9a-f]{24}\)/(id <of the call>)/g') ;;
+    *) got=$("$here/browser.sh" "$name" 2>&1) ;;
   esac
-  rmdir "$lock" 2>/dev/null
+  secs=$(echo "$(now) $t0" | awk '{printf "%.1f", $1 - $2}')
+  release_held
   if [ $accept = 1 ]; then
     printf '%s\n' "$got" > "$here/expect/$name.txt"
-    echo "wrote  $name"
+    status=wrote
   elif [ "$got" = "$(cat "$here/expect/$name.txt" 2>/dev/null)" ]; then
-    echo "ok     $name"
+    status=ok
   else
-    echo "FAILED $name"
-    printf '%s\n' "$got" | diff "$here/expect/$name.txt" - | sed 's/^/  /'
+    status=FAILED
     fail=1
+    failed=$((failed + 1))
   fi
+  printf '%-6s %-28s %6s s\n' "$status" "$name" "$secs"
+  [ $status = FAILED ] && printf '%s\n' "$got" | diff "$here/expect/$name.txt" - | sed 's/^/  /'
+  [ -n "$times_file" ] && echo "$name $secs $status" >> "$times_file"
+  echo "$name $secs $status" >> "$here/out/.times"
 done
+if [ "$count" -gt 1 ]; then
+  echo "$count entries, $failed failed, $(echo "$(now) $started" | awk '{s = $1 - $2; printf "%.1f s (%d:%02d)", s, s / 60, s % 60}')"
+fi
 exit $fail

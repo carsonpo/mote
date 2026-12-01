@@ -5,8 +5,11 @@ italic, code, links, headings, lists, quotes and pictures, with a toolbar.
 Its document is **a value the program holds**, not the page's DOM: the page
 keeps it in state, sends it, makes mail of it (`richtext.html`,
 `richtext.text`) and can apply edits made elsewhere (`richtext.apply`).
+Several people can edit one document at once, through a server that keeps
+their edits sealed and only orders them ([below](#several-people-at-once)).
 Written from nothing (`runtime/page/richtext.mote`, part `RX`; the document's
-own `runtime/shared/richtext.mote`, part `RXM`); a page that does not use it
+own `runtime/shared/richtext.mote`, part `RXM`; the merge,
+`runtime/shared/richmerge.mote`, part `RXO`); a page that does not use it
 does not carry it.
 
 ```mote
@@ -19,6 +22,7 @@ column gap=12 padding=16
 ```
 
     richtext value=doc pictures=shown placeholder="…" readonly=locked toolbar=false tools="bold italic | bullet" edit=sent picture=attach input=typed change=left
+    richtext value=doc log=entries send=post
 
 It is a `<div>`: size and dress it with styles on the element (`height`,
 `flex`, `border`, `border-radius`, `background`). With none it is at least
@@ -37,6 +41,7 @@ with the element's id puts the caret in it. The gallery is
 | `readonly` | bool | `false` | The same view; the text can be selected and copied, not changed. The toolbar is hidden; links open (in a new tab) when pressed. |
 | `toolbar` | bool | `true` | `toolbar=false` hides it. The keys still work. |
 | `tools` | string | `"bold italic link \| heading bullet number quote \| picture"` | The toolbar's buttons, in order, `\|` between groups: `bold` `italic` `code` `link` `heading` (heading 2) `h1` `h2` `h3` `paragraph` `bullet` `number` `quote` `picture` `undo` `redo`. Another word, written out, is refused (`H401`). |
+| `log` | json[] | none | The list of edits a server keeps for this document, in its order, which others add to too: the editor takes the entries after the last it took ([below](#several-people-at-once)). Given with `send=`, or refused (`H500`). |
 
 ## Events
 
@@ -46,6 +51,7 @@ with the element's id puts the caret in it. The gallery is
 | `change` | the editor is left, if the document is not what it was when it was entered | the document |
 | `edit` | every edit | its operations, `json[]` ([below](#operations)): what to send to another copy |
 | `picture` | a picture is put in as a file (the toolbar's picture button, a paste, a drop) | `{ref, name, type, data: bytes}` |
+| `send` | with `log=`: this editor's edits are to be stored in the list (one unit at a time) | a unit, `{by, n, parent, ops}` ([below](#several-people-at-once)) |
 
 ```mote
 // docs: whole
@@ -207,23 +213,261 @@ by id. `edit=` hands them over; `richtext.apply` does them to a document.
 - An operation that does not apply (its block is not there, a picture's
   text) is passed over by `richtext.apply`, which never fails.
 
-**Several people at once.** The editor does not merge edits made at the same
-time; the document and its operations are made so that a layer above them
-can:
+Edits made at the same time by several people are merged with these same
+operations: [below](#several-people-at-once).
 
-- An operation is a small record of plain values: it can be sealed
-  (`crypto.aes.seal(key, nonce, bytes.of(json))`), sent, kept in order by a
-  server that sees only ciphertext, opened and applied by every other copy.
-- Blocks are named by ids, not by where they stand: two people working in
-  different blocks never touch each other's places. A place inside a block
-  is an offset in its text, which a merge moves past what was inserted or
-  deleted before it in the same block by an operation it had not seen (as
-  operational transformation does), or which a merge keeps as the id of the
-  character it follows (as a sequence CRDT does). Marks are ranges over
-  those places, so either way they follow their text.
-- What is not there yet: the transform (or the character ids), the order a
-  server would give, and undo of one's own operations after someone else's.
-  A document assigned from outside lets go of the editor's history today.
+## Several people at once
+
+Several people can edit one document at once, each in their own editor, and
+every copy ends with the same document. The edits travel **sealed**: the
+server stores them, numbers them in the order they arrive and hands them to
+everyone; it never reads one. The merge is done in each page, the same in a
+worker and in a `server fn` (`runtime/shared/richmerge.mote`, part `RXO`).
+
+```text
+unit  = {by, n, parent, ops}     what an editor sends: its operations, `by` its own id (new for each
+                                 editor), `n` counting its units, `parent` the last entry it had taken
+entry = {seq, ...unit}           a unit as the list holds it: the server's number added
+      | {seq: 0, doc}            the list's first entry: the document everyone begins with
+```
+
+### How: operations moved past each other, in the server's order
+
+The two ways known to work are operational transformation (each operation
+is moved past those it had not seen, by a fn of the two) and a sequence
+CRDT (each character has an id, and operations name ids). **This is
+operational transformation, with the order the server gives**, and the
+moving done by every copy, not by the server:
+
+- An entry is moved past the entries the list holds between its `parent`
+  and itself, by the same fn, in the same order, on every copy. So every copy
+  that has taken the same list holds the same document, byte for byte:
+  that is so whatever the fn does, which is why it converges. What the fn
+  is for is that each person's screen (their document with their own edits
+  not yet in the list) comes out as the list then does, and that the result
+  is what both meant ([below](#what-it-does-when-two-edit-one-thing)).
+- A dumb server is enough: it keeps opaque blobs in arrival order and
+  numbers them (a `sql` table, a `model`, a Postgres row with a sequence).
+  A page that was offline for a day takes the entries it missed, moves its
+  own edits past them, and sends them: nothing else is needed.
+- The document and its operations stay what they were (blocks by id,
+  places as offsets in UTF-16 units). A unit of typed text is one insert
+  (letters typed one after another are made one), so what travels is small.
+  A CRDT would have put an id on every character and kept a tombstone for
+  every one deleted, in the document every page holds and in every copy of
+  it, for ever; its gain, merging with no server's order at all (peer to
+  peer), is not needed where a server orders.
+- One unit of an editor's is on its way at a time: the next is sent when
+  the last is in the list (its own entry comes back). A unit sent twice
+  (a call that got no answer, sent again) is applied once. One that got
+  old on its way (its `parent` 500 entries behind the list's end) is handed
+  out again, moved on; an entry 1000 behind its `parent` is passed over by
+  every copy alike.
+
+### The editor
+
+```text
+richtext value=doc log=entries send=post
+```
+
+- `log=` is the list, or the newest part of it: the editor takes the
+  entries after the last it took and passes over the rest, so the page may
+  give it each batch as it comes. Before the first entry (`{seq: 0, doc}`)
+  it shows `value` and takes no edits; after it, the list is the document:
+  a value the page assigns is not taken, and `value` is written back on
+  every change, the others' too (which raise no event: `input`, `change`
+  and `edit` are this editor's own edits).
+- `send=` is handed each unit to store. Seal it, store it; if that fails,
+  store the same one later. A `richtext` with `log=` and no `send=`, or
+  the other way round, is refused (`H500`).
+- **Others' edits** are drawn where they fall. The caret and the selection
+  move with the text they are in (text put exactly at the caret goes after
+  it, so a person typing there is not interrupted), a link being edited
+  keeps its range, and the undo history is moved past them: **Mod+Z takes
+  back only this person's own edits**, from the document as it is now.
+- **A word being composed** (an input method, a phone's keyboard) is not
+  touched: others' edits wait until the composition ends, then are taken.
+  (Drawing them during it would end the input method's word; moving them
+  past a word the browser has not yet said is a guess.)
+
+```mote
+// docs: whole
+shape Stored
+  seq: number
+  blob: string
+
+derive room = "plans"
+state words = ""
+state key: bytes = bytes.new(0)
+state seen = 0
+// Everyone begins with the same document: the list's entry 0, kept with the room when it was made.
+state entries: json[] = [{seq: 0, doc: {blocks: [{id: "start", kind: "heading", level: 1, text: "Plans"}]}}]
+state outbox: json[] = []
+state flushing = false
+state doc: json = none
+
+// The server keeps blobs in the order they come, numbered: it cannot read one.
+server fn post(room: string, blob: string): number
+  let d = sql.open("rooms")?
+  sql.run(d, "create table if not exists unit(room text, seq integer, blob text, primary key (room, seq))")?
+  sql.run(d, "insert into unit select ?, coalesce(max(seq), 0) + 1, ? from unit where room = ?", [room, blob, room])?
+  changed("since", room)
+  return 1
+
+server live fn since(room: string, after: number): Stored[]
+  let d = sql.open("rooms")?
+  sql.run(d, "create table if not exists unit(room text, seq integer, blob text, primary key (room, seq))")?
+  let rows: Stored[] = sql.run(d, "select seq, blob from unit where room = ? and seq > ? order by seq limit 500", [room, after])?
+  return rows
+
+live fresh: Stored[] = since(room, seen) else []
+
+action join
+  key = crypto.argon2id(words, `the room ${room}`, {bytes: true})?
+
+// What came, opened, to the editor; and the next part of the list asked for.
+watch fresh
+  let got: json[] = []
+  for e in fresh
+    if e.seq > seen
+      let all = bytes.base64(e.blob)?
+      let unit: json = JSON.parse(crypto.aes.open(key, all.slice(0, 12), all.slice(12), {aad: room})?.text())
+      got.push({...unit, seq: e.seq})
+  if got.length
+    entries = got
+    seen = got[got.length - 1].seq
+
+action send(unit: json)
+  outbox.push(unit)
+  flush()
+
+// Sealed and stored, one at a time; what could not be stored goes when the line is back.
+action flush
+  if flushing
+    return
+  flushing = true
+  while outbox.length
+    let nonce = crypto.randomBytes(12)
+    let sealed = crypto.aes.seal(key, nonce, JSON.stringify(outbox[0]), {aad: room}) else none
+    let ok = sealed ? post(room, bytes.join([nonce, sealed]).base64()) else 0 : 0
+    if ok == 0
+      flushing = false
+      return
+    outbox.shift()
+  flushing = false
+
+watch net.online
+  if net.online
+    flush()
+
+column gap=8 padding=16
+  if key.length == 0
+    input value=words placeholder="The room's passphrase" submit=join
+  else
+    richtext value=doc log=entries send=send aria-label="Plans" height=300
+```
+
+The server sees how many units there are, how big, when, and from which
+connection; not a word of the document. A unit's own fields (`by`, `n`,
+`parent`) are inside the seal, so the server cannot forge or reorder what
+an author said. It can withhold entries or show two people different
+lists: what it can do with the order is the one thing it is trusted with.
+
+### Without the editor: the calls
+
+The same merge, as values, for a worker, a `server fn` that holds the key,
+a program that edits without an editor, or a test:
+
+| call | gives |
+|---|---|
+| `richtext.copy(doc)`, `richtext.copy(snapshot)`, `richtext.copy()` | A copy: beginning at that document (as entry 0), at a snapshot, or (no argument) at the first `{seq, doc}` entry it takes. |
+| `richtext.edit(copy, ops)` | The copy with this person's operations done (on `copy.doc`). |
+| `richtext.take(copy, entries)` | The copy with the list's entries taken, in order (those it has taken already are passed over). |
+| `richtext.snapshot(copy)` | `{seq, doc, log, seen}`: where another copy can begin, as one that took the whole list would be at `seq`. Store it beside the list (sealed), and let a new copy begin there and take what follows. |
+| `richtext.transform(mine, theirs)` | `[mine', theirs']`, two lists of operations made on one document at once, each moved past the other (`theirs` first in the order): `richtext.apply(richtext.apply(d, theirs), mine')` is `richtext.apply(richtext.apply(d, mine), theirs')`. |
+
+A copy is a plain value: `copy.doc` is what this person sees, `copy.seq`
+the last entry taken, `copy.out` a unit to send now (or none: after each
+call), `copy.came` the others' operations the last `take` did to `doc` (to
+move one's own places and history past), none when it began again from a
+document. None of them waits; each is the same in a page, a worker and a
+`server fn`.
+
+```mote
+// docs: whole
+state a: json = none
+state b: json = none
+state list: json[] = []
+state said = ""
+
+action go
+  // Two copies of one document (the same ids: one document, begun twice).
+  let start = richtext.from("one two")
+  a = richtext.copy(start)
+  b = richtext.copy(start)
+  let first = start.blocks[0].id
+  a = richtext.edit(a, [{op: "insert", block: first, at: 3, text: " and"}])
+  b = richtext.edit(b, [{op: "mark", block: first, from: 0, to: 7, kind: "bold", on: true}])
+  list.push({...a.out, seq: 1})
+  list.push({...b.out, seq: 2})
+  a = richtext.take(a, list)
+  b = richtext.take(b, list)
+  said = `${richtext.text(a.doc)} · the same: ${JSON.stringify(a.doc) == JSON.stringify(b.doc)}`
+
+button "Merge" press=go
+text said
+```
+
+### What it does when two edit one thing
+
+| at once | gives |
+|---|---|
+| Two insert at one place | Both, the one later in the list first; one who goes on typing after their own words, before seeing the other's, stays together (the other's are not put between them). |
+| One types inside a range another deletes | What was typed stays; the rest of the range goes. |
+| Two deletes that overlap | What either deleted is gone, once. |
+| One marks a range (bold, a link), another types inside it | The typed text is marked too (or unmarked, for a mark taken off). |
+| Two mark one range with one kind (two links, bold and not) | The one later in the list has its way where they overlap. |
+| A split of a block, and a join of it into the one before | The join, then the split where its text went: the new block keeps the kind the joined one had. |
+| Two splits at one place | Both: an empty block between. |
+| A block taken out while another types in it | It comes back, holding only what was typed. A split or a mark of it goes with it. |
+| A block made a heading by one and a list item by another | The one later in the list has its way, key by key (kind, level, list, quote, a picture's alt). |
+| Two blocks put after one | Both, the one earlier in the list first. |
+
+### What it does not do yet
+
+- **Cursors of the others** (presence) are not shown, and nothing says where
+  anyone is: a page can send its own, sealed, beside the units, if it wants
+  them (a place is `{b, o}`, moved past what others did with the copy's
+  `came`).
+- **No server, no merge**: two copies with no server between them cannot
+  merge (there is no order). Peer to peer would need the CRDT this is not.
+- Two people each taking out one of the last two blocks at once: the
+  document is never empty, so the list keeps one of them; each person's
+  screen first showed the other (it then shows the list's).
+- A block joined to one that is not just before it (it was, on the author's
+  screen): what was put after the joined block lands after the one it
+  joined. This and the case above are where a person's own screen and the
+  list can differ for a moment (in the test, about one landing in a
+  hundred); every copy still ends the same.
+- A snapshot carries the last 1000 entries: a copy begun from it takes a
+  late entry as one that took the whole list does, unless that entry is
+  1000 behind its `parent`, which every copy passes over.
+
+### What was tested of it
+
+`tests/all.sh real_richtext_merge` runs the merge alone in Node, seeded:
+100,000 pairs of random edits made on one document, each done after the
+other both ways (they differ only where a block is taken out of a document
+of two, above); 10,000 runs of 3 to 5 copies editing, undoing, going
+offline and back, with units lost and stored twice, each ending with every
+copy the same as the server's list replayed from nothing; a copy away while
+1200 entries were stored; a copy begun from a snapshot; and each case of the
+table above, both ways round. `tests/all.sh real_together` has three pages
+in three browsers type at once through a real back end that stores only
+sealed units (`crypto.aes`), one cut off from the network while all type and
+then back, undo after others' edits, a word composed while another's edit
+comes, the same merge in a worker and a `server fn`, and no word of the
+document anywhere in the back end's data.
 
 ## How it takes the keyboard
 
@@ -305,7 +549,7 @@ fetched), a picture chosen, dragged and deleted, and the accessibility tree;
 then the document made into mail in the page, a worker and a `server fn`
 (alike to the byte), and each edit's operations applied to a copy (which
 follows the editor); then all of it again under `policy=strict`, with
-nothing refused.
+nothing refused. Edits made at once: [above](#what-was-tested-of-it).
 
 Not tested here, as there is no phone to test on: the keyboards of iOS and
 Android. On a phone, check: typing with autocorrect and predictions on (a
@@ -320,7 +564,7 @@ Firefox are not driven by the suite either.
 No tables, colours, fonts, sizes, alignment, underline or strike-through;
 pictures are not resized in the editor (a block's `width` and `height` are
 the page's to set); no find and replace; no spellcheck of its own (the
-browser's is on); no merging of edits made at once by several people (the
-operations are made for a layer that does: [above](#operations)). One
-document per element; a value assigned from outside replaces it and lets go
-of the undo history.
+browser's is on); no cursors of the others shown (nothing of where they are
+is sent: [above](#what-it-does-not-do-yet)). One document per element; a
+value assigned from outside replaces it and lets go of the undo history
+(except under `log=`, where the list is the document).

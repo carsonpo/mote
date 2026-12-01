@@ -240,7 +240,7 @@ text "Notes"
   a rule, a check, `requires`). `fails "you are muted here"`: with these
   words. `fails kind "signin"`: of this
   [kind](back-end.md#when-something-fails) (`"signin"`, `"invalid"`,
-  `"said"`, the program's own, or `"fault"`). Something that broke is not
+  `"said"`, `"taken"`, the program's own, or `"fault"`). Something that broke is not
   what `fails` alone expects.
 - **A line that fails with `?` fails the test**, and is told with its line.
 
@@ -418,16 +418,21 @@ Source: `runtime/server/test.mote` (the harness), `runtime/shared/clock.mote`
 ## tests/all.sh
 
 ```text
-tests/all.sh                      every test (three to five minutes)
+tests/all.sh                      every test, one after another (about 50 minutes)
+tests/all.sh -j 8                 every test, eight at a time (about 12 minutes)
 tests/all.sh real_el counter      only those named
+tests/all.sh --affected main      only those a change since `main` touches
 tests/all.sh --accept real_kit    rewrite that test's expectation from what it prints now
+TIMES=t.txt tests/all.sh …        and append `name seconds status` to t.txt for each
 ```
 
 **Run only what a change affects.** A change to one example or one part of
 the runtime needs only the tests that use it.
 
-It prints one line per test: `ok     name`, or `FAILED name` followed by a
-diff of expected against got. Its exit code is 1 if any failed.
+It prints one line per test, with how long it took: `ok     real_el   1.4 s`,
+or `FAILED real_el   1.4 s` followed by a diff of expected against got; then,
+for more than one, how many ran, failed, and the time in all. Its exit code
+is 1 if any failed.
 
 Two kinds of name:
 
@@ -457,22 +462,116 @@ real_search() {
   "$mote" build "$here/search/app.mote" --out "$here/out/search" >/dev/null
   (cd "$here/out/search" && exec bun server/main.js --port 4917 >/dev/null 2>&1) &
   pid=$!
-  sleep 0.6
+  ready "$pid" 4917
   node "$here/real.mjs" http://localhost:4917/ "$here/search.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
 }
 ```
 
-Each test has its own port and its own folder under `tests/out/`. One run
-of a name happens at a time, across checkouts (a lock in the temporary
-folder), because they share the ports.
+`ready <pid> <port>` waits until the back end answers `/readyz` (it is up
+and its data is open), and `listening <pid> <port>` until anything listens on
+the port (`mote serve`, a stand-in); both give up when the process has
+stopped, or after 20 seconds. Use them, not a fixed `sleep`, which is too
+long on a quiet machine and too short on a busy one.
+
+Each test has its own ports and its own folders under `tests/out/`. One run
+of a name happens at a time in a checkout (`tests/out/.locks/<name>`), and
+one run on a port at a time on the machine, whatever checkout or `TMPDIR` it
+runs from (`/tmp/mote-test-ports/<port>`). A lock is a folder holding the
+pid of the run that took it; one whose run is gone is taken over. A run
+that waits for one says so on its standard error.
+
+### Which compiler
+
+`MOTE_BIN`, as it is, when it is set. Otherwise
+`compiler/target/release/mote` when nothing it was built from is newer
+(`compiler/target/release/mote.d` lists those: the compiler's sources, the
+runtime, the batteries, the kit, the icons): then no `cargo` runs at all.
+When it is not up to date, a run of more than ten tests builds it with
+`cargo build --release` (about a minute after a change; then each program
+builds two to four times faster than with the debug compiler), and a run of
+ten or fewer builds and uses `compiler/target/debug/mote`, quicker to make.
+`MOTE_PROFILE=release` or `debug` chooses instead. `tests/browser.sh` and the
+drivers that build use the same one (`MOTE_BIN` is set for them).
+
+### Running several at once: -j
+
+`-j N` runs N tests at once (`tests/parallel.mjs`), each as
+`tests/all.sh --one <name>` with its own locks. What each prints is shown
+whole, in the same order as without `-j`, as soon as those before it are
+done; the exit code is the same. Two tests never run together when they
+share:
+
+- **a port**, or a **folder under `tests/out/`**: `node tests/entries.mjs`
+  reads both off `all.sh`, the drivers and the test programs (`show <name>`
+  for one test, `check` for every pair that may not overlap). The reading
+  errs one way: a number that only looks like a port keeps two tests apart.
+  While they run, what each one's processes listen on is looked at every
+  second, and a port it was not given is said at the end (and kept in
+  `tests/out/.ports-seen`): add it where `entries.mjs` will find it.
+- **a thing of the machine** (a named group, locked like a port, across
+  checkouts too): `clipboard`, a driver that grants the clipboard and reads
+  it back with `navigator.clipboard` (`real_desk`, `real_kitall`,
+  `real_pg_site`, `real_policy_kit`); `full-chrome`, a test that runs a full
+  Chrome for a camera or notifications (`real_scan`, `real_notify`,
+  `real_fulltext_server`, `real_rtc_ring_push`, `real_sw_push`). A copy or
+  paste made with a `ClipboardEvent` and a `DataTransfer` of the driver's
+  own (`real_richtext`, Slick's) touches no clipboard and is in no group.
+- And some run **alone**, last, with nothing beside them (`ALONE` in
+  `tests/entries.mjs`): `real_bigfiles` and `real_mail_lib`, which write
+  gigabytes and watch a tab's memory, and `real_perf`, which measures time.
+
+The longest go first, by how long each took last time (`tests/out/.times`).
+The floor is the longest test: `real_policy_kit` and `real_kitall` take
+over four minutes each, `real_pg_playground` and `real_policy_playground`
+nearly three. On a machine with many cores `-j 8` is a good start; more than the cores, or
+other work on the machine, and tests that count on time (an animation, a
+debounce, a timeout) can fail: such a test waits for the state it means, or
+goes in `ALONE` with its reason. (`MOTE_TEST_RUNNER=<script>` runs another
+script in `all.sh`'s place, given `--one <name>`: a stand-in that sleeps and
+prints is how the scheduling itself is tried.)
+
+### --affected
+
+`tests/all.sh --affected <git-ref>` runs the tests that the changes since
+`<ref>` (committed or not, and new files) touch, and says how many first.
+`node tests/entries.mjs affected <ref> --why` lists them with the reason. It
+is coarse, and when unsure it takes more:
+
+- a file a test names (its program, its driver and what that imports, the
+  example or extension it builds, its expectation): that test;
+- `tests/all.sh`: the tests whose function the change is in (a comment just
+  above a function is that function's), those that call a helper that
+  changed, and every test for a change to the runner itself;
+- a part of the runtime (`runtime/page/x.mote`, `runtime/server/x.mote`) or
+  a battery (`batteries/x/`): the tests whose name or program says `x`, and
+  those that build an example; every test for the parts every program goes
+  through (`core`, `dom`, `serve`, `model`, …: `CORE_RUNTIME`);
+- the kit: the tests whose program says `kit`;
+- a compiler file: every test, but for the few in `COMPILER_PARTS`
+  (`lsp.rs`, `openapi.rs`, `policy.rs`, …);
+- docs, the CHANGELOG, the compiler's own unit tests: none (`cargo test` and
+  `docs/check.sh` are theirs);
+- anything else: every test.
+
+### The big ones
+
+`real_bigfiles` writes a zip of about 3 GB (`BIGFILES_GB`) and wants 8 GB
+free; `real_mail_lib` an mbox of 5 GB (`MAIL_LIB_GB`; 1 GB when the disk has
+less than 12 GB free). Both are deleted when the run ends. The default is the
+full size. `MOTE_TEST_SIZE=quick` makes the mbox 1 GB, which prints the same;
+the zip stays 3 GB, as what it checks is a message that lies past 2^31 bytes.
 
 Environment:
 
 | Variable | Meaning |
 |---|---|
-| `MOTE_BIN` | The compiler to use, as it is. Without it, `all.sh` first runs `cargo build` in `compiler/` and uses `compiler/target/debug/mote`. |
+| `MOTE_BIN` | The compiler to use, as it is. Without it, see [Which compiler](#which-compiler). |
+| `MOTE_PROFILE` | `release` or `debug`: which compiler of the tree to build and use, when `MOTE_BIN` is not set. |
+| `TIMES` | A file to append `name seconds status` to, a line a test. |
+| `MOTE_TEST_SIZE` | `quick` for the smaller mbox of `real_mail_lib`; `full` (the default) otherwise. |
+| `BIGFILES_GB`, `MAIL_LIB_GB` | The sizes of `real_bigfiles`'s zip (3) and `real_mail_lib`'s mbox (5). |
 | `MOTE_RUNTIME` | A runtime folder for that compiler to read instead of the one built into it: test a runtime change without rebuilding the compiler. |
 | `CHROME` | The browser binary. Default: a Playwright `chrome-headless-shell` found under `~/Library/Caches/ms-playwright`. |
 | `CHROME_FLAGS` | More flags for one test, space-separated (a pretend camera, a software GPU). |
@@ -718,9 +817,15 @@ alone, mark it.
 
 - **Do not accept an expectation you have not read.** `--accept` writes
   whatever was printed, wrong or right.
-- **A full run is slow and uses fixed ports.** Name the tests you need.
-- **`all.sh` rebuilds the compiler** unless `MOTE_BIN` is set. When others
+- **A full run is slow and uses fixed ports.** Name the tests you need, or
+  `--affected <ref>`; for many, `-j`.
+- **`all.sh` may build the compiler** unless `MOTE_BIN` is set. When others
   share the binary, set `MOTE_BIN` to the one you mean to test.
+- **A new test's ports** must be where `tests/entries.mjs` reads them
+  (`--port N`, `localhost:N`, `taken N`, `X_PORT=N`, a stand-in's first
+  number), or in the comment above its function ("ports 6100 to 6109"):
+  `node tests/entries.mjs show real_x` says what it found, and `-j` says what
+  it saw that it was not told of.
 - **A synthetic event is not a real one.** `element.click()` in `page.eval`
   runs listeners with no microtasks between them, and has no pointer
   position. Use `page.click` for what a person does.
@@ -740,7 +845,7 @@ alone, mark it.
 
 | What | Where |
 |---|---|
-| The runner | `tests/all.sh` |
+| The runner | `tests/all.sh`; `-j`: `tests/parallel.mjs`; what each test uses (ports, folders, files, groups) and `--affected`: `tests/entries.mjs` |
 | The browser driver | `tests/real.mjs` |
 | The older harness | `tests/browser.sh`, `tests/*.drive.html` |
 | Drivers | `tests/*.real.mjs` (`tests/el.real.mjs` is a short one) |

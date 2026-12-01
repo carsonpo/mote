@@ -87,3 +87,30 @@ fn bytes_in_a_character_set_can_fail_and_go_to_a_worker() {
         assert!(page.contains(name), "{name}");
     }
 }
+
+#[test]
+fn a_sealed_file_is_written_and_read_by_its_own_calls() {
+    // `seal` written out: the sealed calls, and their part; a plain one is as it was.
+    let (page, _) = ok(&act("  let k = crypto.randomBytes(32)\n  let w = fs.writer(\"a\", {seal: k})?\n  w.write(\"x\")?\n  w.close()?\n  let r = fs.open(\"a\", {seal: k})?\n  s = `${r.size ?? 0}`\n  r.close()"));
+    assert!(
+        page.contains("await SLW(\"a\",{\"seal\":")
+            && page.contains("await SLO(\"a\",{\"seal\":")
+            && page.contains("SLO="),
+        "{page}"
+    );
+    let (page, _) = ok(&act("  let w = fs.writer(\"a\")?\n  w.close()?\n  let r = fs.open(\"a\")?\n  r.close()"));
+    assert!(!page.contains("SLO") && !page.contains("SLW"), "{page}");
+    // A key the host keeps is a key too; on the back end the same.
+    let (_, server) = ok("server fn f(): number\n  let k = crypto.aes.key(crypto.randomBytes(32))?\n  let r = fs.open(\"a\", {seal: k})?\n  return r.size ?? 0\ntext \"x\"\n");
+    assert!(server.contains("SLO(\"a\",{\"seal\":") && server.contains("SLO="), "{server}");
+    // In an off fn: sent to the worker by name.
+    let (page, _) = ok("off fn size(path: string, k: bytes): number\n  let r = fs.open(path, {seal: k})?\n  return r.size ?? 0\nstate n = 0\naction go\n  n = size(\"a\", crypto.randomBytes(32))?\nbutton \"go\" press=go\ntext `${n}`\n");
+    assert!(page.contains("SLK,SLN,SLW,SLO"), "{page}");
+    // Refused: a key that is no key, a choice in a value, appending, a choice it has not.
+    assert!(said(&act("  let r = fs.open(\"a\", {seal: \"k\"})?")).contains("H064]: `fs.open`'s `seal` is a key"));
+    assert!(said(&act("  let o = {seal: crypto.randomBytes(32)}\n  let w = fs.writer(\"a\", o)?")).contains("H475]"));
+    assert!(said(&act("  let o = {seal: crypto.randomBytes(32)}\n  let r = fs.open(\"a\", o)?")).contains("H475]"));
+    assert!(said(&act("  let w = fs.writer(\"a\", {seal: crypto.randomBytes(32), append: true})?")).contains("H476]"));
+    assert!(said(&act("  let r = fs.open(\"a\", {key: crypto.randomBytes(32)})?"))
+        .contains("H413]: `fs.open` has no choice `key`"));
+}

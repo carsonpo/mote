@@ -181,7 +181,7 @@ application/json`, unless `headers` names one).
 | `retries: 3` | Asked again, up to 3 more times, when no answer came or the answer was 408, 425, 429, 500, 502, 503 or 504: after what its `retry-after` says (seconds, or a date; or `retry-after-ms`, in milliseconds), else after half a second, one, two, four, eight at most, each give or take a half. `a.tries` says how many were made. A `POST` or `PATCH` is tried again only with an `idempotency` key (or an `idempotency-key` header): written out without one it is refused when compiled (`H290`), else it fails. Each try has its own `timeout`. In a test nothing is waited for. |
 | `retryOn: [429, 529]` | The statuses tried again, in place of the ones above. Said with only 429 ("too many requests") and 529 ("overloaded"), answers that say nothing was done, a `POST` needs no `idempotency` key (`H290` is not said), and one that got no answer at all is not sent again: what a model's API wants, which keeps no keys and charges for what it did. |
 | `retryWait: 60000` | The longest `retry-after` that is waited for (a minute unsaid). Asked to wait longer, the answer that asked is the answer: `a.status` 429, `a.headers["retry-after"]`. How these go with a host's pace and breaker: [back-end.md](back-end.md#a-host-paced-and-a-breaker). |
-| `http2: true` | Back end only. Over HTTP/2, for a service that speaks nothing else (Apple's push service): Bun's `fetch` speaks HTTP/1.1 only (Bun 1.2), so the request goes over `node:http2`, one connection kept for each origin and used again. `https` addresses only. In a test it is `fetch`'s, so `given net` answers it. |
+| `http2: true` | Back end only. Over HTTP/2, for a service that speaks nothing else (Apple's push service): Bun's `fetch` speaks HTTP/1.1 only (Bun 1.2.20 and 1.4.5), so the request goes over `node:http2`, one connection kept for each origin and used again. `https` addresses only. In a test it is `fetch`'s, so `given net` answers it. |
 
 Only one of `body`, `form` and `multipart`. With `net.stream`, `retries` is
 about the answer beginning: once its body is coming, it is not asked again.
@@ -233,7 +233,9 @@ server fn fetchVideo(url: string): number
   (`Range: bytes=<size>-`): a 206 that goes on from where the file ends is
   added to it, a 200 is written over it, a 416 (nothing more) leaves it as
   it is. An answer longer or shorter than its `content-length` said is a
-  failure, and a resumed file is cut back to where it was.
+  failure, and a resumed file is cut back to where it was. (Under Bun 1.2
+  a `GET` whose connection breaks, on a host asked before, is sent once
+  more by Bun itself before it fails; Bun 1.4 sends it once.)
 - With `to`, `timeout` is how long the answer takes to begin; unsaid, the
   file arrives as long as it takes. `max` is the most bytes written.
 - **`body: {file, folder, from, length, type}`**: the file, or `length`
@@ -345,7 +347,7 @@ back end's. Checking with them and then fetching by name is the mistake
 
 What it leans on: Bun's `fetch` connecting to the address in the URL it
 is given and honouring `tls.serverName` and `tls.checkServerIdentity`
-(checked against Bun 1.2). If the back end is run behind an outbound
+(checked against Bun 1.2.20 and 1.4.5). If the back end is run behind an outbound
 proxy (`HTTPS_PROXY`), it is the proxy that connects, to the address it
 is handed.
 
@@ -903,6 +905,120 @@ is `writer`.
 | `w.close()?` | Done: in a page, this is when what was written takes the file's place. |
 | `w.size` `w.path` | The file's size so far, and its path. |
 
+#### Sealed files
+
+A file can be written encrypted as it is made, and read back decrypted a
+piece at a time, so that none of it is ever on the disk in the clear:
+
+```mote
+// docs: whole
+state said = ""
+
+// A file of the device sealed under a key that cannot be read back, and read a line at a time.
+action keep
+  let key = crypto.aes.key(crypto.randomBytes(32))?
+  let w = fs.writer("notes/today.sealed", {seal: key})?
+  w.write("first line\n")?
+  w.write("second line\n")?
+  w.close()?
+  let r = fs.open("notes/today.sealed", {seal: key})?
+  said = `${r.size ?? 0} bytes: ${r.line()? ?? ""}`
+  r.close()
+
+button "Keep and read" press=keep
+text said
+```
+
+**`fs.writer(path, {seal: key})?`** writes the file sealed;
+**`fs.open(file, {seal: key})?`** reads one (a path, a file picked
+unread, or bytes). `key` is 32 bytes or what
+[`crypto.aes.key`](#a-key-that-cannot-be-read-back) gave. The writer and
+the reader are the ones above: `w.write`, `w.size` (the bytes written, not
+the file's), `r.read`, `r.line`, `r.find`, `r.seek` and `r.readAt` (both
+anywhere, at once), `r.size` (the bytes sealed in it).
+
+- **What is held in the clear** is one chunk of 64 KiB: the writer seals a
+  chunk once it is full and more comes (until then it may be the last),
+  the reader opens the chunk it is in. Each is zeroed when the writer or the
+  reader is closed. A reader's piece (what `read(n)` gives, what `line`
+  looks through) is the program's, as with any reader.
+- **A writer that never closes** (the process ended, the disk filled)
+  leaves its full chunks, sealed, and nothing else: no reader takes that
+  file (`"damaged"`: its last chunk is not there).
+- **Refused, kind `"damaged"`**, in the same words whichever it is: a bit
+  changed anywhere (header, chunk or tag), a chunk moved, put twice or
+  dropped, the file cut short (at a chunk's edge too), something added at
+  its end, another key, a file that was never sealed. Checked when it is
+  opened (the header, and the last chunk, which says the file's size) and
+  as each chunk is read. A form a later version writes is `"unsupported"`;
+  a key that is not one, `"invalid"`.
+- `seal` is written out where the call is (`H475` for choices given as a
+  value): a file meant to be sealed is never written plain by a choice
+  that went missing. A sealed file is written whole, from its start:
+  `{seal, append: true}` is `H476`.
+- Give sealed files a key of their own, not one the program also seals
+  other things with by `crypto.aes.seal` with nonces of its own choosing.
+- Works in a page, in an `off fn` (in place, as any private file) and in a
+  `server fn` (the data folder). AES-GCM is the host's (WebCrypto), as for
+  `crypto.aes`.
+
+**The format**, for another program that reads or writes one:
+
+```text
+header    24 bytes: "moteseal" (ASCII, 8 bytes) · version 1 (1 byte) · 16, the chunk size's
+          log2 (1 byte) · two zero bytes · N, 12 random bytes (new for each file)
+file key  K' = the first 32 bytes of AES-256-GCM-encrypt(K, nonce N, 32 zero bytes)
+          (that is AES_K(N‖00000002) ‖ AES_K(N‖00000003)); its tag is not used
+chunk i   AES-256-GCM-encrypt(K', nonce = i as 11 bytes big-endian ‖ L, plaintext, AAD = the
+          24-byte header): the ciphertext, then its 16-byte tag. L is 01 for the last chunk,
+          00 for every other. Every chunk but the last holds 65,536 bytes; the last holds
+          1 to 65,536 (0 only when the whole file is empty, which is one empty last chunk).
+file      header ‖ chunk 0 ‖ chunk 1 ‖ … ‖ last chunk
+size      with B = file size − 24 and n = ⌈B / 65,552⌉: B − 16·n bytes sealed; a B under 16,
+          or whose remainder by 65,552 is 1 to 15, is no sealed file
+```
+
+This is the STREAM construction (Hoang, Reyhanitabar, Rogaway and Vizár,
+2015) over AES-256-GCM, as `age` uses it: the chunk's number in its nonce
+and the last chunk marked make the order and the end part of what is
+authenticated, and the header, as every chunk's AAD, binds them to this
+file. A file key of its own (made from the random N) means the counter
+nonces never repeat under one key, however many files a key seals; N is
+drawn at random, so one key seals some 2^32 files before the chance of two
+alike is worth a thought (NIST SP 800-38D's bound for random nonces).
+`tests/mail_spool.drive.mjs` opens a sealed file with Node's own AES-GCM by
+this description alone.
+
+**Why the file key is made with AES-GCM, not HKDF.** `seal` takes 32
+bytes or a key `crypto.aes.key` made, whose bytes the program never holds.
+An AES key the host keeps does one thing, encrypt and decrypt: it cannot be
+HKDF's key material (WebCrypto derives only from an HKDF key, and
+`crypto.hkdf` refuses an AES key, `H462`), and its bytes cannot be had to
+make one. Running the cipher itself over the file's nonce is the one
+derivation that works for both, and gives the same file key for both: a
+file sealed with the bytes `K` opens with `crypto.aes.key(K)`, and the
+other way round. It is AES used as a pseudorandom function on inputs no
+other file uses (N is new for each file), as AES-GCM-SIV makes its
+per-nonce keys (RFC 8452). An HKDF key (`crypto.hkdf(…, {as: "hkdf"})`)
+could be taken as a third kind of seal, but its file key would differ from
+that of the same 32 bytes given plainly, so it is not: derive an AES key
+with `crypto.hkdf(material, {…, as: "aes"})` and seal with that (it
+opens with the bytes the same derivation gives). `tests/sealed/app.mote`
+checks each of these. The format stays version 1 as written above.
+
+Tested in `tests/sealed/app.mote` (`mote test`, in `tests/all.sh
+real_mail_spool`): in a page and in an `off fn`, each sealing a file and
+reading it and the other's back, with a key of bytes and one the page
+holds; on the back end, every size about a chunk's edge (0, 1, 65,535, 65,536,
+65,537, 131,072, 200,000 bytes), written in uneven pieces and read back,
+their files' sizes as above; no piece of the text in the file, and a new N
+each time; lines, finds, seeks back and forth, `readAt` across chunks; a
+key `crypto.aes.key` made, each opening what the other sealed; a key
+`crypto.hkdf(…, {as: "aes"})` derived; another key; a bit changed, the header changed,
+the last chunk cut off, a file cut in a chunk, two chunks swapped, one
+dropped, one added, a file never sealed, a later version; a writer left
+open. Source: `runtime/shared/files.mote`, part `SLD`.
+
 #### What runs where
 
 Every call above works in a page, in an `off fn` and in a `server fn`.
@@ -1073,7 +1189,8 @@ Source: `runtime/page/share.mote`, part `SHR`. Recorded in
 | `crypto.random(n)` | n random bytes, as hex. This one cannot fail and does not wait. |
 | `crypto.randomBytes(n)` | n random bytes, as `bytes`: a key, a nonce, a salt. Cannot fail, does not wait. |
 | `crypto.pbkdf2(password, salt, {iterations, length, kind})` | PBKDF2 (RFC 8018) with an HMAC of SHA-256 (or `kind`), `length` bytes (32 unsaid), as `bytes`. `iterations` must be said: what the other side asks (SCRAM says it), or 600000 for a password kept today. |
-| `crypto.hkdf(key, {salt, info, length, kind})` | HKDF (RFC 5869) with an HMAC of SHA-256 (or `kind`): `length` bytes (32 unsaid) from key material, a salt and a label (text or bytes, each optional), as `bytes`. A key for each use from one secret: `crypto.hkdf(secret("MASTER"), {info: "sessions"})`. |
+| `crypto.hkdf(key, {salt, info, length, kind})` | HKDF (RFC 5869) with an HMAC of SHA-256 (or `kind`): `length` bytes (32 unsaid) from key material, a salt and a label (text or bytes, each optional), as `bytes`. A key for each use from one secret: `crypto.hkdf(secret("MASTER"), {info: "sessions"})`. With `as: "aes"` it gives an AES key the host keeps instead of bytes, and the key material may be such a handle too: [a derived key that is never bytes](#a-derived-key-that-is-never-bytes). |
+| `crypto.reveal(value)` | The value as it is, said to be meant to be seen or kept: the one way past [`H460`](#key-bytes-kept-or-shown). Nothing is added at run time. Does not wait, cannot fail. |
 | `crypto.argon2id(password, salt, {memory: 19456, time: 2, parallelism: 1, length: 32})` | The argon2id hash (RFC 9106), as hex. The options are optional and those are their defaults (memory in KiB). `bytes: true`, written out, gives `bytes` instead of hex (a key to derive others from: `H340` where the word is not written out, since what the call gives depends on it). `secret` and `data` are Argon2's own secret value and associated data, each a text or bytes. Mote's own wasm, run in a worker. |
 
 All of them work in a `server fn` too, the same (there `crypto.argon2id` runs
@@ -1138,6 +1255,8 @@ text `${opened}${failure(go) ?? ""}`
 | `crypto.aes.seal(key, nonce, data, {aad})` | AES-256-GCM (NIST SP 800-38D): the ciphertext and then its 16-byte tag, as `bytes`, 16 longer than `data` (a text, taken as UTF-8, or bytes). `key` is 32 bytes; `nonce` is 12, and is **never used twice with one key** (`crypto.randomBytes(12)` each time, or a count); `aad` (a text or bytes, optional) is what the sealing is bound to and must be given again to open. Nothing is added or derived: the bytes are AES-GCM's own, so another implementation opens them. |
 | `crypto.aes.open(key, nonce, sealed, {aad})` | What was sealed, as `bytes`. Fails, kind `"invalid"`, for one changed bit of the ciphertext, the tag, the `aad`, the nonce or the key, in the same words whichever it was. |
 | `crypto.aes.key(raw)` | The key as the browser keeps it (WebCrypto's non-extractable key): `crypto.aes.seal` and `crypto.aes.open` take it wherever they take the 32 bytes, and nothing reads its bytes back out. For a key that lives long: see [below](#a-key-that-cannot-be-read-back). |
+| `crypto.hkdf(material, {salt, info, as: "aes"})` | An AES key derived by the host and kept by it, never bytes: what `crypto.aes.key` gives, made of the 32 bytes HKDF would have given. `crypto.hkdf(material, {as: "hkdf"})` is key material to derive from again, kept the same way. [Below](#a-derived-key-that-is-never-bytes). |
+| `crypto.hkdf.key(raw)` | Key material (a passkey's PRF output, a shared secret) as the host keeps it: `crypto.hkdf` takes it in the place of bytes, and nothing reads them back out. |
 | `crypto.x25519.keyPair(seed?)` | `{private, public}`, 32 bytes each (RFC 7748). With a 32-byte `seed` the private key is the seed, the same pair each time; with none, 32 random bytes. |
 | `crypto.x25519.shared(private, public)` | The 32 bytes both sides come to. Fails (`"invalid"`) where they would be all zeros: a public key of small order, which gives every private key the same secret. Make a key of them with `crypto.hkdf`; never use them as they are. |
 | `crypto.ed25519.keyPair(seed?)` | `{private, public}`, 32 bytes each (RFC 8032): the private key is the 32-byte seed (given, or random), so the pair of a seed is the same each time. |
@@ -1196,10 +1315,11 @@ runtime: never a key, a nonce, what was sealed or what was to be opened.
 #### A key that cannot be read back
 
 `crypto.aes.key(raw)` hands the 32 bytes to the browser and gives a handle
-in their place:
+in their place (and `crypto.hkdf(…, {as: "aes"})` derives one with no bytes
+at all, [below](#a-derived-key-that-is-never-bytes)):
 
 ```text
-let vaultKey = crypto.aes.key(crypto.hkdf(material, {salt: "app/v1", info: "enc"})?)?
+let vaultKey = crypto.hkdf(material, {salt: "app/v1", info: "enc", as: "aes"})?
 let sealed = crypto.aes.seal(vaultKey, nonce, note, {aad: id})?
 db.set("vault-key", vaultKey)?        // kept as a key, in IndexedDB
 ```
@@ -1210,20 +1330,125 @@ db.set("vault-key", vaultKey)?        // kept as a key, in IndexedDB
 - `db.set` keeps it as it is, and `db.get` gives it back, still unreadable
   (IndexedDB stores WebCrypto keys whole). A `persist` state cannot: it would
   keep `{}`. An `off fn` may be handed one.
-- The bytes it was made from are still wherever the program left them: drop
-  them (let the name go) once the handle is made.
-- Only AES has one. X25519, Ed25519 and ML-KEM keys are bytes: a page that
+- The bytes it was made from (by `crypto.aes.key`) are still wherever the
+  program left them: drop them (let the name go) once the handle is made.
+  One derived `as: "aes"` was never bytes.
+- Only AES, and HKDF's key material, have one. X25519, Ed25519 and ML-KEM keys are bytes: a page that
   must show a public key, or keep an identity in a vault it encrypts, needs
   them as bytes, and ML-KEM's are Mote's own code's, which a browser's key
   store cannot hold.
 
-**Not written by Mote's `secret` machinery.** [`secret("KEY")`](back-end.md#secrets)
-is the back end's: its value is cut out of every log line there, and the
-compiler refuses a `server fn` that returns it. A key a page derives is a
-value like any other in the page, and nothing follows it. What keeps it in
-is the shape of the calls: they give `bytes`, which a text never shows by
-accident; failures never quote them; and a key that lives long can be a
-handle.
+#### A derived key that is never bytes
+
+`as: "aes"` asks HKDF for the key itself rather than its bytes: the host
+derives it (WebCrypto's `deriveKey`, in the page, in a worker and on the
+back end) and gives the handle that `crypto.aes.key` gives, so the derived
+key is never in the program's hands, nor in a script that got into the page.
+The key material may itself be a handle, so a chain of derivations stays
+handles from its first step:
+
+```mote
+// docs: whole
+state said = ""
+
+// A passkey's PRF output (here, 32 bytes for the example) held by the host at once; a key for
+// each use derived from it; none of them ever bytes.
+action go
+  let material = crypto.hkdf.key(crypto.randomBytes(32))?
+  let notes = crypto.hkdf(material, {salt: "app/v1", info: "notes", as: "aes"})?
+  let nonce = crypto.randomBytes(12)
+  let sealed = crypto.aes.seal(notes, nonce, "the plan", {aad: "note-1"})?
+  db.set("material", material)?
+  said = crypto.aes.open(notes, nonce, sealed, {aad: "note-1"})?.text()
+
+button "Derive and seal" press=go
+text `${said}${failure(go) ?? ""}`
+```
+
+- **`as: "aes"`**: an AES-256-GCM key, for `crypto.aes.seal` and
+  `crypto.aes.open`. It is the 32 bytes HKDF gives (so `length` is 32 or
+  unsaid: `H461` for another, written out): sealed under one nonce, it gives
+  the same bytes as `crypto.aes.seal(crypto.hkdf(…same…)?, …)`.
+- **`as: "hkdf"`**: key material to derive from again (the first `length`
+  bytes, 32 unsaid). WebCrypto derives no HKDF key from another, so the
+  runtime takes the bytes from the host, hands them straight back as a
+  handle and sets them to zero: the program never holds them, but for that
+  moment they are in the page's memory, where a script already in the page
+  could reach them as it could reach anything the page does.
+- **`crypto.hkdf.key(raw)`**: bytes the program has (a PRF output, a shared
+  secret) made key material the host keeps; drop the bytes afterwards.
+- `crypto.hkdf` with a handle and no `as` gives bytes, as it does of bytes.
+- `as` is written out where the call is (`H461`): what it gives depends on
+  it. An AES key is not key material, and HKDF material seals nothing
+  (`H462`, and at run time `"invalid"`).
+- Bun's WebCrypto has HKDF's `deriveKey`, so the back end does the same.
+
+**Tested** against RFC 5869's cases A.1, A.2 and A.3: the bytes are the
+RFC's, and a handle (by `as: "aes"`, and by `crypto.hkdf.key` then
+`as: "aes"`) seals what the RFC's first 32 bytes seal, byte for byte; a
+chain through `as: "hkdf"` seals as the chain of bytes does; each on the
+page, in a worker and on the back end (`tests/all.sh real_derived`).
+
+#### Key bytes kept or shown
+
+The compiler follows key bytes from where they are made to where they would
+be kept or seen in the clear, and refuses the program there (`H460`):
+
+```text
+error[H460]: the `persist` state `kept` would keep, in the clear, key bytes: what `crypto.hkdf` gave
+```
+
+- **Key bytes** are what these give: `crypto.hkdf` (with no `as`),
+  `crypto.pbkdf2`, `crypto.argon2id(…, {bytes: true})`,
+  `crypto.x25519.shared`, `crypto.mlkem768.decaps`, the `shared` of
+  `crypto.mlkem768.encaps`, the `private` of an X25519 or Ed25519 key pair,
+  the `decaps` and `seed` of an ML-KEM one, and a passkey's `prf.first` and
+  `prf.second`. Random bytes (`crypto.randomBytes`, `crypto.random`) are a
+  nonce or a salt as often as a key, so they count only where the program
+  uses them as a key somewhere (a key of `crypto.aes`, the material of
+  `crypto.hkdf` or `crypto.hkdf.key`, a seed of a key pair, a key of
+  `crypto.hmac`): no name is guessed from.
+- **Made of key bytes** is key bytes too: text made of them, `.hex()`,
+  `.slice(…)`, `bytes.join`, a record or a list holding them. What the host
+  makes of them is not: a ciphertext, a signature, a MAC, a hash, a handle,
+  `.length`, a comparison. A key pair's `public` (and an ML-KEM pair's
+  `encaps`, an encapsulation's `ciphertext`) are free.
+- **Where they may not go**: a `persist` state (localStorage), `store.set`,
+  `db.set` (IndexedDB: both are the browser's storage on disk, not
+  encrypted, readable by any script of the site), `log` and `log.*`,
+  `toast`, `fail`'s words and data, the page's text and attributes, the
+  props of a component of the kit, and the arguments of a `server fn` a page
+  calls. A handle may go to `db.set`, which keeps it whole.
+- **Across fns**: what a fn gives back is followed through each call, by
+  what that call hands it (a public key in, a public key out); a parameter
+  that some call hands key bytes is key bytes in all of that fn (one answer
+  for every call); random bytes handed to a parameter that is used as a key
+  are a key. A component's props are its parameters. The same in a page, a
+  worker and the back end.
+- **Not followed**: a value read back from where it was kept (a model's
+  row, `db`, a file, the back end's answer); what the kit's fns and
+  components do inside; a value put into a list or record and changed
+  through another name for it; `net`, `fs` and a model's rows on the back
+  end, which are not refused (a back end that keeps a key in a row seals it
+  with `crypto.seal`). Branches are not told apart: a name that holds key
+  bytes on one path holds them on all. `test` blocks are not read (they are
+  not shipped).
+- **When it is meant** (a recovery key shown once, a key written out for
+  another program, a test that compares derived bytes with a standard's):
+  `crypto.reveal(x)` is `x`, said to be meant. It is a call, not a comment,
+  so that it says which value and stays with it through every edit; nothing
+  of it is left at run time.
+
+This is the compiler's, not the run time's: nothing marks the bytes as the
+program runs, since a mark would be lost on the first `.slice`, on the way
+to a worker and on the way to the back end, and a log line that hid every
+32 bytes would hide hashes too.
+
+[`secret("KEY")`](back-end.md#secrets) is the back end's own: its value is
+cut out of every log line there, and the compiler refuses a `server fn`
+that returns it (`H136`). It is not extended to the page, whose keys are
+made as it runs, not named in its settings: the check above is the page's
+(and the back end's for the keys it derives).
 
 **Tested** against the standards' own vectors, each on the page, in a
 worker and on the back end: RFC 7748 (5.2, 6.1), RFC 8032 (7.1, TEST 1024
@@ -1281,7 +1506,8 @@ text `${said}${failure(ask) ?? ""}`
 | `crypto.jwt.sign(privateKey, claims, {alg, kid, typ})` | A token this back end signs: the claims as given (say `exp`, `iat`, `iss`, `aud` yourself, or use the [jwt extension](jwt.md)). HS256 takes `{secret: …}` as its key. |
 | `crypto.keyPair(alg)` | A new key pair for that alg: `{private, public, kid}`, two JWKs, each with `kid` (the public key's [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638) thumbprint), `alg` and `use: "sig"`. |
 | `crypto.thumbprint(jwk)` | A public key's RFC 7638 thumbprint, in base64url. |
-| `crypto.cert(pem)` | A certificate (X.509, `-----BEGIN CERTIFICATE-----`) read: `{publicKey, subject, issuer, notBefore, notAfter, serial, sha1, sha256}`. `publicKey` is PEM; `subject` and `issuer` are written as OpenSSL writes them (`C=GB, O=Shop, CN=shop.example`); the two times are ms; `sha1` and `sha256` are the certificate's fingerprints in hex (Microsoft's `x5t` is the SHA-1 one in base64url). **Nothing is checked**: not who issued it, not whether it holds now. A certificate in PEM is also taken wherever a public key is. |
+| `crypto.cert(pem)` | A certificate (X.509, `-----BEGIN CERTIFICATE-----`, or its DER as `bytes`) read whole: `{publicKey, subject, issuer, notBefore, notAfter, serial, sha1, sha256, …}` and what a chain is checked by ([below](#certificates-read-whole-and-their-chains)). `publicKey` is PEM; `subject` and `issuer` are written as OpenSSL writes them (`C=GB, O=Shop, CN=shop.example`); the two times are ms; `sha1` and `sha256` are the certificate's fingerprints in hex (Microsoft's `x5t` is the SHA-1 one in base64url). **Nothing is checked**: not who issued it, not whether it holds now. A certificate in PEM is also taken wherever a public key is. |
+| `crypto.cert.chain(leaf, intermediates, roots, {at})` | The certificate's chain, checked up to one of `roots`: `{root, rootSubject, path}`. Fails (kind `"invalid"`) saying why where none holds ([below](#certificates-read-whole-and-their-chains)). |
 | `crypto.seal(key, data, {aad})` | `data` (a text or bytes) sealed with AES-256-GCM, as bytes: for what is kept and must not be read by whoever reads the database (a refresh token, a second factor's secret). `key` is a [secret](back-end.md#secrets) of 16 bytes or more (`crypto.random(32)` makes one); `aad` is what it is bound to, a row's id say. What it gives is one byte that says the form (1), the 12-byte nonce (random, new each time), then the ciphertext and its 16-byte tag; the AES key is HKDF-SHA256 of the key given, so any long secret will do. |
 | `crypto.open(key, sealed, {aad})` | The bytes that were sealed (`.text()` for a text). Fails for anything this key and this `aad` did not seal, or that was changed by one bit. |
 
@@ -1323,7 +1549,9 @@ with HKDF), for what the back end alone seals and opens.
   `none`, and every `HS…`: a public key is never taken for a shared
   secret), or not HS256 against a secret; an `alg` that `algs` does not
   list, when it is given; a key of another kind than the token's `alg`, or
-  one that says another `alg` or a `use` that is not `sig`; a `kid` none of
+  one that says another `alg` or a `use` that is not `sig` (a key's `alg`
+  of `"Ed25519"`, the fully specified name of RFC 9864, is EdDSA's: Bun
+  1.4's WebCrypto writes it on an Ed25519 key it exports); a `kid` none of
   the keys has; a signature that is none of theirs; a token with no `exp`,
   or past it, or before its `nbf`, or whose `iat` is later than now (give
   or take `leeway` seconds, 60 unsaid); older by its `iat` than `maxAge`
@@ -1331,6 +1559,7 @@ with HKDF), for what the back end alone seals and opens.
   of a list); an `aud` (a text or a list) that does not include the one
   given (or one of those given). `iss` and `aud` are asked only when
   given: give them.
+- **A certificate's chain**: [below](#certificates-read-whole-and-their-chains).
 - Fetching a service's keys, keeping them for a while, and what a sign-in
   with another service does with the claims are the
   [oauth extension](oauth.md)'s; a back end that issues tokens of its own
@@ -1338,6 +1567,68 @@ with HKDF), for what the back end alone seals and opens.
 - The published examples these are checked against (RFC 7515 A.1 and A.3,
   RFC 8037 A.3 and A.4) and every token made to be refused are in
   `tests/identity/vectors.mote` (`tests/all.sh real_identity_vectors`).
+
+### Certificates read whole, and their chains
+
+On the back end (`runtime/server/sign.mote`, the part `X509`, carried only by
+a program that reads a certificate). `crypto.cert(given)` takes PEM text or
+the DER as `bytes` (as a WebAuthn statement's `x5c` and a token's header
+carry them), and gives, beside the fields above:
+
+| | |
+|---|---|
+| `der`, `pem` | The certificate, both ways. |
+| `tbs`, `signature`, `sigAlg` | What its issuer signed (the DER of its `tbsCertificate`), the signature (for ECDSA, the DER sequence: `crypto.verify(issuer.publicKey, c.tbs, c.signature, {alg: c.sigAlg, der: true})`), and how: `"ES256"`, `"ES384"`, `"ES512"`, `"RS256"`, `"RS384"`, `"RS512"`, `"RS1"`, `"PS256"` (and PSS's other hashes), `"EdDSA"`, or the OID of one not known here. |
+| `subjectDer`, `issuerDer` | The two names as DER, for matching a certificate to its issuer exactly. |
+| `version`, `jwk` | 1 or 3; the public key as a JWK (`{kty, crv, x, y}` or `{kty, n, e}`). |
+| `ca`, `pathLen` | The basic constraints: whether it is a CA, and how many CAs may stand below it (`-1`: unsaid). |
+| `keyUsage`, `extKeyUsage` | `["digitalSignature", "keyCertSign", …]`; the extended key usages as OIDs. |
+| `altNames` | The names it is also for: `"dns:shop.example"`, `"email:…"`, `"uri:…"`, `"ip:…"`, `"dir:C=US, 2.23.133.2.1=id:…"`. |
+| `aaguid`, `transports` | The FIDO extensions: the AAGUID it is of (`1.3.6.1.4.1.45724.1.1.4`, `""` for none) and the transports (`1.3.6.1.4.1.45724.2.1.1`: `"usb"`, `"nfc"`, `"ble"`, `"bt"`, `"internal"`). |
+| `android`, `appleNonce` | Android's key description (`1.3.6.1.4.1.11129.2.1.17`): `{version, securityLevel, challenge, software, tee}`, each list `{purposes, origin, allApplications}`; Apple's anonymous attestation nonce (`1.2.840.113635.100.8.2`). `none` where absent. |
+| `extensions` | Every extension as it came: `[{oid, critical, value}]`. |
+
+`crypto.cert.chain(leaf, intermediates, roots, {at})` finds the path from
+`leaf` up through `intermediates` (in any order; some may go unused) to one
+of `roots`, and checks along it:
+
+- each certificate's signature, by its issuer's key: ECDSA on P-256, P-384
+  and P-521 (SHA-256, -384, -512), RSA PKCS #1 v1.5 and RSA-PSS (its hash
+  and salt read from its parameters), Ed25519. **A signature with SHA-1 is
+  refused**, as is an algorithm not named here;
+- each certificate's validity at `at` (ms; unsaid, now: the back end's
+  clock, which a test's `clock` sets);
+- each certificate **between** the leaf and the root: a CA (basic
+  constraints, for a version 3 certificate), whose key usage, when it has
+  one, lets it sign certificates, and whose path length allows the CAs
+  below it;
+- no certificate on the path has a critical extension that is not
+  understood here (RFC 5280 4.2; the ones understood are basic
+  constraints, key usage, extended key usage, alternative names, policies,
+  the key identifiers, CRL distribution points and authority information
+  access).
+
+**A root is a name and a key** the program trusts, as RFC 5280 6.1 takes a
+trust anchor: its own constraints are not asked of it (a maker's
+self-signed batch certificate, which says it is no CA, may be named as a
+root), and the leaf itself may be one of them. A certificate is PEM (a text
+may hold several), DER `bytes`, or a list of either. What it gives:
+`root`, the root's SHA-256 fingerprint (hex); `rootSubject`, its name;
+`path`, each certificate's fingerprint from the leaf to the root. Where no
+path holds it fails with the first reason found: `that certificate's chain
+does not hold: "CN=…" ended at 2021-01-01T00:00:00Z`, `… is not "…"'s`
+(a signature), `… and it is not a CA`, `nothing given issued "…"`.
+
+Not checked: **revocation** (CRLs, OCSP: a revoked certificate is not
+known here), name constraints and policies (a certificate that makes
+either critical is refused, as not understood). Tested by
+`tests/attest/certs.mote` against chains OpenSSL makes for each run
+(`tests/attest/make.sh`: a chain that holds with each signature kind,
+another root, a root of the same name and another key, one that has
+ended, a leaf used as a CA, a path too long, one bit of a signature or of
+what was signed changed, a critical extension not understood), and by
+real authenticators' chains up to Apple's and Google's roots
+([second-factor.md](second-factor.md#attestation-checked)); `tests/all.sh real_attest`.
 
 ## cbor
 

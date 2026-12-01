@@ -136,8 +136,8 @@ gcloudPushApps(user, {title, body, url, data, tag})?     each app: FCM, or APNs
 not one fn. A token FCM says is UNREGISTERED, or APNs answers 410, is
 forgotten.
 
-APNs speaks only HTTP/2. **Bun's fetch does not** (Bun 1.2.20 fails against
-a server that speaks only HTTP/2), so `net.send` has `http2: true`, over
+APNs speaks only HTTP/2. **Bun's fetch does not** (Bun 1.2.20 and 1.4.5 fail
+against a server that speaks only HTTP/2), so `net.send` has `http2: true`, over
 `node:http2`, which apns.mote uses. Without an APNs key, register iOS
 tokens with FCM, which has its own APNs key (uploaded in Firebase).
 Settings: `APNS_KEY` (the .p8, a secret that may be unset), `APNS_KEY_ID`,

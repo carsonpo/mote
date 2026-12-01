@@ -1,7 +1,9 @@
 // An SMTP server (RFC 5321) on `server listen`: ESMTP with STARTTLS (RFC 3207), SIZE (RFC 1870),
 // PIPELINING (RFC 2920), 8BITMIME (RFC 6152), SMTPUTF8 (RFC 6531), CHUNKING (BDAT, RFC 3030) and
 // ENHANCEDSTATUSCODES (RFC 2034). The program says who it takes mail for and what becomes of a
-// message; the body is written to a file in the data folder as it comes, never held whole.
+// message; the body is written to a file in the data folder as it comes, never held whole:
+// a plain file (unsaid), a file sealed as it is written, or bytes held in memory up to SIZE
+// (`smtpSpool`).
 //
 //   use "pkg:mail/server.mote"
 //
@@ -10,7 +12,7 @@
 //     return smtpRefuse("5.1.1 no such mailbox here")
 //
 //   fn smtpMessage(m: SmtpMessage): SmtpAnswer
-//     let r = fs.open(m.path)?
+//     let r = smtpOpen(m)?
 //     let parsed = mailParse(r)?
 //     …
 //     return smtpAccept()
@@ -37,9 +39,11 @@ shape SmtpSession
   // The recipients taken so far.
   to: string[]
 
-// A message taken whole: its envelope, and its bytes in a file of the data folder (`path`),
-// a `Received:` field first. The file is deleted once `smtpMessage` has answered: move it
-// (`fs.move`) or copy what is wanted before.
+// A message taken whole: its envelope, and its bytes, a `Received:` field first: in a file of
+// the data folder (`path`; sealed where `spool` is "sealed"), or in `data` where it is
+// "memory". `key` is a sealed one's key of its own, where the program gives none: a key the
+// host keeps, which nothing reads back out. `smtpOpen(m)` reads it whichever it is. The file is
+// deleted once `smtpMessage` has answered: move it (`fs.move`) or copy what is wanted before.
 shape SmtpMessage
   id: string
   session: SmtpSession
@@ -48,6 +52,9 @@ shape SmtpMessage
   path: string
   size: number
   at: number
+  spool: string
+  data: bytes?
+  key: json
 
 // An answer: a code and its words (the enhanced status code first, "2.0.0 Ok").
 shape SmtpAnswer
@@ -74,6 +81,17 @@ wants fn smtpName(): string = env("SMTP_NAME") == "" ? "mote.localhost" : env("S
 
 // The largest message it takes, in bytes (SMTP_MAX, else 25 MB): said in EHLO, refused past it.
 wants fn smtpMax(): number = Number(env("SMTP_MAX")) > 0 ? Number(env("SMTP_MAX")) : 26214400
+
+// Where an arriving body is kept until `smtpMessage` has answered (SMTP_SPOOL, else "file"):
+// "file", a plain file of the data folder; "sealed", a file encrypted as it is written
+// (`fs.writer(path, {seal})`), a chunk at a time, so that no byte of it is on the disk in the
+// clear; "memory", bytes held in memory, never on the disk, up to `smtpMax()` (past it, 552).
+wants fn smtpSpool(): string = env("SMTP_SPOOL") == "" ? "file" : env("SMTP_SPOOL")
+
+// The key a sealed spool is sealed with: 32 bytes, or what `crypto.aes.key` gave; asked for each
+// message. Unsaid (none), a key of the message's own, made at random and held only while it is
+// taken: what is left on the disk by a crash, or kept by `fs.move`, nobody can read.
+wants fn smtpSpoolKey(): json = none
 
 // Whether STARTTLS is offered (the listener has a certificate: SMTP_TLS=off says it has none),
 // and whether mail is taken only after it (SMTP_REQUIRE_TLS=1: a submission port's rule; never
@@ -134,7 +152,9 @@ fn smtpServe(c: socket, o: SmtpOptions?)
   let inMail = false
   let bad = 0
   // BDAT: the chunks so far, to a spool file of the message.
+  let spool = smtpSpool()
   let chunked: writer? = none
+  let chunkedSpool: SmtpSpooled? = none
   let chunkedPath = ""
   let chunkedSize = 0
   let chunkedOver = false
@@ -278,11 +298,19 @@ fn smtpServe(c: socket, o: SmtpOptions?)
       if chunked != none
         smtpSay(c, 503, "5.5.1 BDAT has begun: end it with BDAT n LAST")?
         continue
-      smtpSay(c, 354, "Go ahead: end with a line of one dot")?
       let id = `${now()}-${crypto.random(6)}`
       let path = `smtp/spool/${id}.eml`
-      let w = fs.writer(path)?
-      w.write(smtpReceived(s, name, id, c.tls))?
+      let sp = smtpSpoolStart(spool, path) else err => smtpSpoolFailed(id, err.kind)
+      if sp == none
+        smtpSay(c, 451, "4.3.0 The message cannot be kept now: try again later")?
+        continue
+      let w = sp.writer
+      let held = sp.held
+      smtpSay(c, 354, "Go ahead: end with a line of one dot")?
+      if w != none
+        w.write(smtpReceived(s, name, id, c.tls))?
+      else
+        held.add(smtpReceived(s, name, id, c.tls))
       let size = 0
       let over = false
       let ended = false
@@ -298,16 +326,25 @@ fn smtpServe(c: socket, o: SmtpOptions?)
         let out = body.length > 0 && body[0] == 46 ? body.slice(1) : body
         size += out.length + 2
         if size > max
+          // (Past it, nothing more is kept, and what was held in memory is let go at once.)
+          if !over held.clear()
           over = true
           continue
-        w.write(out)?
-        w.write("\r\n")?
-      w.close()?
+        if w != none
+          w.write(out)?
+          w.write("\r\n")?
+        else
+          held.add(out).add("\r\n")
+      if w != none w.close()?
       if !ended
-        fs.del(path) else none
+        if w != none
+          fs.del(path) else none
+        held.clear()
         return
-      let answer = over ? {code: 552, text: `5.3.4 That is larger than ${max} bytes`} : smtpTake(s, id, path, w.size)
-      fs.del(path) else none
+      let answer = over ? {code: 552, text: `5.3.4 That is larger than ${max} bytes`} : smtpTake(s, id, sp, w?.size ?? held.length)
+      if w != none
+        fs.del(path) else none
+      held.clear()
       smtpSay(c, answer.code, answer.text)?
       s = {...s, from: "", to: [], utf8: false, body: "", size: 0}
       inMail = false
@@ -324,32 +361,51 @@ fn smtpServe(c: socket, o: SmtpOptions?)
         smtpSkip(c, n)?
         smtpSay(c, 503, inMail ? "5.5.1 No recipient was taken" : "5.5.1 MAIL first")?
         continue
-      let id = `${now()}-${crypto.random(6)}`
-      if chunked == none
+      if chunkedSpool == none
+        let id = `${now()}-${crypto.random(6)}`
         chunkedPath = `smtp/spool/${id}.eml`
-        let w = fs.writer(chunkedPath)?
-        w.write(smtpReceived(s, name, id, c.tls))?
-        chunked = w
+        let got = smtpSpoolStart(spool, chunkedPath) else err => smtpSpoolFailed(id, err.kind)
+        if got == none
+          smtpSkip(c, n)?
+          smtpSay(c, 451, "4.3.0 The message cannot be kept now: try again later")?
+          s = {...s, from: "", to: [], utf8: false, body: "", size: 0}
+          inMail = false
+          continue
+        let sp: SmtpSpooled = {...got, id}
+        let first = sp.writer
+        if first != none
+          first.write(smtpReceived(s, name, id, c.tls))?
+        else
+          sp.held.add(smtpReceived(s, name, id, c.tls))
+        chunked = first
+        chunkedSpool = sp
         chunkedSize = 0
         chunkedOver = false
+      let sp = chunkedSpool
+      if sp == none continue
       let w = chunked
-      if w == none continue
       let left = n
       while left > 0
         let piece = c.read(Math.min(left, 65536))?
         left -= piece.length
         chunkedSize += piece.length
         if chunkedSize > max
+          if !chunkedOver sp.held.clear()
           chunkedOver = true
-        else
+        else if w != none
           w.write(piece)?
+        else
+          sp.held.add(piece)
       if !last
         smtpSay(c, 250, `2.0.0 ${n} bytes taken`)?
         continue
-      w.close()?
-      let answer = chunkedOver ? {code: 552, text: `5.3.4 That is larger than ${max} bytes`} : smtpTake(s, id, chunkedPath, w.size)
-      fs.del(chunkedPath) else none
+      if w != none w.close()?
+      let answer = chunkedOver ? {code: 552, text: `5.3.4 That is larger than ${max} bytes`} : smtpTake(s, sp.id, sp, w?.size ?? sp.held.length)
+      if w != none
+        fs.del(chunkedPath) else none
+      sp.held.clear()
       chunked = none
+      chunkedSpool = none
       smtpSay(c, answer.code, answer.text)?
       s = {...s, from: "", to: [], utf8: false, body: "", size: 0}
       inMail = false
@@ -366,9 +422,52 @@ fn smtpSkip(c: socket, n: number)
     let piece = c.read(Math.min(left, 65536))?
     left -= piece.length
 
+// Where a message is being kept as it arrives: a file written plain or sealed (`writer`, at
+// `path`, sealed under `key`), or bytes held in memory (`held`).
+shape SmtpSpooled
+  id: string
+  spool: string
+  path: string
+  writer: writer?
+  held: buffer
+  key: json
+
+// The spool of one message, as `smtpSpool()` says: none where it cannot be kept (a spool
+// nobody knows; a sealed one whose key is no key), said in the log.
+fn smtpSpoolStart(spool: string, path: string): SmtpSpooled?
+  if spool == "memory"
+    return {id: "", spool, path: "", writer: none, held: bytes.buffer(), key: none}
+  if spool == "sealed"
+    // (The program's key is asked for again to read it, and never kept in the message; a key
+    // of the message's own is, as a key the host keeps, which nothing reads back out.)
+    let given = smtpSpoolKey()?
+    let own = given == none ? crypto.aes.key(crypto.randomBytes(32))? : none
+    let w = fs.writer(path, {seal: own ?? given})?
+    return {id: "", spool, path, writer: w, held: bytes.buffer(), key: own}
+  if spool == "file"
+    let w = fs.writer(path)?
+    return {id: "", spool, path, writer: w, held: bytes.buffer(), key: none}
+  log.warn("smtp: SMTP_SPOOL (smtpSpool) is \"file\", \"sealed\" or \"memory\"", {spool})
+  return none
+
+fn smtpSpoolFailed(id: string, kind: string): SmtpSpooled?
+  // (The kind, and no more.)
+  log.warn("smtp: the message could not be spooled", {id, kind})
+  return none
+
+// A message taken, read a piece at a time, whichever way it was kept: its file, decrypted a
+// chunk at a time where it was sealed, or the bytes held in memory.
+fn smtpOpen(m: SmtpMessage): reader
+  let data = m.data
+  if data != none return fs.open(data)?
+  if m.spool == "sealed" return fs.open(m.path, {seal: m.key ?? smtpSpoolKey()?})?
+  return fs.open(m.path)?
+
 // The message, handed to the program: its answer, or a 451 when it failed.
-fn smtpTake(s: SmtpSession, id: string, path: string, size: number): SmtpAnswer
-  let m: SmtpMessage = {id, session: s, from: s.from, to: s.to, path, size, at: now()}
+fn smtpTake(s: SmtpSession, id: string, sp: SmtpSpooled, size: number): SmtpAnswer
+  let data = sp.writer == none ? sp.held.bytes() : none
+  sp.held.clear()
+  let m: SmtpMessage = {id, session: s, from: s.from, to: s.to, path: sp.path, size, at: now(), spool: sp.spool, data, key: sp.key}
   let said = smtpMessage(m) else err => smtpFailed(id, err)
   return said
 

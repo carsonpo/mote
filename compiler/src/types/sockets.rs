@@ -275,33 +275,6 @@ impl Checker {
                 }
                 Y::Fail(Box::new(Y::Bytes))
             }
-            ("crypto", "hkdf") => {
-                let fix = "crypto.hkdf(key, {salt, info: \"mote push\", length: 32})?: bytes";
-                match args {
-                    [key] | [key, _] => {
-                        self.data_arg(Some(key), "`crypto.hkdf`", p);
-                        if let Some(how) = args.get(1) {
-                            let data = || Y::Opt(Box::new(Y::Unknown));
-                            let t = Y::Rec(vec![
-                                ("salt".into(), data()),
-                                ("info".into(), data()),
-                                ("length".into(), opt(Y::Num)),
-                                ("kind".into(), opt(Y::Str)),
-                            ]);
-                            self.fit(how, &t, "how `crypto.hkdf` is made");
-                            if let Expr::Object(fs) = how {
-                                if let Some((_, kind)) = fs.iter().find(|(k, _)| k == "kind") {
-                                    self.hash_kind(Some(kind), fix, p, false);
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        self.err(p, "H064", "`crypto.hkdf` takes the key material and {salt, info, length}", Some(fix))
-                    }
-                }
-                Y::Fail(Box::new(Y::Bytes))
-            }
             ("crypto", "encrypt" | "decrypt") => {
                 let fix = "crypto.encrypt(publicKey, data, {alg: \"RSA-OAEP-256\"})?; crypto.decrypt(privateKey, sealed, {alg: \"RSA-OAEP-256\"})?";
                 match args {

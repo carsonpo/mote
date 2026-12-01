@@ -15,7 +15,7 @@
 // `ZPI`) and `W` (a battery's call): an `off fn` that reads a file is sent
 // them by name, as it is sent `crypto`'s.
 
-host Blob, TextEncoder, TextDecoder, DataView, W
+host Blob, TextEncoder, TextDecoder, DataView, W, crypto, CryptoKey
 
 part RDR
   // A reader over a source: what `fs.open`, `zip.open`, `zip.gunzipStream` and
@@ -600,3 +600,176 @@ part TAR needs RDR
         })
         return Object.assign(current, {name, kind: what, modified})
     return {next: nextEntry, close: () => r.close()}
+
+// Sealed files: `fs.writer(path, {seal: key})` writes a file encrypted as it is made, and
+// `fs.open(file, {seal: key})` reads one back, decrypted a chunk at a time (docs/data.md,
+// "Sealed files", has the format). AES-256-GCM, the host's, in chunks of 64 KiB:
+//
+//   header   "moteseal" (8 bytes), version 1, log2 of the chunk size (16), two zero bytes,
+//            a random nonce N (12 bytes): 24 bytes, the bound data (AAD) of every chunk
+//   key      the file's own: the first 32 bytes of AES-256-GCM under the key given, nonce N,
+//            over 32 zero bytes (AES_K(N‖2) ‖ AES_K(N‖3)); the tag is let go
+//   chunk i  AES-256-GCM under the file's key, nonce = i as 11 bytes big-endian ‖ 1 for the
+//            last chunk, 0 for any other; 65,536 bytes of the file and the 16-byte tag; the
+//            last chunk 0 to 65,536 bytes (empty only for an empty file)
+//
+// The chunk's place in its nonce, and the last one marked, make a chunk moved, dropped, put
+// twice or cut off fail as surely as a changed bit. What is held as plain bytes is one chunk,
+// zeroed when the writer or the reader is closed.
+part SLD needs RDR FSO FWR
+  // The header's fields, and the file's own key made of the key given: {key, head}.
+  fn sealKey(key, head, what) as SLK
+    let held = typeof CryptoKey != "undefined" && key instanceof CryptoKey
+    if !held && (!(key instanceof Uint8Array) || key.length != 32)
+      throw Object.assign(Error(what + ": the seal is a key of 32 bytes (AES-256), or what crypto.aes.key gave"), {said: 1, sort: "invalid"})
+    let master = held ? key : wait crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"])
+    let stream = new Uint8Array(wait crypto.subtle.encrypt({name: "AES-GCM", iv: head.subarray(12, 24), tagLength: 128}, master, new Uint8Array(32)))
+    let own = wait crypto.subtle.importKey("raw", stream.subarray(0, 32), "AES-GCM", false, ["encrypt", "decrypt"])
+    stream.fill(0)
+    return own
+
+  // Chunk i's nonce: i as 11 bytes, the big end first, and whether it is the last.
+  fn sealNonce(i, last) as SLN
+    let n = new Uint8Array(12)
+    let k = i
+    for j in 10..=0 by -1
+      n[j] = k % 256
+      k = Math.floor(k / 256)
+    n[11] = last ? 1 : 0
+    return n
+
+  // `fs.writer(path, {seal})`: the file written sealed, a chunk at a time.
+  fn sealWriter(path, how) as SLW
+    let what = "fs.writer"
+    if how?.append
+      throw Object.assign(Error(what + ": a sealed file is written whole, from its start: it cannot be appended to"), {said: 1, sort: "invalid"})
+    let chunk = 1 << 16
+    let head = new Uint8Array(24)
+    head.set(new TextEncoder().encode("moteseal"), 0)
+    head[8] = 1
+    head[9] = 16
+    crypto.getRandomValues(head.subarray(12, 24))
+    let key = wait SLK(how.seal, head, what)
+    let inner = wait FWR(path, none)
+    let held = new Uint8Array(chunk)
+    let fill = 0
+    let index = 0
+    let size = 0
+    let closed = false
+    fn seal(last)
+      let made = new Uint8Array(wait crypto.subtle.encrypt({name: "AES-GCM", iv: SLN(index, last), additionalData: head, tagLength: 128}, key, held.subarray(0, fill)))
+      index += 1
+      fill = 0
+      wait inner.write(made)
+    wait inner.write(head)
+    return {
+      path
+      get size() => size
+      write: async data =>
+        if closed
+          throw Object.assign(Error("fs.writer: `" + path + "` was closed"), {said: 1, sort: "closed"})
+        let bytes = typeof data == "string" ? new TextEncoder().encode(data) : data
+        let at = 0
+        while at < bytes.length
+          // (A full chunk is sealed only once more comes: until then it may be the last.)
+          if fill == chunk
+            wait seal(false)
+          let k = Math.min(chunk - fill, bytes.length - at)
+          held.set(bytes.subarray(at, at + k), fill)
+          fill += k
+          at += k
+          size += k
+      close: async () =>
+        if !closed
+          closed = true
+          try
+            wait seal(true)
+          finally
+            held.fill(0)
+          wait inner.close()
+    }
+
+  // `fs.open(file, {seal})`: a reader of a sealed file, decrypted a chunk at a time. The last
+  // chunk is opened first, so a file cut short fails here and its size is known.
+  fn sealOpen(file, how) as SLO
+    let what = "fs.open"
+    let base = wait FSO(file)
+    let name = typeof file == "string" ? file : file?.name ?? "bytes"
+    fn damaged(words) = Object.assign(Error(what + ": `" + name + "` " + words), {said: 1, sort: "damaged"})
+    let wrong = "was not sealed with this key, or was changed, cut short or put out of order since"
+    try
+      let head = wait base.readAt(0, 24)
+      if head.length < 24 || new TextDecoder().decode(head.subarray(0, 8)) != "moteseal"
+        throw damaged("is not a sealed file")
+      if head[8] != 1 || head[9] != 16 || head[10] || head[11]
+        throw Object.assign(Error(what + ": `" + name + "` is sealed in a form this version does not read"), {said: 1, sort: "unsupported"})
+      let key = wait SLK(how.seal, head, what)
+      let chunk = 1 << 16
+      let whole = chunk + 16
+      let body = base.size - 24
+      let count = Math.ceil(body / whole)
+      if body < 16 || body % whole > 0 && body % whole < 16
+        throw damaged(wrong)
+      let size = body - 16 * count
+      // The chunk held as plain bytes, and which it is.
+      let plain = none
+      let which = -1
+      fn open(i)
+        if i == which
+          return plain
+        let sealed = wait base.readAt(24 + i * whole, whole)
+        let got = none
+        try
+          got = new Uint8Array(wait crypto.subtle.decrypt({name: "AES-GCM", iv: SLN(i, i == count - 1), additionalData: head, tagLength: 128}, key, sealed))
+        catch
+          throw damaged(wrong)
+        if i < count - 1 && got.length != chunk
+          throw damaged(wrong)
+        plain?.fill(0)
+        plain = got
+        which = i
+        return got
+      // (The last chunk now: a file cut short at a chunk's edge has a last chunk that says it is not.)
+      wait open(count - 1)
+      let at = 0
+      // Bytes from `offset`, at most what is left of its chunk and `n`.
+      fn from(offset, n)
+        if offset >= size || n <= 0
+          return none
+        let i = Math.floor(offset / chunk)
+        let got = wait open(i)
+        let k = offset - i * chunk
+        return got.slice(k, Math.min(got.length, k + n))
+      return RDR({
+        name
+        size
+        pull: async want =>
+          let got = wait from(at, want)
+          if got != none
+            at += got.length
+          return got
+        jump: async offset => at = offset
+        range: async (offset, n) =>
+          let parts = []
+          let length = 0
+          while length < n
+            let got = wait from(offset + length, n - length)
+            if got == none
+              break
+            parts.push(got)
+            length += got.length
+          let out = new Uint8Array(length)
+          let k = 0
+          for p in parts
+            out.set(p, k)
+            k += p.length
+          return out
+        close: () =>
+          plain?.fill(0)
+          plain = none
+          which = -1
+          base.close()
+      })
+    catch e
+      base.close()
+      throw e

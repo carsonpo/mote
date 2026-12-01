@@ -96,7 +96,7 @@ hook, a type, `Command` is the model).
 | `tags: string[]`, `place: {lat: number, lon: number}`, a shape, `json` | Kept as JSON; typed on the way in and out. Cannot be filtered or ordered on. |
 | `data: bytes` | A blob, kept in the row and sent with it. |
 | `photo: file` | A file: its bytes in the data folder, `{id, name, type, size, url}` in the row ([below](#files)). `model` only. |
-| `email: string unique` | No two rows the same. |
+| `email: string unique` | No two rows the same: a second fails with the kind `"taken"` ([a create that loses](back-end.md#a-create-that-loses-taken)). |
 | `room: Room cascade` | When the room is removed, so are these rows. `restrict` (the default) refuses to remove a room that has them; `clear` sets a `Room?` to none. |
 | `secret: string hidden` | Never sent to the page, and the page cannot filter, order on, or give it: not by the model's operations, and not in what a `server fn` returns ([below](#what-a-server-fn-returns)). In the row's type it is `string?`, since a page never has it. |
 | `who: Member = me private` | Whose the row is, kept from everyone else: the page of the person it names is given it, any other page `none` ([below](#a-private-field)). In the row's type it is `string?`. |
@@ -677,7 +677,8 @@ name taken by a row the page does not hold, a `before` hook that fails):
    end has, whatever else happened meanwhile.)
 2. The failure goes to whoever was to hear it: the `else` written beside
    the write runs (`reword` above); with `?`, the action the write stands in
-   has it (`failure(send)`, with its `kind` and `data`), and if nothing
+   has it (`failure(send)`, with its `kind` and `data`: `"taken"` and
+   `{model, fields}` for a `unique` value another row has), and if nothing
    reads that action's failure, `on failure` hears it.
 3. **Nothing else the action did after that line is undone.** `send` above
    has cleared the draft by the time the refusal arrives, and it stays
@@ -1032,9 +1033,13 @@ them, a row that is not there:
 | a `live` value it could be in | nothing: neither the row, nor its key, nor a value that says it changed |
 
 A row they may read but not change: `you may not change this T`. A unique
-value held by a row they may read: `email is taken`. A `check`: its own
+value held by a row they may read: `email is taken`, of the kind `"taken"`
+with `data: {model: "T", fields: ["email"]}` (a key: `there is already a T
+with that id`; a `unique a, b`: `a and b is taken`). A `check`: its own
 words. All of these are failures the page settles (`else`, `failure(…)`),
-answered with status 422.
+answered with status 422. (`taken` is the one kind among them that is not
+`"said"`: a create that loses can be told from any other refusal,
+[back-end.md](back-end.md#a-create-that-loses-taken).)
 
 ### Files
 

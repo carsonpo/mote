@@ -174,6 +174,21 @@ fn stays(el: &El) -> bool {
     !el.attrs.iter().any(|a| a.name == "download" || a.name == "target")
 }
 
+/// Whether a `richtext` anywhere in the markup, components' included, says `log=`: then the
+/// editor's hooks for a list of edits several people make are written into the page (`if
+/// TOGETHER` in runtime/page/richtext.mote), and not otherwise.
+pub fn says_together(body: &Body) -> bool {
+    fn nodes(ns: &[Node]) -> bool {
+        ns.iter().any(|n| match n {
+            Node::El(el) => (el.tag == "richtext" && el.attrs.iter().any(|a| a.name == "log")) || nodes(&el.children),
+            Node::If(_, a, b, _) => nodes(a) || nodes(b),
+            Node::For { body, .. } | Node::Route { body, .. } => nodes(body),
+            _ => false,
+        })
+    }
+    nodes(&body.view) || body.items.iter().any(|it| matches!(it, Item::Component { body, .. } if says_together(body)))
+}
+
 /// Whether any markup here, components included, uses `route`.
 /// Whether a `root` anywhere in the markup, components' included, says `unsaved=`: then `go` asks
 /// first (part UNS).
@@ -1120,18 +1135,39 @@ impl Gen {
             // Where `re`'s engine is a file of the build (lazy.rs): a component whose own code
             // can run a pattern is drawn once the engine is here (at once, when it is), and one
             // that draws such a component asks for it now.
-            if !std::mem::take(&mut self.re_open) && self.re_gate.contains(&el.tag) {
+            // (The charsets battery likewise, for a `b.text` that can read a legacy multi-byte
+            // set; a component that needs both is drawn once both are here.)
+            let (re, cs) = (self.re_gate.contains(&el.tag), self.cs_gate.contains(&el.tag));
+            if !std::mem::take(&mut self.re_open) && (re || cs) {
                 self.u("I");
-                self.u("REQ");
+                let here = match (re, cs) {
+                    (true, false) => {
+                        self.u("REQ");
+                        "REQ"
+                    }
+                    (false, true) => {
+                        self.u("CSQ");
+                        "CSQ"
+                    }
+                    _ => {
+                        self.u("REQ");
+                        self.u("CSQ");
+                        "()=>REQ()&CSQ()"
+                    }
+                };
                 self.re_open = true;
                 let drawn = self.frag(&[Node::El(el.clone())]);
                 self.re_open = false;
-                out.push_str(&format!("I({parent},REQ,{drawn},0);"));
+                out.push_str(&format!("I({parent},{here},{drawn},0);"));
                 return;
             }
             if self.re_warm.contains(&el.tag) {
                 self.u("REQ");
                 out.push_str("REP();");
+            }
+            if self.cs_warm.contains(&el.tag) {
+                self.u("CSQ");
+                out.push_str("CSP();");
             }
             return self.instance(el, parent, out);
         }
@@ -1450,6 +1486,9 @@ impl Gen {
             }
             if w.sec == "RX" {
                 self.richtext_said(el);
+                if el.attrs.iter().any(|a| a.name == "log") {
+                    self.u("RXL");
+                }
                 // A paste of HTML is cleaned by the `html` battery first, in the worker pool.
                 self.u("HT");
                 self.off_used = true;
@@ -1582,9 +1621,23 @@ impl Gen {
     }
 
     /// What a `richtext` is given that can be refused as the program is built: a document that
-    /// nothing would keep (`H400`), a tool it has not (`H401`).
+    /// nothing would keep (`H400`), a tool it has not (`H401`), a list of edits with nothing to
+    /// send this editor's to it, or the other way round (`H500`).
     fn richtext_said(&mut self, el: &El) {
         let said = |n: &str| el.attrs.iter().find(|a| a.name == n);
+        match (said("log"), said("send")) {
+            (Some(a), None) => {
+                let msg = "the `richtext` takes others' edits from `log=`, and nothing sends its own: they would never reach the others";
+                let fix = "hear them with `send=`: `richtext log=entries send=post`, where `post` seals the unit and stores it";
+                self.err(a.pos, "H500", msg, Some(fix));
+            }
+            (None, Some(a)) => {
+                let msg = "the `richtext` sends its edits with `send=`, and has no `log=` to take them back from: it would send one and wait for ever";
+                let fix = "give it the list the server keeps: `richtext log=entries send=post`";
+                self.err(a.pos, "H500", msg, Some(fix));
+            }
+            _ => {}
+        }
         if let Some(a) = said("value") {
             let heard = ["input", "change", "edit"].iter().any(|n| said(n).is_some());
             if !self.assignable(&a.val) && !heard {

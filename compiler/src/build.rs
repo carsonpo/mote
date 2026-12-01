@@ -45,6 +45,8 @@ const PDF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pdf.wasm"));
 const HTMLB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/html.wasm"));
 /// The `re` engine (`batteries/re`), for `re.*` on a page and on the back end.
 const RE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/re.wasm"));
+/// The legacy multi-byte character sets' decoders (batteries/charsets).
+const CHARSETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/charsets.wasm"));
 /// SQLite as its own project builds it, pinned (`batteries/sqlite/README.md`),
 /// and the JavaScript that drives it.
 const SQLITE: &[u8] = include_bytes!("../../batteries/sqlite/sqlite3.wasm");
@@ -70,7 +72,7 @@ pub struct Battery {
 pub fn batteries() -> &'static [Battery] {
     static ALL: std::sync::OnceLock<Vec<Battery>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let wasm: [(&'static str, &'static [u8]); 19] = [
+        let wasm: [(&'static str, &'static [u8]); 20] = [
             ("argon2", ARGON2),
             ("mlkem", MLKEM),
             ("pow", POW),
@@ -89,6 +91,7 @@ pub fn batteries() -> &'static [Battery] {
             ("pdf", PDF),
             ("re", RE),
             ("html", HTMLB),
+            ("charsets", CHARSETS),
             ("sqlite", SQLITE),
         ];
         let mut all: Vec<Battery> = wasm
@@ -372,11 +375,14 @@ fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<Stri
     }
     let missing: Vec<String> =
         want.iter().filter(|w| !secs.iter().any(|s| s.name == **w)).map(|w| w.to_string()).collect();
+    // (Where a `b.text` can be given a legacy multi-byte set's label, the charsets battery reads
+    // it: `if CHARSETS` in the runtime, and part TXB.)
+    let on = if want.contains("TXB") { format!("{}C", asked()) } else { asked() };
     // (Each part after a mark of which it is, for the source maps: srcmap.rs.)
     let mut js: String = secs
         .iter()
         .filter(|s| want.contains(s.name.as_str()))
-        .map(|s| format!("{}{}\n", crate::srcmap::part(&s.name), crate::sys::pick(&s.js, &asked())))
+        .map(|s| format!("{}{}\n", crate::srcmap::part(&s.name), crate::sys::pick(&s.js, &on)))
         .collect();
     // `re` runs its own engine where it is called, not in a worker. Part REI makes it from the
     // wasm, deflated, as base64, beside it: on the back end, and in a page that is one file. (A
@@ -385,6 +391,13 @@ fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<Stri
         static PACKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let packed = PACKED.get_or_init(|| pwa::base64(&crate::flate::deflate(RE, 9)));
         js = format!("const REW=\"{packed}\";\n{js}");
+    }
+    // The charsets battery, on the back end: inside it, deflated, as base64, made when a text is
+    // first read in one of those sets. (A page's is put in by `finish`.)
+    if server && want.contains("TXB") {
+        static PACKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let packed = PACKED.get_or_init(|| pwa::base64(&crate::flate::deflate(CHARSETS, 9)));
+        js = format!("const CSW=\"{packed}\";\n{js}");
     }
     (js, missing)
 }
@@ -1622,8 +1635,15 @@ fn finish(
     }
     // How it is delivered: settled first, as the runtime's own parts are written by it.
     let said = delivery(&body, mode);
+    // (And whether a `richtext` keeps a list of edits others make too: its hooks for it, part RXL.)
+    let together = crate::view::says_together(&body);
     ASKED.with(|a| {
-        *a.borrow_mut() = format!("{}{}", if said.strict { "S" } else { "" }, if said.ask { "A" } else { "" })
+        *a.borrow_mut() = format!(
+            "{}{}{}",
+            if said.strict { "S" } else { "" },
+            if said.ask { "A" } else { "" },
+            if together { "T" } else { "" }
+        )
     });
     // What the program says of itself, for agents (`agents.rs`), before the kit joins it.
     fill_slots(&mut body, &sources, shown, &mut errs);
@@ -1680,7 +1700,11 @@ fn finish(
     errs.extend(refused);
     // The `rule`s, and what guards each call before its body: `requires` tests and `limit`s.
     let guards = crate::guard::plan(&body, &schema, &mut errs);
+    // (`body=` on what is not a route or a `server fn`, or that is not a number of bytes: H480.)
+    crate::routes::body_caps(&body, &mut errs);
     crate::guard::secrets_leaving(&body, &schema, &mut errs);
+    // Key bytes where they would be kept or seen in the clear (`H460`).
+    crate::keyflow::check(&body, kit, &mut errs);
     crate::guard::acting_guarded(&body, &mut errs);
     let method_waits = std::rc::Rc::new(method_waits);
     let mut g = Gen::new();
@@ -2237,6 +2261,11 @@ fn finish(
     let re_lazy = if carry.files { crate::lazy::re(&body, &server_only) } else { Default::default() };
     g.re_gate = std::rc::Rc::new(re_lazy.gate.clone());
     g.re_warm = std::rc::Rc::new(re_lazy.warm.clone());
+    // And the charsets battery's, where a `b.text` of the page's can read a legacy multi-byte set.
+    let cs_lazy = if carry.files { crate::lazy::charsets(&body, &server_only) } else { Default::default() };
+    g.cs_gate = std::rc::Rc::new(cs_lazy.gate.clone());
+    g.cs_warm = std::rc::Rc::new(cs_lazy.warm.clone());
+    g.cs_fns = std::rc::Rc::new(crate::lazy::charsets_fns(&body));
     g.items(&body.items, &mut decls);
     // The program's own push handler, for the service worker's `push.js` (sw.rs): written apart,
     // with what it uses counted apart, so the page carries none of it.
@@ -2322,6 +2351,23 @@ fn finish(
         if !g.batteries.is_empty() {
             helpers.push("WX".into());
         }
+        // A legacy multi-byte character set read in a worker: the charsets battery, which the
+        // worker asks for before a call (part TXB; `if CHARSETS` in workers.mote).
+        if g.used.contains("TXB") {
+            helpers.push(format!("TXB,CSW:\"{}\",WX,CSR", carry.of("charsets")));
+            // (A call the page makes of an `off fn` that can read one waits for it first, in the
+            // worker: its entry in the worker's table is wrapped, once the table is made and
+            // before any call can come. The fn itself is as it was, for the calls made inside.)
+            let mut entries: Vec<String> =
+                g.off_fns.iter().filter(|n| g.cs_fns.contains(*n)).map(|n| format!("\\\"${n}\\\"")).collect();
+            entries.sort();
+            if !entries.is_empty() {
+                helpers.push(format!(
+                    "CSRW:{{toString:()=>\"queueMicrotask(()=>{{for(const k of[{}])if(T[k]){{const f=T[k];T[k]=async(...a)=>(await CSR(),f(...a))}}}})\"}}",
+                    entries.join(",")
+                ));
+            }
+        }
         // What bytes are made from and read as, for the fns that say so.
         for (part, fns) in [
             ("BY", "BY,TX,HX,B64,BYH,BYB"),
@@ -2338,7 +2384,7 @@ fn finish(
         }
         // `richtext` in a fn of the workers': its one fn goes with them, by name.
         if g.used.contains("RXM") && crate::emit::worker_names(&body, &worker_fns, "richtext") {
-            helpers.push("RXM".into());
+            helpers.push(if g.used.contains("RXO") { "RXM,RXO".into() } else { "RXM".into() });
         }
         // `crypto` in an `off fn`: what its calls are made of goes to the workers by name, as the
         // batteries' drivers do. (`SHA`'s table of names is no fn, and `CRC` keeps a table of its
@@ -2355,6 +2401,7 @@ fn finish(
                 ("ZPS", "RDR,RDB,FSO,FSOP,ZPD,ZPN,ZPO,ZPI,ZPG"),
                 ("TAR", "RDR,RDB,TRE"),
                 ("FWR", "FWR"),
+                ("SLD", "RDR,RDB,FSO,FSOP,FWR,SLK,SLN,SLW,SLO"),
                 ("FS", "FSP,fsFile,fsRead,FSR,FSB,FSW,FSD,FSL,noRoom"),
                 ("FSM", "FSP,noRoom,FSA,FSE,FSI,FSX,FSM,FSN"),
             ] {
@@ -2403,7 +2450,9 @@ fn finish(
                 ("FK", "FK,FKM"),
                 ("BY32", "B32,BY32,B64U,BYU"),
             ] {
-                if g.used.contains(part) {
+                // (HMAC, PBKDF2 and HKDF need SHA's own helpers, whether or not `crypto.hash` is called.)
+                let needed = part == "SHA" && ["HMAC", "PBK", "HKDF"].iter().any(|p| g.used.contains(*p));
+                if g.used.contains(part) || needed {
                     helpers.push(sent.into());
                 }
             }
@@ -2442,6 +2491,8 @@ fn finish(
     let mark = g.errs.len();
     // Whether the page's start waits for `re`'s engine: its head then asks for the file.
     let mut re_waits = false;
+    // And for the charsets battery.
+    let mut cs_waits = false;
     let (html, js) = match g.html_nodes(&body.view) {
         // Nothing on the page can change, so no JavaScript ships.
         Some(h) => (h, String::new()),
@@ -2456,7 +2507,12 @@ fn finish(
                 g.u("NWS");
             }
             // (Where the batteries are files, the page answers the workers that ask for one: BL.)
-            let filed = carry.files && g.off_used && g.batteries.iter().any(|b| *b != "csv");
+            let filed =
+                carry.files && g.off_used && (g.batteries.iter().any(|b| *b != "csv") || g.used.contains("TXB"));
+            if g.off_used && g.used.contains("TXB") {
+                g.u("WX");
+                g.u("CSR");
+            }
             if filed {
                 g.u("WXL");
             }
@@ -2590,6 +2646,19 @@ fn finish(
                     g.u("REI");
                 }
             }
+            // The charsets battery, where a `b.text` of the page's can read a legacy multi-byte
+            // set: inside the page, or a file that is here before any such call runs (part CSQ),
+            // as `re`'s engine is.
+            if g.used.contains("TXB") {
+                if carry.files {
+                    g.u("CSQ");
+                    cs_waits = cs_lazy.start || g.cs_gate.is_empty();
+                    if cs_waits {
+                        start.insert_str(0, "await CSP();");
+                    }
+                }
+                rew.push_str(&format!("const CSW=\"{}\";\n", carry.of("charsets")));
+            }
             // Pictures on materials: only where the program says `map` or `sides` somewhere
             // (a field of a record written out), and the lit picture's share only with `render=`.
             if g.dress_said && g.used.contains("BX") {
@@ -2620,6 +2689,12 @@ fn finish(
     let mut doors: Vec<&'static str> = Vec::new();
     let own_back_end = !servers.is_empty() || g.auth || g.live || g.notes || g.rtc || schema.any(false);
     let has_back_end = own_back_end || ahead;
+    // A program with no page (no markup, and no code of the page's): its back end answers 404 at
+    // an address that no route and no file is, as for a file that is not there (`if PAGELESS`,
+    // runtime/server/serve.mote). One with a page answers such an address with the page.
+    if body.view.is_empty() && js.is_empty() {
+        ASKED.with(|a| a.borrow_mut().push('N'));
+    }
     // (A picture of the program's own needs the page's whole address: `url=`, or a back end that
     // serves the page and writes in the address it was asked at: a program with a back end has one.)
     {
@@ -3084,6 +3159,15 @@ fn finish(
         if !routes.is_empty() {
             s.u("RTE");
         }
+        // `body=4096` on a route or a fn: what each may be sent, read no further (part BCAP), and
+        // the runtime's own `if BODYCAP` settled for it. (None says it: the bytes they were.)
+        let caps = crate::routes::body_caps(&body, &mut Vec::new());
+        if !caps.is_empty() {
+            s.u("BCAP");
+            let caps: Vec<String> = caps.iter().map(|(k, n)| format!("{}:{n}", crate::diag::json_str(k))).collect();
+            code.push_str(&format!("\nBCAPS({{{}}});", caps.join(",")));
+            ASKED.with(|a| a.borrow_mut().push('B'));
+        }
         let mut work = String::new();
         if !starts.is_empty() || !everys.is_empty() || !stops.is_empty() {
             s.u("BG");
@@ -3172,6 +3256,11 @@ fn finish(
         if g.rtc {
             s.u("LIVE");
             s.u("RTS");
+            // (With models, which may be kept in Postgres, the rooms may be shared by several back
+            // ends at that database: part RTSQ, which does nothing until MOTE_SQL says postgres.)
+            if s.used.contains("MD") {
+                s.u("RTSQ");
+            }
             if body.items.iter().any(|it| matches!(it, Item::Func { thread: 9, .. })) {
                 code.push_str("\nRTSG($call$guard);");
             }
@@ -3375,10 +3464,12 @@ fn finish(
     let cover = if edges { ",viewport-fit=cover" } else { "" };
     o.push_str(&format!("<meta name=viewport content=\"width=device-width,initial-scale=1{cover}\">"));
     // (The page's start waits for `re`'s engine: it is asked for as the page arrives, not after.)
-    if re_waits {
-        let at = batteries().iter().find(|b| b.name == "re").map(|b| b.path.as_str()).unwrap_or("");
-        // (Written as the back end writes the ones a page drawn ahead used, which looks for this one: ahead.mote.)
-        o.push_str(&format!("<link rel=preload as=fetch crossorigin href=\"{at}\">"));
+    for (waits, name) in [(re_waits, "re"), (cs_waits, "charsets")] {
+        if waits {
+            let at = batteries().iter().find(|b| b.name == name).map(|b| b.path.as_str()).unwrap_or("");
+            // (Written as the back end writes the ones a page drawn ahead used, which looks for this one: ahead.mote.)
+            o.push_str(&format!("<link rel=preload as=fetch crossorigin href=\"{at}\">"));
+        }
     }
     // Another site's scripts, by their exact addresses (`extern script`, js.rs).
     o.push_str(&scripts);

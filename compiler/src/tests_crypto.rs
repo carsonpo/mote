@@ -380,8 +380,10 @@ fn a_page_that_calls_none_of_it_carries_none_of_it() {
         assert!(!h.contains(name), "{name}: {h}");
     }
     // As files of the build, a battery is a path in the page and nothing more.
-    let (page, _) =
-        built("files", &format!("fn work(k: bytes): string = crypto.mlkem768.keyPair()?.seed.hex()\n{PAGE}"));
+    let (page, _) = built(
+        "files",
+        &format!("fn work(k: bytes): string = crypto.reveal(crypto.mlkem768.keyPair()?.seed).hex()\n{PAGE}"),
+    );
     assert!(page.contains("KEMW:\"assets/mlkem.") && !page.contains("POWW") && !page.contains("A2W"), "{page}");
 }
 
@@ -410,7 +412,7 @@ fn the_back_end_has_them_too() {
 fn an_off_fn_may_call_crypto() {
     let page = "state said = \"\"\naction go\n  said = away(bytes(\"k\"))?\nbutton \"Go\" press=go\ntext said\n";
     let h = ok(&format!(
-        "fn digest(k: bytes): string = crypto.hash(k)? + `${{crypto.crc32(k)}}`\noff fn away(k: bytes): string\n  let pair = crypto.mlkem768.keyPair()?\n  let sealed = crypto.aes.seal(crypto.randomBytes(32), crypto.randomBytes(12), k)?\n  return digest(sealed)? + pair.seed.hex()\n{page}"
+        "fn digest(k: bytes): string = crypto.hash(k)? + `${{crypto.crc32(k)}}`\noff fn away(k: bytes): string\n  let pair = crypto.mlkem768.keyPair()?\n  let sealed = crypto.aes.seal(crypto.randomBytes(32), crypto.randomBytes(12), k)?\n  return digest(sealed)? + crypto.reveal(pair.seed).hex()\n{page}"
     ));
     // The action calls the worker; the worker is sent the fn, what it calls, and what `crypto` is
     // made of there: the host's parts by name, the battery's driver, and a `W` that is the battery.

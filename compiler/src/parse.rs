@@ -707,6 +707,13 @@ impl Parser {
                         let said = self.bin(1);
                         guard.get_or_insert_with(Default::default).cors = Some((said, at));
                     }
+                    // (`body=` may come after `cors=` too.)
+                    if matches!(&self.at(0).t, T::Id(k) if k == "body") && matches!(self.at(1).t, T::P("=")) {
+                        let g = guard.get_or_insert_with(Default::default);
+                        if g.body.is_none() {
+                            self.body_cap(g);
+                        }
+                    }
                     let body = self.block();
                     let types = params.iter().map(|_| Some(Ty::Name("request".into(), pos))).collect();
                     b.items.push(Item::Func {
@@ -1233,8 +1240,20 @@ impl Parser {
             let by = if self.eat_kw("by") { Some(self.ident("me, ip, or a parameter")) } else { None };
             guard.limit = Some(Limit { count, per, by, pos });
         }
-        let any = guard.test.is_some() || guard.limit.is_some();
+        self.body_cap(&mut guard);
+        let any = guard.test.is_some() || guard.limit.is_some() || guard.body.is_some();
         (requires, any.then(|| Box::new(guard)))
+    }
+
+    /// `body=4096`: the most bytes a `server route` or a `server fn` may be sent (`routes.rs`).
+    fn body_cap(&mut self, guard: &mut Guard) {
+        if matches!(&self.at(0).t, T::Id(k) if k == "body") && matches!(self.at(1).t, T::P("=")) {
+            let at = self.pos();
+            self.bump();
+            self.bump();
+            let said = self.bin(1);
+            guard.body = Some((said, at));
+        }
     }
 
     fn names(&mut self, what: &str) -> Vec<String> {

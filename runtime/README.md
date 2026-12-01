@@ -73,9 +73,11 @@ What is added to the logic:
 | lists, objects and arguments over several lines | a line end may stand for the comma; there a line that starts with `-`, `+`, `(` or `[` is the next item, not more of the one above |
 | `0xff`, `12n` | numbers |
 
-**What a build asked for.** Three names are settled when a program is built,
+**What a build asked for.** Four names are settled when a program is built,
 not when it runs: `STRICT` (the app says [`policy=strict`](../docs/delivery.md#the-strict-policy)),
-`ASK` ([`update=ask`](../docs/delivery.md#updates-that-ask)), and `SWORKER`:
+`ASK` ([`update=ask`](../docs/delivery.md#updates-that-ask)), `TOGETHER` (a
+`richtext` says [`log=`](../docs/kit/richtext.md#several-people-at-once): the
+editor's hooks for edits others make), and `SWORKER`:
 the part is being written into the service worker's `push.js`
 ([`on push.received`](../docs/back-end.md#a-push-the-apps-own-code-opens)),
 where there is no page (`db`'s store is the scope's, `notify.show` goes through

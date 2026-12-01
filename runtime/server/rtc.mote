@@ -36,7 +36,7 @@
 
 host process, crypto
 
-part RTS needs CTX LIVE LOG uses RTSP
+part RTS needs CTX LIVE LOG uses RTSP RTSQ
   // The rooms that have someone in them: room → (id → member). A member is
   // {socket, id, user, name, m}: the line, the id its page chose for this call,
   // who is signed in on it (their id, or none), the name the page gave, what is on.
@@ -47,6 +47,14 @@ part RTS needs CTX LIVE LOG uses RTSP
   // The calls offered to people not in the room: id → {id, room, by: the member who rang, url,
   // to: account → {state, at, lines: the open lines it rang, pushed: devices it was pushed to}, timer}.
   let rings as rtsn = new Map()
+  // With the rooms in Postgres (part RTSQ): the notes for a member still being let in here, kept
+  // until it is (room + " " + id → [notes]); and the rings another back end's member made that
+  // rang lines here (id → {room, by: that back end, lines: account → [lines], timer}).
+  let joining as rtsj = new Map()
+  let farRings as rtsfr = new Map()
+
+  // Whether the rooms are kept across back ends (MOTE_SQL=postgres://…, and the program has models).
+  fn far() as rtsfa = typeof RTQ != "undefined" && RTQ()
 
   fn setGuard(f) as RTSG
     guard = f
@@ -161,6 +169,8 @@ part RTS needs CTX LIVE LOG uses RTSP
       rooms.delete(name)
     for other in room.values()
       send(other.socket, {o: "gone", r: name, id, hard: hard ? 1 : 0})
+    if far()
+      RTQL(name, id, hard ? 1 : 0)
 
   // Every half minute, while anyone is in a call: is each still admitted?
   fn watch()
@@ -199,6 +209,9 @@ part RTS needs CTX LIVE LOG uses RTSP
     if state != "ringing"
       for line in one.lines
         send(line, {o: "unring", r: ring.room, id: ring.id, s: state})
+      // (And the lines it rang on other back ends.)
+      for proc in one.far ?? []
+        RTQN(proc, {k: "unring", r: ring.room, id: ring.id, a: account, s: state})
       // (And the devices it was pushed to: their notification is closed.)
       if one.pushed && typeof RTSPU != "undefined"
         RTSPU(account, {id: ring.id, s: state, name: ring.by.name})
@@ -224,9 +237,26 @@ part RTS needs CTX LIVE LOG uses RTSP
           send(line, {o: "ring", r: room, id: ring.id, u: member.user, n: member.name, at: now})
       // (A device is pushed to only if the guard, as them, admits them: as a line is.)
       if typeof RTSPU != "undefined" && (wait RTSPA(account, room))
-        one.pushed = RTSPU(account, {id: ring.id, s: "ringing", room, from: member.user, name: member.name, at: now, url: ring.url})
-      if !one.lines.length && !one.pushed
+        one.pushed = wait RTSPU(account, {id: ring.id, s: "ringing", room, from: member.user, name: member.name, at: now, url: ring.url})
+      if !one.lines.length && !one.pushed && !far()
         ringSays(ring, account, "offline")
+    // (Across back ends: each is asked to ring the lines it holds, and says how many it rang; one
+    // rung nowhere is "offline" once every back end has said, or after two seconds.)
+    if far() && rings.has(ring.id)
+      let offline = () =>
+        if ring.asked == undefined
+          return
+        ring.asked = undefined
+        for [account, one] in ring.to
+          if !one.lines.length && !one.pushed && !one.far?.size
+            ringSays(ring, account, "offline")
+      ring.heard = 0
+      ring.asked = wait RTQA({k: "ring", r: room, id: ring.id, u: member.user, n: member.name, at: now, to: [...ring.to.keys()]})
+      ring.settle = offline
+      if ring.heard >= ring.asked
+        offline()
+      else
+        setTimeout(offline, 2000)
     if rings.has(ring.id)
       ring.timer = setTimeout(() =>
         for account in [...ring.to.keys()]
@@ -248,6 +278,24 @@ part RTS needs CTX LIVE LOG uses RTSP
         for account in [...ring.to.keys()]
           ringSays(ring, account, "missed")
 
+  // A member let in: kept, told who is there (here and on the other back ends), and the others told of it.
+  fn enter(name, member, socket)
+    let room = rooms.get(name)
+    if !room
+      room = new Map()
+      rooms.set(name, room)
+    room.set(member.id, member)
+    socket.data.rtc.set(name, member.id)
+    watch()
+    let others = [...room.values()].filter(other => other != member)
+    let away = far() ? RTQM(name) : []
+    send(socket, {o: "in", r: name, u: member.user, peers: [...others.map(info), ...away], ice: iceServers(member), ttl: lasts()})
+    for other in others
+      send(other.socket, {o: "peer", r: name, p: info(member)})
+    if far()
+      RTQB(name, {k: "peer", r: name, p: info(member)})
+    answered(member, name)
+
   // A message of kind "rtc" from a page.
   fn message(socket, m) as RTSM
     let name = m.r
@@ -260,6 +308,10 @@ part RTS needs CTX LIVE LOG uses RTSP
       let account = lvwho(socket)?.id
       if ring && ring.room == name && account != none && ring.to.get(account)?.lines.includes(socket)
         ringSays(ring, account, "declined")
+      // (A ring another back end's member made: that back end is told.)
+      let other = farRings.get(m.id)
+      if !ring && other && other.room == name && account != none && other.lines.get(account)?.includes(socket)
+        RTQN(other.by, {k: "decline", id: m.id, a: account})
       return
     if m.o == "join"
       let refuse = why => send(socket, {o: "no", r: name, e: why})
@@ -272,25 +324,40 @@ part RTS needs CTX LIVE LOG uses RTSP
       // (A page that joins again under another id has left as the first.)
       if socket.data.rtc.has(name) && socket.data.rtc.get(name) != m.id
         remove(socket, name, true)
-      let room = rooms.get(name)
-      let held = room?.get(m.id)
+      let held = rooms.get(name)?.get(m.id)
       // (An id someone else's open line holds is theirs.)
       if held && held.socket != socket && held.socket.readyState == 1
         return refuse()
-      if !held && (room?.size ?? 0) >= Math.max(2, +process.env.MOTE_CALL_MAX || 8)
-        return refuse("full")
-      if !room
-        room = new Map()
-        rooms.set(name, room)
       let member = {socket, id: m.id, user: lvwho(socket)?.id ?? none, name: String(m.n ?? "").slice(0, 100), m: flags(m.m)}
-      room.set(m.id, member)
-      socket.data.rtc.set(name, m.id)
-      watch()
-      let others = [...room.values()].filter(other => other != member)
-      send(socket, {o: "in", r: name, u: member.user, peers: others.map(info), ice: iceServers(member), ttl: lasts()})
-      for other in others
-        send(other.socket, {o: "peer", r: name, p: info(member)})
-      answered(member, name)
+      let most = Math.max(2, +process.env.MOTE_CALL_MAX || 8)
+      if far()
+        // (Across back ends the room is counted, and the id looked for, in the database; what the
+        // others say to this member meanwhile waits for it.)
+        let key = name + " " + m.id
+        joining.set(key, [])
+        let said = none
+        try
+          said = wait RTQJ(name, info(member), most)
+        catch e
+          joining.delete(key)
+          throw e
+        let waiting = joining.get(key)
+        joining.delete(key)
+        if said != "in"
+          return refuse(said == "full" ? "full" : undefined)
+        // (The line closed, or another took the id here, while it waited.)
+        let now = rooms.get(name)?.get(m.id)
+        if socket.readyState != 1 || (now && now.socket != socket && now.socket.readyState == 1)
+          if !now
+            RTQL(name, m.id, 1)
+          return
+        enter(name, member, socket)
+        for note in waiting
+          farHeard(note)
+        return
+      if !held && (rooms.get(name)?.size ?? 0) >= most
+        return refuse("full")
+      enter(name, member, socket)
       return
     // Everything else is a member's to say, and anyone else's is dropped unanswered.
     let room = rooms.get(name)
@@ -299,13 +366,22 @@ part RTS needs CTX LIVE LOG uses RTSP
       return
     if m.o == "sig"
       let target = room.get(m.to)
-      if target && target != member && JSON.stringify(m.d ?? none).length <= 65536
+      if JSON.stringify(m.d ?? none).length > 65536
+        return
+      if target && target != member
         send(target.socket, {o: "sig", r: name, from: member.id, d: m.d})
+      // (A member whose line another back end holds: that back end is sent it.)
+      else if !target && far()
+        let proc = RTQF(name, m.to)
+        if proc
+          RTQN(proc, {k: "sig", r: name, to: m.to, from: member.id, d: m.d ?? none})
     else if m.o == "st"
       member.m = flags(m.m)
       for other in room.values()
         if other != member
           send(other.socket, {o: "st", r: name, id: member.id, m: member.m})
+      if far()
+        RTQB(name, {k: "st", r: name, id: member.id, m: member.m})
     else if m.o == "ice"
       send(socket, {o: "ice", r: name, ice: iceServers(member), ttl: lasts()})
     else if m.o == "leave"
@@ -315,11 +391,106 @@ part RTS needs CTX LIVE LOG uses RTSP
       let url = typeof m.url == "string" && m.url.length <= 500 && new RegExp(r"^(\.?/(?![/\\])|#)").test(m.url) ? m.url : "./"
       ring(member, name, m.to, url)
 
+  // ---- What another back end says (part RTSQ carries it): to the members here, of a room.
+
+  // A ring another back end's member made: the lines here of each account rung, not in the room
+  // and admitted to it, ring; that back end is told how many did, and told again, by the line,
+  // when one turns it down. (What it rang is forgotten when it is over, or at the ring's time.)
+  fn ringHere(note)
+    let got = {}
+    let mine = {room: note.r, by: note.via, lines: new Map(), timer: 0}
+    for account in note.to ?? []
+      if typeof account != "string"
+        continue
+      let lines = []
+      for line in sockets
+        if line.readyState == 1 && lvwho(line)?.id == account && !line.data.rtc?.has(note.r) && (wait admitted(line, note.r))
+          lines.push(line)
+          send(line, {o: "ring", r: note.r, id: note.id, u: note.u ?? none, n: String(note.n ?? ""), at: note.at})
+      got[account] = lines.length
+      if lines.length
+        mine.lines.set(account, lines)
+    if mine.lines.size
+      farRings.set(note.id, mine)
+      mine.timer = setTimeout(() =>
+        farRings.delete(note.id)
+        for lines in mine.lines.values()
+          for line in lines
+            send(line, {o: "unring", r: note.r, id: note.id, s: "missed"})
+      , (Math.max(1, +process.env.MOTE_RING_TIME || 30) + 5) * 1000)
+    RTQN(note.via, {k: "rang", id: note.id, lines: got})
+
+  // (`note.via`: the back end that said it, as part RTSQ knows it.)
+  fn farHeard(note) as RTSF
+    let name = note.r
+    let room = rooms.get(name)
+    if note.k == "ring"
+      return ringHere(note)
+    if note.k == "rang" || note.k == "decline"
+      let ring = rings.get(note.id)
+      if !ring
+        return
+      if note.k == "decline"
+        let one = ring.to.get(note.a)
+        // (Turned down on a line another back end rang, or on a device this one pushed to.)
+        if one && (note.pushed ? one.pushed : one.far?.has(note.via))
+          ringSays(ring, note.a, "declined")
+        return
+      for [account, count] in Object.entries(note.lines ?? {})
+        let one = ring.to.get(account)
+        if one && count > 0
+          one.far ??= new Set()
+          one.far.add(note.via)
+      ring.heard = (ring.heard ?? 0) + 1
+      if ring.asked != undefined && ring.heard >= ring.asked
+        ring.settle?.()
+      return
+    if note.k == "unring"
+      let mine = farRings.get(note.id)
+      for line in mine?.lines.get(note.a) ?? []
+        send(line, {o: "unring", r: mine.room, id: note.id, s: String(note.s ?? "")})
+      mine?.lines.delete(note.a)
+      if mine && !mine.lines.size
+        clearTimeout(mine.timer)
+        farRings.delete(note.id)
+      return
+    // (For a member still being let in here: kept until it is.)
+    if note.k == "sig" && !room?.get(note.to) && joining.has(name + " " + note.to)
+      joining.get(name + " " + note.to).push(note)
+      return
+    if !room
+      return
+    if note.k == "peer"
+      for other in room.values()
+        if other.id != note.p.id
+          send(other.socket, {o: "peer", r: name, p: note.p})
+      answered({user: note.p.u ?? none}, name)
+    else if note.k == "gone"
+      for other in room.values()
+        send(other.socket, {o: "gone", r: name, id: note.id, hard: note.hard ? 1 : 0})
+    else if note.k == "st"
+      for other in room.values()
+        send(other.socket, {o: "st", r: name, id: note.id, m: note.m})
+    else if note.k == "sig"
+      let target = room.get(note.to)
+      if target
+        send(target.socket, {o: "sig", r: name, from: note.from, d: note.d})
+    // (Its id was taken over on another back end, by the same person: it is theirs now, and
+    // nobody here is told it went.)
+    else if note.k == "drop"
+      let member = room.get(note.id)
+      if member
+        unrung(member)
+        member.socket.data.rtc?.delete(name)
+        room.delete(note.id)
+        if !room.size
+          rooms.delete(name)
+
 // Rings as pushes: a ring goes to each rung person's devices too (part NOTE's `notifyRing`),
 // and a device turns it down with the call `rtc.decline` (in the program's table of calls, put
 // there by the compiler beside this part). Only where the program notifies and its pages show
 // rings: build.rs.
-part RTSP needs RTS NOTE AUTH CTX LOG
+part RTSP needs RTS NOTE AUTH CTX LOG uses RTSQ
   fn ringPush(account, ring) as RTSPU = NTRING(account, ring)
 
   // Whether the guard admits this account to the room, asked as them (as a line is, `admitted`).
@@ -335,9 +506,393 @@ part RTSP needs RTS NOTE AUTH CTX LOG
       return false
 
   // `rtc.decline`, from a device the ring was pushed to: the browser's own session says who.
+  // (A ring another back end made is that back end's to end: every back end is told, and the
+  // one that holds it does.)
   fn declinePushed(id) as RTSD
     let account = context.getStore()?.user?.id
     let ring = rtsn.get(String(id ?? ""))
     if account != none && ring?.to.get(account)?.pushed
       rtss(ring, account, "declined")
+    else if account != none && !ring && rtsfa()
+      wait RTQA({k: "decline", id: String(id ?? ""), a: account, pushed: 1})
     return wait none
+
+// Calls across back ends: with the models in Postgres (MOTE_SQL=postgres://…), several back ends
+// behind one address share their rooms. What each knows:
+//
+// - Who is in which room is in the database, one row a member (`mote_rtc_member`: the room, the
+//   id, the back end that holds its line, the account, the name, what is on). Joining is a
+//   transaction that takes a lock of the room's (`pg_advisory_xact_lock`), counts the room
+//   (MOTE_CALL_MAX) and writes the row; leaving deletes it. Each back end keeps, for the rooms
+//   its own members are in, who the others are and which back end holds each (`rtqFar`).
+// - What one member says to another whose line another back end holds (an offer, an answer, a
+//   candidate, what is on, who came and went, a ring) is a note to that back end, sent with
+//   `NOTIFY` on its own channel (`mote_rtc_<its id>`), which it LISTENs on, on a connection of
+//   its own (MOTE_SQL, or MOTE_SQL_DIRECT behind a pooler). A note longer than a NOTIFY can carry
+//   (8000 bytes), or for a back end that cannot LISTEN, is a row (`mote_rtc_note`) the
+//   notification names, or that it looks for every `poll` ms. The notes to one back end are sent
+//   one after another, and heard one after another, so they come in the order they were said.
+// - Each back end says it is there every beat (`mote_rtc_proc`; MOTE_CALL_BEAT seconds, 5): one
+//   not heard from for three beats is gone, and so are its members. At each beat a back end also
+//   reads its rooms again, and tells its members of whoever came or went that a lost note did
+//   not tell them.
+part RTSQ needs RTS PGS PGW LOG STOP
+  // This back end, as the others know it.
+  let rtqMe = crypto.randomUUID().replaceAll("-", "")
+  let rtqGoing = false
+  let rtqStopped = false
+  let rtqReady = Promise.resolve()
+  // room → (id → {id, u, n, m, proc, at}): the members of the rooms this one has members in whose
+  // lines other back ends hold; and when one was last heard to go (room + " " + id → ms).
+  let rtqFar = new Map()
+  let rtqLeft = new Map()
+  // The other back ends, as of the last beat: id → whether it LISTENs.
+  let rtqProcs = new Map()
+  // The notes being sent to each back end, in order; the writes of each room, in order; the notes heard, in order.
+  let rtqTails = new Map()
+  let rtqQueues = new Map()
+  let rtqHeard = Promise.resolve()
+  let rtqListening = false
+  let rtqListener = none
+  let rtqTimer = 0
+  let rtqPolling = 0
+  let rtqLooking = false
+  let rtqPruned = 0
+  let rtqTrouble = 0
+  // The database's own clock, in ms: the back ends' clocks may not agree.
+  let rtqNow = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+
+  // The tables, made by the first back end that begins (under the lock the models' schema is
+  // made under, so that of several that begin at once one does).
+  let rtqMade = false
+  let rtqTables = "BEGIN; SELECT pg_advisory_xact_lock(1836020837); CREATE TABLE IF NOT EXISTS mote_rtc_proc (proc TEXT PRIMARY KEY, seen BIGINT, listens BOOLEAN); CREATE TABLE IF NOT EXISTS mote_rtc_member (room TEXT COLLATE \"C\", id TEXT COLLATE \"C\", proc TEXT, \"user\" TEXT, name TEXT, m TEXT, at BIGINT, PRIMARY KEY (room, id)); CREATE INDEX IF NOT EXISTS mote_rtc_member_proc ON mote_rtc_member (proc); CREATE TABLE IF NOT EXISTS mote_rtc_note (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, proc TEXT, at BIGINT, data TEXT); CREATE INDEX IF NOT EXISTS mote_rtc_note_proc ON mote_rtc_note (proc, id); COMMIT"
+
+  fn rtqOn() as RTQ = rtqGoing && !rtqStopped && !!pgSetting()
+
+  fn rtqBeat() = Math.max(0.2, +process.env.MOTE_CALL_BEAT || 5) * 1000
+  fn rtqExpiry() = Math.round(rtqBeat() * 3)
+
+  // The database cannot be reached for now: said, a warning every ten seconds at most.
+  fn rtqWarn(e)
+    if Date.now() - rtqTrouble > 10000
+      rtqTrouble = Date.now()
+      logLine("warn", "calls", none, {words: "calls across back ends: " + String(e?.message ?? e)})
+
+  // The writes of one room, one after another.
+  fn rtqQueue(room, job)
+    let tail = (rtqQueues.get(room) ?? Promise.resolve()).then(job)
+    rtqQueues.set(room, tail)
+    let clear = () =>
+      if rtqQueues.get(room) == tail
+        rtqQueues.delete(room)
+    tail.then(clear, clear)
+    return tail
+
+  fn rtqInfo(row) = {id: String(row.id), u: row.u ?? none, n: String(row.n ?? ""), m: rtqParse(row.m)}
+
+  fn rtqParse(text)
+    try
+      let m = typeof text == "string" ? JSON.parse(text) : text
+      return m && typeof m == "object" ? m : {}
+    catch
+      return {}
+
+  // Begun as the back end starts, where MOTE_SQL says postgres: the tables, the first beat, then LISTEN.
+  fn rtqGo()
+    if rtqGoing || !pgSetting()
+      return
+    rtqGoing = true
+    rtqReady = rtqBeatNow()
+    rtqReady.then(rtqListen)
+    onStop(36, rtqStop)
+  setTimeout(rtqGo, 0)
+
+  fn rtqMake(cfg)
+    if rtqMade
+      return
+    let c = wait pgwTake(cfg)
+    try
+      wait pgwSimple(c, rtqTables)
+    catch e
+      c.close()
+      throw e
+    pgwGive(c)
+    rtqMade = true
+
+  // ---- Notes
+
+  // A note to another back end (after the ones sent to it before).
+  fn rtqSend(proc, note) as RTQN
+    if typeof proc != "string" || proc == rtqMe
+      return Promise.resolve()
+    let text = JSON.stringify({...note, via: rtqMe})
+    let tail = (rtqTails.get(proc) ?? Promise.resolve()).then(() => rtqPut(proc, text)).catch(rtqWarn)
+    rtqTails.set(proc, tail)
+    tail.then(() =>
+      if rtqTails.get(proc) == tail
+        rtqTails.delete(proc)
+    )
+    return tail
+
+  fn rtqPut(proc, text)
+    let cfg = pgSetting().cfg
+    let channel = "mote_rtc_" + proc
+    if rtqProcs.get(proc) == true && new TextEncoder().encode(text).length < 7900
+      return pgwOnce(cfg, "SELECT pg_notify($1, $2)", [channel, text])
+    return pgwOnce(cfg, `WITH r AS (INSERT INTO mote_rtc_note (proc, at, data) VALUES ($1, ${rtqNow}, $2) RETURNING id) SELECT pg_notify($3, '#' || r.id) FROM r`, [proc, text, channel])
+
+  // To the back ends that hold the lines of a room's other members.
+  fn rtqRoom(room, note) as RTQB
+    for proc in new Set([...(rtqFar.get(room)?.values() ?? [])].map(f => f.proc))
+      rtqSend(proc, note)
+
+  // To every other back end there is: how many were sent it.
+  fn rtqAll(note) as RTQA
+    try
+      let rows = (wait pgwOnce(pgSetting().cfg, `SELECT proc, listens FROM mote_rtc_proc WHERE proc <> $1 AND seen >= ${rtqNow} - $2`, [rtqMe, rtqExpiry()])).rows
+      for row in rows
+        rtqProcs.set(row.proc, row.listens == true)
+        rtqSend(row.proc, note)
+      return rows.length
+    catch e
+      rtqWarn(e)
+      return 0
+
+  // Which back end holds a member's line; and the members other back ends hold, as a page is told them.
+  fn rtqWhere(room, id) as RTQF = rtqFar.get(room)?.get(id)?.proc
+  fn rtqMembers(room) as RTQM = [...(rtqFar.get(room)?.values() ?? [])].map(f => ({id: f.id, u: f.u, n: f.n, m: f.m}))
+
+  // LISTEN on this back end's channel; with no connection that can (a pooler, and no
+  // MOTE_SQL_DIRECT), its rows are looked for every `poll` ms. A LISTEN lost is made again.
+  fn rtqListen()
+    let set = pgSetting()
+    if rtqStopped
+      return
+    if !set.listen
+      rtqPolling = setInterval(rtqRows, Math.max(20, set.poll || 250))
+      rtqPolling.unref?.()
+      return
+    pgwListen(set.listen, "mote_rtc_" + rtqMe, payload => rtqHear(payload), why =>
+      rtqListening = false
+      rtqListener = none
+      if rtqStopped || stopState.on
+        return
+      logLine("warn", "listen", none, {words: why + ": calls' notes are made again in a second"})
+      setTimeout(rtqListen, 1000).unref?.()
+    ).then(made =>
+      rtqListener = made
+      rtqListening = true
+      rtqRows()
+    ).catch(e =>
+      if rtqStopped || stopState.on
+        return
+      rtqWarn(e)
+      setTimeout(rtqListen, 2000).unref?.()
+    )
+
+  // A notification: the note itself, or `#id`, the row that holds it.
+  fn rtqHear(payload)
+    rtqHeard = rtqHeard.then(async () =>
+      if payload.startsWith("#")
+        let rows = (wait pgwOnce(pgSetting().cfg, "DELETE FROM mote_rtc_note WHERE id = $1 AND proc = $2 RETURNING data", [Number(payload.slice(1)) || 0, rtqMe])).rows
+        for row in rows
+          rtqDeliver(row.data)
+      else
+        rtqDeliver(payload)
+    ).catch(rtqWarn)
+
+  // The rows for this back end (every `poll` ms without LISTEN; at each beat with it, for a
+  // notification a lost LISTEN missed).
+  fn rtqRows()
+    if rtqLooking || rtqStopped
+      return
+    rtqLooking = true
+    rtqHeard = rtqHeard.then(async () =>
+      let rows = (wait pgwOnce(pgSetting().cfg, "DELETE FROM mote_rtc_note WHERE proc = $1 RETURNING id, data", [rtqMe])).rows
+      rows.sort((a, b) => a.id - b.id)
+      for row in rows
+        rtqDeliver(row.data)
+    ).catch(rtqWarn).finally(() =>
+      rtqLooking = false
+    )
+
+  // A note heard: what this back end knows of the room is brought up to date, then the members
+  // here are told (part RTS). (A note is from another back end of this program; still, what it
+  // names is looked up, and only a member here is ever sent anything.)
+  fn rtqDeliver(text)
+    let note = none
+    try
+      note = JSON.parse(text)
+    catch
+      return
+    if !note || typeof note != "object" || typeof note.via != "string" || note.via == rtqMe
+      return
+    let name = note.r
+    if typeof name == "string" && (rtsr.has(name) || rtqFar.has(name))
+      let far = rtqFar.get(name) ?? new Map()
+      rtqFar.set(name, far)
+      if note.k == "peer"
+        if !note.p || typeof note.p.id != "string"
+          return
+        note.p = rtqInfo(note.p)
+        far.set(note.p.id, {...note.p, proc: note.via, at: Date.now()})
+        rtqLeft.delete(name + " " + note.p.id)
+      else if note.k == "gone"
+        // (Gone from a back end that holds it no more: it joined again on another, which said so first.)
+        if far.get(note.id)?.proc != note.via
+          return
+        far.delete(note.id)
+        rtqLeft.set(name + " " + note.id, Date.now())
+      else if note.k == "st"
+        let f = far.get(note.id)
+        if !f || f.proc != note.via
+          return
+        f.m = rtqParse(note.m)
+        note.m = f.m
+      else if note.k == "sig" && typeof note.from != "string"
+        return
+    RTSF(note)
+
+  // ---- Members
+
+  // A member let into a room here: the room counted, the id looked for, the row written, in
+  // one transaction under the room's lock. "in", "full", or "held" (another's line, open on
+  // another back end, holds the id: the same person's taking it over is let in).
+  fn rtqJoin(room, p, most) as RTQJ
+    wait rtqReady
+    return rtqQueue(room, async () =>
+      let cfg = pgSetting().cfg
+      let started = Date.now()
+      let c = wait pgwTake(cfg)
+      let ended = false
+      let rows = []
+      let said = "in"
+      try
+        wait pgwSimple(c, "BEGIN")
+        wait pgwRun(c, cfg, "SELECT pg_advisory_xact_lock(1836020838, hashtext($1))", [room])
+        rows = (wait pgwRun(c, cfg, `SELECT m.id, m.proc, m."user" AS u, m.name AS n, m.m, coalesce(p.seen >= ${rtqNow} - $2, false) AS live FROM mote_rtc_member m LEFT JOIN mote_rtc_proc p ON p.proc = m.proc WHERE m.room = $1`, [room, rtqExpiry()])).rows
+        let held = rows.find(r => r.id == p.id)
+        if held && held.proc != rtqMe && held.live && (p.u == none || held.u != p.u)
+          said = "held"
+        else if !held && rows.filter(r => r.live || r.proc == rtqMe).length >= most
+          said = "full"
+        else
+          wait pgwRun(c, cfg, `INSERT INTO mote_rtc_member (room, id, proc, "user", name, m, at) VALUES ($1, $2, $3, $4, $5, $6, ${rtqNow}) ON CONFLICT (room, id) DO UPDATE SET proc = excluded.proc, "user" = excluded."user", name = excluded.name, m = excluded.m, at = excluded.at`, [room, p.id, rtqMe, p.u ?? none, p.n, JSON.stringify(p.m ?? {})])
+        wait pgwSimple(c, said == "in" ? "COMMIT" : "ROLLBACK")
+        ended = true
+      finally
+        if !ended
+          try
+            wait pgwSimple(c, "ROLLBACK")
+          catch
+            c.close()
+        pgwGive(c)
+      if said != "in"
+        return said
+      // (Taken over from another back end: its line there is let go, and its members not told it went.)
+      let held = rows.find(r => r.id == p.id)
+      if held && held.proc != rtqMe
+        rtqSend(held.proc, {k: "drop", r: room, id: p.id})
+      let far = rtqFar.get(room) ?? new Map()
+      rtqFar.set(room, far)
+      for r in rows
+        if r.id != p.id && r.proc != rtqMe && r.live && !far.has(r.id) && !((rtqLeft.get(room + " " + r.id) ?? 0) >= started)
+          far.set(r.id, {...rtqInfo(r), proc: r.proc, at: Date.now()})
+      return "in"
+    )
+
+  // A member here left (`hard`), or its line dropped: its row goes, and the back ends of the
+  // room's other members are told.
+  fn rtqLeave(room, id, hard) as RTQL
+    let procs = new Set([...(rtqFar.get(room)?.values() ?? [])].map(f => f.proc))
+    if !rtsr.has(room)
+      rtqFar.delete(room)
+    rtqQueue(room, () => pgwOnce(pgSetting().cfg, "DELETE FROM mote_rtc_member WHERE room = $1 AND id = $2 AND proc = $3", [room, id, rtqMe])).catch(rtqWarn)
+    for proc in procs
+      rtqSend(proc, {k: "gone", r: room, id, hard})
+
+  // ---- The beat
+
+  // This back end is there; those not heard from for three beats are not, nor their members;
+  // and the rooms its members are in are read again.
+  fn rtqBeatNow()
+    if rtqStopped
+      return
+    let cfg = pgSetting().cfg
+    try
+      wait rtqMake(cfg)
+      wait pgwOnce(cfg, `INSERT INTO mote_rtc_proc (proc, seen, listens) VALUES ($1, ${rtqNow}, $2) ON CONFLICT (proc) DO UPDATE SET seen = excluded.seen, listens = excluded.listens`, [rtqMe, rtqListening])
+      wait pgwOnce(cfg, `WITH gone AS (DELETE FROM mote_rtc_proc WHERE seen < ${rtqNow} - $1 RETURNING proc) DELETE FROM mote_rtc_member m WHERE m.proc IN (SELECT proc FROM gone) OR NOT EXISTS (SELECT 1 FROM mote_rtc_proc p WHERE p.proc = m.proc)`, [rtqExpiry()])
+      if Date.now() - rtqPruned > 30000
+        rtqPruned = Date.now()
+        wait pgwOnce(cfg, `DELETE FROM mote_rtc_note WHERE at < ${rtqNow} - 60000`, [])
+      let procs = (wait pgwOnce(cfg, "SELECT proc, listens FROM mote_rtc_proc WHERE proc <> $1", [rtqMe])).rows
+      rtqProcs = new Map(procs.map(row => [row.proc, row.listens == true]))
+      wait rtqAgain(cfg)
+      if rtqListening
+        rtqRows()
+    catch e
+      rtqWarn(e)
+    finally
+      if !rtqStopped
+        rtqTimer = setTimeout(() => rtqBeatNow(), rtqBeat())
+        rtqTimer.unref?.()
+
+  // The rooms this back end has members in, read again: whoever came or went that no note said
+  // (one lost while a LISTEN was made again, a back end that died) is told to the members here.
+  fn rtqAgain(cfg)
+    for name in [...rtqFar.keys()]
+      if !rtsr.has(name)
+        rtqFar.delete(name)
+    let now = Date.now()
+    for [key, at] in [...rtqLeft]
+      if now - at > 60000
+        rtqLeft.delete(key)
+    let names = [...rtsr.keys()]
+    if !names.length
+      return
+    let started = Date.now()
+    let rows = (wait pgwOnce(cfg, `SELECT m.room, m.id, m.proc, m."user" AS u, m.name AS n, m.m FROM mote_rtc_member m JOIN mote_rtc_proc p ON p.proc = m.proc WHERE m.room IN (SELECT jsonb_array_elements_text($1::jsonb)) AND m.proc <> $2 AND p.seen >= ${rtqNow} - $3`, [JSON.stringify(names), rtqMe, rtqExpiry()])).rows
+    let byRoom = new Map()
+    for row in rows
+      if !byRoom.has(row.room)
+        byRoom.set(row.room, new Map())
+      byRoom.get(row.room).set(row.id, row)
+    for name in names
+      if !rtsr.has(name)
+        continue
+      let far = rtqFar.get(name) ?? new Map()
+      rtqFar.set(name, far)
+      let there = byRoom.get(name) ?? new Map()
+      for [id, f] in [...far]
+        if !there.has(id) && f.at < started
+          far.delete(id)
+          rtqLeft.set(name + " " + id, Date.now())
+          RTSF({k: "gone", r: name, id, hard: 0, via: f.proc})
+      for [id, row] in there
+        let f = far.get(id)
+        if f
+          f.proc = row.proc
+        else if !((rtqLeft.get(name + " " + id) ?? 0) >= started)
+          let p = rtqInfo(row)
+          far.set(id, {...p, proc: row.proc, at: Date.now()})
+          RTSF({k: "peer", r: name, p, via: row.proc})
+
+  // Stopping: the back ends of the rooms' other members are told this one's went (their lines
+  // come back on another back end, as after any restart), and its rows go.
+  fn rtqStop(until)
+    if !rtqGoing || rtqStopped
+      return
+    clearTimeout(rtqTimer)
+    clearInterval(rtqPolling)
+    for [name, room] in rtsr
+      for id in room.keys()
+        rtqRoom(name, {k: "gone", r: name, id, hard: 0})
+    rtqStopped = true
+    let cfg = pgSetting().cfg
+    let done = Promise.all([...rtqTails.values(), pgwOnce(cfg, "DELETE FROM mote_rtc_member WHERE proc = $1", [rtqMe]), pgwOnce(cfg, "DELETE FROM mote_rtc_proc WHERE proc = $1", [rtqMe])])
+    try
+      wait Promise.race([done, new Promise(ok => setTimeout(ok, Math.max(0, until - Date.now())))])
+    catch e
+      rtqWarn(e)
+    rtqListener?.close()

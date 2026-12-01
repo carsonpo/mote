@@ -26,8 +26,45 @@
 //! What cannot be placed (a fn that runs patterns and that nothing is seen to call) makes the
 //! page wait.
 
+//!
+//! The charsets battery (a `b.text` that reads a legacy multi-byte character set: Shift_JIS,
+//! GBK, Big5, …) is placed the same way (`charsets`), as such a call cannot wait either: what
+//! "runs one" is then a `.text(label)` whose label is not written out as one of the others'.
+
 use crate::ast::*;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+
+/// What is looked for: `re`'s engine, or the charsets battery.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Re,
+    Charsets,
+}
+
+thread_local! {
+    static LOOK: Cell<Look> = const { Cell::new(Look::Re) };
+}
+
+/// Whether `b.text(label)` can be given a legacy multi-byte set's label: any label not written
+/// out as a text (it is known when it runs), and one written out that names one of them.
+pub fn label_may_be_multibyte(label: &Expr) -> bool {
+    match label {
+        Expr::Str(s) => crate::charset_labels::MULTI_BYTE_LABELS.contains(&s.trim().to_ascii_lowercase().as_str()),
+        _ => true,
+    }
+}
+
+/// Whether `x` reads bytes in a character set that may be a multi-byte one: `b.text(label)`
+/// (not a namespace's `text`: `net.text(url)`, `fs.text(path)`, `pdf.text(…)`, `clipboard.text()`).
+fn decodes(x: &Expr) -> bool {
+    let Expr::Call(callee, args) = x else { return false };
+    let Expr::Member(recv, m, _) = &**callee else { return false };
+    m == "text"
+        && args.len() == 1
+        && !matches!(&**recv, Expr::Id(n, _) if matches!(n.as_str(), "net" | "fs" | "pdf" | "clipboard"))
+        && label_may_be_multibyte(&args[0])
+}
 
 #[derive(Default, Debug)]
 pub struct Lazy {
@@ -55,7 +92,10 @@ impl Said {
     }
     fn one(&mut self, x: &Expr) {
         match x {
-            Expr::Member(o, _, _) if matches!(&**o, Expr::Id(n, _) if n == "re") => self.re = true,
+            Expr::Member(o, _, _) if LOOK.get() == Look::Re && matches!(&**o, Expr::Id(n, _) if n == "re") => {
+                self.re = true
+            }
+            Expr::Call(..) if LOOK.get() == Look::Charsets && decodes(x) => self.re = true,
             Expr::Id(n, _) => {
                 self.ids.insert(n.clone());
             }
@@ -159,6 +199,51 @@ fn component(name: &str, body: &Body, back: &HashSet<String>, all: &mut HashMap<
 
 /// Where `re`'s engine must be before the page's code runs, for a program whose page uses it.
 pub fn re(body: &Body, back: &HashSet<String>) -> Lazy {
+    LOOK.set(Look::Re);
+    place(body, back)
+}
+
+/// Where the charsets battery must be before the page's code runs, for a program whose page can
+/// read a legacy multi-byte character set.
+pub fn charsets(body: &Body, back: &HashSet<String>) -> Lazy {
+    LOOK.set(Look::Charsets);
+    let lazy = place(body, back);
+    LOOK.set(Look::Re);
+    lazy
+}
+
+/// The fns that can read a legacy multi-byte character set, themselves or by a fn they name:
+/// a call the page makes of an `off fn` among them asks for the charsets battery first (`CSR`).
+pub fn charsets_fns(body: &Body) -> HashSet<String> {
+    LOOK.set(Look::Charsets);
+    let mut fns: HashMap<String, Said> = HashMap::new();
+    for it in &body.items {
+        if let Item::Func { name, body, .. } = it {
+            fns.entry(name.clone()).or_default().stmts(body);
+        }
+    }
+    LOOK.set(Look::Re);
+    reaching(&fns)
+}
+
+/// The fns that hit, themselves or by a fn they name.
+fn reaching(fns: &HashMap<String, Said>) -> HashSet<String> {
+    let mut runs: HashSet<String> = fns.iter().filter(|(_, s)| s.re).map(|(n, _)| n.clone()).collect();
+    loop {
+        let before = runs.len();
+        for (name, said) in fns {
+            if said.ids.iter().any(|n| runs.contains(n)) {
+                runs.insert(name.clone());
+            }
+        }
+        if runs.len() == before {
+            break;
+        }
+    }
+    runs
+}
+
+fn place(body: &Body, back: &HashSet<String>) -> Lazy {
     // The page's fns, by name: what each says.
     let mut fns: HashMap<String, Said> = HashMap::new();
     let mut comps: HashMap<String, Comp> = HashMap::new();
@@ -187,18 +272,7 @@ pub fn re(body: &Body, back: &HashSet<String>) -> Lazy {
     let mut drawn = Vec::new();
     own.nodes(&body.view, true, &mut drawn);
     // The fns that run a pattern, themselves or by a fn they name.
-    let mut runs: HashSet<String> = fns.iter().filter(|(_, s)| s.re).map(|(n, _)| n.clone()).collect();
-    loop {
-        let before = runs.len();
-        for (name, said) in &fns {
-            if said.ids.iter().any(|n| runs.contains(n)) {
-                runs.insert(name.clone());
-            }
-        }
-        if runs.len() == before {
-            break;
-        }
-    }
+    let runs = reaching(&fns);
     let hits = |s: &Said| s.re || s.ids.iter().any(|n| runs.contains(n));
     // The components whose own code runs one; and those that draw such a component, however deep.
     let gate: HashSet<String> = comps.iter().filter(|(_, c)| hits(&c.said)).map(|(n, _)| n.clone()).collect();

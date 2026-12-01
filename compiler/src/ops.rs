@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// The Bun image a built back end is run on: a version, never `latest`, so that
 /// the same build makes the same container tomorrow.
-pub const BUN_IMAGE: &str = "oven/bun:1.2.20-slim";
+pub const BUN_IMAGE: &str = "oven/bun:1.4.5-slim";
 
 /// Every `env("KEY")` the program reads with its key written out: the key, and
 /// each place that reads it (`app.mote:12`), in the order met.

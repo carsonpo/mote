@@ -241,6 +241,9 @@ pub struct Guard {
     pub limit: Option<Limit>,
     /// `cors=…` on a `server route`: which other origins' pages may ask it (`routes.rs`).
     pub cors: Option<(Expr, Pos)>,
+    /// `body=4096` on a `server route` or a `server fn`: the most bytes it may be sent, in
+    /// place of MOTE_MAX_BODY (`routes::body_caps`).
+    pub body: Option<(Expr, Pos)>,
 }
 
 /// `rollup daily by name, day count, uniq(who)`: a fact's table of counts kept as rows come in.

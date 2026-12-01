@@ -160,8 +160,16 @@ export default async (ada) => {
   const server = spawn("bun", ["server/main.js", "--port", "5760"], { cwd: process.env.RTC_OUT, env: { ...process.env }, stdio: "ignore" });
   await ada.sleep(2500);
   const again = await lineOf(dee);
-  again.send({ o: "join", r: "den", id: id("d"), n: "dee", m: {} });
-  const back = await again.until((m) => m.o == "in");
+  // (Each page's line comes back after a pause of its own: Dee looks until both are there, or ten seconds.)
+  let back;
+  for (let tries = 0; tries < 20; tries++) {
+    again.got.splice(0);
+    again.send({ o: "join", r: "den", id: id("d"), n: "dee", m: {} });
+    back = await again.until((m) => m.o == "in");
+    if ((back?.peers.length ?? 0) >= 2) break;
+    again.send({ o: "leave", r: "den" });
+    await ada.sleep(500);
+  }
   say("it is started again: both are in the room again, as the same two", back.peers.map((p) => p.n).sort().join(", "));
   await waitFor(ada, `document.querySelectorAll('.peer').length == 2`);
   say("Dee joined to look. Ada sees", await peers(ada));

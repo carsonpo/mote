@@ -1,0 +1,218 @@
+// Sealed files on the back end (`mote test`, tests/all.sh real_sealed): `fs.writer(path, {seal})`
+// and `fs.open(path, {seal})`, every size a chunk's edge makes, read every way a reader reads, and
+// every way a sealed file can be spoiled refused.
+
+fn key(n: number): bytes
+  let k = bytes.new(32)
+  k.fill(n)
+  return k
+
+// Text of `n` bytes that says where each piece of it is, so a piece out of place shows.
+fn made(n: number): string
+  let parts: string[] = []
+  let length = 0
+  let i = 0
+  while length < n
+    let p = `line ${i} of the file\n`
+    parts.push(p)
+    length += p.length
+    i += 1
+  return parts.join("").slice(0, n)
+
+fn sealed(path: string, text: string, k: bytes): number
+  let w = fs.writer(path, {seal: k})?
+  // (In pieces of uneven sizes, across the chunks' edges.)
+  let at = 0
+  let step = 1000
+  while at < text.length
+    w.write(text.slice(at, at + step))?
+    at += step
+    step = step * 3 % 70001 + 1
+  w.close()?
+  return w.size
+
+fn whole(path: string, k: bytes): string
+  let r = fs.open(path, {seal: k})?
+  let parts: bytes[] = []
+  let got = r.read(50000)?
+  while got != none
+    parts.push(got)
+    got = r.read(50000)?
+  r.close()
+  return bytes.join(parts).text()
+
+// The same in a page (the private file system, through a writable) and in a worker (in place):
+// each writes one sealed, reads it back, finds none of it in the file's bytes, and reads the
+// other's.
+state said: string[] = []
+
+fn roundTrip(where: string, k: bytes, other: string): string
+  let text = made(150000)
+  sealed(`${where}/x.sealed`, text, k)?
+  let back = whole(`${where}/x.sealed`, k)?
+  let raw = fs.bytes(`${where}/x.sealed`)?
+  let theirs = other == "" ? "" : ` · the ${other}'s read here: ${whole(`${other}/x.sealed`, k)? == text}`
+  return `${where}: ${back == text} · ${raw.length} bytes, in the clear ${bytes.find(raw, " of the file") >= 0}${theirs}`
+
+off fn inWorker(k: bytes, other: string): string = roundTrip("worker", k, other)?
+
+action inPage
+  said.push(roundTrip("page", key(2), "")?)
+  said.push(inWorker(key(2), "page")?)
+  let held = crypto.aes.key(key(2))?
+  let r = fs.open("worker/x.sealed", {seal: held})?
+  said.push(`the worker's, by a key the page holds: ${r.size ?? 0} bytes · ${r.line()? ?? ""}`)
+  r.close()
+  said.push(`another key: ${fs.open("page/x.sealed", {seal: key(3)}) else err => err.kind}`)
+
+button "Seal" press=inPage
+for l in said
+  text l
+
+test "in a page and in a worker, the same" page
+  page.press("Seal")
+  expect page.has("page: true · 150072 bytes, in the clear false")
+  expect page.has("worker: true · 150072 bytes, in the clear false · the page's read here: true")
+  expect page.has("the worker's, by a key the page holds: 150000 bytes · line 0 of the file")
+  expect page.has("another key: damaged")
+
+test "every size about a chunk's edge, written sealed and read back"
+  trusted
+    let k = key(7)
+    for n in [0, 1, 65535, 65536, 65537, 131072, 200000]
+      let text = made(n)
+      expect sealed(`s/${n}.bin`, text, k)? == n
+      // 24 bytes of header, and 16 of tag a chunk (one at least, for an empty file).
+      let chunks = Math.max(1, Math.ceil(n / 65536))
+      expect fs.info(`s/${n}.bin`)?.size == 24 + n + 16 * chunks
+      let r = fs.open(`s/${n}.bin`, {seal: k})?
+      expect r.size == n
+      r.close()
+      expect whole(`s/${n}.bin`, k)? == text
+
+test "nothing of what was written is in the file"
+  trusted
+    let text = made(200000)
+    sealed("s/plain.bin", text, key(1))?
+    let raw = fs.bytes("s/plain.bin")?
+    expect bytes.find(raw, "line ") == -1 && bytes.find(raw, " of the file") == -1
+    expect raw.slice(0, 8).text() == "moteseal" && raw[8] == 1 && raw[9] == 16
+    // A random nonce of its own each time: the same text, the same key, other bytes.
+    sealed("s/again.bin", text, key(1))?
+    let other = fs.bytes("s/again.bin")?
+    expect raw.slice(12, 24).hex() != other.slice(12, 24).hex() && raw.slice(24, 64).hex() != other.slice(24, 64).hex()
+
+test "read as any reader is: lines, finds, seeks back and forth, readAt across chunks"
+  trusted
+    let text = made(300000)
+    let k = key(3)
+    sealed("s/read.bin", text, k)?
+    let r = fs.open("s/read.bin", {seal: k})?
+    expect r.line()? == "line 0 of the file"
+    let at = text.indexOf("line 4000 ")
+    expect r.find("line 4000 ")? == at
+    r.seek(at)?
+    expect r.line()? == "line 4000 of the file"
+    // (Back, into the first chunk; then to a line that stands across the edge of two.)
+    r.seek(5)?
+    expect r.read(4)?.text() == "0 of"
+    let edge = text.lastIndexOf("line ", 65536)
+    r.seek(edge)?
+    let l = r.line()?
+    expect l == text.slice(edge, text.indexOf("\n", edge))
+    expect r.readAt(65530, 20)?.text() == text.slice(65530, 65550)
+    expect r.readAt(299990, 100)?.text() == text.slice(299990)
+    r.seek(300000)?
+    expect r.read(1)? == none
+    expect r.seek(300001) fails kind "invalid"
+    r.close()
+    expect r.read(1) fails kind "closed"
+
+test "a key the host keeps seals and opens; another key opens nothing"
+  trusted
+    let held = crypto.aes.key(key(9))?
+    let text = made(70000)
+    sealed("s/held.bin", text, key(9))?
+    let r = fs.open("s/held.bin", {seal: held})?
+    expect r.read(70000)?.text() == text
+    r.close()
+    let w = fs.writer("s/held2.bin", {seal: held})?
+    w.write(text)?
+    w.close()?
+    expect whole("s/held2.bin", key(9))? == text
+    expect fs.open("s/held.bin", {seal: key(8)}) fails kind "damaged"
+    expect fs.open("s/held.bin", {seal: bytes.new(16)}) fails kind "invalid"
+
+test "a key HKDF derived as a handle seals, and the same derivation's bytes open it"
+  trusted
+    let material = crypto.hkdf.key(key(7))?
+    let derived = crypto.hkdf(material, {salt: "app/v1", info: "files", as: "aes"})?
+    let text = made(70000)
+    let w = fs.writer("s/derived.bin", {seal: derived})?
+    w.write(text)?
+    w.close()?
+    expect whole("s/derived.bin", crypto.hkdf(key(7), {salt: "app/v1", info: "files"})?)? == text
+
+test "a changed bit, a chunk cut off, chunks swapped or dropped, a file cut short: each refused"
+  trusted
+    let k = key(5)
+    let text = made(200000)
+    sealed("s/good.bin", text, k)?
+    let raw = fs.bytes("s/good.bin")?
+    let span = 65536 + 16
+    // A bit of the second chunk changed: opened, and refused when that chunk is read.
+    let changed = raw.slice()
+    changed[24 + span + 100] = changed[24 + span + 100] ^ 1
+    fs.write("s/changed.bin", changed)?
+    let r = fs.open("s/changed.bin", {seal: k})?
+    expect r.read(65536)?.length == 65536
+    expect r.read(10) fails kind "damaged"
+    r.close()
+    // The header's bound to every chunk: its nonce changed, nothing opens.
+    let head = raw.slice()
+    head[20] = head[20] ^ 1
+    fs.write("s/head.bin", head)?
+    expect fs.open("s/head.bin", {seal: k}) fails kind "damaged"
+    // The last chunk cut off: what is left ends in a chunk that does not say it is the last.
+    fs.write("s/cut.bin", raw.slice(0, 24 + 3 * span))?
+    expect fs.open("s/cut.bin", {seal: k}) fails kind "damaged"
+    // Cut in the middle of a chunk.
+    fs.write("s/short.bin", raw.slice(0, raw.length - 5))?
+    expect fs.open("s/short.bin", {seal: k}) fails kind "damaged"
+    fs.write("s/stub.bin", raw.slice(0, 24 + 10))?
+    expect fs.open("s/stub.bin", {seal: k}) fails kind "damaged"
+    // The first two chunks swapped.
+    let swapped = bytes.join([raw.slice(0, 24), raw.slice(24 + span, 24 + 2 * span), raw.slice(24, 24 + span), raw.slice(24 + 2 * span)])
+    fs.write("s/swapped.bin", swapped)?
+    let s = fs.open("s/swapped.bin", {seal: k})?
+    expect s.read(10) fails kind "damaged"
+    s.close()
+    // The second chunk dropped (the last is still the last, at another place).
+    let dropped = bytes.join([raw.slice(0, 24 + span), raw.slice(24 + 2 * span)])
+    fs.write("s/dropped.bin", dropped)?
+    expect fs.open("s/dropped.bin", {seal: k}) fails kind "damaged"
+    // A chunk added at the end (a copy of one before).
+    fs.write("s/longer.bin", bytes.join([raw, raw.slice(24, 24 + span)]))?
+    expect fs.open("s/longer.bin", {seal: k}) fails kind "damaged"
+    // Not sealed at all, and sealed in a form this version does not read.
+    fs.write("s/plain.txt", "From a@example.com\n")?
+    expect fs.open("s/plain.txt", {seal: k}) fails kind "damaged"
+    let later = raw.slice()
+    later[8] = 2
+    fs.write("s/later.bin", later)?
+    expect fs.open("s/later.bin", {seal: k}) fails kind "unsupported"
+    // What was good still is.
+    expect whole("s/good.bin", k)? == text
+
+test "a writer left unclosed leaves only sealed bytes, and a file no reader takes"
+  trusted
+    let k = key(4)
+    let w = fs.writer("s/left.bin", {seal: k})?
+    w.write(made(150000))?
+    let raw = fs.bytes("s/left.bin")?
+    // (Two whole chunks written; the third, which may be the last, is held until more comes or it closes.)
+    expect raw.length == 24 + 2 * (65536 + 16)
+    expect bytes.find(raw, "line ") == -1
+    expect fs.open("s/left.bin", {seal: k}) fails kind "damaged"
+    w.close()?
+    expect fs.info("s/left.bin")?.size == 24 + 150000 + 3 * 16

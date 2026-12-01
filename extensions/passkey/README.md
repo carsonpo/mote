@@ -20,8 +20,9 @@ What the program may say, each a fn with a default
 ```text
 fn passkeyMax(user: string): number = 2            // at most two an account (default: any number)
 fn passkeyPrf(): bool = true                       // each is asked for a PRF output; the back end keeps the salts
-fn passkeyAttestation(): string = "direct"         // asked for and kept, NOT checked (default "none")
-fn passkeyMay(about: PasskeyAbout): bool = true    // by AAGUID, UV, whether it is backed up, the account's others
+fn passkeyAttestation(): string = "direct"         // asked for, checked and kept (default "none")
+fn passkeyRoots(aaguid: string): string[] = []     // the roots trusted for that make and model: PEM, or folders
+fn passkeyMay(about: PasskeyAbout): bool = true    // by AAGUID, UV, backup, attestation (about.attested), the account's others
 ```
 
 Covered: registration and assertion (ES256, RS256, EdDSA), discoverable
@@ -31,11 +32,15 @@ backed up, kept and shown (`passkeyList()`, `passkeysOf(user)`); the PRF
 extension (CTAP2 hmac-secret), its salt kept per passkey and its output
 the page's alone, also with no back end at all
 ([docs](../../docs/second-factor.md#a-key-from-a-passkey-the-prf-extension)).
-Left out: checking attestation (it can be asked for and is then kept, but
-no statement about the device is verified:
-[what that would take](../../docs/second-factor.md#attestation-asked-for-kept-not-checked)),
-conditional mediation (autofill), the hybrid flow's own settings (a phone
+Attestation, asked for, is checked: each format's statement (`packed`,
+`tpm`, `android-key`, `fido-u2f`, `apple`, `none`) and its chain up to the
+roots the program names (`attest.mote`); the FIDO Metadata Service's list
+is read by `metadata.mote` (`passkeyMdsLoad`, `passkeyMdsRoots`), checked up
+to the root the program pins
+([docs](../../docs/second-factor.md#attestation-checked)). Left out:
+revocation of attestation certificates, conditional mediation (autofill), the hybrid flow's own settings (a phone
 by QR is the browser's), large blobs and the other extensions. Tested with
-`tests/all.sh real_passkey real_passkey_prf`, by a pretend authenticator
-and by Chrome's virtual ones (with the PRF); no phone or security key has
-been tried.
+`tests/all.sh real_passkey real_passkey_prf real_attest`, by a pretend
+authenticator, by Chrome's virtual ones (with the PRF, and with
+attestation), and against real authenticators' published attestations;
+no phone or security key has been tried here.

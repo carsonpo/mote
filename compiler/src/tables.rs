@@ -744,7 +744,8 @@ pub fn widget(tag: &str) -> Option<&'static Widget> {
         },
         // A rich text editor (runtime/page/richtext.mote): its document is the page's value
         // (`value`), `edit` and `picture` are handlers (`h`), handed the operations of each edit
-        // and each picture put in as a file.
+        // and each picture put in as a file. `log` is a list of edits a server ordered, which
+        // others made too, and `send` is handed the units to store in it (runtime/page/richlog.mote).
         "richtext" => &Widget {
             sec: "RX",
             props: &[
@@ -756,6 +757,8 @@ pub fn widget(tag: &str) -> Option<&'static Widget> {
                 ("tools", 's'),
                 ("edit", 'h'),
                 ("picture", 'h'),
+                ("log", 'j'),
+                ("send", 'h'),
             ],
         },
         // A terminal screen (runtime/page/terminal.mote).

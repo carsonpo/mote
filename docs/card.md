@@ -127,7 +127,11 @@ let xs: Post[] = net.get(url)?       json takes the type its `let` gives it
 fail("out of stock")?                a failure made on purpose: failure(action) has the words; only a fault is logged
 fail("out of stock", {kind: "stock", data: {sku}})?   with a kind and data · a failure in text is its words, and also:
 err.kind err.id err.data err.where err.words (under `else err =>`) · failure(save)?.kind …   kind: offline signin refused
-                                     invalid toobig full (no room on the device) memory (img) limited (429: err.data.retryAfter, seconds) timeout fault said, or the program's own · id: the call's, as the back end's log has it
+                                     invalid toobig full (no room on the device) memory (img) limited (429: err.data.retryAfter, seconds) timeout
+                                     taken (a key or a unique value another row has: err.data {model, fields}; add set put atomic
+                                     auth.create, SQLite and Postgres, and in the page) fault said, or the program's own · id: the call's, as the back end's log has it
+x else err => (err.kind == "taken" ? none : err?)   err? in the handler: the failure passed on as it came (kind, data; a fault
+                                     stays a fault); fail(err)? makes a "said" of its words · back-end.md#a-create-that-loses-taken
 on failure(f)            + a block, top level: every failure nothing else heard (an action's nobody reads with failure(a), a
                          resource's with no else, a live value's, an uncaught error); f: Failure {words, kind, id, data, where, at}
                          f.at: where a fault of the page's own code was written ("app.mote:12"), as its back end says (`app … faults=off`)
@@ -284,7 +288,10 @@ use "pkg:google/google.mote" · GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET · Google
   same accounts and sessions; by Google's `sub`; `fn googleMay(who: OidcWho): bool` (false or fail) says who may not → docs/google.md
 use "pkg:passkey/passkey.mote" · press=passkeyAdd press=passkeySignIn · passkeyCheck (a second factor) · passkeyList()? [{id, name, aaguid, backup…}] ·
   the program may say: fn passkeyMax(user: string): number (how many an account) · fn passkeyPrf(): bool · fn passkeyAttestation(): string
-  (kept, NOT checked) · fn passkeyMay(about: PasskeyAbout): bool                                            second-factor.md#passkeys
+  (checked: packed, tpm, android-key, fido-u2f, apple) · fn passkeyRoots(aaguid: string): string[] (PEM or folders) ·
+  fn passkeyMay(about: PasskeyAbout): bool (about.attested, about.attestation {fmt, trust, root, …}, backup) ·
+  security keys only: about.attested && !about.backup · use "pkg:passkey/metadata.mote": passkeyMdsLoad(blob, root)?
+  passkeyMdsRoots(aaguid)? (the FIDO Metadata Service's BLOB, checked up to the root the program pins)       second-factor.md#passkeys
 page: passkey.create(options)? {id, clientData, attestation, transports, authenticator, aaguid, attachment, prf {enabled, first?, second?}} ·
   passkey.get(options)? {id, clientData, authenticator, signature, userHandle, attachment, prf {first?, second?}} · passkey.supported() ·
   passkey.prfSupported()? · options are WebAuthn's, binary as base64url or bytes; no `server fn` needed (challenge, rp, user.id default) ·
@@ -350,7 +357,7 @@ server listen smtp(c) port=env("SMTP_PORT") cert= key= tls? timeout= max= maxIp=
   each connection a socket (closed as the block ends) · c.remote c.local {address, port} · c.startTls() as the server ·
   c.line(ms, max) c.readUntil(end, ms, max) c.readSome(ms, max): toobig, the rest let go · c.stopping, reads fail "stopping"   back-end.md#accepting-connections-server-listen
 let w = ws.open("wss://…", {headers, protocols, reconnect: true})?   w.send(data)? · w.next(ms)? {text, bytes, binary, reopened} ·
-  w.ping()? ms · w.close(4000, "why") · w.state · both in `mote check --access` CONNECTIONS IT MAY OPEN       back-end.md#connections-of-its-own
+  w.ping()? ms · w.close(4000, "why") · w.state · w.protocol · both in `mote check --access` CONNECTIONS IT MAY OPEN       back-end.md#connections-of-its-own
 let repo = fs.folder(env("REPO"))?       repo.path · repo.text(p) bytes write append del list entries exists info move mkdir
   a path cannot leave its folder (.., absolute, a link out) · fs.append/exists/info/entries/move/mkdir: the data folder
 MOTE_SQL=file:/srv/shop/shared on several apps: one database for their models (declared once, in a package both `use`),
@@ -358,7 +365,8 @@ MOTE_SQL=file:/srv/shop/shared on several apps: one database for their models (d
   reads them · hooks run where the write was made                                   back-end.md#several-apps-one-database
 MOTE_SQL=postgres://…?sslmode=require on several back ends of one program: models, jobs, answered calls, leases in Postgres;
   writes one turn at a time of all of them; `live` by LISTEN/NOTIFY · behind a pooler (port 6543, ?pooler=transaction):
-  MOTE_SQL_DIRECT for LISTEN, else polled · accounts, sessions, limit counts there too · no fulltext yet  back-end.md#models-in-postgres
+  MOTE_SQL_DIRECT for LISTEN, else polled · accounts, sessions, limit counts, notify's inbox and devices there too ·
+  calls' rooms across back ends (MOTE_CALL_BEAT) · no fulltext yet  back-end.md#models-in-postgres
 MOTE_BACKUP="backups?every=1h&keep=30": snapshots of every database, the stored files and vapid.json (WAL; several processes),
   a folder a time; `mote restore <snapshot> <data folder>` puts one back (back end stopped)        back-end.md#snapshots
 server start            + a block: once, when the back end is up (nobody is signed in)
@@ -437,12 +445,16 @@ server route POST "/hooks/:token"(req)   + a block: an address for another servi
   · answers are cache-control: no-store unless the route says · cors="*" | "https://app.example" | [origins] |
   setting.list("APP_ORIGINS") | {origins, headers, expose, maxAge, credentials} last on the line: allow-origin on every
   answer, the OPTIONS preflight written; from another origin the cookie is nobody's unless credentials (H356)   back-end.md#head
+  body=4096 (after requires/limit, before or after cors=; on a server fn too): the most bytes it may be sent, in place of
+  MOTE_MAX_BODY, more or less; 413 before the route runs (content-length), or as it arrives (H480)
+  · an address no route and no file is: the page, in a program with one; 404 in a back end with no page (no markup)
 ```
 zip and img work in a server fn too: an export packed where the data is (returned as bytes, or served by a route), a thumbnail.
 A plain fn is the back end's when only server fns call it (or nothing does yet); called by the page, it is the page's too.
 use "pkg:mail/parse.mote": mailParse(reader)? {headers, from, to, subject, date, parts [{path, type, charset, name, id, start, end, text}], text, html, problems}
   · mailPiece/mailSave/mailBody(r, part) a body decoded a piece at a time · pkg:mail/mbox.mote mailMboxNext(r)? {start, from, bodyAt, end, data}
   · pkg:mail/server.mote: smtpServe(c) in a `server listen` block; the program's smtpRecipient(s, to) and smtpMessage(m) (m.path: the body, spooled) say accept/refuse/defer
+    · smtpOpen(m)? reads it · fn smtpSpool() "file" | "sealed" (fn smtpSpoolKey(): json) | "memory" (up to SIZE, else 552)
   · pkg:mail/auth.mote (back end): mailDkimVerify(r)? mailDkimSign(r, {domain, selector, key})? mailSpf(ip, from, helo)? mailDmarc(r, spf, dkim)? mailArcVerify(r)?
   · pkg:mail/deliver.mote (back end): mailDeliver(from, to, path)? [{to, status: delivered|deferred|bounced, code, host, tls}] MX, STARTTLS, MTA-STS
     · mailQueue(from, to, path)? tried again by a job fn; fn mailDelivered(q, results) · mailDsnRead(r)? a bounce read
@@ -535,6 +547,7 @@ fs      fs.text(p) fs.bytes(p) fs.write(p, data) fs.list(dir) fs.pick("image/*")
         fs.pick("image/*", {camera: "back"}) a phone's camera · fs.pickMany("image/*", {read: false})? picked[]: {name, size, type} unread, fs.bytes(f)? when wanted
         fs.append fs.exists fs.info fs.entries fs.move fs.mkdir · fs.open(path or picked)? a reader: r.read(n) readUntil(end) line()
         find(end) seek(at) readAt(at, n) r.at r.size close() · fs.writer(path, {append})? w.write(data)? w.close()? (an off fn: in place)
+        · fs.writer(path, {seal: key})? / fs.open(file, {seal: key})? sealed: AES-256-GCM in 64 KiB chunks, key 32 bytes or crypto.aes.key
 clip    clipboard.text() clipboard.image() clipboard.put(text or picture) · `paste=` hears a paste     data.md
 store   store.get(k) store.set(k, v) store.remove(k)                            localStorage           data.md
 crypto  crypto.hash(data, "sha512"?) crypto.random(n) crypto.argon2id(password, salt)                   data.md
@@ -547,12 +560,16 @@ crypto  crypto.hash(data, "sha512"?) crypto.random(n) crypto.argon2id(password, 
         crypto.pow(prefix, {bits: 18})? 16 bytes that give prefix + them a SHA-256 of 18 zero bits · crypto.hash(d, "sha3-256")
         ("sha3-512" "shake128" "shake256" {length} "blake2b" {length, key}) · an old browser: kind "unsupported" (x25519, ed25519)
         crypto.hash(data, "md5") (a protocol's, never security) · crypto.pbkdf2(pw, salt, {iterations, length})? bytes ·
-        crypto.hkdf(key, {salt, info, length})? ·
+        crypto.hkdf(key, {salt, info, length})? · crypto.hkdf(key, {info, as: "aes"})? an AES key never bytes · as: "hkdf" ·
+        crypto.hkdf.key(raw)? material nothing reads back · key bytes into persist/store/db/log/toast/fail/text/server fn: H460 ·
+        crypto.reveal(x) x, meant to be seen (a recovery key shown once) ·
         back end: crypto.seal(secret("KEY"), data, {aad})? (AES-256-GCM) · crypto.open(…)? · crypto.encrypt(publicKey, data, {alg: "RSA-OAEP-256"})? · crypto.decrypt(privateKey, data, {alg})?
         crypto.hmac(key, data, "sha256"?)?.hex() · crypto.equal(a, b) (a secret is never compared with ==) · crypto.crc32(data)
         back end: crypto.sign(privateKey, data, {alg})? bytes · crypto.verify(publicKey, data, signature, {alg})? bool ·
         alg "RS256" "ES256" "EdDSA", a key PEM or JWK · crypto.jwt.verify(token, jwks, {aud, iss, leeway})? its payload,
         checked (signature, exp, nbf, aud, iss; never alg none or HS*) · crypto.jwt.read(token)? {header, payload, …}: unchecked
+        crypto.cert(pem or der)? read whole: {subject, issuer, tbs, signature, sigAlg, ca, pathLen, keyUsage, altNames, aaguid, …} ·
+        crypto.cert.chain(leaf, intermediates, roots, {at})? {root, rootSubject, path}: signatures, dates, CAs (no revocation)
 zip     zip.gzip(data) zip.gunzip(b) zip.pack([{name, data}]) zip.unpack(b)                             data.md
         zip.entries(f)? (zip64 too) · zip.open(f, name)? a reader, inflated as read · zip.gunzipStream(r)? · tar.entries(r)? t.next()?
 csv     csv.read(data)? string[][] · csv.records(data, Row, {delimiter, header, decimal, dates})? Row[] ·
@@ -561,7 +578,7 @@ xlsx    xlsx.sheets(b)? xlsx.rows(b, {sheet})? xlsx.records(b, Row)? xlsx.read(b
         xlsx.write([{name, rows, columns: [{key, title, format: "currency"}], filter: true}])? bytes   tables.md
 bytes   bytes("text") bytes.new(n) bytes.of([72, 105]) bytes.join([a, b]) bytes.hex(s) bytes.base64(s)
         b[i] b[i] = v b.slice() b.set(other, at) b.read(at, "u32") b.write(at, "u32", v) b.text() b.hex() b.url()  language.md
-        b.text("windows-1251")? any WHATWG label ("unsupported": none such; the CJK sets in a page only)
+        b.text("windows-1251")? any WHATWG label ("unsupported": none such; the CJK sets by a battery, alike everywhere)
         bytes.find(b, "\r\n", from?) (-1: nowhere) · let w = bytes.buffer(): w.add(data) w.byte(n) w.put("i32be", n) w.length w.bytes()
 img     img.decode(b) img.decode(b, {fit: 2560}) img.info(b) img.png(p) img.jpeg(p, 85) img.tiff img.resize img.fit img.crop img.blur …  media.md
 paint   paint.new(w, h) paint.line paint.shape paint.text paint.image, shown by `canvas layers=stack`  media.md
@@ -606,6 +623,7 @@ rtc     state call: call? = none · call = rtc.join(room, {audio: true, video: t
         with notify: rung on their devices too, Answer and Decline · on rtc.answer(r: {id, room, from, name}) joins
         call.mute(on)? call.camera(on)? call.share(on)? call.use({mic})? call.send(data) call.leave() · rtc.devices()?
         `server call(room: string): bool` says who may join (none declared: nobody) · `on rtc.message(m: {from, data})`
+        models in Postgres: members on different back ends share rooms and rings          calls.md#more-than-one-process
 ```
 Most of these leave the page, so they wait and can fail: `else` or `?`. Not store, paint, draw, three, re,
 screen, `bytes("text")` and crypto.random.
@@ -627,6 +645,8 @@ Chart data=rows x="day" + children Line y="a" · Bar y="b" axis="right" · Rule 
 Highlight text=code lang="ts" · CodeBlock code=… · Markdown text=answer streaming=busy
 editor value=source lang="ts" · terminal output=out input=typed · flow edges=edges     (docs/widgets.md)
 richtext value=doc edit=ops picture=file · richtext.html(doc) richtext.text(doc) .from .quote .apply   kit/richtext.md
+        several at once: richtext log=entries send=post (sealed units a server numbers; H500) · richtext.copy(doc)
+        .edit(copy, ops) .take(copy, entries) .snapshot(copy) .transform(mine, theirs); page, worker, back end
 ```
 
 ## For agents and tests → docs/agents.md, docs/testing.md

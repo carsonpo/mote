@@ -649,6 +649,7 @@ these at once, or it is refused (`H081`):
 x else fallback                  the fallback on failure
 x else err => …                  the handler gets the failure's message (a string)
 x?                               pass the failure on
+x else err => (… ? y : err?)     settle some failures, pass the others on as they came
 ```
 
 ```mote
@@ -714,10 +715,16 @@ said with `fail` and shown from `failure(action)`.
 
 A failure is its words wherever it is put in text, and also says what kind
 it is: under `else err => …`, `err.kind` (`"offline"`, `"signin"`,
-`"refused"`, `"invalid"`, `"toobig"`, `"full"`, `"memory"`, `"fault"`, `"said"`, or the program's
+`"refused"`, `"invalid"`, `"toobig"`, `"full"`, `"memory"`, `"taken"`, `"fault"`, `"said"`, or the program's
 own word), `err.id`, `err.data`, `err.where` and `err.words`; of an action
 or a resource, `failure(save)?.kind` and the rest. `fail("out of stock",
-{kind: "stock", data: {sku}})?` gives one its kind and data. `on
+{kind: "stock", data: {sku}})?` gives one its kind and data. **`err?`**, in
+the handler, passes the failure on as it came (its kind, data and id; a
+fault stays a fault): `Note.add(row) else err => (err.kind == "taken" ?
+none : err?)` settles one kind and lets the rest go to the caller, where
+`fail(err)?` would make a new failure, of the kind `"said"`, from its words.
+`err?` stands only in such a handler (`H080` elsewhere, as for any `?` after
+a value that cannot fail). `on
 failure(f)`, at the top level, hears every failure nothing else did. All of
 it, with the back end's side, is in
 [back-end.md](back-end.md#when-something-fails). `log.info("msg", {fields})`,
@@ -824,7 +831,7 @@ button "go" press=go
 | `b.length` · `b[i]` | How many · one byte, a number 0 to 255. |
 | `b.slice(from, to)` | A copy of a part; `b.slice()` of it all. |
 | `b.text()` `b.hex()` `b.base64()` `b.base64url()` `b.base32()` | Them as text (base64url with no padding, base32 with it). |
-| `b.text("windows-1251")?` | Them as text in a character set, by any of its WHATWG labels (`latin1`, `iso-8859-2`, `koi8-r`, `cp1252`, `shift_jis`, …). It can fail, `"unsupported"`: a label that names no set, or a set not read where it runs. UTF-8 and UTF-16 everywhere; the 28 single-byte sets by tables of the standard's own, the same in a page, a worker and the back end; the multi-byte ones (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, EUC-KR) in a page and its workers only (Bun has no decoder for them). `runtime/shared/charsets.mote`, made by `node tools/charset-tables.mjs` from the WHATWG Encoding Standard's files at a pinned commit. |
+| `b.text("windows-1251")?` | Them as text in a character set, by any of its WHATWG labels (`latin1`, `iso-8859-2`, `koi8-r`, `cp1252`, `shift_jis`, …). It can fail, `"unsupported"`: a label that names no set, or a set not read where it runs. UTF-8 and UTF-16 everywhere; the 28 single-byte sets by tables of the standard's own, and the multi-byte ones (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030 with its four-byte ranges, Big5 with Hong Kong's extensions, EUC-KR) by the charsets battery, the standard's own decoders and index files: the same text in a page, a worker and the back end, malformed bytes too (U+FFFD where the standard says, which a browser's own decoder does not always: [The legacy multi-byte sets](#the-legacy-multi-byte-sets)). `runtime/shared/charsets.mote` and `batteries/charsets`, made by `node tools/charset-tables.mjs` from the WHATWG Encoding Standard's files at a pinned commit. |
 | `b.read(at, "u32")` | A number of several bytes, starting at `at`. |
 | `a.dot(b)` | Two vectors of 32-bit floats (laid end to end, as `write(at, "f32", v)` lays them; of one length) multiplied number by number and added up: the cosine of two of length 1, all at once and fast. A vector store's search ([ai.md](ai.md#retrieval)). |
 | `b.url()` | An address for them, for `image` and `link`: `image shot.url()`, `link "Get it" href=file.url("text/csv")`. |
@@ -884,6 +891,63 @@ text said
 
 Bytes are a `Uint8Array` underneath (`runtime/shared/bytes.mote`: parts
 `BY`, `BYJ`, `BYN`). Compressing them is `zip` ([data.md](data.md#zip)).
+
+### The legacy multi-byte sets
+
+`b.text(label)` reads the seven multi-byte encodings of the WHATWG Encoding
+Standard (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, EUC-KR, by
+any of their labels: `sjis`, `ms932`, `gb2312`, `big5-hkscs`, `ks_c_5601-1987`,
+…) with the **charsets battery** (`batteries/charsets`): the standard's own
+decoders, step for step, over tables made from its index files at a pinned
+commit, with its error handling (a malformed sequence is U+FFFD where the
+standard says one, and a byte the standard reads again is read again). It is
+the same wasm in a page, in a worker and in a `server fn`, so a text reads
+the same everywhere, byte for byte, whatever the host's own decoder does:
+
+```mote
+// docs: whole
+state said = ""
+
+fn greeting(b: bytes, label: string): string = b.text(label) else "?"
+
+server fn greetingThere(b: bytes, label: string): string requires anyone
+  return greeting(b, label)
+
+action read
+  let sjis = bytes.of([130, 177, 130, 241, 130, 201, 130, 191, 130, 205])
+  let big5 = bytes.of([167, 65, 166, 110, 129, 128])
+  said = `${greeting(sjis, "shift_jis")} ${greeting(big5, "big5")} / ${greetingThere(big5, "big5")?}`
+
+button "Read" press=read
+text said
+```
+
+- **Why not the browser's own.** A browser's `TextDecoder` reads every
+  valid sequence of these as the standard does, but Chrome (149) parts from
+  it on some malformed ones: in Big5 a lead byte followed by a byte from
+  0x80 that names nothing is two U+FFFD in Chrome and one in the standard;
+  in ISO-2022-JP an escape that is not one, followed by 0x0E, 0x0F or a byte
+  from 0x80, loses an error. A message read on the page would then differ
+  from the same message read on the back end. (Bun 1.4 reads these sets
+  too, and as the standard does; the battery makes the answer not depend on
+  which Bun.) `tests/all.sh real_charsets` holds the battery to every
+  pointer of every index and to the browser, record by record, and says
+  where the browser parts.
+- **Fetched only where it can be used.** The compiler gives the battery to
+  a program only where a `b.text` can be given one of these labels: a label
+  that is not written out (it is known when it runs), or one written out
+  that names one of the seven. `b.text("latin1")` and `b.text("utf-8")` bring
+  nothing. Where it is given: on the back end it is inside `server/main.js`
+  (about 90 KB deflated), made when such a text is first read; on a page of
+  `mote build` it is a file of the build (`assets/charsets.<hash>.wasm`,
+  178 KB, 88 KB gzipped), brought before the code that can read one runs, as
+  `re`'s engine is ([internals.md](internals.md#batteries)): the page waits
+  for it at its start where its own lines can read one (its head asks for the
+  file as the page arrives), else a component that can is drawn once it is
+  here; an `off fn` that can read one asks for it before it runs, in its
+  worker. In a page that is one file (`--single`) it is inside the page.
+- If the file cannot be fetched, the read fails with kind `offline`.
+
 
 ## Files and `use`
 

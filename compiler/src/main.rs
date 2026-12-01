@@ -28,6 +28,7 @@ mod flate;
 #[allow(dead_code)]
 mod grammar;
 mod guard;
+mod keyflow;
 // The html battery's reading, cleaning and text, tested here (`tests_html.rs`); the battery itself is its wasm.
 #[cfg(test)]
 #[path = "../../batteries/html/core.rs"]
@@ -70,6 +71,15 @@ mod sw;
 #[path = "../../batteries/re/core.rs"]
 #[allow(dead_code)]
 mod regex;
+// The labels of the legacy multi-byte character sets, which the charsets battery reads: a
+// program that can name one to `b.text` is given it (lazy.rs).
+#[path = "../../batteries/charsets/labels.rs"]
+mod charset_labels;
+// The charsets battery's decoders, tested here natively (tests_charsets.rs).
+#[cfg(test)]
+#[path = "../../batteries/charsets/core.rs"]
+#[allow(dead_code)]
+mod charsets_core;
 mod routes;
 #[cfg(test)]
 #[path = "../../batteries/scan/core.rs"]
@@ -96,9 +106,13 @@ mod tests_admin;
 #[cfg(test)]
 mod tests_back;
 #[cfg(test)]
+mod tests_back_edges;
+#[cfg(test)]
 mod tests_back_more;
 #[cfg(test)]
 mod tests_batteries;
+#[cfg(test)]
+mod tests_charsets;
 #[cfg(test)]
 mod tests_crypto;
 #[cfg(test)]
@@ -127,6 +141,8 @@ mod tests_html;
 mod tests_img;
 #[cfg(test)]
 mod tests_js;
+#[cfg(test)]
+mod tests_keyflow;
 #[cfg(test)]
 mod tests_lang_page_kit;
 #[cfg(test)]

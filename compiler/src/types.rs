@@ -758,6 +758,8 @@ fn widget_payload(tag: &str, name: &str) -> Option<Type> {
     match (tag, name) {
         // The operations of one edit, as records (runtime/shared/richtext.mote).
         ("richtext", "edit") => Some(Y::Array(Box::new(Y::Unknown))),
+        // A unit of edits to store in the list `log=` reads: {by, n, parent, ops}.
+        ("richtext", "send") => Some(Y::Unknown),
         // A picture put in as a file: the ref its block was given, and the file.
         ("richtext", "picture") => Some(Y::Rec(vec![
             ("ref".into(), Y::Str),
@@ -955,6 +957,63 @@ fn api_key(whole: bool) -> Type {
         fs.push(("key".into(), Type::Str));
     }
     Type::Rec(fs)
+}
+
+/// What `crypto.cert(pem)` gives: a certificate read whole (runtime/server/sign.mote, X509).
+fn cert_type() -> Type {
+    let strs = || Y::Array(Box::new(Y::Str));
+    let list = || {
+        Y::Rec(vec![
+            ("purposes".into(), Y::Array(Box::new(Y::Num))),
+            ("origin".into(), opt(Y::Num)),
+            ("allApplications".into(), Y::Bool),
+        ])
+    };
+    Y::Rec(vec![
+        ("publicKey".into(), Y::Str),
+        ("jwk".into(), Y::Unknown),
+        ("subject".into(), Y::Str),
+        ("issuer".into(), Y::Str),
+        ("subjectDer".into(), Y::Bytes),
+        ("issuerDer".into(), Y::Bytes),
+        ("notBefore".into(), Y::Num),
+        ("notAfter".into(), Y::Num),
+        ("serial".into(), Y::Str),
+        ("sha1".into(), Y::Str),
+        ("sha256".into(), Y::Str),
+        ("version".into(), Y::Num),
+        ("der".into(), Y::Bytes),
+        ("pem".into(), Y::Str),
+        ("tbs".into(), Y::Bytes),
+        ("sigAlg".into(), Y::Str),
+        ("signature".into(), Y::Bytes),
+        ("ca".into(), Y::Bool),
+        ("pathLen".into(), Y::Num),
+        ("keyUsage".into(), strs()),
+        ("extKeyUsage".into(), strs()),
+        ("altNames".into(), strs()),
+        ("aaguid".into(), Y::Str),
+        ("transports".into(), strs()),
+        (
+            "android".into(),
+            opt(Y::Rec(vec![
+                ("version".into(), Y::Num),
+                ("securityLevel".into(), Y::Num),
+                ("challenge".into(), Y::Bytes),
+                ("software".into(), list()),
+                ("tee".into(), list()),
+            ])),
+        ),
+        ("appleNonce".into(), opt(Y::Bytes)),
+        (
+            "extensions".into(),
+            Y::Array(Box::new(Y::Rec(vec![
+                ("oid".into(), Y::Str),
+                ("critical".into(), Y::Bool),
+                ("value".into(), Y::Bytes),
+            ]))),
+        ),
+    ])
 }
 
 fn opt(t: Type) -> Type {
@@ -1915,7 +1974,11 @@ impl Checker {
                 };
                 // (`else err => fail(…)?` gives nothing in place: what is there is what `a` gives, a
                 // handle and all, so that its methods are known and waited for.)
-                let fails = |e: &Expr| matches!(e, Expr::Try(c) if matches!(&**c, Expr::Call(f, _) if matches!(&**f, Expr::Id(n, _) if n == "fail")));
+                // (`else err => err?` too: the failure passed on as it came.)
+                let fails = |e: &Expr| {
+                    matches!(e, Expr::Try(c) if matches!(&**c, Expr::Call(f, _) if matches!(&**f, Expr::Id(n, _) if n == "fail")))
+                        || matches!(e, Expr::Try(c) if matches!(&**c, Expr::Id(n, _) if matches!(&**b, Expr::Lambda(ps, _) if ps.first() == Some(n))))
+                };
                 let gives_nothing = match &**b {
                     Expr::Lambda(_, body) => fails(body),
                     b => fails(b),
@@ -1929,6 +1992,18 @@ impl Checker {
                 let t = self.resolve(ty);
                 self.fit(a, &t, "this value");
                 t
+            }
+            // `err?` under `else err => …`: the failure itself passed on, as it came (its kind,
+            // its data, its id; a fault stays a fault). It gives no value.
+            Expr::Try(a) if matches!(&**a, Expr::Id(n, _) if self.fail_vars.contains(n)) => {
+                match self.fns.last_mut() {
+                    Some(f) => f.2 = true,
+                    None => {
+                        let msg = "`?` passes a failure to the action or fn it is in, and this is in neither";
+                        self.err(self.at(a), "H081", msg, Some("write `else fallback`"));
+                    }
+                }
+                Y::Unknown
             }
             Expr::Try(a) => {
                 let t = self.infer_raw(a, want);
@@ -2512,6 +2587,34 @@ impl Checker {
                 {
                     return self.keys_call(group, m, args, p);
                 }
+            }
+            // `crypto.cert.chain(leaf, intermediates, roots, {at})`: a certificate's chain checked up to a root.
+            if matches!(&**recv, Expr::Member(top, word, _) if word == "cert" && matches!(&**top, Expr::Id(n, _) if n == "crypto" && self.lookup(n).is_none()))
+            {
+                let fix = "crypto.cert.chain(leaf, intermediates, roots, {at})? is {root, rootSubject, path}: each a certificate in PEM or DER bytes (or a list of them)";
+                for a in args.iter().take(3) {
+                    self.infer(a, None);
+                }
+                if m != "chain" {
+                    self.err(p, "H063", &format!("crypto.cert has no `{m}`"), Some(fix));
+                    return Y::Unknown;
+                }
+                if args.len() < 3 || args.len() > 4 {
+                    self.err(
+                        p,
+                        "H064",
+                        "`crypto.cert.chain` takes the leaf, the intermediates, the roots, and perhaps {at}",
+                        Some(fix),
+                    );
+                }
+                if let Some(a) = args.get(3) {
+                    self.fit(a, &Y::Rec(vec![("at".into(), opt(Y::Num))]), "the options of `crypto.cert.chain`");
+                }
+                return Y::Fail(Box::new(Y::Rec(vec![
+                    ("root".into(), Y::Str),
+                    ("rootSubject".into(), Y::Str),
+                    ("path".into(), Y::Array(Box::new(Y::Str))),
+                ])));
             }
             // `crypto.jwt.read(token)`, `crypto.jwt.verify(token, keys, {aud, iss, leeway})`: a token another
             // service signed, taken apart (nothing checked), or checked and then its payload.
@@ -4341,24 +4444,19 @@ impl Checker {
                                 ("kid".into(), Y::Str),
                             ])))
                         }
-                        // A certificate read (X.509): nothing about it is checked.
+                        // A certificate read (X.509), whole: nothing about it is checked
+                        // (`crypto.cert.chain` checks one up to a root).
                         ("crypto", "cert") => {
                             if args.len() != 1 {
-                                self.err(p, "H064", "`crypto.cert` takes a certificate in PEM", Some("crypto.cert(pem)? is {publicKey, subject, issuer, notBefore, notAfter, serial, sha1, sha256}"));
+                                self.err(p, "H064", "`crypto.cert` takes a certificate in PEM, or its DER", Some("crypto.cert(pem)? is {publicKey, subject, issuer, notBefore, notAfter, serial, sha1, sha256, tbs, signature, sigAlg, ca, pathLen, keyUsage, aaguid, …}"));
                             }
                             if let Some(a) = args.first() {
-                                self.fit(a, &Y::Str, "the certificate");
+                                let t = self.infer(a, None);
+                                if !matches!(t, Y::Str | Y::Bytes | Y::Unknown) {
+                                    self.fit(a, &Y::Str, "the certificate");
+                                }
                             }
-                            Y::Fail(Box::new(Y::Rec(vec![
-                                ("publicKey".into(), Y::Str),
-                                ("subject".into(), Y::Str),
-                                ("issuer".into(), Y::Str),
-                                ("notBefore".into(), Y::Num),
-                                ("notAfter".into(), Y::Num),
-                                ("serial".into(), Y::Str),
-                                ("sha1".into(), Y::Str),
-                                ("sha256".into(), Y::Str),
-                            ])))
+                            Y::Fail(Box::new(cert_type()))
                         }
                         ("crypto", "thumbprint") => {
                             if args.len() != 1 {
@@ -4407,6 +4505,8 @@ impl Checker {
                         }
                         ("crypto", "random") => Y::Str,
                         ("crypto", "randomBytes" | "pow") => self.keys_plain(m, args, p),
+                        ("crypto", "hkdf") => self.hkdf_call(args, p),
+                        ("crypto", "reveal") => self.reveal_call(args, p),
                         // An element held through `ref=`: where it is scrolled to, how big it and its content are.
                         // Text to a tree: {kind, value, from, to, text, children}, or its leaves in order.
                         ("syntax", "parse" | "grammar") => Y::Fail(Box::new(Y::Unknown)),
@@ -4735,13 +4835,32 @@ impl Checker {
                                 "apply" => (vec![Y::Unknown, Y::Unknown], Y::Unknown, "richtext.apply(doc, ops)"),
                                 "pictures" => (vec![Y::Unknown], Y::Array(Box::new(Y::Str)), "richtext.pictures(doc)"),
                                 "quote" => (vec![Y::Unknown], Y::Unknown, "richtext.quote(doc)"),
+                                // Edits made at once by several people, merged
+                                // (runtime/shared/richmerge.mote).
+                                "transform" => {
+                                    (vec![Y::Unknown, Y::Unknown], Y::Unknown, "richtext.transform(mine, theirs)")
+                                }
+                                "copy" => (
+                                    vec![opt(Y::Unknown)],
+                                    Y::Unknown,
+                                    "richtext.copy(doc), or richtext.copy() to begin with the list's first entry",
+                                ),
+                                "edit" => (vec![Y::Unknown, Y::Unknown], Y::Unknown, "richtext.edit(copy, ops)"),
+                                "take" => (vec![Y::Unknown, Y::Unknown], Y::Unknown, "richtext.take(copy, entries)"),
+                                "snapshot" => (vec![Y::Unknown], Y::Unknown, "richtext.snapshot(copy)"),
                                 _ => {
-                                    let fix = "richtext has html, text, from, apply, pictures, quote";
+                                    let fix = "richtext has html, text, from, apply, pictures, quote, transform, copy, edit, take, snapshot";
                                     self.err(p, "H063", &format!("richtext has no `{m}`"), Some(fix));
                                     return Y::Unknown;
                                 }
                             };
-                            let least = if m == "html" { 1 } else { takes.len() };
+                            let least = if m == "html" {
+                                1
+                            } else if m == "copy" {
+                                0
+                            } else {
+                                takes.len()
+                            };
                             if args.len() < least || args.len() > takes.len() {
                                 let msg = format!(
                                     "`richtext.{m}` does not take {} value{}",
@@ -4914,7 +5033,7 @@ impl Checker {
                                 p,
                                 "H063",
                                 &format!("crypto has no `{m}`"),
-                                Some("crypto has argon2id, hash, hmac, equal, crc32, random, randomBytes, pbkdf2, hkdf, pow, aes.seal, aes.open, aes.key, x25519.keyPair, x25519.shared, ed25519.keyPair, ed25519.sign, ed25519.verify, mlkem768.keyPair, mlkem768.encaps, mlkem768.decaps; and on the back end sign, verify, keyPair, thumbprint, cert, seal, open, encrypt, decrypt, and jwt.read, jwt.verify, jwt.sign"),
+                                Some("crypto has argon2id, hash, hmac, equal, crc32, random, randomBytes, pbkdf2, hkdf, pow, aes.seal, aes.open, aes.key, hkdf.key, reveal, x25519.keyPair, x25519.shared, ed25519.keyPair, ed25519.sign, ed25519.verify, mlkem768.keyPair, mlkem768.encaps, mlkem768.decaps; and on the back end sign, verify, keyPair, thumbprint, cert, cert.chain, seal, open, encrypt, decrypt, and jwt.read, jwt.verify, jwt.sign"),
                             );
                             Y::Unknown
                         }

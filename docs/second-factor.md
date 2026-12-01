@@ -83,26 +83,29 @@ copied passkey, refused and said in the log); the public key from its COSE
 form (ES256, RS256, EdDSA: [`cbor`](data.md#cbor)); the signature over the
 authenticator data and the client data's hash (ECDSA in DER:
 [`der: true`](data.md#signatures-with-a-key-pair)); the user handle.
-No attestation statement is checked ([below](#attestation-asked-for-kept-not-checked)).
+Where the program asks for attestation, its statement and its chain
+([below](#attestation-checked)).
 
 ### What a program may say of its passkeys
 
-Four fns the extension [wants](language.md#what-a-package-wants-of-its-taker),
+Five fns the extension [wants](language.md#what-a-package-wants-of-its-taker),
 each with a default: a program that declares none has what it had.
 
 ```text
 fn passkeyMax(user: string): number = 2
 fn passkeyPrf(): bool = true
 fn passkeyAttestation(): string = "direct"
-fn passkeyMay(about: PasskeyAbout): bool = !about.backup
+fn passkeyRoots(aaguid: string): string[] = [env("KEY_ROOTS")]
+fn passkeyMay(about: PasskeyAbout): bool = about.attested && !about.backup
 ```
 
 | | |
 |---|---|
 | `passkeyMax(user)` | How many passkeys that account may keep. `0`, the default: any number. One more is refused as it is begun and as it is finished (two begun at once are not both kept), with the kind `"limited"`. |
 | `passkeyPrf()` | Whether each passkey is asked for a [PRF output](#a-key-from-a-passkey-the-prf-extension). The back end makes a salt of 32 random bytes as the passkey is begun, keeps it with the passkey, and says it again with every challenge to someone it knows (signed in, or owing a second factor): `extensions.prf` is in the options, and the page does nothing more than hand them to `passkey.create` and `passkey.get`. The output itself stays in the page. |
-| `passkeyAttestation()` | The attestation asked for: `"none"` (the default), `"indirect"`, `"direct"`, `"enterprise"`. |
-| `passkeyMay(about)` | Whether this passkey may be kept, asked last, once all else has been checked. `about` is `{user, id, aaguid, fmt, verified, backup, transports, others}`: `verified` is UV, `backup` whether it may be backed up and so be on several devices (a synced passkey, not one bound to a piece of hardware), `others` the account's passkeys so far. A no (or a failure) keeps nothing. |
+| `passkeyAttestation()` | The attestation asked for: `"none"` (the default), `"indirect"`, `"direct"`, `"enterprise"`. Other than `"none"`, the statement is [checked](#attestation-checked). |
+| `passkeyRoots(aaguid)` | The roots the program trusts for that make and model: certificates in PEM (a text may hold several), or folders of `.pem` and `.crt` files. `[]`, the default: no chain reaches a root, and no passkey is `attested`. For [the FIDO Metadata Service's](#the-fido-metadata-service) list, `passkeyMdsRoots(aaguid)?`. |
+| `passkeyMay(about)` | Whether this passkey may be kept, asked last, once all else has been checked. `about` is `{user, id, aaguid, fmt, verified, backup, transports, attested, attestation, others}`: `verified` is UV, `backup` whether it may be backed up and so be on several devices (a synced passkey, not one bound to a piece of hardware), `attested` whether its maker vouches for it (below), `attestation` what its statement was found to be, `others` the account's passkeys so far. A no (or a failure) keeps nothing. |
 
 **The AAGUID** (`aaguid`, written `ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4`) says
 which make and model made a passkey, not which one of them: two security
@@ -113,38 +116,103 @@ passkeys refuses to make another, so an account's passkeys are on as many
 authenticators as there are passkeys (a synced one is on every device of
 its owner's). A rule of "two before the account is whole" is `passkeysOf(user)?.length >= 2`.
 A browser gives zeros for most security keys' AAGUID unless attestation is
-asked for; with `"direct"` it is the authenticator's, and nothing proves it.
+asked for; with `"direct"` it is the authenticator's, and only an
+attestation that is checked up to a root proves it (`about.attested`).
 
 With nobody known (a sign-in by a discoverable passkey, no name given)
 which passkey will answer is not known either, so no salt is asked with
 that challenge. Signed in, the next `passkeySignInBegin()` has it.
 
-### Attestation: asked for, kept, not checked
+### Attestation checked
 
 An attestation statement is the authenticator maker's signature that this
 passkey was made inside one of its devices. With `passkeyAttestation()`
-other than `"none"` the browser passes it on, and the extension keeps its
-format (`fmt`: `"packed"`, `"tpm"`, `"apple"`, …), the statement and the
-client data as they came, with the passkey. **None of it is checked**: an
-`aaguid` or `fmt` is what whoever made the answer wrote. A policy of
-hardware keys only cannot rest on them yet. To check one, Mote would need:
+other than `"none"` the browser passes it on, and the extension
+(`extensions/passkey/attest.mote`) checks it as WebAuthn Level 3 section 8
+has each format, then checks its certificates up to the roots the program
+names for that AAGUID ([`crypto.cert.chain`](data.md#certificates-read-whole-and-their-chains)).
 
-- a reader of each format's statement (`packed` and `fido-u2f` for security
-  keys, `tpm` for Windows Hello, `apple`, `android-key`): which bytes are
-  signed (the authenticator data and the client data's hash, both kept),
-  and what the certificate must say (for `packed`, the AAGUID in its
-  extension `1.3.6.1.4.1.45724.1.1.4`);
-- a certificate chain checked up to a root: [`crypto.cert`](data.md#crypto)
-  reads a certificate and checks nothing, and gives neither the signed
-  part nor the extensions; `crypto.verify` has the signatures;
-- the roots themselves, per AAGUID: the FIDO Metadata Service's list (a
-  signed file, fetched and renewed), or roots the program names for the
-  models it takes;
-- `verified` by attestation in `PasskeyAbout`, for `passkeyMay` to ask.
+| Format | What is checked | `trust` |
+|---|---|---|
+| `packed` with `x5c` | The signature over the authenticator data and the client data's hash, by the certificate's key, with the statement's `alg`; the certificate: version 3, a subject with `C`, `O`, `OU=Authenticator Attestation` and `CN`, no CA, and its AAGUID extension, if any, the passkey's. | `"basic"` |
+| `packed`, no `x5c` | Self attestation: signed by the passkey's own key, with its own alg. | `"self"` |
+| `fido-u2f` | One certificate, of a P-256 key; its signature over 0, the RP ID's hash, the client data's hash, the credential's id and its key as U2F writes it. | `"basic"` |
+| `tpm` | Version 2.0; the public area (`pubArea`, a `TPMT_PUBLIC`, RSA or ECC) holds the passkey's key; `certInfo` (a `TPMS_ATTEST`) was made by a TPM (its magic), is a certify, its `extraData` the hash of what is attested (by the alg's hash), its name the public area's (`nameAlg` and its hash); its signature by the AIK certificate's key; the AIK certificate: version 3, no subject, the TPM's manufacturer, model and version in its alternative name, the EKU `2.23.133.8.3`, no CA, its AAGUID extension, if any, the passkey's. | `"attca"` |
+| `android-key` | The signature by the certificate's key, which is the passkey's; the key description's challenge is the client data's hash; no `allApplications` in either list; the key made in the device (`origin` 0) and for signing (`purpose` 2), in the TEE's list or the software's. | `"basic"` |
+| `apple` | The nonce in the certificate (`1.2.840.113635.100.8.2`) is SHA-256 of the authenticator data and the client data's hash; the certificate's key is the passkey's. | `"anonca"` |
+| `none` | An empty statement. | `"none"` |
 
-Synced passkeys (iCloud Keychain, Google Password Manager) give no
-attestation: such a policy turns them away, as `!about.backup` does today
-on the authenticator's own word.
+A statement that does not hold **refuses the passkey** (`That passkey
+could not be taken (its tpm attestation does not hold: its extraData is not
+the hash of this passkey and challenge).`). One that holds is then
+followed up its chain (`x5c`, the first certificate the attestation's own)
+to `passkeyRoots(aaguid)`. A chain that reaches none of them does not
+refuse the passkey: it is not `attested`, and `attestation.why` says why.
+Any other format (`android-safetynet`, `compound`, one to come) is kept
+and not checked: its trust is `"none"`.
+
+`about.attestation` is `{fmt, trust, root, rootSubject, aaguid, why}`:
+`root` the SHA-256 fingerprint (hex) of the root the chain reached
+(`""` for none), `rootSubject` its name. `about.attested` is true when the
+trust is `"basic"`, `"attca"` or `"anonca"` and a root was reached: the
+maker of that model vouches that the passkey is in one of its devices.
+The passkey keeps `trust` and `root` (in `passkeyList()` and
+`passkeysOf(user)`), beside the statement and client data as they came.
+
+**Security keys only.** A synced passkey (iCloud Keychain, Google
+Password Manager) gives no attestation, or Apple's, and is backed up;
+a platform authenticator of a laptop gives `tpm` or none. So an
+organization's rule of hardware security keys alone is
+
+```text
+fn passkeyAttestation(): string = "direct"
+fn passkeyRoots(aaguid: string): string[] = passkeyMdsRoots(aaguid)?
+fn passkeyMay(about: PasskeyAbout): bool = about.attested && !about.backup && about.attestation.trust == "basic" && about.transports.includes("usb")
+```
+
+with the roots of the makers it buys from (or the FIDO Metadata
+Service's, below). `about.transports` is what the browser says, and
+proves nothing; `about.attested` with the roots of security key makers
+alone is what does.
+
+What is not checked: whether a certificate was **revoked** (CRLs, OCSP),
+and `enterprise` attestation's own rules (an enterprise statement is
+checked as its format is). The counter, the flags, the RP ID and the
+signature are checked as before, attestation or not.
+
+### The FIDO Metadata Service
+
+The FIDO Alliance publishes a list of authenticator models (MDS3), each by
+its AAGUID with the roots its attestation chains up to and its status
+(certified, revoked, its attestation key compromised, …): a JWT, the
+**BLOB**, signed by a certificate whose chain goes up to the FIDO
+Alliance's root. `extensions/passkey/metadata.mote` reads it; the program
+fetches it and **gives the root**, which it fetched once and keeps (it is
+not in Mote).
+
+```text
+use "pkg:passkey/passkey.mote"
+use "pkg:passkey/metadata.mote"
+
+fn passkeyAttestation(): string = "direct"
+fn passkeyRoots(aaguid: string): string[] = passkeyMdsRoots(aaguid)?
+
+// The list is renewed each month (its `nextUpdate`): fetched each day, a list no newer is taken again.
+server every 86400000 once
+  let blob = net.text("https://mds3.fidoalliance.org/")?
+  passkeyMdsLoad(blob, env("FIDO_MDS_ROOT"))?
+```
+
+| | |
+|---|---|
+| `passkeyMdsRead(blob, root)?` | The BLOB checked (its `x5c` chain up to `root`, its signature by the first certificate's key, RS256/PS256/ES256/EdDSA) and read: `{no, nextUpdate, entries}`, each entry `{aaguid, description, roots, status, statusAt}` (roots in PEM; the status of its latest report). Nothing kept. Fails (kind `"invalid"`) saying why. |
+| `passkeyMdsLoad(blob, root)?` | Checked, then kept (the model `PasskeyMetadata`) in place of what was: how many models it lists. A BLOB of a lower serial number (`no`) than the one kept is refused. |
+| `passkeyMdsRoots(aaguid)?` | A model's roots, as `passkeyRoots` wants them; `[]` for a model not listed, or whose status is `REVOKED`, `ATTESTATION_KEY_COMPROMISE`, `USER_VERIFICATION_BYPASS`, `USER_KEY_REMOTE_COMPROMISE` or `USER_KEY_PHYSICAL_COMPROMISE`. |
+| `passkeyMdsOf(aaguid)?` | What is kept of a model, or none. |
+
+Only models with an AAGUID (FIDO2) are kept: a U2F key's attestation is
+listed by its certificate's key identifier, and its roots are the
+program's to name for the AAGUID of zeros. All of it is the back end's.
 
 ### In the page: passkey
 
@@ -202,10 +270,14 @@ travel by accident: `prf` and its two outputs are not enumerable. A result
 handed whole to a `server fn` (`passkeyRegisterFinish(handle, made, "")`),
 written with `JSON.stringify`, spread into another (`{...made}`), logged or
 put in a state goes without them; only `made.prf.first`, said outright,
-reaches them. Nothing in Mote writes them to a log or a failure. Where
-they go from there is the program's: not to `persist`, not to `store`, not
-to a `server fn`; derive the key that is needed
-([`crypto.hkdf`](data.md#crypto)) and let the output go.
+reaches them. Nothing in Mote writes them to a log or a failure, and the
+compiler refuses a program that sends `prf.first`, or anything made of it,
+to `persist`, `store`, `db`, a log, a failure, the page's text or a `server
+fn` ([`H460`](data.md#key-bytes-kept-or-shown)). Derive the key that is
+needed and let the output go: `crypto.hkdf.key(made.prf.first)` holds it
+where nothing reads it back, and `crypto.hkdf(material, {info, as: "aes"})`
+derives an AES key that is never bytes
+([data.md](data.md#a-derived-key-that-is-never-bytes)).
 
 ### Passkeys with no back end
 
@@ -287,6 +359,29 @@ written in Mote in `tests/passkey/device.mote`, where it round-trips.
   `evalByCredential`, `second`, an authenticator not let make a second,
   a third passkey refused, the PRF output absent from what the back end is
   sent and from its log.
+- `tests/all.sh real_attest`: certificates and chains (above, and
+  [data.md](data.md#certificates-read-whole-and-their-chains)); each
+  attestation format made by a pretend authenticator with certificates
+  OpenSSL makes for the run (`tests/attest/make.sh`), through
+  `passkeyRegisterFinish`, up to roots named as PEM text and as a folder,
+  and each made to be refused (another signature, alg, AAGUID, certificate,
+  nonce, challenge, `allApplications`, public area, `extraData`, magic,
+  key); a chain that reaches no root; a program of security keys only
+  that refuses self attestation, none, a synced passkey and an
+  unrooted key, and takes an attested one; BLOBs of the Metadata Service
+  made and signed in the test (one that holds, its statuses, an older one,
+  another root, another signature, a payload changed); then Chrome's
+  virtual authenticators (CTAP2 over USB and internal, and U2F): `packed`
+  with an `x5c` of Chrome's own test certificate and `fido-u2f`, a second
+  key attested once the first's certificate is named as the root, a
+  synced passkey and an unrooted U2F key refused under the policy; then
+  py_webauthn's fixtures of real authenticators (a YubiKey's `packed` and
+  `fido-u2f`, the FIDO conformance tools' `fido-u2f`, four Windows TPMs,
+  RSA and ECC, an iPhone's `apple`, two Pixels' `android-key`), fetched at
+  a pinned commit with a SHA-256 check by `tests/attest/fetch.sh` (not
+  kept in the repository), each statement checked and each chain up to
+  Apple's WebAuthn root and Google's hardware attestation roots at the
+  time it was made.
 - Not met: a phone, a security key, iCloud Keychain or Google Password
   Manager. To check one, serve the page over https at its domain (passkeys
   need a secure origin; `localhost` counts), set `PASSKEY_RP_ID`, make one

@@ -6,7 +6,7 @@ use super::{opt, Checker, Type, Y};
 use crate::ast::{Expr, Pos};
 
 /// The words after `crypto.` that are groups of calls (`crypto.aes.seal(…)`).
-pub const GROUPS: &[&str] = &["aes", "x25519", "ed25519", "mlkem768"];
+pub const GROUPS: &[&str] = &["aes", "x25519", "ed25519", "mlkem768", "hkdf"];
 
 /// The hashes `crypto.hash` has only where one is written out (each is a battery's, which a
 /// page that never asks does not carry): SHA-3 and SHAKE (FIPS 202), and BLAKE2b (RFC 7693).
@@ -15,6 +15,18 @@ pub const WRITTEN_HASHES: &[&str] = &["sha3-256", "sha3-512", "shake128", "shake
 /// What `crypto.aes.key` gives: a key the host keeps, which cannot be read back out.
 fn held_key() -> Type {
     Y::Rec(vec![("$key".into(), Y::Str)])
+}
+
+/// What `crypto.hkdf.key` gives, and `crypto.hkdf(…, {as: "hkdf"})`: key material the host keeps,
+/// to derive from and never read.
+fn hkdf_key() -> Type {
+    Y::Rec(vec![("$hkdf".into(), Y::Str)])
+}
+
+/// Which handle a type is: `"$key"` (AES), `"$hkdf"`, or neither.
+fn handle_of(t: &Type) -> Option<&'static str> {
+    let Y::Rec(fs) = t else { return None };
+    ["$key", "$hkdf"].into_iter().find(|w| fs.iter().any(|f| f.0 == *w))
 }
 
 fn pair(a: &str, b: &str) -> Type {
@@ -43,8 +55,12 @@ impl Checker {
                 self.keys_count(args, 3, 4, &what, "a key, a nonce, the data, and perhaps {aad}", fix, p);
                 if let Some(key) = args.first() {
                     let t = self.infer(key, None);
-                    let held = matches!(&t, Y::Rec(fs) if fs.iter().any(|f| f.0 == "$key"));
-                    if !held && !matches!(t, Y::Bytes | Y::Unknown) {
+                    let held = handle_of(&t) == Some("$key");
+                    if handle_of(&t) == Some("$hkdf") {
+                        let msg = format!("`{what}`'s key is an AES key, and this is HKDF key material (what `crypto.hkdf.key` gave): it is derived from, never sealed with");
+                        let fix = "derive the AES key from it: crypto.hkdf(material, {info: \"…\", as: \"aes\"})?";
+                        self.err(self.at(key), "H462", &msg, Some(fix));
+                    } else if !held && !matches!(t, Y::Bytes | Y::Unknown) {
                         let msg = format!(
                             "`{what}`'s key is 32 bytes, or what `crypto.aes.key` gave, and this is {}",
                             self.show(&t)
@@ -79,6 +95,12 @@ impl Checker {
                 self.keys_count(args, 1, 1, &what, "the key's 32 bytes", fix, p);
                 bytes(self, 0, "the key's bytes");
                 Y::Fail(Box::new(held_key()))
+            }
+            ("hkdf", "key") => {
+                let fix = "crypto.hkdf.key(raw)? is the bytes as key material the host keeps: crypto.hkdf takes it in their place, and nothing reads them back out";
+                self.keys_count(args, 1, 1, &what, "the key material's bytes", fix, p);
+                bytes(self, 0, "the key material");
+                Y::Fail(Box::new(hkdf_key()))
             }
             ("x25519" | "ed25519", "keyPair") => {
                 let fix = format!("crypto.{group}.keyPair()? is {{private, public}}, 32 bytes each; crypto.{group}.keyPair(seed)? the pair of that 32-byte seed, the same each time");
@@ -145,6 +167,7 @@ impl Checker {
                 }
                 let has = match group {
                     "aes" => "seal, open, key",
+                    "hkdf" => "key (and is itself a call: crypto.hkdf(material, {salt, info, length, as}))",
                     "x25519" => "keyPair, shared",
                     "ed25519" => "keyPair, sign, verify",
                     _ => "keyPair, encaps, decaps",
@@ -204,6 +227,109 @@ impl Checker {
             }
         }
         Y::Fail(Box::new(Y::Bytes))
+    }
+
+    /// `crypto.hkdf(material, {salt, info, length, kind, as})`: bytes, or with `as` written out a
+    /// handle: `"aes"` an AES-GCM key (32 bytes), `"hkdf"` key material to derive from again.
+    /// The material is a text, bytes, or an HKDF handle.
+    pub(super) fn hkdf_call(&mut self, args: &[Expr], p: Pos) -> Type {
+        let fix = "crypto.hkdf(key, {salt, info: \"mote push\", length: 32})?: bytes; crypto.hkdf(key, {info: \"notes\", as: \"aes\"})?: an AES key the host keeps";
+        let (key, how) = match args {
+            [key] => (key, None),
+            [key, how] => (key, Some(how)),
+            _ => {
+                self.err(p, "H064", "`crypto.hkdf` takes the key material and {salt, info, length}", Some(fix));
+                return Y::Fail(Box::new(Y::Bytes));
+            }
+        };
+        let t = self.infer(key, None);
+        match handle_of(&t) {
+            Some("$hkdf") => {}
+            Some(_) => {
+                let msg = "`crypto.hkdf`'s key material is a text, bytes or what `crypto.hkdf.key` gave, and this is an AES key, which only seals and opens";
+                self.err(
+                    self.at(key),
+                    "H462",
+                    msg,
+                    Some("derive from the material the AES key was made of, kept as crypto.hkdf.key(raw)?"),
+                );
+            }
+            None if !matches!(t, Y::Str | Y::Bytes | Y::Unknown) => {
+                let msg = format!("`crypto.hkdf` takes text or bytes, and this is {}", self.show(&t));
+                self.err(self.at(key), "H064", &msg, None);
+            }
+            None => {}
+        }
+        let Some(how) = how else { return Y::Fail(Box::new(Y::Bytes)) };
+        let data = || Y::Opt(Box::new(Y::Unknown));
+        let t = Y::Rec(vec![
+            ("salt".into(), data()),
+            ("info".into(), data()),
+            ("length".into(), opt(Y::Num)),
+            ("kind".into(), opt(Y::Str)),
+            ("as".into(), opt(Y::Str)),
+        ]);
+        self.fit(how, &t, "how `crypto.hkdf` is made");
+        let as_fix = "crypto.hkdf(material, {info: \"notes\", as: \"aes\"})? is an AES key the host keeps (32 bytes, never read); as: \"hkdf\" key material to derive from again; with no `as`, bytes";
+        let Expr::Object(fs) = how else {
+            // (What the call gives depends on `as`: a record of options with one is refused.)
+            if matches!(self.infer(how, None), Y::Rec(ref fs) if fs.iter().any(|f| f.0 == "as")) {
+                self.err(p, "H461", "`crypto.hkdf`'s `as` is written out where it is called: what the call gives (bytes, or a handle) depends on it", Some(as_fix));
+            }
+            return Y::Fail(Box::new(Y::Bytes));
+        };
+        if let Some((_, kind)) = fs.iter().find(|(k, _)| k == "kind") {
+            self.hash_kind(Some(kind), fix, p, false);
+        }
+        let gives = match fs.iter().find(|f| f.0 == "as").map(|f| &f.1) {
+            None => Y::Bytes,
+            Some(Expr::Str(w)) if w == "aes" => {
+                let length = fs.iter().find(|f| f.0 == "length").map(|f| &f.1);
+                if let Some(l) = length.filter(|l| !matches!(l, Expr::Num(n) if n.parse::<f64>() == Ok(32.0))) {
+                    let msg = match l {
+                        Expr::Num(n) => format!("an AES key from `crypto.hkdf` is 32 bytes (AES-256), and this asks for {n}"),
+                        _ => "an AES key from `crypto.hkdf` is 32 bytes (AES-256): its `length` is 32 written out, or unsaid".to_string(),
+                    };
+                    self.err(p, "H461", &msg, Some(as_fix));
+                }
+                held_key()
+            }
+            Some(Expr::Str(w)) if w == "hkdf" => hkdf_key(),
+            Some(Expr::Str(w)) => {
+                self.err(
+                    p,
+                    "H461",
+                    &format!("`crypto.hkdf` gives a handle `as: \"aes\"` or `as: \"hkdf\"`, and this says {w:?}"),
+                    Some(as_fix),
+                );
+                Y::Unknown
+            }
+            Some(_) => {
+                self.err(p, "H461", "`crypto.hkdf`'s `as` is written out, \"aes\" or \"hkdf\": what the call gives (bytes, or a handle) depends on it", Some(as_fix));
+                Y::Unknown
+            }
+        };
+        Y::Fail(Box::new(gives))
+    }
+
+    /// `crypto.reveal(value)`: the value, as it is, said to be meant to be seen or kept (keyflow.rs).
+    /// A handle has no bytes to show.
+    pub(super) fn reveal_call(&mut self, args: &[Expr], p: Pos) -> Type {
+        let fix = "crypto.reveal(recoveryKey) is the same bytes, said to be meant to be shown or kept: a recovery key shown once, a key written out for another program";
+        let [a] = args else {
+            self.err(p, "H064", "`crypto.reveal` takes the one value that is meant to be seen", Some(fix));
+            return Y::Unknown;
+        };
+        let t = self.infer(a, None);
+        if handle_of(&t).is_some() {
+            self.err(
+                self.at(a),
+                "H463",
+                "`crypto.reveal` is given a key the host keeps, which has no bytes to show: nothing reads them back out",
+                Some("a key that must be shown or kept as bytes is made as bytes (crypto.hkdf with no `as`) and revealed; a handle is kept whole with db.set"),
+            );
+        }
+        t
     }
 
     /// What `crypto.argon2id` gives: hex, or bytes where its options say `bytes: true`. The word

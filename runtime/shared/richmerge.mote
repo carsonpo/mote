@@ -1,0 +1,591 @@
+// Edits of a `richtext` document made at once by several people, merged (docs/kit/richtext.md,
+// "Several people at once"). Operational transformation over an order a server gives: the server
+// keeps the operations as it is handed them (sealed: it cannot read them), numbers them, and
+// hands every copy the same list; each copy moves an operation past those the server numbered
+// between what its author had seen (its `parent`) and it. So every copy that has taken the same
+// list holds the same document, whatever the transformation does: it is the same fn, of the same
+// values, in the same order. What the transformation is for is that each person's own screen
+// (their document with what they have not yet seen numbered) comes out as the list does, and
+// that the result is what both of them meant.
+//
+// A copy:
+//   {doc, base, seq, by, n, flying, waiting, log, seen, out, came}
+//   doc      what the person sees: the list's document (base, after entry seq) and their own
+//            operations not yet in it (flying: the unit on its way, one at a time; waiting: the rest)
+//   out      a unit to send now, or none: {by, n, parent, ops}; the server adds `seq`
+//   came     what the last take did to `doc` (the others' operations, moved past this copy's own),
+//            or none when it started again from a document
+//   log      the last `window` entries as they were applied, {seq, ops}: what a late one is moved past
+//   seen     by each author, the last unit of theirs applied (a unit sent twice is applied once)
+//
+// The fn is whole in itself (its parameters, its locals, RXM and the host), so that a worker is
+// sent it with RXM.
+
+part RXO needs RXM
+  // op: 0 transform(a, b), 1 copy(start), 2 edit(copy, ops), 3 take(copy, entries),
+  // 4 snapshot(copy), 5 a place moved past operations, 6 an editor's history moved past them.
+  fn richMerge(op, a, b, c) as RXO
+    // An entry whose parent is further behind it than this is passed over by every copy alike,
+    // and each copy keeps this many entries to move a late one past.
+    let window = 1000
+    let rank = {insert: 0, delete: 1, mark: 2, split: 3, join: 4, set: 5, add: 6, remove: 7}
+    let attrKeys = ["kind", "level", "list", "quote", "alt", "width", "height", "ref"]
+
+    fn size(o) = String(o.text ?? "").length
+    fn J(x) = JSON.stringify(x)
+    fn listOf(x) = Array.isArray(x) ? x : []
+
+    // The marks of [from, to) of a list of marks, from 0.
+    fn part(ms, from, to)
+      let out = []
+      for m in listOf(ms)
+        if m.to > from && m.from < to
+          out.push({...m, from: Math.max(m.from, from) - from, to: Math.min(m.to, to) - from})
+      return out
+
+    fn shifted(ms, by) = listOf(ms).map(m => ({...m, from: m.from + by, to: m.to + by}))
+
+    fn del(block, at, text, marks) = {op: "delete", block, at, text, marks}
+
+    // A list of marks with one mark operation done to [from, to) of it.
+    fn marked(ms, from, to, m)
+      let out = []
+      for x in listOf(ms)
+        if x.kind != m.kind || x.to <= from || x.from >= to
+          out.push(x)
+          continue
+        if x.from < from
+          out.push({...x, to: from})
+        if x.to > to
+          out.push({...x, from: to})
+      if m.on
+        out.push(m.kind == "link" ? {kind: "link", from, to, href: m.href} : {kind: m.kind, from, to})
+      return out
+
+    // A block's kind and the rest, as a `set` says them.
+    fn attrs(v)
+      let out = {}
+      for k in ["kind", "level", "list", "quote"]
+        out[k] = v[k] ?? none
+      return out
+
+    fn keysOf(o)
+      let out = {}
+      for k in attrKeys
+        if k in o
+          out[k] = o[k]
+      return out
+
+    // A block taken out, as it would be with `o` done to it (what undo puts back).
+    fn applied(v, o)
+      if !v
+        return v
+      let r = RXM(5, {blocks: [v]}, [o])
+      return r[0].blocks[0] ?? v
+
+    // --- one operation past another ---------------------------------------------------------
+    // [x after y, y after x]: each a list. `xFirst`: x is the earlier of the two in the order the
+    // server gave (it goes first where they would stand in one place). Written for x of the lower
+    // rank; the other way round is the same, turned.
+    fn one(x, y, xFirst)
+      let rx = x && typeof x == "object" ? rank[x.op] : none
+      let ry = y && typeof y == "object" ? rank[y.op] : none
+      if rx == none || ry == none
+        return [[x], [y]]
+      if rx > ry
+        let [ys, xs] = pair(y, x, !xFirst)
+        return [xs, ys]
+      return pair(x, y, xFirst)
+
+    fn pair(x, y, xFirst)
+      let xt = x.op == "insert" || x.op == "delete" || x.op == "mark"
+      if xt
+        if y.op == "insert" || y.op == "delete" || y.op == "mark"
+          return x.block == y.block ? texts(x, y, xFirst) : [[x], [y]]
+        if y.op == "split"
+          return textSplit(x, y)
+        if y.op == "join"
+          return textJoin(x, y)
+        if y.op == "remove"
+          return textRemove(x, y)
+        return [[x], [y]]
+      if x.op == "split"
+        if y.op == "split"
+          return splitSplit(x, y, xFirst)
+        if y.op == "join"
+          return splitJoin(x, y)
+        if y.op == "set"
+          return x.block == y.block ? [[x], [y, {op: "set", block: x.id, ...keysOf(y)}]] : [[x], [y]]
+        if y.op == "add"
+          return y.after == x.block ? [[x], [{...y, after: x.id}]] : [[x], [y]]
+        if y.block != x.block && y.after == x.block
+          return [[x], [{...y, after: x.id}]]
+        return splitRemove(x, y)
+      if x.op == "join"
+        if y.op == "join"
+          return joinJoin(x, y, xFirst)
+        if y.op == "set"
+          if y.block == x.block
+            return [[{...x, value: {...(x.value ?? {}), ...attrs({...(x.value ?? {}), ...keysOf(y)})}}], []]
+          return [[x], [y]]
+        if y.op == "add"
+          return y.after == x.block ? [[x], [{...y, after: x.into}]] : [[x], [y]]
+        return joinRemove(x, y)
+      if x.op == "set"
+        if y.op == "set"
+          return setSet(x, y, xFirst)
+        if y.op == "remove" && y.block == x.block
+          return [[], [{...y, value: applied(y.value, x)}]]
+        return [[x], [y]]
+      if x.op == "add"
+        if y.op == "add"
+          if x.value?.id && x.value.id == y.value?.id
+            return addSame(x, y, xFirst)
+          if (x.after ?? none) != (y.after ?? none)
+            return [[x], [y]]
+          return xFirst ? [[x], [{...y, after: x.value?.id}]] : [[{...x, after: y.value?.id}], [y]]
+        // remove
+        if y.block == x.after
+          return [[{...x, after: y.after ?? none}], [y]]
+        // (The block before the one taken out is the one put in after it.)
+        if (y.after ?? none) == (x.after ?? none) && x.value?.id
+          return [[x], [{...y, after: x.value.id}]]
+        return [[x], [y]]
+      // remove, remove
+      if x.block == y.block
+        return [[], []]
+      return [[x.after == y.block ? {...x, after: y.after ?? none} : x], [y.after == x.block ? {...y, after: x.after ?? none} : y]]
+
+    // Two of insert, delete and mark, in one block.
+    fn texts(x, y, xFirst)
+      if x.op == "insert" && y.op == "insert"
+        // At one place: the later in the order first. (So that one who goes on typing after
+        // their own words, before they have seen another's put at that place, stays after their
+        // own words: the other's are moved on past theirs, and not between.)
+        if x.at < y.at || (x.at == y.at && !xFirst)
+          return [[x], [{...y, at: y.at + size(x)}]]
+        return [[{...x, at: x.at + size(y)}], [y]]
+      if x.op == "insert" && y.op == "delete"
+        let s = y.at
+        let e = s + size(y)
+        let n = size(x)
+        if x.at <= s
+          return [[x], [{...y, at: s + n}]]
+        if x.at >= e
+          return [[{...x, at: x.at - (e - s)}], [y]]
+        // Typed inside what someone deleted: what was typed stays, the rest goes.
+        let k = x.at - s
+        return [[{...x, at: s}], [del(y.block, s, y.text.slice(0, k), part(y.marks, 0, k)), del(y.block, s + n, y.text.slice(k), part(y.marks, k, e - s))]]
+      if x.op == "insert" && y.op == "mark"
+        let n = size(x)
+        if x.at <= y.from
+          return [[x], [{...y, from: y.from + n, to: y.to + n}]]
+        if x.at >= y.to
+          return [[x], [y]]
+        // Typed inside what someone marked: it is marked too.
+        let ms = listOf(x.marks).filter(m => m.kind != y.kind)
+        if y.on
+          ms.push(y.kind == "link" ? {kind: "link", from: 0, to: n, href: y.href} : {kind: y.kind, from: 0, to: n})
+        return [[{...x, marks: ms}], [{...y, to: y.to + n}]]
+      if x.op == "delete" && y.op == "delete"
+        return [minus(x, y), minus(y, x)]
+      if x.op == "delete" && y.op == "mark"
+        let s = x.at
+        let e = s + size(x)
+        fn map(p) = p <= s ? p : (p >= e ? p - (e - s) : s)
+        let from = map(y.from)
+        let to = map(y.to)
+        let lo = Math.max(s, y.from)
+        let hi = Math.min(e, y.to)
+        let x2 = lo < hi ? {...x, marks: marked(x.marks, lo - s, hi - s, y)} : x
+        return [[x2], from < to ? [{...y, from, to}] : []]
+      // mark, mark: where both mark one kind, the later in the order has its way.
+      if x.kind != y.kind
+        return [[x], [y]]
+      let early = xFirst ? x : y
+      let late = xFirst ? y : x
+      let rest = []
+      if early.from < late.from
+        rest.push({...early, to: Math.min(early.to, late.from)})
+      if early.to > late.to
+        rest.push({...early, from: Math.max(early.from, late.to)})
+      return xFirst ? [rest, [y]] : [[x], rest]
+
+    // A delete with what another delete took out of its range taken out of it too.
+    fn minus(a, b)
+      let as = a.at
+      let ae = as + size(a)
+      let bs = b.at
+      let be = bs + size(b)
+      let lo = Math.max(as, bs)
+      let hi = Math.min(ae, be)
+      if lo >= hi
+        return [as >= be ? {...a, at: as - (be - bs)} : a]
+      let text = a.text.slice(0, lo - as) + a.text.slice(hi - as)
+      if !text
+        return []
+      let marks = part(a.marks, 0, lo - as).concat(shifted(part(a.marks, hi - as, ae - as), lo - as))
+      return [del(a.block, Math.min(as, bs), text, marks)]
+
+    // Insert, delete or mark, and a split: what was after the place is in the new block.
+    fn textSplit(x, y)
+      if x.block != y.block
+        return [[x], [y]]
+      let k = y.at
+      if x.op == "insert"
+        if x.at <= k
+          return [[x], [{...y, at: k + size(x)}]]
+        return [[{...x, block: y.id, at: x.at - k}], [y]]
+      if x.op == "delete"
+        let s = x.at
+        let e = s + size(x)
+        if e <= k
+          return [[x], [{...y, at: k - (e - s)}]]
+        if s >= k
+          return [[{...x, block: y.id, at: s - k}], [y]]
+        return [[del(x.block, s, x.text.slice(0, k - s), part(x.marks, 0, k - s)), del(y.id, 0, x.text.slice(k - s), part(x.marks, k - s, e - s))], [{...y, at: s}]]
+      if x.to <= k
+        return [[x], [y]]
+      if x.from >= k
+        return [[{...x, block: y.id, from: x.from - k, to: x.to - k}], [y]]
+      return [[{...x, to: k}, {...x, block: y.id, from: 0, to: x.to - k}], [y]]
+
+    // And a join: what was in the block is at the end of the one it joined.
+    fn textJoin(x, y)
+      let at = +y.at || 0
+      if x.block == y.block
+        if x.op == "mark"
+          return [[{...x, block: y.into, from: x.from + at, to: x.to + at}], [y]]
+        return [[{...x, block: y.into, at: x.at + at}], [y]]
+      if x.block == y.into && x.op == "insert"
+        return [[x], [{...y, at: at + size(x)}]]
+      if x.block == y.into && x.op == "delete"
+        return [[x], [{...y, at: at - size(x)}]]
+      return [[x], [y]]
+
+    // And a block taken out. What is typed into it is kept: the block comes back, with only
+    // that in it, where it was. What is deleted or marked in it goes with it.
+    fn textRemove(x, y)
+      if x.block != y.block
+        return [[x], [y]]
+      let v = y.value
+      if x.op != "insert"
+        return [[], [{...y, value: applied(v, x)}]]
+      if !v || v.kind == "picture"
+        return [[], [y]]
+      let was = String(v.text ?? "")
+      let p = Math.max(0, Math.min(was.length, +x.at || 0))
+      let n = size(x)
+      let ys = []
+      if p > 0
+        ys.push(del(y.block, 0, was.slice(0, p), part(v.marks, 0, p)))
+      if p < was.length
+        ys.push(del(y.block, n, was.slice(p), part(v.marks, p, was.length)))
+      return [[{op: "add", after: y.after ?? none, value: {...v, id: y.block, text: x.text, marks: listOf(x.marks)}}], ys]
+
+    // One block put in by two at once (each took back the same removal, or typed into a block
+    // that was taken out, or dragged one picture): it is there once, where the earlier put it,
+    // with both texts, the earlier's first (once, when they are the same).
+    fn addSame(x, y, xFirst)
+      let f = xFirst ? x : y
+      let l = xFirst ? y : x
+      let id = f.value.id
+      let ft = String(f.value.text ?? "")
+      let lt = String(l.value.text ?? "")
+      let alike = J(f.value) == J(l.value)
+      // The later, done after the earlier: its text after the earlier's.
+      let lAfter = !alike && lt ? [{op: "insert", block: id, at: ft.length, text: lt, marks: listOf(l.value.marks)}] : []
+      // The earlier, done after the later: the block where the earlier put it, with both.
+      let text = alike ? ft : ft + lt
+      let marks = alike ? listOf(f.value.marks) : listOf(f.value.marks).concat(shifted(l.value.marks, ft.length))
+      let fAfter = []
+      if (f.after ?? none) != (l.after ?? none)
+        fAfter = [{op: "remove", block: id}, {op: "add", after: f.after ?? none, value: {...f.value, text, marks}}]
+      else if !alike && ft
+        fAfter = [{op: "insert", block: id, at: 0, text: ft, marks: listOf(f.value.marks)}]
+      return xFirst ? [fAfter, lAfter] : [lAfter, fAfter]
+
+    fn splitSplit(x, y, xFirst)
+      if x.block != y.block
+        return [[x], [y]]
+      // At one place: the earlier's new block first (empty), the later's after it.
+      if x.at < y.at || (x.at == y.at && xFirst)
+        return [[x], [{...y, block: x.id, at: y.at - x.at}]]
+      return [[{...x, block: y.id, at: x.at - y.at}], [y]]
+
+    fn splitJoin(x, y)
+      let at = +y.at || 0
+      if x.block == y.block
+        // The joined block split: the split is made where its text went, and the new block
+        // has the kind the joined one had.
+        let xs = [{op: "split", block: y.into, at: at + x.at, id: x.id}]
+        if y.value
+          xs.push({op: "set", block: x.id, ...attrs(y.value)})
+        return [xs, [y]]
+      if x.block == y.into
+        return [[x], [{...y, into: x.id, at: Math.max(0, at - x.at)}]]
+      return [[x], [y]]
+
+    fn splitRemove(x, y)
+      if x.block != y.block
+        return [[x], [y]]
+      let v = y.value
+      if !v
+        return [[], [y, {op: "remove", block: x.id, after: y.after ?? none}]]
+      let t = String(v.text ?? "")
+      let k = Math.max(0, Math.min(t.length, +x.at || 0))
+      let left = {...v, text: t.slice(0, k), marks: part(v.marks, 0, k)}
+      let right = {...v, id: x.id, text: t.slice(k), marks: part(v.marks, k, t.length)}
+      return [[], [{...y, value: left}, {op: "remove", block: x.id, after: y.after ?? none, value: right}]]
+
+    fn joinJoin(x, y, xFirst)
+      if x.block == y.block
+        if x.into == y.into
+          return [[], []]
+        // One block joined into two: the earlier's stands. The later's is taken back (the block
+        // made again where its text went) and the earlier's done.
+        let f = xFirst ? x : y
+        let l = xFirst ? y : x
+        let fix = [{op: "split", block: l.into, at: +l.at || 0, id: l.block}]
+        if l.value
+          fix.push({op: "set", block: l.block, ...attrs(l.value)})
+        fix.push({...f})
+        return xFirst ? [fix, []] : [[], fix]
+      if x.into == y.block
+        return [[{...x, into: y.into, at: (+y.at || 0) + (+x.at || 0)}], [y]]
+      if y.into == x.block
+        return [[x], [{...y, into: x.into, at: (+x.at || 0) + (+y.at || 0)}]]
+      return [[x], [y]]
+
+    fn joinRemove(x, y)
+      if y.block == x.block
+        // The joined block taken out: its text goes from where it went.
+        let v = y.value
+        let t = v ? String(v.text ?? "") : ""
+        return [[], t ? [del(x.into, +x.at || 0, t, listOf(v.marks))] : []]
+      if y.block == x.into
+        // The block it joined taken out: the joined one stays, as it was.
+        let ys = [{op: "split", block: x.into, at: +x.at || 0, id: x.block}]
+        if x.value
+          ys.push({op: "set", block: x.block, ...attrs(x.value)})
+        ys.push(y)
+        return [[], ys]
+      if y.after == x.block
+        return [[x], [{...y, after: x.into}]]
+      return [[x], [y]]
+
+    // Two sets of one block: where both say a thing, the later in the order has its way. The
+    // earlier, done after it, says all of both (so that what one kind drops, the other keeps).
+    fn setSet(x, y, xFirst)
+      if x.block != y.block
+        return [[x], [y]]
+      let f = xFirst ? x : y
+      let l = xFirst ? y : x
+      let both = {op: "set", block: f.block, ...keysOf(f), ...keysOf(l)}
+      return xFirst ? [[both], [l]] : [[l], [both]]
+
+    // --- lists past lists ------------------------------------------------------------------
+    // [as after bs, bs after as], each in turn. `aFirst`: as are earlier in the order.
+    fn both(as, bs, aFirst)
+      let xs0 = listOf(as)
+      let ys0 = listOf(bs)
+      if !xs0.length || !ys0.length
+        return [xs0, ys0]
+      if xs0.length == 1 && ys0.length == 1
+        return one(xs0[0], ys0[0], aFirst)
+      let outA = []
+      let cur = ys0
+      for x in xs0
+        let xs = [x]
+        let ys = []
+        for y in cur
+          let r = xs.length == 1 ? one(xs[0], y, aFirst) : both(xs, [y], aFirst)
+          xs = r[0]
+          ys = ys.concat(r[1])
+        outA = outA.concat(xs)
+        cur = ys
+      return [outA, cur]
+
+    // Letters typed one after another made one insert, a run of Backspace or Delete one delete.
+    fn compose(ops)
+      let out = []
+      for o in ops
+        let last = out.length ? out[out.length - 1] : none
+        if last && last.block == o.block && o.op == "insert" && last.op == "insert" && o.at == last.at + size(last)
+          out[out.length - 1] = {...last, text: last.text + o.text, marks: listOf(last.marks).concat(shifted(o.marks, size(last)))}
+          continue
+        if last && last.block == o.block && o.op == "delete" && last.op == "delete" && o.at + size(o) == last.at
+          out[out.length - 1] = {...last, at: o.at, text: o.text + last.text, marks: listOf(o.marks).concat(shifted(last.marks, size(o)))}
+          continue
+        if last && last.block == o.block && o.op == "delete" && last.op == "delete" && o.at == last.at
+          out[out.length - 1] = {...last, text: last.text + o.text, marks: listOf(last.marks).concat(shifted(o.marks, size(last)))}
+          continue
+        out.push(o)
+      return out
+
+    // --- a copy --------------------------------------------------------------------------------
+    fn shown(c)
+      if !c.base
+        return c
+      let d = c.base
+      if c.flying
+        d = RXM(5, d, c.flying.ops)[0]
+      let r = RXM(5, d, c.waiting)
+      return {...c, doc: r[0], waiting: r[2]}
+
+    // A unit to send, when none is on its way; and the one on its way sent again (moved on to
+    // the newest place) when it is getting old in the list (it was not stored, or not yet).
+    fn send(c)
+      if !c.base
+        return c
+      if c.flying
+        if c.seq - c.flying.parent >= window / 2
+          let flying = {...c.flying, parent: c.seq}
+          return {...c, flying, out: {by: c.by, n: flying.n, parent: c.seq, ops: flying.ops}}
+        return c
+      if !c.waiting.length
+        return c
+      let n = c.n + 1
+      let ops = c.waiting
+      return {...c, n, flying: {n, parent: c.seq, ops}, waiting: [], out: {by: c.by, n, parent: c.seq, ops}}
+
+    // Begin (again) at a document as it was after entry `seq`: what this copy has not seen in
+    // the list is put on it as it is.
+    fn begin(c, e)
+      let mine = (c.flying ? c.flying.ops : []).concat(c.waiting)
+      let seen = e.seen && typeof e.seen == "object" ? {...e.seen} : {}
+      let log = listOf(e.log).filter(l => l && typeof l == "object" && Array.isArray(l.ops))
+      let d = {...c, base: RXM(6, e.doc), seq: Math.max(0, +e.seq || 0), log, seen, flying: none, waiting: mine, came: none}
+      return shown(d)
+
+    fn copyOf(start)
+      let c = {doc: none, base: none, seq: 0, by: RXM(7), n: 0, flying: none, waiting: [], log: [], seen: {}, out: none, came: []}
+      if start && typeof start == "object" && Array.isArray(start.blocks)
+        return begin(c, {seq: 0, doc: start})
+      if start && typeof start == "object" && start.doc
+        return begin(c, start)
+      return c
+
+    fn edit(c, ops)
+      c = {...c, out: none, came: []}
+      if !c.base
+        return c
+      let r = RXM(5, c.doc, ops)
+      if !r[2].length
+        return c
+      return send({...c, doc: r[0], waiting: compose(c.waiting.concat(r[2]))})
+
+    fn take(c, entries)
+      c = {...c, out: none, came: []}
+      let came = []
+      let changed = false
+      for e in (Array.isArray(entries) ? entries : [entries])
+        if !e || typeof e != "object"
+          continue
+        let s = +e.seq
+        if !(s >= 0)
+          continue
+        if e.doc
+          if !c.base || s > c.seq
+            c = begin(c, e)
+            came = none
+          continue
+        if !c.base || s <= c.seq
+          continue
+        let by = typeof e.by == "string" ? e.by : ""
+        let n = +e.n || 0
+        let parent = Math.max(0, Math.min(s - 1, +e.parent || 0))
+        let mine = c.flying && by == c.by && n == c.flying.n
+        if (by && n && (c.seen[by] ?? 0) >= n) || s - parent > window || !Array.isArray(e.ops)
+          c = {...c, seq: s}
+          continue
+        // Moved past what the list took after its parent: the same steps on every copy.
+        let moved = e.ops
+        for l in c.log
+          if l.seq > parent
+            moved = both(moved, l.ops, false)[0]
+        let r = RXM(5, c.base, moved)
+        let log = c.log.concat([{seq: s, ops: r[2]}])
+        if log.length > window
+          log = log.slice(log.length - window)
+        let seen = c.seen
+        if by && n
+          seen = {...seen, [by]: n}
+        if mine
+          // This copy's own: moved as it was moved here, step for step; now the list's.
+          c = {...c, base: r[0], seq: s, log, seen, flying: none}
+          continue
+        let [flown, a1] = c.flying ? both(c.flying.ops, r[2], false) : [[], r[2]]
+        let [waiting, a2] = both(c.waiting, a1, false)
+        if came
+          came = came.concat(a2)
+        changed = true
+        c = {...c, base: r[0], seq: s, log, seen, flying: c.flying ? {...c.flying, ops: flown} : none, waiting}
+      if changed
+        c = shown(c)
+      return send({...c, came})
+
+    // --- where things are, moved past what others did ----------------------------------------
+    // A place {b, o} past one operation. An insert at the place goes after it.
+    fn place(p, o)
+      if !p || !o || typeof o != "object"
+        return p
+      if o.op == "insert" && o.block == p.b && o.at < p.o
+        return {b: p.b, o: p.o + size(o)}
+      if o.op == "delete" && o.block == p.b && o.at < p.o
+        let e = o.at + size(o)
+        return {b: p.b, o: p.o >= e ? p.o - size(o) : o.at}
+      if o.op == "split" && o.block == p.b && p.o > o.at
+        return {b: o.id, o: p.o - o.at}
+      if o.op == "join" && o.block == p.b
+        return {b: o.into, o: p.o + (+o.at || 0)}
+      if o.op == "remove" && o.block == p.b
+        return o.after ? {b: o.after, o: 1e9} : {b: "", o: 0}
+      return p
+
+    fn places(p, ops)
+      for o in listOf(ops)
+        p = place(p, o)
+      return p
+
+    fn sel(s, ops) = s && s.a ? {a: places(s.a, ops), f: places(s.f, ops)} : s
+
+    // An editor's history ([undos, redos], each step {ops, back, before, after, …}) past
+    // operations done after it by others: each step's undoing is what takes back that step
+    // alone, from the document as it is now.
+    fn history(undos, redos, r)
+      let us = listOf(undos).slice()
+      let cur = r
+      let i = us.length - 1
+      while i >= 0
+        let e = us[i]
+        let [back, prev] = both(e.back, cur, false)
+        let ops = both(e.ops, prev, false)[0]
+        us[i] = {...e, back, ops, before: sel(e.before, prev), after: sel(e.after, cur)}
+        cur = prev
+        i -= 1
+      let rs = listOf(redos).slice()
+      cur = r
+      i = rs.length - 1
+      while i >= 0
+        let e = rs[i]
+        let [ops, next] = both(e.ops, cur, false)
+        let back = both(e.back, next, false)[0]
+        rs[i] = {...e, ops, back, before: sel(e.before, cur), after: sel(e.after, next)}
+        cur = next
+        i -= 1
+      return [us, rs]
+
+    if op == 0
+      return both(a, b, false)
+    if op == 1
+      return copyOf(a)
+    if op == 2
+      return edit(a, b)
+    if op == 3
+      return take(a, b)
+    if op == 4
+      return {seq: a.seq, doc: a.base, log: a.log, seen: a.seen}
+    if op == 5
+      return sel(a, b)
+    return history(a, b, c)

@@ -304,3 +304,42 @@ pub fn cors_plan(said: &Expr, method: &str) -> Result<String, (String, &'static 
     }
     Ok(format!("{{{}}}", parts.join(",")))
 }
+
+/// The most bytes a `server route` or a `server fn` may be sent, where it says `body=4096`:
+/// `(what the runtime knows it by, the bytes)`. A route is known by its method and its path
+/// (`"PUT /v1/:id"`), a fn by its name. What cannot be one is said (`H480`).
+pub fn body_caps(body: &Body, errs: &mut Vec<Diag>) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for it in &body.items {
+        let Item::Func { name, thread, every, guard: Some(g), .. } = it else { continue };
+        let Some((said, at)) = &g.body else { continue };
+        let fix = "`body=4096`: a whole number of bytes, written out, from 1 to 2147483647; on a `server route` or a `server fn`";
+        if !matches!(*thread, 3 | 8) {
+            let msg = "`body=` is for a `server route` or a `server fn`: it says how many bytes it may be sent";
+            errs.push(Diag::new(*at, "H480", msg).fix(fix));
+            continue;
+        }
+        let n = match said {
+            Expr::Num(n) => n.replace('_', "").parse::<u64>().ok().filter(|n| (1..=2147483647).contains(n)),
+            _ => None,
+        };
+        let Some(n) = n else {
+            let msg = "`body=` is how many bytes may be sent: a whole number, written out";
+            errs.push(Diag::new(*at, "H480", msg).fix(fix));
+            continue;
+        };
+        let key = if *thread == 8 {
+            let (method, path) = of(name, every);
+            if method == "GET" || method == "HEAD" || method == "OPTIONS" {
+                let msg = format!("`body=` on `{method} {path}`: a {method} is sent no body");
+                errs.push(Diag::new(*at, "H480", &msg).fix(fix));
+                continue;
+            }
+            format!("{method} {path}")
+        } else {
+            name.clone()
+        };
+        out.push((key, n));
+    }
+    out
+}

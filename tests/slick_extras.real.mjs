@@ -528,6 +528,10 @@ const run = async (page, out, stop) => {
   await shot("demo");
   const day = await q(`(()=>{const d=new Date(Date.now()-2*86400000);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')})()`);
   await press(`[...document.querySelectorAll('#stream .day-label')].at(-1)`);
+  // (On the first two days of a month that day is in the month before: the calendar is turned back to it.)
+  await wait(`!!document.querySelector('[role=gridcell]:not([data-outside])')`);
+  if (!(await q(`!!document.querySelector('[role=gridcell][data-date="${day}"]:not([data-outside])')`)))
+    await press(`[...document.querySelectorAll('[aria-label="Previous month"]')].find(b => getComputedStyle(b).visibility != 'hidden')`);
   await wait(`!!document.querySelector('[role=gridcell][data-date="${day}"]:not([data-outside])')`);
   await press(`document.querySelector('[role=gridcell][data-date="${day}"]:not([data-outside])')`);
   await wait(`!!document.querySelector('#stream .msg[data-lit=yes]')`);

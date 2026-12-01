@@ -498,3 +498,19 @@ fn a_secret_that_may_be_unset_is_hidden_and_not_needed_to_start() {
     let no = said(&src.replace("\"PAY_KEY\", \"\"", "\"PAY_KEY\", \"x\""));
     assert!(no.contains("H135]"), "{no}");
 }
+
+#[test]
+fn a_certificate_read_whole_and_its_chain_are_the_back_ends() {
+    let src = "server fn a(pem: string, der: bytes): string\n  let c = crypto.cert(pem)?\n  let d = crypto.cert(der)?\n  let got = crypto.cert.chain(pem, [der], [pem], {at: 0})?\n  return `${c.tbs.length} ${c.ca} ${c.pathLen} ${d.aaguid} ${c.keyUsage.join(\",\")} ${got.root} ${got.path.length}`\naction go\n  a(\"k\", bytes(\"d\"))?\nbutton \"go\" press=go\n";
+    let (page, s) = ok(src);
+    assert!(s.contains("(await CRTX($pem))") && s.contains("(await CRTC($pem,[$der],[$pem],{\"at\":0}))"), "{s}");
+    assert!(s.contains("CRTC=async") && !page.contains("CRTC"), "{page}");
+    // (A program that reads no certificate whole carries none of it; one that signs, only SIG.)
+    let (_, signs) = ok("server fn a(key: string): bytes\n  return crypto.sign(key, \"x\", {alg: \"ES256\"})?\naction go\n  a(\"k\")?\nbutton \"go\" press=go\n");
+    assert!(signs.contains("SIGN=async") && !signs.contains("CRTX") && !signs.contains("CRTC"), "{signs}");
+    // In a page: refused, as every key and certificate of the back end's is.
+    let no = said("action go\n  let got = crypto.cert.chain(\"a\", [], [\"b\"])?\nbutton \"go\" press=go\n");
+    assert!(no.contains("H092") && no.contains("crypto.cert.chain"), "{no}");
+    let no = said("server fn a(pem: string): string\n  return (crypto.cert.check(pem)?).root\naction go\n  a(\"k\")?\nbutton \"go\" press=go\n");
+    assert!(no.contains("H063") && no.contains("crypto.cert has no `check`"), "{no}");
+}

@@ -12,7 +12,9 @@ Bun.serve({
   fetch(req, server) {
     const path = new URL(req.url).pathname;
     const proto = req.headers.get("sec-websocket-protocol") ?? "";
-    const ok = server.upgrade(req, { data: { path, key: req.headers.get("x-key") ?? "none", proto }, headers: proto ? { "sec-websocket-protocol": proto.split(",")[0].trim() } : undefined });
+    // (Bun's server answers with the first protocol asked by itself; saying it here as well sends
+    // it twice under Bun 1.2, which a client that checks refuses.)
+    const ok = server.upgrade(req, { data: { path, key: req.headers.get("x-key") ?? "none", proto } });
     return ok ? undefined : new Response("not a WebSocket", { status: 400 });
   },
   websocket: {

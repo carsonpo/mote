@@ -171,3 +171,17 @@ fn a_ring_goes_to_devices_where_the_pages_show_rings_and_the_program_notifies() 
     assert!(said(&page("    call?.ring([\"b\"], {url: 3})")).contains("error[H"));
     assert!(said(&page("    call?.ring([\"b\"], {url: \"/x\"}, 1)")).contains("H064]"));
 }
+
+#[test]
+fn rooms_go_across_back_ends_only_where_there_are_models() {
+    let join = format!("{GUARD}state call: call? = none\naction join\n  call = rtc.join(\"den\", {{audio: true}})?\nbutton \"join\" press=join\n");
+    // (No models: the rooms are the one back end's, and nothing of Postgres's rooms is carried.)
+    let (_, alone) = ok(&join);
+    assert!(alone.contains("\"rtc\"") && !alone.contains("mote_rtc_member"), "{alone}");
+    // With models, which MOTE_SQL may keep in Postgres: the rooms' table and the notes between back ends.
+    let (_, shared) = ok(&format!("model Mark\n  text: string\n{join}"));
+    assert!(
+        shared.contains("mote_rtc_member") && shared.contains("mote_rtc_note") && shared.contains("pg_notify"),
+        "{shared}"
+    );
+}

@@ -526,9 +526,10 @@ passes it on (an SFU), which Mote does not have.
 - **https.** A browser gives a page the microphone, camera and screen only
   on https (or on `localhost`). Behind a proxy, `/live` must be passed on as
   a WebSocket, as for [live values](back-end.md#live-values).
-- **One process.** Who is in which room is in the back end's memory, like
-  the open lines themselves. Run one back end for the app; [more than one
-  process](#more-than-one-process) says what the alternative would take.
+- **One process, or Postgres.** Who is in which room is in the back end's
+  memory, like the open lines themselves: run one back end, or keep the
+  models in Postgres and run as many as you like behind one address
+  ([more than one process](#more-than-one-process)).
 - **With nothing set, there are no ICE servers.** Browsers on one network
   (or one machine) find each other; across the internet most will not.
 - **STUN** lets a browser learn its public address, which is enough for
@@ -583,42 +584,84 @@ relay. A peer learns the relay's address and nothing else.
 
 ## More than one process
 
-Who is in which room is in one back end's memory, as are the open lines
-the notes between members ride. Two processes behind one address would
-each know half of every room. Mote does not do this yet; keeping rooms in
-Postgres would take:
+Where the program keeps models in Postgres (`MOTE_SQL=postgres://…`,
+[models in Postgres](back-end.md#models-in-postgres)), several back ends
+behind one address share their rooms: two people whose open lines are held
+by different back ends are in one call, see each other, connect, prove each
+other with [`verify`](#proving-the-peers-verify) (the proofs go browser to
+browser, so they pass whichever back ends stand between), and ring each
+other. Nothing in the program changes. With `MOTE_SQL` unset or `file:`, or
+in a program with no models, the rooms are in the one back end's memory as
+before, and nothing here applies.
 
-- **The rooms in a table.** One row per member: room, peer id, the
-  account, name, what is on (`m`), which process holds their line, and
-  when it was last seen. Joining is an insert (refused when the room is at
-  `MOTE_CALL_MAX`, counted in the same transaction), leaving a delete.
-- **Notes between processes.** An offer for a member whose line is held by
-  another process has to reach that process at once. Back ends already
-  have a bus for what one tells the others (`publish` and `subscribe` in
-  `runtime/server/shared.mote`, which carries `emit`, `emitTo` and model
-  changes between back ends at one SQLite database, by looking for each
-  other's records a few times a second); a call's notes would be one more
-  kind on it, carried, with Postgres, by an adapter on
-  Postgres's `LISTEN`/`NOTIFY` (a channel per process, the note as the
-  payload; a payload is at most 8000 bytes and an offer with several
-  tracks can be more, so a larger note goes in a row and the notification
-  names it), not on polling, which would add its interval
-  to every step of a connection being set up. `LISTEN` needs a connection
-  of its own that stays open, made directly to Postgres: a pooler in
-  transaction mode (PgBouncer's usual setting) does not pass
-  notifications on.
-- **Presence that runs out.** A process that dies does not delete its
-  members. Each process touches its members' rows (every ten seconds,
-  say), and rows not touched for a while are taken as gone, which tells the
-  room's others (`gone`), as a line that closes does today. The guard's
-  half-minute look again runs on the process that holds the line.
-- **The TURN passwords** need nothing: any process signs them with the same
-  secret.
+- **The members are in a table.** One row a member, `mote_rtc_member`: the
+  room, the peer id, the account, the name, what is on, and which back end
+  holds its line. Joining is one transaction that takes a lock of the
+  room's (`pg_advisory_xact_lock`), counts the room (`MOTE_CALL_MAX` is
+  counted across back ends) and writes the row; leaving deletes it. Each
+  back end remembers, for the rooms its own members are in, who the others
+  are and which back end holds each.
+- **Notes between back ends.** An offer, an answer, a candidate, what is
+  on, someone come or gone, a ring: when it is for a member whose line
+  another back end holds, it is sent to that back end with Postgres's
+  `NOTIFY`, on a channel of that back end's own (`mote_rtc_<its id>`), which
+  it `LISTEN`s on, on a connection of its own: `MOTE_SQL`, or
+  `MOTE_SQL_DIRECT` behind a transaction pooler, which does not pass
+  notifications on (as for [what another back end
+  wrote](back-end.md#what-another-back-end-wrote)). A note is sent at once,
+  not polled for, so setting up a connection across back ends costs a
+  round trip to Postgres a step, not an interval. A note longer than
+  `NOTIFY` carries (8000 bytes: an offer with several tracks can be longer)
+  goes in a row of `mote_rtc_note`, and the notification names the row,
+  which the back end that hears it reads and deletes. The notes to one back
+  end are sent one after another and heard one after another, so they come
+  in the order they were said.
+- **Presence by heartbeats.** Each back end says it is there every
+  `MOTE_CALL_BEAT` seconds (5), in `mote_rtc_proc`. One not heard from for
+  three beats is taken as gone, with its members: the others' pages are
+  told (`gone`, as when a line drops), within about four beats of its
+  death. At each beat a back end also reads its rooms again, so a note that
+  was lost (sent while a `LISTEN` connection was being made again) costs at
+  most a beat's delay in who is shown, never a ghost.
+- **A back end that dies or restarts.** Its pages' lines come back on
+  another back end and ask to be let in again, as the same peers. An id
+  still held by the dead back end's row is taken over by the same account
+  (anyone else waits for the row to run out); the others are told the peer
+  came back, and a call that was connected never stops: the sound and the
+  pictures never passed through any back end. A back end stopped cleanly
+  deletes its rows and tells the others at once.
+- **Ringing** works whichever back end holds the line or the device rung.
+  The back end of the member who rang asks every other one to ring the
+  lines it holds of each account rung; each says how many it rang. A ring
+  rung nowhere (no line, no [device](#ringing)) is `"offline"` once
+  every back end has said, or after two seconds. Declined on a line or a
+  device at any back end, answered by joining at any back end, missed, or
+  ended by the caller leaving: the back end that holds the ring decides,
+  and tells every back end that rang a line. The devices are pushed to by
+  that back end, from the devices in Postgres
+  ([`notify` in Postgres](back-end.md#models-in-postgres)).
+- **The guard's look again** every half minute runs on the back end that
+  holds the line, as before.
+- **The TURN passwords** need nothing: every back end signs them with the
+  same secret.
 
-What does not change: the pictures and the sound never pass through the
-back end, so a process restarting costs only a moment's signalling (a
-call already connected goes on, as it does today when the one back end
-restarts).
+| Setting | |
+|---|---|
+| `MOTE_CALL_BEAT` | Seconds between a back end's heartbeats (5). A back end not heard from for three is gone. |
+| `poll` (in `MOTE_SQL`) | Behind a transaction pooler with no `MOTE_SQL_DIRECT`, nothing can `LISTEN`: every note is then a row, and each back end looks for its own every `poll` ms (250), which adds that much to each step of a connection being set up. |
+
+```sh
+# Three back ends behind one address, at one database:
+MOTE_SQL='postgres://app:…@db.example.com:5432/app?sslmode=require' bun dist/server/main.js --port 8001
+MOTE_SQL='postgres://app:…@db.example.com:5432/app?sslmode=require' bun dist/server/main.js --port 8002
+MOTE_SQL='postgres://app:…@db.example.com:5432/app?sslmode=require' bun dist/server/main.js --port 8003
+```
+
+What is not shared: the ICE servers each member is given are its own back
+end's settings (give every back end the same), and a ring in flight is
+held by the back end of whoever rang: if that one dies, the ring stops
+ringing on the others at its time (`MOTE_RING_TIME`, and five seconds) and
+the caller, whose line comes back elsewhere, rings again.
 
 ## Pitfalls
 
@@ -691,9 +734,10 @@ peer's field: `peer()` in `types.rs` and `peer.pub` in the runtime.
 |---|---|
 | The page's side: joining, each pair's connection, tracks, levels, `video of=`, the proof (`prints`, `prove`, `check`) | `runtime/page/rtc.mote`, part `RTC` |
 | The back end's side: rooms, the guard, passing notes on, ICE servers and TURN passwords | `runtime/server/rtc.mote`, part `RTS` |
+| Rooms across back ends in Postgres: the members' table, notes over `LISTEN`/`NOTIFY`, the beat | `runtime/server/rtc.mote`, part `RTSQ` (what other back ends say, to the members here: `farHeard` in `RTS`); included by `build.rs` where the program has calls and models |
 | Where the open line hands a call's messages over | `runtime/page/rpc.mote` (`liveOther`), `runtime/server/live.mote` (`RTSM`, `RTSX`) |
 | `server call`, `on rtc.message`, `on rtc.answer` | `compiler/src/parse.rs`; checked in `types.rs` (`H116`); wired in `build.rs` (`RTSG`) and `emit.rs` (`RTCH`, `RTCA`) |
 | Rings on devices | `runtime/server/rtc.mote` (part `RTSP`, with `notifyRing` in `push.mote`); the service worker's `RING` in `compiler/src/pwa.rs`; `rtc.decline` put in the table of calls by `build.rs` |
 | The types `call` and `peer`, `rtc.join`, a call's methods | `compiler/src/types.rs`: `call`, `peer`, `call_options`, `call_says` |
 | `video of=` | `compiler/src/view.rs` (`RTCV`) |
-| Recorded behaviour | `tests/rtc` with `tests/rtc.real.mjs` (`tests/all.sh real_rtc`); `tests/rtc_verify` with `tests/rtc_verify.real.mjs` (`real_rtc_verify`: a signalling relay that puts a third page in the middle, and a TURN server of the test's own); `compiler/src/tests_rtc.rs` |
+| Recorded behaviour | `tests/rtc` with `tests/rtc.real.mjs` (`tests/all.sh real_rtc`); `tests/rtc_verify` with `tests/rtc_verify.real.mjs` (`real_rtc_verify`: a signalling relay that puts a third page in the middle, and a TURN server of the test's own); `tests/pg_rooms` with `tests/pg_rooms.real.mjs` (`real_pg_rooms`: three back ends at one Postgres, pages on each, a back end killed mid-call, rings across back ends); `compiler/src/tests_rtc.rs` |

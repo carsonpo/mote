@@ -84,6 +84,20 @@ impl Checker {
         }
     }
 
+    /// A sealed file's key (`{seal: key}` of `fs.open` and `fs.writer`): 32 bytes, or what
+    /// `crypto.aes.key` gave.
+    fn seal_key(&mut self, v: &Expr, what: &str) {
+        let t = self.infer(v, None);
+        let held = matches!(&t, Y::Rec(fs) if fs.iter().any(|f| f.0 == "$key"));
+        if !held && !matches!(t, Y::Bytes | Y::Unknown) {
+            let msg = format!(
+                "{what}'s `seal` is a key of 32 bytes, or what `crypto.aes.key` gave, and this is {}",
+                self.show(&t)
+            );
+            self.err(self.at(v), "H064", &msg, Some("{seal: crypto.aes.key(bytes.hex(secret(\"SPOOL_KEY\"))?)?}"));
+        }
+    }
+
     fn one_reader(&mut self, a: Option<&Expr>, what: &str, fix: &str, p: Pos) {
         match a {
             Some(a) => {
@@ -103,8 +117,35 @@ impl Checker {
         Some(match (g, m) {
             ("fs", "open") => {
                 self.file_arg(args.first(), "`fs.open`", false, p);
-                if args.len() > 1 {
-                    self.err(p, "H064", "`fs.open` takes one file", Some(OPEN_FIX));
+                if let Some(a) = args.get(1) {
+                    let fix = "fs.open(path, {seal: key})? reads a file fs.writer(path, {seal: key})? wrote";
+                    match a {
+                        Expr::Object(fs) => {
+                            for (k, v) in fs {
+                                if k == "seal" {
+                                    self.seal_key(v, "`fs.open`");
+                                } else {
+                                    let msg = format!("`fs.open` has no choice `{k}`: it has `seal`");
+                                    self.err(p, "H413", &msg, Some(fix));
+                                }
+                            }
+                            if !fs.iter().any(|f| f.0 == "seal") {
+                                self.err(p, "H475", "`fs.open`'s choices say `seal`, written out", Some(fix));
+                            }
+                        }
+                        _ => {
+                            self.infer(a, None);
+                            self.err(
+                                self.at(a),
+                                "H475",
+                                "`fs.open`'s choices are written out where it is called: `{seal: key}`",
+                                Some(fix),
+                            );
+                        }
+                    }
+                }
+                if args.len() > 2 {
+                    self.err(p, "H064", "`fs.open` takes one file, and perhaps {seal}", Some(OPEN_FIX));
                 }
                 Y::Fail(Box::new(reader()))
             }
@@ -122,15 +163,38 @@ impl Checker {
                         for (k, v) in fs {
                             if k == "append" {
                                 self.fit(v, &Y::Bool, "whether `fs.writer` goes on at the file's end");
+                            } else if k == "seal" {
+                                self.seal_key(v, "`fs.writer`");
                             } else {
-                                let msg = format!("`fs.writer` has no choice `{k}`: it has `append`");
+                                let msg = format!("`fs.writer` has no choice `{k}`: it has `append` and `seal`");
                                 self.err(p, "H413", &msg, Some(fix));
                             }
                         }
+                        let has = |n: &str| fs.iter().any(|f| f.0 == n);
+                        if has("seal") && has("append") {
+                            self.err(
+                                p,
+                                "H476",
+                                "a sealed file is written whole, from its start: `fs.writer` cannot append to one",
+                                Some("fs.writer(path, {seal: key})? writes it afresh; to add to one, read it with fs.open(path, {seal: key})? and write a new one"),
+                            );
+                        }
                     }
                     Some(a) => {
-                        let want = Y::Rec(vec![("append".into(), opt(Y::Bool))]);
-                        self.fit(a, &want, "the choices of `fs.writer`");
+                        // (`seal` is written out where it is called, never carried in a value: a
+                        // file meant to be sealed is never written plain by a choice that got lost.)
+                        let t = self.infer(a, None);
+                        if matches!(&t, Y::Rec(fs) if fs.iter().any(|f| f.0 == "seal")) {
+                            self.err(
+                                self.at(a),
+                                "H475",
+                                "`fs.writer`'s `seal` is written out where it is called: `{seal: key}`",
+                                Some("fs.writer(path, {seal: key})?"),
+                            );
+                        } else {
+                            let want = Y::Rec(vec![("append".into(), opt(Y::Bool))]);
+                            self.fit(a, &want, "the choices of `fs.writer`");
+                        }
                     }
                 }
                 if args.len() > 2 {

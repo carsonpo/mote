@@ -105,19 +105,25 @@ bytes in a header; an mbox's "From " line before the header.
 ([language.md](language.md#bytes)): UTF-8 and UTF-16 by the host's own
 decoder; the 28 single-byte sets of the WHATWG Encoding Standard
 (ISO-8859-1 to -16, windows-1250 to -1258, KOI8-R, KOI8-U, macintosh, IBM866,
-…) by tables made from the standard's own files, the same in a page, a
-worker and the back end; the multi-byte ones (Shift_JIS, EUC-JP,
-ISO-2022-JP, GBK, gb18030, Big5, EUC-KR) by the browser's own decoder, in a
-page and its workers. **Bun has no decoder for those**: on the back end a
-part in one of them is read as UTF-8, else windows-1252 (`mailDecode`), and
-its bytes are there for a page to read rightly.
+…) by tables made from the standard's own files; the multi-byte ones
+(Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5 with Hong Kong's
+extensions, EUC-KR) by the charsets battery, the standard's own decoders and
+index files ([language.md](language.md#the-legacy-multi-byte-sets)). All of
+them the same in a page, a worker and the back end, malformed bytes too:
+a part in Big5 reads the same on the page that showed it and in the back end
+that indexed it. Only a label the standard does not know is read as UTF-8,
+else windows-1252 (`mailDecode`). A program that parses mail carries the
+battery (its labels come from the messages), and fetches it on the page
+before it parses there.
 
 **The same structure everywhere.** The page, a worker and the back end give
 one message the same `MailParsed`, byte for byte, its bodies' bytes too:
 `tests/mail_lib/app.mote` parses a message of nested parts (mixed, related,
 alternative), text in windows-1251 and ISO-8859-2, a picture by `cid:`, a
-message inside in KOI8-R and a file named by RFC 2231 in the three places
-and compares the three (`tests/all.sh real_mail_lib`).
+message inside in KOI8-R, a file named by RFC 2231, and parts in Shift_JIS
+and in Big5 (with a malformed pair, which a browser's own decoder reads
+otherwise) in the three places and compares the three (`tests/all.sh
+real_mail_lib`).
 
 ## A mailbox file
 
@@ -217,7 +223,7 @@ fn smtpRecipient(s: SmtpSession, to: string): SmtpAnswer
   return smtpRefuse("5.7.1 Relaying is not done here")
 
 fn smtpMessage(m: SmtpMessage): SmtpAnswer
-  let r = fs.open(m.path)?
+  let r = smtpOpen(m)?
   let parsed = mailParse(r)?
   r.close()
   fs.move(m.path, `inbox/${m.id}.eml`)?
@@ -242,7 +248,8 @@ clear after it is let go, and everything said before is forgotten).
 | | |
 |---|---|
 | `fn smtpRecipient(s: SmtpSession, to: string): SmtpAnswer` | Required. Each `RCPT TO`: `smtpAccept()` (250), `smtpRefuse(text?)` (550, or any 5xx), `smtpDefer(text?)` (451, or any 4xx). Nothing is taken that it does not accept: a server that took everything would be an open relay. A failure is a 451. |
-| `fn smtpMessage(m: SmtpMessage): SmtpAnswer` | Required. A message taken whole: `{id, session, from, to, path, size, at}`. Its bytes are in the file `m.path` of the data folder, a `Received:` field first; the file is deleted once this has answered, so `fs.move` it (or read what is wanted) before. What it answers is what the client is told: a 2xx takes the message, a 4xx asks for it again later, a 5xx refuses it. A failure is a 451, and a line of the log. |
+| `fn smtpMessage(m: SmtpMessage): SmtpAnswer` | Required. A message taken whole: `{id, session, from, to, path, size, at, spool, data, key}`. Its bytes, a `Received:` field first, are where the [spool](#where-an-arriving-body-is-kept-the-spool) kept them: `smtpOpen(m)?` is a reader of them whichever it is. A file (`m.path`) is deleted once this has answered, so `fs.move` it (or read what is wanted) before. What it answers is what the client is told: a 2xx takes the message, a 4xx asks for it again later, a 5xx refuses it. A failure is a 451, and a line of the log. |
+| `fn smtpSpool(): string` · `fn smtpSpoolKey(): json` | Optional. Where a body is kept as it arrives: `SMTP_SPOOL`, else `"file"`; and the key of a sealed one (unsaid: a key of each message's own). [Below](#where-an-arriving-body-is-kept-the-spool). |
 | `fn smtpSender(s: SmtpSession, from: string): SmtpAnswer` | Optional (unsaid: all). `MAIL FROM`, before anything is taken: SPF goes here. `from` is `""` for a bounce (`<>`). |
 | `fn smtpName(): string` | The name it greets with: `SMTP_NAME`, else `mote.localhost`. |
 | `fn smtpMax(): number` | The largest message, in bytes: `SMTP_MAX`, else 25 MB. Said in `EHLO`; `MAIL FROM … SIZE=` past it is refused at once; a body past it is read to its end, let go, and refused (552). |
@@ -251,7 +258,8 @@ clear after it is let go, and everything said before is forgotten).
 `SmtpSession` is `{remote, port, helo, ehlo, tls, from, utf8, body, size, to}`:
 who is connected, what they said they are, and the envelope so far.
 
-- **The body is never held whole.** `DATA`'s lines are read one at a time
+- **The body is never held whole** (but in memory, when the program says
+  so: below). `DATA`'s lines are read one at a time
   (as bytes: 8-bit text is kept as it came), their dots taken back (RFC 5321
   4.5.2) and written to the file as they come; `BDAT`'s chunks are read 64 KB
   at a time. A client that leaves mid-message leaves nothing behind.
@@ -274,6 +282,104 @@ sent in the clear after it; a client gone mid-message (nothing left in the
 spool); one that says nothing (421 after the listener's `timeout`); and the
 mail extension's own SMTP client (`MAIL_PROVIDER=smtp`, which requires
 `STARTTLS`) sending a message with an attachment, parsed as it was taken.
+
+### Where an arriving body is kept: the spool
+
+```mote
+use "pkg:mail/server.mote"
+use "pkg:mail/auth.mote"
+
+fn smtpRecipient(s: SmtpSession, to: string): SmtpAnswer
+  if mailAddrSplit(to).domain.toLowerCase() == "example.com" return smtpAccept()
+  return smtpRefuse()
+
+// No byte of a message from outside is on the disk unsealed: the spool is sealed as it is
+// written, and what is kept is that file, moved, still sealed under the program's key.
+fn smtpSpool(): string = "sealed"
+fn smtpSpoolKey(): json = crypto.aes.key(bytes.hex(secret("SPOOL_KEY"))?)?
+
+fn smtpMessage(m: SmtpMessage): SmtpAnswer
+  let r = smtpOpen(m)?
+  let dkim = mailDkimVerify(r)?
+  r.seek(0)?
+  let parsed = mailParse(r, {textMax: 0})?
+  r.close()
+  log.info("taken", {subject: parsed.subject, dkim: dkim.map(d => d.result).join(" ")})
+  fs.move(m.path, `inbox/${m.id}.sealed`)?
+  return smtpAccept()
+
+server listen smtp(c) port=env("SMTP_PORT") cert=env("TLS_CERT") key=env("TLS_KEY")
+  smtpServe(c)?
+```
+
+**`fn smtpSpool(): string`** says where a body is kept from its first byte
+until `smtpMessage` has answered (unsaid, the setting `SMTP_SPOOL`, else
+`"file"`):
+
+| | |
+|---|---|
+| `"file"` | A plain file of the data folder, `smtp/spool/<id>.eml`, written as it comes (as it has always been). |
+| `"sealed"` | The same file, [sealed](data.md#sealed-files) as it is written (`fs.writer(path, {seal: key})`): AES-256-GCM a chunk of 64 KiB at a time, the chunk being filled the one thing in memory in the clear. No byte of the message is on the disk unsealed at any moment. |
+| `"memory"` | Bytes in memory, never on the disk, up to `smtpMax()` (the `SIZE` said in `EHLO`): a body past it is read to its end and let go as it comes (what was held is let go at once), and refused, 552, as in the other two: never written to the disk instead. The message is `m.data`. |
+
+Another word is a 451 for each message (and a line of the log).
+
+**The key of a sealed spool** is the program's `fn smtpSpoolKey(): json`:
+32 bytes, or what `crypto.aes.key` gave (a key kept in a
+[secret](back-end.md#secrets), as above, or made from one by
+`crypto.hkdf`). It is asked for as each message begins, and again by
+`smtpOpen`, and never kept in `SmtpMessage`. Unsaid (`none`), each message
+has a key of its own, made at random as it begins and held, as a key the
+host keeps, in `m.key` for as long as the message is handled: then nothing
+can read the file once the message is let go, whoever has the disk, and
+`smtpOpen(m)` is the one way to read it meanwhile (the program cannot keep
+that file to read later: with its own key, it can).
+
+**Reading it.** `smtpOpen(m)?` is a [reader](data.md#large-files) of the
+message whichever the spool: the file, decrypted a chunk at a time as it is
+read where it is sealed; the bytes where it is in memory. `mailParse`,
+`mailPiece`, `mailDkimVerify`, `mailDmarc` and `mailArcVerify` read through
+it as they read any reader: what each holds in the clear is its piece (64 KB)
+and a line, and a sealed reader its chunk. None of them writes a file of its
+own; the library's one call that writes, `mailSave(r, part, path)`, writes
+where the program says, plain: to keep a part sealed, write its pieces
+(`mailPiece`) with `fs.writer(path, {seal: key})`. Beyond a chunk, what is
+in memory in the clear is what the program asks for: `mailParse` keeps a
+text part of at most `textMax` (1 MB unsaid) decoded in `text`, `html` and
+`parts[].text` (`{textMax: 0}` keeps none); `mailBody` and `mailText` give a
+body whole.
+
+**After the answer.** The spool's file is deleted once `smtpMessage` has
+answered, whatever it answered (and at once for a client that leaves
+mid-message, or a body past `SIZE`). A sealed file is deleted, not
+overwritten first: every byte it ever had on the disk was sealed, so there
+is nothing in the clear to overwrite (and on a disk that is an SSD or a
+journalling file system, overwriting in place reaches nothing anyway). A
+crash, or a back end stopped mid-message, leaves at most a sealed file in
+`smtp/spool/`, which no reader takes without its key and, lacking its last
+chunk, none takes at all (`"damaged"`); clear `smtp/spool/` as the back
+end starts if such leftovers matter. A message in memory is let go once it
+is answered (JavaScript gives no way to wipe what was let go: it is gone
+when the memory is used again).
+
+Tested by `tests/all.sh real_mail_spool` (`tests/mail_spool/app.mote`,
+`tests/mail_spool.drive.mjs`; the sealed files beneath it in
+`tests/sealed/app.mote`): the program run three times, sealed under its own
+key, sealed with a key of each message's own, and in memory with `SIZE`
+just over 20 MB. In each, a message of 20 MB signed with DKIM (Ed25519, its
+key published by a stand-in DNS server) sent by `DATA`, the data folder read
+again and again while it goes, every file searched for pieces of the body
+(a pause half way until a sealed spool file of half the message is there);
+then 3 MB by `BDAT` in three chunks. Each is taken, `mailDkimVerify` through
+`smtpOpen` passes, the body the parser decodes through it has the hash of
+what was sent, and no piece of the body is ever found in the clear, during
+or after (in memory, no spool file is ever there at all). The file kept
+under the program's key is opened by the drive with Node's own AES-GCM, by
+the format as [written down](data.md#sealed-files), and is the `Received:`
+field and the message as sent; spoilt five ways (a bit changed, the last
+chunk cut off, cut in a chunk, two chunks swapped, one dropped) the program
+reads each as `"damaged"`. In memory, 22 MB by `DATA` and by `BDAT` are
+refused, 552, with nothing on the disk. The key is not in the log.
 
 ## Who sent it: DKIM, SPF, DMARC, ARC
 
