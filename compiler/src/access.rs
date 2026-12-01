@@ -530,6 +530,9 @@ struct Does {
     /// A row found by one field, with a value that came from a parameter: model, field.
     lookups: BTreeSet<(String, String)>,
     calls: BTreeSet<String>,
+    /// What it keeps on the back end's own disk (`mote check --disk`): `fs`, `sql`, `net-to`,
+    /// `files-path`, `route-file`.
+    disk: BTreeSet<&'static str>,
 }
 
 struct Door {
@@ -580,6 +583,22 @@ pub struct Report {
     tested: Tested,
     /// The program's `rule`s: as declared, its test, where, and what names it.
     rules: Vec<(String, String, String, Vec<String>)>,
+    /// What it keeps on the back end's own disk (`mote check --disk`).
+    disk: Vec<DiskUse>,
+}
+
+/// One thing a back end keeps in its data folder: a disk that goes with the machine (a container
+/// with no volume) loses it.
+pub struct DiskUse {
+    /// `models`, `accounts`, `notify`, `vapid`, `files`, `files-cache`, `logs`, `facts`, `fs`,
+    /// `sql`, `net-to`, `route-file`: what the back end's warning at start goes by.
+    pub key: &'static str,
+    pub place: &'static str,
+    pub what: String,
+    /// What keeps it elsewhere, or that nothing does yet.
+    pub elsewhere: String,
+    /// The doors whose code writes it, where that is the program's own doing.
+    pub by: Vec<String>,
 }
 
 // ---- Reading the program
@@ -742,6 +761,39 @@ fn direct(params: &[String], body: &[Stmt], schema: &Schema, fns: &HashSet<&str>
         },
         _ => {}
     });
+    // What it keeps on the back end's own disk.
+    walk_stmts(body, &mut |e| {
+        let Expr::Call(c, args) = e else { return };
+        let Expr::Member(o, op, _) = &**c else { return };
+        let Expr::Id(ns, _) = &**o else { return };
+        let to = args.iter().any(|a| matches!(a, Expr::Object(fs) if fs.iter().any(|(k, _)| k == "to")));
+        let kind = match (ns.as_str(), op.as_str()) {
+            (
+                "fs",
+                "write" | "append" | "writer" | "move" | "mkdir" | "folder" | "text" | "bytes" | "open" | "list"
+                | "entries" | "exists" | "info" | "del",
+            ) => "fs",
+            ("sql", "open") => "sql",
+            ("files", "path") => "files-path",
+            ("net", _) if to => "net-to",
+            _ => return,
+        };
+        does.disk.insert(kind);
+    });
+    // A route that answers a file of the data folder (`{file: …}`, not a `folder`'s).
+    fn answers_file(ss: &[Stmt]) -> bool {
+        ss.iter().any(|s| match s {
+            Stmt::Return(Some(Expr::Object(fs))) => {
+                fs.iter().any(|(k, _)| k == "file") && !fs.iter().any(|(k, _)| k == "folder")
+            }
+            Stmt::If(_, a, b) => answers_file(a) || b.as_deref().is_some_and(answers_file),
+            Stmt::For(_, _, b) | Stmt::While(_, b) | Stmt::Atomic(b, _) => answers_file(b),
+            _ => false,
+        })
+    }
+    if answers_file(body) {
+        does.disk.insert("route-file");
+    }
     does
 }
 
@@ -822,6 +874,7 @@ fn join(into: &mut Does, more: &Does) {
     into.effects.extend(more.effects.iter().cloned());
     into.emits.extend(more.emits.iter().cloned());
     into.lookups.extend(more.lookups.iter().cloned());
+    into.disk.extend(more.disk.iter().copied());
 }
 
 /// The words of a name: `tokenHash` is token, hash.
@@ -1376,6 +1429,7 @@ pub fn survey(p: &Program, schema: &Schema, sources: &[PathBuf], entry: &str) ->
         let sig = if ps.is_empty() { r.name.clone() } else { format!("{}({})", r.name, ps.join(", ")) };
         rules.push((sig, show(&r.body), place(sources, r.pos), users));
     }
+    let disk = disk_uses(p, schema, &doors);
     let mut report = Report {
         entry: entry.to_string(),
         auth,
@@ -1387,9 +1441,166 @@ pub fn survey(p: &Program, schema: &Schema, sources: &[PathBuf], entry: &str) ->
         looks: Vec::new(),
         tested,
         rules,
+        disk,
     };
     report.looks = looks(&report, schema, &page_fields);
     report
+}
+
+// ---- What it keeps on its own disk
+
+fn disk_uses(p: &Program, schema: &Schema, doors: &[Door]) -> Vec<DiskUse> {
+    let mut out = Vec::new();
+    let models = schema.models.iter().any(|m| !m.local);
+    let by = |kind: &str| -> Vec<String> {
+        doors
+            .iter()
+            .filter(|d| d.does.disk.contains(kind) && (kind != "route-file" || d.kind == "route"))
+            .map(|d| d.name.clone())
+            .collect()
+    };
+    let without = "nothing yet: a program with no models keeps them in SQLite, whatever MOTE_SQL says";
+    let mut one = |key, place, what: &str, elsewhere: &str, by: Vec<String>| {
+        out.push(DiskUse { key, place, what: what.to_string(), elsewhere: elsewhere.to_string(), by })
+    };
+    if models {
+        one("models", "app.sqlite", "the models' rows", "MOTE_SQL=postgres://…", Vec::new());
+    }
+    if p.parts.contains(&"AUTH") {
+        let to = if models { "MOTE_SQL=postgres://…" } else { without };
+        one("accounts", "mote_auth.sqlite", "accounts and sessions (or in MOTE_ACCOUNTS's folder)", to, Vec::new());
+    }
+    if p.parts.contains(&"NOTE") {
+        let to = if models { "MOTE_SQL=postgres://…" } else { without };
+        one("notify", "mote_notify.sqlite", "the notifications' inbox and devices", to, Vec::new());
+        let to = if models { "MOTE_VAPID, or MOTE_SQL=postgres://…" } else { "MOTE_VAPID" };
+        one("vapid", "vapid.json", "the key devices were signed up for notifications with", to, Vec::new());
+    }
+    if p.parts.contains(&"FILE") {
+        one("files", "files/", "the stored files of `file` fields", "MOTE_FILES=s3://…", Vec::new());
+        let path = by("files-path");
+        if !path.is_empty() {
+            one(
+                "files-cache",
+                "files-cache/",
+                "what `files.path` brought from the store",
+                "nothing needed: brought again when asked",
+                path,
+            );
+        }
+    }
+    let names = |fact: bool| -> Vec<String> {
+        schema.streams.iter().filter(|s| s.fact() == fact).map(|s| format!("`{}`", s.name())).collect()
+    };
+    let logs = names(false);
+    if !logs.is_empty() {
+        one(
+            "logs",
+            "log.sqlite",
+            &format!("the logs {}", logs.join(", ")),
+            if models {
+                "MOTE_SQL=postgres://… (with MOTE_LOG_FILE unset)"
+            } else {
+                "nothing: a program with no models keeps them in SQLite, whatever MOTE_SQL says (MOTE_LOG_FILE, a file elsewhere)"
+            },
+            Vec::new(),
+        );
+    }
+    let facts = names(true);
+    if !facts.is_empty() {
+        one(
+            "facts",
+            "analytics.sqlite",
+            &format!("the facts {}", facts.join(", ")),
+            if models {
+                "MOTE_SQL=postgres://… (with MOTE_ANALYTICS unset), or MOTE_ANALYTICS=clickhouse://…"
+            } else {
+                "MOTE_ANALYTICS=clickhouse://…"
+            },
+            Vec::new(),
+        );
+    }
+    let mut own = |key, place, what: &str, elsewhere: &str| {
+        let who = by(key);
+        if !who.is_empty() {
+            out.push(DiskUse { key, place, what: what.to_string(), elsewhere: elsewhere.to_string(), by: who })
+        }
+    };
+    own(
+        "fs",
+        "the data folder",
+        "what it writes and reads with `fs` (and `fs.folder`'s folders)",
+        "nothing: the program's own; a model, or `files.keep`, for what must last",
+    );
+    own(
+        "sql",
+        "<name>.sqlite",
+        "the databases it opens by name (`sql.open`)",
+        "nothing: the program's own; a model, for what must last",
+    );
+    own(
+        "net-to",
+        "the data folder",
+        "answers written to a file (`net.send(…, {to})`)",
+        "nothing: the program's own; `files.keep` what must last",
+    );
+    own(
+        "route-file",
+        "the data folder",
+        "the files its routes answer with (`{file}`)",
+        "nothing: what is written there first must be on a disk that lasts",
+    );
+    out
+}
+
+impl Report {
+    /// `mote check --disk`: what the back end keeps on its own disk.
+    pub fn disk_text(&self) -> String {
+        let mut out = format!("{}: what the back end keeps on its own disk (the data folder, MOTE_DATA)\n", self.entry);
+        if self.disk.is_empty() {
+            out.push_str("  nothing: a disk that goes with the machine loses nothing of it\n");
+            return out;
+        }
+        out.push_str("  (A container's disk that goes with it loses each of these; set what is after `elsewhere` to keep it elsewhere.)\n");
+        for d in &self.disk {
+            wrap("  ", &format!("{}: {}", d.place, d.what), &mut out);
+            wrap("      elsewhere: ", &d.elsewhere, &mut out);
+            if !d.by.is_empty() {
+                wrap("      by: ", &list(&d.by, 6), &mut out);
+            }
+        }
+        out
+    }
+
+    pub fn disk_json(&self) -> String {
+        let s = |t: &str| Json::Str(t.to_string());
+        let all = self
+            .disk
+            .iter()
+            .map(|d| {
+                Json::Obj(vec![
+                    ("key".into(), s(d.key)),
+                    ("place".into(), s(d.place)),
+                    ("what".into(), s(&d.what)),
+                    ("elsewhere".into(), s(&d.elsewhere)),
+                    ("by".into(), Json::Arr(d.by.iter().map(|b| s(b)).collect())),
+                ])
+            })
+            .collect();
+        Json::Obj(vec![("entry".into(), s(&self.entry)), ("disk".into(), Json::Arr(all))]).pretty()
+    }
+
+    /// What the back end's warning at start is given: `[[key, "place: what (elsewhere)"], …]`.
+    pub fn disk_runtime(&self) -> String {
+        let one = |d: &DiskUse| {
+            format!(
+                "[{},{}]",
+                crate::diag::json_str(d.key),
+                crate::diag::json_str(&format!("{}: {} ({})", d.place, d.what, d.elsewhere))
+            )
+        };
+        format!("[{}]", self.disk.iter().map(one).collect::<Vec<_>>().join(","))
+    }
 }
 
 // ---- Worth a look

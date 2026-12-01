@@ -82,6 +82,22 @@ the door's numbers move by half from run to run, as the consumer shares the proc
 | `appendAll` while the consumer keeps the store, 100 a call / 1000 a call | 30,321 / 18,306 |
 | the capture door, 100 events a request: 1 client, 8, 32 | 15,508, 19,881, 7,759 events |
 
+`PG=1 bench/analytics/run.sh` times the same with the log and the store in Postgres (a cluster of
+its own, `tests/pg_cluster.sh`, on 8446, `fsync` on). Measured 2026-12-01, Apple M3 Ultra, Bun
+1.4.5, PostgreSQL 17 on the same machine over the loopback; SQLite again the same day beside it:
+
+| What | Postgres | SQLite |
+|---|---|---|
+| `appendAll`, 1 row a call | 735 | 787 |
+| … 10 a call | 6,821 | 7,734 |
+| … 100 a call | 47,237 | 62,854 |
+| … 1000 a call | 117,878 | 252,951 |
+| … 10 000 a call | 140,410 | 421,585 |
+| `addAll` into the store, no rollup / with the rollup | 72,754 / 48,228 | 54,142 / 23,943 |
+| `appendAll` while the consumer keeps the store, 100 / 1000 a call | 44,984 / 100,773 | 29,138 / 23,548 |
+| the capture door: 1 client, 8, 32 | 40,104, 129,942, 137,088 events | 14,334, 20,725, 22,678 events |
+| questions at 600 000 rows: trend, uniq, funnel, retention | 421, 212, 833, 597 ms | 438, 307, 547, 450 ms |
+
 Questions of the store at 600 000 rows: a trend by hour and name 410 ms, people 326 ms, a funnel
 508 ms, a retention by day 452 ms. A log in files of a format of its own (framed records, synced
 each batch) was measured against SQLite before SQLite was chosen: about twice as fast one row at

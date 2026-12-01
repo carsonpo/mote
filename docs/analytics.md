@@ -11,7 +11,9 @@ dashboards). Back to the [map](README.md); [usage.md](usage.md) is what the runt
   (`server on Events(batch)`) each read it in order from their own place, at least once. A door
   (`capture`) takes events from other sites and programs, PostHog's shape included.
 - **`fact Event`**: an analytics table, wide and append-mostly, asked by time and grouped. SQLite
-  by default, in a file of its own; ClickHouse where `MOTE_ANALYTICS` names one. The same
+  by default, in a file of its own; Postgres where the program's models are
+  ([`MOTE_SQL=postgres://…`](back-end.md#models-in-postgres)), the log with it; ClickHouse
+  where `MOTE_ANALYTICS` names one. The same
   questions (trends, uniques, percentiles, breakdowns, funnels, retention, paths, stickiness,
   lifecycle, frequency) are written for either.
 - **`use "pkg:usage/analytics.mote"`**: the two of them already declared, fed by `usage=on` and
@@ -109,7 +111,7 @@ has not seen whenever the test's clock moves ([testing.md](testing.md)).
 
 ### How it is kept
 
-A log is a SQLite file of its own (`log.sqlite` in the data folder, or `MOTE_LOG_FILE`), not the
+Unless its models are in Postgres ([below](#in-postgres)), a log is a SQLite file of its own (`log.sqlite` in the data folder, or `MOTE_LOG_FILE`), not the
 program's database: a table for each segment of 100 000 rows (`MOTE_LOG_SEGMENT`), a table of the
 segments (first and last offset, first and last time, size), the consumers' places and leases.
 
@@ -125,6 +127,53 @@ segments (first and last offset, first and last time, size), the consumers' plac
   for room, five seconds at most, then fails with the kind `busy`. The door answers 503.
 - **Kept.** Whole segments go once their newest row is older than `keep … days`, or while the log
   is larger than `keep … GB`; never the one being written. Looked at every minute.
+
+### In Postgres
+
+With the program's models in Postgres ([`MOTE_SQL=postgres://…`](back-end.md#models-in-postgres))
+and no `MOTE_LOG_FILE`, every log is kept there, and every back end of the program appends to it
+and reads it as one log. Nothing in the program changes; everything above holds, across machines.
+
+| Table | Columns |
+|---|---|
+| `mote_log_rows` | `log`, `"offset"`, `at` (ms), `row` (the row as JSON text): one row a row, the key `(log, "offset")` |
+| `mote_log_segments` | `log`, `seg`, `first`, `last`, `"firstAt"`, `"lastAt"`, `rows`, `bytes`: as in the file, a segment being a range of offsets here, not a table |
+| `mote_log_readers` | `log`, `name`, `next`, `holder`, `until`: each consumer's place and lease |
+| `mote_log_head` | `log`, `last`, `seg`, `segrows`: the last offset given, the segment being written and how many rows it has |
+
+A log's head row is made by its first append, from its segments where it has none (the last
+segment's `last`, `seg` and `rows`), so rows and segments copied in from a `log.sqlite` (each
+segment table's rows, with their offsets, and the segments' and consumers' rows as they are)
+before that are taken up where they end. `mote migrate --to postgres` copies them so, with the
+facts ([moving an app](back-end.md#moving-an-app-from-sqlite-to-postgres)): before the first
+back end starts on the database, which the move makes sure of.
+
+- **In order, with no gaps, across back ends.** An append is one statement, a function the back
+  end makes in the database (`mote_log_append`, PL/pgSQL): it locks the log's row of
+  `mote_log_head` (`SELECT … FOR UPDATE`), gives the rows the offsets after its `last`, writes
+  them and their segments, and moves `last` on, in the statement's own transaction. The lock is
+  held to the commit, and Postgres lets a row's lock go only once its transaction is seen as
+  committed, so an append that takes offsets 20–29 waits until the one that took 10–19 is
+  committed and visible. A reader that sees 20 therefore sees 10–19: offsets are given in the
+  order appends commit, and **no reader ever skips a row that would be committed later** (as it
+  would with a sequence, whose numbers are taken in one order and committed in another).
+- **Durable** as Postgres's commit is (`synchronous_commit`, on unless the server says
+  otherwise): an append is answered once it is committed. `MOTE_LOG_SYNC=normal` makes the
+  appends' own commits asynchronous (`SET LOCAL synchronous_commit = off`, a power cut of the
+  database's machine may lose its last moment); a back end that crashes loses nothing either way.
+- **Batched**: what is appended while a write of the log is under way is the next write, one
+  statement of up to 10 000 rows (an `appendAll` is never cut in two). One round trip a batch,
+  the lock held only inside the database.
+- **Consumers** keep their place and lease in `mote_log_readers`, as in the file: one back end at
+  a time reads for a consumer, whichever holds the lease. A consumer is woken by its own back
+  end's appends and finds the others' within a fifth of a second.
+- **Retention** as in the file: whole segments go (a segment's rows and its row, in one
+  statement), never the one being written; each back end looks every minute.
+- **Behind a transaction pooler**: each statement stands alone; nothing is kept on a connection.
+- **Made** on first use, under the lock the models' schema is made under
+  (`pg_advisory_xact_lock`), only where the catalog lacks them.
+- An append whose connection breaks before it is answered fails, and may have been kept: a
+  consumer that goes by `id` keeps it once.
 
 Why SQLite and not a format of its own: a log in files of its own was measured too (records
 framed with a length, a CRC and the offset, synced each batch) and was faster only one row at a
@@ -185,14 +234,43 @@ The same fields every log has, and the program's own. A **rollup** is a table ke
 | `Sale.alias(visitor, person)` | A visitor's id is that person's from now on, and back to its first row. |
 | `Sale.forget(who)` | A person's rows go, and their visitors' with them. Answers how many. |
 | `Sale.sql("… where who = ?", [who])` | The program's own SQL, in the store's dialect, each value given apart (`H214` for a value written into the text). |
-| `Sale.dialect()` | `"sqlite"` or `"clickhouse"`. |
+| `Sale.dialect()` | `"sqlite"`, `"postgres"` or `"clickhouse"`. |
 
 ### SQLite, unless said
 
-`analytics.sqlite` in the data folder (`MOTE_ANALYTICS=sqlite:/some/file` for another): a table a
+Unless the models are in Postgres ([below](#postgres-where-the-models-are)): `analytics.sqlite` in the data folder (`MOTE_ANALYTICS=sqlite:/some/file` for another): a table a
 fact, its `id` the key, an index on its order and on `who, at`; a field added since is a column
 more. A rollup is a table kept in the same write as the rows; `uniq` by a table of the values it
 has seen. What is older than `keep` goes every hour.
+
+### Postgres, where the models are
+
+With the program's models in Postgres ([`MOTE_SQL=postgres://…`](back-end.md#models-in-postgres))
+and `MOTE_ANALYTICS` unset, each fact is a table there, beside the models', in the schema
+`MOTE_SQL` reaches: `"Sale"` (as declared, so quoted), its fields as columns (a text `TEXT COLLATE
+"C"`, a number `DOUBLE PRECISION`, a whole number and `at` (ms) `BIGINT`, a yes-or-no `BOOLEAN`,
+json `JSONB`), `id` the key, an index on its order (`"Sale__order"`), on `who, at` and on `at`;
+`"Sale__alias"` (`anon`, `who`); each rollup `"Sale__r_monthly"` (`k`, its dimensions, its
+measures, `"…__n"` beside an `avg`) and `"Sale__r_monthly__u"` (`k`, `b`, the values `uniq` has
+seen). Made on first use, under the lock the models' schema is made under; a field added since is
+a column more. Several back ends add to and ask of the same tables.
+
+- **Rows in** are one transaction: the rows (`ON CONFLICT ("id") DO NOTHING`, so a batch handed
+  twice is kept once), then each rollup's counts of the ones that were new, each a statement
+  of the whole batch. Two back ends adding to one rollup at once each count their own.
+- **The questions** are the same, written in Postgres's SQL: buckets in the zone's own hours
+  (summer time and all, as ClickHouse's; SQLite's are shifted by the zone's offset now), a
+  percentile `percentile_disc` (SQLite's first value whose share reaches it), a property
+  `props -> 'plan'` (`props.a.b` a path). The same rows give the same answers as in SQLite
+  (`tests/all.sh real_pg_log` asks 32 questions of both), but: an object of `props` comes back
+  with its keys in jsonb's order (shorter first), and a yes-or-no dimension of a rollup as
+  `true`/`false` where SQLite has `1`/`0`.
+- **`sql`** is Postgres's SQL, `?` for each value (said as `$1`, `$2` …; a `?` inside quotes is
+  left), the tables by their names, quoted: `Sale.sql("SELECT count(*) AS n FROM \"Sale\" WHERE
+  who = ?", [who])`.
+- Text holds no U+0000 there: one is kept as U+FFFF.
+- `MOTE_ANALYTICS=sqlite:/some/file` keeps the facts in SQLite all the same, and a ClickHouse
+  named there is used whatever `MOTE_SQL` says.
 
 ### ClickHouse, where said
 
@@ -360,6 +438,26 @@ Measured 2026-11-27 on an Apple M3 Ultra, Bun 1.2.20, the log synced to the disk
 | the same with a rollup by name and day of its count and `uniq(who)` | 26 000 |
 | the log and its consumer into the store at once, 1000 a call | 18 000 to 28 000 |
 | the capture door, 100 events a request, 1 to 32 clients | 8 000 to 24 000 events |
+
+**In Postgres** ([above](#in-postgres)), measured 2026-12-01 on the same machine, Bun 1.4.5,
+PostgreSQL 17 on the same machine with `fsync` on (each append's commit waits for the disk), the
+back end and the database talking over the loopback (`PG=1 bench/analytics/run.sh`), beside
+SQLite measured the same day:
+
+| | Postgres | SQLite |
+|---|---|---|
+| `appendAll`, 1 row a call | 735 | 787 |
+| `appendAll`, 100 a call | 47 000 | 63 000 |
+| `appendAll`, 1000 a call | 118 000 | 253 000 |
+| `appendAll`, 10 000 a call | 140 000 | 422 000 |
+| `addAll` into the store, 1000 a call, no rollup / with the rollup | 73 000 / 48 000 | 54 000 / 24 000 |
+| the log and its consumer into the store at once, 1000 a call | 101 000 | 24 000 |
+| the capture door, 100 events a request, 1 to 32 clients | 40 000 to 137 000 events | 14 000 to 23 000 events |
+
+A question of 600 000 rows takes 0.2 to 0.8 s in Postgres (a funnel the slowest), as in SQLite.
+A database across a network adds its round trip to each append: many callers appending at once
+share one, as above. The rows take about twice the room they take in SQLite (675 MB for the
+log's million rows, against 320 MB).
 
 A question of 600 000 rows on SQLite takes 0.3 to 0.5 s (a trend by hour and name, people, a
 funnel, a retention). Many callers appending a row each share one write a turn, so the first row

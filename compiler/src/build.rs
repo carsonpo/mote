@@ -33,6 +33,18 @@ thread_local! {
     /// Whether the program has a `grammar Name from "file"`: its texts are then parsed by the
     /// grammar battery, though nothing calls `syntax.grammar`.
     static GRAMMARS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `mote migrate --to postgres`: the back end is built as the mover (runtime/server/move.mote,
+    /// part MOVE) in place of the server: the runtime the program uses, and `MOVE(schema, plan)`.
+    static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The program's back end built as the mover of `mote migrate --to postgres`: its JavaScript, for
+/// Bun to run with the data folder and the target (main.rs, `migrate_to`).
+pub fn compile_move(entry: &Path) -> Result<Output, Vec<Diag>> {
+    MOVING.set(true);
+    let out = compile_with(entry, Mode::Single, &[]);
+    MOVING.set(false);
+    out
 }
 
 /// A chart's numbers: scales, reductions, layouts, the pointer (`batteries/plot`).
@@ -2684,6 +2696,10 @@ fn finish(
     let mut back_paths: Vec<String> = Vec::new();
     // The back end: the `server fn`s and what they reach, as one module for Bun.
     let mut server = None;
+    // (The mover's arguments: the schema and the plan, as `MDS` is given them.)
+    let mut moving: Option<String> = None;
+    // (And the logs and facts, as `STS` is given them: the mover copies them too.)
+    let mut moving_streams: Option<String> = None;
     let mut server_segs = Vec::new();
     // (The parts of the runtime the back end carries that open doors of their own: `access.rs`.)
     let mut doors: Vec<&'static str> = Vec::new();
@@ -2893,13 +2909,10 @@ fn finish(
                     format!("{model}:{{{}}}", each.join(","))
                 })
                 .collect();
-            code.push_str(&format!(
-                "\nMDS({{{}}},{});MDH({{{}}});",
-                all.join(","),
-                // (`app`: what this program is called, among the apps that share a database.)
-                lock.plan(&schema, false).replacen('{', &format!("{{app:{},", crate::diag::json_str(&title)), 1),
-                hooks.join(",")
-            ));
+            // (`app`: what this program is called, among the apps that share a database.)
+            let plan = lock.plan(&schema, false).replacen('{', &format!("{{app:{},", crate::diag::json_str(&title)), 1);
+            moving = Some(format!("{{{}}},{plan}", all.join(",")));
+            code.push_str(&format!("\nMDS({{{}}},{plan});MDH({{{}}});", all.join(","), hooks.join(",")));
             table.push("...MDD()".into());
         }
         let label_of = |word: &str, pos: &Pos| {
@@ -3102,7 +3115,9 @@ fn finish(
         // consumers are handed what they have not seen whenever the test moves its clock.
         if !s.schema.streams.is_empty() {
             s.u("ST");
-            code.push_str(&format!("\nSTS({});", crate::stream::data(&s.schema.streams)));
+            let streams = crate::stream::data(&s.schema.streams);
+            code.push_str(&format!("\nSTS({streams});"));
+            moving_streams = Some(streams);
             for st in s.schema.streams.clone().iter() {
                 for (c, f) in &st.consumers {
                     let (log, c) = (crate::diag::json_str(st.name()), crate::diag::json_str(c));
@@ -3274,6 +3289,27 @@ fn finish(
         if g.notes || s.notes {
             s.u("NOTE");
         }
+        // What it keeps on its own disk, said as it starts where that disk may not last (part DATA's DISKW).
+        // (A back end that keeps nothing there is as it was: no part, no line.)
+        let kept_parts: Vec<&'static str> =
+            ["AUTH", "NOTE", "FILE", "LIVE", "RTS", "PEER", "UG"].into_iter().filter(|p| s.used.contains(p)).collect();
+        let kept_on_disk = crate::access::survey(
+            &crate::access::Program {
+                body: body.clone(),
+                kit,
+                needs: server_needs.clone(),
+                only: server_only.clone(),
+                parts: kept_parts,
+            },
+            &schema,
+            &sources,
+            shown,
+        )
+        .disk_runtime();
+        if kept_on_disk != "[]" {
+            s.u("DATA");
+            code.push_str(&format!("\nDISKW({kept_on_disk});"));
+        }
         if s.used.contains("FILE") && !schema.models.iter().any(|m| m.fields.iter().any(|f| f.file)) {
             let msg = "`files` keeps what a model's `file` field holds, and no model has one";
             s.errs.push(Diag::new(first, "H110", msg).fix("give a model a field of type `file`: `photo: file?`"));
@@ -3293,7 +3329,16 @@ fn finish(
         if s.used.contains("RE") {
             s.u("REI");
         }
-        let (rt, missing) = server_runtime(&s.used);
+        // (The mover: part MOVE and what it needs, with the stores of the program's that it moves,
+        // and nothing else the program uses: no part that asks for a setting of its own as it loads.)
+        let mover = MOVING.get() && !testing;
+        let (rt, missing) = if mover {
+            let mut parts: BTreeSet<&'static str> = BTreeSet::from(["MOVE"]);
+            parts.extend(["NOTE", "FILE", "AUTH", "ST"].into_iter().filter(|p| s.used.contains(p)));
+            server_runtime(&parts)
+        } else {
+            server_runtime(&s.used)
+        };
         doors =
             ["AUTH", "NOTE", "FILE", "LIVE", "RTS", "PEER", "UG"].into_iter().filter(|p| s.used.contains(p)).collect();
         // Where people sign in, a `server fn` that does not say who may call it is said (a
@@ -3359,6 +3404,12 @@ fn finish(
             };
             let mark = if paged_tests { crate::c3::PAGE_MARK } else { "" };
             format!("// Made by mote test: do not edit.\n{HARDEN}\nasync function MOTE$(T$){{const TESTM=1;{mark}\n{rt}{code}\n{work}return TEST([{}],{{{table}}},{{{defs}}},{{{hides}}},MOTE$,T$,{listens});\n}}\nMOTE$();\n", tests.join(","))
+        } else if mover {
+            format!(
+                "// Made by mote migrate --to postgres: do not edit.\n{HARDEN}\n{rt}MOVE({},{});\n",
+                moving.as_deref().unwrap_or("null,null"),
+                moving_streams.as_deref().unwrap_or("null")
+            )
         } else {
             format!("// Made by mote: do not edit. Run with `bun server/main.js --port 4870`.\n{HARDEN}\n{rt}{code}\nSRV({{{table}}},{{{defs}}},{{{hides}}},[{routes}]);\n{work}")
         };

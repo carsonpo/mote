@@ -33,13 +33,17 @@
 // written for either (the builder below), and `sql` is the program's own SQL in
 // the store's dialect.
 //
+// With the models in Postgres (MOTE_SQL=postgres://…, part PGS), the log and the facts are kept
+// there too (`mote_log_*` and a table a fact), unless MOTE_LOG_FILE names a file for the log or
+// MOTE_ANALYTICS names another store for the facts: the Postgres section below.
+//
 // The capture door: a log that says `capture` takes events from outside at
 // `POST /capture` (and PostHog's `/batch/`, `/e/`, `/i/v0/e/`): a project's key
 // (MOTE_CAPTURE_KEYS), any origin, a body sendBeacon can send, bounded.
 
 host process, require, Bun, TESTM, fetch, Response, URL, URLSearchParams, AbortSignal, TextDecoder, atob, Intl, globalThis
 
-part ST needs DBS DATA LOG STOP CLK CTX
+part ST needs DBS DATA LOG STOP CLK CTX uses PGS PGW
   // What each log and fact is: the build's `STS({…})`.
   let streamDefs as stdf = {}
   // The consumers: {log, name, run, label}.
@@ -65,6 +69,10 @@ part ST needs DBS DATA LOG STOP CLK CTX
   let factCh as stfc = none
   let factMade as stfm = false
   let factOpening as stfo = none
+  // ---- Postgres: the log's tables made (a promise), the writes under way by log, the facts' connection settings
+  let logPgMade as lpqm = none
+  let logPgBusy as lpqb = {}
+  let factPg as lpqf = none
   // ---- The door
   let captureRates as stcr = new Map()
   let captureMinute as stcm = 0
@@ -166,7 +174,7 @@ part ST needs DBS DATA LOG STOP CLK CTX
       if op == "read"
         return logReadRows(def, Math.max(0, Math.floor(+args[0] || 0)), logMax(args[1]))
       if op == "since"
-        return logReadRows(def, logOffsetAt(def, +args[0] || 0), logMax(args[1]))
+        return logReadRows(def, wait logOffsetAt(def, +args[0] || 0), logMax(args[1]))
       if op == "last"
         return logLast(def)
       if op == "rewind"
@@ -179,7 +187,7 @@ part ST needs DBS DATA LOG STOP CLK CTX
     if op == "addAll"
       return (wait factAdd(def, (args[0] ?? []).map(r => streamClean(def, r)), none))
     if op == "dialect"
-      return factCh ? "clickhouse" : "sqlite"
+      return factCh ? "clickhouse" : factPg ? "postgres" : "sqlite"
     if op == "sql"
       return (wait factSql(String(args[0]), args[1] ?? []))
     if op == "forget"
@@ -245,6 +253,9 @@ part ST needs DBS DATA LOG STOP CLK CTX
   // Everything that waits, written: a turn of the database for each log.
   fn logFlush() as stlfl
     logFlushing = false
+    if logPg()
+      logPgFlush()
+      return
     for key name in logWaiting
       let waiting = logWaiting[name]
       delete logWaiting[name]
@@ -301,6 +312,8 @@ part ST needs DBS DATA LOG STOP CLK CTX
 
   // Rows from `offset` on, at most `max`, each with its offset.
   fn logReadRows(def, offset, max) as stlrr
+    if logPg()
+      return logPgRead(def, offset, max)
     let db = logOpen(def)
     let out = []
     for seg in db.query("SELECT seg FROM mote_log_segments WHERE log = ? AND last >= ? ORDER BY seg").all(def.name, offset)
@@ -317,6 +330,8 @@ part ST needs DBS DATA LOG STOP CLK CTX
 
   // The first offset whose row is at or after a moment (the log's order is the order rows came).
   fn logOffsetAt(def, at) as stloa
+    if logPg()
+      return logPgOffsetAt(def, at)
     let db = logOpen(def)
     let seg = db.query("SELECT seg, last FROM mote_log_segments WHERE log = ? AND lastAt >= ? ORDER BY seg LIMIT 1").get(def.name, at)
     if !seg
@@ -325,20 +340,28 @@ part ST needs DBS DATA LOG STOP CLK CTX
     return found?.o ?? seg.last + 1
 
   fn logLast(def) as stlla
+    if logPg()
+      return logPgLast(def)
     let found = logOpen(def).query("SELECT max(last) AS last FROM mote_log_segments WHERE log = ?").get(def.name)
     return found?.last ?? -1
 
   // The oldest offset still kept.
   fn logFirst(def) as stlfi
+    if logPg()
+      return logPgFirst(def)
     let found = logOpen(def).query("SELECT min(first) AS first FROM mote_log_segments WHERE log = ? AND rows > 0").get(def.name)
     return found?.first ?? 0
 
   // A consumer reads from `offset` next.
   fn logRewind(def, name, offset) as stlrw
+    if logPg()
+      return logPgRewind(def, name, offset)
     logOpen(def).query("INSERT INTO mote_log_readers (log, name, next, holder, until) VALUES (?, ?, ?, '', 0) ON CONFLICT(log, name) DO UPDATE SET next = ?3").run(def.name, name, offset)
     logWake[def.name]?.()
 
   fn logStats(def) as stlst
+    if logPg()
+      return logPgStats(def)
     let db = logOpen(def)
     let s = db.query("SELECT count(*) AS segments, coalesce(sum(rows), 0) AS rows, coalesce(sum(bytes), 0) AS bytes FROM mote_log_segments WHERE log = ?").get(def.name)
     let last = logLast(def)
@@ -347,6 +370,8 @@ part ST needs DBS DATA LOG STOP CLK CTX
 
   // Retention: whole segments, oldest first, never the one being written.
   fn logPrune() as stlpr
+    if logPg()
+      return logPgPrune()
     for key name in streamDefs
       let def = streamDefs[name]
       if def.fact || !logDb
@@ -364,10 +389,189 @@ part ST needs DBS DATA LOG STOP CLK CTX
         total -= s.bytes
         logLine("info", "log: a segment went", none, {log: name, seg: s.seg, why: old ? "age" : "size"})
 
+  // ---- The log in Postgres
+  //
+  // With the models in Postgres (MOTE_SQL=postgres://…) and no MOTE_LOG_FILE, every back end of
+  // the program appends to the log there and reads it from there. Four tables, made once, under the
+  // lock the models' schema is made under (`pg_advisory_xact_lock(1836020837)`):
+  //
+  //   mote_log_rows      (log, "offset", at, row): the rows, `row` the JSON text the SQLite file keeps
+  //   mote_log_segments  (log, seg, first, last, "firstAt", "lastAt", rows, bytes): as in the file;
+  //                      a segment is a range of offsets here, not a table, and retention deletes it
+  //   mote_log_readers   (log, name, next, holder, until): the consumers' places and leases
+  //   mote_log_head      (log, last, seg, segrows): the last offset given, the segment being
+  //                      written and its rows; the row an append locks
+  //
+  // An append is one statement, `SELECT mote_log_append(log, rows, size, quick)`, a function of
+  // the database's (PL/pgSQL) that locks the log's head row (`SELECT … FOR UPDATE`), gives the
+  // rows the offsets after its `last`, writes them and their segments, and moves `last` on, all in
+  // the statement's own transaction. The lock is held to COMMIT, and Postgres lets a row's lock go
+  // only once the transaction is seen as committed: so the append that takes offsets 20–29 waits
+  // until the one that took 10–19 is committed and visible, and any reader that sees 20 sees
+  // 10–19 as well. Offsets are given in the order appends are committed, with no gap a reader
+  // could see and later find filled, across any number of back ends. (A sequence would not do:
+  // its numbers are taken in one order and committed in another, and a reader would skip a row
+  // committed late.) One round trip a batch, whatever the batch, and behind a transaction pooler
+  // it is one statement like any other.
+
+  // Whether the log is in Postgres: the models are there and MOTE_LOG_FILE names no file.
+  fn logPg() as lpql = typeof PGS != "undefined" && !!PGS() && !(process.env.MOTE_LOG_FILE ?? "")
+
+  let logPgFn as lpqfn = "DECLARE h record; n bigint; r bigint; BEGIN IF p_quick THEN PERFORM set_config('synchronous_commit', 'off', true); END IF; SELECT last, seg, segrows INTO h FROM mote_log_head WHERE log = p_log FOR UPDATE; IF NOT FOUND THEN INSERT INTO mote_log_head (log, last, seg, segrows) SELECT p_log, coalesce(max(s.last), -1), coalesce(max(s.seg), 1), coalesce((SELECT t.rows FROM mote_log_segments t WHERE t.log = p_log ORDER BY t.seg DESC LIMIT 1), 0) FROM mote_log_segments s WHERE s.log = p_log ON CONFLICT DO NOTHING; SELECT last, seg, segrows INTO h FROM mote_log_head WHERE log = p_log FOR UPDATE; END IF; n := json_array_length(p_rows); IF n = 0 THEN RETURN h.last; END IF; r := least(h.segrows, p_size); INSERT INTO mote_log_rows (log, \"offset\", at, row) SELECT p_log, h.last + e.i, (e.v->>0)::bigint, e.v->>1 FROM json_array_elements(p_rows) WITH ORDINALITY AS e(v, i); INSERT INTO mote_log_segments AS s (log, seg, first, last, \"firstAt\", \"lastAt\", rows, bytes) SELECT p_log, g.seg, min(g.o), max(g.o), (array_agg(g.at ORDER BY g.o))[1], max(g.at), count(*), sum(g.b) FROM (SELECT h.seg + (r + e.i - 1) / p_size AS seg, h.last + e.i AS o, (e.v->>0)::bigint AS at, length(e.v->>1) + 16 AS b FROM json_array_elements(p_rows) WITH ORDINALITY AS e(v, i)) AS g GROUP BY g.seg ORDER BY g.seg ON CONFLICT (log, seg) DO UPDATE SET last = excluded.last, rows = s.rows + excluded.rows, bytes = s.bytes + excluded.bytes, \"lastAt\" = greatest(s.\"lastAt\", excluded.\"lastAt\"), \"firstAt\" = CASE WHEN s.\"firstAt\" = 0 THEN excluded.\"firstAt\" ELSE s.\"firstAt\" END; UPDATE mote_log_head SET last = h.last + n, seg = h.seg + (r + n - 1) / p_size, segrows = (r + n - 1) % p_size + 1 WHERE log = p_log; RETURN h.last + n; END"
+
+  // The tables and the function, made once a process (and only where they are not there yet).
+  fn logPgReady() as lpqrd
+    logPgMade ??= logPgMake().catch(e =>
+      logPgMade = none
+      throw e
+    )
+    return logPgMade
+
+  fn logPgMake() as lpqmk
+    let cfg = PGS().cfg
+    let c = wait pgwTake(cfg)
+    let kept = false
+    try
+      wait pgwSimple(c, "BEGIN; SET LOCAL lock_timeout = 60000; SELECT pg_advisory_xact_lock(1836020837)")
+      wait pgwSimple(c, "CREATE TABLE IF NOT EXISTS mote_log_head (log TEXT COLLATE \"C\" PRIMARY KEY, last BIGINT NOT NULL, seg BIGINT NOT NULL, segrows BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS mote_log_rows (log TEXT COLLATE \"C\" NOT NULL, \"offset\" BIGINT NOT NULL, at BIGINT NOT NULL, row TEXT NOT NULL, PRIMARY KEY (log, \"offset\")); CREATE TABLE IF NOT EXISTS mote_log_segments (log TEXT COLLATE \"C\" NOT NULL, seg BIGINT NOT NULL, first BIGINT NOT NULL, last BIGINT NOT NULL, \"firstAt\" BIGINT NOT NULL, \"lastAt\" BIGINT NOT NULL, rows BIGINT NOT NULL, bytes BIGINT NOT NULL, PRIMARY KEY (log, seg)); CREATE TABLE IF NOT EXISTS mote_log_readers (log TEXT COLLATE \"C\" NOT NULL, name TEXT COLLATE \"C\" NOT NULL, next BIGINT NOT NULL, holder TEXT, until BIGINT, PRIMARY KEY (log, name))")
+      let had = (wait pgwRun(c, cfg, "SELECT prosrc FROM pg_proc WHERE proname = 'mote_log_append' AND pronamespace = current_schema()::regnamespace", [])).rows
+      if had[0]?.prosrc != logPgFn
+        wait pgwSimple(c, "CREATE OR REPLACE FUNCTION mote_log_append(p_log text, p_rows json, p_size bigint, p_quick boolean) RETURNS bigint LANGUAGE plpgsql AS $mote$" + logPgFn + "$mote$")
+      let done = wait pgwSimple(c, "COMMIT")
+      if done.command == "ROLLBACK"
+        throw Error("Postgres refused the log's tables")
+      kept = true
+    finally
+      if !kept
+        try
+          wait pgwSimple(c, "ROLLBACK")
+        catch
+          c.close()
+      pgwGive(c)
+
+  fn logPgRun(sql, params) as lpqrn
+    wait logPgReady()
+    return (wait pgwOnce(PGS().cfg, sql, params)).rows
+
+  // Everything that waits, written: one write at a time for each log (what comes meanwhile is the next).
+  fn logPgFlush() as lpqfl
+    for key name in logWaiting
+      if logPgBusy[name]
+        continue
+      let waiting = logWaiting[name]
+      delete logWaiting[name]
+      let def = streamDefs[name]
+      logPgBusy[name] = logPgWrite(def, waiting).finally(() =>
+        delete logPgBusy[name]
+        if logWaiting[name]
+          logPgFlush()
+      )
+
+  // The rows of several appends, in order: a statement for each run of them up to 10 000 rows
+  // (an append is never cut in two), each answered with its last offset once it is committed.
+  fn logPgWrite(def, waiting) as lpqwr
+    let quick = (process.env.MOTE_LOG_SYNC ?? "").toLowerCase() == "normal"
+    let i = 0
+    while i < waiting.length
+      let part = []
+      let count = 0
+      while i < waiting.length && (count == 0 || count + waiting[i].rows.length <= 10000)
+        part.push(waiting[i])
+        count += waiting[i].rows.length
+        i += 1
+      let pairs = []
+      for w in part
+        for row in w.rows
+          pairs.push([Math.round(typeof row.at == "number" ? row.at : NOW()), JSON.stringify(row)])
+      try
+        let got = wait logPgRun("SELECT mote_log_append($1, $2::json, $3, $4) AS last", [def.name, JSON.stringify(pairs), logSegment, quick])
+        let last = +got[0].last
+        let at = last - count
+        for w in part
+          at += w.rows.length
+          w.done(at)
+        logWake[def.name]?.()
+      catch e
+        for w in part
+          w.failed(e)
+      logHeld -= count
+      let room = logRoom
+      logRoom = []
+      for done in room
+        done()
+
+  fn logPgRead(def, offset, max) as lpqrr
+    let rows = wait logPgRun("SELECT \"offset\", row FROM mote_log_rows WHERE log = $1 AND \"offset\" >= $2 ORDER BY \"offset\" LIMIT $3", [def.name, offset, max])
+    return rows.map(r => ({...JSON.parse(r.row), offset: +r.offset}))
+
+  fn logPgOffsetAt(def, at) as lpqoa
+    let seg = (wait logPgRun("SELECT first, last FROM mote_log_segments WHERE log = $1 AND \"lastAt\" >= $2 ORDER BY seg LIMIT 1", [def.name, Math.round(at)]))[0]
+    if !seg
+      return (wait logPgLast(def)) + 1
+    let found = wait logPgRun("SELECT min(\"offset\") AS o FROM mote_log_rows WHERE log = $1 AND \"offset\" >= $2 AND \"offset\" <= $3 AND at >= $4", [def.name, +seg.first, +seg.last, Math.round(at)])
+    return found[0]?.o ?? +seg.last + 1
+
+  fn logPgLast(def) as lpqla
+    // (A log whose rows were copied in, and not yet appended to, has no head yet: its segments say.)
+    let found = wait logPgRun("SELECT coalesce((SELECT last FROM mote_log_head WHERE log = $1), (SELECT max(last) FROM mote_log_segments WHERE log = $1), -1) AS last", [def.name])
+    return +found[0].last
+
+  fn logPgFirst(def) as lpqfi
+    let found = wait logPgRun("SELECT min(first) AS first FROM mote_log_segments WHERE log = $1 AND rows > 0", [def.name])
+    return found[0]?.first ?? 0
+
+  fn logPgRewind(def, name, offset) as lpqrw
+    wait logPgRun("INSERT INTO mote_log_readers (log, name, next, holder, until) VALUES ($1, $2, $3, '', 0) ON CONFLICT (log, name) DO UPDATE SET next = excluded.next", [def.name, name, offset])
+    logWake[def.name]?.()
+
+  fn logPgStats(def) as lpqst
+    let s = (wait logPgRun("SELECT count(*) AS segments, coalesce(sum(rows), 0) AS rows, coalesce(sum(bytes), 0) AS bytes FROM mote_log_segments WHERE log = $1", [def.name]))[0]
+    let last = wait logPgLast(def)
+    let first = wait logPgFirst(def)
+    let readers = wait logPgRun("SELECT name, next FROM mote_log_readers WHERE log = $1 ORDER BY name", [def.name])
+    let waiting = (logWaiting[def.name] ?? []).reduce((n, w) => n + w.rows.length, 0)
+    return {first, last, rows: +s.rows, segments: +s.segments, bytes: +s.bytes, waiting, consumers: readers.map(r => ({name: r.name, offset: +r.next, lag: Math.max(0, last + 1 - r.next)}))}
+
+  // Retention, as in the file: whole segments, oldest first, never the one being written; a
+  // segment and its rows go in one statement. (Each back end looks every minute: what one has
+  // taken away the next finds gone.)
+  fn logPgPrune() as lpqpr
+    if !logPgMade
+      return
+    for key name in streamDefs
+      let def = streamDefs[name]
+      if def.fact
+        continue
+      let segs = wait logPgRun("SELECT seg, \"lastAt\", bytes FROM mote_log_segments WHERE log = $1 ORDER BY seg", [name])
+      let total = segs.reduce((n, s) => n + +s.bytes, 0)
+      let cut = NOW() - def.keep[0] * 86400000
+      for s in segs.slice(0, -1)
+        let old = +s.lastAt < cut
+        let big = def.keep[1] > 0 && total > def.keep[1]
+        if !old && !big
+          break
+        wait logPgRun("WITH g AS (DELETE FROM mote_log_segments WHERE log = $1 AND seg = $2 RETURNING first, last) DELETE FROM mote_log_rows r USING g WHERE r.log = $1 AND r.\"offset\" >= g.first AND r.\"offset\" <= g.last", [name, +s.seg])
+        total -= +s.bytes
+        logLine("info", "log: a segment went", none, {log: name, seg: +s.seg, why: old ? "age" : "size"})
+
+  // A consumer's lease (15 seconds, taken again each round), as in the file: its place, or none.
+  fn logPgLease(reader) as lpqle
+    let def = streamDefs[reader.log]
+    let now = Date.now()
+    let start = wait logPgFirst(def)
+    let got = wait logPgRun("INSERT INTO mote_log_readers (log, name, next, holder, until) VALUES ($1, $2, $5, $3, $4) ON CONFLICT (log, name) DO UPDATE SET holder = $3, until = $4 WHERE mote_log_readers.holder = $3 OR mote_log_readers.until < $6 RETURNING next", [reader.log, reader.name, logMe, now + 15000, start, now])
+    return got.length ? Math.max(+got[0].next, start) : none
+
+  // The consumer's place, moved past what it was handed, where this process still holds it.
+  fn logPgMoved(reader, after) as lpqmv
+    wait logPgRun("UPDATE mote_log_readers SET next = $1 WHERE log = $2 AND name = $3 AND holder = $4", [after, reader.log, reader.name, logMe])
+
   // ---- Consumers
 
   // Whether this process reads for the consumer now (a lease of 15 seconds, taken again each round).
   fn logLease(reader) as stlle
+    if logPg()
+      return logPgLease(reader)
     let db = logOpen(streamDefs[reader.log])
     let now = Date.now()
     let start = logFirst(streamDefs[reader.log])
@@ -378,10 +582,10 @@ part ST needs DBS DATA LOG STOP CLK CTX
   // What comes back: how many it was handed (0: it is caught up), or -1 where it failed.
   fn logRound(reader, holder) as stlro
     let def = streamDefs[reader.log]
-    let next = holder ? logLease(reader) : Math.max(logFirst(def), logOpen(def).query("SELECT next FROM mote_log_readers WHERE log = ? AND name = ?").get(reader.log, reader.name)?.next ?? 0)
+    let next = holder ? wait logLease(reader) : Math.max(logFirst(def), logOpen(def).query("SELECT next FROM mote_log_readers WHERE log = ? AND name = ?").get(reader.log, reader.name)?.next ?? 0)
     if next == none
       return 0
-    let rows = logReadRows(def, next, logBatch)
+    let rows = wait logReadRows(def, next, logBatch)
     if !rows.length
       return 0
     try
@@ -392,6 +596,9 @@ part ST needs DBS DATA LOG STOP CLK CTX
       logFailure("log", reader.label, e)
       return -1
     let after = rows[rows.length - 1].offset + 1
+    if logPg()
+      wait logPgMoved(reader, after)
+      return rows.length
     let db = logOpen(def)
     if holder
       db.query("UPDATE mote_log_readers SET next = ? WHERE log = ? AND name = ? AND holder = ?").run(after, reader.log, reader.name, logMe)
@@ -446,9 +653,12 @@ part ST needs DBS DATA LOG STOP CLK CTX
       if !any
         return
 
-  fn logFlushAll() as stlfa
+  fn logFlushAll(until) as stlfa
     if logFlushing || Object.keys(logWaiting).length
       logFlush()
+    // (In Postgres: the writes under way, and those they leave waiting, for as long as stopping may take.)
+    while logPg() && Object.keys(logPgBusy).length && Date.now() < (until ?? 0)
+      wait Promise.race([...Object.values(logPgBusy), new Promise(done => setTimeout(done, 100))])
 
   fn logStopAll() as stlsa
     logStopped = true
@@ -456,6 +666,11 @@ part ST needs DBS DATA LOG STOP CLK CTX
       clearInterval(t)
     for key name in logWake
       logWake[name]?.()
+    if logPg() && logPgMade
+      try
+        wait pgwOnce(PGS().cfg, "UPDATE mote_log_readers SET until = 0 WHERE holder = $1", [logMe])
+      catch
+        logStopped = true
     if logDb
       try
         logDb.query("UPDATE mote_log_readers SET until = 0 WHERE holder = ?").run(logMe)
@@ -646,11 +861,16 @@ part ST needs DBS DATA LOG STOP CLK CTX
 
   // ---- The store: SQLite, or ClickHouse
 
-  // MOTE_ANALYTICS: unset (`analytics.sqlite` in the data folder), `sqlite:/path`, or ClickHouse.
+  // MOTE_ANALYTICS: unset (`analytics.sqlite` in the data folder, or Postgres where the models
+  // are: part PGS), `sqlite:/path`, or ClickHouse.
   fn factOpen() as stfop
     if factMade
       return
-    factOpening ??= factMake()
+    // (One that failed is tried again by the next call: the store may have been away.)
+    factOpening ??= factMake().catch(e =>
+      factOpening = none
+      throw e
+    )
     wait factOpening
 
   fn factMake() as stfmk
@@ -664,6 +884,11 @@ part ST needs DBS DATA LOG STOP CLK CTX
             wait chAsk(line, {}, none)
       factMade = true
       logLine("info", "analytics: ClickHouse", none, {host: u.host, database: factCh.db})
+      return
+    if !said && typeof PGS != "undefined" && PGS()
+      wait pgFactTables(PGS().cfg)
+      factPg = PGS().cfg
+      factMade = true
       return
     let file = said.startsWith("sqlite:") ? said.slice(7) : dataFolder() + "/analytics.sqlite"
     factDb = DBO(file, false)
@@ -702,6 +927,220 @@ part ST needs DBS DATA LOG STOP CLK CTX
       db.run(`CREATE TABLE IF NOT EXISTS "${def.name}__r_${r.name}__u" (k TEXT PRIMARY KEY, b TEXT)`)
 
   let streamBuckets as stbk = ["hour", "day", "week", "month"]
+
+  // ---- Postgres's side
+  //
+  // With the models in Postgres and MOTE_ANALYTICS unset, a fact is a table there, beside the
+  // models': its fields as columns (text `TEXT COLLATE "C"`, a number `DOUBLE PRECISION`, a whole
+  // number `BIGINT`, a yes-or-no `BOOLEAN`, json `JSONB`; `at` milliseconds as `BIGINT`), `id`
+  // the key, an index on its order, on `who, at` and on `at`; `"F__alias"` (anon, who); a rollup
+  // `"F__r_name"` (k, its dimensions, its measures) and `"F__r_name__u"` (k, b), as in SQLite.
+  // Made, and given the columns of fields added since, under the lock the models' schema is made
+  // under, only where the catalog says they are not there yet. Rows go in as one transaction:
+  // the rows (`ON CONFLICT ("id") DO NOTHING`, so a batch handed twice is kept once), then each
+  // rollup's counts for the rows that were new, each statement a batch.
+
+  fn pgType(f) as lpqty = {s: "TEXT COLLATE \"C\"", n: "DOUBLE PRECISION", i: "BIGINT", b: "BOOLEAN", j: "JSONB"}[f.kind] ?? "TEXT COLLATE \"C\""
+  fn pgRecType(f) as lpqrt = {s: "text", n: "float8", i: "bigint", b: "boolean", j: "jsonb"}[f.kind] ?? "text"
+
+  // Rows as one JSON text (json_to_recordset's), no U+0000 in it (Postgres keeps none: U+FFFF).
+  fn pgJson(rows) as lpqjs = JSON.stringify(rows, (k, v) => typeof v == "string" && v.includes("\u0000") ? v.replaceAll("\u0000", "￿") : v)
+
+  // A zone's name as it is written into a query (it is the setting's, not a caller's: checked all the same).
+  fn pgZone(zone) as lpqzn = new RegExp(r"^[A-Za-z0-9_/+-]{1,64}$").test(zone) ? zone : "UTC"
+
+  // A jsonb value as a number: a number, or a text that is one (as SQLite's CAST reads it); else none.
+  fn pgNum(x) as lpqnm = `(CASE jsonb_typeof(${x}) WHEN 'number' THEN (${x})::float8 WHEN 'string' THEN CASE WHEN (${x} #>> '{}') ~ '^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$' THEN (${x} #>> '{}')::float8 END END)`
+
+  // The program's own SQL: `?` for each value given apart, said as $1, $2 … (not inside quotes).
+  fn pgFactSql(sql) as lpqsq
+    let out = ""
+    let quote = ""
+    let n = 0
+    for c in sql
+      if quote
+        out += c
+        if c == quote
+          quote = ""
+      else if c == "'" || c == "\""
+        quote = c
+        out += c
+      else if c == "?"
+        n += 1
+        out += "$" + n
+      else
+        out += c
+    return out
+
+  fn pgFactTables(cfg) as lpqft
+    let facts = Object.values(streamDefs).filter(d => d.fact)
+    let wanted = []
+    for def in facts
+      wanted.push(def.name, def.name + "__alias")
+      for r in def.rollups
+        wanted.push(`${def.name}__r_${r.name}`, `${def.name}__r_${r.name}__u`)
+    let c = wait pgwTake(cfg)
+    let kept = false
+    try
+      wait pgwSimple(c, "BEGIN; SET LOCAL lock_timeout = 60000; SELECT pg_advisory_xact_lock(1836020837)")
+      let columns = (wait pgwRun(c, cfg, "SELECT table_name AS t, column_name AS c FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ANY($1::text[])", ["{" + wanted.map(n => `"${n}"`).join(",") + "}"])).rows
+      let indexes = new Set((wait pgwRun(c, cfg, "SELECT indexname AS i FROM pg_indexes WHERE schemaname = current_schema()", [])).rows.map(r => r.i))
+      let have = new Map()
+      for one in columns
+        have.set(one.t, (have.get(one.t) ?? new Set()).add(one.c))
+      let made = []
+      fn index(name, table, cols)
+        if !indexes.has(name)
+          made.push(`CREATE INDEX IF NOT EXISTS "${name}" ON "${table}" (${cols.map(c => `"${c}"`).join(", ")})`)
+      for def in facts
+        let cols = have.get(def.name)
+        if !cols
+          let list = []
+          for key field in def.fields
+            list.push(`"${field}" ${pgType(def.fields[field])}` + (field == "id" ? " PRIMARY KEY" : ""))
+          made.push(`CREATE TABLE IF NOT EXISTS "${def.name}" (${list.join(", ")})`)
+        else
+          // (A field added since: a column more. One taken away stays, with its data.)
+          for key field in def.fields
+            if !cols.has(field)
+              made.push(`ALTER TABLE "${def.name}" ADD COLUMN IF NOT EXISTS "${field}" ${pgType(def.fields[field])}`)
+        index(`${def.name}__order`, def.name, def.order)
+        index(`${def.name}__who`, def.name, ["who", "at"])
+        index(`${def.name}__at`, def.name, ["at"])
+        for i in 0..def.indexes.length
+          index(`${def.name}__i${i}`, def.name, def.indexes[i])
+        if !have.has(def.name + "__alias")
+          made.push(`CREATE TABLE IF NOT EXISTS "${def.name}__alias" (anon TEXT COLLATE "C" PRIMARY KEY, who TEXT COLLATE "C" NOT NULL)`)
+        for r in def.rollups
+          let rc = r.by.map(b => `"${b}" ${streamBuckets.includes(b) ? "TEXT COLLATE \"C\"" : pgType(def.fields[b])}`)
+          for [m, f, n] in r.m
+            rc.push(`"${n}" ${m == "count" || m == "uniq" ? "BIGINT" : "DOUBLE PRECISION"}` + (m == "avg" ? `, "${n}__n" BIGINT` : ""))
+          if !have.has(`${def.name}__r_${r.name}`)
+            made.push(`CREATE TABLE IF NOT EXISTS "${def.name}__r_${r.name}" (k TEXT COLLATE "C" PRIMARY KEY, ${rc.join(", ")})`)
+          if !have.has(`${def.name}__r_${r.name}__u`)
+            made.push(`CREATE TABLE IF NOT EXISTS "${def.name}__r_${r.name}__u" (k TEXT COLLATE "C" PRIMARY KEY, b TEXT COLLATE "C")`)
+      if made.length
+        wait pgwSimple(c, made.join("; "))
+      let done = wait pgwSimple(c, "COMMIT")
+      if done.command == "ROLLBACK"
+        throw Error("Postgres refused the facts' tables")
+      kept = true
+      if made.length
+        logLine("info", "analytics: Postgres", none, {made: made.length})
+    catch e
+      throw streamFail(`analytics: the facts' tables could not be made in Postgres (${String(e?.message ?? e).slice(0, 300)})`, "analytics")
+    finally
+      if !kept
+        try
+          wait pgwSimple(c, "ROLLBACK")
+        catch
+          c.close()
+      pgwGive(c)
+
+  // Rows in, as one transaction: the rows that are new, and each rollup's counts of them.
+  fn pgFactAdd(def, rows) as lpqad
+    let cfg = factPg
+    let names = Object.keys(def.fields)
+    let cols = names.map(n => `"${n}"`).join(", ")
+    let types = names.map(n => `"${n}" ${pgRecType(def.fields[n])}`).join(", ")
+    let c = wait pgwTake(cfg)
+    let kept = false
+    try
+      wait pgwSimple(c, "BEGIN")
+      let fresh = wait pgwRun(c, cfg, `INSERT INTO "${def.name}" (${cols}) SELECT ${cols} FROM json_to_recordset($1::json) AS x(${types}) ORDER BY "id" ON CONFLICT ("id") DO NOTHING RETURNING "id"`, [pgJson(rows.map(r => pgRowIn(def, r)))])
+      let ids = new Set(fresh.rows.map(r => r.id))
+      // (A row given twice in one batch is new once.)
+      let added = rows.filter(r => ids.delete(r.id))
+      for roll in def.rollups
+        wait pgRoll(c, cfg, def, roll, added)
+      let done = wait pgwSimple(c, "COMMIT")
+      if done.command == "ROLLBACK"
+        throw Error("Postgres did not keep the rows")
+      kept = true
+      return added.length
+    finally
+      if !kept
+        try
+          wait pgwSimple(c, "ROLLBACK")
+        catch
+          c.close()
+      pgwGive(c)
+
+  // A row as json_to_recordset reads it: each field, none where it has none.
+  fn pgRowIn(def, r) as lpqri
+    let out = {}
+    for key field in def.fields
+      out[field] = r[field] ?? none
+    return out
+
+  // A rollup's rows for rows just kept, as liteRoll makes them: the values `uniq` has not seen are
+  // those its table takes (one statement), then each bucket's counts added to (one statement, in
+  // the order of their keys, so that two back ends adding at once wait for each other, never deadlock).
+  fn pgRoll(c, cfg, def, roll, rows) as lpqrl
+    if !rows.length
+      return
+    let zone = streamZone()
+    let first = roll.by.find(b => streamBuckets.includes(b))
+    let items = rows.map(r =>
+      let dims = {}
+      let key = []
+      for b in roll.by
+        let v = streamBuckets.includes(b) ? bucketLabel(r.at, b, zone) : r[b]
+        dims[b] = v
+        key.push(String(v))
+      return {r, dims, k: key.join("\u0001")}
+    )
+    let fresh = new Set()
+    if roll.m.some(x => x[0] == "uniq")
+      let seen = new Map()
+      for it in items
+        for [m, f, n] in roll.m
+          if m == "uniq"
+            seen.set(it.k + "\u0002" + n + "\u0002" + String(f ? it.r[f] : 1), first ? it.dims[first] : "")
+      let list = [...seen].map(([k, b]) => ({k, b}))
+      let got = wait pgwRun(c, cfg, `INSERT INTO "${def.name}__r_${roll.name}__u" (k, b) SELECT k, b FROM json_to_recordset($1::json) AS x(k text, b text) ORDER BY k ON CONFLICT (k) DO NOTHING RETURNING k`, [pgJson(list)])
+      for one in got.rows
+        fresh.add(one.k)
+    let sums = new Map()
+    for it in items
+      let one = sums.get(it.k) ?? {dims: it.dims, m: roll.m.map(x => ({v: x[0] == "min" ? Infinity : x[0] == "max" ? -Infinity : 0, n: 0}))}
+      for i in 0..roll.m.length
+        let [m, f, n] = roll.m[i]
+        let x = one.m[i]
+        let v = f ? it.r[f] : 1
+        if m == "count"
+          x.v += 1
+        else if m == "uniq"
+          if fresh.delete(it.k + "\u0002" + n + "\u0002" + String(v))
+            x.v += 1
+        else if typeof v == "number"
+          x.v = m == "min" ? Math.min(x.v, v) : m == "max" ? Math.max(x.v, v) : x.v + v
+          x.n += 1
+      sums.set(it.k, one)
+    let cols = ["k", ...roll.by]
+    let types = ["k text", ...roll.by.map(b => `"${b}" ${streamBuckets.includes(b) ? "text" : pgRecType(def.fields[b])}`)]
+    let sets = []
+    for [m, f, n] in roll.m
+      cols.push(n)
+      types.push(`"${n}" ${m == "count" || m == "uniq" ? "bigint" : "float8"}`)
+      sets.push(m == "min" ? `"${n}" = least(t."${n}", excluded."${n}")` : m == "max" ? `"${n}" = greatest(t."${n}", excluded."${n}")` : `"${n}" = coalesce(t."${n}", 0) + coalesce(excluded."${n}", 0)`)
+      if m == "avg"
+        cols.push(n + "__n")
+        types.push(`"${n}__n" bigint`)
+        sets.push(`"${n}__n" = coalesce(t."${n}__n", 0) + excluded."${n}__n"`)
+    let list = []
+    for [k, one] in sums
+      let row = {k}
+      for b in roll.by
+        row[b] = one.dims[b] ?? none
+      for i in 0..roll.m.length
+        let [m, f, n] = roll.m[i]
+        row[n] = Number.isFinite(one.m[i].v) ? one.m[i].v : none
+        if m == "avg"
+          row[n + "__n"] = one.m[i].n
+      list.push(row)
+    let quoted = cols.map(x => `"${x}"`).join(", ")
+    wait pgwRun(c, cfg, `INSERT INTO "${def.name}__r_${roll.name}" AS t (${quoted}) SELECT ${quoted} FROM json_to_recordset($1::json) AS x(${types.join(", ")}) ORDER BY k ON CONFLICT (k) DO UPDATE SET ${sets.join(", ")}`, [pgJson(list)])
 
   // ---- ClickHouse's side
 
@@ -797,6 +1236,8 @@ part ST needs DBS DATA LOG STOP CLK CTX
         hash.update(r.id)
       wait chAsk(`INSERT INTO \`${def.name}\` FORMAT JSONEachRow`, {}, rows.map(r => chRow(def, r)), {insert_deduplicate: "1", insert_deduplication_token: token ?? hash.digest("hex")})
       return rows.length
+    if factPg
+      return (wait pgFactAdd(def, rows))
     let db = factDb
     let names = Object.keys(def.fields)
     let insert = db.query(`INSERT OR IGNORE INTO "${def.name}" (${names.map(n => `"${n}"`).join(", ")}) VALUES (${names.map(n => "?").join(", ")})`)
@@ -866,6 +1307,9 @@ part ST needs DBS DATA LOG STOP CLK CTX
     if factCh
       wait chAsk(`INSERT INTO \`${def.name}__alias\` FORMAT JSONEachRow`, {}, [{anon, who, v: new Date(NOW()).toISOString().replace("T", " ").replace("Z", "")}])
       return
+    if factPg
+      wait pgwOnce(factPg, `INSERT INTO "${def.name}__alias" (anon, who) VALUES ($1, $2) ON CONFLICT (anon) DO UPDATE SET who = excluded.who`, [anon, who])
+      return
     factDb.query(`INSERT INTO "${def.name}__alias" (anon, who) VALUES (?, ?) ON CONFLICT(anon) DO UPDATE SET who = excluded.who`).run(anon, who)
 
   // A person's rows go, and their visitors' ids with them. (The rollups hold no one.)
@@ -875,12 +1319,30 @@ part ST needs DBS DATA LOG STOP CLK CTX
       wait chAsk(`DELETE FROM \`${def.name}\` WHERE who = {w:String} OR who IN (SELECT anon FROM \`${def.name}__alias\` WHERE who = {w:String})`, p, none)
       wait chAsk(`DELETE FROM \`${def.name}__alias\` WHERE who = {w:String} OR anon = {w:String}`, p, none)
       return 0
+    if factPg
+      let gone = (wait pgwOnce(factPg, `DELETE FROM "${def.name}" WHERE who = $1 OR who IN (SELECT anon FROM "${def.name}__alias" WHERE who = $1)`, [who])).count
+      wait pgwOnce(factPg, `DELETE FROM "${def.name}__alias" WHERE who = $1 OR anon = $1`, [who])
+      return gone
     let gone = factDb.query(`DELETE FROM "${def.name}" WHERE who = ?1 OR who IN (SELECT anon FROM "${def.name}__alias" WHERE who = ?1)`).run(who).changes
     factDb.query(`DELETE FROM "${def.name}__alias" WHERE who = ?1 OR anon = ?1`).run(who)
     return gone
 
   // Rows older than each fact keeps, every hour (ClickHouse's own TTL does it there).
   fn factPrune() as stfpr
+    if factPg
+      for key name in streamDefs
+        let def = streamDefs[name]
+        if !def.fact
+          continue
+        let cut = NOW() - def.keep[0] * 86400000
+        wait pgwOnce(factPg, `DELETE FROM "${name}" WHERE at < $1`, [cut])
+        for r in def.rollups
+          let first = r.by.find(b => streamBuckets.includes(b))
+          if first
+            let label = bucketLabel(cut, first, streamZone())
+            wait pgwOnce(factPg, `DELETE FROM "${name}__r_${r.name}" WHERE "${first}" < $1`, [label])
+            wait pgwOnce(factPg, `DELETE FROM "${name}__r_${r.name}__u" WHERE b < $1`, [label])
+      return
     if !factDb
       return
     for key name in streamDefs
@@ -919,6 +1381,9 @@ part ST needs DBS DATA LOG STOP CLK CTX
         else
           out += c
       return (wait chAsk(out, params, none)) ?? []
+    if factPg
+      let out = (wait pgwOnce(factPg, pgFactSql(sql), values)).rows
+      return new RegExp(r"^\s*(SELECT|WITH|VALUES|TABLE)\b", "i").test(sql) ? out : []
     let q = factDb.query(sql)
     if new RegExp(r"^\s*(SELECT|WITH|PRAGMA)\b", "i").test(sql)
       return q.all(...values)
@@ -1019,6 +1484,7 @@ part ST needs DBS DATA LOG STOP CLK CTX
   // The SQL of each piece, and the values beside it, for the dialect in use.
   fn sqlOf(def) as stsq
     let ch = !!factCh
+    let pg = !!factPg
     let values = []
     let params = {}
     let zone = streamZone()
@@ -1030,6 +1496,9 @@ part ST needs DBS DATA LOG STOP CLK CTX
         params[n] = typeof v == "boolean" ? (v ? "true" : "false") : v
         return `{${n}:${t}}`
       // (Numbered, so that a piece may be written anywhere in the text, and twice.)
+      if pg
+        values.push(v)
+        return "$" + values.length
       values.push(typeof v == "boolean" ? (v ? 1 : 0) : v)
       return "?" + values.length
     fn col(name) = ch ? `e.\`${name}\`` : `e."${name}"`
@@ -1041,6 +1510,10 @@ part ST needs DBS DATA LOG STOP CLK CTX
       if ch
         let raw = chBucketRaw(every, zone)
         return every == "hour" ? `formatDateTime(${raw}, '%Y-%m-%d %H:00', '${zone}')` : every == "month" ? `formatDateTime(${raw}, '%Y-%m')` : `formatDateTime(${raw}, '%Y-%m-%d')`
+      if pg
+        // (The zone's own hours, summer time and all, as ClickHouse's and the labels made here.)
+        let local = `(to_timestamp(e."at" / 1000.0) AT TIME ZONE '${pgZone(zone)}')`
+        return every == "hour" ? `to_char(${local}, 'YYYY-MM-DD HH24:00')` : every == "month" ? `to_char(${local}, 'YYYY-MM')` : every == "week" ? `to_char(date_trunc('week', ${local}), 'YYYY-MM-DD')` : `to_char(${local}, 'YYYY-MM-DD')`
       let shifted = `(e."at" + ${zoneOffset(NOW(), zone)}) / 1000`
       if every == "hour"
         return `strftime('%Y-%m-%d %H:00', ${shifted}, 'unixepoch')`
@@ -1063,13 +1536,18 @@ part ST needs DBS DATA LOG STOP CLK CTX
         return `CAST(round((julianday(${b}) - julianday(${a})) / 7) AS INTEGER)`
       return `CAST(round(julianday(${b}) - julianday(${a})) AS INTEGER)`
     // A property's value as text ("pro", "3", "true"), or as a number.
+    // (In Postgres, `props` is jsonb: `a.b` is a path, as SQLite's `$.a.b`.)
+    fn pgPath(key) = key.includes(".") ? `#> ${val("{" + key.split(".").join(",") + "}")}::text[]` : `-> ${val(key)}`
     fn prop(key)
       if ch
         return `trim(BOTH '"' FROM JSONExtractRaw(e.\`props\`, ${val(key)}))`
+      if pg
+        return `(e."props" ${pgPath(key)} #>> '{}')`
       let path = val("$." + key)
       let again = val("$." + key)
       return `CASE json_type(e."props", ${path}) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(json_extract(e."props", ${again}) AS TEXT) END`
-    fn propNum(key) = ch ? `JSONExtractFloat(e.\`props\`, ${val(key)})` : `CAST(json_extract(e."props", ${val("$." + key)}) AS REAL)`
+    // (A number, or a text that is one, as SQLite's CAST; anything else counts as none.)
+    fn propNum(key) = ch ? `JSONExtractFloat(e.\`props\`, ${val(key)})` : pg ? pgNum(`(e."props" ${pgPath(key)})`) : `CAST(json_extract(e."props", ${val("$." + key)}) AS REAL)`
     let person = ch ? "if(al.who = '', e.`who`, al.who)" : "coalesce(al.who, e.\"who\")"
     let atMs = ch ? "toUnixTimestamp64Milli(e.`at`)" : "e.\"at\""
     // A field or a property, as `by` and `of` name it.
@@ -1084,7 +1562,7 @@ part ST needs DBS DATA LOG STOP CLK CTX
       if !f
         throw streamFail(`${def.name} has no field ${name}`)
       if !number && f.kind == "b"
-        return ch ? `if(${col(name)}, 'true', 'false')` : `CASE ${col(name)} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END`
+        return ch ? `if(${col(name)}, 'true', 'false')` : pg ? `CASE WHEN ${col(name)} THEN 'true' WHEN NOT ${col(name)} THEN 'false' END` : `CASE ${col(name)} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END`
       return col(name)
     fn text(x) = ch ? `toString(${x})` : `CAST(${x} AS TEXT)`
     // (Nobody, "", is not a person: a browser that asked not to be tracked is counted for nobody.)
@@ -1092,7 +1570,7 @@ part ST needs DBS DATA LOG STOP CLK CTX
     fn limit(n) = ` LIMIT ${Math.max(1, Math.min(1000000, Math.floor(n) || 1000))}`
     // (The person a row is: the account a visitor's id was joined to, else the id.)
     let from = ch ? `\`${def.name}\` AS e LEFT JOIN (SELECT anon, argMax(who, v) AS who FROM \`${def.name}__alias\` GROUP BY anon) AS al ON al.anon = e.\`who\`` : `"${def.name}" AS e LEFT JOIN "${def.name}__alias" AS al ON al.anon = e."who"`
-    return {ch, values, params, def, val, col, atCmp, bucket, diff, prop, propNum, person, atMs, field, text, uniq, limit, from}
+    return {ch, pg, values, params, def, val, col, atCmp, bucket, diff, prop, propNum, person, atMs, field, text, uniq, limit, from}
 
   fn chBucketRaw(every, zone) as stcbr
     if every == "hour"
@@ -1149,7 +1627,7 @@ part ST needs DBS DATA LOG STOP CLK CTX
       else if typeof v == "object" && "startsWith" in v
         parts.push(q.ch ? `startsWith(${x}, ${q.val(String(v.startsWith))})` : `substr(${x}, 1, ${String(v.startsWith).length}) = ${q.val(String(v.startsWith))}`)
       else
-        parts.push(at ? q.atCmp("=", v) : `${x} = ${q.val(f.kind == "b" && !q.ch ? (v ? 1 : 0) : v)}`)
+        parts.push(at ? q.atCmp("=", v) : `${x} = ${q.val(f.kind == "b" && !q.ch && !q.pg ? (v ? 1 : 0) : v)}`)
     return parts
 
   // The WHERE of a query: its span, its `name`, its `where`.
@@ -1166,6 +1644,8 @@ part ST needs DBS DATA LOG STOP CLK CTX
   fn sqlRun(q, sql) as stsrn
     if q.ch
       return (wait chAsk(sql, q.params, none)) ?? []
+    if q.pg
+      return (wait pgwOnce(factPg, sql, q.values)).rows
     return factDb.query(sql).all(...q.values)
 
   // The SQL a query would be, and its values: for a test, or for looking (`STPL`).
@@ -1192,6 +1672,9 @@ part ST needs DBS DATA LOG STOP CLK CTX
         let x = q.field(of, true)
         if q.ch
           return `SELECT ${b} AS bucket, ${by} AS by, quantile(${part})(${x}) AS value FROM ${q.from}${w} AND ${x} IS NOT NULL GROUP BY bucket, by ORDER BY bucket` + q.limit(100000)
+        if q.pg
+          // (The first value whose share of the bucket reaches the part: the SQLite query's, below.)
+          return `SELECT ${b} AS bucket, ${by} AS by, percentile_disc(${part}) WITHIN GROUP (ORDER BY ${x}) AS value FROM ${q.from}${w} AND ${x} IS NOT NULL GROUP BY 1, 2 ORDER BY 1` + q.limit(100000)
         return `SELECT bucket, by, min(x) AS value FROM (SELECT ${b} AS bucket, ${by} AS by, ${x} AS x, cume_dist() OVER (PARTITION BY ${b}, ${by} ORDER BY ${x}) AS cd FROM ${q.from}${w} AND ${x} IS NOT NULL) WHERE cd >= ${part} GROUP BY bucket, by ORDER BY bucket` + q.limit(100000)
       let m = measure == "uniq" ? q.uniq(q.person) : measure == "count" ? "count(*)" : `${measure}(${q.field(of, true)})`
       return `SELECT ${b} AS bucket, ${by} AS by, ${m} AS value FROM ${q.from}${w} GROUP BY bucket, by ORDER BY bucket` + q.limit(100000)
@@ -1246,10 +1729,10 @@ part ST needs DBS DATA LOG STOP CLK CTX
     let every = given.every ?? "day"
     let b = q.bucket(every)
     let startWhere = [given.start ? `${q.col("name")} = ${q.val(given.start)}` : "1 = 1", q.atCmp("<=", to), `${q.col("who")} != ''`].concat(sqlWhere(q, given.where))
-    let firsts = factDb.query(`SELECT ${q.person} AS person, min(${b}) AS cohort FROM ${q.from} WHERE ${startWhere.join(" AND ")} GROUP BY person`).all(...q.values)
+    let firsts = wait sqlRun(q, `SELECT ${q.person} AS person, min(${b}) AS cohort FROM ${q.from} WHERE ${startWhere.join(" AND ")} GROUP BY ${q.pg ? "1" : "person"}`)
     let q2 = sqlOf(def)
     let actWhere = [q2.atCmp(">=", from), q2.atCmp("<=", to), given.again ? `${q2.col("name")} = ${q2.val(given.again)}` : "1 = 1", `${q2.col("who")} != ''`].concat(sqlWhere(q2, given.where))
-    let acts = factDb.query(`SELECT DISTINCT ${q2.person} AS person, ${q2.bucket(every)} AS b FROM ${q2.from} WHERE ${actWhere.join(" AND ")}`).all(...q2.values)
+    let acts = wait sqlRun(q2, `SELECT DISTINCT ${q2.person} AS person, ${q2.bucket(every)} AS b FROM ${q2.from} WHERE ${actWhere.join(" AND ")}`)
     let least = bucketLabel(from, every, streamZone())
     let cohortOf = new Map()
     let sizes = new Map()
@@ -1285,7 +1768,7 @@ part ST needs DBS DATA LOG STOP CLK CTX
     let [from, to] = querySpan(given)
     let every = given.every ?? "day"
     // (SQLite joins two grouped answers row by row: a retention's are joined here instead, by person.)
-    let rows = op == "retention" && !q.ch ? retentionLite(def, given, q, from, to) : wait sqlRun(q, queryText(def, op, given, q, from, to))
+    let rows = op == "retention" && !q.ch ? wait retentionLite(def, given, q, from, to) : wait sqlRun(q, queryText(def, op, given, q, from, to))
     if op == "trend"
       let buckets = spanBuckets(from, to, every)
       let totals = new Map()
@@ -1556,4 +2039,4 @@ part ST needs DBS DATA LOG STOP CLK CTX
           r[n] = +r[n]
       return rows ?? []
     let ms = roll.m.map(([m, f, n]) => m == "avg" ? `CASE WHEN "${n}__n" > 0 THEN "${n}" / "${n}__n" ELSE 0 END AS "${n}"` : `coalesce("${n}", 0) AS "${n}"`)
-    return factDb.query(`SELECT ${dims.concat(ms).join(", ")} FROM ${table}${w}${roll.by.length ? " ORDER BY " + roll.by.map(col).join(", ") : ""}`).all(...q.values)
+    return (wait sqlRun(q, `SELECT ${dims.concat(ms).join(", ")} FROM ${table}${w}${roll.by.length ? " ORDER BY " + roll.by.map(col).join(", ") : ""}`))

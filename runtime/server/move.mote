@@ -1,0 +1,734 @@
+// `mote migrate app.mote --to postgres --data data`: an app's data moved from the SQLite files
+// of its data folder to the Postgres database MOTE_SQL names. `mote migrate --to postgres`
+// builds the program with this part in place of the server (compiler/src/main.rs, `migrate_to`)
+// and Bun runs it, with the data folder as MOTE_DATA.
+//
+// - The target's schema is made by the back end's own code: `modelSchema`, which brings a
+//   database to the build's schema as a back end does when it starts (shared.mote, `pgMigrate`:
+//   the same statements, the same lock). Until the move is over, the schema is kept under a name
+//   that is not the program's (`moveWhile`), so that a back end started on the database meanwhile
+//   is refused as it starts, as one of another program is.
+// - Then each store is copied by its copier (`moveStores`): a table at a time, a batch of rows
+//   (MOTE_MOVE_BATCH, 5000) a transaction, each written down in `mote_move` with how far it went,
+//   in that same transaction. A move that was stopped (killed, the line cut) goes on, run again,
+//   from the last batch kept. Rows are read a batch at a time, by SQLite's rowid: no table is
+//   ever held whole.
+// - The log and the facts (part ST's, when they are kept where the models are) are copiers
+//   like the rest: their tables, and the log's append, made by part ST's own code first.
+// - With MOTE_FILES set (part FILE's store), the stored files of `files/` are sent to the
+//   object store after their rows (a back end with the store takes away, an hour on, the keys
+//   no row knows), by part FILE's own requests; one there already at its size is not sent
+//   again; then the store's folder is listed, and every file must be there at its size.
+// - Then every table is counted and summed on both sides (a SHA-256 of each row as Postgres reads
+//   it back, added up, so that the order rows are read in does not count), the SQLite files are
+//   looked at again (a back end that wrote them meanwhile makes the move no good), and the report
+//   is printed. Only then is the program's name given to the schema.
+
+host Bun, Buffer, process, require
+
+part MOVE needs DATA MD MX MSH PGS PGW PGQ PGA uses NOTE FILE ST
+  // Rows a transaction.
+  let moveBatch = Math.max(1, Math.floor(+(process.env.MOTE_MOVE_BATCH || 0)) || 5000)
+  // What the schema's program is called while a move into it is not over.
+  let moveWhile = " (being moved from SQLite: run mote migrate --to postgres again to finish)"
+  // Every table a back end keeps in Postgres besides the models' own: what `--replace` drops.
+  let moveOwn = ["mote_schema", "mote_lease", "mote_changes", "mote_answered", "mote_ran", "mote_migrated", "mote_webhooks", "mote_jobs", "mote_user", "mote_session", "mote_acting", "mote_proven", "mote_factor", "mote_apikey", "mote_tokenkey", "mote_limits", "mote_inbox", "mote_device", "mote_files", "mote_rtc_proc", "mote_rtc_member", "mote_rtc_note", "mote_log_head", "mote_log_rows", "mote_log_segments", "mote_log_readers", "mote_vapid", "mote_move"]
+  // What is in app.sqlite and not copied, and why.
+  let moveDropped = [
+    ["mote_lease", "the leases of `server every … once` and `lock(name)`: taken again by whichever back end asks first"]
+    ["mote_changes", "what one back end told the others, kept a minute: nobody reads it after"]
+    ["mote_schema, mote_apps", "made again with the schema, at the same version"]
+    ["limit counts, sign-in tries", "kept in the back end's memory with SQLite, none on disk: they start full"]
+    ["call rooms", "kept in the back end's memory with SQLite, none on disk"]
+  ]
+  // Stores other files hold, when they are not moved: why.
+  let moveLater = [
+    ["log.sqlite", "the durable event log (`log` streams)", "MOTE_LOG_FILE keeps the log in a file of its own, or the program declares no `log`"]
+    ["analytics.sqlite", "`fact` tables of analytics", "MOTE_ANALYTICS names another store, or the program declares no `fact`"]
+  ]
+
+  let moveKey = new RegExp("<Key>([^<]*)</Key>")
+  let moveSize = new RegExp("<Size>([0-9]+)</Size>")
+  let moveSegment = new RegExp(r"^(.+)__s([0-9]{6})$")
+  let moveNext = new RegExp("<NextContinuationToken>([^<]*)</NextContinuationToken>")
+
+  fn moveName(name) = "\"" + String(name).replaceAll("\"", "\"\"") + "\""
+
+  // The copiers, one a store: its file, and its tables, each [SQLite's name, Postgres's, the column
+  // SQLite's rowid is carried in (none: not carried), the column whose identity is set past the
+  // largest after (none), {a column: its name in Postgres}].
+  // (`streams`: the program's logs and facts, as `STS` is given them, or none. A store's `tables`
+  // may be a fn of its file's database: the log's segments are tables of their own there. A
+  // table's sixth part: `fixed` columns written with every row, `where` its rows are in Postgres,
+  // `upsert` the key a row there already is replaced by.)
+  fn moveStores(schema, streams)
+    let models = Object.keys(schema).filter(name => !schema[name].local).map(name => [name, name, "mote_rowid", "mote_rowid", {}])
+    let defs = Object.values(streams ?? {})
+    let logs = moveLogsMoved(streams) ? defs.filter(def => !def.fact).map(def => def.name) : []
+    let facts = moveFactsMoved(streams) ? defs.filter(def => def.fact) : []
+    let factTables = []
+    for def in facts
+      factTables.push([def.name, def.name, none, none, {}], [def.name + "__alias", def.name + "__alias", none, none, {}])
+      for r in def.rollups ?? []
+        factTables.push([def.name + "__r_" + r.name, def.name + "__r_" + r.name, none, none, {}], [def.name + "__r_" + r.name + "__u", def.name + "__r_" + r.name + "__u", none, none, {}])
+    let logTables = db =>
+      let out = [["mote_log_segments", "mote_log_segments", none, none, {}], ["mote_log_readers", "mote_log_readers", none, none, {}, {upsert: ["log", "name"]}]]
+      for row in db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+        let m = moveSegment.exec(row.name)
+        if m && logs.includes(m[1])
+          out.push([row.name, "mote_log_rows", none, none, {}, {fixed: {log: m[1]}}])
+      return out
+    return [
+      {name: "models", file: "app.sqlite", folder: modelFolder, tables: [...models, ["mote_files", "mote_files", "mote_rowid", "mote_rowid", {}]]}
+      {name: "records", file: "app.sqlite", folder: modelFolder, tables: [["mote_migrated", "mote_migrated", none, none, {}], ["mote_ran", "mote_ran", none, none, {}], ["mote_webhooks", "mote_webhooks", none, none, {}], ["mote_answered", "mote_answered", none, none, {}], ["mote_jobs", "mote_jobs", "seq", "seq", {user: "user_id"}]]}
+      {name: "accounts", file: "mote_auth.sqlite", folder: accountsFolder, tables: ["user", "session", "acting", "proven", "factor", "apikey", "tokenkey"].map(name => [name, "mote_" + name, none, none, {}])}
+      {name: "notify", file: "mote_notify.sqlite", folder: dataFolder, tables: [["inbox", "mote_inbox", none, "id", {}], ["device", "mote_device", "mote_rowid", "mote_rowid", {}]]}
+      ...(logs.length ? [{name: "log", file: "log.sqlite", folder: dataFolder, tables: logTables}] : [])
+      ...(facts.length ? [{name: "facts", file: "analytics.sqlite", folder: dataFolder, tables: factTables}] : [])
+    ]
+
+  // Whether the program's logs go to Postgres, and its facts: as part ST decides it (where the
+  // models are, unless MOTE_LOG_FILE keeps the log on a file of its own, or MOTE_ANALYTICS the
+  // facts in another store).
+  fn moveLogsMoved(streams) = typeof lpql != "undefined" && Object.values(streams ?? {}).some(def => !def.fact) && logPg()
+  fn moveFactsMoved(streams) = typeof stfmk != "undefined" && Object.values(streams ?? {}).some(def => def.fact) && !(process.env.MOTE_ANALYTICS ?? "").trim()
+
+  // A value as it is sent to a column of Postgres's `type`, as the engine there reads it back:
+  // whole numbers as int8 (past 2^53 too), a fraction kept in an integer column rounded, text
+  // with no U+0000 (kept as U+FFFF, as the engine keeps it), bytes as bytea.
+  fn moveValue(v, type, what)
+    if v == none
+      return none
+    let bad = () => Error(what + " holds " + (v instanceof Uint8Array ? "bytes" : typeof v == "string" ? "text (" + JSON.stringify(v.slice(0, 40)) + ")" : String(v)) + " where Postgres keeps " + type)
+    if type == "bigint"
+      if typeof v == "bigint"
+        return v
+      if typeof v == "number" && Number.isFinite(v)
+        return Number.isInteger(v) ? v : Math.round(v)
+      if typeof v == "string" && v.trim() != "" && Number.isFinite(Number(v))
+        return Number.isSafeInteger(Number(v)) ? Number(v) : BigInt(Math.round(Number(v)))
+      throw bad()
+    if type == "double precision"
+      if typeof v == "bigint" || typeof v == "number"
+        return Number(v)
+      if typeof v == "string" && v.trim() != "" && !Number.isNaN(Number(v))
+        return Number(v)
+      throw bad()
+    if type == "boolean"
+      if typeof v == "bigint" || typeof v == "number"
+        return Number(v) != 0
+      throw bad()
+    if type == "jsonb"
+      let parsed = none
+      try
+        parsed = typeof v == "string" ? JSON.parse(v) : v
+      catch
+        throw bad()
+      // (Postgres keeps no U+0000, in jsonb as in text: U+FFFF, as the engine sends facts.)
+      return JSON.stringify(parsed, (k, x) => typeof x == "string" && x.includes("\u0000") ? x.replaceAll("\u0000", "\uffff") : x)
+    if type == "bytea"
+      if v instanceof Uint8Array
+        return v
+      return new Uint8Array(Buffer.from(String(v), "utf8"))
+    if v instanceof Uint8Array
+      throw bad()
+    let text = String(v)
+    return text.includes("\u0000") ? text.replaceAll("\u0000", "￿") : text
+
+  // A value as the sums compare it: from either side, after `moveValue`.
+  fn moveSeen(v, type)
+    if v == none
+      return "\u0002"
+    if type == "bigint"
+      return "i" + BigInt(v).toString()
+    if type == "double precision"
+      return "n" + String(Number(v))
+    if type == "boolean"
+      return v ? "b1" : "b0"
+    if type == "bytea"
+      return "y" + Buffer.from(v).toString("hex")
+    if type == "jsonb"
+      // (jsonb keeps its own order of keys and spacing: compared as the values they are.)
+      let sorted = x => Array.isArray(x) ? x.map(sorted) : (x && typeof x == "object" ? Object.fromEntries(Object.keys(x).sort().map(k => [k, sorted(x[k])])) : x)
+      return "j" + JSON.stringify(sorted(JSON.parse(String(v))))
+    return "s" + v
+
+  // A sum of rows: four 32-bit lanes of each row's SHA-256, added up.
+  fn moveSum()
+    let cr = require("node:crypto")
+    let lanes = [0, 0, 0, 0]
+    return {
+      add: text =>
+        let h = cr.createHash("sha256").update(text).digest()
+        for i in 0..4
+          lanes[i] = (lanes[i] + h.readUInt32BE(i * 4)) >>> 0
+      hex: () => lanes.map(n => n.toString(16).padStart(8, "0")).join("")
+    }
+
+  // The SQLite files as they stand, once what their logs held is folded in: each one's size and
+  // when it was last written. (Not the log's: folding an empty one in writes it, and nothing else.)
+  fn moveMark(files)
+    let fs = require("node:fs")
+    let path = require("node:path")
+    return JSON.stringify(files.map(file =>
+      if !fs.existsSync(file)
+        return [path.resolve(file), 0, 0]
+      let st = fs.statSync(file)
+      return [path.resolve(file), st.size, Math.floor(st.mtimeMs)]
+    ))
+
+  fn movePad(text, n) = String(text).padEnd(n)
+
+  // What the object store (MOTE_FILES, part FILE's) keeps in its folder: each name's size.
+  fn moveListed()
+    let s = fileStore()
+    let out = new Map()
+    let token = ""
+    let prefix = s.folder ? s.folder + "/" : ""
+    let unxml = t => t.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", "\"").replaceAll("&apos;", "'").replaceAll("&amp;", "&")
+    while true
+      let query = [["list-type", "2"]]
+      if prefix
+        query.push(["prefix", prefix])
+      if token
+        query.push(["continuation-token", token])
+      let answer = wait storeAsk("GET", none, query, {}, none, false)
+      if !answer.ok
+        throw wait storeRefused("list the files", answer)
+      let text = wait answer.text()
+      for one in text.split("<Contents>").slice(1)
+        out.set(unxml(moveKey.exec(one)?.[1] ?? "").slice(prefix.length), Number(moveSize.exec(one)?.[1] ?? -1))
+      token = unxml(moveNext.exec(text)?.[1] ?? "")
+      if !text.includes("<IsTruncated>true</IsTruncated>") || !token
+        return out
+
+  fn moveMain(schema, plan, streams) as MOVE
+    let code = 1
+    try
+      code = wait moveRun(schema, plan, streams)
+    catch e
+      console.error("mote: " + (e?.message ?? e))
+    process.exit(code)
+
+  fn moveRun(schema, plan, streams)
+    let fs = require("node:fs")
+    let {Database} = require("bun:sqlite")
+    let argv = process.argv.slice(2)
+    let replace = argv.includes("--replace")
+    let dry = argv.includes("--dry-run")
+    fn refuse(why)
+      console.error("mote: " + why)
+      return 1
+    let set = pgSetting()
+    if !set
+      return refuse("MOTE_SQL names the database to move the data to: postgres://user:password@host:5432/database (and MOTE_SQL_DIRECT, behind a pooler)")
+    if schema == none
+      return refuse("this program keeps no models, so nothing of it is kept in Postgres")
+    // (As the back end would be refused as it starts there: said before anything is done.)
+    for key name in schema
+      if schema[name].fts
+        return refuse("`" + name + "` has a full-text index (`fulltext`), which a model kept in Postgres cannot have yet: the program cannot run there")
+    // (A file store wrongly said stops it here, as it would stop the back end.)
+    if typeof FLST != "undefined"
+      fileStore()
+    let data = dataFolder()
+    let cfg = set.cfg
+    let where = cfg.host + ":" + cfg.port + "/" + cfg.database
+    // (What part ST is told of the logs and facts as the back end starts: their tables are made by its code.)
+    if streams && typeof stdf != "undefined"
+      for key name in streams
+        streams[name].name = name
+      streamDefs = streams
+    let stores = moveStores(schema, streams)
+    let main = modelFolder() + "/app.sqlite"
+    if !fs.existsSync(main)
+      return refuse("there is no app.sqlite in " + data + ": is it the data folder (--data)?")
+    let files = [...new Set(stores.map(one => one.folder() + "/" + one.file))].filter(file => fs.existsSync(file))
+
+    // ---- The SQLite side. Each file is taken for this process alone (SQLite's exclusive lock,
+    // held until the move is over): one a back end has open cannot be, and a back end that starts
+    // meanwhile cannot open it. What a write-ahead log left holds is folded into the file first;
+    // then each is read in one transaction from here to the end, the data as it was at one moment.
+    let open = new Map()
+    fn closeAll()
+      for [file, db] in open
+        try
+          db.run("COMMIT")
+        catch
+          none
+        try
+          db.close()
+        catch
+          none
+      open.clear()
+    for file in files
+      let db = new Database(file, {readwrite: true, create: false, safeIntegers: true})
+      try
+        db.run("PRAGMA busy_timeout = 0")
+        db.run("PRAGMA locking_mode = EXCLUSIVE")
+        db.run("BEGIN EXCLUSIVE")
+        db.run("COMMIT")
+      catch e
+        db.close()
+        closeAll()
+        return refuse(file + " is open in another process (" + (e?.message ?? e) + "): stop the back end that keeps this data folder, then move it")
+      db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()
+      open.set(file, db)
+    let mark = moveMark(files)
+    for [file, db] in open
+      db.run("BEGIN")
+      db.query("SELECT count(*) AS n FROM sqlite_master").get()
+    fn source(file) = open.get(file) ?? none
+
+    let app = source(main)
+    let inApp = new Set(app.query("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name))
+    let version = none
+    if inApp.has("mote_apps")
+      let apps = app.query("SELECT app, version FROM mote_apps").all()
+      let others = apps.filter(row => row.app != plan.app).map(row => "`" + row.app + "`")
+      if others.length
+        closeAll()
+        return refuse("several apps keep their models in this folder (MOTE_SQL=file:): " + others.join(", ") + " besides `" + plan.app + "`. A Postgres database holds one program's models: move each app's own data folder")
+      version = apps.length ? apps[0].version : none
+    if version == none && inApp.has("mote_schema")
+      version = app.query("SELECT version FROM mote_schema").get()?.version ?? none
+    if version == none
+      closeAll()
+      return refuse(main + " has no schema written in it: has a back end of this program started on this folder?")
+    version = Number(version)
+    if version != plan.version
+      closeAll()
+      if version > plan.version
+        return refuse("the data is at schema " + version + ", newer than this build's (" + plan.version + "): move it with the source of the build that wrote it")
+      return refuse("the data is at schema " + version + ", and this build's is " + plan.version + ": start this build on the folder once (it brings the data to schema " + plan.version + "), stop it, and move it then; or move it with the source of the build that wrote it")
+
+    // What each copier finds: [store, spec, the file's database, rows] for each table there.
+    let found = []
+    let left = []
+    for store in stores
+      let file = store.folder() + "/" + store.file
+      let db = source(file)
+      if !db
+        continue
+      if store.name == "notify" && typeof ntmk == "undefined"
+        left.push(store.file + ": this program sends no notifications (`notify`), so it was left")
+        continue
+      let names = new Set(db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name))
+      for spec in (typeof store.tables == "function" ? store.tables(db) : store.tables)
+        if !names.has(spec[0])
+          continue
+        let sql = String(db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(spec[0])?.sql ?? "")
+        let rowid = !sql.toUpperCase().includes("WITHOUT ROWID")
+        let n = Number(db.query("SELECT count(*) AS n FROM " + moveName(spec[0])).get().n)
+        let more = spec[5] ?? {}
+        let fixed = more.fixed ?? {}
+        // (A segment's rows are a range of offsets of its log's, in Postgres.)
+        let where = Object.keys(fixed).map(k => moveName(k) + " = '" + String(fixed[k]).replaceAll("'", "''") + "'")
+        if fixed.log != none
+          let span = db.query("SELECT min(\"offset\") AS a, max(\"offset\") AS b FROM " + moveName(spec[0])).get()
+          where.push(span.a == none ? "false" : "\"offset\" BETWEEN " + String(span.a) + " AND " + String(span.b))
+        found.push({store: store.name, file, db, from: spec[0], to: spec[1], keep: rowid ? spec[2] : none, ident: spec[3], rename: spec[4], rowid, n, fixed, where: where.join(" AND "), upsert: more.upsert ?? none})
+    let taken = new Set(found.filter(one => one.file == main).map(one => one.from))
+    let known = new Set(["mote_lease", "mote_changes", "mote_schema", "mote_apps", "sqlite_sequence"])
+    for name in [...inApp].sort()
+      if !taken.has(name) && !known.has(name) && !name.startsWith("sqlite_")
+        left.push("app.sqlite: the table " + moveName(name) + " is not one of this program's models (a model since removed, or what `sql.run` made): left")
+
+    // ---- The Postgres side.
+    let c = wait pgwOpen(cfg, false)
+    fn q(sql, params) = pgwRun(c, cfg, sql, params ?? []).then(out => out.rows)
+    let there = new Set((wait q("SELECT table_name AS t FROM information_schema.tables WHERE table_schema = current_schema()")).map(row => row.t))
+    let held = none
+    if there.has("mote_schema")
+      held = (wait q("SELECT version, app FROM mote_schema"))[0] ?? none
+    let header = none
+    let progress = new Map()
+    if there.has("mote_move")
+      let rows = wait q("SELECT store, tbl, last, rows, done, note FROM mote_move")
+      for row in rows
+        if row.store == ""
+          header = JSON.parse(row.note ?? "{}")
+        else
+          progress.set(row.store + "." + row.tbl, row)
+    let marker = plan.app + moveWhile
+    let mine = !!held && held.app == plan.app
+    let moving = !!held && held.app == marker
+    if held && held.app && !mine && !moving
+      c.close()
+      closeAll()
+      return refuse("the database at " + where + " keeps the models of `" + held.app + "`, and this program is `" + plan.app + "`: give each program a database of its own")
+    let ours = [...Object.keys(schema).filter(name => !schema[name].local), ...moveOwn]
+    for store in stores.filter(one => one.name == "facts")
+      for spec in store.tables
+        ours.push(spec[1])
+    let holding = []
+    for name in ours
+      if there.has(name)
+        let n = Number((wait q("SELECT count(*) AS n FROM " + moveName(name)))[0].n)
+        if n > 0 && name != "mote_move"
+          holding.push(name + " " + n + (n == 1 ? " row" : " rows"))
+    // What is there, and what is done with it: begun, gone on with, or refused unless replaced.
+    let how = "begin"
+    let why = ""
+    if header && header.ended
+      why = "this data was moved into it already (" + new Date(header.ended).toISOString() + ")"
+    else if moving && header && header.from != mark
+      why = "a move into it was begun from SQLite files that have changed since (a back end wrote them meanwhile?)"
+    else if moving
+      how = "resume"
+    else if mine || holding.length
+      why = "it already holds this program's data" + (holding.length ? " (" + holding.join(", ") + ")" : "")
+    let dropping = ours.filter(name => there.has(name))
+    if why && !replace
+      c.close()
+      closeAll()
+      return refuse("the database at " + where + ": " + why + ". Nothing was written. `--replace` drops this program's tables there (" + dropping.join(", ") + ") and moves the data again")
+    if why
+      how = "replace"
+    if !dry && how != "resume"
+      let others = Number((wait q("SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1", [cfg.app]))[0].n)
+      if others > 0
+        c.close()
+        closeAll()
+        return refuse(others + " other connection(s) of a back end (application_name " + cfg.app + ") are at " + where + ": stop them before moving data into it")
+
+    // ---- What would be done: said, and nothing written.
+    let say = line => console.log(line)
+    let fileCount = fs.existsSync(data + "/files") ? fs.readdirSync(data + "/files").filter(name => !name.endsWith(".part")).length : 0
+    fn tail()
+      say("not copied, as a back end on Postgres does not need them:")
+      for [what, words] in moveDropped
+        say("  " + movePad(what, 28) + words)
+      let later = []
+      for [file, what, waits] in moveLater
+        if fs.existsSync(data + "/" + file) && !stores.some(one => one.file == file)
+          later.push("  " + movePad(file, 28) + what + ": not moved (" + waits + "); it stays in the data folder")
+      if fileCount && !(typeof FLST != "undefined" && fileStore())
+        later.push("  " + movePad("files/", 28) + fileCount + " stored file(s): not moved, as MOTE_FILES is not set (or the program keeps no `file` field): they stay in the data folder, which a back end on Postgres without MOTE_FILES still reads them from")
+      if fs.existsSync(data + "/vapid.json") && typeof pvkp == "undefined"
+        later.push("  " + movePad("vapid.json", 28) + "the key notifications were signed with: not moved, as this program sends none (`notify`)")
+      if later.length
+        say("not moved:")
+        for line in later
+          say(line)
+      let mine = new Set(["app.sqlite", "mote_auth.sqlite", "mote_notify.sqlite", "log.sqlite", "analytics.sqlite", "vapid.json", "files"])
+      let own = fs.readdirSync(data).filter(name => !mine.has(name) && !name.endsWith("-wal") && !name.endsWith("-shm") && !name.endsWith("-journal")).sort()
+      if own.length || left.length
+        say("left as they are:")
+        for name in own
+          say("  " + movePad(name, 28) + (name.endsWith(".sqlite") ? "a database of the program's own (`sql.open`), which stays SQLite" : "the program's own (`fs`), or a snapshot's folder: not a store of the back end's"))
+        for line in left
+          say("  " + line)
+    if dry
+      say("dry run: nothing is written")
+      say("from " + data + ": app.sqlite at schema " + version + " of `" + plan.app + "`" + (files.length > 1 ? ", with " + files.filter(file => file != main).map(file => file.split("/").pop()).join(", ") : ""))
+      if how == "resume"
+        say("to Postgres at " + where + ": a move begun there goes on from where it stopped")
+      else if how == "replace"
+        say("to Postgres at " + where + ": " + why + "; --replace drops " + dropping.join(", "))
+      else
+        say("to Postgres at " + where + ": " + (there.size ? "none of this program's data there" : "empty"))
+      if how != "resume"
+        say("the schema, made as the back end makes it as it starts (with the tables of its own): " + plan.create.length + " statement(s) of the models'")
+        for statement in plan.create
+          say("  " + PGQ(statement, []) + ";")
+      say("copied, " + moveBatch + " rows a transaction, each table counted and summed on both sides after:")
+      for one in found
+        let done = progress.get(one.store + "." + one.from)
+        let at = how == "resume" && done ? (done.done ? " (copied already)" : " (" + Number(done.rows) + " copied already)") : ""
+        say("  " + movePad(one.store, 10) + movePad(one.from == one.to ? one.to : one.from + " → " + one.to, 36) + one.n + (one.n == 1 ? " row" : " rows") + at)
+      if fs.existsSync(data + "/vapid.json") && typeof pvkp != "undefined"
+        say("then the key pushes are signed with: vapid.json, as the row of mote_vapid")
+      if fileCount && typeof FLST != "undefined" && fileStore()
+        say("then the stored files, after their rows: " + fileCount + " in files/, to s3://" + fileStore().bucket + (fileStore().folder ? "/" + fileStore().folder : "") + " (MOTE_FILES), each listed there after at its size")
+      tail()
+      c.close()
+      closeAll()
+      return 0
+
+    // ---- The schema, made by the back end's own code, under the name of a move not over.
+    if how == "replace"
+      say("--replace: dropping " + dropping.join(", ") + " at " + where)
+      wait pgwSimple(c, "BEGIN; SET LOCAL lock_timeout = 10000; SELECT pg_advisory_xact_lock(1836020837); " + dropping.map(name => "DROP TABLE IF EXISTS " + moveName(name)).join("; ") + "; COMMIT")
+      progress.clear()
+      header = none
+    if how != "resume"
+      say("moving `" + plan.app + "` from " + data + " to Postgres at " + where)
+    else
+      say("moving `" + plan.app + "` from " + data + " to Postgres at " + where + ": going on from where it stopped")
+    // (The files' sweep, which takes away what no row of mote_files knows, is not begun: the rows are not there yet.)
+    if typeof flsw != "undefined"
+      fileSwept = true
+    modelSchema(schema, {...plan, app: marker})
+    wait modelOpened()
+    if typeof ntmk != "undefined"
+      wait notifyMake()
+    // (The log's tables and its append, and the facts' tables, by part ST's own code.)
+    if stores.some(one => one.name == "log")
+      wait logPgReady()
+    if stores.some(one => one.name == "facts")
+      wait factOpen()
+    wait q("CREATE TABLE IF NOT EXISTS mote_move (store TEXT, tbl TEXT, last BIGINT, rows BIGINT, done BOOLEAN, note TEXT, PRIMARY KEY (store, tbl))")
+    if !header
+      header = {app: plan.app, from: mark, began: Date.now()}
+      wait q("INSERT INTO mote_move (store, tbl, note) VALUES ('', '', $1) ON CONFLICT (store, tbl) DO UPDATE SET note = excluded.note", [JSON.stringify(header)])
+    let types = new Map()
+    let columns = wait q("SELECT table_name AS t, column_name AS c, data_type AS d FROM information_schema.columns WHERE table_schema = current_schema()")
+    for row in columns
+      if !types.has(row.t)
+        types.set(row.t, new Map())
+      types.get(row.t).set(row.c, row.d)
+
+    // Each table's columns: [SQLite's, Postgres's, its type there], and what has none there.
+    for one in found
+      let target = types.get(one.to)
+      if !target
+        throw Error(one.to + " was not made in Postgres")
+      one.cols = []
+      for row in one.db.query("SELECT name FROM pragma_table_info(?)").all(one.from)
+        let to = one.rename[row.name] ?? row.name
+        if to == one.keep
+          continue
+        if target.has(to)
+          one.cols.push([row.name, to, target.get(to)])
+        else
+          left.push(one.from + "." + row.name + ": Postgres's " + one.to + " has no such column, so it was left")
+      if one.keep && !target.has(one.keep)
+        one.keep = none
+
+    // ---- Each table, a batch a transaction.
+    let began = Date.now()
+    let made = new Map()
+    fn insertSql(one, n)
+      let key = one.from + "\u0001" + n
+      if made.has(key)
+        return made.get(key)
+      let names = one.cols.map(col => moveName(col[1]))
+      let casts = one.cols.map(col => col[2] == "jsonb" ? "::jsonb" : "")
+      if one.keep
+        names.push(moveName(one.keep))
+        casts.push("")
+      for key k in one.fixed
+        names.push(moveName(k))
+        casts.push("")
+      let rows = []
+      let k = 0
+      for i in 0..n
+        let marks = []
+        for j in 0..names.length
+          k += 1
+          marks.push("$" + k + casts[j])
+        rows.push("(" + marks.join(", ") + ")")
+      let sql = "INSERT INTO " + moveName(one.to) + " (" + names.join(", ") + ") VALUES " + rows.join(", ")
+      if one.upsert
+        let rest = one.cols.map(col => col[1]).filter(name => !one.upsert.includes(name))
+        sql += " ON CONFLICT (" + one.upsert.map(moveName).join(", ") + ") DO " + (rest.length ? "UPDATE SET " + rest.map(name => moveName(name) + " = excluded." + moveName(name)).join(", ") : "NOTHING")
+      made.set(key, sql)
+      return sql
+    fn values(one, row)
+      let out = one.cols.map(col => moveValue(row[col[0]], col[2], one.from + "." + col[0] + " (row " + String(row.mote_r ?? "") + ")"))
+      if one.keep
+        out.push(row.mote_r)
+      for key k in one.fixed
+        out.push(one.fixed[k])
+      return out
+    // (Rows by the statement: as many as stay under Postgres's 65535 values a statement.)
+    fn insertAll(one, rows)
+      let per = Math.max(1, Math.floor(30000 / (one.cols.length + 1)))
+      for at in 0..rows.length by per
+        let some = rows.slice(at, at + per)
+        wait pgwRun(c, cfg, insertSql(one, some.length), some.flatMap(row => values(one, row)))
+    fn note(one, last, rows, done) = pgwRun(c, cfg, "INSERT INTO mote_move (store, tbl, last, rows, done) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (store, tbl) DO UPDATE SET last = excluded.last, rows = excluded.rows, done = excluded.done", [one.store, one.from, last, rows, done])
+    fn inTx(run)
+      wait pgwSimple(c, "BEGIN")
+      try
+        wait run()
+        let end = wait pgwSimple(c, "COMMIT")
+        if end.command == "ROLLBACK"
+          throw Error("Postgres did not keep the batch")
+      catch e
+        try
+          wait pgwSimple(c, "ROLLBACK")
+        catch
+          none
+        throw e
+    let lastSaid = Date.now()
+    for one in found
+      let had = progress.get(one.store + "." + one.from)
+      if had && had.done
+        continue
+      if had && Number(had.rows)
+        say("  " + one.to + ": " + Number(had.rows) + " rows were copied before it stopped; going on from there")
+      let names = one.cols.map(col => moveName(col[0])).join(", ")
+      try
+        if !one.rowid
+          // (A table SQLite keeps with no rowid: copied whole, in one transaction.)
+          wait inTx(async () =>
+            wait pgwRun(c, cfg, "DELETE FROM " + moveName(one.to) + (one.where ? " WHERE " + one.where : ""), [])
+            let batch = []
+            let n = 0
+            for row in one.db.query("SELECT " + names + " FROM " + moveName(one.from)).iterate()
+              batch.push(row)
+              if batch.length >= moveBatch
+                wait insertAll(one, batch)
+                n += batch.length
+                batch = []
+            wait insertAll(one, batch)
+            n += batch.length
+            wait note(one, 0, n, true)
+          )
+        else
+          // (From below the least rowid there is: a log's segment begins at offset 0.)
+          let last = had ? BigInt(had.last) : -9223372036854775808n
+          let count = Number(had?.rows ?? 0)
+          let read = one.db.query("SELECT rowid AS mote_r" + (names ? ", " + names : "") + " FROM " + moveName(one.from) + " WHERE rowid > ? ORDER BY rowid LIMIT ?")
+          while true
+            let rows = read.all(last, moveBatch)
+            let done = rows.length < moveBatch
+            if rows.length
+              last = rows[rows.length - 1].mote_r
+              count += rows.length
+            wait inTx(async () =>
+              wait insertAll(one, rows)
+              wait note(one, last, count, done)
+            )
+            if Date.now() - lastSaid > 5000
+              lastSaid = Date.now()
+              console.error("  " + one.to + ": " + count + " of " + one.n + " rows")
+            if done
+              break
+        if one.ident
+          let top = (wait q("SELECT max(" + moveName(one.ident) + ") AS m FROM " + moveName(one.to)))[0].m
+          if top != none
+            wait q("SELECT setval(pg_get_serial_sequence($1, $2), $3)", [moveName(one.to), one.ident, top])
+      catch e
+        throw Error("copying " + one.from + " to Postgres's " + one.to + ": " + (e?.message ?? e) + ". What was copied before is kept: run the same command again to go on")
+
+    // ---- Counted and summed, on both sides.
+    let rowsMoved = 0
+    let wrong = 0
+    let report = []
+    for one in found
+      let pick = [...(one.keep ? [["mote_r", one.keep, "bigint"]] : []), ...one.cols]
+      let near = moveSum()
+      let n = 0
+      let names = one.cols.map(col => moveName(col[0])).join(", ")
+      let pickFrom = (one.keep ? "rowid AS mote_r" + (names ? ", " : "") : "") + names
+      for row in one.db.query("SELECT " + pickFrom + " FROM " + moveName(one.from)).iterate()
+        n += 1
+        near.add(pick.map(col => moveSeen(col[0] == "mote_r" ? row.mote_r : moveValue(row[col[0]], col[2], one.from + "." + col[0]), col[2])).join("\u0001"))
+      let far = moveSum()
+      let m = 0
+      wait pgwSimple(c, "BEGIN READ ONLY; DECLARE mote_move_c NO SCROLL CURSOR FOR SELECT " + pick.map(col => moveName(col[1]) + " AS " + moveName(col[0])).join(", ") + " FROM " + moveName(one.to) + (one.where ? " WHERE " + one.where : ""))
+      try
+        while true
+          let rows = (wait pgwSimple(c, "FETCH 5000 FROM mote_move_c")).rows
+          if !rows.length
+            break
+          for row in rows
+            m += 1
+            far.add(pick.map(col => moveSeen(row[col[0]], col[2])).join("\u0001"))
+      finally
+        wait pgwSimple(c, "COMMIT")
+      let same = n == m && near.hex() == far.hex()
+      if !same
+        wrong += 1
+      rowsMoved += m
+      report.push([one.store, one.from == one.to ? one.to : one.from + " → " + one.to, n, m, same ? "same (" + near.hex().slice(0, 12) + ")" : "DIFFERENT (" + near.hex().slice(0, 12) + " in SQLite, " + far.hex().slice(0, 12) + " in Postgres)"])
+    // (The stored files' rows, as SQLite has them: which files are a row's, and each one's type.)
+    let store = typeof FLST != "undefined" ? fileStore() : none
+    let fileRows = new Map()
+    let fileTable = found.find(one => one.to == "mote_files")
+    if store && fileTable
+      for row in fileTable.db.query("SELECT id, type FROM mote_files").iterate()
+        fileRows.set(String(row.id), String(row.type ?? ""))
+    let after = moveMark(files)
+    closeAll()
+    say(movePad("store", 10) + movePad("table", 36) + movePad("SQLite", 10) + movePad("Postgres", 10) + "sum of the rows")
+    for row in report
+      say(movePad(row[0], 10) + movePad(row[1], 36) + movePad(row[2], 10) + movePad(row[3], 10) + row[4])
+    let migrated = found.find(one => one.to == "mote_migrated")?.n ?? 0
+    say("schema " + version + " made as the back end makes it" + (migrated ? ", and the " + migrated + " `migrate` block(s) the data had run written as run" : "") + ": a back end of this build starts on it as it is")
+    // ---- The stored files' bytes, into the object store MOTE_FILES names: after their rows, which
+    // are in Postgres by now (a back end with the store takes away, an hour on, what no row knows).
+    // Each under the key the back end keeps it at, as it is; one the store has already, of the
+    // same size, is not sent again (a move that goes on); then the folder is listed, and every
+    // file must be there at its size.
+    let filesWrong = 0
+    if store && fs.existsSync(modelFolder() + "/files")
+      let dir = modelFolder() + "/files"
+      let want = []
+      let nobody = 0
+      let other = 0
+      for name in fs.readdirSync(dir).sort()
+        let bits = name.split(".")
+        if bits.length > 2 || !fileId.test(bits[0]) || (bits.length == 2 && !fileKinds.includes(bits[1]))
+          other += 1
+        else if !fileRows.has(bits[0])
+          nobody += 1
+        else
+          want.push(name)
+      let had = wait moveListed()
+      let sent = 0
+      let bytes = 0
+      let saidAt = Date.now()
+      for name in want
+        let path = dir + "/" + name
+        let size = fs.statSync(path).size
+        if had.get(name) == size
+          continue
+        let type = fileRows.get(name) ?? ""
+        if name.includes(".")
+          let head = new Uint8Array(16)
+          let fd = fs.openSync(path, "r")
+          fs.readSync(fd, head, 0, 16, 0)
+          fs.closeSync(fd)
+          type = fileSniff(head)?.[0] ?? ""
+        try
+          wait storeStream(storeKey(name), type, Bun.file(path).stream(), n => none)
+        catch e
+          c.close()
+          return refuse("sending files/" + name + " to the file store: " + (e?.message ?? e) + ". The rows and the files sent before are kept: run the same command again to go on")
+        sent += 1
+        bytes += size
+        if Date.now() - saidAt > 5000
+          saidAt = Date.now()
+          console.error("  files/: " + sent + " sent")
+      let now = wait moveListed()
+      let missing = want.filter(name => now.get(name) != fs.statSync(dir + "/" + name).size)
+      filesWrong = missing.length
+      let where2 = "s3://" + store.bucket + (store.folder ? "/" + store.folder : "")
+      say(movePad("files", 10) + movePad("files/ → MOTE_FILES", 36) + movePad(want.length, 10) + movePad(want.length - missing.length, 10) + (missing.length ? "MISSING or of another size: " + missing.slice(0, 5).join(", ") : "each there, at its size"))
+      if nobody || other
+        say("  files/: " + (nobody ? nobody + " file(s) no row of mote_files names, not sent" : "") + (nobody && other ? "; " : "") + (other ? other + " that are not a stored file's (a `.part` of an upload never finished, or another name), not sent" : ""))
+      say("  files/: " + sent + " sent to " + where2 + " (" + bytes + " bytes), " + (want.length - sent) + " there already")
+    // ---- The key pushes are signed with (part NOTE's): vapid.json, as the one row of `mote_vapid`,
+    // by NOTE's own code (which keeps the data folder's file where there is no row yet), then read
+    // back: the devices signed up with it are reached from Postgres's back ends.
+    let vapidWrong = 0
+    if fs.existsSync(data + "/vapid.json") && typeof pvkp != "undefined"
+      let want = JSON.parse(fs.readFileSync(data + "/vapid.json", "utf8"))
+      let got = wait vapidKept(Bun.file(data + "/vapid.json"))
+      let same = got.d == want.d && got.x == want.x && got.y == want.y
+      vapidWrong = same ? 0 : 1
+      say(movePad("notify", 10) + movePad("vapid.json → mote_vapid", 36) + movePad(1, 10) + movePad(1, 10) + (same ? "the same key" : "ANOTHER key is there") + ((process.env.MOTE_VAPID ?? "").trim() ? " (MOTE_VAPID is set: a back end signs with that one)" : ""))
+    tail()
+    console.error("mote: " + rowsMoved + " rows in " + ((Date.now() - began) / 1000).toFixed(1) + " s")
+    if after != mark
+      c.close()
+      return refuse("the SQLite files changed while they were moved (a back end wrote them): the move is no good. Stop it, and run the command again with --replace")
+    if vapidWrong
+      c.close()
+      return refuse("mote_vapid holds another key than vapid.json: the devices signed up with the file would not be reached. Run the command again with --replace")
+    if filesWrong
+      c.close()
+      return refuse(filesWrong + " stored file(s) are not in the file store at their size: the database is left under the name of a move not over. Run the command again: what is there is not sent twice")
+    if wrong
+      c.close()
+      return refuse(wrong + " table(s) are not the same in Postgres: the database is left under the name of a move not over, and no back end starts on it. Run the command again with --replace")
+    wait q("UPDATE mote_schema SET app = $1", [plan.app])
+    header.ended = Date.now()
+    wait q("UPDATE mote_move SET note = $1 WHERE store = '' AND tbl = ''", [JSON.stringify(header)])
+    c.close()
+    say("moved: start the same build with MOTE_SQL set as it is here")
+    return 0

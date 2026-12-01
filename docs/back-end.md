@@ -238,7 +238,9 @@ MOTE_BACKUP="backups?every=1h&keep=30" bun dist/server/main.js
   was being written meanwhile. It is made by a process of its own, so the
   calls being answered do not wait for it.
 - **The stored files are in it too** (`files/`: what a model's `file`
-  field and `files.keep` keep), and `vapid.json`, the key devices signed up
+  field and `files.keep` keep; not with [`MOTE_FILES`](#stored-files-in-an-object-store),
+  where they are in the store, and the store's own versions or copies
+  keep them), and `vapid.json`, the key devices signed up
   for notifications with. The files are gathered before the databases are
   copied and again after, so every file a row of the snapshot names is in
   it. A file the snapshot before has, at the same size and time, is shared
@@ -280,7 +282,8 @@ to the database that was there). By hand it is the same two steps: copy the
 `.sqlite` files in, delete those two files for each. It puts back each
 stored file of the snapshot's `files/` that the data folder lacks (one
 there now that the snapshot does not have is named by no row once the
-databases are back, and the back end's sweep takes it away an hour on),
+databases are back: the back end keeps it, and counts it in its log, as
+[below](#files-no-row-knows)),
 and `vapid.json`. Where accounts are in another folder (`MOTE_ACCOUNTS`),
 copy `mote_auth.sqlite` there; where the models are (`MOTE_SQL`'s
 folder), `app.sqlite` and `files/`. Then start
@@ -898,7 +901,7 @@ for o in orders key=o.id
 | | With `MOTE_SQL=file:<folder>` |
 |---|---|
 | The models' database (`app.sqlite`, which is also `sql.open("app")`) | **shared**: in the folder |
-| Stored files (a model's `file` fields) | **shared**: `files/` in the folder, so either app serves a row's file, under that row's `read` rule, and the bytes go when either removes the row |
+| Stored files (a model's `file` fields) | **shared**: `files/` in the folder (or the store [`MOTE_FILES`](#stored-files-in-an-object-store) names, given to each app), so either app serves a row's file, under that row's `read` rule, and the bytes go when either removes the row |
 | Accounts and sessions | **shared**: `mote_auth.sqlite` in the folder, unless `MOTE_ACCOUNTS` names another. A row's `= me` must be the same person in every app that reads it, so apps that share rows share [sign-in](#accounts-several-apps-share) |
 | A database the program opens by name (`sql.open("shop")`) | each app's own, in its `MOTE_DATA` |
 | The inbox and devices (`notify`), `vapid.json` | each app's own: a device signs up with one app's page |
@@ -1164,13 +1167,21 @@ others. Unset, or `file:`, nothing here applies.
 | What one back end tells the others (the rows a turn changed, `changed`, `emit`) | `mote_changes`, a minute at a time |
 | Accounts and sessions: passwords' hashes, second factors' marks, acting as someone, API keys, the keys tokens are signed with | `mote_user`, `mote_session`, `mote_acting`, `mote_factor`, `mote_proven`, `mote_apikey`, `mote_tokenkey`, in place of `mote_auth.sqlite` |
 | The counts of [`limit`](#limits) and of sign-in tries (`auth.limit`, `MOTE_AUTH_LIMIT`) | `mote_limits`: counted once for every back end ([below](#accounts-and-limits-in-postgres)) |
-| The inbox and devices of [`notify`](#notifications) | `mote_inbox`, `mote_device`, in place of `mote_notify.sqlite` ([below](#notifications-and-calls-in-postgres)) |
+| The inbox and devices of [`notify`](#notifications), and the key pushes are signed with | `mote_inbox`, `mote_device`, in place of `mote_notify.sqlite` ([below](#notifications-and-calls-in-postgres)); `mote_vapid`, in place of `vapid.json` ([the key](#the-key-pushes-are-signed-with)) |
 | Who is in which [call](calls.md), and the notes between back ends that set the calls up | `mote_rtc_member`, `mote_rtc_proc`, `mote_rtc_note` ([calls across back ends](calls.md#more-than-one-process)) |
+| Every [`log`](analytics.md#log): its rows, segments, consumers' places and leases | `mote_log_rows`, `mote_log_segments`, `mote_log_readers`, `mote_log_head`, in place of `log.sqlite`, unless `MOTE_LOG_FILE` names a file ([the log in Postgres](analytics.md#in-postgres)) |
+| Every [`fact`](analytics.md#fact), its aliases and rollups | a table each (`"Event"`, `"Event__alias"`, `"Event__r_daily"` …), in place of `analytics.sqlite`, unless `MOTE_ANALYTICS` names another store ([facts in Postgres](analytics.md#postgres-where-the-models-are)) |
 
-**Not in Postgres yet**: stored files (a model's `file` fields: `files/`
-in the data folder). A program with accounts, notifications or calls and
-no models keeps them as it always did (`mote_auth.sqlite`,
-`mote_notify.sqlite`, the back end's memory), whatever `MOTE_SQL` says.
+**Stored files** (a model's `file` fields) have their records in
+Postgres (`mote_files`) and their bytes in `files/` of the data folder,
+or, with [`MOTE_FILES`](#stored-files-in-an-object-store), in an object
+store every back end reaches. A program with
+accounts, notifications, calls, logs or facts and no models keeps them as
+it always did (`mote_auth.sqlite`, `mote_notify.sqlite`, `log.sqlite`,
+`analytics.sqlite`, the back end's memory), whatever `MOTE_SQL` says: give
+it a model to move them. An app that has kept its data in SQLite is moved
+with `mote migrate --to postgres`
+([below](#moving-an-app-from-sqlite-to-postgres)).
 
 ### Settings
 
@@ -1289,6 +1300,8 @@ looks for work every second, waits for it without a line of its own.
   `notified` event reaches the person's open pages on every back end, as
   every `emitTo` does ([what another back end
   wrote](#what-another-back-end-wrote)).
+- **The key pushes are signed with is one for every back end**: the row
+  of `mote_vapid` ([below](#the-key-pushes-are-signed-with)).
 - **A call's members may be on different back ends**: who is in which
   room is in the database, and what their pages say to each other goes
   from back end to back end over `LISTEN`/`NOTIFY` ([calls across back
@@ -1317,6 +1330,9 @@ LISTENs on `MOTE_SQL_DIRECT`. `poll=0` (LISTEN alone) with a pooler and no
   U+FFFF.
 - **An `int` field given a fraction** keeps it rounded (`BIGINT`), where
   SQLite would have kept the fraction.
+- **A whole number past 2^53** (an `int` or `time` of 9007199254740992 or
+  more) is kept exactly, and read back as its text (`"9007199254740992"`),
+  where SQLite gives the nearest number.
 - **Each statement is a round trip**: a turn that writes a thousand rows
   makes some thousands of them, and holds the lock for that long. Rows by
   the thousand are `addAll`'s, in a `job fn` or a `migrate` block.
@@ -1337,15 +1353,362 @@ known on the other two, and `auth.signOutAll` on one ending it on all; a
 back end's and is told the data is busy; a LISTEN connection cut by the
 server; the server restarted under them; then every statement the back end told it is behind a pooler sent,
 read from the server's log: none kept by name, no LISTEN, no `SET`, no
-lock of the session, no temporary table) and `real_pg_suite` (thirteen entries of
-the suite that keep models, run again in Postgres and held against what
+lock of the session, no temporary table) and `real_pg_suite` (sixteen entries of
+the suite that keep models, `real_e2d_analytics`'s log, store and panel among them, run again in Postgres and held against what
 they print with SQLite: all print the same but for the line where
-`sql.run` writes the models' table, which in Postgres it does not reach). **Not tried against a hosted Postgres or a real
+`sql.run` writes the models' table, which in Postgres it does not reach)
+and `real_pg_log` (the log and facts: three back ends appending to one log
+at once while another reads it, and the same questions asked of SQLite and
+of Postgres; [analytics.md](analytics.md#in-postgres)). **Not tried against a hosted Postgres or a real
 pooler** (PlanetScale, Supabase, Neon, PgBouncer). To try one: start two
 back ends of a program at it with `MOTE_SQL` the pooled address and
 `MOTE_SQL_DIRECT` the direct one, then a third with only the pooled one,
 and run `tests/pg_models.real.mjs`'s steps against them (ports 8106, 8107,
 8108).
+
+### Moving an app from SQLite to Postgres
+
+An app that has run on the SQLite files of its data folder is moved to
+Postgres by its own source, with the back end stopped:
+
+```sh
+MOTE_SQL='postgres://app:…@db.example.com:5432/shop?sslmode=verify-full' \
+  mote migrate app.mote --to postgres --data /srv/shop/data --dry-run   # what it would do
+MOTE_SQL='postgres://app:…@db.example.com:5432/shop?sslmode=verify-full' \
+  mote migrate app.mote --to postgres --data /srv/shop/data
+```
+
+`mote migrate --to postgres` builds the program as a mover (its models,
+`schema.lock`, and the runtime of its models' stores, with part `MOVE` in
+place of the server: `runtime/server/move.mote`; none of the program's own
+code, and none of its settings or secrets is asked for) and Bun runs it, with the data folder
+(`--data`, else `MOTE_DATA`, else `data`) and `MOTE_SQL` as they are set
+(`MOTE_SQL_DIRECT` and `MOTE_SQL_CA` too; accounts are read from
+`MOTE_ACCOUNTS` when it names their folder: in Postgres they are the
+database's, so accounts several apps shared are copied whole into each
+app's database that is moved). Then the same build is started
+with `MOTE_SQL` set as it was, on any data folder.
+
+1. **The target's schema is made by the back end's own code**: the same
+   statements, the same lock, the same tables of the back end's own, as a
+   back end of this build makes them as it starts. `migrate` blocks are not
+   run: the ones the data had run are copied as run.
+2. **Each store is copied by its copier**, a table at a time, 5000 rows a
+   transaction (`MOTE_MOVE_BATCH`), read from SQLite a batch at a time by
+   rowid: no table is ever held whole. Each batch writes down how far it
+   went (`mote_move`, in the same transaction), so **a move that was stopped**
+   (killed, the line to the database cut) **goes on from the last batch
+   kept** when the same command is run again.
+3. **Every table is counted and summed on both sides**: a SHA-256 of each
+   row as Postgres reads it back, added up, so that the order rows come in
+   does not count. Then the report:
+
+```text
+moving `Shop` from /srv/shop/data to Postgres at db.example.com:5432/shop
+store     table                         SQLite    Postgres  sum of the rows
+models    Order                         1204311   1204311   same (79feb8729416)
+records   mote_jobs                     3         3         same (63aaff13634e)
+accounts  user → mote_user              5120      5120      same (b1144e431859)
+…
+schema 4 made as the back end makes it, and the 2 `migrate` block(s) the data had run written as run: a back end of this build starts on it as it is
+not copied, as a back end on Postgres does not need them:
+  mote_lease                  the leases of `server every … once` and `lock(name)`: taken again by whichever back end asks first
+…
+moved: start the same build with MOTE_SQL set as it is here
+```
+
+| Store | From | To |
+|---|---|---|
+| models | every `model`'s table in `app.sqlite`, and `mote_files` | the same names. Each value as the engine in Postgres reads it back: `int`, `time` and `bool` as `BIGINT` (a whole number past 2^53 too, exactly; the engine in Postgres gives one back as its text, [below](#not-as-in-sqlite)), `number` as `DOUBLE PRECISION`, text and JSON as text (U+0000 as U+FFFF), `bytes` as `BYTEA`, none as NULL. SQLite's rowid is carried as `mote_rowid`, so rows come in the same order and an id that is a rowid stays; the identity is set past the largest |
+| records | `mote_migrated`, `mote_ran`, `mote_webhooks`, `mote_answered`, `mote_jobs` | the same: `migrate` blocks run, `server at` moments run, `webhook.once` ids, calls answered once, and the jobs as they stand (a waiting one keeps when it is due and how often it was tried; one that was running is taken again once its time is out, as after a crash) |
+| accounts | `mote_auth.sqlite`: `user`, `session`, `acting`, `proven`, `factor`, `apikey`, `tokenkey` | `mote_user`, `mote_session`, …: password hashes, second factors' marks, API keys and the keys tokens are signed with, as they are. Who was signed in stays signed in; a token made before is good after |
+| notify | `mote_notify.sqlite`: `inbox`, `device` | `mote_inbox`, `mote_device` |
+| not copied | `mote_lease`, `mote_changes`, `mote_schema`, `mote_apps` | leases are taken again by whoever asks first; the records between back ends are read within a minute or never; the schema is made again at the same version. `limit` counts, sign-in tries and call rooms are in the back end's memory with SQLite: none is on disk, and they start full |
+| stored files | `files/`: each `<id>`, `<id>.thumb`, `<id>.preview`, `<id>.poster` that a row of `mote_files` names, when `MOTE_FILES` is set ([an object store](#stored-files-in-an-object-store)) | the store, under the key the back end keeps it at (`<folder>/<name>`), the bytes as they are, with the row's type (a picture's, as it is sniffed); one over 8 MB in parts of 8 MB, as the back end sends one. Sent **after the rows**, which are in Postgres by then (a back end with the store takes away, an hour on, what no row knows). One the store has already at its size is not sent again, so a run that goes on sends only the rest; then the folder is listed, and each must be there at its size, or the move is not over. A file no row names, and anything else in `files/` (a `.part`), is not sent: the report counts them. Without `MOTE_FILES` they stay in `files/`, which a back end on Postgres without the setting still reads |
+| log | `log.sqlite`: each `log`'s segment tables (`"Events__s000001"`: `offset`, `at`, `row`), `mote_log_segments`, `mote_log_readers` | `mote_log_rows` (`log` the log's name, the offsets as they are, `row` the JSON text as SQLite keeps it), `mote_log_segments` and `mote_log_readers` row for row (a reader already there is replaced). The tables and the append (`mote_log_append`) are made by the back end's own code; `mote_log_head` is left without rows, and the first append makes its row from the segments, so it goes on from the last offset ([analytics.md](analytics.md#in-postgres)). Each segment is counted and summed against its range of offsets. Not moved where `MOTE_LOG_FILE` keeps the log in a file of its own |
+| facts | `analytics.sqlite`: each `fact`'s table, `"F__alias"`, each rollup's `"F__r_name"` and `"F__r_name__u"` | the same tables, made by the back end's own code ([analytics.md](analytics.md#postgres-where-the-models-are)), the same columns: a yes-or-no as `BOOLEAN`, `props` and json as `JSONB` (U+0000 as U+FFFF), the rollups' keys as they are. Not moved where `MOTE_ANALYTICS` names another store |
+| push key | `vapid.json`, the key devices signed up for notifications with | the one row of `mote_vapid`, written by notify's own code ([the key](#the-key-pushes-are-signed-with)) before the move is marked finished, then read back: it must be the file's key, or the move is not over. So every device signed up on SQLite is still reached from Postgres, with no file on the new back end's disk. (`MOTE_VAPID`, where it is set, is still the key a back end signs with.) Not moved for a program that sends no notifications |
+| left as it is | a database of the program's own (`sql.open`), the program's own files | they stay in the data folder. (The mail queue's messages are stored files, moved with the rest; rows an earlier build of the mail extension queued are carried as the new build first starts on the folder, which it must have done before a move: the move asks for the data at the build's schema) |
+
+**What it refuses**, having written nothing:
+
+- **A data folder a back end has open**: each SQLite file is taken with
+  SQLite's exclusive lock for the whole move, which a file another process
+  has open cannot be given ("… is open in another process: stop the back
+  end that keeps this data folder"). A back end started on the folder while
+  the move runs cannot open it.
+- **Data at another schema than the build's**: a folder written by an older
+  build is brought to this one by starting this build on it once; one
+  written by a newer build is moved with that build's source. A
+  `schema.lock` behind the source is refused too.
+- **A target that holds this program's data already**: its rows (a back end
+  started on it, a move that finished: "this data was moved into it
+  already"), or a move begun from SQLite files that have changed since.
+  `--replace` says which tables it drops, drops them (this program's models'
+  and the back end's own, in one transaction) and moves the data again.
+- **A program Postgres cannot keep yet**: one with a full-text index
+  (`index … fulltext`), as its back end would be refused there.
+- **A database of another program's** (its `app` name is kept with the
+  schema), even with `--replace`. And a target that other back ends are
+  connected to (by their `application_name`), but for a dry run or a move
+  that goes on.
+
+**While a move is not over** the schema is kept under a name that is not
+the program's: a back end started on the database is refused as it starts
+("this database keeps the models of `Shop (being moved from SQLite: …)`"),
+and the name is the program's only once every table is the same on both
+sides. A table that is not stops there: the report says which, and
+`--replace` moves it again.
+
+**`--dry-run`** (or `--plan`) prints the schema's statements as Postgres
+would run them, each table with its rows, what is not copied and why, and
+whether the target is empty, holds data, or has a move to go on with; it
+writes nothing.
+
+Measured on this machine (PostgreSQL 17 and Bun 1.4.5 on the same Mac): a
+model of 3 000 000 rows (550 MB of SQLite), copied and summed on both sides
+in 57 s, the mover's memory at 300 MB, as it was for 300 000 rows (250 MB).
+`tests/all.sh real_pg_move` checks it against a Postgres 17 of its own: a
+program run on SQLite and given rows of every kind, accounts with
+passwords, a second factor, an API key and a token, jobs waiting (one
+tried twice), a `migrate` block run, a webhook's id, notify's inbox and
+devices, two stored files (one of 9 MB) and a picture kept beside one; the move refused while the back end runs, at another program's
+database, with no `MOTE_SQL`; a dry run; the move, the files into a stand-in object store
+(`tests/svc_standin.mjs`, asking what R2 asks of parts) and one no row
+names left; the same build started on Postgres with `MOTE_FILES` and an
+empty data folder, answering every call as before
+(the rows value by value, the old sessions and passwords, the second
+factor still asked for, the key and the token, devices, inbox, jobs, the
+files and the picture read from the store, the push key the same), its
+page drawing the same list, a job queued on SQLite run there; a second
+move refused, `--replace`; then 200 000 rows more, a move killed part
+way, a back end refused on the half-moved database, and the move run again
+going on from where it stopped, the identity past the last row; then
+`tests/pg_log` on SQLite (a log in 14 segments of two logs, a consumer
+that has read it all, facts with rollups, an alias, a text with U+0000),
+moved, and on Postgres answering 16 of 16 questions as on SQLite, its next
+append taking the offset after the last, and no `log.sqlite` or
+`analytics.sqlite` made in its folder. By hand,
+not in the suite: `examples/playground` (schema 9) run on SQLite, moved,
+started on Postgres, and signed in to with the password given on SQLite.
+
+## Stored files in an object store
+
+Give `MOTE_FILES` a bucket of an S3-compatible store (Cloudflare R2, AWS
+S3, Backblaze B2, MinIO, …) and the bytes of a model's `file` fields are
+kept there, not in `files/` of the data folder. Nothing in the program
+changes, and nothing of a file is on the back end's disk: it is sent to
+the store as it arrives and to the browser as the store sends it.
+
+```sh
+MOTE_FILES='s3://shop-files/app?endpoint=https://<account>.r2.cloudflarestorage.com' \
+MOTE_FILES_KEY_ID=… MOTE_FILES_SECRET=… bun dist/server/main.js
+```
+
+| | |
+|---|---|
+| `s3://<bucket>/<folder>` | The bucket, and the folder in it the files are kept under (none: its top). Several programs can share a bucket, each with a folder of its own. |
+| `endpoint` | The store's address: `https://<account>.r2.cloudflarestorage.com` for R2. Unsaid: AWS's, `https://s3.<region>.amazonaws.com`. |
+| `region` | What requests are signed for: `auto` unsaid with an `endpoint` (what R2 takes), else `AWS_REGION`, else `us-east-1`. |
+| `style` | `path` (`https://endpoint/bucket/key`) or `virtual` (`https://bucket.endpoint/key`): path unsaid with an `endpoint`, virtual at AWS. |
+| `MOTE_FILES_KEY_ID`, `MOTE_FILES_SECRET` | The store's key: for R2, an API token's "Access Key ID" and "Secret Access Key", allowed to read and write objects in that bucket. Unset, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. The secret is a [secret](#secrets): no line of the log holds it. |
+
+Anything else, a key not set, or an address that is not one stops the
+back end as it starts, with why. Unset, the files are in `files/` as they
+always were. `mote test` keeps them on disk whatever it says.
+
+- **Each file is the object `<folder>/<id>`**, its id the 32 letters of
+  its value's `id`; a picture kept beside it
+  ([`files.derive`](models.md#a-picture-kept-beside-a-file)) is
+  `<folder>/<id>.thumb` (`.preview`, `.poster`). The object's
+  `Content-Type` is the file's type. What a file is called, whose it is
+  and its size are its row of `mote_files`, in the models' database (in
+  Postgres with [`MOTE_SQL`](#models-in-postgres)), as on disk.
+- **Sending a file** (`files.upload`, `POST /file`, `files.keep`): up to
+  8 MB is one request; a larger file is sent in parts of 8 MB as it
+  arrives (an upload in parts: every part the same size but the last, as
+  R2 asks, and 5 MB at least, as S3 and R2 ask), one part held at a time.
+  The cap (`MOTE_MAX_FILE`) is counted as it comes; a file over it, or
+  one whose sending fails, is let go of, with what the store had of it.
+  The store is told no ACL (R2 has none) and no checksum but the
+  signature's own (`x-amz-content-sha256`, of each request's bytes).
+- **Serving it** is as from disk: the row's `read` rule first (the same
+  `404` to whoever may not read it), the same headers, `ETag`, `304`,
+  `Range` (`206`, `416`): a piece is asked of the store as the browser
+  asked for it, and what the store sends is passed on as it comes. The
+  back end never sends the browser to the store (a presigned address):
+  the address would work for anyone who had it, for as long as it was
+  signed for, and the store could not send the headers that keep a file
+  from running as a page of the site. Its size is the one its row keeps;
+  a `304` is answered from the row, without asking the store.
+- **A file goes when its row lets it go**, as on disk, once the turn is
+  kept: its row of `mote_files` is marked, the objects (it and the
+  pictures beside it) deleted, then the row. A turn that is undone
+  deletes nothing: the file a row would have let go of stays that row's,
+  and a file it would have taken stays pending, for another row to take
+  or the sweep. Where the store does not answer then (it is asked three
+  times), the row stays marked, and the sweep deletes the objects later.
+- **The sweep** (every ten minutes, one back end at a time of those at
+  the database) deletes only what the database says may go: a pending
+  file nobody took within the hour, and the objects of every marked row.
+  A file is written to `mote_files` before its first byte is sent, so
+  everything this deployment puts in the store has a row first.
+- **An object no row knows is never deleted of the sweep's own accord**
+  ([files no row knows](#files-no-row-knows)). As a back end starts and
+  once a day it lists the folder, counts the objects of the form above
+  (`<id>`, `<id>.thumb`, …) that no row of `mote_files` knows and that are
+  an hour old, and says how many in its log. Anything else in the folder
+  is let be.
+- **`files.bytes(f)`** reads it from the store, whole. **`files.path(f)`**
+  brings it to the machine first, into `files-cache/` of the data folder
+  (written as it comes; one there already is used again), for `proc.run`
+  and the like; the sweep takes away what has not been asked for in an
+  hour.
+- **Not in a [snapshot](#snapshots)**: the store keeps them. Turn on the
+  bucket's own versioning or replication if they must be kept from a
+  delete. `mote restore` puts back the databases, and the files are where
+  they were.
+- **Moving the files of an app** into a store: `mote migrate --to
+  postgres` with `MOTE_FILES` set does it, after the rows
+  ([moving an app](#moving-an-app-from-sqlite-to-postgres)). By hand: copy
+  each file of `files/` to `<folder>/<its name>` (the name is already
+  `<id>` or `<id>.<kind>`), with `Content-Type` the type its row of
+  `mote_files` says, then start the back end with the setting. Nothing in
+  the databases changes. **The rows first**: a back end with the store
+  takes away, once they are an hour old, the keys no row of `mote_files`
+  knows, so the rows must be in its database before it starts, or within
+  the hour.
+- **Several back ends, one store**: give each the same `MOTE_FILES` and
+  the same database (`MOTE_SQL`): a file sent to one is served by the
+  others.
+
+Run by `tests/all.sh real_files_store`, against a stand-in store that
+checks every signature and asks what R2 asks of parts: two back ends at
+one database and one store, and two with their models in Postgres; 256 MB
+sent to one and read from the other, neither holding more than a few MB
+of it; pieces; the rules; a file replaced, removed, its turn undone; the
+store not answering as a row goes; the sweep; the cap; a wrong key;
+settings refused; then the drivers of `real_backend3`, `real_photos`,
+`real_media_page` and `real_slick_files` with the setting on, each
+printing what it prints with the files on disk. **Not tried against R2
+or S3 themselves.** To try one: set `MOTE_FILES` and the key at a
+bucket, and run `tests/files_store.real.mjs`'s first half against two back
+ends (ports 8461, 8462), reading the store's keys from its own listing.
+
+### Files no row knows
+
+A stored file (in the store, or in `files/` of the data folder) that no
+row of `mote_files` knows is **kept**, however old. A table that is empty
+or behind (a database set up by hand, restored from an older backup,
+rows not moved yet, `MOTE_SQL` pointed at the wrong one) would otherwise
+have the sweep delete every file people kept. The sweep counts them
+instead (an hour old at least, of the form the files are kept under) and
+says so in the log, once for each count it finds:
+
+```json
+{"level":"warn","msg":"stored files no row knows: kept","where":"app/","count":2817,"first":["0a1b…","…"],"words":"none was taken away. …"}
+```
+
+**To take them away**, once the database is known to be the right one
+and whole: start the back end with `MOTE_FILES_SWEEP_UNKNOWN=1`. Its first
+sweep (two seconds after it starts) deletes them, and the log says how
+many; then start it again without the setting. It is a setting of the
+back end's, not a `mote` command, because only the back end reaches both
+the database and the store with their keys.
+
+What the sweep still takes away by itself is what the database says may
+go: a pending file nobody took within the hour (with its bytes), a row's
+file once the row lets it go (the store's objects of a row marked to go),
+and in `files/`, a `<id>.part` an upload left an hour ago. A file a back
+end wrote to `files/` and stopped before recording (between the two
+steps) is one no row knows, and is counted with them.
+
+### Containers with an ephemeral disk
+
+A back end in a container whose disk goes with it (Cloudflare Containers,
+a Kubernetes pod without a volume, Fly.io without a volume) loses what it
+kept in its data folder each time it is started again, and several of
+them each have a folder of their own. What a program keeps there, and
+what keeps each elsewhere:
+
+| In the data folder | What | Kept elsewhere by |
+|---|---|---|
+| `app.sqlite` | the models' rows, jobs, answered calls, leases | `MOTE_SQL=postgres://…` ([models in Postgres](#models-in-postgres)) |
+| `mote_auth.sqlite` | accounts and sessions | `MOTE_SQL=postgres://…`, where the program has models (with none, they stay in SQLite) |
+| `mote_notify.sqlite` | the notifications' inbox and devices | the same |
+| `vapid.json` | the key devices were signed up for notifications with | `MOTE_VAPID`, or `MOTE_SQL=postgres://…` with models ([the key](#the-key-pushes-are-signed-with)) |
+| `files/` | the stored files of `file` fields | `MOTE_FILES=s3://…` ([above](#stored-files-in-an-object-store)). A back end whose database has no row for a file there, or in the store, keeps it and says so ([files no row knows](#files-no-row-knows)): a container started at a database that is not the right one deletes nothing |
+| `files-cache/` | what `files.path` brought from the store | nothing needed: brought again when asked |
+| `log.sqlite` | the program's [`log`](analytics.md#log)s | `MOTE_SQL=postgres://…` where the program has a model, with `MOTE_LOG_FILE` unset ([in Postgres](analytics.md#in-postgres)); `MOTE_LOG_FILE` keeps it in a file, on this disk unless that is a volume |
+| `analytics.sqlite` | its [`fact`](analytics.md#fact) tables | `MOTE_SQL=postgres://…` where the program has a model, with `MOTE_ANALYTICS` unset ([Postgres, where the models are](analytics.md#postgres-where-the-models-are)), or `MOTE_ANALYTICS=clickhouse://…`; `MOTE_ANALYTICS=sqlite:…` keeps them on a disk |
+| the folder itself | what it writes and reads with `fs` (and the folders `fs.folder` names), `<name>.sqlite` of `sql.open(name)`, answers written with `net.send(…, {to})`, files its routes answer with (`{file}`) | nothing: the program's own. What must last goes in a model or a `file` field |
+| `smtp/spool/` | a message an SMTP server of the [mail extension](mail.md) is receiving | nothing needed: only until `smtpMessage` has answered; the sender sends again what was not answered |
+| `backups/` | [snapshots](#snapshots) | `MOTE_BACKUP` naming a disk that lasts; Postgres and the store keep their own |
+
+**`mote check --disk`** says which of these a program keeps, from its
+code, before it is deployed: each with what keeps it elsewhere, and, for
+what is the program's own doing, the calls and routes whose code does it
+(`--json`: the same as data):
+
+```text
+app.mote: what the back end keeps on its own disk (the data folder, MOTE_DATA)
+  (A container's disk that goes with it loses each of these; set what is after `elsewhere` to keep it elsewhere.)
+  app.sqlite: the models' rows
+      elsewhere: MOTE_SQL=postgres://…
+  the data folder: what it writes and reads with `fs` (and `fs.folder`'s folders)
+      elsewhere: nothing: the program's own; a model, or `files.keep`, for what must last
+      by: note, GET /report
+```
+
+**As it starts**, a back end says it once in its log, a warning (`kept on
+this machine's disk, and lost with it`, with `folder` and `kept`: what is
+left of that list once its settings are read, so that `MOTE_SQL`,
+`MOTE_FILES`, `MOTE_VAPID` and ClickHouse each take theirs off it):
+
+| `MOTE_DISK` | |
+|---|---|
+| unset | said where the models are in Postgres (several back ends, each with a disk of its own), not otherwise |
+| `ephemeral` | said: the disk goes with the machine |
+| `kept` | never said: the disk lasts, and what is on it is each back end's own on purpose |
+
+Anything else stops the back end as it starts. Under `mote test`, never.
+
+A program built with the mail extension's queue (`mailQueue`) keeps the
+message it queued in a file of the data folder until every recipient is
+settled, up to five days, and a retry may be taken by another back end:
+such a queue needs a disk that lasts and is shared, until it keeps its
+messages elsewhere.
+
+### The key pushes are signed with
+
+A device signed up for notifications through a page is reached only with
+the key the page was given (`notify.key`): a back end with another one is
+refused by the push service. Which key a back end has:
+
+1. **`MOTE_VAPID`**, when it is set: a [secret](#secrets), the private key
+   as the JWK `vapid.json` holds (`{"kty":"EC","crv":"P-256","x":…,"y":…,"d":…}`),
+   or its 32 bytes alone in base64url. Nothing is written. One that is not
+   a P-256 key stops the back end as it starts.
+2. **With the models in Postgres**, the one row of `mote_vapid`: made by
+   the first back end that needs it (under the lock the schema is made
+   under, so that of several started at once on an empty database, one
+   makes it and the others read it), and read by every other. A
+   `vapid.json` the data folder already holds is the one kept there, so
+   the devices signed up before are still reached.
+3. Otherwise **`vapid.json`** in the data folder, made on first use, as
+   it always was.
+
+To give a key to back ends that kept theirs in `vapid.json`:
+`MOTE_VAPID="$(cat data/vapid.json)"`; or, moving the app's data to
+Postgres, `mote migrate --to postgres` writes the file as the row of
+`mote_vapid` ([moving an app](#moving-an-app-from-sqlite-to-postgres)).
+
+Run by `tests/all.sh real_ephemeral`: two back ends at one Postgres
+started at once on an empty database give pages one key, a device enabled
+through one is pushed to by the other, and again after both start with
+fresh data folders (a push service of the test's own refuses a push
+signed with any other key); `MOTE_VAPID` in both forms; a `vapid.json`
+carried into Postgres; what each says of its disk, under each setting.
 
 ## A host paced, and a breaker
 
@@ -1615,7 +1978,9 @@ column gap=8 padding=16
 2. tells their open pages (the event `notified`, with
    `{id, title, body, url, at, read, data}`);
 3. pushes it to their devices (Web Push; the keys are the back end's own,
-   made on first use and kept as `vapid.json` in the data folder).
+   made on first use and kept as `vapid.json` in the data folder; with
+   the models in Postgres, in the database, and `MOTE_VAPID` gives them:
+   [the key](#the-key-pushes-are-signed-with)).
 
 A third value says how, each part optional:
 `notify.send(userId, note, {data, only, tag, silent, renotify})`.

@@ -28,27 +28,55 @@ bun12_as_14() {
 }
 
 # `ready <pid> <port>`: waits until the back end of Mote's that is <pid> answers /readyz on <port>
-# (it is up, and its data is open); `listening <pid> <port>`: until anything listens there (a
-# `mote serve`, a stand-in). Either gives up when <pid> ("" for none known) has stopped, or after
-# 20 seconds; the driver then says what it found. (In place of a fixed sleep that only "gave it
-# time": too long on a quiet machine, too short on a busy one.)
+# (it is up, and its data is open); `listening <pid> <port>`: until it listens there (a `mote
+# serve`, a stand-in). Either also waits until what listens on the port is <pid> or a process
+# it began, so that another program on the port is never taken for it. Either gives up when
+# <pid> ("" for none known: then anything listening will do) has stopped, or after 20 seconds,
+# and then says who holds the port if another does; the driver then says what it found. (In
+# place of a fixed sleep that only "gave it time": too long on a quiet machine, too short on a
+# busy one.)
+ours() {
+  [ -n "$1" ] || return 0
+  for l in $(lsof -nP -t -iTCP:"$2" -sTCP:LISTEN 2>/dev/null); do
+    q=$l
+    n=0
+    while [ -n "$q" ] && [ "$q" -gt 1 ] && [ $n -lt 20 ]; do
+      [ "$q" = "$1" ] && return 0
+      q=$(ps -o ppid= -p "$q" 2>/dev/null | tr -d ' ')
+      n=$((n + 1))
+    done
+  done
+  return 1
+}
+gave_up() {
+  who=$(holder "$1") && echo "port $1 is held by pid $who, not this run's"
+  return 1
+}
 ready() {
   i=0
-  until curl -s -f -o /dev/null -m 1 "http://localhost:$2/readyz"; do
-    if [ -n "$1" ] && ! kill -0 "$1" 2>/dev/null; then return 1; fi
+  until curl -s -f -o /dev/null -m 1 "http://localhost:$2/readyz" && ours "$1" "$2"; do
+    if [ -n "$1" ] && ! kill -0 "$1" 2>/dev/null; then gave_up "$2"; return 1; fi
     i=$((i + 1))
-    [ $i -ge 200 ] && return 1
+    [ $i -ge 200 ] && { gave_up "$2"; return 1; }
     sleep 0.1
   done
 }
 listening() {
   i=0
-  until lsof -nP -iTCP:"$2" -sTCP:LISTEN >/dev/null 2>&1; do
-    if [ -n "$1" ] && ! kill -0 "$1" 2>/dev/null; then return 1; fi
+  until lsof -nP -iTCP:"$2" -sTCP:LISTEN >/dev/null 2>&1 && ours "$1" "$2"; do
+    if [ -n "$1" ] && ! kill -0 "$1" 2>/dev/null; then gave_up "$2"; return 1; fi
     i=$((i + 1))
-    [ $i -ge 200 ] && return 1
+    [ $i -ge 200 ] && { gave_up "$2"; return 1; }
     sleep 0.1
   done
+}
+# `holder <port>`: who listens on the port over TCP (127.0.0.1, ::1 or every address) or has it
+# bound over UDP, as `<pid> (<command>, cwd <folder>)`; nothing, and false, when no one does.
+holder() {
+  pid=$(lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | head -1)
+  [ -n "$pid" ] || pid=$(lsof -nP -iUDP:"$1" -Fpn 2>/dev/null | awk -v p=":$1" '/^p/ {pid = substr($0, 2)} /^n/ {split(substr($0, 2), a, "->"); if (substr(a[1], length(a[1]) - length(p) + 1) == p) {print pid; exit}}')
+  [ -n "$pid" ] || return 1
+  echo "$pid ($(ps -o comm= -p "$pid" 2>/dev/null | sed 's|.*/||'), cwd $(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'))"
 }
 
 # `action name newest`: a later run calls an earlier one off, where it waits: for a worker (which
@@ -81,8 +109,6 @@ real_notes() {
 # The todo example as an installed app: served, cached, then the server stopped.
 real_pwa() {
   "$mote" build "$here/pages/todo/app.mote" --out "$here/out/pwa-todo" >/dev/null
-  # (Another process on 4872 would be driven in its place, and the run would wait on it.)
-  taken 4872 && return
   "$mote" serve "$here/out/pwa-todo" --port 4872 >/dev/null 2>&1 &
   pid=$!
   listening "$pid" 4872
@@ -185,7 +211,6 @@ real_cut() {
 # The kit example over HTTP: built-in components, icons, assets, widths and schemes.
 real_kit() {
   "$mote" build "$here/../examples/kit/app.mote" --out "$here/out/kit" >/dev/null
-  taken 4880 && return
   "$mote" serve "$here/out/kit" --port 4880 >/dev/null 2>&1 &
   pid=$!
   listening "$pid" 4880
@@ -2594,7 +2619,8 @@ real_e2d_analytics() {
   E2_URL="http://localhost:6710/" node "$here/real.mjs" "http://localhost:6710/" "$here/e2d_analytics.real.mjs"
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
-  (cd "$out/e2d_analytics-shop" && MOTE_DATA="$out/e2d_analytics-data-ch" MOTE_ANALYTICS="clickhouse://mote:sekret@localhost:6711/shop" MOTE_CAPTURE_KEYS="site:pk_test_site1" exec bun server/main.js --port 6712 >"$out/e2d_analytics-ch.log" 2>&1) &
+  # (Its own models and log, in a folder: under real_pg_suite too, where the run above had the database.)
+  (cd "$out/e2d_analytics-shop" && MOTE_SQL= MOTE_DATA="$out/e2d_analytics-data-ch" MOTE_ANALYTICS="clickhouse://mote:sekret@localhost:6711/shop" MOTE_CAPTURE_KEYS="site:pk_test_site1" exec bun server/main.js --port 6712 >"$out/e2d_analytics-ch.log" 2>&1) &
   pid=$!
   node "$here/e2d_clickhouse.mjs" 6711 "http://localhost:6712/"
   kill $pid 2>/dev/null
@@ -3038,6 +3064,111 @@ real_svc_s3() {
   echo "  (exit $?)"
 }
 
+# A back end where its disk does not last: `mote check --disk` (tests/ephemeral, and two programs
+# of the suite), then tests/ephemeral.real.mjs: the key notifications are signed with, kept in a
+# Postgres the run starts (8474) for back ends on 8475 and 8476 that start again with fresh data
+# folders, a push service of the test's own (8477) that refuses a push signed with another key;
+# MOTE_VAPID (8478); a vapid.json carried into Postgres (8479); the warning each says as it starts.
+real_ephemeral() {
+  out="$here/out"
+  rm -rf "$out"/ephemeral*
+  for port in 8474 8475 8476 8477 8478 8479; do taken $port && return; done
+  echo "-- mote check --disk"
+  (cd "$here" && "$mote" check ephemeral/app.mote --disk)
+  (cd "$here" && "$mote" check ephemeral/app.mote --disk --json) | node -e 'let t="";process.stdin.on("data",(d)=>(t+=d)).on("end",()=>console.log("--json: " + JSON.parse(t).disk.map((d)=>d.key).join(" ")))'
+  (cd "$here" && "$mote" check files_store/app.mote --disk)
+  (cd "$here" && "$mote" check pages/todo/app.mote --disk)
+  mkdir -p "$out/ephemeral-src"
+  cp "$here/ephemeral/app.mote" "$out/ephemeral-src/"
+  "$mote" build "$out/ephemeral-src/app.mote" --out "$out/ephemeral" >/dev/null || echo "the build failed"
+  . "$here/pg_cluster.sh"
+  trap 'pg_down "$out/ephemeral-pg"' EXIT
+  pg_up "$out/ephemeral-pg" 8474 || return
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8474 -U mote -d postgres -c "create database disk" -c "create database disk2"
+  bun "$here/ephemeral.real.mjs" "$out" "postgres://mote@127.0.0.1:8474/disk?sslmode=disable" "postgres://mote@127.0.0.1:8474/disk2?sslmode=disable" 2>&1
+  pg_down "$out/ephemeral-pg"
+}
+
+# A model's `file` fields with their bytes in an S3-compatible store (MOTE_FILES), not on disk:
+# the stand-in store of svc_standin.mjs on 8460, asking what Cloudflare R2 asks of parts. First
+# tests/files_store (bun tests/files_store.real.mjs, back ends on 8461-8464 and 8470): two back
+# ends at one database and one store, a large file both ways in bounded memory, pieces, rules,
+# deletion, turns undone, the sweep, the cap, a wrong key, settings refused; and two back ends with
+# their models in a Postgres the run starts (tests/pg_cluster.sh, 8471; 8472, 8473). Then the drivers of
+# real_backend3 (8465, its mail stand-in 8466), real_photos (8467), real_media_page (8468) and
+# real_slick_files' files half (8469), against the same programs with the setting on, each held
+# against that test's own expectation.
+real_files_store() {
+  out="$here/out"
+  rm -rf "$out"/files_store*
+  for port in 8460 8461 8462 8463 8464 8465 8466 8467 8468 8469 8470 8471 8472 8473; do taken $port && return; done
+  mkdir -p "$out/files_store-src"
+  cp "$here/files_store/app.mote" "$out/files_store-src/"
+  "$mote" build "$out/files_store-src/app.mote" --out "$out/files_store" >/dev/null || echo "the build failed"
+  S3_LIKE_R2=1 node "$here/svc_standin.mjs" s3 8460 >/dev/null 2>&1 &
+  standin=$!
+  listening "$standin" 8460
+  . "$here/pg_cluster.sh"
+  trap 'pg_down "$out/files_store-pg"' EXIT
+  pg_up "$out/files_store-pg" 8471 || { kill $standin; return; }
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8471 -U mote -d postgres -c "create database files"
+  FILES_PG_URL="postgres://mote@127.0.0.1:8471/files?sslmode=disable" bun "$here/files_store.real.mjs" "$out" 8460 2>&1
+  pg_down "$out/files_store-pg"
+  store="MOTE_FILES=s3://shop/%s?endpoint=http://localhost:8460 MOTE_FILES_KEY_ID=standin-key-id MOTE_FILES_SECRET=standin-secret-0123456789"
+  # (Each test's output against its own expectation; for slick_files, the files half of it.)
+  same() {
+    sed -E -i.raw 's/\(id [0-9a-f]{24}\)/(id <of the call>)/g' "$out/files_store-$1.txt"
+    n=$(wc -l <"$out/files_store-$1.txt")
+    head -n "$n" "$here/expect/$1.txt" >"$out/files_store-$1.want"
+    [ "$1" = real_slick_files ] || cp "$here/expect/$1.txt" "$out/files_store-$1.want"
+    if diff "$out/files_store-$1.want" "$out/files_store-$1.txt" >"$out/files_store-$1.diff"; then
+      echo "$1, its files in the store: the same as its own expectation"
+    else
+      echo "$1, its files in the store: NOT as its own expectation"
+      cat "$out/files_store-$1.diff"
+    fi
+  }
+  # real_backend3, as it runs there.
+  mkdir -p "$out/files_store-backend3-src"
+  cp -R "$here/backend3/." "$out/files_store-backend3-src/"
+  {
+    "$mote" build "$out/files_store-backend3-src/app.mote" --out "$out/files_store-backend3" | sed -n 's/^.*: the back end, answering/the back end answers/p;/^models/,$p'
+    (cd "$out/files_store-backend3" && exec env $(printf "$store" backend3) MAIL_URL=http://localhost:8466 MAIL_KEY=a-key-from-the-service MAIL_FROM=rookery@example.test SITE=https://rookery.example.test MOTE_MAX_BODY=200000 MOTE_MAX_FILE=3000000 MOTE_DATA="$out/files_store-backend3/data" bun server/main.js --port 8465 >/dev/null 2>"$out/files_store-backend3.log") &
+    pid=$!
+    ready "$pid" 8465
+    FILES_STORE=http://localhost:8460 BACKEND3_PORT=8465 BACKEND3_MAIL_PORT=8466 node "$here/backend3.real.mjs" "$out/files_store-backend3/data" 2>&1
+    echo "-- the page, in a browser"
+    node "$here/real.mjs" http://localhost:8465/ "$here/backend3.page.mjs"
+    kill $pid 2>/dev/null
+    wait $pid 2>/dev/null
+  } >"$out/files_store-real_backend3.txt" 2>&1
+  same real_backend3
+  echo "  files/ in its data folder: $(ls "$out/files_store-backend3/data/files" 2>/dev/null | wc -l | tr -d ' ')"
+  # real_photos, real_media_page and the files half of real_slick_files: a page, in a browser.
+  for t in "photos 8467 tests/photos" "media_page 8468 tests/media_page" "slick_files 8469 examples/slick"; do
+    set -- $t
+    mkdir -p "$out/files_store-$1-src"
+    cp -R "$here/../$3/." "$out/files_store-$1-src/"
+    # (What the build says on its standard error is the test's first lines, as there; but for real_photos.)
+    "$mote" build "$out/files_store-$1-src/app.mote" --out "$out/files_store-$1" >/dev/null 2>"$out/files_store-real_$1.txt"
+    [ "$1" = photos ] && : >"$out/files_store-real_$1.txt"
+    (cd "$out/files_store-$1" && exec env $(printf "$store" "$1") SLICK_MAX_FILE=400000 MOTE_DATA="$out/files_store-$1-data" bun server/main.js --port $2 >/dev/null 2>"$out/files_store-$1.log") &
+    pid=$!
+    ready "$pid" $2
+    flags=""
+    [ "$1" = media_page ] && flags="--use-fake-device-for-media-stream --use-fake-ui-for-media-stream"
+    CHROME_FLAGS="$flags" node "$here/real.mjs" http://localhost:$2/ "$here/$1.real.mjs" >>"$out/files_store-real_$1.txt" 2>&1
+    kill $pid 2>/dev/null
+    wait $pid 2>/dev/null
+    same "real_$1"
+    echo "  files/ in its data folder: $(ls "$out/files_store-$1-data/files" 2>/dev/null | wc -l | tr -d ' ')"
+  done
+  echo "-- the store at the end: the folders that hold keys"
+  curl -s http://localhost:8460/_s3/keys | node -e 'let t="";process.stdin.on("data",(d)=>(t+=d)).on("end",()=>console.log([...new Set(JSON.parse(t).keys.map((k)=>k.key.split("/")[0]))].sort().join(" ")))'
+  kill $standin 2>/dev/null
+  wait $standin 2>/dev/null
+}
+
 # AWS (extensions/aws): a stand-in on 6930 that lends the program a role's keys by IMDSv2 and
 # checks every SigV4 signature itself (SQS, DynamoDB, Lambda, Secrets Manager, SSM, EventBridge,
 # SNS, SES, Bedrock and its event stream), the program on 6931 (SES as mailSend's provider,
@@ -3351,6 +3482,183 @@ real_pg_rooms() {
   rm -rf "$out/pg_rooms" "$out/pg_rooms-"[abc] "$out/pg-rooms"
 }
 
+# Moving an app's data from SQLite to Postgres (`mote migrate --to postgres`, runtime/server/move.mote):
+# tests/pg_move/app.mote on SQLite (8481), given data of every kind (tests/pg_move.real.mjs seed and
+# jobs); the move refused while it runs, at another program's database, with no MOTE_SQL, at a
+# folder with no data; a dry run; then moved into a Postgres of the run's own (8480), the same build
+# started there on an empty data folder (8482) and asked the same (check: the calls, the page, the
+# rows value by value, the old passwords, the second factor, an API key and a token, devices,
+# inbox, jobs), a job queued on SQLite run there; a second move refused, --replace; then 200000
+# rows more, a move killed part way, a back end refused on the half-moved database, the move run
+# again and going on from where it stopped.
+real_pg_move() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  for p in 8480 8481 8482 8483 8484 8485; do taken $p && return; done
+  rm -rf "$out/pg_move" "$out/pg_move-"* "$out/pg-move"
+  mkdir -p "$out/pg_move-src"
+  cp "$here/pg_move/app.mote" "$out/pg_move-src/"
+  "$mote" build "$out/pg_move-src/app.mote" --out "$out/pg_move" >/dev/null || { echo "the build failed"; return; }
+  trap 'pg_down "$out/pg-move"' EXIT
+  pg_up "$out/pg-move" 8480 || return
+  psql="$PG_BIN/psql -q -h 127.0.0.1 -p 8480 -U mote"
+  for d in moved other big; do $psql -d postgres -c "create database $d"; done
+  url="postgres://mote@127.0.0.1:8480"
+  data="$out/pg_move-data"
+  # (What changes from run to run is said once: the sums of rows made with ids of their own, the folders, the moment.)
+  move() { "$mote" migrate "$out/pg_move-src/app.mote" --to postgres "$@" 2>&1 | grep -v '^mote: [0-9]* rows in' | sed -E "s|$out|<out>|g; s/same \([0-9a-f]{12}\)/same/; s/ \([0-9]{4}-[0-9T:.-]+Z\)/ (…)/"; }
+  # (The object store the stored files go to: the stand-in, asking what Cloudflare R2 asks of parts.)
+  S3_LIKE_R2=1 node "$here/svc_standin.mjs" s3 8483 >/dev/null 2>&1 &
+  standin=$!
+  trap 'kill $standin 2>/dev/null; pg_down "$out/pg-move"' EXIT
+  listening $standin 8483
+  store="MOTE_FILES=s3://shop/moved/files?endpoint=http://localhost:8483 MOTE_FILES_KEY_ID=standin-key-id MOTE_FILES_SECRET=standin-secret-0123456789"
+  echo "-- on SQLite"
+  (cd "$out/pg_move" && MOTE_PUSH_ALLOW=::1 MOTE_DATA="$data" exec bun server/main.js --port 8481 >"$out/pg_move-sqlite.log" 2>&1) &
+  pid=$!
+  ready $pid 8481 || { echo "the back end did not start on SQLite"; return; }
+  node "$here/pg_move.real.mjs" seed 8481 "$out/pg_move-kept.json"
+  node "$here/real.mjs" http://localhost:8481/ "$here/pg_move.page.mjs"
+  echo "-- moved while the back end runs"
+  MOTE_SQL="$url/moved?sslmode=disable" move --data "$data"
+  node "$here/pg_move.real.mjs" jobs 8481 "$out/pg_move-kept.json"
+  kill $pid; wait $pid 2>/dev/null
+  echo "-- a dry run"
+  MOTE_SQL="$url/moved?sslmode=disable" move --data "$data" --dry-run
+  echo "-- at a database that keeps another program's models"
+  $psql -d other -c "create table mote_schema (id bigint primary key, version bigint, at bigint, reads bigint, app text); insert into mote_schema values (1, 1, 0, 1, 'Other')"
+  MOTE_SQL="$url/other?sslmode=disable" move --data "$data"
+  echo "-- with no MOTE_SQL, and at a folder with no data"
+  (unset MOTE_SQL; move --data "$data")
+  MOTE_SQL="$url/moved?sslmode=disable" move --data "$out/pg_move-src"
+  echo "-- moved, the stored files into the object store"
+  printf 'nobody' > "$data/files/0123456789abcdef0123456789abcdef"
+  (export $store; MOTE_SQL="$url/moved?sslmode=disable" move --data "$data")
+  echo "the object store holds: $(curl -s http://localhost:8483/_s3/keys | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{const k=JSON.parse(t).keys??JSON.parse(t);console.log((Array.isArray(k)?k:[]).map(o=>o.key.replace(/[0-9a-f]{32}/,"<id>")+" "+o.size+" "+o.type).sort().join(", "))})')"
+  echo "-- the same build, on Postgres, its data folder empty"
+  (cd "$out/pg_move" && export $store && MOTE_JOBS=0 MOTE_PUSH_ALLOW=::1 MOTE_SQL="$url/moved?sslmode=disable" MOTE_DATA="$out/pg_move-pg" exec bun server/main.js --port 8482 >"$out/pg_move-pg.log" 2>&1) &
+  pid=$!
+  ready $pid 8482 || { echo "the back end did not start on Postgres"; return; }
+  node "$here/pg_move.real.mjs" check 8482 "$out/pg_move-kept.json"
+  node "$here/real.mjs" http://localhost:8482/ "$here/pg_move.page.mjs"
+  kill $pid; wait $pid 2>/dev/null
+  echo "-- again, with jobs run"
+  (cd "$out/pg_move" && export $store && MOTE_SQL="$url/moved?sslmode=disable" MOTE_DATA="$out/pg_move-pg" exec bun server/main.js --port 8482 >>"$out/pg_move-pg.log" 2>&1) &
+  pid=$!
+  ready $pid 8482 || { echo "the back end did not start on Postgres again"; return; }
+  node "$here/pg_move.real.mjs" ran 8482 "$out/pg_move-kept.json"
+  kill $pid; wait $pid 2>/dev/null
+  echo "faults in the back ends' logs: $(cat "$out/pg_move-sqlite.log" "$out/pg_move-pg.log" | grep -c '"msg":"fault"')"
+  echo "-- moved a second time"
+  MOTE_SQL="$url/moved?sslmode=disable" move --data "$data"
+  echo "-- --replace"
+  (export $store; MOTE_SQL="$url/moved?sslmode=disable" move --data "$data" --replace) | grep -v '^  [^f]\|^not \|^left '
+  echo "-- 200000 rows more, a move stopped part way"
+  cp -R "$data" "$out/pg_move-big"
+  bun "$here/pg_move_rows.mjs" "$out/pg_move-big" 200000
+  (MOTE_MOVE_BATCH=2000 MOTE_SQL="$url/big?sslmode=disable" exec "$mote" migrate "$out/pg_move-src/app.mote" --to postgres --data "$out/pg_move-big" >"$out/pg_move-big.log" 2>&1) &
+  mpid=$!
+  i=0
+  until [ "$($psql -d big -tAc "select coalesce(max(rows), 0) > 20000 from mote_move where tbl = 'Item'" 2>/dev/null)" = t ] || [ $i -ge 600 ]; do i=$((i + 1)); sleep 0.05; done
+  pkill -9 -P $mpid
+  wait $mpid 2>/dev/null
+  copied=$($psql -d big -tAc 'select count(*) from "Item"')
+  echo "killed with some of Item copied: $([ "$copied" -gt 20000 ] && [ "$copied" -lt 200000 ] && echo yes || echo "no ($copied)")"
+  echo "-- a back end started on the database meanwhile"
+  (cd "$out/pg_move" && MOTE_SQL="$url/big?sslmode=disable" MOTE_DATA="$out/pg_move-pg2" exec bun server/main.js --port 8482 >"$out/pg_move-pg2.log" 2>&1) &
+  pid=$!
+  i=0
+  while kill -0 $pid 2>/dev/null && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.1; done
+  if kill -0 $pid 2>/dev/null; then echo "it STARTED"; kill $pid; fi
+  wait $pid 2>/dev/null
+  grep '^mote:' "$out/pg_move-pg2.log"
+  echo "-- the move, run again"
+  MOTE_MOVE_BATCH=2000 MOTE_SQL="$url/big?sslmode=disable" move --data "$out/pg_move-big" | grep -v '^  \|^not \|^left '
+  echo "rows of Item in Postgres: $($psql -d big -tAc 'select count(*) from "Item"'); its next mote_rowid past the last: $($psql -d big -tAc "select nextval(pg_get_serial_sequence('\"Item\"', 'mote_rowid')) > (select max(mote_rowid) from \"Item\")")"
+  echo "-- what a dry run says of the stores that stay in the data folder"
+  mkdir -p "$out/pg_move-big/files"
+  printf 'a stored file' > "$out/pg_move-big/files/0123abcd"
+  printf '{}' > "$out/pg_move-big/vapid.json"
+  for n in log analytics notes; do bun -e "const {Database} = require('bun:sqlite'); new Database('$out/pg_move-big/$n.sqlite').close()"; done
+  MOTE_SQL="$url/big?sslmode=disable" move --data "$out/pg_move-big" --dry-run --replace | sed -n '/^not moved:/,$p'
+  echo "-- a log and facts: tests/pg_log on SQLite (8484), moved, then on Postgres (8485)"
+  mkdir -p "$out/pg_move-log-src"
+  cp "$here/pg_log/app.mote" "$here/pg_log/schema.lock" "$out/pg_move-log-src/"
+  "$mote" build "$out/pg_move-log-src/app.mote" --out "$out/pg_move-log" >/dev/null || echo "the build failed"
+  $psql -d postgres -c "create database logs"
+  (cd "$out/pg_move-log" && PGLOG_NAME=s MOTE_LOG_SEGMENT=50 ANALYTICS_ZONE=Asia/Tokyo MOTE_DATA="$out/pg_move-log-data" exec bun server/main.js --port 8484 >"$out/pg_move-log-s.log" 2>&1) &
+  pid=$!
+  ready $pid 8484 || { echo "the back end did not start on SQLite"; return; }
+  node "$here/pg_move_log.mjs" seed 8484 "$out/pg_move-log-kept.json"
+  kill $pid; wait $pid 2>/dev/null
+  MOTE_SQL="$url/logs?sslmode=disable" "$mote" migrate "$out/pg_move-log-src/app.mote" --to postgres --data "$out/pg_move-log-data" --dry-run 2>&1 | grep -c '__s0000[0-9][0-9] → mote_log_rows' | sed 's/^/segments the dry run would copy: /'
+  MOTE_SQL="$url/logs?sslmode=disable" "$mote" migrate "$out/pg_move-log-src/app.mote" --to postgres --data "$out/pg_move-log-data" 2>&1 | grep -v '^mote: [0-9]* rows in\|^  ' | sed -E "s|$out|<out>|g; s/same \([0-9a-f]{12}\)/same/"
+  echo "the log's head, in Postgres: $($psql -d logs -tAc 'select count(*) from mote_log_head') rows"
+  (cd "$out/pg_move-log" && PGLOG_NAME=a MOTE_LOG_SEGMENT=50 ANALYTICS_ZONE=Asia/Tokyo MOTE_SQL="$url/logs?sslmode=disable" MOTE_DATA="$out/pg_move-log-pg" exec bun server/main.js --port 8485 >"$out/pg_move-log-a.log" 2>&1) &
+  pid=$!
+  ready $pid 8485 || { echo "the back end did not start on Postgres"; return; }
+  node "$here/pg_move_log.mjs" check 8485 "$out/pg_move-log-kept.json"
+  kill $pid; wait $pid 2>/dev/null
+  echo "faults: $(cat "$out/pg_move-log-s.log" "$out/pg_move-log-a.log" | grep -c '"msg":"fault"'); a file of the log or the facts in the Postgres back end's folder: $(ls "$out/pg_move-log-pg" 2>/dev/null | grep -c 'log.sqlite\|analytics.sqlite')"
+  kill $standin 2>/dev/null; wait $standin 2>/dev/null
+  pg_down "$out/pg-move"
+  rm -rf "$out/pg_move" "$out/pg_move-"* "$out/pg-move"
+}
+
+# The log and the facts in Postgres (MOTE_SQL=postgres://…): tests/pg_log/app.mote, three back ends
+# of it at one database of a Postgres the run starts (8440), A on 8441 and B on 8442 started at the
+# same moment on an empty database, C on 8443 told a transaction pooler stands before it, and S on
+# 8444, the same program on SQLite. 24 writers on the three appending at once while a reader
+# follows, the consumer, a rewind, a back end killed after an append, the same questions of the
+# same rows asked of SQLite and of Postgres, retention (tests/pg_log.mjs); what C sent, against what
+# a pooler forbids; then the playground on Postgres (8445), its analytics panel over the demo shop
+# in a browser (tests/pg_log_playground.real.mjs).
+real_pg_log() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  for p in 8440 8441 8442 8443 8444 8445; do taken $p && return; done
+  rm -rf "$out/pg_log" "$out/pg_log-"* "$out/pg-log"
+  "$mote" build "$here/pg_log/app.mote" --out "$out/pg_log" >/dev/null || echo "the build failed"
+  trap 'pg_down "$out/pg-log"' EXIT
+  PG_CONF="log_statement = 'all'
+log_line_prefix = '%a|'" pg_up "$out/pg-log" 8440 || return
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8440 -U mote -d postgres -c "create database events" -c "create database playground"
+  url="postgres://mote@127.0.0.1:8440/events?sslmode=disable"
+  for one in a:8441 b:8442 c:8443 s:8444; do
+    name=${one%%:*}
+    sql="$url&application_name=mote-$name"
+    [ $name = c ] && sql="$sql&pooler=transaction&poll=100"
+    [ $name = s ] && sql=""
+    (cd "$out/pg_log" && PGLOG_NAME=$name MOTE_LOG_SEGMENT=100 ANALYTICS_ZONE=Asia/Tokyo MOTE_SQL="$sql" MOTE_DATA="$out/pg_log-$name" exec bun server/main.js --port ${one#*:} >"$out/pg_log-$name.log" 2>&1) &
+    eval "pid_$name=\$!"
+  done
+  ready "$pid_a" 8441; ready "$pid_b" 8442; ready "$pid_c" 8443; ready "$pid_s" 8444
+  C_PID=$pid_c PG_PSQL="$PG_BIN/psql -h 127.0.0.1 -p 8440 -U mote -d events" node "$here/pg_log.mjs" http://localhost:8441/ http://localhost:8442/ http://localhost:8443/ http://localhost:8444/ 2>&1
+  kill $pid_a $pid_b $pid_c $pid_s 2>/dev/null
+  wait $pid_a $pid_b $pid_c $pid_s 2>/dev/null
+  echo "-- what C sent, behind its pooler"
+  grep '^mote-c|' "$out/pg-log/pg.log" > "$out/pg_log-c.sql"
+  echo "appends: over 10: $([ "$(grep -c "mote_log_append" "$out/pg_log-c.sql")" -gt 10 ] && echo true)"
+  echo "kept by name (execute m…): $(grep -c 'execute m[0-9]' "$out/pg_log-c.sql")"
+  echo "LISTEN: $(grep -ci 'LISTEN' "$out/pg_log-c.sql")"
+  echo "SET outside a transaction (not SET LOCAL): $(grep -i 'statement: .*\bSET ' "$out/pg_log-c.sql" | grep -vci 'SET LOCAL')"
+  echo "a lock of the session (pg_advisory_lock, not _xact_): $(grep -ci 'pg_advisory_lock(\|pg_try_advisory_lock(\|pg_advisory_unlock' "$out/pg_log-c.sql")"
+  echo "a temporary table: $(grep -ci 'TEMP' "$out/pg_log-c.sql")"
+  echo "what the back ends logged: $(cat "$out"/pg_log-[abcs].log | grep -E '"level":"(warn|error)"' | grep -c .) warnings or faults; faults: $(cat "$out"/pg_log-[abcs].log | grep -c '"msg":"fault"')"
+  echo "-- the playground on Postgres: its analytics panel"
+  rm -rf "$out/pg_log-playground"
+  "$mote" build "$here/../examples/playground/app.mote" --out "$out/pg_log-playground" >/dev/null || echo "the build failed"
+  (cd "$out/pg_log-playground" && PLAYGROUND_ADMINS="ada@playground.test" USAGE_AUTOMATION=count MOTE_PEER_SECRET=pg-test-secret-0123456789abcdef0123456789abcdef MOTE_SQL="postgres://mote@127.0.0.1:8440/playground?sslmode=disable" MOTE_DATA="$out/pg_log-playground-data" exec bun server/main.js --port 8445 >"$out/pg_log-playground.log" 2>&1) &
+  pid=$!
+  ready "$pid" 8445
+  node "$here/real.mjs" http://localhost:8445/backend/analytics "$here/pg_log_playground.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "the demo's events, in Postgres: $("$PG_BIN/psql" -h 127.0.0.1 -p 8440 -U mote -d playground -tAc "select count(*) > 5000 from \"UsageEvents\"" | sed 's/t/over 5000/'); the playground's log: $(grep -c '"msg":"fault"' "$out/pg_log-playground.log") faults; a file of the log or the store in its data folder: $(ls "$out/pg_log-playground-data" 2>/dev/null | grep -c 'log.sqlite\|analytics.sqlite')"
+  pg_down "$out/pg-log"
+  rm -rf "$out/pg_log-"[abcs] "$out/pg-log" "$out/pg_log-playground" "$out/pg_log-playground-data"
+}
+
 # Entries of this file, run again with their models in Postgres: a database of their own in a
 # Postgres the run starts (8109), as MOTE_SQL (and MOTE_TEST_SQL, which the entries that start two
 # back ends of one program at a shared database give them instead of a folder). Each prints what it
@@ -3365,7 +3673,7 @@ real_pg_suite() {
   trap 'pg_down "$out/pg-suite"' EXIT
   rm -rf "$out/pg-suite"
   pg_up "$out/pg-suite" 8109 || return
-  for e in real_models_server real_lock real_backend3 real_check_access real_store real_form real_offline_writes real_refused_writes real_live_rules real_rule_reads_rows real_passkey_prf real_totp real_limits real_rtc real_notify; do
+  for e in real_models_server real_lock real_backend3 real_check_access real_store real_form real_offline_writes real_refused_writes real_live_rules real_rule_reads_rows real_passkey_prf real_totp real_limits real_rtc real_notify real_e2d_analytics; do
     db=$(echo "$e" | tr -d _)
     "$PG_BIN/psql" -q -h 127.0.0.1 -p 8109 -U mote -d postgres -c "create database $db"
     # (Its own run of the entry: no other of this checkout's may be under way. The ports are held already, as this entry's.)
@@ -4629,6 +4937,68 @@ real_mail_deliver() {
   rm -rf "$out/mail_deliver-tls" "$out/mail_deliver-data"
 }
 
+# The mail queue's message kept as a stored file (extensions/mail/deliver.mote), against
+# tests/mail_deliver/app.mote (tests/mail_handover.mjs): a row queued as a build before stored files
+# queued it, carried as the back end starts again (A on 8490, its servers 8491-8493, DNS 8488);
+# then two back ends at one Postgres (8486) and one stand-in object store (8487): A queues a
+# message whose first try is deferred and is stopped, and B (8494, its servers 8495-8497), with
+# an empty data folder, takes the next try and delivers it.
+real_mail_handover() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  for p in 8486 8487 8488 8490 8491 8492 8493 8494 8495 8496 8497; do taken $p && return; done
+  src="$out/mail_handover-src"
+  rm -rf "$out/mail_handover" "$out/mail_handover-"* "$out/pg-mail"
+  mkdir -p "$src" "$out/mail_handover-tls"
+  cp -R "$here/mail_deliver/." "$src/"
+  printf '[packages]\nmail = "%s"\n' "$here/../extensions/mail" > "$src/mote.toml"
+  "$mote" build "$src/app.mote" --out "$out/mail_handover" >/dev/null || { echo "the build failed"; return; }
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$out/mail_handover-tls/key.pem" \
+    -out "$out/mail_handover-tls/cert.pem" -days 1 -subj "/CN=mx1.dest.test" -addext "subjectAltName=DNS:mx1.dest.test" >/dev/null 2>&1 || echo "openssl made no certificate"
+  node "$here/dns_standin.mjs" 8488 "$here/mail_deliver/dns.json" >/dev/null 2>&1 &
+  dns=$!
+  # (One back end: its four listeners up.)
+  start() {
+    name=$1; port=$2; shift 2
+    cat "$out/mail_handover-$name.log" >>"$out/mail_handover-all.log" 2>/dev/null
+    : >"$out/mail_handover-$name.log"
+    (cd "$out/mail_handover" && exec env CERT_FILE="$out/mail_handover-tls/cert.pem" KEY_FILE="$out/mail_handover-tls/key.pem" CA="$(cat "$out/mail_handover-tls/cert.pem")" \
+      DNS_PORT=8488 MAIL_RETRY=2500,2500,2500 "$@" bun server/main.js --port $port >>"$out/mail_handover-$name.log" 2>&1) &
+    eval "pid_$name=\$!"
+    for _ in $(seq 1 100); do [ "$(grep -c '"msg":"listening"' "$out/mail_handover-$name.log" 2>/dev/null)" -ge 4 ] && break; sleep 0.1; done
+  }
+  stop() { eval "kill \$pid_$1"; eval "wait \$pid_$1" 2>/dev/null; }
+  echo "-- a message queued before stored files, carried as the back end starts again"
+  a="MX1_PORT=8491 MX2_PORT=8492 MX3_PORT=8493 HTTP_PORT=8490"
+  start a 8490 $a MOTE_DATA="$out/mail_handover-a1"
+  stop a
+  bun "$here/mail_handover.mjs" old "$out/mail_handover-a1"
+  start a 8490 $a MOTE_DATA="$out/mail_handover-a1"
+  bun "$here/mail_handover.mjs" upgraded http://localhost:8490 "$out/mail_handover-a1"
+  echo "the block that carried it ran: $(grep -c '"msg":"migrated".*queued messages kept as stored files' "$out/mail_handover-a.log")"
+  stop a
+  echo "-- two back ends at one database and one store: the next try taken by the other"
+  trap 'kill $dns $standin 2>/dev/null; pg_down "$out/pg-mail"' EXIT
+  pg_up "$out/pg-mail" 8486 || return
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8486 -U mote -d postgres -c "create database mail"
+  S3_LIKE_R2=1 node "$here/svc_standin.mjs" s3 8487 >/dev/null 2>&1 &
+  standin=$!
+  listening $standin 8487
+  shared="MOTE_SQL=postgres://mote@127.0.0.1:8486/mail?sslmode=disable MOTE_FILES=s3://shop/mail?endpoint=http://localhost:8487 MOTE_FILES_KEY_ID=standin-key-id MOTE_FILES_SECRET=standin-secret-0123456789"
+  start a 8490 $a $shared MOTE_DATA="$out/mail_handover-a2"
+  bun "$here/mail_handover.mjs" queue http://localhost:8490
+  echo "the message, in the store: $(curl -s http://localhost:8487/_s3/keys | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>console.log(JSON.parse(t).keys.length))') file(s)"
+  stop a
+  start b 8494 MX1_PORT=8495 MX2_PORT=8496 MX3_PORT=8497 HTTP_PORT=8494 $shared MOTE_DATA="$out/mail_handover-b"
+  bun "$here/mail_handover.mjs" taken http://localhost:8494
+  echo "the message, in the store once delivered: $(curl -s http://localhost:8487/_s3/keys | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>console.log(JSON.parse(t).keys.length))') file(s)"
+  stop b
+  echo "faults: $(cat "$out"/mail_handover-*.log | grep -c '"msg":"fault"'); a back end that did not start: $(cat "$out"/mail_handover-*.log | grep -c '^mote:')"
+  kill $dns $standin 2>/dev/null; wait $dns $standin 2>/dev/null
+  pg_down "$out/pg-mail"
+  rm -rf "$out/mail_handover" "$out/mail_handover-"* "$out/pg-mail"
+}
+
 # Which to run: every one, or only those named (`tests/all.sh real_boxes counter`,
 # `tests/all.sh --accept real_kit`), or those a change since a git ref touches
 # (`tests/all.sh --affected main`: tests/entries.mjs reads what each entry builds and drives).
@@ -4713,9 +5083,9 @@ mkdir -p "$here/out/.locks" "$portlocks" 2>/dev/null
 chmod 1777 "$portlocks" 2>/dev/null
 take_lock() {
   if mkdir "$1" 2>/dev/null; then echo $$ > "$1/pid"; return 0; fi
-  holder=$(cat "$1/pid" 2>/dev/null)
+  lockpid=$(cat "$1/pid" 2>/dev/null)
   # (No pid yet: it is being made, or it was left by an older runner; an hour old, it is stale.)
-  if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || [ -n "$(find "$1" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
+  if { [ -n "$lockpid" ] && ! kill -0 "$lockpid" 2>/dev/null; } || [ -n "$(find "$1" -maxdepth 0 -mmin +60 2>/dev/null)" ]; then
     rm -rf "$1"
     mkdir "$1" 2>/dev/null && { echo $$ > "$1/pid"; return 0; }
   fi
@@ -4734,6 +5104,26 @@ if [ -z "${MOTE_TEST_PORTS:-}" ] || [ ! -f "$MOTE_TEST_PORTS" ]; then
   node "$here/entries.mjs" ports > "$MOTE_TEST_PORTS.$$" && mv "$MOTE_TEST_PORTS.$$" "$MOTE_TEST_PORTS"
 fi
 export MOTE_TEST_PORTS
+# (And those it surely listens on or talks to: held by another program when it starts, it is not run.)
+if [ -z "${MOTE_TEST_SURE:-}" ] || [ ! -f "$MOTE_TEST_SURE" ]; then
+  MOTE_TEST_SURE="$here/out/.ports-sure"
+  node "$here/entries.mjs" sure > "$MOTE_TEST_SURE.$$" && mv "$MOTE_TEST_SURE.$$" "$MOTE_TEST_SURE"
+fi
+export MOTE_TEST_SURE
+# `held name`: the first port the entry surely uses that another program holds, said as
+# `port 4877 held by pid 56488 (mote, cwd …)`; false when none is. Its locks are this run's by
+# then, so whatever holds one is not; one that is still going away is given three seconds.
+held() {
+  for p in $(sed -n "s/^$1 //p" "$MOTE_TEST_SURE"); do
+    tries=0
+    while who=$(holder "$p"); do
+      tries=$((tries + 1))
+      if [ $tries -ge 30 ]; then echo "port $p held by pid $who"; return 0; fi
+      sleep 0.1
+    done
+  done
+  return 1
+}
 # `acquire name`: the entry's lock and its ports' all at once, or none and wait (in order, so two
 # runs that want the same two never hold one each).
 acquire() {
@@ -4746,7 +5136,8 @@ acquire() {
     done
     if [ $ok = 1 ]; then held=$got; return; fi
     for l in $got; do rm -rf "$l"; done
-    if [ $waited = 0 ]; then echo "($1 waits for $l, held by pid $(cat "$l/pid" 2>/dev/null))" >&2; fi
+    # (Who held it when it was tried: by the time this is said, it may be gone.)
+    if [ $waited = 0 ]; then echo "($1 waits for $l, held by pid ${lockpid:-unknown}$( [ -n "${lockpid:-}" ] && ps -o comm= -p "$lockpid" 2>/dev/null | sed 's|.*/| |'))" >&2; fi
     waited=$((waited + 1))
     sleep 1
   done
@@ -4762,8 +5153,19 @@ fi
 
 started=$(now)
 failed=0
+skipped=0
 for name in $all; do
   acquire "$name"
+  # Not run when another program holds a port of its: its driver would drive that program.
+  # A skip is not a failure, unless STRICT_PORTS=1.
+  if why=$(held "$name"); then
+    release_held
+    printf '%-6s %-28s %s\n' skip "$name" "$why"
+    skipped=$((skipped + 1))
+    [ "${STRICT_PORTS:-0}" = 1 ] && fail=1
+    [ -n "$times_file" ] && echo "$name 0 skip" >> "$times_file"
+    continue
+  fi
   t0=$(now)
   case $name in
     # (One kit check reads "tomorrow" as a date, which is a different one every day: the day is not what is tested.)
@@ -4789,6 +5191,6 @@ for name in $all; do
   echo "$name $secs $status" >> "$here/out/.times"
 done
 if [ "$count" -gt 1 ]; then
-  echo "$count entries, $failed failed, $(echo "$(now) $started" | awk '{s = $1 - $2; printf "%.1f s (%d:%02d)", s, s / 60, s % 60}')"
+  echo "$count entries, $failed failed, $skipped skipped (a port held), $(echo "$(now) $started" | awk '{s = $1 - $2; printf "%.1f s (%d:%02d)", s, s / 60, s % 60}')"
 fi
 exit $fail

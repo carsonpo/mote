@@ -9,6 +9,13 @@
 //   GET  /_sent          every request so far: [{method, path, query, headers, body}]
 //   POST /_next          {status, headers, json, times}: the next `times` requests (1 unless
 //                        said) are answered so, whatever they were
+// and, for the S3 store:
+//   GET  /_s3/keys       what is kept: [{key, size, type}], and the uploads in parts not finished
+//   POST /_s3/age?key=k&ms=n   what is kept at k (every key, without one) written n ms earlier
+//   POST /_s3/refuse?key=k&times=n   the next n requests for k are answered 503 (SlowDown)
+// With S3_LIKE_R2=1 in its surroundings, the store asks what Cloudflare R2 asks of an upload in
+// parts: every part 5 MiB at least and all of one size but the last; and it refuses `x-amz-acl`.
+// (A request's body over 1 MB is not kept in /_sent, only its length.)
 //
 // Node's own modules and nothing else.
 import http from "node:http";
@@ -749,7 +756,7 @@ const replicateHandle = (req, res, path) => {
 // ---- An S3-compatible store (path style: /<bucket>/<key>), which checks every signature for
 // itself: SigV4 worked out again here, from the request as it arrived, with Node's crypto.
 
-const s3 = { id: "standin-key-id", secret: "standin-secret-0123456789", region: "auto", bucket: "shop", objects: new Map(), uploads: new Map() };
+const s3 = { id: "standin-key-id", secret: "standin-secret-0123456789", region: "auto", bucket: "shop", objects: new Map(), uploads: new Map(), ranges: [], refuse: new Map() };
 const s3Enc = (t, slash) => {
   const out = encodeURIComponent(t).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
   return slash ? out.replace(/%2F/g, "/") : out;
@@ -798,6 +805,11 @@ const s3Handle = (req, res, path, query) => {
   const [, bucket, ...rest] = path.split("/");
   const key = decodeURIComponent(rest.join("/"));
   if (bucket !== s3.bucket) return s3Err(res, 404, "NoSuchBucket", "The specified bucket does not exist");
+  if (s3.refuse.get(key) > 0) {
+    s3.refuse.set(key, s3.refuse.get(key) - 1);
+    return s3Err(res, 503, "SlowDown", "Please reduce your request rate.");
+  }
+  if (process.env.S3_LIKE_R2 && req.headers["x-amz-acl"]) return s3Err(res, 501, "NotImplemented", "x-amz-acl is not implemented");
   const etag = (data) => `"${crypto.createHash("md5").update(data).digest("hex")}"`;
   if (req.method === "GET" && key === "" && params.get("list-type") === "2") {
     const prefix = params.get("prefix") ?? "";
@@ -829,6 +841,11 @@ const s3Handle = (req, res, path, query) => {
     if (req.method === "POST") {
       const asked = [...req.body.matchAll(/<PartNumber>(\d+)<\/PartNumber><ETag>([^<]+)<\/ETag>/g)];
       for (const [, n, e] of asked) if (up.parts[n]?.etag !== e.replace(/&quot;/g, '"')) return s3Err(res, 400, "InvalidPart", `part ${n} is not one that was sent`);
+      if (process.env.S3_LIKE_R2) {
+        const sizes = asked.map(([, n]) => up.parts[n].data.length);
+        if (sizes.slice(0, -1).some((n) => n < 5 * 1024 * 1024)) return s3Err(res, 400, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size.");
+        if (sizes.slice(0, -1).some((n) => n !== sizes[0]) || sizes.at(-1) > sizes[0]) return s3Err(res, 400, "InvalidPart", "All non-trailing parts must have the same length.");
+      }
       const data = Buffer.concat(asked.map(([, n]) => up.parts[n].data));
       const whole = `"${crypto.createHash("md5").update(data).digest("hex")}-${asked.length}"`;
       s3.objects.set(key, { data, type: up.type ?? "application/octet-stream", etag: whole, at: new Date().toISOString() });
@@ -844,8 +861,19 @@ const s3Handle = (req, res, path, query) => {
   const o = s3.objects.get(key);
   if (req.method === "DELETE") { s3.objects.delete(key); res.writeHead(204); return res.end(); }
   if (!o) { if (req.method === "HEAD") { res.writeHead(404); return res.end(); } return s3Err(res, 404, "NoSuchKey", "The specified key does not exist."); }
-  const headers = { "content-type": o.type, "content-length": o.data.length, etag: o.etag, "last-modified": new Date(o.at).toUTCString() };
+  const headers = { "content-type": o.type, "content-length": o.data.length, etag: o.etag, "last-modified": new Date(o.at).toUTCString(), "accept-ranges": "bytes" };
   if (params.get("response-content-disposition")) headers["content-disposition"] = params.get("response-content-disposition");
+  // A piece (`Range: bytes=a-b`, `bytes=a-`, `bytes=-n`), as S3 answers one: 206, or 416 past the end.
+  const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ""));
+  if (range && req.method === "GET" && (range[1] !== "" || range[2] !== "")) {
+    const size = o.data.length;
+    const from = range[1] === "" ? Math.max(0, size - Number(range[2])) : Number(range[1]);
+    const to = range[1] === "" || range[2] === "" ? size - 1 : Math.min(Number(range[2]), size - 1);
+    if (from > to || from >= size) { res.writeHead(416, { "content-range": `bytes */${size}` }); return res.end(); }
+    s3.ranges.push(`${from}-${to}`);
+    res.writeHead(206, { ...headers, "content-length": to - from + 1, "content-range": `bytes ${from}-${to}/${size}` });
+    return res.end(o.data.subarray(from, to + 1));
+  }
   res.writeHead(200, headers);
   return res.end(req.method === "HEAD" ? undefined : o.data);
 };
@@ -2152,12 +2180,22 @@ http
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const raw = Buffer.concat(chunks);
-      req.body = raw.toString("utf8");
+      req.body = raw.length > 1048576 ? `(${raw.length} bytes)` : raw.toString("utf8");
       req.raw = raw;
       const u = new URL(req.url, `http://localhost:${port}`);
       const path = u.pathname;
       const query = u.search.slice(1);
       if (path === "/_sent") return reply(res, 200, sent);
+      if (path === "/_s3/keys") return reply(res, 200, { keys: [...s3.objects].map(([key, o]) => ({ key, size: o.data.length, type: o.type })), uploads: s3.uploads.size, ranges: s3.ranges });
+      if (path === "/_s3/refuse") {
+        s3.refuse.set(u.searchParams.get("key"), Number(u.searchParams.get("times") ?? 1));
+        return reply(res, 200, { ok: true });
+      }
+      if (path === "/_s3/age") {
+        const key = u.searchParams.get("key");
+        for (const [k, o] of s3.objects) if (!key || k === key) o.at = new Date(Date.parse(o.at) - Number(u.searchParams.get("ms"))).toISOString();
+        return reply(res, 200, { ok: true });
+      }
       if (path === "/_next") {
         const n = JSON.parse(req.body);
         for (let i = 0; i < (n.times ?? 1); i++) next.push(n);

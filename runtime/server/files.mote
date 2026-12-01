@@ -1,6 +1,11 @@
 // `file`: a model's field whose value is {id, name, type, size} and whose bytes
 // are a file in `files/` of the data folder, named by the id.
 //
+// With MOTE_FILES=s3://<bucket>/<folder>?… the bytes are in an S3-compatible
+// store instead (Cloudflare R2, AWS S3, …), each under `<folder>/<id>` (and a
+// kept picture under `<folder>/<id>.<kind>`), sent and served a piece at a
+// time: nothing of them is on the back end's disk (see "The store" below).
+//
 // A page sends one with `POST /file?name=<its name>` (the body is the bytes, as
 // they are; it is written to disk as it arrives, never held whole). It is then
 // "pending": a row of `mote_files` (in app.sqlite) that says whose it is. A
@@ -11,7 +16,7 @@
 // it goes when the row goes or the field is given another (FLD, FLG). A pending
 // file nobody took within the hour is swept.
 
-host Bun, process, require, crypto
+host Bun, process, require, crypto, URL, Headers, Response, AbortController, TESTM
 
 part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
   // What a file is, by the end of its name: what the page says it is counts for
@@ -43,6 +48,286 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
   // The pictures that may be kept beside a file, and the most one may be (2 MB).
   let fileKinds as flkd = ["thumb", "preview", "poster"]
   let fileDerivedMost as fldm = 2097152
+
+  // ---- The store: MOTE_FILES=s3://<bucket>/<folder>?endpoint=<url>&region=<r>&style=path|virtual
+  // The key that signs is MOTE_FILES_KEY_ID and MOTE_FILES_SECRET (else the AWS_ ones the
+  // host gives). Every request is signed with SigV4 (as the s3 extension signs, here with
+  // Bun's own hashes). Unset, the files are in `files/` as they always were.
+  let storeRead as flsr = undefined
+  let storeEnds as flse = new RegExp(r"^/+|/+$", "g")
+  let storeOdd as flso = new RegExp("[!'()*]", "g")
+  let storeStamp as flst2 = new RegExp(r"[-:]|\.\d{3}", "g")
+  let storeCode as flsc = new RegExp("<Code>([^<]*)</Code>")
+  // A part of a file sent in parts: 8 MB, every part but the last the same size (R2 asks
+  // that; S3 and R2 both take 5 MB at least).
+  let storePart as flpt = 8388608
+  let storeListed as flsl = 0
+
+  fn fileStore() as FLST
+    if storeRead == undefined
+      storeRead = none
+      let text = process.env.MOTE_FILES ?? ""
+      // (`mote test` keeps its files on disk, whatever the setting says.)
+      if text && typeof TESTM == "undefined"
+        storeRead = storeSetting(text)
+    return storeRead
+
+  fn storeSetting(text) as flss
+    let shown = JSON.stringify(text.split("?")[0])
+    let given = none
+    try
+      given = new URL(text)
+    catch
+      given = none
+    if !given || given.protocol != "s3:" || !given.hostname
+      badSetting("MOTE_FILES names a bucket and a folder in it, as `s3://shop-files/app?endpoint=https://<account>.r2.cloudflarestorage.com`, not " + shown)
+    let words = {}
+    for [word, value] in given.searchParams
+      if !["endpoint", "region", "style"].includes(word) || !value
+        badSetting("MOTE_FILES has no `" + word + "=` (after the `?` it takes: endpoint=…, region=…, style=path or style=virtual)")
+      words[word] = value
+    let scheme = "https://"
+    let host = ""
+    if words.endpoint
+      let at = none
+      try
+        at = new URL(words.endpoint)
+      catch
+        at = none
+      if !at || (at.protocol != "https:" && at.protocol != "http:")
+        badSetting("MOTE_FILES's `endpoint` is the store's address, as `https://<account>.r2.cloudflarestorage.com`, not " + JSON.stringify(words.endpoint))
+      scheme = at.protocol + "//"
+      host = at.host
+    let region = words.region ?? (words.endpoint ? "auto" : (process.env.AWS_REGION || "us-east-1"))
+    if !words.endpoint
+      host = "s3." + region + ".amazonaws.com"
+    if words.style && words.style != "path" && words.style != "virtual"
+      badSetting("MOTE_FILES's `style` is `path` or `virtual`, not " + JSON.stringify(words.style))
+    let virtual = words.style ? words.style == "virtual" : !words.endpoint
+    let id = process.env.MOTE_FILES_KEY_ID ?? ""
+    let secret = process.env.MOTE_FILES_SECRET ?? ""
+    let token = ""
+    if !id && !secret
+      id = process.env.AWS_ACCESS_KEY_ID ?? ""
+      secret = process.env.AWS_SECRET_ACCESS_KEY ?? ""
+      token = process.env.AWS_SESSION_TOKEN ?? ""
+    if !id || !secret
+      badSetting("MOTE_FILES needs the store's key: MOTE_FILES_KEY_ID and MOTE_FILES_SECRET (or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY), both set")
+    LOGS(secret)
+    LOGS(token)
+    let folder = decodeURIComponent(given.pathname).replace(storeEnds, "")
+    return {bucket: decodeURIComponent(given.hostname), folder, scheme, host, region, virtual, id, secret, token}
+
+  // The key a file (or a picture kept beside it: `<id>.thumb`) is kept under.
+  fn storeKey(name) as flsk
+    let s = fileStore()
+    return s.folder ? s.folder + "/" + name : name
+
+  fn storeEnc(text) as flsx = encodeURIComponent(text).replace(storeOdd, c => "%" + c.charCodeAt(0).toString(16).toUpperCase())
+
+  // What the store said when it refused: its `<Code>`, and a failure that says so (never the key).
+  fn storeRefused(what, answer) as flsf
+    let text = ""
+    try
+      text = wait answer.text()
+    catch
+      text = ""
+    let code = storeCode.exec(text)?.[1] ?? ""
+    return Object.assign(Error("the file store refused to " + what + " (" + answer.status + (code ? " " + code : "") + ")"), {status: answer.status, code})
+
+  // One signed request. `key`: the object's key (none: the bucket itself); `query`: pairs;
+  // `more`: headers sent unsigned (range, content-type); `body`: bytes or none.
+  // A request that may be asked again is, twice, where the store was busy or did not answer.
+  // `stream`: the answer's body is read by whoever asked, so no time limit is set on it (only
+  // on the store's first answer).
+  fn storeAsk(method, key, query, more, body, stream) as flsq
+    let s = fileStore()
+    let hashes = require("node:crypto")
+    let path = s.virtual ? "/" + (key ?? "") : "/" + s.bucket + (key == none ? "" : "/" + key)
+    let canon = path.split("/").map(storeEnc).join("/")
+    let host = s.virtual ? s.bucket + "." + s.host : s.host
+    let pairs = query.map(([k, v]) => [storeEnc(k), storeEnc(v)]).sort((a, b) => a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : 1)))
+    let q = pairs.map(([k, v]) => k + "=" + v).join("&")
+    let sha = data => hashes.createHash("sha256").update(data).digest("hex")
+    let mac = (k, data) => hashes.createHmac("sha256", k).update(data).digest()
+    let payload = sha(body ?? new Uint8Array(0))
+    let tries = method == "POST" ? 1 : 3
+    for n in 0..tries
+      let stamp = new Date().toISOString().replace(storeStamp, "")
+      let day = stamp.slice(0, 8)
+      let signed = {host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
+      if s.token
+        signed["x-amz-security-token"] = s.token
+      let names = Object.keys(signed).sort()
+      let canonical = [method, canon, q, names.map(name => name + ":" + signed[name] + "\n").join(""), names.join(";"), payload].join("\n")
+      let scope = day + "/" + s.region + "/s3/aws4_request"
+      let signing = mac(mac(mac(mac("AWS4" + s.secret, day), s.region), "s3"), "aws4_request")
+      let signature = mac(signing, ["AWS4-HMAC-SHA256", stamp, scope, sha(canonical)].join("\n")).toString("hex")
+      let headers = {...more, "x-amz-content-sha256": payload, "x-amz-date": stamp, authorization: "AWS4-HMAC-SHA256 Credential=" + s.id + "/" + scope + ", SignedHeaders=" + names.join(";") + ", Signature=" + signature}
+      if s.token
+        headers["x-amz-security-token"] = s.token
+      let stop = new AbortController()
+      let timer = setTimeout(() => stop.abort(), 120000)
+      let answer = none
+      try
+        // (The bytes as they are kept: never a body the store or Bun would unpack on the way.)
+        answer = wait fetch(s.scheme + host + canon + (q ? "?" + q : ""), {method, headers: {"accept-encoding": "identity", ...headers}, body: body ?? undefined, signal: stop.signal, redirect: "manual", decompress: false})
+        if !stream
+          // (Read whole here, inside the time allowed: what the caller reads is small, or nothing.)
+          let bytes = new Uint8Array(wait answer.arrayBuffer())
+          answer = new Response(method == "HEAD" || answer.status == 204 || answer.status == 304 ? none : bytes, {status: answer.status, headers: answer.headers})
+      catch e
+        answer = none
+        if n == tries - 1
+          throw Error("the file store did not answer (" + method + "): " + (e?.name == "AbortError" ? "no answer in 120 s" : (e?.message ?? e)))
+      finally
+        clearTimeout(timer)
+      if answer && ((answer.status < 500 && answer.status != 429) || n == tries - 1)
+        return answer
+      if answer && stream
+        answer.body?.cancel()
+      wait new Promise(done => setTimeout(done, 200 * (n + 1)))
+
+  // Bytes kept under a key, as one request.
+  fn storePut(key, bytes, type) as flsp2
+    let answer = wait storeAsk("PUT", key, [], type ? {"content-type": type} : {}, bytes, false)
+    if !answer.ok
+      throw wait storeRefused("keep a file", answer)
+
+  // A file that comes a piece at a time (`pieces`: what `for wait` reads), kept as it
+  // comes: up to a part's size in one request, else in parts of 8 MB, one part held at a
+  // time. `each(n)` is told the size so far, and may throw (a file over the cap): then
+  // what was sent of it is let go of. Gives the size.
+  fn storeStream(key, type, pieces, each) as flsm
+    let part = new Uint8Array(storePart)
+    let fill = 0
+    let size = 0
+    let upload = ""
+    let tags = []
+    let sendPart = async bytes =>
+      if !upload
+        let begun = wait storeAsk("POST", key, [["uploads", ""]], type ? {"content-type": type} : {}, none, false)
+        if !begun.ok
+          throw wait storeRefused("begin a file sent in parts", begun)
+        upload = new RegExp("<UploadId>([^<]+)</UploadId>").exec(wait begun.text())?.[1] ?? ""
+        if !upload
+          throw Error("the file store began no upload in parts")
+      let sent = wait storeAsk("PUT", key, [["partNumber", String(tags.length + 1)], ["uploadId", upload]], {}, bytes, false)
+      if !sent.ok
+        throw wait storeRefused("keep part " + (tags.length + 1) + " of a file", sent)
+      tags.push(sent.headers.get("etag") ?? "")
+    try
+      for wait chunk in pieces
+        size += chunk.length
+        each(size)
+        let at = 0
+        while at < chunk.length
+          let n = Math.min(chunk.length - at, storePart - fill)
+          part.set(chunk.subarray(at, at + n), fill)
+          fill += n
+          at += n
+          if fill == storePart
+            wait sendPart(part)
+            fill = 0
+      if !upload
+        wait storePut(key, part.subarray(0, fill), type)
+        return size
+      if fill > 0
+        wait sendPart(part.subarray(0, fill))
+      let list = tags.map((tag, i) => "<Part><PartNumber>" + (i + 1) + "</PartNumber><ETag>" + tag.replaceAll("&", "&amp;").replaceAll("\"", "&quot;") + "</ETag></Part>").join("")
+      let done = wait storeAsk("POST", key, [["uploadId", upload]], {"content-type": "application/xml"}, new TextEncoder().encode("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">" + list + "</CompleteMultipartUpload>"), false)
+      // (S3 may answer 200 and say in the body that it failed.)
+      let said = wait done.clone().text()
+      if !done.ok || said.includes("<Error>")
+        throw wait storeRefused("finish a file sent in parts", done)
+      upload = ""
+      return size
+    finally
+      if upload
+        storeAsk("DELETE", key, [["uploadId", upload]], {}, none, false).catch(e => logFailure("mote (files)", "letting go of an upload in parts", e))
+
+  // The answer to a GET (a piece, with `range`), its body unread; or none where there is nothing at the key.
+  fn storeGet(key, range) as flsg
+    let answer = wait storeAsk("GET", key, [], range ? {range} : {}, none, true)
+    if answer.status == 404
+      answer.body?.cancel()
+      return none
+    if answer.status != (range ? 206 : 200)
+      answer.body?.cancel()
+      throw wait storeRefused("give a file", answer)
+    return answer
+
+  fn storeHas(key) as flsh
+    let answer = wait storeAsk("HEAD", key, [], {}, none, false)
+    if answer.status == 404
+      return false
+    if !answer.ok
+      throw wait storeRefused("look at a file", answer)
+    return true
+
+  fn storeDelete(key) as flsd2
+    let answer = wait storeAsk("DELETE", key, [], {}, none, false)
+    if !answer.ok && answer.status != 404
+      throw wait storeRefused("delete a file", answer)
+
+  // A file and the pictures kept beside it, taken out of the store.
+  fn storeRemove(id) as flsr2
+    for name in [id, ...fileKinds.map(kind => id + "." + kind)]
+      wait storeDelete(storeKey(name))
+
+  // Every key in the folder, page by page (ListObjectsV2): [{key, at}].
+  fn storeList() as flsl2
+    let s = fileStore()
+    let out = []
+    let token = ""
+    let prefix = s.folder ? s.folder + "/" : ""
+    while true
+      let query = [["list-type", "2"]]
+      if prefix
+        query.push(["prefix", prefix])
+      if token
+        query.push(["continuation-token", token])
+      let answer = wait storeAsk("GET", none, query, {}, none, false)
+      if !answer.ok
+        throw wait storeRefused("list the files", answer)
+      let text = wait answer.text()
+      let unxml = t => t.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", "\"").replaceAll("&apos;", "'").replaceAll("&amp;", "&")
+      for c in text.split("<Contents>").slice(1)
+        let key = unxml(new RegExp("<Key>([^<]*)</Key>").exec(c)?.[1] ?? "")
+        let at = Date.parse(new RegExp("<LastModified>([^<]*)</LastModified>").exec(c)?.[1] ?? "")
+        out.push({key: key.slice(prefix.length), at: at > 0 ? at : 0})
+      token = unxml(new RegExp("<NextContinuationToken>([^<]*)</NextContinuationToken>").exec(text)?.[1] ?? "")
+      if !text.includes("<IsTruncated>true</IsTruncated>") || !token
+        return out
+
+  // `files.path(f)` with the store: the file is brought to this machine, into
+  // `files-cache/` of the data folder (written as it comes, given its name once
+  // whole), and that path is given. One there already is used again; the sweep
+  // takes away what has not been asked for in an hour.
+  fn storeLocal(id) as flsc2
+    let fs = require("node:fs")
+    let dir = dataFolder() + "/files-cache"
+    fs.mkdirSync(dir, {recursive: true})
+    let path = dir + "/" + id
+    if fs.existsSync(path)
+      let now = new Date()
+      fs.utimesSync(path, now, now)
+      return path
+    let answer = wait storeGet(storeKey(id), "")
+    if !answer
+      throw fileSaid("there is no such file", 422)
+    let part = path + "." + crypto.randomUUID().slice(0, 8) + ".part"
+    let writer = Bun.file(part).writer()
+    try
+      for wait chunk in answer.body
+        writer.write(chunk)
+        wait writer.flush()
+      wait writer.end()
+      fs.renameSync(part, path)
+    catch e
+      fs.rmSync(part, {force: true})
+      throw e
+    return path
 
   fn fileDir() as fldr
     let dir = modelFolder() + "/files"
@@ -80,6 +365,8 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
 
   // The table, made when the models' database is opened; and the sweep begun.
   fn fileStart() as FLS
+    // (A store that is wrongly said stops the back end here, as it starts.)
+    fileStore()
     wait modelRun("CREATE TABLE IF NOT EXISTS mote_files (id TEXT PRIMARY KEY, owner TEXT, name TEXT, type TEXT, size INTEGER, at INTEGER, held INTEGER)", [])
     if !fileSwept
       fileSwept = true
@@ -100,7 +387,7 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
   // time. What another is still receiving is a `.part` it writes to as it
   // arrives, and a file it has just written is new: neither is an hour old.)
   fn fileSweep() as flsp
-    if !sharedSetting()
+    if !sharedSetting() && !(fileStore() && pgSetting())
       return wait fileSweepNow()
     if wait LEASE("files", 60000)
       try
@@ -109,20 +396,88 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
         wait LEASED("files")
 
   fn fileSweepNow() as flsn2
+    if fileStore()
+      return wait storeSweep()
     let fs = require("node:fs")
     let dir = fileDir()
     let old = NOW() - 3600000
+    // (A pending file this back end, or another at the database, recorded and nobody took: its row, then its bytes.)
     let known = wait fileTurn(async () =>
       let stale = wait modelRun("SELECT id FROM mote_files WHERE held = 0 AND at < ?", [old])
       for row in stale
         wait modelRun("DELETE FROM mote_files WHERE id IS ?", [row.id])
+        if fileId.test(String(row.id))
+          fs.rmSync(dir + "/" + row.id, {force: true})
       let rows = wait modelRun("SELECT id FROM mote_files", [])
       return new Set(rows.map(row => row.id))
     )
+    let unknown = []
     for name in fs.readdirSync(dir)
-      // (A file's derived pictures, `<id>.thumb`, are known by its id.)
-      if !known.has(name.split(".")[0]) && fs.statSync(dir + "/" + name).mtimeMs < old
+      let at = 0
+      try
+        at = fs.statSync(dir + "/" + name).mtimeMs
+      catch
+        continue
+      if at >= old
+        continue
+      // (A file still being received is `<id>.part`, written to as it comes: one an hour still is was cut short.)
+      if name.endsWith(".part") && fileId.test(name.split(".")[0])
         fs.rmSync(dir + "/" + name, {force: true})
+      // (A file's derived pictures, `<id>.thumb`, are known by its id.)
+      else if !known.has(name.split(".")[0])
+        unknown.push(name)
+    wait fileUnknown("files/ in " + modelFolder(), unknown, async name => fs.rmSync(dir + "/" + name, {force: true}))
+
+  // Files no row of `mote_files` knows (an hour old at least) are never taken away of the
+  // sweep's own accord: a table that is empty or behind (set up by hand, restored from an older
+  // backup, rows not moved yet, the wrong MOTE_SQL) would otherwise lose every file people
+  // kept. They are counted and said in the log (once for each count), and taken away only
+  // where MOTE_FILES_SWEEP_UNKNOWN=1 says, after someone has looked.
+  let fileUnknownSaid as flus2 = -1
+  fn fileUnknown(where, names, remove) as fluk
+    if process.env.MOTE_FILES_SWEEP_UNKNOWN == "1"
+      for name in names
+        wait remove(name)
+      if names.length
+        logLine("warn", "stored files no row knows were taken away (MOTE_FILES_SWEEP_UNKNOWN=1)", none, {where, count: names.length})
+      return
+    if names.length != fileUnknownSaid && (names.length || fileUnknownSaid > 0)
+      fileUnknownSaid = names.length
+      if names.length
+        logLine("warn", "stored files no row knows: kept", none, {where, count: names.length, first: names.slice(0, 5), words: "none was taken away. If the database is the right one and whole, start the back end with MOTE_FILES_SWEEP_UNKNOWN=1 and they are taken away as it starts"})
+
+  // The sweep, with the store: a pending file nobody took within the hour, and a
+  // file a row let go of whose bytes are still there (`held = 2`: the store did not
+  // answer when the row's turn was kept, or the back end stopped first), are taken out
+  // of the store, then out of `mote_files`. Once as the back end starts and then once a
+  // day, the folder in the store is listed, and a key no row of `mote_files` knows that
+  // is an hour old goes too (what a stop between two steps left). And what `files.path`
+  // brought here and nobody asked for in an hour.
+  fn storeSweep() as flsw2
+    let old = NOW() - 3600000
+    let rows = wait fileTurn(() => modelRun("SELECT id FROM mote_files WHERE (held = 0 AND at < ?) OR (held = 2 AND at < ?)", [old, NOW() - 60000]))
+    for row in rows
+      if fileId.test(String(row.id))
+        wait storeRemove(row.id)
+        wait fileTurn(() => modelRun("DELETE FROM mote_files WHERE id IS ? AND held != 1", [row.id]))
+    if NOW() - storeListed > 86400000
+      storeListed = NOW()
+      let known = new Set((wait fileTurn(() => modelRun("SELECT id FROM mote_files", []))).map(row => row.id))
+      let unknown = []
+      for one in wait storeList()
+        // (Only a key of the form the store is written with: anything else in the folder is let be.)
+        let [id, kind] = one.key.split(".")
+        if fileId.test(id) && (kind == undefined || fileKinds.includes(kind)) && one.key.split(".").length <= 2 && !known.has(id) && one.at < old
+          unknown.push(one.key)
+      wait fileUnknown(storeKey(""), unknown, name => storeDelete(storeKey(name)))
+    let fs = require("node:fs")
+    let cache = dataFolder() + "/files-cache"
+    for name in (fs.existsSync(cache) ? fs.readdirSync(cache) : [])
+      try
+        if fs.statSync(cache + "/" + name).mtimeMs < old
+          fs.rmSync(cache + "/" + name, {force: true})
+      catch
+        continue
 
   // `POST /file?name=…`: the body is written to disk as it arrives; one over
   // the cap is stopped there, and what was written of it is taken away.
@@ -131,6 +486,11 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
     let over = () => fileSaid(`a file is ${most} bytes at most`, 413)
     if +(req.headers.get("content-length") ?? 0) > most
       throw over()
+    if fileStore()
+      return wait storeTake(url.searchParams.get("name"), user?.id, req.body ?? [], size =>
+        if size > most
+          throw over()
+      )
     let fs = require("node:fs")
     let id = crypto.randomUUID().replaceAll("-", "")
     let path = fileDir() + "/" + id
@@ -164,19 +524,62 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
     let bytes = typeof data == "string" ? new TextEncoder().encode(data) : data
     if !(bytes instanceof Uint8Array)
       throw fileSaid("files.keep takes bytes or text, and a name", 422)
+    if fileStore()
+      return wait storeTake(name, modelMe(), [bytes], size => none)
     let id = crypto.randomUUID().replaceAll("-", "")
     wait Bun.write(fileDir() + "/" + id, bytes)
     return wait fileRecord(id, modelMe(), name, bytes.length)
 
+  // A file kept in the store. Its row in `mote_files` is written first, pending, so
+  // that whatever happens next nothing in the store is unknown to it: the bytes are
+  // then sent (as they come), and the row given their size. One that fails on the way
+  // is taken out of both; one cut short by a stop is a pending row the sweep clears.
+  fn storeTake(given, owner, pieces, each) as flsk2
+    let id = crypto.randomUUID().replaceAll("-", "")
+    let name = fileName(given)
+    let type = fileType(name)
+    wait fileTurn(() => modelRun("INSERT INTO mote_files (id, owner, name, type, size, at, held) VALUES (?, ?, ?, ?, ?, ?, 0)", [id, owner ?? none, name, type, 0, NOW()]))
+    let size = 0
+    try
+      size = wait storeStream(storeKey(id), type, pieces, each)
+    catch e
+      wait fileTurn(() => modelRun("DELETE FROM mote_files WHERE id IS ?", [id]))
+      storeDelete(storeKey(id)).catch(e => logFailure("mote (files)", "taking away a file not kept whole", e))
+      throw e
+    let still = wait fileTurn(async () =>
+      let rows = wait modelRun("SELECT id FROM mote_files WHERE id IS ? AND held = 0", [id])
+      if rows.length
+        wait modelRun("UPDATE mote_files SET size = ?, at = ? WHERE id IS ?", [size, NOW(), id])
+      return rows.length > 0
+    )
+    // (Swept while it was coming, over an hour: it is not kept.)
+    if !still
+      wait storeDelete(storeKey(id))
+      throw fileSaid("the file took too long to send", 408)
+    return {id, name, type, size, url: ""}
+
   // `files.path(f)`: where a file's bytes are on the back end's machine.
+  // (With the store, the file is brought here first: `storeLocal`.)
   fn filePath(value) as FLP
+    if fileStore()
+      return storeLocal(fileIdOf(value))
+    return fileDiskPath(value)
+
+  fn fileIdOf(value) as flio
     if !value || !fileId.test(String(value.id))
       throw fileSaid("that is not a file", 422)
-    return fileDir() + "/" + value.id
+    return value.id
+
+  fn fileDiskPath(value) as fldp = fileDir() + "/" + fileIdOf(value)
 
   // `files.bytes(f)`: a file's bytes, whole.
   fn fileBytes(value) as FLB
-    let file = Bun.file(filePath(value))
+    if fileStore()
+      let answer = wait storeGet(storeKey(fileIdOf(value)), "")
+      if !answer
+        throw fileSaid("there is no such file", 422)
+      return new Uint8Array(wait answer.arrayBuffer())
+    let file = Bun.file(fileDiskPath(value))
     if !(wait file.exists())
       throw fileSaid("there is no such file", 422)
     return new Uint8Array(wait file.arrayBuffer())
@@ -199,7 +602,8 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
   // the file's address with `/<kind>` after it, to whoever may read the row.
   // It goes when the file goes. Kept again, it takes the last one's place.
   fn fileDerive(value, kind, data) as FLV
-    let path = filePath(value)
+    let store = fileStore()
+    let path = store ? fileIdOf(value) : fileDiskPath(value)
     if !fileKinds.includes(kind)
       throw fileSaid("files.derive keeps a \"thumb\", a \"preview\" or a \"poster\"", 422)
     if !(data instanceof Uint8Array) || !fileSniff(data)
@@ -208,8 +612,11 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
     if data.length > most
       throw fileSaid(`a derived picture is ${most} bytes at most`, 413)
     let rows = wait fileTurn(() => modelRun("SELECT id FROM mote_files WHERE id IS ?", [value.id]))
-    if !rows.length || !(wait Bun.file(path).exists())
+    if !rows.length || !(wait (store ? storeHas(storeKey(value.id)) : Bun.file(path).exists()))
       throw fileSaid("there is no such file", 422)
+    if store
+      wait storePut(storeKey(value.id + "." + kind), data, fileSniff(data)[0])
+      return none
     wait Bun.write(path + "." + kind, data)
     return wait none
 
@@ -232,11 +639,23 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
   // The picture kept beside a file (`…/thumb`), for whoever passed the row's rule.
   fn fileServeDerived(req, id, kind) as flvd
     let plain = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
-    let file = Bun.file(fileDir() + "/" + id + "." + kind)
-    let is = fileKinds.includes(kind) && (wait file.exists()) ? fileSniff(new Uint8Array(wait file.slice(0, 16).arrayBuffer())) : none
+    let file = none
+    let is = none
+    let etag = ""
+    if fileStore()
+      // (From the store, whole: one is 2 MB at most. Its tag is of its bytes, as no time is kept with it.)
+      let answer = fileKinds.includes(kind) ? wait storeGet(storeKey(id + "." + kind), "") : none
+      file = answer ? new Uint8Array(wait answer.arrayBuffer()) : none
+      is = file ? fileSniff(file) : none
+      if is
+        etag = `"${id}.${kind}.${file.length}.${require("node:crypto").createHash("sha256").update(file).digest("hex").slice(0, 16)}"`
+    else
+      file = Bun.file(fileDir() + "/" + id + "." + kind)
+      is = fileKinds.includes(kind) && (wait file.exists()) ? fileSniff(new Uint8Array(wait file.slice(0, 16).arrayBuffer())) : none
+      if is
+        etag = `"${id}.${kind}.${file.size}.${Math.floor(file.lastModified)}"`
     if !is
       return new Response("not found", {status: 404, headers: plain})
-    let etag = `"${id}.${kind}.${file.size}.${Math.floor(file.lastModified)}"`
     let headers = new Headers({
       "content-type": is[0]
       "content-disposition": `inline; filename="${kind}.${is[1]}"`
@@ -248,7 +667,7 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
     })
     if req.headers.get("if-none-match") == etag
       return new Response(none, {status: 304, headers})
-    headers.set("content-length", String(file.size))
+    headers.set("content-length", String(file.size ?? file.length))
     return new Response(req.method == "HEAD" ? none : file, {status: 200, headers})
 
   // A row takes a file: the value its field keeps. Only a pending file, and, when
@@ -269,7 +688,11 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
   // A row lets a file go (in the row's own turn: undone if the turn is).
   fn fileDrop(value) as FLD
     if value && typeof value.id == "string"
-      wait modelRun("DELETE FROM mote_files WHERE id IS ?", [value.id])
+      // (With the store, the row stays, marked to go, until its bytes are out of the store: `fileGone`, or the sweep.)
+      if fileStore()
+        wait modelRun("UPDATE mote_files SET held = 2, at = ? WHERE id IS ?", [NOW(), value.id])
+      else
+        wait modelRun("DELETE FROM mote_files WHERE id IS ?", [value.id])
 
   // Once a turn is kept: the bytes of every file a row let go are taken away.
   fn fileGone(schema, changes) as FLG
@@ -278,10 +701,24 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
       for key name in m.fields
         let before = change.before && change.before[name]
         let after = change.after && change.after[name]
-        if m.fields[name].file && before && before.id != (after && after.id) && fileId.test(String(before.id))
+        if m.fields[name].file && before && before.id != (after && after.id) && fileId.test(String(before.id)) && fileStore()
+          storeGone(before.id)
+        else if m.fields[name].file && before && before.id != (after && after.id) && fileId.test(String(before.id))
           require("node:fs").rmSync(fileDir() + "/" + before.id, {force: true})
           for kind in fileKinds
             require("node:fs").rmSync(fileDir() + "/" + before.id + "." + kind, {force: true})
+
+  // With the store: the bytes are taken out of it, then the row marked to go is.
+  // Nothing waits for this; one the store does not answer is left to the sweep.
+  // (Outside the turn just kept: its own turn, in a context of its own.)
+  fn storeGone(id) as flsg2
+    context.run({user: none, cookie: none}, async () =>
+      try
+        wait storeRemove(id)
+        wait fileTurn(() => modelRun("DELETE FROM mote_files WHERE id IS ? AND held = 2", [id]))
+      catch e
+        logFailure("mote (files)", "taking a file out of the store", e)
+    )
 
   // `GET /file/<Model>/<key>/<field>[/<name>[/<kind>]]`: the file that row's field holds
   // (or the picture of that kind kept beside it),
@@ -309,10 +746,12 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
       return missing()
     if given.length == 7
       return wait fileServeDerived(req, value.id, given[6])
-    let file = Bun.file(fileDir() + "/" + value.id)
-    if !(wait file.exists())
+    let store = fileStore()
+    let file = store ? none : Bun.file(fileDir() + "/" + value.id)
+    if !store && !(wait file.exists())
       return missing()
-    let size = file.size
+    // (With the store, the size is the one the row keeps: the bytes under an id never change.)
+    let size = store ? Math.max(0, +value.size || 0) : file.size
     // (What it is, and whether it may be shown in place, come from the name it was kept under: never from the address.)
     let type = String(value.type)
     let inline = fileInline.test(type) && !url.searchParams.has("download")
@@ -359,6 +798,12 @@ part FILE needs DATA CTX LOG CLK uses MD AUTH MSH
       status = 206
       headers.set("content-range", `bytes ${from}-${to}/${size}`)
     headers.set("content-length", String(to - from + 1))
+    if store
+      // (Streamed from the store as it comes, a piece asked of it as the browser asked: never held whole.)
+      if req.method == "HEAD"
+        return (wait storeHas(storeKey(value.id))) ? new Response(none, {status, headers}) : missing()
+      let answer = wait storeGet(storeKey(value.id), status == 206 ? `bytes=${from}-${to}` : "")
+      return answer ? new Response(answer.body, {status, headers}) : missing()
     if req.method == "HEAD"
       return new Response(none, {status, headers})
     return new Response(status == 206 ? file.slice(from, to + 1) : file, {status, headers})

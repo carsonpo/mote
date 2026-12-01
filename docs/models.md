@@ -1043,8 +1043,9 @@ answered with status 422. (`taken` is the one kind among them that is not
 
 ### Files
 
-A field of type `file` keeps a file: its bytes in the data folder, and in the
-row a small record of it.
+A field of type `file` keeps a file: its bytes in the data folder (or in an
+object store: [`MOTE_FILES`](back-end.md#stored-files-in-an-object-store)),
+and in the row a small record of it.
 
 ```mote
 // docs: whole
@@ -1137,7 +1138,10 @@ column gap=8 padding=16 drop=dropped
 - **It goes when the row goes**: removed, taken by a `cascade`, or the field
   given another file or none. If the turn the row was changed in is undone
   (an `atomic` block that failed), the file stays.
-- **A file sent and never taken** by a row is removed after an hour.
+- **A file sent and never taken** by a row is removed after an hour. A
+  file no row of `mote_files` knows at all is kept and counted in the log,
+  never removed unless the back end is told to
+  ([back-end.md](back-end.md#files-no-row-knows)).
 - **Sending needs someone signed in**, in a program that signs people in.
   Who may *attach* is the model's `add` and `change` rules, as for any field;
   a rule may name it (`change photo if id == me`).
@@ -1145,7 +1149,9 @@ column gap=8 padding=16 drop=dropped
   larger one is refused (`a file is … bytes at most`) and nothing of it is
   kept. A file is written to disk as it arrives and read from disk as it is
   sent: the back end never holds one whole, whatever its size (400 MB up and
-  down was measured at 30 MB over what the back end holds at rest).
+  down was measured at 30 MB over what the back end holds at rest). With
+  the files in a store, the same: it is sent to the store 8 MB at a time
+  as it arrives, and to the browser as the store sends it.
 
 What a browser is told with a file, and why:
 
@@ -1210,7 +1216,7 @@ In a `server fn`:
 |---|---|
 | `files.keep(data, name)` | A `file`, from bytes or text the back end has: to put in a row. |
 | `files.bytes(f)` | The bytes of a row's file, whole. |
-| `files.path(f)` | Where they are on the back end's machine: for `proc.run`. |
+| `files.path(f)` | Where they are on the back end's machine: for `proc.run`. (With the files in a store, they are brought there first: [back-end.md](back-end.md#stored-files-in-an-object-store).) |
 | `files.derive(f, "thumb", bytes)` | Keeps a picture made from the file beside it ([below](#a-picture-kept-beside-a-file)). |
 
 All four wait and can fail. They are the back end's alone (`H092` in the
@@ -1319,8 +1325,12 @@ column gap=8 padding=16
   for something small; a `file` for everything else. A `live` value cannot
   hold bytes (`H096`).
 - **Where they are kept**: `files/` in the data folder, each under its id,
-  and the table `mote_files` in `app.sqlite`. Nothing in the data folder is
-  ever served as a file of the page's, wherever that folder is.
+  and the table `mote_files` in `app.sqlite` (in Postgres with
+  `MOTE_SQL=postgres://…`). Nothing in the data folder is
+  ever served as a file of the page's, wherever that folder is. With
+  `MOTE_FILES=s3://<bucket>/<folder>?endpoint=…`, the bytes are in that
+  bucket instead, each under `<folder>/<id>`, and nothing of them is on
+  the back end's disk ([back-end.md](back-end.md#stored-files-in-an-object-store)).
 
 ### In a server fn, and hooks
 

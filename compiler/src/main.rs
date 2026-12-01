@@ -247,11 +247,14 @@ const HELP: &str = "mote: .mote in, static HTML out
              [--strict]            what is only a warning (a `server fn` with no `requires`) is an error
              [--access [Name]]     who may do what: every model operation, call and route with its rule, in
                                    words, and what is worth a look (one model or call: its name; --json: as data)
+             [--disk]              what the back end keeps on its own disk, and what keeps each elsewhere
              [--against other]     against another program (its entry, or its dist/server/api.json): the models
                                    both keep in one database (MOTE_SQL), and its `extern server fn`s
   mote test  [entry] [words] [--json]  run the program's `test` blocks (those whose name has the words): Bun runs them
   mote migrate [entry] --plan      the SQL the models' last changes ask of a database, and nothing done
                [--drop Name.field] say that a removed field (or model: Name) may go, with what it held
+  mote migrate [entry] --to postgres [--data dir] [--dry-run] [--replace]
+                                   move the data folder's SQLite stores to MOTE_SQL's Postgres, checked
   mote restore <snapshot> <data>   put a snapshot's databases and files (MOTE_BACKUP) back into a data folder; stop the back end first
   mote editor [name]               set an editor up for Mote: vscode, cursor, neovim, vim, helix, emacs…
 mote drive [--out file]          the driver for a built page (real taps, keys and swipes; no waits): prints it, or writes it
@@ -263,6 +266,57 @@ mote drive [--out file]          the driver for a built page (real taps, keys an
   mote --version                   which version this is
 ";
 
+/// `mote migrate app.mote --to postgres --data data`: the program built as the mover, which Bun
+/// runs with the data folder as MOTE_DATA and MOTE_SQL (and MOTE_SQL_DIRECT, MOTE_SQL_CA,
+/// MOTE_ACCOUNTS) as they are set; what it prints is the report, and its status the command's.
+fn migrate_to(entry: &std::path::Path, data: Option<PathBuf>, replace: bool, dry: bool) -> ExitCode {
+    let o = match build::compile_move(entry) {
+        Ok(o) => o,
+        Err(errs) => return report(&errs, false),
+    };
+    let Some((code, _, _)) = o.server.filter(|_| o.models.is_some()) else {
+        eprintln!(
+            "mote: {} keeps no models, so nothing of it is kept in Postgres: there is nothing to move",
+            entry.display()
+        );
+        return ExitCode::FAILURE;
+    };
+    if o.models.as_ref().is_some_and(|m| !m.pending.is_empty()) {
+        eprintln!("mote: schema.lock is behind the source ({} statement(s) the data has not run: `mote migrate --plan`). Move the data the deployed build wrote, with the source that built it", o.models.as_ref().map_or(0, |m| m.pending.len()));
+        return ExitCode::FAILURE;
+    }
+    let data =
+        data.or_else(|| std::env::var_os("MOTE_DATA").map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("data"));
+    if !data.is_dir() {
+        eprintln!("mote: --data {}: there is no such folder", data.display());
+        return ExitCode::FAILURE;
+    }
+    let dir = std::env::temp_dir().join(format!("mote-move-{}", std::process::id()));
+    let main = dir.join("main.js");
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&main, code)) {
+        eprintln!("mote: can't write {}: {e}", main.display());
+        return ExitCode::FAILURE;
+    }
+    let mut bun = std::process::Command::new("bun");
+    bun.arg(&main).env("MOTE_DATA", &data).env("MOTE_LOG", std::env::var("MOTE_LOG").unwrap_or_else(|_| "warn".into()));
+    if replace {
+        bun.arg("--replace");
+    }
+    if dry {
+        bun.arg("--dry-run");
+    }
+    let status = bun.status();
+    let _ = std::fs::remove_dir_all(&dir);
+    match status {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("mote: the data is moved by Bun, and `bun` could not be started: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V" | "version")) {
@@ -273,9 +327,13 @@ fn main() -> ExitCode {
     let (mut out, mut port, mut json, mut single, mut perf) = (PathBuf::from("dist"), 4870u16, false, false, false);
     let mut server = false;
     let (mut plan, mut drops) = (false, Vec::new());
+    // `mote migrate --to postgres`: where to, the data folder, and its two words.
+    let (mut to, mut data, mut replace, mut dry): (Option<String>, Option<PathBuf>, bool, bool) =
+        (None, None, false, false);
     let mut strict = false;
     let (mut api, mut against) = (false, Vec::new());
     let (mut access, mut access_name): (bool, Option<String>) = (false, None);
+    let mut disk = false;
     let mut check_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
@@ -286,7 +344,22 @@ fn main() -> ExitCode {
             "--strict" => strict = true,
             "--server" => server = true,
             "--plan" => plan = true,
+            "--replace" => replace = true,
+            "--dry-run" => dry = true,
+            "--to" | "--data" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("mote: {} needs a value: `mote migrate app.mote --to postgres --data data`", args[i]);
+                    return ExitCode::from(2);
+                };
+                if args[i] == "--to" {
+                    to = Some(v.clone());
+                } else {
+                    data = Some(PathBuf::from(v));
+                }
+                i += 1;
+            }
             "--api" => api = true,
+            "--disk" => disk = true,
             // (`--access Invite`: one model or one call. A word that ends in `.mote` is the entry.)
             "--access" => {
                 access = true;
@@ -547,6 +620,25 @@ fn main() -> ExitCode {
         // What the models' changes ask of a database. `--plan` shows the SQL and writes
         // nothing; without it `schema.lock` is brought up to the source, and `--drop`
         // is the word that lets a removed field or model go.
+        // An app's data moved from its SQLite files to Postgres (MOTE_SQL), by the mover built
+        // from the program (runtime/server/move.mote).
+        Some("migrate") if to.is_some() => {
+            if to.as_deref() != Some("postgres") {
+                eprintln!("mote: --to takes `postgres` (the data folder's SQLite files, moved to MOTE_SQL's database)");
+                return ExitCode::from(2);
+            }
+            if !drops.is_empty() {
+                eprintln!(
+                    "mote: --drop is said to `mote migrate` without --to: change the schema first, then move the data"
+                );
+                return ExitCode::from(2);
+            }
+            migrate_to(&entry, data, replace, dry || plan)
+        }
+        Some("migrate") if replace || dry || data.is_some() => {
+            eprintln!("mote: --replace, --dry-run and --data go with --to postgres: `mote migrate app.mote --to postgres --data data`");
+            ExitCode::from(2)
+        }
         Some("migrate") => match build::compile_with(&entry, Mode::Single, &drops) {
             Ok(o) => {
                 let Some(m) = &o.models else {
@@ -587,6 +679,21 @@ fn main() -> ExitCode {
         // one back end makes to another.
         Some("check") if !against.is_empty() => check_against(&entry, &against, json),
         // Who may do what: a report, so the exit code is 0 for any program that compiles.
+        // What the back end keeps on its own disk (docs/back-end.md, "Containers with an ephemeral disk").
+        Some("check") if disk => match build::compile(&entry, Mode::Single) {
+            Ok(o) => {
+                let none = model::Schema::default();
+                let schema = o.models.as_ref().map(|m| &m.schema).unwrap_or(&none);
+                let Some(p) = &o.program else {
+                    println!("{}: no back end, so nothing kept on its disk", entry.display());
+                    return ExitCode::SUCCESS;
+                };
+                let report = access::survey(p, schema, &o.sources, &entry.display().to_string());
+                print!("{}", if json { report.disk_json() } else { report.disk_text() });
+                ExitCode::SUCCESS
+            }
+            Err(errs) => report(&errs, json),
+        },
         Some("check") if access => match build::compile(&entry, Mode::Single) {
             Ok(o) => {
                 let none = model::Schema::default();

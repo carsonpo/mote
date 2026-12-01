@@ -6,7 +6,7 @@
 //   node backend3.real.mjs <the data folder>
 import { parts } from "./backend3.parts.mjs";
 
-const base = "http://localhost:5750";
+const base = `http://localhost:${process.env.BACKEND3_PORT ?? 5750}`;
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const say = (what, got) => {
   for (const line of [].concat(got)) console.log(`${what}: ${typeof line == "string" ? line : JSON.stringify(line)}`);

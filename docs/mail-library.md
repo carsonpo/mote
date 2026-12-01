@@ -560,10 +560,30 @@ tls, sts}`, `status` one of `delivered`, `deferred` (try again later) and
 minutes, then 1, 2, 4, 8 and 16 hours, then a day at a time (`MAIL_RETRY`
 says other times, in ms, or the program's `fn mailRetrySchedule():
 number[]`); past the last, those still deferred are bounced ("given up
-after n tries"). Once every recipient is settled the file is deleted and the
-program's `fn mailDelivered(q: MailQueued, results: MailRecipient[]): bool`
-is told. `fn mailDeliverOptions(): MailDeliverOptions` gives the queue's
-options.
+after n tries"). Once every recipient is settled the row goes, and the
+message with it, and the program's `fn mailDelivered(q: MailQueued,
+results: MailRecipient[]): bool` is told. `fn mailDeliverOptions():
+MailDeliverOptions` gives the queue's options.
+
+**The queued message is a stored file**, `MailQueued.message` (a
+[`file`](models.md#files) field, kept with `files.keep`), and the file at
+`path` is taken away as it is queued. So a try is made by whichever back
+end takes the job, from an empty data folder too, and with
+[`MOTE_FILES`](back-end.md#stored-files-in-an-object-store) the message is
+in the object store, not on one machine's disk; the database's backups and
+`mote migrate --to postgres` carry it as any stored file. A file field
+rather than bytes on the row: a message with attachments may be tens of
+MB, which a row would carry into every read of the queue, and a store
+keeps it off the database. Each try writes it to `mail-out/<id>.eml` of
+the trying back end's data folder for the length of the try (the message
+is read whole once a try, as `files.bytes` reads). Rows queued by an
+earlier build, whose message is only the file at `path`, are carried by a
+`migrate` block as the new build first starts on the folder (where the
+file is on that back end's disk); one not carried is still tried from
+`path`. Tested by `tests/all.sh real_mail_handover`: a row queued as
+before, carried and delivered; and two back ends at one Postgres and one
+object store, the second, with an empty data folder, taking the try the
+first could not finish.
 
 **Bounces** (RFC 3464). `mailDsnRead(r)` reads one (a `multipart/report` of
 `message/delivery-status`) into `MailDsn {reportingMta, arrival,

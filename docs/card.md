@@ -367,6 +367,14 @@ MOTE_SQL=postgres://…?sslmode=require on several back ends of one program: mod
   writes one turn at a time of all of them; `live` by LISTEN/NOTIFY · behind a pooler (port 6543, ?pooler=transaction):
   MOTE_SQL_DIRECT for LISTEN, else polled · accounts, sessions, limit counts, notify's inbox and devices there too ·
   calls' rooms across back ends (MOTE_CALL_BEAT) · no fulltext yet  back-end.md#models-in-postgres
+mote migrate app.mote --to postgres --data data [--dry-run] [--replace]   an app's SQLite data into MOTE_SQL's Postgres (back
+  end stopped): schema as the back end makes it, rows in batches a second run goes on from, each table summed on both sides
+  · logs, facts and the push key (vapid.json → mote_vapid) too · files/ to MOTE_FILES's store when set, after the rows        back-end.md#moving-an-app-from-sqlite-to-postgres
+MOTE_FILES=s3://bucket/folder?endpoint=https://<acct>.r2.cloudflarestorage.com + MOTE_FILES_KEY_ID, MOTE_FILES_SECRET: a model's
+  files in R2/S3, not on disk; streamed both ways, Range; rules as before · a file no row knows is kept and counted, never
+  swept (MOTE_FILES_SWEEP_UNKNOWN=1 to) · a container's disk: back-end.md#containers-with-an-ephemeral-disk
+mote check --disk: what the back end keeps on its own disk · MOTE_DISK=ephemeral|kept: said as it starts (unset: under Postgres) ·
+  MOTE_VAPID (a secret): the push key; with Postgres it is one row, mote_vapid, for every back end
 MOTE_BACKUP="backups?every=1h&keep=30": snapshots of every database, the stored files and vapid.json (WAL; several processes),
   a folder a time; `mote restore <snapshot> <data folder>` puts one back (back end stopped)        back-end.md#snapshots
 server start            + a block: once, when the back end is up (nobody is signed in)
@@ -396,8 +404,9 @@ app "Shop" usage=on     · use "pkg:usage/usage.mote" · `fn usageMay(): bool` (
 log Events               + fields, `keep 7 days` (or `keep 2 GB`), `capture` (POST /capture, MOTE_CAPTURE_KEYS; PostHog's /batch/ too): an append-only
                         durable log; every log and fact has id at name who session app props · Events.append(row)? appendAll(rows)? read(offset)?
                         since(t)? last()? rewind("store", 0)? stats()? · server on Events(batch) as store: a consumer, its own place, at least once
+                        · in Postgres with the models (MOTE_SQL=postgres://…): one log for every back end, in order, no gaps
 fact Event               + fields, order app, name, at · partition month · keep 400 days · rollup daily by name, day count, uniq(who): an analytics
-                        table, SQLite or ClickHouse (MOTE_ANALYTICS=clickhouse://…) · Event.addAll(rows)? trend funnel retention paths stickiness
+                        table, SQLite, Postgres with the models, or ClickHouse (MOTE_ANALYTICS=clickhouse://…) · Event.dialect() · Event.addAll(rows)? trend funnel retention paths stickiness
                         lifecycle frequency people rows ({last: "30 days", every, by: "props.plan", measure: "p95", of, where, steps, within})
                         alias(visitor, person) forget(who) sql("…?", [v]) · use "pkg:usage/analytics.mote": AnalyticsPanel, flags, experiments → docs/analytics.md
 use "pkg:admin/admin.mote" · `rule admin = …` · AdminPanel on a route: people (sessions, sign out everywhere, see what they see), every model's rows (search, open,

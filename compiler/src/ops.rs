@@ -172,6 +172,26 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("MOTE_LIVE_MESSAGE", "1048576", "The open line: the most one message from a page may be, in bytes."),
     ("MOTE_LIVE_SOCKETS", "1000", "The open line: the most lines one address holds open."),
     ("MOTE_MAX_FILE", "104857600", "The most a kept file may be, in bytes."),
+    (
+        "MOTE_FILES",
+        "",
+        "An S3-compatible bucket the stored files are kept in, as s3://bucket/folder?endpoint=https://<account>.r2.cloudflarestorage.com (its key: MOTE_FILES_KEY_ID, MOTE_FILES_SECRET). Unset: files/ in the data folder.",
+    ),
+    (
+        "MOTE_DISK",
+        "",
+        "ephemeral: the disk goes with the machine, and the back end says as it starts what it keeps there; kept: never said. Unset: said where the models are in Postgres.",
+    ),
+    (
+        "MOTE_FILES_SWEEP_UNKNOWN",
+        "",
+        "1: the sweep also takes away stored files no row knows (kept and counted otherwise). Only once the database is known to be the right one and whole.",
+    ),
+    (
+        "MOTE_VAPID",
+        "",
+        "A secret: the key pushes are signed with, as the JWK vapid.json holds. Unset: in Postgres with the models, else vapid.json.",
+    ),
     ("MOTE_ACCOUNTS", "", "A folder several apps share for one set of accounts and sessions."),
     (
         "MOTE_COOKIE_DOMAIN",

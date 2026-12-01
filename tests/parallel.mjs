@@ -82,6 +82,8 @@ function start(i) {
       .map((l) => `  ${l}\n`)
       .join("");
     results[i] = { code, out: out + notes };
+    // (A skip, a port another program holds, is said by its line; it fails the run only under STRICT_PORTS=1.)
+    if (/^skip /m.test(out)) skipped.push(entry.name);
     if (code !== 0) failed.push(entry.name);
     flush();
     next();
@@ -126,6 +128,7 @@ function look() {
 const watch = setInterval(look, 1000);
 
 const failed = [];
+const skipped = [];
 function finish() {
   clearInterval(watch);
   // The last time each took, for the next run's order.
@@ -149,7 +152,7 @@ function finish() {
   } catch {}
   for (const u of unsaid) process.stderr.write(u + "\n");
   const s = (Date.now() - started) / 1000;
-  console.log(`${list.length} entries, ${failed.length} failed, ${s.toFixed(1)} s (${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}) with -j ${jobs}`);
+  console.log(`${list.length} entries, ${failed.length - (process.env.STRICT_PORTS === "1" ? skipped.length : 0)} failed, ${skipped.length} skipped (a port held), ${s.toFixed(1)} s (${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}) with -j ${jobs}`);
   process.exit(failed.length ? 1 : 0);
 }
 

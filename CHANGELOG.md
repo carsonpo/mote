@@ -6,6 +6,84 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **The mail queue keeps its message as a stored file** (`MailQueued.message`,
+  [mail-library.md](docs/mail-library.md)): whichever back end takes the next
+  try has it, from an empty data folder too, and with `MOTE_FILES` it is in
+  the object store. The file at `path` is taken away as it is queued. A
+  `migrate` block carries rows an earlier build queued (their message only a
+  file of the data folder) as the new build first starts.
+
+- **`mote check --disk`, and what a back end says of its disk as it starts**,
+  count a program's `log`s and `fact`s as kept in Postgres where its models
+  are (`MOTE_SQL=postgres://…`), unless `MOTE_LOG_FILE` or `MOTE_ANALYTICS`
+  keeps them elsewhere ([containers with an ephemeral disk](docs/back-end.md#containers-with-an-ephemeral-disk)).
+
+- **`mote migrate app.mote --to postgres --data data`** moves an app's data
+  from the SQLite files of its data folder into the Postgres database
+  `MOTE_SQL` names, for the same build to run on
+  ([back-end.md](docs/back-end.md#moving-an-app-from-sqlite-to-postgres)):
+  the schema made by the back end's own code, the models (rowids carried as
+  `mote_rowid`), `migrate` blocks run, `server at` moments, webhook ids,
+  answered calls, jobs (waiting ones keep their schedule and tries),
+  accounts, sessions, second factors, API keys, token keys, and notify's
+  inbox and devices, copied in batches that a second run goes on from after
+  an interruption; every table counted and summed on both sides; refused
+  while a back end has the folder open, at a target that holds this
+  program's data (`--replace`) or another program's; `--dry-run`. Leases,
+  `mote_changes` and the in-memory limit counts are not copied. Logs
+  (`log.sqlite`'s segments into `mote_log_rows`, offsets as they are) and
+  facts (`analytics.sqlite`'s tables and rollups) are copied and summed
+  too, unless `MOTE_LOG_FILE` or `MOTE_ANALYTICS` keeps them elsewhere.
+  With `MOTE_FILES` set, the stored files of `files/` are sent to the
+  object store after their rows, and listed there after; the push key
+  (`vapid.json`) becomes the row of `mote_vapid`, checked, so devices
+  signed up before are still reached.
+- **A stored file no row knows is never deleted by the sweep** ([back-end.md](docs/back-end.md#files-no-row-knows)):
+  in `files/` (it was, after an hour) and in a `MOTE_FILES` store, it is kept
+  and counted in the log; `MOTE_FILES_SWEEP_UNKNOWN=1` deletes them, once
+  someone has checked the database is the right one. A back end at an empty or
+  older database no longer deletes the files people kept.
+
+- **The key pushes are signed with, for every back end** ([back-end.md](docs/back-end.md#the-key-pushes-are-signed-with)):
+  with the models in Postgres it is one row, `mote_vapid`, made once (a
+  `vapid.json` already there is the one kept), so a device enabled through
+  one back end is reached from any, and after a disk is lost. `MOTE_VAPID`
+  (a secret) gives it instead. Without either, `vapid.json` as before.
+- **`mote check --disk`** says what a back end keeps on its own disk and what
+  keeps each elsewhere; a back end says it once as it starts where its models
+  are in Postgres or `MOTE_DISK=ephemeral` (`MOTE_DISK=kept`: never)
+  ([containers with an ephemeral disk](docs/back-end.md#containers-with-an-ephemeral-disk)).
+
+- **A model's stored files in an object store** ([back-end.md](docs/back-end.md#stored-files-in-an-object-store)):
+  `MOTE_FILES=s3://<bucket>/<folder>?endpoint=…` with `MOTE_FILES_KEY_ID` and
+  `MOTE_FILES_SECRET` keeps the bytes of `file` fields in Cloudflare R2, S3 or
+  any S3-compatible store, each under `<folder>/<id>`, instead of `files/` in
+  the data folder. Uploads go to the store as they arrive (in parts of 8 MB,
+  as R2 takes them), files are served from it as they come with the same
+  rules, headers and ranges, and a file goes with its row as before (a sweep
+  takes what a store that did not answer, or a stop, left). With `MOTE_SQL`
+  in Postgres, nothing a program keeps in models needs the back end's disk:
+  [containers with an ephemeral disk](docs/back-end.md#containers-with-an-ephemeral-disk)
+  lists what to set and what is still there. Unset, nothing changes.
+- **Logs and facts in Postgres** ([analytics.md](docs/analytics.md#in-postgres)): with the
+  models in Postgres (`MOTE_SQL=postgres://…`), every `log` is kept there (`mote_log_rows`,
+  `mote_log_segments`, `mote_log_readers`, `mote_log_head`) in place of `log.sqlite`, and every
+  `fact` is a table there in place of `analytics.sqlite`, so a back end keeps nothing of them on
+  its own disk. Several back ends append to one log at once, in order and with no gap a reader
+  could skip (an append locks the log's head row to its commit); the consumers' places and leases,
+  retention and the capture door work as before; the questions are Postgres's SQL and answer as
+  SQLite's do; `Event.dialect()` may say `"postgres"`. `MOTE_LOG_FILE` and
+  `MOTE_ANALYTICS=sqlite:…`/`clickhouse://…` still choose those. A program without
+  `MOTE_SQL=postgres://…` is unchanged.
+- **A browser test whose port another program holds is skipped, not run
+  against that program** ([testing.md](docs/testing.md#tests-all-sh)).
+  Before a test starts, `tests/all.sh` looks at each port it surely uses
+  (TCP on 127.0.0.1, ::1 or every address; UDP where bound); one held by a
+  program that is not the run's gives `skip   real_x   port N held by pid P
+  (command, cwd …)`, counted apart from ok and FAILED, and not a failure
+  unless `STRICT_PORTS=1`. `ready` and `listening` wait until the listener is
+  the test's own server or a process it began. Nothing else is stopped.
+
 - **The image is Bun 1.4.5**: a build's `Dockerfile` says `FROM oven/bun:1.4.5-slim`
   (it said 1.2.20). The back end passes the same checks under 1.4.5 and 1.2.20
   ([back-end.md](docs/back-end.md)); an app already deployed is unchanged until it is

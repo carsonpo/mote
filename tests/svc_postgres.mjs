@@ -77,7 +77,7 @@ say(`  options sent: ${JSON.stringify(lately().find((l) => l.startup)?.startup?.
 
 say("-- the pool");
 const small = url("mote_scram:pencil", "sslmode=require&pool=2&pool_wait=300");
-const three = await Promise.all([0, 1, 2].map(() => at(small, "select pg_sleep($1)", [0.6])));
+const three = await Promise.all([0, 1, 2].map(() => at(small, "select pg_sleep($1)", [2])));
 say(`  three at once in a pool of two: ${three.map((r) => (r.failed ? r.failed.replace(/ [0-9a-f]{8}"/, '"') : "answered")).sort().join(" | ")}`);
 const pools = await (await fetch(`http://localhost:${port}/t/pools`, { method: "POST" })).json();
 const two = pools.filter((p) => p.size === 2);

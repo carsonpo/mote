@@ -26,7 +26,7 @@ parts["a hidden field never comes back from a server fn"] = async ({ say, ada, b
   say("the same asked by nobody (noteRows)", leaks(await nobody.call("noteRows")) ? "LEAKS" : "nothing hidden in it");
   say("the back end's own code still reads it", await ada.call("noteSecrets"));
   // The open line: a `server live fn`'s value is what the fn returns, too.
-  const line = new WebSocket("ws://localhost:5750/live");
+  const line = new WebSocket(`ws://localhost:${process.env.BACKEND3_PORT ?? 5750}/live`);
   await new Promise((ok) => (line.onopen = ok));
   const value = new Promise((ok) => (line.onmessage = (m) => ok(JSON.parse(m.data))));
   line.send(JSON.stringify({ t: "sub", id: 1, n: "noteLive", a: [] }));
@@ -217,7 +217,7 @@ parts["mail, through a mail service's own API"] = async ({ say, ada, nobody }) =
       res.end(JSON.stringify(refused ? { message: "no such mailbox" } : { id: `mail-${got.length}` }));
     });
   });
-  await new Promise((ok) => service.listen(5751, ok));
+  await new Promise((ok) => service.listen(Number(process.env.BACKEND3_MAIL_PORT ?? 5751), ok));
   say("an invitation is sent: what the fn gives", await ada.call("invite", ["cy@example.test"]));
   say("  what the service was sent", got);
   say("the service refuses one", await ada.call("invite", ["bounce@example.test"]));
@@ -246,7 +246,7 @@ parts["how much a page is given at once"] = async ({ say, ada, nobody }) => {
 
 // A line to the back end, as someone: every value it is sent, by the id asked under.
 const line = async (p) => {
-  const ws = new WebSocket("ws://localhost:5750/live", { headers: p.cookie ? { cookie: p.cookie } : {} });
+  const ws = new WebSocket(`ws://localhost:${process.env.BACKEND3_PORT ?? 5750}/live`, { headers: p.cookie ? { cookie: p.cookie } : {} });
   await new Promise((ok) => (ws.onopen = ok));
   const told = [];
   ws.onmessage = (m) => told.push(JSON.parse(m.data));
@@ -346,7 +346,21 @@ parts["a rule follows a reference one step more"] = async ({ say, ada, bob, pers
 
 parts["files: sent by the page, served through the row that holds them"] = async ({ say, ada, bob, nobody, data, person }) => {
   const { readdirSync, existsSync } = await import("node:fs");
-  const kept = () => (existsSync(`${data}/files`) ? readdirSync(`${data}/files`).length : 0);
+  // (How many files are kept: in the data folder's `files/`; or, run with the files in a store
+  // (FILES_STORE: tests/all.sh real_files_store), the keys the store holds, once they have
+  // stopped changing: a row's file is taken out of a store just after its turn is kept.)
+  const inStore = async () => (await (await fetch(`${process.env.FILES_STORE}/_s3/keys`)).json()).keys.length;
+  const settled = async () => {
+    let last = await inStore();
+    for (let same = 0; same < 5; ) {
+      await new Promise((ok) => setTimeout(ok, 100));
+      const now = await inStore();
+      same = now == last ? same + 1 : 0;
+      last = now;
+    }
+    return last;
+  };
+  const kept = async () => (process.env.FILES_STORE ? settled() : existsSync(`${data}/files`) ? readdirSync(`${data}/files`).length : 0);
   // A file sent as the page sends one: `POST /file?name=…`, the body as it is.
   const send = async (p, name, body, headers = {}) => {
     const r = await p.ask(`/file?name=${encodeURIComponent(name)}`, { method: "POST", body, headers, duplex: "half" });
@@ -425,34 +439,34 @@ parts["files: sent by the page, served through the row that holds them"] = async
   const big = await ada.call("Attachment.add", [{ channel: open.id, file: await send(ada, "large.bin", large) }]);
   const back = new Uint8Array(await (await nobody.ask(big.file.url)).arrayBuffer());
   say("2.5 MB, there and back", back.length == large.length && back.every((x, i) => x == large[i]) ? `the same ${big.file.size} bytes` : "NOT the same");
-  const before = kept();
+  const before = await kept();
   say("more than a file may be", await send(ada, "huge.bin", new Uint8Array(3100000)));
   // (Sent in pieces with no length said first: it is stopped on the way.)
   const pieces = new ReadableStream({ pull(c) { (this.n = (this.n ?? 0) + 1) > 40 ? c.close() : c.enqueue(new Uint8Array(100000)); } });
   say("more than a file may be, its length not said first", await send(ada, "huge.bin", pieces).catch((e) => `the line was closed (${e.cause?.code ?? e.message})`));
   await new Promise((ok) => setTimeout(ok, 200));
-  say("  what either left in the folder", kept() - before);
+  say("  what either left in the folder", (await kept()) - before);
 
   // What the row lets go, goes.
   say("the back end's own code keeps a file", await ada.call("fileMade", [den.id, "made by a server fn"]).then((a) => `${a.file.name}, ${a.file.type}, ${a.file.size} bytes`));
   const made = (await ada.call("Attachment.find", [{ channel: den.id }])).find((a) => a.file.name == "made here.txt");
   say("  and reads it", await ada.call("fileRead", [made.id]));
   say("  an outsider asking the same fn (it does not ask as them: a `server fn` is trusted)", await bob.call("fileRead", [made.id]));
-  let count = kept();
-  say("a row changed with the file it already has", (await ada.call("Attachment.set", [row.id, { file: row.file, note: "still here" }])).file.name + `, files gone: ${count - kept()}`);
+  let count = await kept();
+  say("a row changed with the file it already has", (await ada.call("Attachment.set", [row.id, { file: row.file, note: "still here" }])).file.name + `, files gone: ${count - (await kept())}`);
   say("a change refused by a check leaves its new file to be used again", await ada.call("Attachment.set", [row.id, { file: fresh, note: "x".repeat(200) }]));
   const swapped = await ada.call("Attachment.set", [row.id, { file: fresh }]);
-  say("a row given another file: the old one's bytes go", `${swapped.file.name}, files gone: ${count - kept()}`);
+  say("a row given another file: the old one's bytes go", `${swapped.file.name}, files gone: ${count - (await kept())}`);
   say("  the row's address now gives the new one", await got(ada, swapped.file.url, { headers: { "if-none-match": `"${sent.id}"` } }, ["content-disposition"]));
-  count = kept();
+  count = await kept();
   say("an outsider removes the row", await bob.call("Attachment.del", [row.id]));
-  say("its author removes it", `${await ada.call("Attachment.del", [row.id])}, files gone: ${count - kept()}, its address: ${await got(ada, swapped.file.url)}`);
+  say("its author removes it", `${await ada.call("Attachment.del", [row.id])}, files gone: ${count - (await kept())}, its address: ${await got(ada, swapped.file.url)}`);
   await ada.call("Profile.add", [{}]);
   const face = await ada.call("Profile.set", [ada.id, { photo: await send(ada, "face.png", png) }]);
-  count = kept();
-  say("a file that may be none, set to none", `${(await ada.call("Profile.set", [ada.id, { photo: null }])).photo}, files gone: ${count - kept()}, its address: ${await got(ada, face.photo.url)}`);
-  count = kept();
+  count = await kept();
+  say("a file that may be none, set to none", `${(await ada.call("Profile.set", [ada.id, { photo: null }])).photo}, files gone: ${count - (await kept())}, its address: ${await got(ada, face.photo.url)}`);
+  count = await kept();
   const inOpen = (await ada.call("Attachment.count", [{ channel: open.id }]));
-  say("a channel removed takes its attachments, and their files", `${await ada.call("Channel.del", [open.id])} channel, ${inOpen} attachments, files gone: ${count - kept()}`);
+  say("a channel removed takes its attachments, and their files", `${await ada.call("Channel.del", [open.id])} channel, ${inOpen} attachments, files gone: ${count - (await kept())}`);
   say("a file sent and never taken waits (it is swept after an hour)", (await send(ada, "waiting.png", png)).name);
 };

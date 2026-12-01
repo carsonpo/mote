@@ -212,3 +212,20 @@ fn check_against_says_where_two_programs_disagree_about_a_model_both_keep() {
     );
     assert!(wrong.is_empty() && both.is_empty());
 }
+
+/// `mote migrate --to postgres`: the program built as the mover (part MOVE and `MOVE(schema,
+/// plan)` where the server would start), and an ordinary build with none of it.
+#[test]
+fn the_mover_is_built_in_place_of_the_server_and_in_no_other_build() {
+    let dir = scratch("mover");
+    let entry = dir.join("app.mote");
+    let src =
+        "app \"Shop\"\nmodel Order\n  item: string\n  read anyone\nserver fn n(): number requires anyone\n  return 1\n";
+    std::fs::write(&entry, src).unwrap();
+    let moved = crate::build::compile_move(&entry).unwrap().server.unwrap().0;
+    assert!(moved.contains("MOVE({Order:") && moved.contains("app:\"Shop\""), "{moved}");
+    assert!(!moved.contains("\nSRV(") && !moved.contains("MDS({Order"));
+    let built = crate::build::compile(&entry, crate::build::Mode::Single).unwrap().server.unwrap().0;
+    assert!(built.contains("\nSRV(") && !built.contains("moveStores") && !built.contains("MOVE("));
+    assert_eq!(server(src), built);
+}

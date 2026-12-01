@@ -11,7 +11,7 @@ for (const [batch, total] of [[100, 100000], [1000, 300000]]) {
   out.push(`appendAll with the consumer keeping the store meanwhile, ${batch} a call (${total} rows): ${(await rpc("appendRate", [batch, total, false])).toLocaleString()} rows/s`);
 }
 for (const rollup of [false, true]) {
-  out.push(`addAll into the store (SQLite), ${rollup ? "with a rollup by name and day, its count and uniq(who)" : "no rollup"}, 1000 a call (200000 rows): ${(await rpc("addRate", [1000, 200000, rollup])).toLocaleString()} rows/s`);
+  out.push(`addAll into the store, ${rollup ? "with a rollup by name and day, its count and uniq(who)" : "no rollup"}, 1000 a call (200000 rows): ${(await rpc("addRate", [1000, 200000, rollup])).toLocaleString()} rows/s`);
 }
 let b = await rpc("behind");
 while (b.lag > 0) {

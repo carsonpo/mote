@@ -305,7 +305,8 @@ start("pro", "pro");
 await up("pro");
 await sleep(2600);
 say("the shop's app, started again, sweeps: what the customers' app is receiving, and what it holds for an order to come, stay", [fs.existsSync(`${shared}/files/0123456789abcdef0123456789abcdef.part`), fs.existsSync(`${shared}/files/${pending.v.id}`)]);
-say("what no row knows and nobody has touched for two hours goes", fs.existsSync(`${shared}/files/fedcba9876543210fedcba9876543210`) ? "still there" : "gone");
+// (A file no row knows is never swept: it is counted in the log. docs/back-end.md, "Files no row knows".)
+say("what no row knows and nobody has touched for two hours is kept", `${fs.existsSync(`${shared}/files/fedcba9876543210fedcba9876543210`) ? "still there" : "gone"}, the log says so: ${backs.pro.log.includes("warn: stored files no row knows: kept")}`);
 say("the sweep's lease is let go when it is done", ask("select count(*) n from mote_lease where name = 'files' and until > ?", Date.now())[0].n == 0);
 say("Sam takes the order away in the shop's app", await call("pro", "sam", "Order.del", [lamp.id]));
 say("the file is gone from the folder, and from the customers' app", [fs.existsSync(`${shared}/files/${file.id}`), await get("customer", "ada")]);

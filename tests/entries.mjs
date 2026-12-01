@@ -5,7 +5,8 @@
 // a folder never run at once), for the machine-wide port locks, and for `--affected`.
 //
 //   node tests/entries.mjs list                 every entry, in the order all.sh runs them
-//   node tests/entries.mjs ports [name…]        `name port port …`, a line an entry
+//   node tests/entries.mjs ports [name…]        `name port port …`, a line an entry (and its groups)
+//   node tests/entries.mjs sure [name…]         the ports it surely uses: held by another program, it is skipped
 //   node tests/entries.mjs show name…           all that is known of an entry, and why
 //   node tests/entries.mjs check                two entries that share a port or a folder
 //   node tests/entries.mjs affected <ref> [<to>] [--why]  the entries a change since <ref> (to <to>) touches
@@ -127,6 +128,8 @@ const PORT_JS = [
   /(?:\b|[a-z])port\s*[:=]\s*(\d{4,5})\b/gi,
   /\.listen\(\s*(\d{4,5})\b/g,
   /PORT\s*(?:\?\?|\|\|)\s*(\d{4,5})\b/g,
+  // (A driver that starts its own back ends: `start("a", 6135)`.)
+  /\b(?:start|serve|boot|launch)[A-Za-z]*\([^)\n]*?[\s(,](\d{4,5})\b/g,
 ];
 const PORT_MOTE = [
   /(?:localhost:|127\.0\.0\.1:|\]:|\.localhost:|\.test:)(\d{4,5})\b/g,
@@ -185,6 +188,7 @@ export function entries() {
       name,
       kind: "drive",
       ports: new Set(),
+      sure: new Set(),
       outs: new Set([name, `${name}.test.html`, `profile-${name}`]),
       uses: new Set([`tests/${f}`, `tests/pages/${name}`, "tests/browser.sh", `tests/expect/${name}.txt`]),
       shared: [],
@@ -195,14 +199,23 @@ export function entries() {
     if (!name.startsWith("real_")) continue;
     const raw = expand(fns, name);
     const text = resolveVars(raw);
-    const entry = { name, kind: "real", ports: new Set(), outs: new Set(), uses: new Set(), shared: SHARED[name] || [], text };
+    // (`ports`: every number that may be one of its ports, to keep two entries apart; `sure`: those it
+    // surely listens on or talks to, which another program on the machine must not hold when it starts.)
+    const entry = { name, kind: "real", ports: new Set(), sure: new Set(), outs: new Set(), uses: new Set(), shared: SHARED[name] || [], text };
     // Ports: said in the shell…
-    for (const p of ports(text, PORT_SH)) entry.ports.add(p);
-    for (const m of text.matchAll(/for [a-z]+ in ((?:\d{4,5}\s*)+);/g)) for (const p of m[1].trim().split(/\s+/)) entry.ports.add(+p);
-    for (const m of text.matchAll(/node "\$here\/[^"]+\.m?js"((?: +\d{4,5}\b)+)/g)) for (const p of m[1].trim().split(/\s+/)) entry.ports.add(+p);
-    // …a port counted up in a loop (`port=6140` … `port=$((port + 1))`): the next nine with it…
+    const both = (p) => (entry.ports.add(p), entry.sure.add(p));
+    for (const p of ports(text, PORT_SH)) both(p);
+    for (const m of text.matchAll(/for [a-z]+ in ((?:\d{4,5}\s*)+);/g)) for (const p of m[1].trim().split(/\s+/)) both(+p);
+    for (const m of text.matchAll(/node "\$here\/[^"]+\.m?js"((?: +\d{4,5}\b)+)/g)) for (const p of m[1].trim().split(/\s+/)) both(+p);
+    // (A port in a `$mote` or stand-in line written as `a:8106` in a list: `for one in a:8106 b:8107`.)
+    for (const m of text.matchAll(/for [a-z]+ in ((?:[a-z]+:\d{4,5}\s*)+);/g)) for (const p of m[1].trim().split(/\s+/)) both(+p.split(":")[1]);
+    // …a port counted up in a loop (`port=6140` … `port=$((port + 1))`): as many as the loop's
+    // items surely, and up to nine more to keep others away…
     for (const m of text.matchAll(/\b([a-z_]*port)=(\d{4,5})\b/g)) {
-      if (new RegExp(`${m[1]}=\\$\\(\\(\\s*\\$?${m[1]} \\+ 1`).test(text)) for (let i = 0; i < 10; i++) entry.ports.add(+m[2] + i);
+      if (!new RegExp(`${m[1]}=\\$\\(\\(\\s*\\$?${m[1]} \\+ 1`).test(text)) continue;
+      const loop = /for [a-z_]+ in ([^;\n]+);/.exec(text.slice(m.index));
+      const n = loop ? loop[1].trim().split(/\s+/).length : 1;
+      for (let i = 0; i < 10; i++) (i < n ? both : (p) => entry.ports.add(p))(+m[2] + i);
     }
     // …and what the comment above it says: a port on its own ("on 6135 and 6136": any number from
     // 4000 to 9999 there is taken for one), or a range ("ports 7160 to 7169", "ports 5817-5819").
@@ -253,7 +266,8 @@ export function entries() {
     let driverText = "";
     for (const d of drivers) {
       entry.uses.add(relative(top, d));
-      if (!d.endsWith("/real.mjs")) for (const p of ports(read(d), PORT_JS)) entry.ports.add(p);
+      // (Not in its comments: a usage line such as `launch("http://localhost:4870")` is no port of the run's.)
+      if (!d.endsWith("/real.mjs")) for (const p of ports(read(d).replace(/^\s*\/\/.*$/gm, ""), PORT_JS)) both(p);
       if (!d.endsWith("/real.mjs")) driverText += read(d);
     }
     entry.shared = [...entry.shared];
@@ -268,7 +282,7 @@ export function entries() {
         continue;
       }
       if (dir === here) continue;
-      for (const f of files(dir)) if (/\.(mote|json|toml|txt)$/.test(f)) for (const p of ports(read(f), PORT_MOTE)) entry.ports.add(p);
+      for (const f of files(dir)) if (/\.(mote|json|toml|txt)$/.test(f)) for (const p of ports(read(f), PORT_MOTE)) both(p);
     }
     list.push(entry);
   }
@@ -276,11 +290,13 @@ export function entries() {
   const byName = new Map(list.map((e) => [e.name, e]));
   for (const e of list) {
     if (e.kind !== "real") continue;
-    const inner = new Set([...e.text.matchAll(/\breal_[a-z0-9_]+/g)].map((m) => m[0]).filter((n) => n !== e.name && byName.has(n)));
+    // (A name it runs, not one whose expectation it reads: `expect/real_kit.txt` is not a run of real_kit.)
+    const inner = new Set([...e.text.matchAll(/(?<![\w/])real_[a-z0-9_]+(?![\w.])/g)].map((m) => m[0]).filter((n) => n !== e.name && byName.has(n)));
     e.runs = [...inner];
     for (const n of inner) {
       const o = byName.get(n);
       for (const p of o.ports) e.ports.add(p);
+      for (const p of o.sure) e.sure.add(p);
       for (const g of o.shared) if (!e.shared.includes(g)) e.shared.push(g);
       for (const x of o.outs) e.outs.add(x);
       for (const u of o.uses) e.uses.add(u);
@@ -448,12 +464,15 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const pick = rest.length ? list.filter((e) => rest.includes(e.name)) : list;
   if (cmd === "list") for (const e of list) console.log(e.name);
   // (With the groups of the machine it is in: a lock is taken for each, as for a port.)
+  // (The ports another program must not hold when it starts.)
+  else if (cmd === "sure") for (const e of pick) console.log([e.name, ...[...e.sure].sort((a, b) => a - b)].join(" "));
   else if (cmd === "ports")
     for (const e of pick) console.log([e.name, ...[...e.ports].sort((a, b) => a - b), ...e.shared.filter((g) => g.startsWith("group:")).map((g) => g.slice(6))].join(" "));
   else if (cmd === "show")
     for (const e of pick) {
       console.log(e.name + (ALONE[e.name] ? `  (runs alone: ${ALONE[e.name]})` : ""));
       console.log("  ports:", [...e.ports].sort((a, b) => a - b).join(" ") || "none");
+      console.log("  surely:", [...e.sure].sort((a, b) => a - b).join(" ") || "none");
       console.log("  tests/out:", [...e.outs].sort().join(" ") || "none");
       if (e.shared.length) console.log("  shared:", e.shared.join(" "));
       console.log("  uses:", [...e.uses].sort().join(" "));

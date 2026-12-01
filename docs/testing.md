@@ -430,9 +430,11 @@ TIMES=t.txt tests/all.sh …        and append `name seconds status` to t.txt fo
 the runtime needs only the tests that use it.
 
 It prints one line per test, with how long it took: `ok     real_el   1.4 s`,
-or `FAILED real_el   1.4 s` followed by a diff of expected against got; then,
-for more than one, how many ran, failed, and the time in all. Its exit code
-is 1 if any failed.
+or `FAILED real_el   1.4 s` followed by a diff of expected against got, or
+`skip   real_vid   port 4877 held by pid 56488 (mote, cwd …)` (below); then,
+for more than one, how many ran, failed and were skipped, and the time in
+all. Its exit code is 1 if any failed; a skip is not a failure, unless
+`STRICT_PORTS=1`.
 
 Two kinds of name:
 
@@ -470,10 +472,27 @@ real_search() {
 ```
 
 `ready <pid> <port>` waits until the back end answers `/readyz` (it is up
-and its data is open), and `listening <pid> <port>` until anything listens on
-the port (`mote serve`, a stand-in); both give up when the process has
-stopped, or after 20 seconds. Use them, not a fixed `sleep`, which is too
-long on a quiet machine and too short on a busy one.
+and its data is open), and `listening <pid> <port>` until it listens on the
+port (`mote serve`, a stand-in). Both also wait until what listens there is
+`<pid>` or a process it began, so another program on the port is never
+taken for it (with `""` for the pid, anything listening will do). Both give
+up when the process has stopped, or after 20 seconds, and then say who holds
+the port if another program does. Use them, not a fixed `sleep`, which is
+too long on a quiet machine and too short on a busy one.
+
+**A port another program holds.** Before a test starts, every port it surely
+uses (`node tests/entries.mjs sure <name>`: those its shell function, its
+drivers and its program name, not the numbers that only keep two tests
+apart) is looked at: a TCP listener on 127.0.0.1, ::1 or every address, or
+a UDP socket bound to it. If one is held by a program that is not this run's
+(a `mote dev` of another project, a back end left from a run that was cut
+short), the test is not run, since its driver would drive that program and
+fail in ways that say nothing of Mote: it prints
+`skip   real_vid   port 4877 held by pid 56488 (mote, cwd /Users/…)` and is
+counted apart. Nothing is stopped: free the port (or choose to) and run it
+again. A process still going away is given three seconds first.
+`STRICT_PORTS=1` makes a skip fail the run, for a machine where nothing else
+should be running.
 
 Each test has its own ports and its own folders under `tests/out/`. One run
 of a name happens at a time in a checkout (`tests/out/.locks/<name>`), and
@@ -569,7 +588,8 @@ Environment:
 |---|---|
 | `MOTE_BIN` | The compiler to use, as it is. Without it, see [Which compiler](#which-compiler). |
 | `MOTE_PROFILE` | `release` or `debug`: which compiler of the tree to build and use, when `MOTE_BIN` is not set. |
-| `TIMES` | A file to append `name seconds status` to, a line a test. |
+| `TIMES` | A file to append `name seconds status` to, a line a test (`status`: ok, FAILED, wrote, skip). |
+| `STRICT_PORTS` | `1`: a test skipped because another program holds its port fails the run. |
 | `MOTE_TEST_SIZE` | `quick` for the smaller mbox of `real_mail_lib`; `full` (the default) otherwise. |
 | `BIGFILES_GB`, `MAIL_LIB_GB` | The sizes of `real_bigfiles`'s zip (3) and `real_mail_lib`'s mbox (5). |
 | `MOTE_RUNTIME` | A runtime folder for that compiler to read instead of the one built into it: test a runtime change without rebuilding the compiler. |

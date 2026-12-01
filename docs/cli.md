@@ -15,10 +15,13 @@ mote check [entry] [--json]      report what is wrong, and the fix
            [--strict]            what is only a warning (a `server fn` with no `requires`) is an error
            [--access [Name]]     who may do what: every model operation, call and route with its rule, in
                                  words, and what is worth a look (one model or call: its name; --json: as data)
+           [--disk]              what the back end keeps on its own disk, and what keeps each elsewhere
            [--against other]     against another program (its entry, or its dist/server/api.json): the models
                                  both keep in one database (MOTE_SQL), and its `extern server fn`s
 mote migrate [entry] --plan      the SQL the models' last changes ask of a database, and nothing done
              [--drop Name.field] say that a removed field (or model: Name) may go, with what it held
+mote migrate [entry] --to postgres [--data dir] [--dry-run] [--replace]
+                                 move the data folder's SQLite stores into MOTE_SQL's Postgres, checked
 mote restore <snapshot> <data>   put a snapshot's databases and files (MOTE_BACKUP) back into a data folder; stop the back end first
 mote editor [name]               set an editor up for Mote: vscode, cursor, neovim, vim, helix, emacs…
 mote api expand app.mote [Name]  the Mote an `api Name from "spec.json"` is made into (services.md)
@@ -224,6 +227,28 @@ schema 2: what a database would run
 The steps are run by the back end when it next starts, and by a page when it
 next uses a local model.
 
+### --to postgres
+
+```text
+MOTE_SQL='postgres://app:…@db.example.com:5432/shop' mote migrate app.mote --to postgres --data data
+```
+
+Moves an app's data from the SQLite files of its data folder (`--data`,
+else `MOTE_DATA`, else `data`) into the Postgres database `MOTE_SQL` names,
+where the same build then runs on it
+([back-end.md](back-end.md#moving-an-app-from-sqlite-to-postgres)): the
+schema made as the back end makes it, every store copied in batches that a
+second run goes on from, each table counted and summed on both sides, and a
+report. Stop the back end first: a data folder one has open is refused.
+
+- `--dry-run` (or `--plan`) prints what it would do, and writes nothing.
+- `--replace` drops this program's tables at the target, saying which, and
+  moves the data again; without it a target that holds this program's data
+  is refused.
+- `MOTE_MOVE_BATCH`: rows a transaction (5000).
+- Exit 0 when every table is the same on both sides; 1 when it refused or
+  a table is not (the report says which); 2 for a wrong command line.
+
 ## mote restore
 
 `mote restore data/backups/2026-11-20T14-00-00Z data` puts a
@@ -344,6 +369,14 @@ what is worth a look about it; a name the back end does not have is exit
 code 2. `--access --json` is the same as data. It is a report: the exit code
 is 0 for any program that compiles, however much is worth a look, and a
 program with no back end is told so in a line.
+
+**`--disk`** prints what the back end keeps in its data folder (the
+models' database, accounts, the notifications' key, stored files, logs
+and facts, and what its own code writes there with `fs`, `sql.open`,
+`net.send(…, {to})` or a route's `{file}`, with the calls that do it),
+each with the setting that keeps it elsewhere: what a container whose
+disk does not last would lose ([back-end.md](back-end.md#containers-with-an-ephemeral-disk)).
+`--disk --json` is the same as data.
 
 **`--json`** gives the same as data, `[]` when there is nothing:
 
