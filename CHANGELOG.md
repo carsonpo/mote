@@ -6,6 +6,16 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **With the rooms of calls in Postgres, a join asked twice at once no
+  longer faults.** Two joins of one id that waited for the database
+  together (a page asks as its line opens and again once it is open, or two
+  lines of one person) kept the notes that came meanwhile under one key:
+  the second's list replaced the first's (what had come before it was
+  lost), the first let in took it away, and the second was let in and then
+  failed, `undefined is not an object` in part `RTS`, logged as a fault. Each join waits with a list of its own now,
+  and each let in is sent them
+  ([more than one process](docs/calls.md#more-than-one-process)).
+
 - **With the models in Postgres, a statement given a fraction where it was
   first given a whole number no longer fails.** A statement kept by name on
   its connection was kept with the types of its first values, so a later

@@ -598,7 +598,11 @@ before, and nothing here applies.
   room, the peer id, the account, the name, what is on, and which back end
   holds its line. Joining is one transaction that takes a lock of the
   room's (`pg_advisory_xact_lock`), counts the room (`MOTE_CALL_MAX` is
-  counted across back ends) and writes the row; leaving deletes it. Each
+  counted across back ends) and writes the row; leaving deletes it. What
+  another back end sends a member while it is being let in waits for it.
+  One id may be asked for twice at once (a page asks as its line opens and
+  again once it is open; two lines of one person): each join waits with
+  what came meanwhile, and each that is let in is sent it. Each
   back end remembers, for the rooms its own members are in, who the others
   are and which back end holds each.
 - **Notes between back ends.** An offer, an answer, a candidate, what is

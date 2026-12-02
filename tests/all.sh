@@ -3594,7 +3594,8 @@ log_line_prefix = '%a|'" pg_up "$out/pg-models" 8105 || return
 # Calls across back ends (tests/pg_rooms): three back ends of one program at one Postgres
 # database of the run's own (8320), A on 8321, B on 8322, C on 8323; three browsers on different
 # back ends in one call that each proves (real WebRTC, as real_rtc); `emit` and `notify` reaching
-# pages and devices from another back end; an offer too long for NOTIFY; rings to a line on
+# pages and devices from another back end; an offer too long for NOTIFY; one id asked for twice
+# at once on one line (each join waits with notes of its own: no fault); rings to a line on
 # another back end, to a device, to nobody; then B killed mid-call (tests/pg_rooms.real.mjs:
 # 8324 a push service, 8325 the one address, a TCP proxy that is pointed at A once B is gone).
 real_pg_rooms() {

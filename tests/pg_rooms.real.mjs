@@ -169,6 +169,17 @@ export default async (ada) => {
     say("Eve leaves: Dee is told", JSON.stringify(await deeLine.until((m) => m.o == "gone")));
     deeLine.send({ o: "leave", r: "big" });
 
+    // ---- One id asked for twice at once, on one line (as a page asks as its line opens, and again
+    // once it is open): each join waits for the database with notes of its own.
+    deeLine.send({ o: "join", r: "twice", id: id("d"), n: "dee", m: {} });
+    deeLine.send({ o: "join", r: "twice", id: id("d"), n: "dee", m: {} });
+    const firstIn = await deeLine.until((m) => m.o == "in" && m.r == "twice");
+    const againIn = await deeLine.until((m) => m.o == "in" && m.r == "twice");
+    say("Dee's line asks to join a room twice at once, at B: it is let in", `${!!firstIn}, and again ${!!againIn}`);
+    deeLine.send({ o: "leave", r: "twice" });
+    await sleep(200);
+    say("and once it leaves, the database has it in no room", psql("select count(*) from mote_rtc_member where room = 'twice'"));
+
     // ---- MOTE_CALL_MAX (4 here) counts the room across back ends.
     const eveFull = await lineOf(eve, C);
     eveFull.send({ o: "join", r: "den", id: id("f"), n: "eve", m: {} });
