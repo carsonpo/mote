@@ -9,6 +9,7 @@ mote build [entry] [--out dir]   write an installable app into dir (default: app
            [--single]            one HTML file: no manifest, no service worker
            [--api]               beside server/api.json (always written), openapi.json and client.ts
 mote serve [dir] [--port n]      serve a built directory (default: dist, 4870)
+           [--404]               an address with no file gets 404.html, with the status 404
 mote dev   [entry] [--port n]    serve it and reload on every save (default: 4870)
 mote check [entry] [--json]      report what is wrong, and the fix
            [--perf]              what is copied to workers, and what `mote dev` measured
@@ -151,6 +152,34 @@ printed, and shown in the page in place of the app.
   message that says so. What the back end logs shows in this terminal, and
   a fault in a `server fn` tells the page its own message (a built back end
   keeps it in its log: [back-end.md](back-end.md#server-fn)).
+- **A change is taken whole.** A save is waited out until the files stop
+  changing (an editor that writes a file in more than one go is not built
+  half-written), and a file saved again while it was being built is built
+  again. Each build of the back end is written into a folder of its own and
+  renamed into place only when complete, after the last back end has
+  stopped (asked to stop, it finishes the calls it is answering first), with
+  the page beside it: the back end asked for an address in the app on its
+  own port answers the page, never `ENOENT …/index.html`.
+- **Requests are held while the new back end starts.** A call, a file or a
+  route asked for between a save and the new back end's `/readyz` saying
+  200 waits, as long as **5 seconds**, and is then answered by the new back
+  end; if it is not ready by then, the answer is `503` with `Retry-After: 1`
+  (and a line of JSON saying why), never an error page or a stack. Open
+  pages are told to reload once the new back end is ready (or after 30
+  seconds); the open line (`live`, which goes straight to the back end's
+  port) is closed by the old back end as it stops and opened again by the
+  page.
+- **A build that fails keeps the last good back end.** Calls, files, routes
+  and the open line are still answered by it; the page (an address in the
+  app) is the error, with status `503`, `Retry-After: 1` and
+  `x-mote-build: failed`, so that the developer sees what is wrong and a
+  test can tell it from the app. The next save that builds is taken as any
+  other (the files watched while it failed are those of the last good build
+  and the entry).
+- **`x-mote-build`** on the page and on every answer passed on from the back
+  end is the number of the build that answered (1 the first, one more for
+  each change that built): a test that edits the source can wait for the
+  number, or for its own words, to change.
 - The page times every worker call and posts the totals back once a second,
   for `mote check --perf`.
 
@@ -166,6 +195,22 @@ a battery's `assets/zip.1a2b3c4d.wasm`) is sent to be kept for good
 gzipped to a browser that takes it (the `.gz` a build wrote beside the
 file, or packed as it is sent); `.wasm` is `application/wasm`, so a battery
 is compiled as it arrives.
+
+A `_headers` file in the folder (a build with `policy=strict` and no back
+end writes one; so does the docs site's static build) is read as Netlify
+and Cloudflare read it: each rule whose pattern matches the path (`/*`,
+`/assets/*`, `/docs/:page`) adds its headers, in the order of the file; a
+header two rules set is joined with a comma; `! Name` under a rule takes
+away what the rules above it gave of that header; and a `Cache-Control` it
+gives stands in place of `mote serve`'s own. The file itself is never sent.
+
+An address with no file: `about/index.html` if the build wrote one (a page
+[drawn at build](back-end.md#a-page-drawn-ahead)); otherwise, for a page
+whose routes are paths, the page as built (`404.html`), with the status
+200, as a host that sends every address the page does. **`--404`** answers
+it as a host told to send `404.html` with the status 404 does (Workers
+Static Assets' `not_found_handling: "404-page"`, GitHub Pages): the page
+still reads its route there, and says it has none.
 
 ## mote test
 
@@ -431,7 +476,7 @@ are kept in a file in the system's temporary folder, per entry. With
 | `H030`–`H032` | Writes: a fn or binding that writes (`H030`), assigning a derive (`H031`). |
 | `H040`–`H049` | Markup: unknown tag (`H040`), unknown attribute (`H041`), components (`H044`, `H046`), icons (`H045`), `app` settings (`H047`). |
 | `H060`–`H074` | Types: a missing type (`H060`, `H061`), a value that may be none (`H062`), no such field or method (`H063`), wrong arguments (`H064`), operators (`H065`, `H066`), a type that does not fit (`H067`), what cannot be shown (`H069`), handlers (`H070`, `H071`), a missing prop (`H072`), unknown type (`H073`). |
-| `H080`–`H084` | Calls that can fail (`H081`), waiting where it cannot (`H082`), `off fn` (`H084`). |
+| `H080`–`H084` | Calls that can fail (`H081`), waiting where it cannot (`H082`), `off fn` (`H084`: what it reached that no worker has, the fns between and the lines, and why). |
 | `H101` | A `shortcut` line: no chord, nothing to run, a key's name that is not one. |
 | `H102` | Where fns run, said once: a `fns` line after the file's first fn or with a word that is not `main`, `off` or `auto`; the same in `mote.toml`, or a package it does not have. |
 | `H090`–`H099` | Files and packages (`H090`, `H091`), assets, and what only the back end has (`env`, `proc`, `fs.folder`, `detach`) (`H092`), the back end (`H093`–`H097`), `surface` (`H098`), `agents.mote` (`H099`). |
@@ -514,7 +559,7 @@ are kept in a file in the system's temporary folder, per entry. With
 | `H369`, `H370` | [`on app.update`, `app.check()`, `app.update()`](delivery.md#updates-that-ask) in an app that does not say `update=ask`, or `on app.update` handed something other than `{build: string, forced: bool}` (`H369`); `app.build()`, `app.check()` or `app.update()` given something, or the last two on the back end (`H370`). |
 | `H336` | `page` is the browser of a [test of the page](testing.md#a-test-of-the-page): the test says `test "…" page`. |
 | `H340`, `H341` | [`crypto`'s own keys](data.md#keys-of-the-pages-own): `crypto.argon2id`'s `bytes` is not written out as `true` or `false`, and what the call gives (bytes, or hex) depends on it (`H340`); `crypto.pow` is asked, in a number written out, for more than 40 zero bits or for a number that is not whole (`H341`). |
-| `H460` | [Key bytes kept or shown](data.md#key-bytes-kept-or-shown): what `crypto.hkdf`, `crypto.pbkdf2`, `crypto.argon2id(…, {bytes: true})`, `crypto.x25519.shared`, `crypto.mlkem768.decaps` or `.encaps(…).shared` gave, a key pair's private part, a passkey's PRF output, or random bytes the program uses as a key, reaches a `persist` state, `store.set`, `db.set`, `log`, `toast`, `fail`, the page's text or a `server fn`'s arguments. The message names where it would go and where the bytes came from; the fix is to seal them, keep a handle, or say `crypto.reveal(x)` where it is meant. |
+| `H460` | [Key bytes kept or shown](data.md#key-bytes-kept-or-shown): what `crypto.hkdf`, `crypto.pbkdf2`, `crypto.argon2id(…, {bytes: true})`, `crypto.x25519.shared`, `crypto.mlkem768.decaps` or `.encaps(…).shared` gave, a key pair's private part, a passkey's PRF output, or random bytes the program uses as a key, reaches a `persist` state, `store.set`, `db.set`, `log`, `toast`, `fail`, the page's text or a `server fn`'s arguments. The message names where it would go, where the bytes were made (with the line), the names and calls they went through, and the argument and field they reach; a fn's answer is said of each call by what that call hands it, and fields are kept apart. The fix is to seal them, keep a handle, or say `crypto.reveal(x)` where it is meant. |
 | `H461`–`H463` | [A derived key that is never bytes](data.md#a-derived-key-that-is-never-bytes): `crypto.hkdf`'s `as` not written out, not `"aes"` or `"hkdf"`, or `as: "aes"` with a `length` other than 32 (`H461`); an AES key given as HKDF's key material, or HKDF material given to `crypto.aes` (`H462`); `crypto.reveal` given a handle, which has no bytes to show (`H463`). |
 | `H480` | [`body=`](back-end.md#how-much-may-be-sent-body) on a route or a `server fn`: not a whole number of bytes written out (1 to 2147483647), on a `GET`, `HEAD` or `OPTIONS` route (which is sent no body), or on anything that is not a route or a `server fn`. |
 | `P001`–`P004` | Notes from `--perf`, not errors: a value copied to a worker; a `live` list with no bound; a query in a loop on the back end; a `server live fn` that reads who is asking. |
@@ -640,7 +685,7 @@ that is not one of the three, or a package `[packages]` does not have, is
 | `MOTE_DATA` | the back end, `mote dev` | The back end's data folder. |
 | `MOTE_ACCOUNTS` | the back end | The folder accounts and sessions are kept in, for several apps to share ([back-end.md](back-end.md#accounts-several-apps-share)). Default: the data folder. |
 | `MOTE_SQL` | the back end | `file:<folder>`: the folder the models' database and stored files are in, for several apps given the same one to keep the same rows; `?poll=50&wait=5000` after it ([back-end.md](back-end.md#several-apps-one-database)). `postgres://…`: the models, the jobs queue, accounts and sessions, `limit` counts and the back end's other stores of them in Postgres, for several back ends of one program ([back-end.md](back-end.md#models-in-postgres)). Default: the data folder. |
-| `MOTE_SQL_DIRECT`, `MOTE_SQL_CA` | the back end | With `MOTE_SQL=postgres://…`: the database reached directly when `MOTE_SQL` goes through a transaction pooler (for LISTEN), and the authority (PEM) its certificate is checked against ([back-end.md](back-end.md#settings)). |
+| `MOTE_SQL_DIRECT`, `MOTE_SQL_CA` | the back end | With `MOTE_SQL=postgres://…`: the database reached directly when `MOTE_SQL` goes through a transaction pooler (for LISTEN), and the authorities (PEM text) its certificate is checked against in place of Bun's own (beside them with `sslrootcert=system`) ([back-end.md](back-end.md#settings)). |
 | `MOTE_BACKUP` | the back end | Snapshots of its databases: a folder, then how often and how many to keep, `backups?every=1h&keep=30` ([back-end.md](back-end.md#snapshots)). Default: none taken. |
 | `MOTE_STUN`, `MOTE_TURN`, `MOTE_TURN_SECRET`, `MOTE_TURN_TTL`, `MOTE_TURN_USER`, `MOTE_TURN_PASSWORD`, `MOTE_CALL_MAX`, `MOTE_CALL_RECHECK` | the back end | Calls: the ICE servers a call's members are given, and a room's limits ([calls.md](calls.md#deploying)). |
 | `MOTE_COOKIE_DOMAIN` | the back end | The session cookie's `Domain` (`.example.com`), for apps on sibling subdomains. Default: none, the host alone. |
@@ -695,4 +740,4 @@ with `rustc` alone. No crate is downloaded. The binary is
 | Assets | `compiler/src/assets.rs` |
 | `--perf` | `compiler/src/perf.rs`, `compiler/src/moves.rs` |
 | Embedding the runtime, icons, batteries | `compiler/build.rs` |
-| Recorded behaviour | `tests/all.sh` (`real_pwa`, `real_perf`, `real_batteries`: what a build's page holds and fetches, and when), `tests/expect/real_pwa.txt`, `tests/expect/real_batteries.txt` |
+| Recorded behaviour | `tests/all.sh` (`real_dev_swap`: `mote dev` taking changes while it is asked, `tests/dev_swap.mjs`; `real_pwa`, `real_perf`, `real_batteries`: what a build's page holds and fetches, and when), `tests/expect/real_pwa.txt`, `tests/expect/real_batteries.txt` |

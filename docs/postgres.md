@@ -90,9 +90,23 @@ certificate against `host`), `host`, `port`, `user`, `password` and `dbname`:
 | `numeric` | `number`: a `numeric` column is read as a number, not as its exact text. |
 
 `PG_CA`, an [`env`](back-end.md#secrets) setting: the PEM of the authority
-that signs the server's certificate, for `sslmode=verify-full` where this
-machine's own authorities do not (RDS's bundle, a self-signed server). Only
+that signs the server's certificate, for `sslmode=verify-full` where Bun's
+own authorities do not (RDS's bundle, a self-signed server). Only
 the URL form is read; a libpq `key=value` string, and several hosts, are not.
+`sslrootcert=system` (PlanetScale's string says it) is `verify-full` against
+Bun's own authorities, and is refused beside a weaker `sslmode`, as libpq
+has it; a file named by `sslrootcert` is not read (give it as `PG_CA`). On
+a Bun before 1.4.5, whose own connections trusted no authority at all, the
+back end gives them Bun's own list
+([which Bun](back-end.md#which-authorities-which-bun)).
+
+Each parameter is sent as text with no type of its own, so the server takes
+its type from the statement, the same at every call: `$1` given `1` and then
+`0.5` is read the same way both times (a `where n = $1` on a `bigint` column
+refuses `0.5`, as Postgres does; say `$1::float8` for a fraction). The
+models' own connection, which sends each value with its type, keeps a
+statement for each set of types ([values and their
+types](back-end.md#values-and-their-types)).
 
 ### sslmode
 
@@ -101,7 +115,7 @@ the URL form is read; a libpq `key=value` string, and several hosts, are not.
 | `disable` | No TLS. |
 | `prefer` (unsaid) | TLS if the server takes it, else plain; the certificate is not checked (as libpq). |
 | `require` | TLS, or no connection; the certificate is **not checked** (as libpq): encrypted, with whoever answers. |
-| `verify-ca`, `verify-full` | TLS, the certificate checked against this machine's authorities or `PG_CA`, and its name against the host. (`verify-ca` checks the name too here: say `hostaddr` where you connect by address.) |
+| `verify-ca`, `verify-full` | TLS, the certificate checked against Bun's own authorities or `PG_CA`, and its name against the host. (`verify-ca` checks the name too here: say `hostaddr` where you connect by address.) |
 
 ### Hosted Postgres
 
@@ -110,6 +124,7 @@ the URL form is read; a libpq `key=value` string, and several hosts, are not.
 | **Supabase** | Its direct string (`db.<ref>.supabase.co:5432`, `sslmode=require`), or its pooler (Supavisor): session mode at port 5432 of `aws-0-<region>.pooler.supabase.com` behaves as a direct connection; **transaction mode at port 6543** is a transaction pooler (said by itself: the port). |
 | **Neon** | `ep-…-pooler.<region>.aws.neon.tech` is its PgBouncer, in transaction mode (said by itself: the name); the host without `-pooler` is direct. `sslmode=require` as Neon writes it. `channel_binding=require` is refused with a sentence: this client speaks SCRAM-SHA-256, not SCRAM-SHA-256-PLUS; leave it out (`prefer` is fine). |
 | **RDS, Aurora** | `sslmode=verify-full` and `PG_CA` set to the region's bundle (`global-bundle.pem` from AWS), or `require`. RDS Proxy pins a session for a prepared statement: `prepare=false` keeps it from that. |
+| **PlanetScale** | Its string as given (`sslmode=verify-full&sslrootcert=system`). |
 | **Crunchy Bridge, Render, Railway, Fly, DigitalOcean** | Their strings as given; `sslmode=require` (or `verify-full` with `PG_CA`). |
 
 **A transaction pooler** (PgBouncer and Supavisor in transaction mode,

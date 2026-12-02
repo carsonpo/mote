@@ -421,6 +421,43 @@ real_re2() {
   wait $pid 2>/dev/null
 }
 
+# `re`, `url`, `xml`, `cbor`, `fmt` and `time` in an `off fn`: the same lines on the page, in a
+# worker (`re`'s engine made there from the module the page hands it: fetched once) and on the
+# back end; built with the engine as a file and as one file (inside the page). And a page whose
+# `off fn` uses `url` and no pattern: nothing of `re` written or fetched. Ports 8620 to 8622.
+real_off_patterns() {
+  out="$here/out"
+  rm -rf "$out/off_patterns" "$out/off_patterns_single" "$out/off_patterns_plain"
+  "$mote" build "$here/off_patterns/app.mote" --out "$out/off_patterns" >/dev/null || return
+  "$mote" build "$here/off_patterns/app.mote" --out "$out/off_patterns_single" --single >/dev/null || return
+  "$mote" build "$here/off_patterns/plain.mote" --out "$out/off_patterns_plain" >/dev/null || return
+  taken 8620 && return
+  taken 8621 && return
+  taken 8622 && return
+  echo "-- the engine as a file"
+  (cd "$out/off_patterns" && exec bun server/main.js --port 8620 >/dev/null 2>&1) &
+  pid=$!
+  ready "$pid" 8620
+  node "$here/real.mjs" http://localhost:8620/ "$here/off_patterns.real.mjs"
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "-- one file"
+  (cd "$out/off_patterns_single" && exec bun server/main.js --port 8621 >/dev/null 2>&1) &
+  pid=$!
+  ready "$pid" 8621
+  node "$here/real.mjs" http://localhost:8621/ "$here/off_patterns.real.mjs"
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "-- url and no pattern"
+  ls "$out/off_patterns_plain/assets" 2>/dev/null | grep -c '^re\.' | sed 's/^/files of re written: /'
+  "$mote" serve "$out/off_patterns_plain" --port 8622 >/dev/null 2>&1 &
+  pid=$!
+  listening "$pid" 8622
+  node "$here/real.mjs" http://localhost:8622/ "$here/off_patterns_plain.real.mjs"
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
 # Fonts: the font battery, in the page and on the back end, over the fonts
 # tests/fixtures/font/make.mjs makes; and one of them given to the browser.
 real_font() {
@@ -885,6 +922,17 @@ real_perf() {
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
   (cd "$here" && "$mote" check perf/app.mote --perf) | sed -n '/^measured/,$p' | sed -E 's/[0-9.]+ ms/N ms/g' | tr -s ' ' | sort
+}
+
+# `mote dev` takes a change whole (tests/dev_swap.mjs, on 8640 and its back end on 8641): the
+# program's source saved again and again (in two goes, as some editors do) while clients ask for
+# its page, call its `server fn`, ask its back end for the page directly and hold its open line;
+# every answer is the build before or after, or 503 with Retry-After, never an ENOENT or a page
+# cut short; a change that breaks the build and the one that mends it; the line opened again.
+real_dev_swap() {
+  taken 8641 && return
+  node "$here/dev_swap.mjs" "$mote" "$here/out/dev_swap" 8640
+  rm -rf "$here/out/dev_swap"
 }
 
 # `shortcut` lines: chords the whole page hears, with real keys: with the keyboard nowhere, in
@@ -2562,6 +2610,43 @@ real_pg_site() {
   wait $pid 2>/dev/null
 }
 
+# The docs site as plain files (docs/site/build.sh --static): app.mote with its back end left out,
+# every page drawn at build as <page>/index.html, a small file at each heading's address, _headers,
+# sitemap.xml and robots.txt, and nothing of a back end. What the folder holds; served by
+# `mote serve --404` (port 8500) as a file host serves it: the headers asked for, a page as it
+# arrives, an address with no file; then a browser (tests/docs_static.real.mjs).
+real_docs_static() {
+  out="$here/out"
+  d="$out/docs_static"
+  rm -rf "$d"
+  MOTE_URL=https://motelang.com MOTE_BIN="$mote" "$here/../docs/site/build.sh" --static --out "$d" > "$out/docs_static.log" 2>&1 || echo "the site did not build: $(tail -3 "$out/docs_static.log")"
+  pages=$(node -e 'console.log(require(process.argv[1]).pages.length)' "$d/pages.json" 2>/dev/null)
+  echo "built from: $(grep -o 'app.mote less [0-9]* item(s) of its back end and usage=, with static.mote' "$out/docs_static.log")"
+  drawn=0
+  for f in $(node -e 'for (const p of require(process.argv[1]).pages) console.log((p.path ? p.path + "/" : "") + "index.html")' "$d/pages.json"); do
+    grep -q '<div id=mote-ahead data-at=' "$d/$f" && drawn=$((drawn + 1))
+  done
+  echo "pages drawn as files: $([ "$drawn" = "$pages" ] && echo every one || echo "NOT every one: $drawn of $pages")"
+  echo "the files at /language's headings lead to it: $(grep -l 'location.replace("/language#h:' "$d"/language/*/index.html 2>/dev/null | wc -l | tr -d ' ' | sed 's/^0$/NONE/;s/^[1-9][0-9]*$/yes/')"
+  for f in 404.html sw.js manifest.webmanifest og.png llms.txt llms-full.txt language.md sitemap.xml robots.txt _headers; do
+    [ -f "$d/$f" ] || echo "missing: $f"
+  done
+  echo "sitemap: $(grep -c '<loc>https://motelang.com/' "$d/sitemap.xml" | sed "s/^$pages\$/a line for each page/"); robots: $(grep 'Sitemap' "$d/robots.txt")"
+  echo "of a back end: server/ $([ -e "$d/server" ] && echo THERE || echo gone), Dockerfile $([ -e "$d/Dockerfile" ] && echo THERE || echo gone), .gz files $(find "$d" -name '*.gz' | wc -l | tr -d ' ')"
+  echo "404.html is the page as built, not drawn: $(grep -c 'id=mote-ahead ' "$d/404.html" | sed 's/^0$/yes/;s/^[1-9].*/NO/')"
+  "$mote" serve "$d" --port 8500 --404 >/dev/null 2>&1 &
+  pid=$!
+  listening "$pid" 8500
+  for p in / /language /language/ "/assets/$(cd "$d/assets" && ls search.*.wasm)" /sw.js /language.md /no/such-page; do
+    curl -s -D - -o "$out/docs_static.body" "http://localhost:8500$p" | tr -d '\r' > "$out/docs_static.head"
+    echo "$p: $(head -1 "$out/docs_static.head" | cut -d' ' -f2) | $(grep -i '^cache-control:' "$out/docs_static.head" | cut -d' ' -f2-) | $(grep -ci '^x-content-type-options: nosniff' "$out/docs_static.head" | sed 's/^1$/nosniff/') | $(grep -i '^referrer-policy:' "$out/docs_static.head" | cut -d' ' -f2-) | $(grep -i '^content-security-policy:' "$out/docs_static.head" | cut -d' ' -f2-) | $(grep -o 'data-at="[^"]*"\|data-routes=paths' "$out/docs_static.body" | head -1)" | sed 's/search\.[0-9a-f]*\.wasm/search.<hash>.wasm/'
+  done
+  rm -f "$out/docs_static.head" "$out/docs_static.body"
+  node "$here/real.mjs" http://localhost:8500/ "$here/docs_static.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
 # Usage over the open line (E2c): tests/e2c_live/app.mote with usage=on autocapture=on, its
 # page's events going over /live, the line's life as who is here (two tabs of one browser, a
 # line that drops and opens again, one cut for good, a tab closed), presses, changes, rage and
@@ -3690,6 +3775,56 @@ real_pg_suite() {
     fi
   done
   pg_down "$out/pg-suite"
+}
+
+# With the models in Postgres (a cluster of the run's own, 8560; the back end on 8561, on one
+# connection, `pool=1`, that keeps its statements by name): a statement sent a whole number and
+# then a fraction for one value (tests/pg_rates/app.mote, tests/pg_rates.real.mjs): `limit 60 per
+# minute` (one token a second) asked first, then 30 a minute, 7 an hour and 5 a day; a number
+# field given 1, then 1.5. Then `sslrootcert` at a cluster that takes TLS with a certificate of
+# the run's own (8562; the back end on 8563): `system` (which does not trust it), `system` beside
+# a weaker sslmode, a file that holds its authority and one that does not (with verify-full, and
+# with require, which a file makes verify-ca), a file that is not there, and MOTE_SQL_CA.
+real_pg_rates() {
+  . "$here/pg_cluster.sh"
+  out="$here/out"
+  for p in 8560 8561 8562 8563; do taken $p && return; done
+  rm -rf "$out/pg_rates" "$out/pg_rates-"* "$out/pg-rates" "$out/pg-rates-tls"
+  "$mote" build "$here/pg_rates/app.mote" --out "$out/pg_rates" >/dev/null || echo "the build failed"
+  trap 'pg_down "$out/pg-rates"; pg_down "$out/pg-rates-tls"' EXIT
+  PG_CONF="log_statement = 'all'" pg_up "$out/pg-rates" 8560 || return
+  "$PG_BIN/psql" -q -h 127.0.0.1 -p 8560 -U mote -d postgres -c "create database rates"
+  (cd "$out/pg_rates" && MOTE_SQL="postgres://mote@127.0.0.1:8560/rates?sslmode=disable&pool=1" MOTE_DATA="$out/pg_rates-data" exec bun server/main.js --port 8561 >"$out/pg_rates.log" 2>&1) &
+  app=$!
+  ready "$app" 8561
+  bun "$here/pg_rates.real.mjs" 8561 2>&1
+  kill $app 2>/dev/null
+  wait $app 2>/dev/null
+  echo "the limits' statement, parsed by name: $(grep -c 'execute m[0-9]*: INSERT INTO mote_limits' "$out/pg-rates/pg.log" | sed 's/^[1-9][0-9]*$/more than once/'); refused: $(grep -c 'ERROR' "$out/pg-rates/pg.log")"
+  echo "faults: $(grep -c '"msg":"fault"' "$out/pg_rates.log")"
+  pg_down "$out/pg-rates"
+  pg_up "$out/pg-rates-tls" 8562 scram || return
+  ca="$here/fixtures/tls/cert.pem"
+  at="postgres://mote:pencil@secure.test:8562/postgres?hostaddr=127.0.0.1"
+  # (Another authority, not this certificate's: the first of Bun's own.)
+  bun -e 'console.log(require("node:tls").rootCertificates[0])' > "$out/pg-rates-other.pem"
+  other="$out/pg-rates-other.pem"
+  for how in "sslrootcert=system" "sslrootcert=system&sslmode=require" "sslrootcert=$ca&sslmode=verify-full" "sslrootcert=$other&sslmode=verify-full" "sslrootcert=$ca&sslmode=require" "sslrootcert=$other&sslmode=require" "sslrootcert=$out/pg-rates-none.pem" "sslmode=verify-full&MOTE_SQL_CA" "sslrootcert=system&MOTE_SQL_CA"; do
+    echo "-- $(echo "$how" | sed "s|$out/|tests/out/|g; s|$here/|tests/|g")"
+    given=""
+    case $how in *MOTE_SQL_CA) given=$(cat "$ca"); how=${how%&MOTE_SQL_CA} ;; esac
+    (cd "$out/pg_rates" && MOTE_SQL_CA="$given" MOTE_SQL="$at&$how" MOTE_DATA="$out/pg_rates-tls-data" exec bun server/main.js --port 8563 >"$out/pg_rates-tls.log" 2>&1) &
+    app=$!
+    if ready "$app" 8563 2>/dev/null; then
+      echo "started; a call: $(curl -s -X POST -H 'content-type: application/json' -d '[]' http://localhost:8563/rpc/total)"
+    else
+      grep -o 'mote: .*' "$out/pg_rates-tls.log" | sed "s|$here/|tests/|g; s|$out/|tests/out/|g" | head -2
+    fi
+    kill $app 2>/dev/null
+    wait $app 2>/dev/null
+    echo "lines that hold the password: $(grep -c 'pencil' "$out/pg_rates-tls.log")"
+  done
+  pg_down "$out/pg-rates-tls"
 }
 
 # Redis (extensions/redis): a stand-in (tests/redis_standin.mjs) over TCP on 6876, TLS on 6877 and

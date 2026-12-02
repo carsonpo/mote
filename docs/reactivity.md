@@ -457,7 +457,25 @@ column gap=8 padding=16
 
 - `main fn` keeps a fn on the main thread whatever it does.
 - `off fn` sends it to a worker even if it is light. An `off fn` that reads
-  state is refused (`H084`: pass it in as a parameter).
+  state is refused (`H084`: pass it in as a parameter). The message names the
+  name or the call no worker has and where it is, through every fn between:
+  `` `off fn check` calls `validate` (line 4), which reads `k` (line 3): `k` is
+  state of the page's, which a worker has none of ``. What it says of each:
+  state, a derive or a resource (pass it in); a `server fn` or another fn of
+  the back end's (call it in the action, hand the `off fn` its answer); an
+  action; a call that needs the page (`net`, `db`, `el`, `clipboard`, …: call
+  it in the action); one that already runs in the page's worker pool (`csv`,
+  `xlsx`, `img`, `pdf`, `scan`, `syntax`, `font`, `vid`, `aud`: call it from
+  the action); the back end's own (`sql`, `proc`, `tcp`, `ws`, `jobs`,
+  `webhook`); and `fmt` or `time` where the app has words of its own.
+- An `off fn`, and what it calls, may use what is the runtime's own and
+  touches no page: [`re`](text.md#patterns) (the engine is made in the
+  worker, from the module the page hands it: one fetch for the page and all
+  its workers, or inside the page in a page of one file), `url`, `xml`,
+  `cbor`, and `fmt` and `time` where the app has no [words](words.md) of its
+  own (with words, the page chooses their language). The same lines as on
+  the page and on the back end (`tests/all.sh real_off_patterns`). A fn that
+  says nothing is not sent away for using them: say `off fn`.
 - An `off fn`, and what it calls, may call [`crypto`](data.md#keys-of-the-pages-own):
   hashes, key derivation, sealing and opening, key exchange, signatures, a
   proof of work, all in the worker. And [`search`](text.md#search): the

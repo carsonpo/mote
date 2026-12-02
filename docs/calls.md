@@ -260,7 +260,7 @@ holds the same key, over the fingerprints that connection really has:
   `{v: <hex of 32 bytes>}` on it: HMAC-SHA-256 under the key of the UTF-8
   bytes of
 
-  ```
+  ```text
   mote rtc verify 1\n<the sender's fingerprints>\n<the receiver's fingerprints>\n<room>
   ```
 

@@ -30,6 +30,9 @@ process.on("exit", () => {
 });
 const proc = spawn(chrome, [
   "--headless", "--no-sandbox", ...(process.env.GPU ? [] : ["--disable-gpu"]), "--remote-debugging-port=0",
+  // (Scrollbars that take no room, as the expectations were recorded: with macOS's "show
+  // scrollbars: automatic" a mouse plugged in makes Chrome draw 15px ones, and every width shifts.)
+  "--hide-scrollbars",
   // More flags for one test (a pretend camera, say), space-separated (a space inside one is %20).
   ...(process.env.CHROME_FLAGS || "").split(" ").filter(Boolean).map((flag) => flag.replaceAll("%20", " ")),
   `--user-data-dir=${profile}`, "about:blank",

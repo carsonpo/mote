@@ -305,6 +305,75 @@ fn main_and_off_override_and_state_keeps_a_fn_on_the_page() {
     assert_eq!(ids(&reads.replace("fn scale", "off fn scale")), ["H084"]);
 }
 
+/// What H084 says, by the human form of each error.
+fn h084(src: &str) -> Vec<String> {
+    compile_str(src).err().unwrap_or_default().iter().filter(|d| d.id == "H084").map(|d| d.human()).collect()
+}
+
+#[test]
+fn an_off_fn_may_call_what_touches_no_page() {
+    let page = "state r = \"\"\naction a\n  r = go(\"x1\")\nbutton \"go\" press=a\n";
+    // `re`, `url`, `xml`, `cbor`, `fmt`, `time`: their parts go with the workers, made there once.
+    for call in [
+        "re.replace(s, r\"\\d\", \"#\")",
+        "url.encode(s)",
+        "(xml.parse(s) else none)?.name ?? \"\"",
+        "`${(cbor.encode(s) else bytes(\"\")).length}`",
+        "fmt.number(s.length)",
+        "time.stamp(s.length)",
+    ] {
+        let h = ok(&format!("off fn go(s: string): string = {call}\n{page}"));
+        assert!(h.contains("WK([$go],{") && h.contains("WPS:{toString:()=>\"(()=>{"), "{call}: {h}");
+    }
+    // `re`: its engine made in the worker from what the page hands it, before a call that can
+    // run a pattern; what only calls `url` is not waited for.
+    let h = ok(&format!(
+        "fn clean(s: string): string = re.replace(s, r\"\\s+\", \" \")\noff fn go(s: string): string = clean(s)\noff fn host(s: string): string = url.encode(s)\nstate h = \"\"\naction b\n  h = host(\"y\")\nbutton \"b\" press=b\n{page}"
+    ));
+    assert!(h.contains("RE:{toString:()=>\"WPS.RE\"}") && h.contains("UR:{toString:()=>\"WPS.UR\"}"), "{h}");
+    assert!(h.contains("self.REN=async()=>{if(!rmo)rmo=await WX({},REW)}") && h.contains("WX,REW"), "{h}");
+    assert!(h.contains("for(const k of[\\\"$go\\\"])"), "only `go` waits for the engine: {h}");
+    // A fn that says nothing is not sent away for calling `re`, however it loops: as before.
+    let h = ok(&format!("fn go(s: string): string\n  let t = s\n  for i in [1, 2]\n    t = re.replace(t, r\"x\", \"y\")\n  return t\n{page}"));
+    assert!(!h.contains("WK([") && !h.contains("WPS:{"), "{h}");
+    // A program's own `url` is its own: an `off fn` cannot read it.
+    assert_eq!(h084(&format!("state url = 1\noff fn go(s: string): string = `${{url}}`\n{page}")).len(), 1);
+}
+
+#[test]
+fn h084_names_the_call_and_where_it_is() {
+    let page = "state r = 0\naction a\n  r = check(2)\nbutton \"go\" press=a\n";
+    // Through a fn: each step, its line, and why the last is no worker's.
+    let s = h084(&format!(
+        "state k = 2\nfn validate(n: number): number\n  return n * k\noff fn check(n: number): number = validate(n)\n{page}"
+    ));
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(
+        s[0].contains("`off fn check` calls `validate` (line 4), which reads `k` (line 3): `k` is state of the page's, which a worker has none of")
+            && s[0].contains("pass it in as a parameter"),
+        "{s:?}"
+    );
+    let one = |decl: &str, body: &str| {
+        let s = h084(&format!("{decl}off fn check(n: number): number = {body}\n{page}"));
+        assert_eq!(s.len(), 1, "{decl} {body}: {s:?}");
+        s[0].clone()
+    };
+    let s = one("derive d = 3\n", "n + d");
+    assert!(s.contains("reads `d` (line 2): `d` is a derive of the page's"), "{s}");
+    let s = one("", "(net.text(\"/x\") else \"\").length");
+    assert!(
+        s.contains("calls `net.text` (line 1): that call needs the page") && s.contains("call it in the action"),
+        "{s}"
+    );
+    let s = one("server fn there(n: number): number\n  return n\n", "there(n) else 0");
+    assert!(s.contains("`there` is the back end's, and a worker does not call the back end"), "{s}");
+    let s = one("", "(csv.read(\"a,b\") else []).length");
+    assert!(s.contains("calls `csv.read` (line 1): that call runs in the page's worker pool"), "{s}");
+    // `fmt` and `time` where the app has words of its own: the page chooses their language.
+    let s = one("words \"en\"\n  a = \"x\"\n", "fmt.number(n).length");
+    assert!(s.contains("calls `fmt.number` (line 3): that call speaks the language of the app's words"), "{s}");
+}
+
 #[test]
 fn tasks_and_timers() {
     let h = ok("state n = 0\ntask\n  n = 1\nevery 1000\n  n += 1\nafter 50\n  n = 0\ntext `${n}`\n");

@@ -248,6 +248,8 @@ watch active           statements that run after a value changes (never at the s
 ```
 A binding re-runs when state it read changes; nothing else re-renders. A fn that loops and uses only its
 parameters runs in a worker when an action calls it (`main fn` keeps it on the page, `off fn` sends it).
+An `off fn` may use re url xml cbor (fmt time without words) crypto search html richtext fs zip tar; H084 names
+what else it reached and where: `off fn check` calls `validate` (line 4), which reads `k` (line 3): … state.
 `action preview newest` (or `task load newest`): called again while it waits, the earlier run ends at its wait:
 nothing after it is done, no `else`, no failure; its worker or call is stopped. What it wrote before the wait stays.
 Said once: `fns main` (or `off`, `auto`) at the top of a file, before its first fn, for the plain fns below it ·
@@ -366,7 +368,8 @@ MOTE_SQL=file:/srv/shop/shared on several apps: one database for their models (d
 MOTE_SQL=postgres://…?sslmode=require on several back ends of one program: models, jobs, answered calls, leases in Postgres;
   writes one turn at a time of all of them; `live` by LISTEN/NOTIFY · behind a pooler (port 6543, ?pooler=transaction):
   MOTE_SQL_DIRECT for LISTEN, else polled · accounts, sessions, limit counts, notify's inbox and devices there too ·
-  calls' rooms across back ends (MOTE_CALL_BEAT) · no fulltext yet  back-end.md#models-in-postgres
+  calls' rooms across back ends (MOTE_CALL_BEAT) · sslrootcert=system or a file, MOTE_SQL_CA · no fulltext yet
+                                                                                    back-end.md#models-in-postgres
 mote migrate app.mote --to postgres --data data [--dry-run] [--replace]   an app's SQLite data into MOTE_SQL's Postgres (back
   end stopped): schema as the back end makes it, rows in batches a second run goes on from, each table summed on both sides
   · logs, facts and the push key (vapid.json → mote_vapid) too · files/ to MOTE_FILES's store when set, after the rows        back-end.md#moving-an-app-from-sqlite-to-postgres

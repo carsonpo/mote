@@ -236,7 +236,7 @@ And beside it:
 | Served by | |
 |---|---|
 | The program's back end | The headers, on every page it sends. The policy is the build's; `frame-ancestors` is the deployment's (`MOTE_FRAME`). |
-| A host that only serves files | The build writes `_headers` (a build with no back end of its own): Netlify, Cloudflare Pages and others read it and send the headers at every address; `mote serve` does too. On any other host, copy its lines into the host's own settings. |
+| A host that only serves files | The build writes `_headers` (a build with no back end of its own): Netlify, Cloudflare Pages, Workers Static Assets and others read it and send the headers at every address; `mote serve` does too ([cli.md](cli.md#mote-serve)). On any other host, copy its lines into the host's own settings. |
 | Anything at all | The page carries the policy itself, in a `<meta http-equiv=Content-Security-Policy>` at the top of its head, and `<meta name=referrer content=no-referrer>`. So the policy holds on a host that sends no header, and a header and the `<meta>` say the same. |
 
 **What a `<meta>` cannot say.** The standard does not take

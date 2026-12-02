@@ -25,6 +25,11 @@
 //! never by scope, so a local that shadows `re` or a fn only makes the answer more careful.
 //! What cannot be placed (a fn that runs patterns and that nothing is seen to call) makes the
 //! page wait.
+//!
+//! An `off fn` that runs a pattern has its worker make the engine before it is called, from the
+//! module the page hands it (`re_fns`, and build.rs). The page reads it as any fn here: that it
+//! is called through a worker is not seen, so a page whose patterns are all in `off fn`s waits
+//! for the engine too, and the worker is handed the one the page fetched.
 
 //!
 //! The charsets battery (a `b.text` that reads a legacy multi-byte character set: Shift_JIS,
@@ -223,6 +228,20 @@ pub fn charsets_fns(body: &Body) -> HashSet<String> {
         }
     }
     LOOK.set(Look::Re);
+    reaching(&fns)
+}
+
+/// The fns that can run a pattern, themselves or by a fn they name: a call the page makes of an
+/// `off fn` among them has the worker make `re`'s engine first (build.rs), as a pattern cannot
+/// wait where it is run.
+pub fn re_fns(body: &Body) -> HashSet<String> {
+    LOOK.set(Look::Re);
+    let mut fns: HashMap<String, Said> = HashMap::new();
+    for it in &body.items {
+        if let Item::Func { name, body, .. } = it {
+            fns.entry(name.clone()).or_default().stmts(body);
+        }
+    }
     reaching(&fns)
 }
 

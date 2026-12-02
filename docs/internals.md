@@ -44,7 +44,7 @@ order:
 | 5. Kit | `build.rs`: `with_kit` | The kit components the page names, and those they use, are parsed from the embedded kit and put before the page's items. |
 | 6. Mark | `agents.rs`: `mark` | Adds `data-mote` to every control. |
 | 7. Check | `types.rs`: `check` | Types. Passes that learn each fn's return type until none changes, then one pass that reports. `Checker::call` holds the standard library's signatures. |
-| 8. Split | `emit.rs`: `find_server`, `find_off`, `find_async` | Which fns are the back end's and which never reach the page; which fns go to workers (a fn's own `main`/`off`, else its file's `fns` line or `mote.toml`'s: `Body.fns`, `build.rs` `Placing`); which fns and actions wait. |
+| 8. Split | `emit.rs`: `find_server`, `find_off`, `find_async` | Which fns are the back end's and which never reach the page; which fns go to workers (a fn's own `main`/`off`, else its file's `fns` line or `mote.toml`'s: `Body.fns`, `build.rs` `Placing`; what of the runtime's own an `off fn` may call, its parts made once in the worker: `WORKER_PARTS`); which fns and actions wait. |
 | 9. Moves | `moves.rs`: `find` | Which named values are moved to a worker instead of copied. |
 | 10. Emit logic | `emit.rs`: `Gen::items` | Declarations to JavaScript: state as signals, derives, resources, fns, actions, components. Every runtime part that is needed is noted with `g.u("NAME")`. |
 | 11. Emit markup | `view.rs`: `html_nodes`, then `nodes` | If nothing on the page can change, it is HTML and no JavaScript ships. Otherwise each element is split (`prep`) into what is known now (HTML text, atomic CSS classes) and what is dynamic (effects, listeners). |

@@ -5,6 +5,9 @@
 //   node docs/site/build.mjs                 write docs/site/public/
 //   node docs/site/build.mjs --check         the same, then the checker's report; exit 1 if it found anything
 //   node docs/site/build.mjs --finish DIR    after `mote build`: put the docs' llms.txt over the app's own
+//   node docs/site/build.mjs --static-entry  write .static/app.mote: app.mote without its back end, with static.mote
+//   node docs/site/build.mjs --static-finish DIR   after `mote build .static/app.mote`: every page drawn,
+//                                            the headings' addresses, _headers (build.sh --static runs these)
 //
 //   --docs DIR      the Markdown (default: the folder above this one)
 //   --out DIR       where to write (default: public/ beside this file)
@@ -84,6 +87,163 @@ if (flag("--finish")) {
     own = own.replace(/^# .*\n+/, "").replace(/^#/gm, "##");
     write(built, docs + (own.trim() ? "\n## This site as a program\n\nThe site is a Mote app; a program driving a browser can press its controls.\n\n" + own.trim() + "\n" : ""));
   }
+  process.exit(0);
+}
+
+// ---- The docs as plain files (build.sh --static) ------------------------
+//
+// --static-entry: the program, as .static/app.mote beside this file: app.mote with its back
+// end left out (found by the compiler's own reading of it, `mote tree --json`: each item at
+// the top whose line begins `server` or `extern server` is blanked, so that every other line
+// keeps its number), `usage=…` taken off its app line, and static.mote after it. Beside it,
+// agents.mote without its `server` lines (there are none), and the rest of this folder as it is.
+if (flag("--static-entry")) {
+  const dir = path.join(here, ".static");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir);
+  const app = path.join(here, "app.mote");
+  const tree = spawnSync(moteBin, ["tree", app, "--json"], { encoding: "utf8", maxBuffer: 64 << 20 });
+  if (tree.status !== 0) {
+    console.error(`build.mjs: \`mote tree\` could not read app.mote:\n${tree.stderr}`);
+    process.exit(1);
+  }
+  const lines = read(app).split("\n");
+  let dropped = 0;
+  let usage = false;
+  for (const node of JSON.parse(tree.stdout)) {
+    const first = lines[node.start[0] - 1];
+    if (node.kind === "app") {
+      const line = first.replace(/\s+usage=\S+/, "");
+      usage = line !== first;
+      lines[node.start[0] - 1] = line;
+    } else if (/^(extern\s+)?server\s/.test(first)) {
+      for (let at = node.start[0]; at <= node.end[0]; at++) lines[at - 1] = "";
+      dropped++;
+    }
+  }
+  const left = lines.findIndex((l) => /^(extern\s+)?server\s/.test(l));
+  if (!dropped || left >= 0) {
+    console.error(`build.mjs: the back end of app.mote was not found whole${left >= 0 ? ` (line ${left + 1} is left)` : ""}`);
+    process.exit(1);
+  }
+  write(path.join(dir, "app.mote"), lines.join("\n").replace(/\n*$/, "\n\n") + read(path.join(here, "static.mote")));
+  write(path.join(dir, "agents.mote"), read(path.join(here, "agents.mote")).split("\n").filter((l) => !/^server\s/.test(l)).join("\n"));
+  const own = new Set(["app.mote", "agents.mote", "static.mote"]);
+  for (const name of fs.readdirSync(here)) {
+    if (!own.has(name) && !name.startsWith(".") && !name.startsWith("dist")) fs.symlinkSync(path.join("..", name), path.join(dir, name));
+  }
+  console.log(`  ${rel(path.join(dir, "app.mote"))}: app.mote less ${dropped} item(s) of its back end${usage ? " and usage=" : ""}, with static.mote`);
+  process.exit(0);
+}
+
+// --static-finish DIR: after `mote build .static/app.mote --out DIR`, which drew `/`. Every
+// other page is drawn by the back end that build made (it does nothing but draw), as
+// <page>/index.html; each heading's address gets a small file that sends the browser to the
+// page at it; then what is only a back end's goes (server/, Dockerfile, .env.example, the
+// .gz copies a host makes itself), and _headers says what the docs' back end sent.
+if (flag("--static-finish")) {
+  const dist = path.resolve(opt("--static-finish"));
+  const site = JSON.parse(read(path.join(dist, "pages.json")));
+  const origin = (process.env.MOTE_URL ?? "").replace(/\/+$/, "");
+  const net = await import("node:net");
+  const port = await new Promise((ok) => {
+    const s = net.createServer().listen(0, "127.0.0.1", () => {
+      const p = s.address().port;
+      s.close(() => ok(p));
+    });
+  });
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), "mote-docs-draw-"));
+  const env = { ...process.env, MOTE_DATA: data, MOTE_LOG: "off" };
+  delete env.MOTE_AHEAD;
+  delete env.MOTE_AHEAD_KEEP;
+  const back = spawn("bun", ["server/main.js", "--port", String(port)], { cwd: dist, env, stdio: "ignore" });
+  const base = `http://127.0.0.1:${port}`;
+  // (A tag of the head that names where it was drawn goes, as from the compiler's own drawing.)
+  const unaddressed = (html) => {
+    const end = html.indexOf("<style>");
+    if (end < 0 || !html.slice(0, end).includes(base)) return html;
+    return html.slice(0, end).replace(/<[^>]*>/g, (tag) => (tag.includes(base) ? "" : tag)) + html.slice(end);
+  };
+  let drawn = 0;
+  let stubs = 0;
+  try {
+    let up = false;
+    for (let i = 0; i < 200 && !up; i++) {
+      up = await fetch(`${base}/healthz`).then((r) => r.ok, () => false);
+      if (!up) await new Promise((ok) => setTimeout(ok, 50));
+    }
+    if (!up) throw new Error("the back end that draws did not come up");
+    const todo = site.pages.filter((p) => p.path !== "");
+    const draw = async (p) => {
+      const r = await fetch(`${base}/${encodeURI(p.path)}`);
+      const html = await r.text();
+      if (r.status !== 200 || !html.includes("<div id=mote-ahead")) throw new Error(`/${p.path} was not drawn (${r.status})`);
+      write(path.join(dist, p.path, "index.html"), unaddressed(html));
+      drawn++;
+    };
+    await Promise.all(
+      Array.from({ length: 4 }, async () => {
+        while (todo.length) await draw(todo.shift());
+      }),
+    );
+    if (!read(path.join(dist, "index.html")).includes("<div id=mote-ahead")) throw new Error("/ was not drawn by mote build");
+  } catch (e) {
+    console.error(`build.mjs: ${e.message}`);
+    process.exitCode = 1;
+  } finally {
+    back.kill();
+    fs.rmSync(data, { recursive: true, force: true });
+  }
+  if (process.exitCode) process.exit(1);
+  const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+  const paths = new Set(site.pages.map((p) => p.path));
+  for (const p of site.pages) {
+    const at = p.path === "" ? "index" : p.path;
+    for (const h of p.headings) {
+      if (!h.id || paths.has(`${at}/${h.id}`) || /[./\\?#%]/.test(h.id)) continue;
+      const to = `/${encodeURI(p.path)}#h:${h.id}`;
+      const file = path.join(dist, at, h.id, "index.html");
+      if (fs.existsSync(file)) continue;
+      write(
+        file,
+        `<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">` +
+          `<title>${esc(h.title)} · ${esc(p.title)} · Mote docs</title><meta name=robots content=noindex>` +
+          (origin ? `<link rel=canonical href="${esc(origin + "/" + encodeURI(p.path))}">` : "") +
+          `<script>location.replace(${JSON.stringify(to)})</script>` +
+          `<noscript><meta http-equiv=refresh content="0; url=${esc(to)}"></noscript>` +
+          `<p><a href="${esc(to)}">${esc(h.title)}</a>, in ${esc(p.title)}.</p>\n`,
+      );
+      stubs++;
+    }
+  }
+  for (const name of ["server", "Dockerfile", ".env.example"]) fs.rmSync(path.join(dist, name), { recursive: true, force: true });
+  const unzip = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const at = path.join(dir, e.name);
+      if (e.isDirectory()) unzip(at);
+      else if (e.name.endsWith(".gz")) fs.rmSync(at);
+    }
+  };
+  unzip(dist);
+  const headers = path.join(dist, "_headers");
+  const had = fs.existsSync(headers) ? read(headers).replace(/\n*$/, "\n\n") : "";
+  write(
+    headers,
+    had +
+      `# What the docs' back end sent with each answer, for a host that reads this file (Workers
+# Static Assets, Cloudflare Pages, Netlify; \`mote serve\`). Every page, and sw.js, is asked
+# for again each time; a file whose name has its hash in it is kept for good.
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Content-Security-Policy: frame-ancestors 'self'
+  Cache-Control: no-cache
+/assets/*
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+`,
+  );
+  console.log(`  drawn: ${drawn + 1} page(s), and ${stubs} heading address(es) that lead to them; _headers written`);
   process.exit(0);
 }
 

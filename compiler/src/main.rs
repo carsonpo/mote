@@ -241,6 +241,7 @@ const HELP: &str = "mote: .mote in, static HTML out
              [--check dir]         build it apart, and say whether dir (a build someone else made, or
                                    the files a server sends) is the same, byte for byte; writes nothing there
   mote serve [dir] [--port n]      serve a built directory (default: dist, 4870)
+             [--404]               an address with no file gets 404.html, with the status 404
   mote dev   [entry] [--port n]    serve it and reload on every save (default: 4870)
   mote check [entry] [--json]      report what is wrong, and the fix
              [--perf]              what is copied to workers, and what `mote dev` measured
@@ -334,6 +335,7 @@ fn main() -> ExitCode {
     let (mut api, mut against) = (false, Vec::new());
     let (mut access, mut access_name): (bool, Option<String>) = (false, None);
     let mut disk = false;
+    let mut not_found = false;
     let mut check_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
@@ -360,6 +362,7 @@ fn main() -> ExitCode {
             }
             "--api" => api = true,
             "--disk" => disk = true,
+            "--404" => not_found = true,
             // (`--access Invite`: one model or one call. A word that ends in `.mote` is the entry.)
             "--access" => {
                 access = true;
@@ -818,7 +821,9 @@ fn main() -> ExitCode {
             Err(errs) => report(&errs, json),
         },
         Some("dev") => dev::serve(&entry, port),
-        Some("serve") => dev::serve_dir(&PathBuf::from(pos.first().map(|s| s.as_str()).unwrap_or("dist")), port),
+        Some("serve") => {
+            dev::serve_dir(&PathBuf::from(pos.first().map(|s| s.as_str()).unwrap_or("dist")), port, not_found)
+        }
         // The runtime's own Mote: `mote runtime` says whether it compiles and how big each
         // part is; `mote runtime NAME` prints that part's JavaScript (`--server`: the back end's).
         Some("runtime") => match build::mote_parts(server) {

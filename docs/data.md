@@ -1395,8 +1395,13 @@ The compiler follows key bytes from where they are made to where they would
 be kept or seen in the clear, and refuses the program there (`H460`):
 
 ```text
-error[H460]: the `persist` state `kept` would keep, in the clear, key bytes: what `crypto.hkdf` gave
+error[H460]: the `persist` state `kept` would keep, in the clear, key bytes: what `crypto.hkdf` gave (line 7) → `ikm` → `cat(…)` (its argument 1) → `both`
 ```
+
+The message says where the bytes were made (and its line), the names and
+calls they went through, and, where it is so, which argument of the call
+and which field of the value they reach (“in argument 2 of 2”, “in its
+field `key`”): each fix is at one place it names.
 
 - **Key bytes** are what these give: `crypto.hkdf` (with no `as`),
   `crypto.pbkdf2`, `crypto.argon2id(…, {bytes: true})`,
@@ -1419,22 +1424,37 @@ error[H460]: the `persist` state `kept` would keep, in the clear, key bytes: wha
   `toast`, `fail`'s words and data, the page's text and attributes, the
   props of a component of the kit, and the arguments of a `server fn` a page
   calls. A handle may go to `db.set`, which keeps it whole.
-- **Across fns**: what a fn gives back is followed through each call, by
-  what that call hands it (a public key in, a public key out); a parameter
-  that some call hands key bytes is key bytes in all of that fn (one answer
-  for every call); random bytes handed to a parameter that is used as a key
-  are a key. A component's props are its parameters. The same in a page, a
-  worker and the back end.
+- **Across fns**: each fn is read once into a summary of what it gives
+  back in terms of its parameters, and each call is said by what that call
+  hands it. A helper that joins key material in one call and public pieces
+  in another gives back key bytes in the first call only; a fn that seals,
+  signs, hashes or MACs with a key gives back the ciphertext, signature,
+  hash or MAC, which go anywhere; a public key in, a public key out. Random
+  bytes a fn makes are each call's own, a key where that call's are used as
+  one (and every call's where the fn itself uses them as a key). Inside a
+  fn, a parameter that some call hands key bytes is key bytes for every call
+  (field by field): what the fn shows or keeps of it is refused there.
+  Random bytes handed to a parameter the fn uses as a key are a key. A
+  component's props are its parameters. A fn that calls itself, directly or
+  through others, is read until its summary stops growing. The same in a
+  page, a worker and the back end.
+- **Fields**: a record keeps its fields apart, through `let`s, spreads
+  (`{...keys, id}`), a fn's parameters and answer, states and lists (a
+  list's elements keep theirs: `for k in [keys]`), to four fields deep:
+  `keys.loginId` (a hash) goes where `keys.loc` (a key) beside it may not,
+  and a passkey's `id` where its `prf.first` may not.
 - **Not followed**: a value read back from where it was kept (a model's
   row, `db`, a file, the back end's answer); what the kit's fns and
   components do inside; a value put into a list or record and changed
-  through another name for it; `net`, `fs` and a model's rows on the back
+  through another name for it, or put into a local list by a method
+  (`parts.push(key)`); `net`, `fs` and a model's rows on the back
   end, which are not refused (a back end that keeps a key in a row seals it
   with `crypto.seal`). Branches are not told apart: a name that holds key
   bytes on one path holds them on all. `test` blocks are not read (they are
   not shipped).
 - **When it is meant** (a recovery key shown once, a key written out for
-  another program, a test that compares derived bytes with a standard's):
+  another program, a test that says the derived bytes it got when they are
+  not a standard's; a comparison needs nothing, being a yes or a no):
   `crypto.reveal(x)` is `x`, said to be meant. It is a call, not a comment,
   so that it says which value and stays with it through every edit; nothing
   of it is left at run time.

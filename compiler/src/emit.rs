@@ -4339,6 +4339,75 @@ pub fn worker_reads(body: &Body, sent: &[String], names: &[&str]) -> bool {
     })
 }
 
+/// What the runtime has that an `off fn` may call, as the part of it that goes to the workers
+/// with them (build.rs): the namespace, the parts, and the names the calls are written as.
+pub const WORKER_PARTS: &[(&str, &str, &[&str])] = &[
+    ("re", "RE", &["RE"]),
+    ("url", "UR", &["UR"]),
+    ("xml", "XM", &["XM"]),
+    ("cbor", "CBOR", &["CBR", "CBE", "CBD"]),
+    ("fmt", "FM", &["FMN", "FMC", "FMP", "FML", "FMQ"]),
+    (
+        "time",
+        "TI",
+        &["TIC", "TID", "TIR", "TIP", "TIO", "TIA", "TIN", "TIS", "TIE", "TSTP", "TIG", "TIZ", "TIL", "TIW"],
+    ),
+];
+
+/// Why an `off fn` cannot reach `name` (shown as `shown`: `net.get`, or the name), and the fix:
+/// the end of H084's message.
+fn off_refusal(body: &Body, name: &str, shown: &str, words: bool) -> (String, String) {
+    let pass = "pass it in as a parameter".to_string();
+    let item = body.items.iter().find(|it| match it {
+        Item::State { name: n, .. } | Item::Derive { name: n, .. } | Item::Resource { name: n, .. } => n == name,
+        Item::Func { name: n, .. } => n == name,
+        _ => false,
+    });
+    match item {
+        Some(Item::State { .. }) => {
+            return (format!("`{name}` is state of the page's, which a worker has none of"), pass)
+        }
+        Some(Item::Derive { .. }) => {
+            return (format!("`{name}` is a derive of the page's, which a worker has none of"), pass)
+        }
+        Some(Item::Resource { .. }) => {
+            return (format!("`{name}` is a resource of the page's, which a worker has none of"), pass)
+        }
+        Some(Item::Func { thread: 3..=10 | 13 | 14, .. }) => {
+            return (
+                format!("`{name}` is the back end's, and a worker does not call the back end"),
+                "call it in the action, and hand the off fn what it answered".into(),
+            )
+        }
+        Some(Item::Func { pure: false, .. }) => {
+            return (
+                format!("`{name}` is an action, which changes the page"),
+                "have the off fn give back what the action needs, and call the action with it on the page".into(),
+            )
+        }
+        Some(_) => {}
+        None => {}
+    }
+    let call = shown.contains('.');
+    let after = "call it in the action, and hand the off fn what it gave";
+    match name {
+        "fmt" | "time" if words => (
+            "that call speaks the language of the app's words, which the page chooses".to_string(),
+            "call it on the page, in the action, with what the off fn gave back".into(),
+        ),
+        "csv" | "xlsx" | "img" | "pdf" | "scan" | "syntax" | "font" | "vid" | "aud" | "gl" => (
+            "that call runs in the page's worker pool, which an off fn is not handed".to_string(),
+            "call it from the action (it already runs off the page) and hand the off fn what it gave".into(),
+        ),
+        "sql" | "proc" | "tcp" | "ws" | "jobs" | "webhook" => (
+            "that call is the back end's".to_string(),
+            "call it in a `server fn`, and hand the off fn what it gave".into(),
+        ),
+        _ if call => ("that call needs the page".to_string(), after.into()),
+        _ => ("a worker has nothing of that name".into(), pass),
+    }
+}
+
 /// What a worker has no window for: the file chooser, a download, keeping the screen on.
 fn page_only_call(e: &Expr) -> Option<String> {
     let Expr::Call(c, _) = e else { return None };
@@ -4375,6 +4444,8 @@ pub fn find_off(
         thread: u8,
         pos: Pos,
         holds: bool,
+        /// Where each free name is first used, and how: `validate`, or the call `re.test`.
+        at: HashMap<String, (Pos, String)>,
     }
     let mut fs: Vec<F> = Vec::new();
     let said_once = &body.fns;
@@ -4402,19 +4473,29 @@ pub fn find_off(
         if let Item::Func { name, params, body, pure: true, thread, pos, types, .. } = it {
             let own = declared(params, body);
             let mut free = HashSet::new();
-            walk_stmts(body, &mut |e| {
-                if let Expr::Id(n, _) = e {
-                    if !own.contains(n) {
-                        free.insert(n.clone());
+            let mut at: HashMap<String, (Pos, String)> = HashMap::new();
+            walk_stmts(body, &mut |e| match e {
+                // (The call a namespace is named for: `re.test`, not `re`. A member is seen before
+                // the name in it.)
+                Expr::Member(o, m, _) => {
+                    if let Expr::Id(n, p) = &**o {
+                        if !own.contains(n) && !at.contains_key(n) {
+                            at.insert(n.clone(), (*p, format!("{n}.{m}")));
+                        }
                     }
                 }
+                Expr::Id(n, p) if !own.contains(n) => {
+                    free.insert(n.clone());
+                    at.entry(n.clone()).or_insert((*p, n.clone()));
+                }
+                _ => {}
             });
             // (Its own word, or else its file's.)
             let thread = match *thread {
                 0 => said_once.get(name).map_or(0, |said| said + 10),
                 t => t,
             };
-            fs.push(F { name, free, loops: loops(body), thread, pos: *pos, holds: holds_file(types) });
+            fs.push(F { name, free, loops: loops(body), thread, pos: *pos, holds: holds_file(types), at });
         }
     }
     let known = |n: &str| {
@@ -4438,8 +4519,11 @@ pub fn find_off(
                     | "emitTo"
             )
     };
+    // (A fn of the back end's is no worker's: a call of it from one would be made where nothing
+    // reaches the back end.)
+    let pages = |thread: u8| matches!(thread, 0..=2 | 11 | 12);
     // Able to leave: nothing free but globals and other able fns.
-    let mut able: HashSet<String> = fs.iter().map(|f| f.name.clone()).collect();
+    let mut able: HashSet<String> = fs.iter().filter(|f| pages(f.thread)).map(|f| f.name.clone()).collect();
     loop {
         let before = able.len();
         for f in &fs {
@@ -4478,6 +4562,13 @@ pub fn find_off(
     let own_html = own("html");
     let own_rich = own("richtext");
     let own_search = own("search");
+    // (And what is the runtime's own and touches nothing of the page's, whose part goes with the
+    // workers (build.rs, `worker_parts`): `re` (its engine made in the worker), `url`, `xml`,
+    // `cbor`; `fmt` and `time` too where the app has no words of its own, whose language is the
+    // page's to choose.)
+    let words = !body.words.is_empty();
+    let pure: Vec<&str> =
+        WORKER_PARTS.iter().map(|p| p.0).filter(|n| !own(n) && !(words && matches!(*n, "fmt" | "time"))).collect();
     let known = |n: &str| {
         known(n)
             || (n == "crypto" && !own_crypto)
@@ -4485,9 +4576,10 @@ pub fn find_off(
             || (n == "html" && !own_html)
             || (n == "richtext" && !own_rich)
             || (n == "search" && !own_search)
+            || pure.contains(&n)
     };
     let before_crypto = able;
-    let mut able: HashSet<String> = fs.iter().map(|f| f.name.clone()).collect();
+    let mut able: HashSet<String> = fs.iter().filter(|f| pages(f.thread)).map(|f| f.name.clone()).collect();
     loop {
         let before = able.len();
         for f in &fs {
@@ -4530,8 +4622,34 @@ pub fn find_off(
             errs.push(Diag::new(f.pos, "H244", &msg).fix(&fix));
             continue;
         }
-        let msg = format!("an `off fn` uses only its parameters and other fns, and `{}` reads `{}`", f.name, bad[0]);
-        errs.push(Diag::new(f.pos, "H084", &msg).fix("pass it in as a parameter"));
+        // What it reads, and what that reads in turn, to the name or the call no worker has.
+        let mut path = String::new();
+        let mut on = f;
+        let mut seen: Vec<&String> = vec![f.name];
+        let last = loop {
+            let mut bad: Vec<&String> = on.free.iter().filter(|n| !known(n) && !able.contains(*n)).collect();
+            bad.sort();
+            let Some(first) = bad.first() else { break None };
+            let (p, shown) = on.at.get(*first).cloned().unwrap_or((on.pos, first.to_string()));
+            let next = fs.iter().find(|g| g.name == *first && pages(g.thread) && !seen.contains(&g.name));
+            let a_fn = body.items.iter().any(|it| matches!(it, Item::Func { name, .. } if name == *first));
+            let verb = if a_fn || shown.contains('.') { "calls" } else { "reads" };
+            let which = if path.is_empty() { "" } else { ", which " };
+            path.push_str(&format!("{which}{verb} `{shown}` (line {})", p.0));
+            match next {
+                Some(g) => {
+                    seen.push(g.name);
+                    on = g;
+                }
+                None => break Some((first.to_string(), shown)),
+            }
+        };
+        let (msg, fix) = match &last {
+            Some((name, shown)) => off_refusal(body, name, shown, words),
+            None => ("it cannot be reached from a worker".to_string(), "pass it in as a parameter".to_string()),
+        };
+        let msg = format!("`off fn {}` {path}: {msg}", f.name);
+        errs.push(Diag::new(f.pos, "H084", &msg).fix(&fix));
     }
     let mut heavy: HashSet<String> = fs
         .iter()

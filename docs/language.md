@@ -127,8 +127,8 @@ or write.
 
 ### Addresses
 
-`url` takes an address apart and puts one together, in the page and on the
-back end alike.
+`url` takes an address apart and puts one together, in the page, in an
+[`off fn`](reactivity.md#workers) and on the back end alike.
 
 | Call | Gives |
 |---|---|

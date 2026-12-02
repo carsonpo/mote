@@ -69,6 +69,10 @@ each backslash.
 | `re.escape(text)` | The text as a pattern that matches it exactly. |
 | `re.check(pattern)` | `none` if the pattern can be used, else why not: for a pattern someone types. |
 
+Every call above works the same on the page, in an `off fn` (a worker: the
+engine is made there before the fn runs, from the module the page fetched
+once, [reactivity.md](reactivity.md#workers)) and on the back end.
+
 **A match** is `{text, at, end, groups, group, named}`: what matched, where
 it starts and ends, each group's text (`""` if it took no part), the number
 of the first group that did (0 if none), and the named groups' texts by

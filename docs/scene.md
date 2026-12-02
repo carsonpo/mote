@@ -268,7 +268,7 @@ Pictures are decoded by the browser's own decoder, off the page's thread,
 when a scene first names them. The scene is drawn at once in each
 material's `color`, and again as pictures arrive. `input` hears
 
-```
+```json
 {"phase": "materials", "loaded": 12, "of": 20, "failed": 0, "ready": false}
 ```
 

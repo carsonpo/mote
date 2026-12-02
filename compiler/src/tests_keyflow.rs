@@ -196,3 +196,132 @@ fn hkdf_into_a_handle() {
     assert!(no.contains("H461]: an AES key from `crypto.hkdf` is 32 bytes (AES-256), and this asks for 16"), "{no}");
     ok(&page("let k = crypto.hkdf(\"ikm\", {length: 32, as: \"aes\"})?\nlet s = crypto.aes.open(k, crypto.randomBytes(12), bytes.new(20))?"));
 }
+
+/// A program with these lines after a persist state, a fn to call, and an action to hold `go`.
+fn with_fns(fns: &str, go: &str) -> String {
+    let body: String = go.lines().map(|l| format!("  {l}\n")).collect();
+    format!("state kept = \"\" persist\nserver fn send(x: json): string requires anyone\n  return \"\"\n{fns}\naction go\n{body}button \"go\" press=go\n")
+}
+
+#[test]
+fn a_helper_handed_a_key_in_one_call_gives_it_back_in_that_call_only() {
+    // A helper that joins pieces: key material in one call, public pieces in another.
+    let fns = "fn cat(parts: bytes[]): bytes = bytes.join(parts)\nfn aad(kind: string, id: bytes): bytes = cat([bytes(\"v1/\"), bytes(kind), id])";
+    ok(&with_fns(
+        fns,
+        "let k = crypto.hkdf(\"ikm\")?\nlet ikm = cat([k, bytes(\"more\")])\nlet a = aad(\"note\", crypto.randomBytes(16))\nlet sealed = crypto.aes.seal(cat([ikm]), crypto.randomBytes(12), \"x\", {aad: a})?\nkept = cat([a, sealed]).base64()\nsend({aad: a, sealed})?\nlog(cat([bytes(\"public\"), a]).hex())",
+    ));
+    // The call that is handed the key still gives it back.
+    let no = said(&with_fns(
+        fns,
+        "let k = crypto.hkdf(\"ikm\")?\nlet a = cat([bytes(\"x\"), bytes(\"y\")])\nkept = cat([a, k]).hex()",
+    ));
+    assert!(
+        no.contains("H460]: the `persist` state `kept` would keep, in the clear, key bytes: what `crypto.hkdf` gave"),
+        "{no}"
+    );
+    assert_eq!(no.matches("H460").count(), 1, "{no}");
+    // Random bytes a helper makes are each call's own: used as a key in one, a nonce in another.
+    let fns = "fn fresh(): bytes = crypto.randomBytes(32)";
+    ok(&with_fns(
+        fns,
+        "let k = fresh()\nlet n = fresh()\nlet s = crypto.aes.seal(k, n.slice(0, 12), \"x\")?\nkept = n.hex()",
+    ));
+    let no = said(&with_fns(
+        fns,
+        "let k = fresh()\nlet n = fresh()\nlet s = crypto.aes.seal(k, n.slice(0, 12), \"x\")?\nkept = k.hex()",
+    ));
+    assert!(no.contains("random bytes that this program uses as a key"), "{no}");
+    // A helper that makes its own and uses them as a key: every call's are a key.
+    let no = said(&with_fns(
+        "fn fresh(): bytes\n  let k = crypto.randomBytes(32)\n  let s = crypto.aes.seal(k, crypto.randomBytes(12), \"x\")?\n  return k",
+        "kept = fresh().hex()",
+    ));
+    assert!(no.contains("random bytes that this program uses as a key"), "{no}");
+}
+
+#[test]
+fn a_fn_that_seals_or_signs_with_a_key_gives_back_a_ciphertext_or_a_signature() {
+    let fns = "fn cat(parts: bytes[]): bytes = bytes.join(parts)\nfn seal(key: bytes, plain: bytes): bytes\n  let n = crypto.randomBytes(12)\n  return cat([bytes.of([1]), n, crypto.aes.seal(key, n, plain, {aad: cat([bytes(\"kind\")])})?])\nfn sign(seed: bytes, body: bytes): bytes = crypto.ed25519.sign(seed, cat([bytes(\"sig/\"), body]))?\nfn tag(key: bytes, body: bytes): string = crypto.hmac(key, body)?.hex()";
+    ok(&with_fns(
+        fns,
+        "let k = crypto.hkdf(\"ikm\")?\nlet seed = crypto.randomBytes(32)\nlet ct = seal(k, bytes(\"note\"))?\nlet sig = sign(seed, ct)?\nkept = cat([ct, sig]).base64()\nsend({ct, sig, mac: tag(k, ct)?, pub: crypto.ed25519.keyPair(seed)?.public})?\nlog(seal(seed, bytes(\"x\"))?.hex())",
+    ));
+    // What gives the key itself back is still said.
+    let no = said(&with_fns(
+        "fn keep(key: bytes, plain: bytes): json = {ct: crypto.aes.seal(key, crypto.randomBytes(12), plain)?, key}",
+        "let k = crypto.hkdf(\"ikm\")?\nlet got = keep(k, bytes(\"x\"))?\nsend(got.ct)?\nsend(got)?",
+    ));
+    assert_eq!(no.matches("H460").count(), 1, "{no}");
+    assert!(
+        no.contains(
+            "H460]: `send` is a `server fn`: this call would send to the back end key bytes: what `crypto.hkdf` gave"
+        ),
+        "{no}"
+    );
+    assert!(no.contains("in its field `key`"), "{no}");
+}
+
+#[test]
+fn a_record_keeps_its_fields_apart_through_fns_states_and_lists() {
+    // A hash beside a key, made in a fn and handed to another: the hash goes, the key does not.
+    let fns = "fn keysOf(ikm: bytes): json\n  let loc = crypto.hkdf(ikm, {info: \"loc\"})?\n  return {loc, loginId: crypto.hash(loc)?, pub: crypto.x25519.keyPair(loc)?.public}\nfn idOf(keys: json): string = `${keys.loginId}`\nfn signIn(keys: json)\n  send({id: keys.loginId, pub: keys.pub})?\n  log(\"in\", idOf(keys))";
+    ok(&with_fns(fns, "let keys = keysOf(bytes(\"pw\"))?\nsignIn(keys)?\nkept = keys.loginId\nlet all = [keys]\nfor k in all\n  log(k.loginId)\nsend({...keys, loc: none}.loginId)?"));
+    let no = said(&with_fns(
+        &format!("{fns}\nfn leak(keys: json)\n  log(keys.loc.hex())"),
+        "let keys = keysOf(bytes(\"pw\"))?\nsignIn(keys)?\nleak(keys)\nlet all = [keys]\nfor k in all\n  kept = k.loc.hex()",
+    ));
+    assert!(
+        no.contains("H460]: `log` would write out key bytes: `keys`, which is handed key bytes where `leak` is called"),
+        "{no}"
+    );
+    assert!(
+        no.contains("H460]: the `persist` state `kept` would keep, in the clear, key bytes: what `crypto.hkdf` gave"),
+        "{no}"
+    );
+    assert_eq!(no.matches("H460").count(), 2, "{no}");
+    // A passkey's id beside its PRF output.
+    ok(&with_fns(
+        "fn madePublic(made: json): json = {id: made.id, type: made.type}",
+        "let made = passkey.create({extensions: {prf: {eval: {first: bytes.new(32)}}}})?\nlet prf = made.prf.first ?? bytes.new(32)\nlet both = {id: made.id, prf}\nsend({id: both.id, made: madePublic(made)})?\nkept = both.id",
+    ));
+}
+
+#[test]
+fn a_fn_that_calls_itself_is_followed() {
+    let no = said(&with_fns(
+        "fn again(k: bytes, n: number): bytes = n == 0 ? k : again(bytes.join([k]), n - 1)\nfn one(k: bytes, n: number): bytes = n == 0 ? k : other(k, n)\nfn other(k: bytes, n: number): bytes = one(k.slice(0), n - 1)",
+        "let k = crypto.hkdf(\"ikm\")?\nkept = again(k, 3).hex()\nlog(one(k, 2).hex())\nlog(one(bytes(\"public\"), 2).hex())",
+    ));
+    assert!(no.contains("H460]: the `persist` state `kept` would keep"), "{no}");
+    assert!(no.contains("H460]: `log` would write out key bytes"), "{no}");
+    assert_eq!(no.matches("H460").count(), 2, "{no}");
+}
+
+#[test]
+fn it_says_the_way_the_bytes_went_and_which_argument() {
+    let src = with_fns(
+        "fn cat(parts: bytes[]): bytes = bytes.join(parts)\nfn hexOf(b: bytes): string = b.hex()",
+        "let ikm = crypto.hkdf(\"ikm\")?\nlet both = cat([ikm, bytes(\"salt\")])\nlog(\"made\", hexOf(both))",
+    );
+    let no = said(&src);
+    assert!(
+        no.contains("H460]: `log` would write out key bytes: what `crypto.hkdf` gave (line 7) → `ikm` → `cat(…)` (its argument 1) → `both` → `hexOf(…)` (its argument 1), in argument 2 of 2"),
+        "{no}"
+    );
+    // A field of a record, and a fn's own bytes.
+    let no = said(&with_fns(
+        "fn derive(ikm: bytes): json\n  let k = crypto.hkdf(ikm)?\n  return {key: k, id: crypto.hash(k)?}",
+        "let d = derive(bytes(\"x\"))?\nsend({id: d.id, key: d.key})?",
+    ));
+    assert!(
+        no.contains("H460]: `send` is a `server fn`: this call would send to the back end key bytes: what `crypto.hkdf` gave (line 5) → `derive(…)` → `d.key`, in its field `key`"),
+        "{no}"
+    );
+    // A parameter: where its fn is called with key bytes, and what they were there.
+    let no = said(&with_fns("fn say(what: bytes)\n  log(what.hex())", "let k = crypto.hkdf(\"ikm\")?\nsay(k)"));
+    assert!(
+        no.contains("H460]: `log` would write out key bytes: `what`, which is handed key bytes where `say` is called (line 8: what `crypto.hkdf` gave (line 7))"),
+        "{no}"
+    );
+}

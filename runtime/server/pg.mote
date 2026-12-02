@@ -6,7 +6,8 @@
 // - A statement and its values always go apart (Parse, Bind, Execute): no value is ever
 //   written into a statement's text. Each value is sent with the type its JavaScript
 //   value has (text, a whole number as int8, any other number as float8, bytes as
-//   bytea, yes or no as bool), so that Postgres never has to guess one.
+//   bytea, yes or no as bool), so that Postgres never has to guess one. A statement kept
+//   by name is kept for those types: the same text with 0.5 where it had 1 is parsed again.
 // - A connection that is not behind a transaction pooler keeps the statements it has
 //   parsed, by name; behind one (PgBouncer, Supavisor, Neon's, PlanetScale's) nothing is
 //   kept between transactions: no statement by name, no `SET`, no `LISTEN`, no session
@@ -27,11 +28,39 @@ part PGW needs TCP LOG STOP
 
   // `postgres://user:password@host:port/database?sslmode=require&…` as a host gives it.
   // Besides libpq's `sslmode` (disable, prefer, require, verify-ca, verify-full),
-  // `sslrootcert` is not read (MOTE_SQL_CA is the authority, as PEM), `hostaddr`,
+  // `sslrootcert` (a file of authorities, as PEM, or `system`; MOTE_SQL_CA's PEM text is
+  // read with it), `hostaddr`,
   // `application_name`, `connect_timeout` (seconds); and Mote's: `pool` (connections, 10),
   // `idle` (ms, 30000), `pool_wait` (ms, 10000), `pooler` (`transaction` when a transaction
   // pooler stands before it; said by itself for port 6543 or a host named *pooler*,
   // `pooler=none` says it is not), `poll` and `wait` (the models' own: data.mote).
+  // `sslrootcert=system`: the authorities this machine trusts, with Bun's own. Bun's own list
+  // (`tls.rootCertificates`, Mozilla's: ISRG Root X1 and X2 among them), the machine's as Bun
+  // lists them (`tls.getCACertificates("system")`, where it does), OpenSSL's file of them
+  // (SSL_CERT_FILE, else the first of the usual places: on macOS /etc/ssl/cert.pem, which has
+  // no ISRG Root X2, hence Bun's own as well), and NODE_EXTRA_CA_CERTS's.
+  fn pgwSystemRoots()
+    let tls = require("node:tls")
+    let fs = require("node:fs")
+    let out = [...(tls.rootCertificates ?? [])]
+    try
+      out.push(...(tls.getCACertificates?.("system") ?? []))
+    catch
+      none
+    let files = [process.env.SSL_CERT_FILE, "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]
+    for file in files.filter(one => one)
+      try
+        out.push(fs.readFileSync(file, "utf8"))
+        break
+      catch
+        none
+    if process.env.NODE_EXTRA_CA_CERTS
+      try
+        out.push(fs.readFileSync(process.env.NODE_EXTRA_CA_CERTS, "utf8"))
+      catch
+        none
+    return out
+
   fn pgwConfig(text, name)
     fn bad(why) = Error(name + ": " + why)
     let scheme = text.indexOf("://")
@@ -78,9 +107,27 @@ part PGW needs TCP LOG STOP
       throw bad(String(port) + " is not a port")
     if !user
       throw bad("the connection string names no user (postgres://user:password@host/database)")
-    let ssl = query.sslmode ?? "prefer"
+    let root = query.sslrootcert ?? ""
+    let ssl = query.sslmode ?? (root == "system" ? "verify-full" : "prefer")
     if !["disable", "allow", "prefer", "require", "verify-ca", "verify-full"].includes(ssl)
       throw bad("sslmode=" + ssl + " is not one of disable, prefer, require, verify-ca, verify-full")
+    if root == "system" && ssl != "verify-full"
+      throw bad("sslrootcert=system is said with sslmode=verify-full (or no sslmode), not sslmode=" + ssl + ", as libpq has it")
+    // (The authorities the certificate is checked against: MOTE_SQL_CA's, sslrootcert's file,
+    // and with sslrootcert=system the machine's as well as Bun's own. None: Bun's own.)
+    let ca = []
+    if process.env.MOTE_SQL_CA
+      ca.push(process.env.MOTE_SQL_CA)
+    if root == "system"
+      ca.push(...pgwSystemRoots())
+    else if root != ""
+      try
+        ca.push(require("node:fs").readFileSync(root, "utf8"))
+      catch e
+        throw bad("sslrootcert=" + root + " is not a file it can read (" + (e?.code ?? e?.message ?? e) + ")")
+      // (A file of authorities and sslmode=require check the chain, as libpq does.)
+      if ssl == "require"
+        ssl = "verify-ca"
     if query.channel_binding == "require"
       throw bad("channel_binding=require asks for SCRAM-SHA-256-PLUS, which this client does not speak: leave it out (the connection is still SCRAM-SHA-256 over TLS)")
     let said = query.pooler ?? ""
@@ -96,7 +143,7 @@ part PGW needs TCP LOG STOP
     return {
       host, addr, port, user, password, database
       ssl: ssl == "allow" ? "prefer" : ssl
-      ca: process.env.MOTE_SQL_CA ?? ""
+      ca
       pooler
       size: count("pool", 1, 10)
       idle: count("idle", 0, 30000)
@@ -201,7 +248,12 @@ part PGW needs TCP LOG STOP
     let answer = wait c.read(1, cfg.connect)
     if answer[0] == 83
       if cfg.ssl == "verify-full" || cfg.ssl == "verify-ca"
-        wait c.startTls(cfg.ca ? {servername: cfg.host, ca: cfg.ca} : {servername: cfg.host})
+        try
+          wait c.startTls(cfg.ca.length ? {servername: cfg.host, ca: cfg.ca} : {servername: cfg.host})
+        catch e
+          // (The words for a connection string: not tcp.open's `ca` and `pin`.)
+          let words = String(e?.message ?? e).replace(": give the authority that signed it as `ca`, or its fingerprint as `pin`", ": give the authority that signed it, as sslrootcert=<a file of PEM> or MOTE_SQL_CA")
+          throw Object.assign(Error(words), {sort: e?.sort})
       else
         wait c.startTls({verify: false})
     else if cfg.ssl != "prefer"
@@ -316,14 +368,18 @@ part PGW needs TCP LOG STOP
     finally
       release()
 
+  // (A statement is kept by its text and by the types its values were declared as in its
+  // Parse: a statement parsed with $4 an int8 takes no 0.5 later, so the same text given
+  // 0.5 where it was given 1 is another statement, parsed again with $4 a float8.)
   fn pgwRunNow(c, cfg, notes, sql, params)
-    let known = notes.names.get(sql)
+    let values = params.map(pgwParam)
+    let key = sql + "\u0001" + values.map(one => one[0]).join(",")
+    let known = notes.names.get(key)
     let name = known ?? ""
     let naming = known == undefined && !cfg.pooler && sql.length < 8000 && notes.names.size < pgwKept
     if naming
       notes.made += 1
       name = "m" + notes.made
-    let values = params.map(pgwParam)
     let parts = []
     if known == undefined
       parts.push(pgwFrame("P", Buffer.concat([pgwText(name), pgwText(sql), pgwShort(values.length), ...values.map(one => pgwInt(one[0]))])))
@@ -344,7 +400,7 @@ part PGW needs TCP LOG STOP
     // (A statement parsed and then refused, a key taken, is kept by its name all the same: the
     // server has it, and a second Parse under that name would be refused.)
     if naming && (!out.error || out.parsed)
-      notes.names.set(sql, name)
+      notes.names.set(key, name)
     if out.error
       // (A statement it refused to parse is not kept by that name: the next asks again.)
       if naming && !out.parsed

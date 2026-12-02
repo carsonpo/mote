@@ -6,6 +6,102 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **With the models in Postgres, a statement given a fraction where it was
+  first given a whole number no longer fails.** A statement kept by name on
+  its connection was kept with the types of its first values, so a later
+  `0.5` was sent as that first `int8` and refused (`22P02`, `invalid input
+  syntax for type bigint`), and the call failed: a `limit 30 per minute`
+  (or `7 per hour`, `5 per day`) asked after a limit of a whole number a
+  second, a `number` field given `1.5` after `1`, a batch of `mote migrate
+  --to postgres`. It is kept now for each set of types
+  ([values and their types](docs/back-end.md#values-and-their-types)).
+
+- **`MOTE_SQL` reads `sslrootcert`**: `system`, as PlanetScale's string
+  says it, checks the certificate against this machine's authorities and
+  Bun's own (`verify-full`; a weaker `sslmode` beside it stops the back end
+  as it starts, as libpq has it), and a file is read as the authorities,
+  with `sslmode=require` checking the chain as libpq does. The postgres
+  extension takes `sslrootcert=system` too. `MOTE_SQL_CA` is read beside
+  them ([settings](docs/back-end.md#settings)).
+
+- **On a Bun before 1.4.5, TLS connections of the back end's own trust
+  Bun's authorities.** Its `Bun.connect` checked against none (every public
+  host `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, seen on 1.3.2 and 1.3.4, and
+  `NODE_EXTRA_CA_CERTS` passed over), so `MOTE_SQL` with `verify-full`,
+  `tcp.open(…, {tls: true})` and the extensions on it refused every
+  certificate not given as a `ca`. They are given Bun's own list and
+  `NODE_EXTRA_CA_CERTS`'s file now; on 1.4.5, Bun's own as before
+  ([which Bun](docs/back-end.md#which-authorities-which-bun)).
+
+- **`mote dev` takes a change whole** ([cli.md](docs/cli.md#mote-dev)): a
+  save is waited out until the files stop changing, and a file saved again
+  while it was built is built again; the back end's build is written into a
+  folder of its own and renamed into place once complete, with the page
+  beside it (the back end asked for the page on its own port no longer
+  answers `ENOENT …/index.html`); calls, files and routes asked for while the
+  new back end starts wait for its `/readyz` (as long as 5 seconds, then
+  `503` with `Retry-After: 1`); a build that fails leaves the last good back
+  end answering, and the page is the error with `503`, `Retry-After: 1` and
+  `x-mote-build: failed`. The page and every answer passed on carry
+  `x-mote-build`, the number of the build that answered.
+
+- **`re`, `url`, `xml`, `cbor`, `fmt` and `time` in an `off fn`**
+  ([reactivity.md](docs/reactivity.md#workers)): pure code that runs
+  anywhere can now check and take apart text in a worker, with the same
+  answers as on the page and on the back end. `re`'s engine is made in the
+  worker from the module the page fetched (once, for the page and all its
+  workers; inside the page in a page of one file); a page that uses no
+  pattern fetches nothing. `fmt` and `time` only where the app has no words
+  of its own (with words, the page chooses their language).
+- **`H084` names what an `off fn` reached and where**: each fn between and
+  its line, the name or call no worker has, why, and the fix: `` `off fn
+  check` calls `validate` (line 4), which reads `k` (line 3): `k` is state of
+  the page's, which a worker has none of (pass it in as a parameter) ``.
+- **A fn of the back end's is no worker's**: an `off fn` that calls a
+  `server fn` is `H084` (call it in the action and hand the `off fn` its
+  answer), where it was built and then failed in the worker; and a plain fn
+  that loops and calls one stays on the page.
+
+- **The key-bytes check (`H460`) says each call by what that call hands it,
+  keeps fields apart, and says the way the bytes went**
+  ([data.md](docs/data.md#key-bytes-kept-or-shown)). A fn's answer is key
+  bytes only where that call hands it key bytes that reach its answer by a
+  way that does not pass through the host's crypto (a seal, a signature, a
+  hash, a MAC): a helper that joins key material in one call and public
+  pieces in another gives back key bytes in the first only, and a fn that
+  seals or signs with a key gives back a ciphertext or a signature. Random
+  bytes a fn makes are each call's own (a key where that call's are used as
+  one). A record keeps its fields apart through fns, their parameters,
+  states and lists (`keys.loginId` beside `keys.loc`), to four fields deep.
+  The message names where the bytes were made (and its line), the names and
+  calls they went through, and the argument and field they reach:
+  `` `log` would write out key bytes: what `crypto.hkdf` gave (line 7) → `ikm` → `cat(…)` (its argument 1) → `both`, in argument 2 of 2 ``.
+  Nothing the check refused before in Mote's own programs is let through,
+  and nothing new is refused in them; a program's output is the same bytes.
+
+- **The docs site as plain files: `docs/site/build.sh --static [--out DIR]`**,
+  for a host with no back end (Workers Static Assets, Pages, any file host).
+  The program is `app.mote` with its back end left out (its `server` items,
+  found by `mote tree`, and `usage=`) and `docs/site/static.mote` in their
+  place: Edit is not offered on examples, no call is made, and nothing is
+  sent to a usage door. Every page is drawn at build as `<page>/index.html`,
+  with its headings' anchors; each heading's address is a small file that
+  leads to the page at it; `/#/…` addresses open their page as before; and
+  the folder has `sitemap.xml`, `robots.txt` (with `MOTE_URL`), `llms.txt`,
+  the `.md` copies, `404.html`, the service worker, the manifest, `og.png`,
+  and a `_headers` with what the back end sent (nosniff, a referrer policy,
+  `frame-ancestors 'self'`, `no-cache` for pages and `sw.js`, `immutable`
+  for `assets/`). The site with its back end builds as before, byte for
+  byte. Tests: `real_docs_static`.
+
+- **`mote serve` reads all of `_headers`**, as Netlify and Cloudflare do
+  ([cli.md](docs/cli.md#mote-serve)): every rule whose pattern matches the
+  path, `*` and `:name` in patterns, headers two rules set joined, `! Name`
+  to take one away, and a `Cache-Control` of its own in place of `mote
+  serve`'s. (It read only the lines under `/*`.) **`mote serve --404`**
+  answers an address with no file with `404.html` and the status 404, as a
+  host told to does (`not_found_handling: "404-page"`).
+
 - **The mail queue keeps its message as a stored file** (`MailQueued.message`,
   [mail-library.md](docs/mail-library.md)): whichever back end takes the next
   try has it, from an empty data folder too, and with `MOTE_FILES` it is in

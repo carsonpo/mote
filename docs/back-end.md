@@ -1163,7 +1163,7 @@ others. Unset, or `file:`, nothing here applies.
 | A call's answer, kept by its id ([answered once](#a-call-is-answered-once)) | `mote_answered` |
 | The queue of [`job fn`](#later-job-fn)s | `mote_jobs`: a job is taken by one back end, of all of them |
 | [`migrate`](models.md) blocks run, [`server at`](#at-a-time-of-day) moments run, [`webhook.once`](#webhooks) ids | `mote_migrated`, `mote_ran`, `mote_webhooks` |
-| The leases of [`server every … once`](#server-every--once) and [`lock(name)`](#lockname-one-run-at-a-time) | `mote_lease` |
+| The leases of [`server every … once`](#server-every-once) and [`lock(name)`](#lockname-one-run-at-a-time) | `mote_lease` |
 | What one back end tells the others (the rows a turn changed, `changed`, `emit`) | `mote_changes`, a minute at a time |
 | Accounts and sessions: passwords' hashes, second factors' marks, acting as someone, API keys, the keys tokens are signed with | `mote_user`, `mote_session`, `mote_acting`, `mote_factor`, `mote_proven`, `mote_apikey`, `mote_tokenkey`, in place of `mote_auth.sqlite` |
 | The counts of [`limit`](#limits) and of sign-in tries (`auth.limit`, `MOTE_AUTH_LIMIT`) | `mote_limits`: counted once for every back end ([below](#accounts-and-limits-in-postgres)) |
@@ -1191,7 +1191,9 @@ password, and nothing the back end logs or answers says it.
 
 | | |
 |---|---|
-| `sslmode` | `disable`, `prefer` (unsaid), `require`, `verify-ca`, `verify-full`, as libpq has them. `require` encrypts and checks nothing; `verify-ca` and `verify-full` check the certificate and the host's name against this machine's authorities, or `MOTE_SQL_CA` (PEM) |
+| `sslmode` | `disable`, `prefer` (unsaid), `require`, `verify-ca`, `verify-full`, as libpq has them. `require` encrypts and checks nothing; `verify-ca` and `verify-full` check the certificate and the host's name against Bun's own authorities (Mozilla's list), or those `sslrootcert` and `MOTE_SQL_CA` give in their place |
+| `sslrootcert` | `system`: the authorities this machine trusts as well as Bun's own (`tls.getCACertificates("system")` where Bun lists them, `SSL_CERT_FILE` or the system's file of them, `NODE_EXTRA_CA_CERTS`); it makes the unsaid `sslmode` `verify-full`, and with a weaker one the back end does not start, as libpq has it. PlanetScale's string says it. Anything else: a file of authorities (PEM) read as the back end starts; with `sslmode=require` it checks the chain, as `verify-ca` (libpq's way). A file it cannot read stops the back end as it starts |
+| `MOTE_SQL_CA` | a setting of its own: the PEM text of the authorities (one, or several one after another) to check against in place of Bun's own, as a file named by `sslrootcert` is; with `sslrootcert=system`, beside the machine's and Bun's. For a host whose chain Bun's own do not reach: a self-signed server, RDS's bundle ([which Bun](#which-authorities-which-bun)) |
 | `pool`, `idle`, `pool_wait` | connections each back end keeps (10), how long one may stand idle (30000 ms), how long a call waits for one (10000 ms) |
 | `pooler` | `transaction` when a transaction pooler stands before the database (PgBouncer, Supavisor, Neon's, PlanetScale's); said by itself for port 6543 or a host whose name holds `pooler`. `pooler=none` says there is none |
 | `wait` | how long a write waits for another back end's turn: 5000 ms. Then it fails, as below |
@@ -1205,6 +1207,41 @@ MOTE_SQL='postgres://app:…@pooler.example.com:6543/shop?sslmode=require' \
 MOTE_SQL_DIRECT='postgres://app:…@db.example.com:5432/shop?sslmode=require' \
   bun dist/server/main.js
 ```
+
+```sh
+# PlanetScale's string, as its console gives it: checked against this machine's authorities.
+MOTE_SQL='postgresql://app:…@<its host>:5432/postgres?sslmode=verify-full&sslrootcert=system'
+```
+
+#### Which authorities, which Bun
+
+Bun's `Bun.connect`, which the back end's connections stand on, checked a
+certificate against no authority at all before 1.4.5: on Bun 1.3.2 and
+1.3.4 every chain, a public host's too, failed with
+`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, and `NODE_EXTRA_CA_CERTS` was passed
+over (1.2.20 was reported to do the same, at a host whose chain ends at
+ISRG Root X2). On those, the back end gives it Bun's own list
+(`tls.rootCertificates`, the one Bun's `fetch` uses; ISRG Root X1 and X2
+are in it) and `NODE_EXTRA_CA_CERTS`'s file itself, for `MOTE_SQL`,
+`tcp.open` and every other TLS connection of its own, so `verify-full` at
+a public host works on each. Bun 1.4.5 has its own, and is left to them.
+Checked against Let's Encrypt's test hosts, `valid-isrgrootx2` and
+`valid-isrgrootx1.letsencrypt.org` (their chains end at ISRG Root X2 and
+X1), on 1.3.2, 1.3.4 and 1.4.5. Where a host's chain still is not reached,
+give its root as `MOTE_SQL_CA` (for Let's Encrypt, ISRG Root X1 and X2,
+from letsencrypt.org/certificates, one after the other). macOS's
+`/etc/ssl/cert.pem` has no ISRG Root X2, which is why `sslrootcert=system`
+is the machine's authorities and Bun's own together.
+
+### Values and their types
+
+Each value of a statement is sent with its type, as its JavaScript value
+has it: a whole number as `int8`, any other number as `float8`, text,
+bytes, yes or no. A statement kept by name on its connection is kept for
+those types: the same statement given `0.5` where it was first given `1`
+is parsed again, as another. (It used to be sent as the first one's `int8`
+and refused, `22P02`: a `limit 30 per minute` asked after a `limit 60 per
+minute`, a `number` field given `1.5` after `1`.)
 
 ### What a write and a read are
 
@@ -5677,6 +5714,10 @@ the next port up, started again on every change (so `server start` runs
 again, and work that was under way is gone: see
 [above](#work-of-its-own)). Calls (`/rpc/…`), files (`/file/…`) and the
 program's routes are passed on to it; the open line goes straight to it.
+A change is taken whole: while the new back end starts, what is passed on
+waits for it (as long as 5 seconds, then `503` with `Retry-After`), and a
+build that fails leaves the last good back end answering
+([cli.md](cli.md#mote-dev)).
 
 `mote serve dist` serves files only: a page with a back end needs
 `bun dist/server/main.js`. (It sends no cache headers and no gzip; like the
@@ -5807,6 +5848,6 @@ For someone calling the back end from elsewhere, or debugging:
 | Web Push, notifications | `runtime/server/push.mote` |
 | Calls: rooms, `server call`, ICE servers | `runtime/server/rtc.mote` ([calls.md](calls.md)) |
 | Calls, live values and events, page | `runtime/page/rpc.mote`: parts `RPC`, `LV` |
-| `mote dev` with a back end | `compiler/src/dev.rs`: `back`, `pass` |
+| `mote dev` with a back end | `compiler/src/dev.rs`: `take`, `back`, `pass` |
 | Models: the engine, the door, rules, hooks | [models.md](models.md#in-the-source) |
 | Recorded behaviour | `tests/server_log`, `tests/failure_kinds`, `tests/stopping`, `tests/static_serve` (the log, failures, stopping, the built app served); `tests/backend3` (with `tests/backend3.real.mjs`: routes, files, bytes, asked by someone hostile), `tests/server`, `tests/live`, `tests/models_server`, `tests/tools` (with `tests/tools.real.mjs`), `tests/accounts` (with `tests/accounts.real.mjs`), `tests/peer_calls` (with `tests/peer_calls.real.mjs`: two back ends, and someone with no secret), `tests/api_described` (with `tests/api_described.real.mjs`: `api.json`, and the client called), `tests/rules`, `tests/limits`, `tests/acting_as` (rules and `requires`; limits, the address, the line, origins, secrets; acting as someone, with a browser), `tests/slick.real.mjs`, `examples/slick` |

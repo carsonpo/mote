@@ -1716,7 +1716,7 @@ fn finish(
     crate::routes::body_caps(&body, &mut errs);
     crate::guard::secrets_leaving(&body, &schema, &mut errs);
     // Key bytes where they would be kept or seen in the clear (`H460`).
-    crate::keyflow::check(&body, kit, &mut errs);
+    crate::keyflow::check(&body, kit, &sources, &mut errs);
     crate::guard::acting_guarded(&body, &mut errs);
     let method_waits = std::rc::Rc::new(method_waits);
     let mut g = Gen::new();
@@ -2398,6 +2398,49 @@ fn finish(
         if g.used.contains("RXM") && crate::emit::worker_names(&body, &worker_fns, "richtext") {
             helpers.push(if g.used.contains("RXO") { "RXM,RXO".into() } else { "RXM".into() });
         }
+        // What an `off fn` calls of the runtime's own that touches no page (`re`, `url`, `xml`,
+        // `cbor`, `fmt`, `time`: emit.rs, `WORKER_PARTS`): those parts, as they are written for
+        // the page, made once in the worker in a scope of their own (`WPS`), and each name its
+        // calls are written as taken from there. `re`'s engine is made in the worker from the
+        // module the page hands it (`WX`, as a battery's), before a call of an `off fn` that can
+        // run a pattern (its entry in the worker's table is wrapped, as for the charsets'), as a
+        // pattern cannot wait where it is run.
+        let mut pure: BTreeSet<&'static str> = BTreeSet::new();
+        let mut calls: Vec<&str> = Vec::new();
+        for (ns, part, names) in crate::emit::WORKER_PARTS {
+            if g.used.contains(part) && crate::emit::worker_names(&body, &worker_fns, ns) {
+                pure.insert(part);
+                calls.extend(names.iter());
+            }
+        }
+        if !pure.is_empty() {
+            let (js, _) = runtime_for(&pure, false);
+            let (js, _) = crate::srcmap::strip(&js);
+            let re = pure.contains("RE");
+            let ready = if re {
+                "rst=()=>{throw Object.assign(Error(\"re: its engine is not here\"),{said:1})};self.REN=async()=>{if(!rmo)rmo=await WX({},REW)};"
+            } else {
+                ""
+            };
+            let code = format!("(()=>{{{js}\n{ready}return{{{}}}}})()", calls.join(","));
+            helpers.push(format!("WPS:{{toString:()=>{}}}", crate::diag::json_str(&code)));
+            for n in &calls {
+                helpers.push(format!("{n}:{{toString:()=>\"WPS.{n}\"}}"));
+            }
+            if re {
+                helpers.push("WX,REW".into());
+                let can = crate::lazy::re_fns(&body);
+                let mut entries: Vec<String> =
+                    g.off_fns.iter().filter(|n| can.contains(*n)).map(|n| format!("\\\"${n}\\\"")).collect();
+                entries.sort();
+                if !entries.is_empty() {
+                    helpers.push(format!(
+                        "RENW:{{toString:()=>\"queueMicrotask(()=>{{for(const k of[{}])if(T[k]){{const f=T[k];T[k]=async(...a)=>(await self.REN(),f(...a))}}}})\"}}",
+                        entries.join(",")
+                    ));
+                }
+            }
+        }
         // `crypto` in an `off fn`: what its calls are made of goes to the workers by name, as the
         // batteries' drivers do. (`SHA`'s table of names is no fn, and `CRC` keeps a table of its
         // own: each is written out there for what it is. `W`, in a worker, is the battery itself.)
@@ -2519,8 +2562,14 @@ fn finish(
                 g.u("NWS");
             }
             // (Where the batteries are files, the page answers the workers that ask for one: BL.)
-            let filed =
-                carry.files && g.off_used && (g.batteries.iter().any(|b| *b != "csv") || g.used.contains("TXB"));
+            // (And `re` in an `off fn`: its engine is made in the worker, from the page's module.)
+            let re_off = g.off_used && g.used.contains("RE") && crate::emit::worker_names(&body, &worker_fns, "re");
+            if re_off {
+                g.u("WX");
+            }
+            let filed = carry.files
+                && g.off_used
+                && (g.batteries.iter().any(|b| *b != "csv") || g.used.contains("TXB") || re_off);
             if g.off_used && g.used.contains("TXB") {
                 g.u("WX");
                 g.u("CSR");
