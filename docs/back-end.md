@@ -4256,7 +4256,9 @@ button "Buy" press=buy
   broke; `refused`: `requires` said no, or nobody is signed in; `limited`:
   called too often; `invalid`: no such call, or arguments of the wrong type
   or too large), `ms`, `user`, `id`, and `actor` while someone
-  [acts as](#acting-as-someone) the user.
+  [acts as](#acting-as-someone) the user. A call that ended with a `fail`
+  that said a `log` has it as `cause` (`"status":"said","cause":"its
+  counter went back"`): [below](#when-something-fails).
   A [route](#routes) hit is `msg: "route"` with `route`, `status`, `code` (the
   HTTP status) and `ms`. A [job](#later-job-fn)'s run is `msg: "job"` with
   `job`, `tries`, `ms`, `status`, and `from` (the id of the call that queued
@@ -4502,6 +4504,17 @@ column gap=8 padding=16
 | `id` | The [call's id](#the-calls-id), for a failure that came from a call. `""` otherwise. |
 | `data` | What `fail` was given as `data` (`json`). |
 | `where` | The call it came from, else the action; `"resource"`, `"live"`, `"page"`. |
+| `log` | Under `else err => …` only: what `fail` was given as `log`, `""` where it was given none. |
+
+**A cause for the log, and not for the caller.** `fail("That could not be
+done.", {kind: "invalid", log: "its counter went back"})?` keeps `log` where
+the failure was made: a handler on the back end reads it as `err.log`, and a
+`server fn` that ends with it writes it on the line of its call (`cause`),
+but no answer to a page carries it (the page's `err.log` is `""`). So a
+check that must not say which of its causes it was (a passkey and a
+password checked together, say) fails one way for every cause, and the log
+still says which: [extensions/passkey's checks](second-factor.md#checks-for-a-sign-in-of-the-programs-own)
+are made so. A `fail` that says no `log` builds as before.
 
 ### A create that loses: taken
 

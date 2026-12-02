@@ -102,6 +102,95 @@ change what a program means, and says so here.
   answers an address with no file with `404.html` and the status 404, as a
   host told to does (`not_found_handling: "404-page"`).
 
+- **`db` is the app's, at every route.** Its store was named for the path
+  the page was at, so in an app whose routes are paths a record written at
+  `/signup` was not there at `/account`. It is now named for the app's root
+  (the page's `<base href>`, or the folder of its address; in the service
+  worker, the folder of `sw.js`). The stores an older build kept for each
+  path are moved in by the first `db` call and then deleted: a key the
+  app's store has keeps its value, else the first old store by name gives
+  it ([data.md](docs/data.md#db)). An app of routes after `#` at `/` or at
+  `/app/` keeps the name it had.
+
+- **Under `update=ask`, a build that never starts is not kept for ever.**
+  A page tells the service worker it started once it is drawn; a build
+  that has never started in this browser, whose window is still open 20
+  seconds after it was opened without saying so, is left for the build
+  that waits or the server's newest, every window loaded again, and the
+  page hears `on app.update` with `forced: true`. A build that has started
+  once is never left without the person's word
+  ([delivery.md](docs/delivery.md#a-build-that-does-not-start)). The
+  worker's own bytes change (a newer Mote's worker, as before, keeps the
+  build it finds).
+
+- **A file of a build that differs from its line in `build.txt`** is said
+  with the likely cause, a CDN that changes pages on the way, and
+  [delivery.md](docs/delivery.md#what-a-server-may-change) says how to turn
+  Cloudflare's rewriting off.
+
+- **A `fail` whose words wait loads.** `fail(f() else "…")?`, or words with
+  any wait in them (a call to the back end, a model read on the back end, a
+  stream's rest), in an action, a fn that waits or a `server fn`: the words
+  are worked out first, then thrown. Before, the `await` stood in a plain
+  arrow, and the page's module (or the back end) did not load at all
+  (`SyntaxError: Unexpected reserved word`), with nothing said by `mote
+  check`, `mote build` or `mote test`. A `fail` whose words wait for nothing
+  is written as it was.
+
+- **A fn nothing calls leaves nothing behind in the page.** A plain fn that
+  no page and no back end reaches is written only to be checked and thrown
+  away; what it would have needed is now thrown away with it. Before, a page
+  could be built calling `WK(…)` (a worker's battery or a hash written out,
+  in such a fn) or `MWS(…)` (a model's write in it: `pkg:mail/mail.mote`'s
+  `mailSuppress`) with neither in the page: `ReferenceError`, and the page
+  stopped before it drew.
+
+- **A fn no page reaches may write into what it was handed**, as a `server
+  fn` may (`H030` is for a fn a page reaches, where what it is handed may be
+  the page's state). The mail library's `auth.mote` (its SPF count) and the
+  rest of `extensions/mail` build into a program with a page whose state is
+  a list; [mail-library.md](docs/mail-library.md).
+
+- **The build reads back what it wrote**
+  ([testing.md](docs/testing.md#what-the-build-writes-read-back)): a page's
+  script, the back end and the push handler's script that would call a part
+  of the runtime they do not carry (`H535`), or that would not load
+  (brackets that do not pair, an `await` outside an `async` fn: `H536`), are
+  refused by `mote check` and `mote build` as a fault of Mote's, with where.
+  `tests/built_js.sh` builds every program of the repository both ways and
+  has Node read every script of every build.
+
+- **Passkey checks a program's own sign-in can call**:
+  `extensions/passkey/check.mote` (`use "pkg:passkey/check.mote"`), with no
+  model, `server fn` or action of the extension's.
+  `passkeyCheckCreate(made, {challenge, rpId, origins, userVerification,
+  attestation, roots})` gives `{credential, key, alg, counter, aaguid, backup,
+  flags, verified, fmt, attestation, attested}`, the attestation statement
+  checked where it is asked for and its chain followed up to `roots`;
+  `passkeyCheckGet(got, {challenge, rpId, origins, key, alg, counter,
+  userVerification, id, userHandle})` gives `{counter, flags, verified,
+  authenticator, clientDataHash}`. UV is asked for unless said otherwise; the
+  challenge is compared in constant time; an answer's signature is checked
+  whatever came before it. Every refusal is one failure, the kind
+  `"invalid"` and the words `That passkey could not be checked.`; the cause
+  is only in `err.log`. The extension's own sign-in is built on them, and
+  says what it said before
+  ([second-factor.md](docs/second-factor.md#checks-for-a-sign-in-of-the-programs-own)).
+
+- **`fail(words, {kind, data, log})`**: `log` is a cause for the back end's
+  log that no caller is told: `err.log` under `else err =>`, and `cause` on
+  the line of a `server fn`'s call that ended with it; no answer to a page
+  carries it ([back-end.md](docs/back-end.md#when-something-fails)). A
+  program that says no `log` builds as before.
+
+- **A passkey's result handed to a fn that runs in a worker** (`off fn`, or
+  one the compiler sends there) keeps its hidden PRF output (`prf.first`,
+  `prf.second`), and so does one a worker gives back: before, a structured
+  copy left `prf` behind, and the fn failed reading `made.prf`. Still never
+  in what goes to a back end, a log or `JSON.stringify`. A page with no
+  passkeys, or no workers, builds as before
+  ([second-factor.md](docs/second-factor.md#a-key-from-a-passkey-the-prf-extension)).
+
 - **The mail queue keeps its message as a stored file** (`MailQueued.message`,
   [mail-library.md](docs/mail-library.md)): whichever back end takes the next
   try has it, from an empty data folder too, and with `MOTE_FILES` it is in

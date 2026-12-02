@@ -373,23 +373,21 @@ fn asked() -> String {
 /// The parts `used` names, with all they need, as JavaScript; and the names asked for that no part has.
 fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<String>) {
     let secs = sections(server);
-    let mut want: BTreeSet<&str> = used.iter().copied().collect();
-    loop {
-        let n = want.len();
-        for p in &secs {
-            if want.contains(p.name.as_str()) {
-                want.extend(p.needs.iter().map(|s| s.as_str()));
-            }
-        }
-        if want.len() == n {
-            break;
-        }
-    }
+    let want = parts_with_needs(used, server);
     let missing: Vec<String> =
         want.iter().filter(|w| !secs.iter().any(|s| s.name == **w)).map(|w| w.to_string()).collect();
     // (Where a `b.text` can be given a legacy multi-byte set's label, the charsets battery reads
     // it: `if CHARSETS` in the runtime, and part TXB.)
-    let on = if want.contains("TXB") { format!("{}C", asked()) } else { asked() };
+    let mut on = if want.contains("TXB") { format!("{}C", asked()) } else { asked() };
+    // (A page that makes passkeys and has workers carries a passkey's result to them with its
+    // hidden PRF output: `if PASSKEY` in workers.mote, part PKY's `pkyCarry`.)
+    if want.contains("PKW") {
+        on.push('P');
+    }
+    // (A back end where `fail` says something for the log (part FKL) says it on its call's line: `if LOGGED` in serve.mote.)
+    if want.contains("FKL") {
+        on.push('L');
+    }
     // (Each part after a mark of which it is, for the source maps: srcmap.rs.)
     let mut js: String = secs
         .iter()
@@ -413,6 +411,73 @@ fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<Stri
     }
     (js, missing)
 }
+
+/// The parts `used` names, and all they need.
+fn parts_with_needs(used: &BTreeSet<&'static str>, server: bool) -> BTreeSet<&'static str> {
+    let secs = sections(server);
+    let mut want: BTreeSet<&'static str> = used.iter().copied().collect();
+    loop {
+        let n = want.len();
+        for p in &secs {
+            if want.contains(p.name.as_str()) {
+                want.extend(p.needs.iter().map(|s| s.as_str()));
+            }
+        }
+        if want.len() == n {
+            break;
+        }
+    }
+    // (A page that makes passkeys and has workers: part PKW, `if PASSKEY` in workers.mote. Here,
+    // so what the build reads back (`unsupplied`) knows it comes too.)
+    if !server && want.contains("PKY") && want.contains("WK") {
+        want.insert("PKW");
+    }
+    want
+}
+
+/// What `code` (the compiler's own writing, not the runtime's) calls by a name a part of the
+/// runtime ships, where that part is not among the parts `used` brings: each would stop the
+/// file with a `ReferenceError` where it runs. As "`NAME` (part P)".
+pub(crate) fn unsupplied(code: &str, used: &BTreeSet<&'static str>, server: bool) -> Vec<String> {
+    let want = parts_with_needs(used, server);
+    let secs = sections(server);
+    let mut out = Vec::new();
+    for name in crate::jscheck::names(code) {
+        if let Some(p) = secs.iter().find(|p| p.defines.iter().any(|d| d == name)) {
+            if !want.contains(p.name.as_str()) {
+                out.push(format!("`{name}` (part {})", p.name));
+            }
+        }
+    }
+    out
+}
+
+/// What the build finds wrong with JavaScript it wrote, read back before it ships (`jscheck.rs`):
+/// a fault of the compiler's, never of the program; said so, with where it is, to be reported.
+/// `what` says which file; `mine` is the compiler's own writing in it, `used` the parts it carries.
+pub(crate) fn written_wrong(
+    what: &str,
+    js: &str,
+    mine: &str,
+    used: &BTreeSet<&'static str>,
+    server: bool,
+) -> Vec<Diag> {
+    let mut errs = Vec::new();
+    let missing = unsupplied(mine, used, server);
+    if !missing.is_empty() {
+        let msg = format!("internal: {what} would call {}, which the build did not put in it", missing.join(", "));
+        errs.push(Diag::new((1, 1), "H535", &msg).fix(INTERNAL_FIX));
+    }
+    if let Err((at, why)) = crate::jscheck::check(js) {
+        let (line, col, near) = crate::jscheck::place(js, at);
+        let msg =
+            format!("internal: {what} as written would not load: {why}, at its line {line}, column {col}: `{near}`");
+        errs.push(Diag::new((1, 1), "H536", &msg).fix(INTERNAL_FIX));
+    }
+    errs
+}
+
+const INTERNAL_FIX: &str = "this is a fault of Mote's, not of the program: please report it, with the program (or the part of it that makes this); writing that part another way may go round it";
 
 /// Where a part of the runtime is written: its file under `runtime/` and the line of its `part`.
 fn part_place(name: &str, server: bool) -> Option<(String, u32)> {
@@ -2321,6 +2386,9 @@ fn finish(
         ASKED.with(|a| *a.borrow_mut() = was);
         // (Without the marks of where each line came from: no map is made of this file.)
         let (js, _) = crate::srcmap::strip(&format!("{rt}{code}"));
+        if errs.is_empty() {
+            errs.extend(written_wrong("the push handler's script", &js, &code, &parts, false));
+        }
         push_js = Some(crate::sw::file(&js, handler));
     }
     let worker = |g: &Gen| {
@@ -2362,6 +2430,10 @@ fn finish(
         }
         if !g.batteries.is_empty() {
             helpers.push("WX".into());
+        }
+        // A passkey's result carried to a worker and back with its hidden PRF output (`if PASSKEY`).
+        if g.used.contains("PKY") {
+            helpers.push("pkyw".into());
         }
         // A legacy multi-byte character set read in a worker: the charsets battery, which the
         // worker asks for before a call (part TXB; `if CHARSETS` in workers.mote).
@@ -2548,6 +2620,8 @@ fn finish(
     let mut re_waits = false;
     // And for the charsets battery.
     let mut cs_waits = false;
+    // (The compiler's own writing in the page's script, the runtime's left out: `written_wrong`.)
+    let mut mine = String::new();
     let (html, js) = match g.html_nodes(&body.view) {
         // Nothing on the page can change, so no JavaScript ships.
         Some(h) => (h, String::new()),
@@ -2661,9 +2735,12 @@ fn finish(
             if said.strict {
                 g.u("CSP");
             }
+            // (And, once it is drawn, tells the worker it started: `APUR`.)
+            let mut drawn = "";
             if said.ask {
                 g.u("APU");
                 start.push_str("APUI();");
+                drawn = "APUR();";
             }
             if let Some(ms) = call_timeout.as_ref().filter(|_| g.used.contains("RPC")) {
                 start.push_str(&format!("RPCT({ms});"));
@@ -2728,12 +2805,17 @@ fn finish(
                     g.u("BTP");
                 }
             }
-            (String::new(), format!("{rew}{}{start}{decls}const f=F();{view}{put}", runtime(&g.used)))
+            mine = format!("{start}{decls}const f=F();{view}{put}{drawn}");
+            (String::new(), format!("{rew}{}{mine}", runtime(&g.used)))
         }
     };
 
     // The marks of where each statement came from are taken out: what ships is as it was.
     let (js, page_segs) = crate::srcmap::strip(&js);
+    // (And it is read back: every name of the runtime's it calls is in it, and it would load.)
+    if !js.is_empty() && g.errs.is_empty() && errs.is_empty() {
+        errs.extend(written_wrong("the page's script", &js, &mine, &g.used, false));
+    }
     errs.append(&mut g.errs);
     // (For `check --perf`: the lists a page keeps whole.)
     for (pos, msg) in &g.unbounded {
@@ -3381,13 +3463,14 @@ fn finish(
         // (The mover: part MOVE and what it needs, with the stores of the program's that it moves,
         // and nothing else the program uses: no part that asks for a setting of its own as it loads.)
         let mover = MOVING.get() && !testing;
-        let (rt, missing) = if mover {
+        let carried: BTreeSet<&'static str> = if mover {
             let mut parts: BTreeSet<&'static str> = BTreeSet::from(["MOVE"]);
             parts.extend(["NOTE", "FILE", "AUTH", "ST"].into_iter().filter(|p| s.used.contains(p)));
-            server_runtime(&parts)
+            parts
         } else {
-            server_runtime(&s.used)
+            s.used.clone()
         };
+        let (rt, missing) = server_runtime(&carried);
         doors =
             ["AUTH", "NOTE", "FILE", "LIVE", "RTS", "PEER", "UG"].into_iter().filter(|p| s.used.contains(p)).collect();
         // Where people sign in, a `server fn` that does not say who may call it is said (a
@@ -3463,6 +3546,15 @@ fn finish(
             format!("// Made by mote: do not edit. Run with `bun server/main.js --port 4870`.\n{HARDEN}\n{rt}{code}\nSRV({{{table}}},{{{defs}}},{{{hides}}},[{routes}]);\n{work}")
         };
         let (module, segs) = crate::srcmap::strip(&module);
+        // (Read back, as the page's script is: `written_wrong`.)
+        if errs.is_empty() {
+            let mine = if mover {
+                String::new()
+            } else {
+                format!("{code}\n{work}\n({{{table}}});({{{defs}}});({{{hides}}});[{routes}];")
+            };
+            errs.extend(written_wrong("the back end", &module, &mine, &carried, true));
+        }
         server_segs = segs;
         server = Some((module, names, kept));
     }

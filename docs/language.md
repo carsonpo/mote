@@ -214,6 +214,12 @@ a worker or on the back end) state. Writing state in a fn is refused
 (`H030`: "make it an `action`"). Parameters need types (`H060`). The return
 type is inferred; write it (`fn f(a: T): R`) when you want it checked.
 
+Where a page reaches a fn, it may not write into what it was handed either
+(`c.n += 1` on a parameter: `H030`), since that may be the page's state; it
+writes into a copy and returns that. A fn only the back end reaches, or one
+nothing calls yet (a library's helper the program does not use), is not held
+to that: no page's state can be in what it is handed, as a `server fn` is not.
+
 A fn that loops or recurses and uses only its parameters and other such fns
 runs in a worker when an action, handler, task or resource calls it. That is
 decided by the compiler; `main fn` and `off fn` override it, and `fns main`
@@ -424,6 +430,15 @@ plain name, not for a field chain: bind the value with `let` first.
 
 `find()`, `findLast()`, `pop()`, `shift()` and `at()` give `T?`. `xs[i]`
 gives `T` (the checker does not know the length).
+
+`x == none` and `x != none` hold for every nothing, whatever made it: a
+field a `json` value has not (`JSON.parse("{}").missing == none`), a `find`
+that found nothing, an output an authenticator did not give. (Underneath,
+JavaScript has two, `null` and `undefined`; against `none` the test is
+`== null`, which is true of both, and as quick as `=== null`.) Two values
+that are not `none` written out are compared as they are (`a == b`: the
+same value), so a nothing kept in one name and another in a second are
+best each settled against `none`.
 
 ### What is refused
 
@@ -718,7 +733,9 @@ it is: under `else err => …`, `err.kind` (`"offline"`, `"signin"`,
 `"refused"`, `"invalid"`, `"toobig"`, `"full"`, `"memory"`, `"taken"`, `"fault"`, `"said"`, or the program's
 own word), `err.id`, `err.data`, `err.where` and `err.words`; of an action
 or a resource, `failure(save)?.kind` and the rest. `fail("out of stock",
-{kind: "stock", data: {sku}})?` gives one its kind and data. **`err?`**, in
+{kind: "stock", data: {sku}})?` gives one its kind and data, and `log: "…"`
+a cause for the back end's log that no caller is told (`err.log` under
+`else err =>`: [back-end.md](back-end.md#when-something-fails)). **`err?`**, in
 the handler, passes the failure on as it came (its kind, data and id; a
 fault stays a fault): `Note.add(row) else err => (err.kind == "taken" ?
 none : err?)` settles one kind and lets the rest go to the caller, where

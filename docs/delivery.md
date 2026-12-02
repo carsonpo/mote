@@ -379,6 +379,48 @@ happens until `app.update()`.
 | Several windows are open | All run the one build. When one says `app.update()`, all are loaded again: a page that holds something unsaved should say so before it changes. |
 | The first visit | There is no worker yet: the page comes from the server, and the worker then keeps the build the server has. |
 | The browser clears the site's storage | The next visit is a first visit. |
+| The build the app has never starts | The worker leaves it by itself, for the newest: see [a build that does not start](#a-build-that-does-not-start). |
+
+### A build that does not start
+
+A page that cannot run (a script that does not parse, a start that throws)
+cannot say `app.update()`, so a build the person agreed to that turns out
+broken would be kept for ever, and only clearing the site's data would let
+another in. So:
+
+- **A page says it started**, once it is drawn: it tells the worker. The
+  worker marks the build it runs as one that started in this browser. (A
+  page of an older Mote says it as it begins, by asking which build waits.)
+- **A build that has started once is never left without the person's
+  word.** However long a page takes, and whatever waits.
+- **A build that has never started here is watched.** When a window opened
+  on it is still open **20 seconds** later and has not said it started (or,
+  where the browser stopped the worker meanwhile, after three openings over
+  at least 20 seconds), the worker leaves it: for the build that waits, or,
+  if none waits, for the server's newest, which it asks for then. Every
+  window is loaded again, on that build, and the page hears it as `on
+  app.update` with **`forced: true`** and the build's hash, which is now
+  `app.build()`. Nothing else the site keeps is touched. If the server has
+  nothing newer, nothing changes, and the next opening asks again.
+
+Twenty seconds is far longer than a Mote page takes to draw from the
+worker's copy, also on a slow phone (nothing is fetched to draw it). While
+a page is watched, a new `sw.js` waits for the watch to end before it takes
+over.
+
+What the worker cannot see is why: a script that does not parse and a page
+that is only very slow look the same to it, until the page says it started.
+That is why the watch is long, and why it is only for a build that has
+never started in this browser: one the person was given on a first visit,
+or agreed to with `app.update()`.
+
+**The installed build is broken, and the app is out there.** Publish a
+fixed build. Each browser that has the broken one fetches it the next time
+the page is opened, and leaves the broken one 20 seconds later (the person
+need not open it once more). A browser whose worker is from a Mote before this rule (the
+broken build's own worker) takes a new `sw.js` as it opens the page: the
+fixed build's, written by this Mote, is new bytes, and it keeps watching
+from there.
 
 ### What a server may change
 
@@ -390,6 +432,22 @@ happens until `app.update()`.
   an `update=ask` app asks for the file as built (it sends `x-mote-built: 1`,
   and so may you: `curl -H 'x-mote-built: 1' https://mail.example.com/index.html`),
   which is the file `build.txt` names.
+- **Not what is between.** A CDN or a proxy that changes a file on the way
+  (Cloudflare's Web Analytics beacon, which adds a script to every page;
+  its email obfuscation and Rocket Loader, which rewrite them; HTML
+  minifying) makes the file differ from the one `build.txt` names. The
+  worker then keeps nothing: the first install fails, the browser says a
+  network error of `sw.js`, and the worker says why in its console
+  (`mote: index.html is not the file build.txt names (its SHA-256
+  differs): something between the server and the browser changed it, …`).
+  Turn the rewriting off for the app: on Cloudflare, a Configuration Rule
+  for its host with **Disable Real User Monitoring (RUM)** (`disable_rum:
+  true`), **Email Obfuscation** off (`email_obfuscation: false`), **Rocket
+  Loader** off (`rocket_loader: false`), and no Automatic HTTPS Rewrites
+  (`automatic_https_rewrites: false`), or turn Web Analytics' automatic
+  setup off for the site. Then check from outside:
+  `curl -H 'x-mote-built: 1' https://mail.example.com/index.html | shasum -a 256`
+  is the line of `index.html` in `build.txt`.
 - **`sw.js`.** The browser fetches the service worker's own file by itself,
   about once a day and when the page is opened, and installs one whose
   bytes differ, whatever the page says. Mote's own worker changes only when
@@ -492,6 +550,17 @@ never called. The manifest's other fields (`name`, `icons`,
   release nobody was asked about, a deployment that went wrong, and a file
   changed on a host that does not control `sw.js`. It does not protect from
   whoever holds the origin.
+- **A build that does not start lets the newest in unasked, and gives a
+  server nothing it did not have.** A server that publishes a build that
+  cannot run gets nothing by it: the build the app has started here, so it
+  stays, and the broken one only waits. Only a build that has never started
+  in this browser is left, and that is one the server itself sent on the
+  first visit (which trusts the server anyway) or one the person agreed to
+  that cannot run. Then the newest the server has comes in without the
+  person's word. That is the trade: the other way, the app is dead until
+  the site's data is cleared, which also lets in whatever the server sends,
+  and loses the person's data with it. And a server that wants to take an
+  app over can already do it at once with another `sw.js`, as above.
 - **The hash a page shows is the page's own word.** A hostile page shows
   whatever hash it likes. `app.build()` is for an honest app to say which
   build it is, and for a person to compare with what was published. The
@@ -521,7 +590,9 @@ never called. The manifest's other fields (`name`, `icons`,
   it will lose that one in browsers that have seen the app.
 - **A host that rewrites pages** (one that injects a script for analytics,
   or minifies HTML) breaks the page under the policy, and breaks
-  `shasum -c build.txt`. That is the policy working. Turn the rewriting off.
+  `shasum -c build.txt`; under `update=ask` the worker keeps no build at
+  all ([what a server may change](#what-a-server-may-change) says how to
+  turn Cloudflare's off). That is the policy working. Turn the rewriting off.
 - **`dist/` is not emptied by a build.** A file an older build left is not
   in `build.txt`, and `--check` says it as `extra`. Build into a new folder
   for anything you publish.
@@ -545,5 +616,5 @@ never called. The manifest's other fields (`name`, `icons`,
   app.handed` (`APH`).
 - `runtime/server/delivery.mote`: the headers, a drawn page under the
   policy, `app.build()` on the back end.
-- Tests: `real_build_same`, `real_update_ask`, `real_sw_push`, `real_policy`,
+- Tests: `real_build_same`, `real_update_ask`, `real_update_broken`, `real_sw_push`, `real_policy`,
   `real_policy_ahead`, `real_policy_kit`, `real_policy_playground`.

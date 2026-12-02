@@ -325,3 +325,24 @@ fn it_says_the_way_the_bytes_went_and_which_argument() {
         "{no}"
     );
 }
+
+/// A passkey's result handed to a fn that runs in a worker keeps its hidden PRF output: part PKW
+/// and the worker pool's `if PASSKEY` side, in a page with both passkeys and workers only.
+#[test]
+fn a_passkeys_result_goes_to_a_worker_with_its_prf_output() {
+    let both = ok("state n = 0\noff fn len(made: json): number\n  let first: bytes? = made.prf.first\n  return first?.length ?? 0\naction go\n  let made = passkey.create({})?\n  n = len(made)\nbutton \"go\" press=go\ntext `${n}`\n");
+    assert!(both.contains("pkyw=") && both.contains("pkyx="), "{both}");
+    // (The worker is handed the fn that carries it, and the pool sends and takes through it.)
+    assert!(both.contains("pkyw}") || both.contains(",pkyw"), "{both}");
+    assert!(
+        both.contains("pkyx(") && both.contains("postMessage([d,pkyw(k,true)") && both.contains("pkyh=1"),
+        "{both}"
+    );
+    // Passkeys and no worker, or a worker and no passkeys: neither.
+    let alone = ok(
+        "state n = \"\"\naction go\n  let made = passkey.create({})?\n  n = made.id\nbutton \"go\" press=go\ntext n\n",
+    );
+    assert!(!alone.contains("pkyw") && !alone.contains("pkyh"), "{alone}");
+    let workers = ok("state n = 0\noff fn sum(xs: number[]): number\n  let t = 0\n  for x in xs\n    t += x\n  return t\naction go\n  n = sum([1, 2])\nbutton \"go\" press=go\ntext `${n}`\n");
+    assert!(!workers.contains("pky"), "{workers}");
+}

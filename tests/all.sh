@@ -1931,6 +1931,62 @@ real_passkey_prf() {
   echo "lines of the log that say prf: $(grep -ci 'prf' "$out/passkey-prf.log")"
 }
 
+# extensions/passkey's checks alone (check.mote: passkeyCheckCreate, passkeyCheckGet) under a
+# program with a sign-in of its own and its own rows (tests/passkey/own.mote): made and used with
+# each alg, every cause of a refusal made to happen, each failing the same way with the cause in
+# `err.log` (`mote test`); attestation through them, with certificates OpenSSL makes for this run
+# (tests/attest/check.mote); then the page in Chrome with its virtual authenticator, on 8580
+# (tests/passkey_own.real.mjs), and the causes its back end's log was told.
+real_passkey_own() {
+  out="$here/out"
+  rm -rf "$out/passkey-own-src" "$out/passkey-own" "$out/passkey-own-data" "$out/passkey-own-certs"
+  mkdir -p "$out/passkey-own-src"
+  cp "$here/passkey/own.mote" "$here/attest/check.mote" "$out/passkey-own-src/"
+  printf '[packages]\npasskey = "%s"\n' "$here/../extensions/passkey" > "$out/passkey-own-src/mote.toml"
+  echo "-- a sign-in of its own"
+  "$mote" test "$out/passkey-own-src/own.mote" 2>&1
+  echo "  (exit $?)"
+  echo "-- attestation through the checks"
+  if sh "$here/attest/make.sh" "$out/passkey-own-certs" >/dev/null 2>&1; then
+    CERTS="$out/passkey-own-certs" "$mote" test "$out/passkey-own-src/check.mote" 2>&1
+    echo "  (exit $?)"
+  else
+    echo "the certificates could not be made"
+  fi
+  rm -rf "$out/passkey-own-certs"
+  echo "-- in Chrome, with its virtual authenticator"
+  "$mote" build "$out/passkey-own-src/own.mote" --out "$out/passkey-own" >/dev/null || echo "the build failed"
+  echo "the build holds the extension's sign-in: $(grep -c 'passkeySignIn' "$out/passkey-own/server/main.js")"
+  taken 8580 && return
+  (cd "$out/passkey-own" && MOTE_DATA="$out/passkey-own-data" exec bun server/main.js --port 8580 >"$out/passkey-own.log" 2>&1) &
+  pid=$!
+  ready "$pid" 8580
+  node "$here/real.mjs" http://localhost:8580/ "$here/passkey_own.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  echo "the causes the log was told: $(grep -o '"cause":"[^"]*"' "$out/passkey-own.log" | sed 's/"cause":"//; s/"$//' | paste -sd ';' -)"
+  echo "faults: $(grep -c '"msg":"fault"' "$out/passkey-own.log")"
+}
+
+# A passkey's PRF output where none is given as the passkey is made, and where it is: none held
+# as none by `==`, `!=` and `??`, and a result handed to a fn on the page and to one in a worker,
+# which see its hidden output and give it back (tests/passkey/missing.mote, served as files on
+# 8581; tests/passkey_missing.real.mjs).
+real_passkey_missing() {
+  out="$here/out"
+  rm -rf "$out/passkey-missing-src" "$out/passkey-missing"
+  mkdir -p "$out/passkey-missing-src"
+  cp "$here/passkey/missing.mote" "$out/passkey-missing-src/"
+  "$mote" build "$out/passkey-missing-src/missing.mote" --out "$out/passkey-missing" >/dev/null || echo "the build failed"
+  taken 8581 && return
+  "$mote" serve "$out/passkey-missing" --port 8581 >/dev/null 2>&1 &
+  pid=$!
+  listening "$pid" 8581
+  node "$here/real.mjs" http://localhost:8581/ "$here/passkey_missing.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
 # extensions/oauth over HTTP, in a shop that has GitHub, Microsoft and Google side by side, against
 # the pretend provider on 6893 (GitHub's shape under /gh, Microsoft's under /ms, refresh tokens turned
 # over, revocation); the shop on 6894. A browser that follows redirects and keeps cookies (google_client.mjs).
@@ -4691,6 +4747,41 @@ real_update_ask() {
   wait $pid 2>/dev/null
 }
 
+# `update=ask` and a build that cannot run (tests/update_broken.real.mjs, with tests/update_ask's
+# program): a broken build that waits is never taken while the one the app has starts; one the
+# app has that never starts is left by the worker for a fixed one, waiting or asked of the server
+# then, and the page is told it was forced; nothing the site keeps is cleared. Port 8520.
+real_update_broken() {
+  out="$here/out"
+  rm -rf "$out/update_broken" "$out/update_broken-src"
+  mkdir -p "$out/update_broken-src"
+  cp "$here/update_ask/app.mote" "$out/update_broken-src/"
+  "$mote" build "$out/update_broken-src/app.mote" --out "$out/update_broken" >/dev/null
+  taken 8520 && return
+  "$mote" serve "$out/update_broken" --port 8520 >/dev/null 2>&1 &
+  pid=$!
+  listening "$pid" 8520
+  VIOLATIONS=1 MOTE="$mote" SRC="$out/update_broken-src" OUT="$out/update_broken" node "$here/real.mjs" http://localhost:8520/ "$here/update_broken.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
+# `db` is the app's, at every route (tests/db_root): a record written at /signup is read at
+# /account; the stores an older build kept for each path are moved in, and another app's are
+# let be. Port 8521.
+real_db_root() {
+  out="$here/out"
+  rm -rf "$out/db_root"
+  "$mote" build "$here/db_root/app.mote" --out "$out/db_root" >/dev/null || return
+  taken 8521 && return
+  "$mote" serve "$out/db_root" --port 8521 >/dev/null 2>&1 &
+  pid=$!
+  listening "$pid" 8521
+  node "$here/real.mjs" http://localhost:8521/signup "$here/db_root.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
 # `html.clean`, `html.text` and `htmlframe` (tests/html): the published sets of sanitizer bypasses
 # (fetched first, as the crypto vectors are: tests/html/fetch.sh) shown in the frame under the
 # strict policy, with no script run, no request made, nothing refused, and what the browser reads
@@ -4904,6 +4995,54 @@ real_bigfiles() {
   wait $pid 2>/dev/null
   rm -rf "$files"
   trap - EXIT INT TERM
+}
+
+# What the build writes, run in a browser and Bun (tests/built_whole/app.mote, on 8540): a `fail`
+# whose words wait for the back end, in an action and in a `server fn`; keys, a hash of pieces of
+# bytes, base32 and base64url on a page with no worker; fns nothing calls, which leave nothing the
+# page calls.
+real_built_whole() {
+  out="$here/out"
+  rm -rf "$out/built_whole" "$out/built_whole-data"
+  "$mote" build "$here/built_whole/app.mote" --out "$out/built_whole" >/dev/null || echo "the build failed"
+  echo "WK in the page: $(grep -c 'WK(' "$out/built_whole/index.html"), MWS: $(grep -c 'MWS(' "$out/built_whole/index.html")"
+  if ! taken 8540; then
+    (cd "$out/built_whole" && MOTE_DATA="$out/built_whole-data" exec bun server/main.js --port 8540 >"$out/built_whole.log" 2>&1) &
+    pid=$!
+    ready "$pid" 8540
+    node "$here/real.mjs" http://localhost:8540/ "$here/built_whole.real.mjs" 2>&1
+    kill $pid 2>/dev/null
+    wait $pid 2>/dev/null
+    rm -rf "$out/built_whole-data"
+  fi
+}
+
+# Every program of the repository (tests/**/app.mote, examples, the docs' whole programs) built
+# both ways, and every script of every build read by Node: tests/built_js.sh. It prints only
+# what is wrong; what it counted is in tests/out/built_js/report.txt. (About two minutes.)
+real_built_js() {
+  MOTE_BIN="$mote" "$here/built_js.sh" "$here/out/built_js"
+}
+
+# The mail extension's library in a program with a page (tests/mail_page/app.mote, on 8541): the
+# sending part, the parser and the checks of who sent a message, with a page whose state is a
+# list; the page parses a message itself and in a worker.
+real_mail_page() {
+  out="$here/out"
+  src="$out/mail_page-src"
+  rm -rf "$src" "$out/mail_page" "$out/mail_page-data"
+  mkdir -p "$src"
+  cp -R "$here/mail_page/." "$src/"
+  printf '[packages]\nmail = "%s"\n' "$here/../extensions/mail" > "$src/mote.toml"
+  "$mote" build "$src/app.mote" --out "$out/mail_page" >/dev/null || "$mote" check "$src/app.mote" 2>&1 | sed "s|$src/||; s|$here/../||"
+  taken 8541 && return
+  (cd "$out/mail_page" && MOTE_DATA="$out/mail_page-data" exec bun server/main.js --port 8541 >"$out/mail_page.log" 2>&1) &
+  pid=$!
+  ready "$pid" 8541
+  node "$here/real.mjs" http://localhost:8541/ "$here/mail_page.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+  rm -rf "$out/mail_page-data"
 }
 
 # The mail extension's library (extensions/mail: parse.mote, mbox.mote, …): its own tests
@@ -5138,7 +5277,8 @@ real_mail_handover() {
 # `tests/all.sh --accept real_kit`), or those a change since a git ref touches
 # (`tests/all.sh --affected main`: tests/entries.mjs reads what each entry builds and drives).
 # `-j N` runs N at once (tests/parallel.mjs): two that share a port or a folder never together.
-# `TIMES=<file>` appends `name seconds status` for each run.
+# `TIMES=<file>` appends `name seconds status` for each run. Each entry runs under a time
+# limit (`limit` below; MOTE_TEST_LIMIT seconds, 900 unsaid): one past it is stopped, TIMEOUT.
 accept=0
 jobs=1
 affected=""
@@ -5278,6 +5418,36 @@ acquire() {
   done
 }
 now() { perl -MTime::HiRes=time -e 'printf "%.1f", time' 2>/dev/null || date +%s; }
+# `limit name`: how many seconds an entry may run before it is stopped: MOTE_TEST_LIMIT (900, a
+# quarter of an hour, unsaid), or three times as long as it last took (tests/out/.times) when
+# that is longer: real_bigfiles, real_mail_lib, real_kitall and real_policy_kit take minutes.
+limit() {
+  base=${MOTE_TEST_LIMIT:-900}
+  case $base in ''|*[!0-9]*|0) base=900 ;; esac
+  last=$(awk -v n="$1" '$1 == n && $3 != "TIMEOUT" && $3 != "skip" { t = $2 } END { print t + 0 }' "$here/out/.times" 2>/dev/null)
+  awk -v b="$base" -v l="${last:-0}" 'BEGIN { x = int(l * 3 + 0.5); print (x > b ? x : b) }'
+}
+# `stop_tree pid signal`: the process and everything it started, children first.
+stop_tree() {
+  for c in $(pgrep -P "$1" 2>/dev/null); do stop_tree "$c" "$2"; done
+  kill "-${2:-TERM}" "$1" 2>/dev/null
+}
+# `watch_entry seconds`: started beside an entry, which writes the pid of its shell to $run_pid as
+# it starts; if it is still running after that many seconds, it is stopped with every process it
+# started (asked to, then made to five seconds later), and the file $timed_out says so. (The
+# entry runs as it always has, in the shell of `got=$(…)`: the watch is no process of its.)
+watch_entry() {
+  trap 'kill $nap 2>/dev/null; exit 0' TERM
+  sleep "$1" &
+  nap=$!
+  wait $nap
+  run=$(cat "$run_pid" 2>/dev/null)
+  [ -n "$run" ] && kill -0 "$run" 2>/dev/null || exit 0
+  : > "$timed_out"
+  stop_tree "$run" TERM
+  for _ in $(seq 1 50); do kill -0 "$run" 2>/dev/null || exit 0; sleep 0.1; done
+  stop_tree "$run" KILL
+}
 
 if [ "$jobs" -gt 1 ] && [ "$count" -gt 1 ] && [ $one = 0 ]; then
   trap - EXIT INT TERM
@@ -5302,14 +5472,37 @@ for name in $all; do
     continue
   fi
   t0=$(now)
+  # (Run with a time limit: one that hangs is stopped, every process of it, and its locks let go.)
+  most=$(limit "$name")
+  timed_out="$here/out/.timeout-$$"
+  run_pid="$here/out/.run-$$"
+  rm -f "$timed_out" "$run_pid"
+  watch_entry "$most" >/dev/null 2>&1 &
+  watcher=$!
+  case $name in
+    real_*) got=$(sh -c 'echo $PPID' > "$run_pid"; $name 2>&1) ;;
+    *) got=$(sh -c 'echo $PPID' > "$run_pid"; "$here/browser.sh" "$name" 2>&1) ;;
+  esac
+  kill $watcher 2>/dev/null
+  wait $watcher 2>/dev/null
+  rm -f "$run_pid"
   case $name in
     # (One kit check reads "tomorrow" as a date, which is a different one every day: the day is not what is tested.)
     # (And a fault is told with the id its call had, which is a new one every time.)
-    real_*) got=$($name 2>&1); got=$(printf '%s\n' "$got" | sed -E 's/("tomorrow" is read as )[0-9]{4}-[0-9]{2}-[0-9]{2}/\1<the day after today>/; s/\(id [0-9a-f]{24}\)/(id <of the call>)/g') ;;
-    *) got=$("$here/browser.sh" "$name" 2>&1) ;;
+    real_*) got=$(printf '%s\n' "$got" | sed -E 's/("tomorrow" is read as )[0-9]{4}-[0-9]{2}-[0-9]{2}/\1<the day after today>/; s/\(id [0-9a-f]{24}\)/(id <of the call>)/g') ;;
   esac
   secs=$(echo "$(now) $t0" | awk '{printf "%.1f", $1 - $2}')
   release_held
+  if [ -f "$timed_out" ]; then
+    rm -f "$timed_out"
+    fail=1
+    failed=$((failed + 1))
+    printf 'TIMEOUT %-28s %6s s\n' "$name" "$most"
+    printf '%s\n' "$got" | tail -20 | sed 's/^/  /'
+    [ -n "$times_file" ] && echo "$name $secs TIMEOUT" >> "$times_file"
+    echo "$name $secs TIMEOUT" >> "$here/out/.times"
+    continue
+  fi
   if [ $accept = 1 ]; then
     printf '%s\n' "$got" > "$here/expect/$name.txt"
     status=wrote

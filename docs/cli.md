@@ -473,7 +473,7 @@ are kept in a file in the system's temporary folder, per entry. With
 |---|---|
 | `H001`–`H004` | Characters: tabs, indentation, unclosed strings. |
 | `H010`–`H023` | Syntax, unknown names (`H020`), names declared twice (`H022`). |
-| `H030`–`H032` | Writes: a fn or binding that writes (`H030`), assigning a derive (`H031`). |
+| `H030`–`H032` | Writes: a fn or binding that writes (`H030`; a fn's write into what it was handed, only where a page reaches the fn), assigning a derive (`H031`). |
 | `H040`–`H049` | Markup: unknown tag (`H040`), unknown attribute (`H041`), components (`H044`, `H046`), icons (`H045`), `app` settings (`H047`). |
 | `H060`–`H074` | Types: a missing type (`H060`, `H061`), a value that may be none (`H062`), no such field or method (`H063`), wrong arguments (`H064`), operators (`H065`, `H066`), a type that does not fit (`H067`), what cannot be shown (`H069`), handlers (`H070`, `H071`), a missing prop (`H072`), unknown type (`H073`). |
 | `H080`–`H084` | Calls that can fail (`H081`), waiting where it cannot (`H082`), `off fn` (`H084`: what it reached that no worker has, the fns between and the lines, and why). |
@@ -485,7 +485,7 @@ are kept in a file in the system's temporary folder, per entry. With
 | `H116` | Calls: `server call` (one, taking the room, answering a bool), `on rtc.message`, `on rtc.answer`. |
 | `H120` | The back end's routes: a path or a method that is not one, a route that would hide what is already answered. |
 | `H121`–`H123` | Calls between back ends: an `extern server fn` that is not well formed (no `at`, a type left out, a body) (`H121`), one called by a page, or a `requires peer` fn called by one (`H122`), a declaration that differs from the other back end's (`mote check --against`) (`H123`). |
-| `H124` | Failures: what `fail` takes after its words (`{kind, data}`), a field a failure has not, what `on failure` and `server on failure` are handed (one value). |
+| `H124` | Failures: what `fail` takes after its words (`{kind, data, log}`), a field a failure has not, what `on failure` and `server on failure` are handed (one value). |
 | `H125` | The log: `log.debug`, `log.info`, `log.warn`, `log.error` take a message and a record of fields. |
 | `H126` | `confirmed` where it cannot stand (not before a write of a `model`, in a `local model`, on the back end, twice in a model); `app … writes=` or `timeout=` with a value that is not one. |
 | `H130`–`H133` | Guarding: a `rule` that is not well formed (a name taken, a parameter that is no id, text, number or bool, a rule that leads back to itself, the wrong number of values) (`H130`); after `requires`, a word that is no rule, or `anyone` or `peer` joined to a test (`H131`); what a rule's test or a `requires` cannot say or read (`H132`); a `limit` that is not a count per second, minute, hour or day, by `me`, `ip` or a parameter (`H133`). |
@@ -562,6 +562,7 @@ are kept in a file in the system's temporary folder, per entry. With
 | `H460` | [Key bytes kept or shown](data.md#key-bytes-kept-or-shown): what `crypto.hkdf`, `crypto.pbkdf2`, `crypto.argon2id(…, {bytes: true})`, `crypto.x25519.shared`, `crypto.mlkem768.decaps` or `.encaps(…).shared` gave, a key pair's private part, a passkey's PRF output, or random bytes the program uses as a key, reaches a `persist` state, `store.set`, `db.set`, `log`, `toast`, `fail`, the page's text or a `server fn`'s arguments. The message names where it would go, where the bytes were made (with the line), the names and calls they went through, and the argument and field they reach; a fn's answer is said of each call by what that call hands it, and fields are kept apart. The fix is to seal them, keep a handle, or say `crypto.reveal(x)` where it is meant. |
 | `H461`–`H463` | [A derived key that is never bytes](data.md#a-derived-key-that-is-never-bytes): `crypto.hkdf`'s `as` not written out, not `"aes"` or `"hkdf"`, or `as: "aes"` with a `length` other than 32 (`H461`); an AES key given as HKDF's key material, or HKDF material given to `crypto.aes` (`H462`); `crypto.reveal` given a handle, which has no bytes to show (`H463`). |
 | `H480` | [`body=`](back-end.md#how-much-may-be-sent-body) on a route or a `server fn`: not a whole number of bytes written out (1 to 2147483647), on a `GET`, `HEAD` or `OPTIONS` route (which is sent no body), or on anything that is not a route or a `server fn`. |
+| `H535`, `H536` | Internal: what the build wrote, read back before it ships, is wrong, a fault of Mote's and not of the program (to be reported, with the program). A page's script, the back end or the push handler's script calls a name a part of the runtime ships, without that part in it (`H535`: it would stop with `ReferenceError`, the part named); or would not load: brackets that do not pair, a text with no end, an `await` in a fn that is not `async` (`H536`, with the line, the column and the code there). [testing.md](testing.md#what-the-build-writes-read-back) |
 | `P001`–`P004` | Notes from `--perf`, not errors: a value copied to a worker; a `live` list with no bound; a query in a loop on the back end; a `server live fn` that reads who is asking. |
 
 ## mote tree

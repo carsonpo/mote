@@ -69,7 +69,8 @@ app "Todos" accent=#0a84ff           title and accent · scheme=dark (or light) 
                                      writes=confirmed (a model's writes from the page wait) · timeout=30000 (ms a call may take; unsaid: no limit)
                                      policy=strict connect="https://api.x.com wss://relay.x.com" (a Content-Security-Policy made from the build: scripts and styles by hash,
                                      no unsafe-inline, no unsafe-eval; and HSTS, Referrer-Policy, COOP, Permissions-Policy) · update=ask (a new build waits:
-                                     on app.update(u: {build: string, forced: bool}) · app.check() · app.update()) · app.build() the build's hash, the SHA-256 of
+                                     on app.update(u: {build: string, forced: bool}) · app.check() · app.update(); a build that has never started here is left
+                                     for the newest by itself after 20 s, forced: true) · app.build() the build's hash, the SHA-256 of
                                      dist/build.txt · the same source and compiler give the same dist/: mote build app.mote --check dist → docs/delivery.md
                                      installed: id="mail" scope="/" share="text links image/* .eml" handles="mailto" opens=".eml"
                                      shortcuts="New: #/compose; Inbox: #/inbox" · on app.handed(h: {how, title, text, url, files: picked[]})
@@ -132,6 +133,7 @@ err.kind err.id err.data err.where err.words (under `else err =>`) · failure(sa
                                      auth.create, SQLite and Postgres, and in the page) fault said, or the program's own · id: the call's, as the back end's log has it
 x else err => (err.kind == "taken" ? none : err?)   err? in the handler: the failure passed on as it came (kind, data; a fault
                                      stays a fault); fail(err)? makes a "said" of its words · back-end.md#a-create-that-loses-taken
+fail("no", {kind: "invalid", log: "why"})?   log: for the back end's log only, never a caller: err.log (else), the call line's cause
 on failure(f)            + a block, top level: every failure nothing else heard (an action's nobody reads with failure(a), a
                          resource's with no else, a live value's, an uncaught error); f: Failure {words, kind, id, data, where, at}
                          f.at: where a fault of the page's own code was written ("app.mote:12"), as its back end says (`app … faults=off`)
@@ -294,11 +296,16 @@ use "pkg:passkey/passkey.mote" · press=passkeyAdd press=passkeySignIn · passke
   fn passkeyMay(about: PasskeyAbout): bool (about.attested, about.attestation {fmt, trust, root, …}, backup) ·
   security keys only: about.attested && !about.backup · use "pkg:passkey/metadata.mote": passkeyMdsLoad(blob, root)?
   passkeyMdsRoots(aaguid)? (the FIDO Metadata Service's BLOB, checked up to the root the program pins)       second-factor.md#passkeys
+use "pkg:passkey/check.mote" (a sign-in of its own, its own rows): passkeyCheckCreate(made, {challenge, rpId, origins, userVerification?,
+  attestation?, roots?})? {credential, key, alg, counter, aaguid, backup, flags, verified, fmt, attestation, attested} ·
+  passkeyCheckGet(got, {challenge, rpId, origins, key, alg, counter, userVerification?, id?, userHandle?})? {counter, flags, verified,
+  authenticator, clientDataHash} · every refusal one: kind "invalid", the cause in err.log only      second-factor.md#checks-for-a-sign-in-of-the-programs-own
 page: passkey.create(options)? {id, clientData, attestation, transports, authenticator, aaguid, attachment, prf {enabled, first?, second?}} ·
   passkey.get(options)? {id, clientData, authenticator, signature, userHandle, attachment, prf {first?, second?}} · passkey.supported() ·
   passkey.prfSupported()? · options are WebAuthn's, binary as base64url or bytes; no `server fn` needed (challenge, rp, user.id default) ·
   extensions: {prf: {eval: {first: salt}}} or {prf: {evalByCredential: {[id]: {first}}}}: prf.first is 32 secret bytes, the same for the same
-  passkey and salt, not enumerable (never sent, logged or kept by accident)                                 second-factor.md#a-key-from-a-passkey-the-prf-extension
+  passkey and salt, not enumerable (never sent, logged or kept by accident; a fn, a worker's too, keeps them) · none where the
+  authenticator gives it only at the next use: made.prf.first ?? (passkey.get(…)?).prf.first     second-factor.md#a-key-from-a-passkey-the-prf-extension
 auth.list({search, after, limit})? {rows: [{id, email, made, sessions}], total, next} · auth.sessions(userId)? {who, sessions, actedAs, actingAs}: likewise
 models.list()? · models.of(name).find(f, o)? (past the rules) · models.of(name).as(me).set(key, changes)? (under them): a model named as the program
   runs, rows as json; get one find count has search searchCount add set del · app.info()? {name, build, started, data, snapshots, settings…} · app.access()?
@@ -554,6 +561,7 @@ net     net.get(url) net.post(url, body) net.put net.del net.text net.bytes     
         let s = net.stream("POST", url, {…})?  s.status · s.chunk()? · s.event()? {event, data, id} · s.rest()? · s.stop()
 db      db.get(k) db.set(k, v) db.del(k) db.keys() db.all()                     IndexedDB              data.md
         db.persist()? asks the browser to keep the site's data · db.persisted()? · db.room()? {used, left} · a full disk: err.kind == "full"
+        one store for the app, at every route: named for its root (<base href>, or the page's folder); an older build's per-path stores moved in
 sql     sql.open("shop") sql.run(d, "select … where n > ?", [5]) sql.batch      SQLite                 data.md
 fs      fs.text(p) fs.bytes(p) fs.write(p, data) fs.list(dir) fs.pick("image/*") fs.pickMany fs.save(data, name)  data.md
         fs.pick("image/*", {camera: "back"}) a phone's camera · fs.pickMany("image/*", {read: false})? picked[]: {name, size, type} unread, fs.bytes(f)? when wanted

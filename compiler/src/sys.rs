@@ -1460,6 +1460,8 @@ const SWITCHES: &[(&str, char)] = &[
     ("PAGELESS", 'N'),
     ("CHARSETS", 'C'),
     ("TOGETHER", 'T'),
+    ("PASSKEY", 'P'),
+    ("LOGGED", 'L'),
 ];
 const SWITCH_OPEN: char = '\u{1}';
 const SWITCH_ELSE: char = '\u{2}';
@@ -1498,6 +1500,9 @@ pub struct Part {
     /// what a source map names for it (`srcmap.rs`).
     pub file: String,
     pub line: u32,
+    /// The names it ships (each `let` and `fn` of the part, as its `as` says): what code the
+    /// compiler writes may call it by.
+    pub defines: Vec<String>,
 }
 
 /// Names every file may use without saying so: the language's own.
@@ -2418,9 +2423,18 @@ pub fn compile(files: &[(String, String)], elsewhere: &[String]) -> Result<Vec<P
                 js,
                 file: files[fi].0.clone(),
                 line: p.line,
+                defines: Vec::new(),
             });
             pi += 1;
         }
+    }
+    for (short, pi) in &shipped {
+        if let Some(p) = out.get_mut(*pi) {
+            p.defines.push(short.clone());
+        }
+    }
+    for p in &mut out {
+        p.defines.sort();
     }
     // A part may read only what comes with it: itself, what it `needs` (and
     // what those need), and what it says it `uses`.

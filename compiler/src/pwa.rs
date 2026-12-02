@@ -498,6 +498,16 @@ if(!c)return clients.openWindow(d.url||\"./\");c.postMessage({mote:\"opened\",no
 /// (`{mote:"update",build}`). A window's `{mote:"update"}` makes the waiting build the app's,
 /// drops the old one and tells every window (`{mote:"switched"}`), which load again.
 ///
+/// A build that never starts is not kept for ever. A page tells the worker it started once it is
+/// drawn (`{mote:"waiting"}`, which a page of an older Mote sends as it begins), and the worker
+/// marks the build it runs as one that started (`ok`). A navigation to a build that has never
+/// started in this browser is watched (`Y`): if its window is still open `D` (20 s) later and
+/// has not said it started, or after three such navigations over at least `D` (where the
+/// browser stopped the worker meanwhile, `tries`), the build is left (`Z`): for the one that
+/// waits, or for the server's newest (asked for then) if none waits, and every window is loaded
+/// again; the page then hears it as `forced` (`{mote:"forced"}`). A build that started once is
+/// never left without the person's word.
+///
 /// `back`: the paths the back end answers itself (`server route`s, as written: `/hooks/:token`),
 /// which are never the page.
 pub fn service_worker_ask(title: &str, push: bool, back: &[String], more: &More) -> String {
@@ -514,13 +524,20 @@ const T=async m=>{{for(const c of await clients.matchAll({{type:\"window\",inclu
 const F=async t=>{{const h=await X(new TextEncoder().encode(t)),c=await caches.open(P+h);\
 try{{await Promise.all(t.split(\"\\n\").filter(Boolean).map(async l=>{{const n=l.slice(66),r=await fetch(n,{{cache:\"no-store\",headers:{{\"x-mote-built\":\"1\"}}}});\
 if(!r.ok)throw Error(\"mote: \"+n+\" could not be fetched (\"+r.status+\")\");const b=await r.arrayBuffer();\
-if(await X(b)!=l.slice(0,64))throw Error(\"mote: \"+n+\" is not the file build.txt names\");\
+if(await X(b)!=l.slice(0,64))throw Error(\"mote: \"+n+\" is not the file build.txt names (its SHA-256 differs): something between the server and the browser changed it, such as a CDN that adds a script to a page or rewrites the addresses in it. Turn that off for this site: see Mote's docs/delivery.md, A host that rewrites pages\");\
 const d=new Headers(r.headers);d.delete(\"content-encoding\");d.delete(\"content-length\");await c.put(n,new Response(b,{{headers:d}}))}}));\
 await c.put(\"build.txt\",new Response(t,{{headers:{{\"content-type\":\"text/plain; charset=utf-8\"}}}}))}}catch(e){{await caches.delete(P+h);throw e}}return h}};\
 const L=async()=>(await fetch(\"build.txt\",{{cache:\"no-store\"}}).then(r=>r.ok?r.text():\"\")).replace(/^(?![0-9a-f]{{64}}  \\S)[^]*$/,\"\");\
 let W;const U=()=>W||=(async()=>{{const t=await L();if(!t)return G(\"next\");const h=await X(new TextEncoder().encode(t)),n=await G(\"now\"),w=await G(\"next\");\
 if(h==n){{if(w){{await K(\"next\");await caches.delete(P+w)}}return\"\"}}\
 if(h!=w){{await F(t);await K(\"next\",h);if(w)await caches.delete(P+w)}}await T({{mote:\"update\",build:h}});return h}})().finally(()=>W=0);\
+const D=20000,Q=new Map,R=new Map;\
+const O=async i=>{{const n=await G(\"now\"),b=Q.get(i)||n;Q.delete(i);if(n&&b==n){{if(await G(\"ok\")!=n){{await K(\"ok\",n);await K(\"tries\")}}for(const k of R.values())k();R.clear()}}}};\
+const Z=async n=>{{const v=async()=>await G(\"now\")==n&&await G(\"ok\")!=n;if(!await v())return;let w=await G(\"next\");if(!w){{await U().catch(()=>0);w=await G(\"next\")}}if(!w||!await v())return;\
+await K(\"now\",w);await K(\"next\");await K(\"tries\");await K(\"forced\",w);await caches.delete(P+n);\
+for(const c of await clients.matchAll({{type:\"window\"}}))c.navigate(c.url).catch(()=>0)}};\
+const Y=async(n,i)=>{{const t=(await G(\"tries\")).split(\" \"),s=t[0]==n,c=s?+t[1]+1:1,f=s?+t[2]:Date.now();await K(\"tries\",n+\" \"+c+\" \"+f);\
+if(c>=3&&Date.now()-f>=D)return Z(n);if(!i)return;await new Promise(k=>{{R.set(i,k);setTimeout(k,D)}});R.delete(i);Q.delete(i);if(await G(\"ok\")!=n&&await clients.get(i))await Z(n)}};\
 addEventListener(\"install\",e=>e.waitUntil((async()=>{{if(!await G(\"now\")){{const t=await L();if(!t)throw Error(\"mote: no build.txt\");await K(\"now\",await F(t))}}{v}await skipWaiting()}})()));\
 addEventListener(\"activate\",e=>e.waitUntil((async()=>{{const n=await G(\"now\"),w=await G(\"next\");\
 await Promise.all((await caches.keys()).filter(k=>k.startsWith(P)&&k!=M&&k!=P+n&&k!=P+w).map(k=>caches.delete(k)));await clients.claim()}})()));\
@@ -530,11 +547,12 @@ const g=p.split(\"/\");return!B.some(b=>{{const q=b.split(\"/\");return q.length
 addEventListener(\"fetch\",e=>{{const r=e.request,u=new URL(r.url);if(r.method!=\"GET\"||u.origin!=location.origin||!u.pathname.startsWith(S))return;\
 e.respondWith((async()=>{{const n=await G(\"now\"),c=n&&await caches.open(P+n);let f=u.pathname.slice(S.length);if(!f||f.endsWith(\"/\"))f+=\"index.html\";\
 let m=c&&await c.match(f);if(!m&&c&&r.mode==\"navigate\"&&A(u))m=await c.match(\"index.html\");\
-if(m){{if(r.mode==\"navigate\")e.waitUntil(U().catch(()=>0));return m}}\
+if(m){{if(r.mode==\"navigate\"){{e.waitUntil(U().catch(()=>0));if(n&&await G(\"ok\")!=n){{const i=e.resultingClientId;if(i)Q.set(i,n);e.waitUntil(Y(n,i).catch(()=>0))}}}}return m}}\
 return fetch(r).catch(()=>r.mode==\"navigate\"&&c?c.match(\"index.html\"):Response.error())}})())}});\
-addEventListener(\"message\",e=>{{const d=e.data,p=e.ports[0];if(!d||!p)return;e.waitUntil((async()=>{{\
+addEventListener(\"message\",e=>{{const d=e.data,p=e.ports[0];if(!d)return;if(d.mote==\"waiting\")e.waitUntil(O(e.source&&e.source.id));if(!p)return;e.waitUntil((async()=>{{\
 if(d.mote==\"check\")p.postMessage(await U().catch(()=>\"\"));\
 else if(d.mote==\"waiting\")p.postMessage(await G(\"next\"));\
+else if(d.mote==\"forced\"){{const f=await G(\"forced\");if(f)await K(\"forced\");p.postMessage(f)}}\
 else if(d.mote==\"build\")p.postMessage(await G(\"now\"));\
 else if(d.mote==\"update\"){{const w=await G(\"next\"),n=await G(\"now\");if(!w)return p.postMessage(false);\
 await K(\"now\",w);await K(\"next\");await caches.delete(P+n);p.postMessage(true);await T({{mote:\"switched\",build:w}}){u}}}}})())}});",

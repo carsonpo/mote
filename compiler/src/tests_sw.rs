@@ -26,8 +26,9 @@ fn a_push_handler_is_a_file_of_its_own_and_the_page_carries_none_of_it() {
         push.starts_with("self.MPF=function(){\"use strict\";") && push.ends_with("return $on$push$received$6_1};"),
         "{push}"
     );
-    // Its parts as they stand in a service worker: the store is the page's, a note is counted.
-    assert!(push.contains("indexedDB.open(\"mote:\"+new URL(registration.scope).pathname"), "{push}");
+    // Its parts as they stand in a service worker: the store is the app's (named for the folder
+    // of `sw.js`, as the page's is for its root), a note is counted.
+    assert!(push.contains("dbnm=()=>\"mote:\"+new URL(\".\",location.href).pathname"), "{push}");
     assert!(push.contains("self.__motenotes=(self.__motenotes??0)+1"), "{push}");
     assert!(push.contains("async function $opened(") && push.contains("let AES="), "{push}");
     // (No mark of where a line came from is left in it.)

@@ -14,6 +14,20 @@ button "Add a passkey" press=passkeyAdd
 
 Settings, each optional: `PASSKEY_RP_ID`, `PASSKEY_ORIGINS`, `PASSKEY_NAME`.
 
+A program with a sign-in of its own takes the checks alone, with no model,
+`server fn` or action of the extension's
+([docs](../../docs/second-factor.md#checks-for-a-sign-in-of-the-programs-own)):
+
+```text
+use "pkg:passkey/check.mote"
+
+passkeyCheckCreate(made, {challenge, rpId, origins})?   // {credential, key, alg, counter, aaguid, …}: keep them
+passkeyCheckGet(got, {challenge, rpId, origins, key, alg, counter})?   // {counter, …}: keep the counter
+```
+
+Every refusal fails the same way (the kind `"invalid"`, `That passkey could
+not be checked.`); the cause is `err.log`, for the back end's log only.
+
 What the program may say, each a fn with a default
 ([docs](../../docs/second-factor.md#what-a-program-may-say-of-its-passkeys)):
 
@@ -40,7 +54,7 @@ to the root the program pins
 ([docs](../../docs/second-factor.md#attestation-checked)). Left out:
 revocation of attestation certificates, conditional mediation (autofill), the hybrid flow's own settings (a phone
 by QR is the browser's), large blobs and the other extensions. Tested with
-`tests/all.sh real_passkey real_passkey_prf real_attest`, by a pretend
+`tests/all.sh real_passkey real_passkey_prf real_attest real_passkey_own`, by a pretend
 authenticator, by Chrome's virtual ones (with the PRF, and with
 attestation), and against real authenticators' published attestations;
 no phone or security key has been tried here.

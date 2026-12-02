@@ -86,6 +86,65 @@ authenticator data and the client data's hash (ECDSA in DER:
 Where the program asks for attestation, its statement and its chain
 ([below](#attestation-checked)).
 
+### Checks for a sign-in of the program's own
+
+The checks above are two fns of the back end over values the program keeps
+itself, `extensions/passkey/check.mote`, which the extension's own sign-in
+calls too. A program with a sign-in of its own (its own accounts, its own
+rows of passkeys and challenges) takes them alone, with no model, no
+`server fn` and no action of the extension's:
+
+```text
+use "pkg:passkey/check.mote"
+```
+
+| | |
+|---|---|
+| `passkeyCheckCreate(made, {challenge, rpId, origins, userVerification, attestation, roots})?` | A passkey being made (what `passkey.create` gave, as a `server fn` is handed it: `PasskeyMade`), checked: the client data (`webauthn.create`, the challenge, an origin of `origins`, no other site's frame), the authenticator data (the hash of `rpId`, UP, UV unless `userVerification` is `"preferred"` or `"discouraged"`), its id its own, its COSE key. Gives `{credential, key, alg, counter, aaguid, backup, flags, verified, fmt, attestation, attested}`: keep `credential`, `key`, `alg` and `counter`. |
+| `passkeyCheckGet(got, {challenge, rpId, origins, key, alg, counter, userVerification, id, userHandle})?` | A passkey's answer (`PasskeyGot`), checked against what the program kept of it: the client data (`webauthn.get`), the authenticator data (as above), `id` (where said: the passkey the program looked up is the one that answered), `userHandle` (where said, and the answer names one: it is that one), the signature by `key` with `alg`, the counter (one that does not go up from `counter` is a copied passkey, unless both are 0). Gives `{counter, flags, verified, authenticator, clientDataHash}`: keep `counter`; `authenticator` and `clientDataHash` are the bytes the passkey signed. |
+
+`challenge` is what the program made and sent, base64url (as it stands in
+the options) or bytes, and compared in constant time; one of nothing is
+never answered. `userVerification` unsaid is `"required"`. `attestation`
+unsaid is `"none"`: the statement is not looked at (`fmt` is still the
+format, `attestation.trust` `"none"`). Said (`"direct"`, `"indirect"`,
+`"enterprise"`), the statement is checked as [below](#attestation-checked),
+and one that does not hold refuses the passkey; with `roots` (PEM, or
+folders) its chain is followed up to them, and `attested` says whether it
+reached one. Without `roots` the chain is not followed.
+
+**Every refusal is one failure**: the kind `"invalid"` and the words
+`That passkey could not be checked.`, whatever the cause, so a program that
+checks a passkey together with something of its own (its own signature, a
+password) fails one way for every cause and tells a caller nothing of
+which. The cause is the failure's `log` ([`err.log`](back-end.md#when-something-fails)):
+`another challenge`, `asked from https://evil.test`, `made for another site`,
+`nobody was there (UP)`, `its signature is not that passkey's`, `its
+counter went back`, … It is the back end's: no answer to a page carries it,
+and a `server fn` that ends with the failure writes it on the line of its
+call (`"cause"`). An answer's signature is checked whatever came before it,
+and the first cause is the one told.
+
+```text
+use "pkg:passkey/check.mote"
+
+// The account is found by its name before any passkey is looked at. One not found, or a
+// passkey not its own, is checked against a key of no one's: it fails as a wrong answer does.
+server fn signIn(name: string, got: PasskeyGot): string requires anyone
+  let account = Account.get(name)?
+  let key = Key.get(got.id)?
+  let mine = key != none && key?.account == name
+  let challenge = spend(got.clientData, name)?
+  let checked = passkeyCheckGet(got, {challenge, rpId: "shop.example", origins: ["https://shop.example"], key: mine ? key?.key : nobodysKey(), alg: mine ? key?.alg ?? "" : "EdDSA", counter: key?.counter ?? 0})?
+  Key.set(got.id, {counter: checked.counter})?
+  return name
+```
+
+The whole of such a program, with its own rows, made and used in Chrome, is
+`tests/passkey/own.mote`. The extension's own sign-in says the cause in its
+words (`That passkey could not be taken (another challenge).`, kind
+`"refused"`), to the person adding or using a passkey of their own.
+
 ### What a program may say of its passkeys
 
 Five fns the extension [wants](language.md#what-a-package-wants-of-its-taker),
@@ -263,14 +322,18 @@ What it gave is `prf` of the result: `{enabled, first, second}` from
 `passkey.create` (`enabled`: this passkey can; some authenticators give
 `first` as it is made, others only when next used, so ask again where it is
 `none`), `{first, second}` from `passkey.get`. `first` and `second` are
-`bytes`, or `none` where nothing was asked or the authenticator has no PRF.
+`bytes`, or `none` where nothing was asked, the authenticator has no PRF, or
+it gives its output only at the next use (`made.prf.first == none`,
+`!= none` and `??` all say so).
 
 **The output is a secret**, and the result is made so that it does not
 travel by accident: `prf` and its two outputs are not enumerable. A result
 handed whole to a `server fn` (`passkeyRegisterFinish(handle, made, "")`),
 written with `JSON.stringify`, spread into another (`{...made}`), logged or
 put in a state goes without them; only `made.prf.first`, said outright,
-reaches them. Nothing in Mote writes them to a log or a failure, and the
+reaches them. A result handed to a fn keeps them, a fn that runs in a
+worker (`off fn`) too, and so does one a worker gives back: a worker is
+the page's own, and the result is carried there and back with them. Nothing in Mote writes them to a log or a failure, and the
 compiler refuses a program that sends `prf.first`, or anything made of it,
 to `persist`, `store`, `db`, a log, a failure, the page's text or a `server
 fn` ([`H460`](data.md#key-bytes-kept-or-shown)). Derive the key that is
@@ -359,6 +422,28 @@ written in Mote in `tests/passkey/device.mote`, where it round-trips.
   `evalByCredential`, `second`, an authenticator not let make a second,
   a third passkey refused, the PRF output absent from what the back end is
   sent and from its log.
+- `tests/all.sh real_passkey_own`: a program with a sign-in of its own over
+  `check.mote` alone and its own rows (`tests/passkey/own.mote`): made and
+  used with each alg; every cause made to happen (another origin, RP ID,
+  challenge, or a challenge of nothing; nobody there, no UV, an id not its
+  own, a key it does not take; a create for a get, another key's signature,
+  a counter that does not go up, another's user handle, another passkey
+  than the one named; several at once), each the same failure with its own
+  `err.log`; an account not there and a passkey not its own, refused as a
+  wrong answer is; attestation through `passkeyCheckCreate` with certificates
+  OpenSSL makes for the run (attested, a chain that reaches no root given,
+  none followed, a folder of roots, self, a statement that does not hold);
+  then Chrome's virtual authenticator: made, used twice, an answer sent as
+  someone with no account and an answer sent twice, refused alike, no
+  refusal the page was given naming its cause, the causes on the lines of
+  the calls in the log.
+- `tests/all.sh real_passkey_missing`: Chrome's virtual authenticator with
+  the PRF, as it is and as one that gives no output as a passkey is made
+  (the browser's `prf.results` taken out of a creation's answer): `first`
+  none and held so by `==`, `!=` and `??`, the output then from a
+  `passkey.get`; the result handed to a `main fn` and to an `off fn`, the
+  output seen in both and given back, the result given back whole holding
+  it, and none of it in what is written out.
 - `tests/all.sh real_attest`: certificates and chains (above, and
   [data.md](data.md#certificates-read-whole-and-their-chains)); each
   attestation format made by a pretend authenticator with certificates

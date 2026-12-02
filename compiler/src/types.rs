@@ -507,7 +507,7 @@ fn failure_whole() -> Type {
 
 /// The fields of a failure: `FAILURE_HAS` says them in a message.
 const FAILURE_FIELDS: &[&str] = &["words", "kind", "id", "data", "where", "at"];
-const FAILURE_HAS: &str = "a failure has words, kind, id, data, where and at; written into text it is its words";
+const FAILURE_HAS: &str = "a failure has words, kind, id, data, where and at; written into text it is its words; and, under `else err =>`, `err.log`: what `fail` said for the log";
 
 /// What `server on failure(f)` is handed: a fault of the back end's.
 fn server_fault() -> Type {
@@ -1720,7 +1720,7 @@ impl Checker {
             }
             // `err.kind` under `else err => …`: a field of the failure.
             Expr::Member(o, name, _)
-                if FAILURE_FIELDS.contains(&name.as_str())
+                if (FAILURE_FIELDS.contains(&name.as_str()) || name == "log")
                     && matches!(&**o, Expr::Id(r, _) if self.fail_vars.contains(r)) =>
             {
                 match name.as_str() {
@@ -2276,7 +2276,7 @@ impl Checker {
                     }
                     // A failure made on purpose: `fail("out of stock")?` hands it to the caller.
                     "fail" => {
-                        let fix = "fail(\"out of stock\", {kind: \"stock\", data: {sku}})?: the words, then its kind and data if it has them";
+                        let fix = "fail(\"out of stock\", {kind: \"stock\", data: {sku}})?: the words, then its kind and data if it has them (and `log`: what the back end's log is told of it, never the caller)";
                         match args.get(1) {
                             Some(Expr::Object(fs)) => {
                                 for (k, v) in fs {
@@ -2285,21 +2285,26 @@ impl Checker {
                                             self.fit(v, &Y::Str, "a failure's kind");
                                         }
                                         "data" => {}
+                                        // What the back end's log is told of it, and the caller never is.
+                                        "log" => {
+                                            self.fit(v, &Y::Str, "a failure's log");
+                                        }
                                         _ => {
-                                            let msg = format!("`fail` takes `kind` and `data`, and this gives `{k}`");
+                                            let msg =
+                                                format!("`fail` takes `kind`, `data` and `log`, and this gives `{k}`");
                                             self.err(p, "H124", &msg, Some(fix));
                                         }
                                     }
                                 }
                             }
                             Some(_) => {
-                                let msg = "what follows a failure's words is written out: `{kind: …, data: …}`";
+                                let msg = "what follows a failure's words is written out: `{kind: …, data: …, log: …}`";
                                 self.err(p, "H124", msg, Some(fix));
                             }
                             None => {}
                         }
                         if args.len() > 2 {
-                            self.err(p, "H124", "`fail` takes the words, and then its kind and data", Some(fix));
+                            self.err(p, "H124", "`fail` takes the words, and then its kind, data and log", Some(fix));
                         }
                         Y::Fail(Box::new(Y::Unknown))
                     }

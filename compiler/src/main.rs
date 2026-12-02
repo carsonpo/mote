@@ -42,6 +42,7 @@ mod icons;
 mod img;
 mod index;
 mod js;
+mod jscheck;
 mod lazy;
 mod lex;
 mod listen;
@@ -209,6 +210,8 @@ mod tests_window;
 mod tests_words;
 #[cfg(test)]
 mod tests_writes;
+#[cfg(test)]
+mod tests_written;
 #[cfg(test)]
 mod tests_xlsx;
 mod toks;

@@ -431,10 +431,11 @@ the runtime needs only the tests that use it.
 
 It prints one line per test, with how long it took: `ok     real_el   1.4 s`,
 or `FAILED real_el   1.4 s` followed by a diff of expected against got, or
-`skip   real_vid   port 4877 held by pid 56488 (mote, cwd …)` (below); then,
+`skip   real_vid   port 4877 held by pid 56488 (mote, cwd …)` (below), or
+`TIMEOUT real_el   900 s` (below) with the last lines it printed; then,
 for more than one, how many ran, failed and were skipped, and the time in
-all. Its exit code is 1 if any failed; a skip is not a failure, unless
-`STRICT_PORTS=1`.
+all. Its exit code is 1 if any failed (a timeout is a failure); a skip is
+not a failure, unless `STRICT_PORTS=1`.
 
 Two kinds of name:
 
@@ -500,6 +501,19 @@ one run on a port at a time on the machine, whatever checkout or `TMPDIR` it
 runs from (`/tmp/mote-test-ports/<port>`). A lock is a folder holding the
 pid of the run that took it; one whose run is gone is taken over. A run
 that waits for one says so on its standard error.
+
+**A time limit.** A test still running after its limit is stopped, with
+every process it started (asked to stop, then made to five seconds later),
+its locks let go, and said as `TIMEOUT real_x   900 s`, a failure. So a
+driver that hangs (one waiting on a page that never comes) does not hold its
+ports, and every other run on the machine that waits for them, for ever.
+The limit is `MOTE_TEST_LIMIT` seconds (900, a quarter of an hour, unsaid),
+or three times as long as the test last took (`tests/out/.times`) when that
+is longer: `real_bigfiles`, `real_mail_lib`, `real_kitall` and
+`real_policy_kit` take minutes, and get more. A run stopped at its limit is
+not taken for how long the test takes. Under `-j`, `tests/parallel.mjs`
+stops a run a minute past its limit itself (its whole process group, and the
+locks it held), for one that all.sh could not end, held in a wait.
 
 ### Which compiler
 
@@ -685,6 +699,8 @@ event of each page it opened, and what the browser's own log says of one
 | `real_policy_playground` | The playground with its back end, built with the policy: what `real_pg_playground` records, and what is refused, each with its cause. |
 | `real_policy_ahead`, `real_policy_share` | A page the back end draws, and one it sends at a route's own path, under the policy. |
 | `real_update_ask` | [`update=ask`](delivery.md#updates-that-ask): a build kept until the page agrees, a build that is not what its list names, a worker of other bytes, the server gone. |
+| `real_update_broken` | [A build that does not start](delivery.md#a-build-that-does-not-start): a broken build that waits is never taken while the app's starts; an app's that never starts is left for a fixed one, waiting or asked of the server then, told `forced`, nothing else cleared. About 70 s: it waits out the 20 s watch three times. Port 8520. |
+| `real_db_root` | [`db`](data.md#db) at every route of an app whose routes are paths: written at `/signup`, read at `/account`; the stores an older build kept for each path moved in, another app's let be. Port 8521. |
 | `real_build_same` | [The same build twice](delivery.md#the-same-build-every-time): two folders, two times, two users, homes, locales and time zones; and `mote build --check`. |
 
 ## tests/slowproxy.mjs
@@ -832,6 +848,40 @@ It prints `FAILED docs/<page>.md:<line>` with the compiler's message for
 each one that does not pass, and exits 1. Blocks without the marker are
 fragments and are not checked. When you add an example that can stand
 alone, mark it.
+
+## What the build writes, read back
+
+The compiler writes JavaScript it never runs. Two checks keep what it writes
+from being refused only by a browser or Bun, where a page would load nothing
+and a back end would not start:
+
+- **Every build reads its own output back** (`compiler/src/jscheck.rs`, no
+  parser: its tokens, and the brackets and fns they make). A page's script,
+  the back end and the push handler's script may call a name a part of the
+  runtime ships only where that part is in the file (`H535`, naming the name
+  and the part); and each must load: brackets that pair, texts and patterns
+  that end, `await` only in an `async` fn or at the top of the module (`H536`,
+  with the line, the column and the code there). Both are internal errors, a
+  fault of Mote's: `mote check` and `mote build` say so rather than ship the
+  file. The top of the file may wait (a page's script is a module).
+- **`tests/built_js.sh`** (the entry `real_built_js`, about two minutes)
+  builds every program of the repository (each `tests/**/app.mote`, each
+  `examples/**/app.mote`, each whole program of the docs) as a server sends
+  it and as one file (`--single`), and gives every script of every build to
+  Node (`node --check`: a page's inline scripts, the back end, the service
+  worker, `mote.js`). It prints only what is wrong, then `every script
+  reads`; what it counted, and the programs that do not build on their own
+  (those that need their test's set-up), are in its `report.txt`.
+
+```text
+tests/built_js.sh [work]        default $TMPDIR/mote-built-js; JOBS=8 at once; MOTE_BIN
+tests/all.sh real_built_js      the same, into tests/out/built_js
+```
+
+Node's check is the surer one and runs in the suite; the build's own is quick
+and runs for everyone. `real_built_whole` runs a program made of the shapes
+that once got past both (a `fail` whose words wait, keys and hashes on a page
+with no worker, fns nothing calls) in a browser and Bun.
 
 ## Pitfalls
 

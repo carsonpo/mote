@@ -45,6 +45,20 @@ struct Watch {
     sum: Summary,
 }
 
+/// What `Gen::kept` holds of what the build carries (see there).
+struct Kept {
+    used: BTreeSet<&'static str>,
+    batteries: BTreeSet<&'static str>,
+    flags: [bool; 14],
+    notify: BTreeSet<String>,
+    icons: BTreeSet<String>,
+    js_used: BTreeSet<String>,
+    page_writes: BTreeSet<String>,
+    page_checks: BTreeSet<String>,
+    windowed: HashSet<String>,
+    unbounded: usize,
+}
+
 #[derive(Default)]
 pub struct Css {
     rules: Vec<(String, String, String)>,
@@ -252,6 +266,9 @@ pub struct Gen {
     pub dress_said: bool,
     /// The plain fns nothing reaches yet (`find_server`).
     pub limbo: HashSet<String>,
+    /// Writing a fn of `limbo`'s, to be checked and thrown away: what it was handed is no
+    /// page's state, as no page reaches it.
+    unreached: bool,
     /// Where an `el.…` call is given an id, not an element (`types::Door::ids`).
     pub el_ids: std::rc::Rc<HashSet<Pos>>,
     /// A `root motion=…` line: the page has a say about motion.
@@ -439,6 +456,7 @@ impl Gen {
             chart_layouts: false,
             dress_said: false,
             limbo: HashSet::new(),
+            unreached: false,
             el_ids: Default::default(),
             plain: Default::default(),
             plain_here: Default::default(),
@@ -709,7 +727,7 @@ impl Gen {
         let handed = set.iter().any(|s| s == "*");
         let prop = set.iter().any(|s| s.len() > 1 && s.starts_with('*'));
         let named = set.iter().any(|s| !s.starts_with('*'));
-        if !named && !prop && !(handed && !self.all_states().is_empty()) {
+        if !named && !prop && !(handed && !self.unreached && !self.all_states().is_empty()) {
             return;
         }
         if !self.write_ok {
@@ -996,6 +1014,16 @@ impl Gen {
             {
                 self.u("VD");
                 "VP.v".into()
+            }
+            // `err.log` under `else err => …`: what `fail` said for the log (`FKL`), "" where it said nothing.
+            Expr::Member(o, name, _)
+                if name == "log" && matches!(&**o, Expr::Id(r, _) if self.fail_vars.iter().any(|v| &v.0 == r)) =>
+            {
+                let Expr::Id(r, _) = &**o else { unreachable!() };
+                if let Some(v) = self.fail_vars.iter_mut().rev().find(|v| &v.0 == r) {
+                    v.1 = true;
+                }
+                format!("(${r}$f?.forLog??\"\")")
             }
             // `err.kind` under `else err => …`: a field of the failure whose words `err` is.
             Expr::Member(o, name, _)
@@ -1422,11 +1450,30 @@ impl Gen {
                         return format!("{f}({})", self.args(args));
                     }
                     // (With a kind or data: `fail("out of stock", {kind: "stock", data: {sku}})`.)
+                    // (And a `log`: `FKL`, which says it for the back end's log only.)
                     "fail" if args.len() > 1 => {
                         self.u("FK");
+                        if matches!(&args[1], Expr::Object(fs) if fs.iter().any(|(k, _)| k == "log")) {
+                            self.u("FKL");
+                            return format!("FKL({})", self.args(args));
+                        }
                         return format!("FKM({})", self.args(args));
                     }
-                    "fail" => return format!("(()=>{{throw Object.assign(Error({}),{{said:1}})}})()", self.args(args)),
+                    "fail" => {
+                        // The throw is a statement, so it is in an arrow called at once. Words
+                        // that wait (`fail(f() else "…")` in an action) are worked out before
+                        // the arrow, as its argument: an `await` inside it would be outside any
+                        // `async` function, and the page would not load.
+                        let before = std::mem::replace(&mut self.awaited, false);
+                        let m = self.args(args);
+                        let waits = self.awaited;
+                        self.awaited |= before;
+                        return if waits {
+                            format!("($m=>{{throw Object.assign(Error($m),{{said:1}})}})({m})")
+                        } else {
+                            format!("(()=>{{throw Object.assign(Error({m}),{{said:1}})}})()")
+                        };
+                    }
                     // The words of a model's filter that compare: `{at: after(t)}`.
                     "after" | "before" | "startsWith" => return format!("{{{n}:{}}}", self.args(args)),
                     "between" => return format!("{{between:[{}]}}", self.args(args)),
@@ -3342,6 +3389,64 @@ impl Gen {
         format!("WA(()=>{read},()=>{{{b}}});")
     }
 
+    /// What writing code tells the build to carry: the runtime's parts, the batteries, and each
+    /// other thing the page's start is written from (a worker pool, the models whose writes show
+    /// at once, …). Held before a fn that is written only to be checked and thrown away, and put
+    /// back after it: what that fn would have needed is not carried, and nothing the build writes
+    /// calls it (a `MWS(…)` or a `WK(…)` with no part that makes it).
+    fn kept(&self) -> Kept {
+        Kept {
+            used: self.used.clone(),
+            batteries: self.batteries.clone(),
+            flags: [
+                self.off_used,
+                self.auth,
+                self.live,
+                self.rtc,
+                self.notes,
+                self.rings,
+                self.local_models,
+                self.remote_models,
+                self.chart_layouts,
+                self.dress_said,
+                self.icon_table,
+                self.re_open,
+                self.e3_access,
+                self.build_asked,
+            ],
+            notify: self.notify.clone(),
+            icons: self.icons.clone(),
+            js_used: self.js.used.clone(),
+            page_writes: self.page_writes.clone(),
+            page_checks: self.page_checks.clone(),
+            windowed: self.windowed.clone(),
+            unbounded: self.unbounded.len(),
+        }
+    }
+
+    fn keep(&mut self, k: Kept) {
+        (self.used, self.batteries, self.notify, self.icons) = (k.used, k.batteries, k.notify, k.icons);
+        (self.js.used, self.page_writes, self.page_checks, self.windowed) =
+            (k.js_used, k.page_writes, k.page_checks, k.windowed);
+        self.unbounded.truncate(k.unbounded);
+        [
+            self.off_used,
+            self.auth,
+            self.live,
+            self.rtc,
+            self.notes,
+            self.rings,
+            self.local_models,
+            self.remote_models,
+            self.chart_layouts,
+            self.dress_said,
+            self.icon_table,
+            self.re_open,
+            self.e3_access,
+            self.build_asked,
+        ] = k.flags;
+    }
+
     /// Refuses `watch`es that could set each other off without end: one that
     /// writes what it watches, or a round of them. What an action writes is
     /// what it and the actions it calls write, and, where one writes into what
@@ -3666,11 +3771,12 @@ impl Gen {
                 }
                 _ => false,
             };
-            let before = unreached.then(|| (out.len(), self.errs.len(), self.used.clone(), self.batteries.clone()));
+            let before = unreached.then(|| (out.len(), self.errs.len(), self.kept()));
             // (A `job fn`'s name, and a `test`: emit/c3.rs.)
             if self.c3_item(it, out) {
                 continue;
             }
+            self.unreached = unreached;
             if let Item::Func { pos, .. } | Item::Component { pos, .. } = it {
                 out.push_str(&crate::srcmap::at(*pos));
             }
@@ -3929,10 +4035,10 @@ impl Gen {
                 }
                 _ => {}
             }
-            if let Some((len, errs, used, batteries)) = before {
+            self.unreached = false;
+            if let Some((len, errs, kept)) = before {
                 out.truncate(len);
-                self.used = used;
-                self.batteries = batteries;
+                self.keep(kept);
                 let mut found = self.errs.split_off(errs);
                 // (What only the back end may do: H092; `emit`, `emitTo`, `changed`: H095; `atomic`
                 // over models the back end keeps: H114. Right there, and so right for now.)

@@ -17,7 +17,9 @@
 // data's hash of the RP ID, the flags (a person was there: UP; and, to sign in, checked it was
 // them: UV), the signature counter (one that goes back is a copied passkey, and is refused);
 // the public key, read from its COSE form (ES256, RS256 and EdDSA); and the signature, over
-// the authenticator data and the hash of the client data. Attestation is not asked for
+// the authenticator data and the hash of the client data. (Those checks are check.mote's,
+// `passkeyCheckCreate` and `passkeyCheckGet`, which a program with a sign-in of its own may
+// call alone.) Attestation is not asked for
 // unless the program says (`passkeyAttestation`); asked for, its statement is checked
 // (attest.mote: packed, tpm, android-key, fido-u2f, apple, none), a statement that does not
 // hold refuses the passkey, and its certificates are checked up to the roots the program
@@ -56,7 +58,7 @@ wants fn passkeyAttestation(): string = "none"
 wants fn passkeyRoots(aaguid: string): string[] = []
 wants fn passkeyMay(about: PasskeyAbout): bool = true
 
-use "./attest.mote"
+use "./check.mote"
 
 model PasskeyCred
   // The credential's id, in base64url.
@@ -107,19 +109,6 @@ shape PasskeyBegun
   handle: string
   options: json
 
-shape PasskeyMade
-  id: string
-  clientData: string
-  attestation: string
-  transports: string[]
-
-shape PasskeyGot
-  id: string
-  clientData: string
-  authenticator: string
-  signature: string
-  userHandle: string
-
 shape PasskeyShown
   id: string
   name: string
@@ -150,15 +139,6 @@ shape PasskeyAbout
   // The account's passkeys so far.
   others: PasskeyShown[]
 
-// What an authenticator's data says.
-shape PasskeyData
-  rpHash: string
-  flags: number
-  counter: number
-  credential: string
-  aaguid: string
-  cose: json
-
 fn passkeyRpId(): string
   if env("PASSKEY_RP_ID") != "" return env("PASSKEY_RP_ID")
   let found = re.find(route.origin, r"^https?://([^/:]+)")
@@ -168,6 +148,9 @@ fn passkeyOrigins(): string[] = env("PASSKEY_ORIGINS") == "" ? [route.origin] : 
 
 fn passkeyRpName(): string = env("PASSKEY_NAME") == "" ? (app.info()?).name : env("PASSKEY_NAME")
 
+// A refusal, its cause in the words: to the person adding or using a passkey of their own. (A
+// refusal of check.mote's, the kind "invalid" with the cause in `log`, is said this way here;
+// anything else that failed goes on as it came.)
 fn passkeyNo(why: string): bool
   log.warn("passkey refused", {why})
   fail(`That passkey could not be taken (${why}).`, {kind: "refused"})?
@@ -179,11 +162,6 @@ fn passkeyChallenge(user: string, kind: string, salt: string): string[]
   let challenge = (bytes.hex(crypto.random(32))?).base64url()
   PasskeyChallenge.add({handle: crypto.hash(handle)?, user, kind, challenge, salt, until: now() + 300000})?
   return [handle, challenge]
-
-// An AAGUID as it is written: 8-4-4-4-12, in hex.
-fn passkeyAaguid(b: bytes): string
-  let hex = b.hex()
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 
 fn passkeyShow(c: PasskeyCred): PasskeyShown = {id: c.id, name: c.name, made: c.made, last: c.last, aaguid: c.aaguid, backup: c.backup, transports: c.transports, trust: c.trust, root: c.root}
 
@@ -211,44 +189,30 @@ fn passkeySpend(handle: string, kind: string): PasskeyChallenge?
 // The client data: JSON in base64url, checked for its type, challenge and origin.
 fn passkeyClient(text: string, kind: string, challenge: string): bytes
   let raw = bytes.base64url(text) else bytes("")
-  let said: json = JSON.parse(raw.text()) else none
-  if said == none passkeyNo("the client data is not JSON")?
-  if said.type != kind passkeyNo(`the client data is of ${said.type ?? "nothing"}, not ${kind}`)?
-  if !crypto.equal(`${said.challenge ?? ""}`, challenge) passkeyNo("another challenge")?
-  if !passkeyOrigins().includes(`${said.origin ?? ""}`) passkeyNo(`asked from ${said.origin ?? "nowhere"}`)?
-  if said.crossOrigin == true passkeyNo("asked from inside another site's frame")?
+  let why = passkeyClientWhy(raw, kind, challenge, passkeyOrigins())
+  if why != "" passkeyNo(why)?
   return raw
 
-// The authenticator data, taken apart (WebAuthn 6.1): the RP ID's hash, the flags, the
-// counter, and (when the flags say it is there) the credential's id and its COSE key.
+// The authenticator data, taken apart (check.mote, `passkeyDataRead`).
 fn passkeyData(b: bytes): PasskeyData
-  if b.length < 37 passkeyNo("the authenticator data is too short")?
-  let flags = b[32]
-  let data: PasskeyData = {rpHash: b.slice(0, 32).hex(), flags, counter: b.read(33, "u32be"), credential: "", aaguid: "", cose: none}
-  if (flags & 64) != 0
-    if b.length < 55 passkeyNo("the authenticator data is too short")?
-    let len = b.read(53, "u16be")
-    if b.length < 55 + len passkeyNo("the authenticator data is too short")?
-    let key = cbor.read(b.slice(55 + len)) else none
-    if key == none passkeyNo("its public key is not CBOR")?
-    return {...data, credential: b.slice(55, 55 + len).base64url(), aaguid: passkeyAaguid(b.slice(37, 53)), cose: key?.value}
-  return data
+  let read = passkeyDataRead(b)
+  if read.why != "" passkeyNo(read.why)?
+  return read.data
 
 // A COSE key (RFC 9053) as a JWK, and the alg it signs with: [jwk, alg].
 fn passkeyKey(cose: json): json
-  let kty = cose["1"]
-  let alg = cose["3"]
-  let part = (name: string) => cose[name] == none ? "" : `${cose[name].base64url()}`
-  if kty == 2 && alg == -7 && cose["-1"] == 1 && part("-2") != "" && part("-3") != ""
-    return [{kty: "EC", crv: "P-256", x: part("-2"), y: part("-3")}, "ES256"]
-  if kty == 3 && alg == -257 && part("-1") != "" && part("-2") != ""
-    return [{kty: "RSA", n: part("-1"), e: part("-2")}, "RS256"]
-  if kty == 1 && alg == -8 && cose["-1"] == 6 && part("-2") != ""
-    return [{kty: "OKP", crv: "Ed25519", x: part("-2")}, "EdDSA"]
-  passkeyNo(`a key this site does not take (kty ${kty}, alg ${alg})`)?
-  return none
+  let key = passkeyKeyRead(cose)
+  if key[0] == none passkeyNo(key[1])?
+  return key
 
 fn passkeyRpOk(data: PasskeyData): bool = crypto.equal(data.rpHash, crypto.hash(passkeyRpId())?)
+
+// The statement of a passkey being made, checked (attest.mote), and its chain up to the roots
+// the program names for its make and model (`passkeyRoots`).
+fn passkeyAttest(att: json, data: PasskeyData, clientHash: bytes, cred: json, credAlg: string): PasskeyAttestation
+  let out = passkeyStatement(att, data, clientHash, cred, credAlg) else err => (err.kind == "invalid" && err.log != "" ? passkeyNo(err.log)? : err?)
+  if out.trust == "none" || out.trust == "self" return out
+  return passkeyChain(out, att, passkeyRoots(data.aaguid)?)?
 
 fn passkeyHandleOf(user: string): string
   let row = PasskeyUser.get(user)?
@@ -278,24 +242,21 @@ server fn passkeyRegisterFinish(handle: string, made: PasskeyMade, name: string)
   let me = auth.me()?
   let row = passkeySpend(handle, "webauthn.create")?
   if row == none || row.user != (me?.id ?? "") passkeyNo("that was not begun here, or took too long, or was used")?
-  let client = passkeyClient(made.clientData, "webauthn.create", row?.challenge ?? "")?
-  let att: json = cbor.decode(bytes.base64url(made.attestation) else bytes(""))? else none
-  if att == none || att.authData == none passkeyNo("the attestation is not CBOR")?
-  let data = passkeyData(att.authData)?
-  if !passkeyRpOk(data)? passkeyNo("made for another site")?
-  if (data.flags & 1) == 0 passkeyNo("nobody was there (UP)")?
-  if data.credential == "" || data.credential != made.id passkeyNo("its id is not the one it says")?
-  if PasskeyCred.get(data.credential)? != none passkeyNo("that passkey is here already")?
-  let key = passkeyKey(data.cose)?
-  let owner = row?.user ?? ""
-  passkeyRoom(owner)?
-  let fmt = `${att.fmt ?? ""}`.slice(0, 40)
-  let backup = (data.flags & 8) != 0
   let conveyed = passkeyAttestation()?
   let asked = conveyed != "none"
-  // (Asked for, the statement is checked; one that does not hold refuses the passkey here.)
-  let attestation: PasskeyAttestation = asked ? passkeyAttest(att, data, bytes.hex(crypto.hash(client)?)?, key[0], key[1])? : {fmt, trust: "none", root: "", rootSubject: "", aaguid: data.aaguid, why: ""}
+  // (Checked by check.mote; the chain, where attestation is asked for, up to the roots the
+  // program names for this make and model, below.)
+  let checked = passkeyCheckCreate(made, {challenge: row?.challenge ?? "", rpId: passkeyRpId(), origins: passkeyOrigins(), userVerification: "discouraged", attestation: conveyed}) else err => (err.kind == "invalid" && err.log != "" ? passkeyNo(err.log)? : err?)
+  if PasskeyCred.get(checked.credential)? != none passkeyNo("that passkey is here already")?
+  let owner = row?.user ?? ""
+  passkeyRoom(owner)?
+  let fmt = checked.fmt
+  let backup = checked.backup
+  let att: json = asked ? cbor.decode(bytes.base64url(made.attestation)?)? : none
+  let attestation: PasskeyAttestation = asked ? passkeyChain(checked.attestation, att, passkeyRoots(checked.aaguid)?)? : checked.attestation
   let attested = attestation.root != "" && ["basic", "attca", "anonca"].includes(attestation.trust)
+  let data = {credential: checked.credential, aaguid: checked.aaguid, flags: checked.flags, counter: checked.counter}
+  let key = [checked.key, checked.alg]
   let may = passkeyMay({user: owner, id: data.credential, aaguid: data.aaguid, fmt, verified: (data.flags & 4) != 0, backup, transports: made.transports, attested, attestation, others: passkeysOf(owner)?}) else false
   if !may passkeyNo("this site does not take that kind of passkey")?
   PasskeyCred.add({id: data.credential, user: owner, key: key[0], alg: key[1], counter: data.counter, transports: made.transports.join(","), name: name.slice(0, 60), aaguid: data.aaguid, backup, salt: row?.salt ?? "", fmt: asked ? fmt : "", attestation: asked ? made.attestation : "", clientData: asked ? made.clientData : "", trust: asked ? attestation.trust : "", root: attestation.root})?
@@ -330,22 +291,20 @@ fn passkeyAsserted(handle: string, got: PasskeyGot): json
   if cred == none passkeyNo("no such passkey here")?
   // (A challenge made for one person is answered by their passkeys only.)
   if row?.user != "" && row?.user != cred?.user passkeyNo("another person's passkey")?
-  let client = passkeyClient(got.clientData, "webauthn.get", row?.challenge ?? "")?
-  let auth1 = bytes.base64url(got.authenticator) else bytes("")
-  let data = passkeyData(auth1)?
-  if !passkeyRpOk(data)? passkeyNo("made for another site")?
-  if (data.flags & 1) == 0 passkeyNo("nobody was there (UP)")?
-  if got.userHandle != "" && got.userHandle != passkeyHandleOf(cred?.user ?? "")? passkeyNo("its user handle is another's")?
-  let signed = bytes.join([auth1, bytes.hex(crypto.hash(client)?)?])
-  let signature = bytes.base64url(got.signature) else bytes("")
-  let good = crypto.verify(cred?.key, signed, signature, {alg: cred?.alg ?? "", der: cred?.alg == "ES256"}) else false
-  if !good passkeyNo("its signature is not that passkey's")?
-  // A counter that does not go up is a passkey copied (if the device counts at all).
-  if (data.counter != 0 || (cred?.counter ?? 0) != 0) && data.counter <= (cred?.counter ?? 0)
-    log.warn("passkey: its counter went back; it may have been copied", {user: cred?.user ?? "", was: cred?.counter ?? 0, now: data.counter})
-    passkeyNo("its counter went back")?
-  PasskeyCred.set(cred?.id ?? "", {counter: data.counter, last: now()})?
-  return {user: cred?.user ?? "", verified: (data.flags & 4) != 0}
+  // (Checked by check.mote: the client data, the authenticator data, the user handle, the
+  // signature, the counter. Whether it checked it was the person is the caller's to ask.)
+  let handleOf = got.userHandle != "" ? passkeyHandleOf(cred?.user ?? "")? : ""
+  let checked = passkeyCheckGet(got, {challenge: row?.challenge ?? "", rpId: passkeyRpId(), origins: passkeyOrigins(), key: cred?.key, alg: cred?.alg ?? "", counter: cred?.counter ?? 0, userVerification: "discouraged", userHandle: got.userHandle != "" ? handleOf : none}) else err => (err.kind == "invalid" && err.log != "" ? passkeyCounted(err.log, cred?.user ?? "", cred?.counter ?? 0, got.authenticator)? : err?)
+  PasskeyCred.set(cred?.id ?? "", {counter: checked.counter, last: now()})?
+  return {user: cred?.user ?? "", verified: checked.verified}
+
+// A refusal of `passkeyCheckGet`'s; one of a counter that went back is said in the log as what
+// it may be.
+fn passkeyCounted(why: string, user: string, was: number, authenticator: string): bool
+  if why == "its counter went back"
+    let data = bytes.base64url(authenticator) else bytes("")
+    log.warn("passkey: its counter went back; it may have been copied", {user, was, now: data.length >= 37 ? data.read(33, "u32be") : 0})
+  return passkeyNo(why)?
 
 // Signs in with a passkey. One that checked it was the person is both factors.
 server fn passkeySignInFinish(handle: string, got: PasskeyGot): string requires anyone limit 20 per minute by ip

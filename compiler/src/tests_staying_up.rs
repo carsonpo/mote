@@ -49,6 +49,26 @@ fn a_log_line_is_the_back_ends_json_and_the_pages_console() {
 }
 
 #[test]
+fn a_failure_may_say_a_cause_for_the_log_alone() {
+    let src = "state note = \"\"\nserver fn check(n: number): number\n  if n > 3 fail(\"no\", {kind: \"invalid\", log: `too many: ${n}`})?\n  return n\nserver fn again(n: number): string\n  return `${check(n) else err => err.log}`\naction a\n  note = String(check(5) else err => `${err.kind} ${err.log}`)\nbutton \"a\" press=a\ntext note\n";
+    let (page, server) = ok(src);
+    // Thrown by FKL (FKM's failure, with `forLog`), and read straight off what was thrown.
+    assert!(server.contains("FKL(\"no\",{\"kind\":\"invalid\",\"log\":`too many: ${$n}`})"), "{server}");
+    assert!(server.contains("FKL=(") && server.contains("forLog"), "{server}");
+    assert!(server.contains("($err$f?.forLog??\"\")"), "{server}");
+    // The back end writes it on the call's line (`if LOGGED`), and in no answer.
+    assert!(server.contains(".cause="), "{server}");
+    assert!(page.contains("($err$f?.forLog??\"\")") && !page.contains("FKL="), "{page}");
+    // A program that says no `log`: neither FKL nor the call line's cause.
+    let (_, plain) = ok(
+        "server fn check(n: number): number\n  if n > 3 fail(\"no\", {kind: \"invalid\"})?\n  return n\ntext \"x\"\n",
+    );
+    assert!(!plain.contains("FKL") && !plain.contains(".cause="), "{plain}");
+    // A log is a text.
+    assert!(said(&back("  fail(\"no\", {log: 3})?")).contains("H067]"), "a log is a text");
+}
+
+#[test]
 fn a_failure_has_a_kind_and_is_still_its_words() {
     let src = "state note = \"\"\nserver fn stock(sku: string): number\n  if sku == \"\" fail(\"which?\")?\n  if sku == \"gone\" fail(\"out of stock\", {kind: \"stock\", data: {sku, left: 0}})?\n  return 3\naction a\n  note = String(stock(\"x\") else err => err)\naction b\n  note = String(stock(\"x\") else err => `${err.kind} ${err.id} ${err.where} ${err.words} ${err.data.left} ${err.length}`)\naction c\n  stock(\"x\")?\ntext `${failure(c) ?? \"\"} ${failure(c)?.kind ?? \"\"} ${failure(c)?.data?.left ?? \"\"}`\nbutton \"a\" press=a\nbutton \"b\" press=b\nbutton \"c\" press=c\n";
     let (page, server) = ok(src);
@@ -75,7 +95,7 @@ fn a_failure_has_a_kind_and_is_still_its_words() {
     );
     // Refused, with the fix.
     let no = said(&back("  fail(\"no\", {sort: \"x\"})?"));
-    assert!(no.contains("H124]: `fail` takes `kind` and `data`, and this gives `sort`"), "{no}");
+    assert!(no.contains("H124]: `fail` takes `kind`, `data` and `log`, and this gives `sort`"), "{no}");
     assert!(no.contains("fail(\"out of stock\", {kind: \"stock\", data: {sku}})?"), "{no}");
     assert!(said(&back("  fail(\"no\", \"stock\")?")).contains("H124]: what follows a failure's words is written out"));
     assert!(said(&back("  fail(\"no\", {kind: 3})?")).contains("H067]"), "a kind is a text");

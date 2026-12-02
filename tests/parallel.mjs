@@ -5,10 +5,12 @@
 // tests/entries.mjs keeps alone run with nothing beside them, last. The longest go first (as
 // long as they took last time: tests/out/.times). While they run, what each one's processes
 // listen on is looked at every second; a port that tests/entries.mjs did not find for it is
-// said at the end (and kept in tests/out/.ports-seen), as it could be another entry's.
+// said at the end (and kept in tests/out/.ports-seen), as it could be another entry's. One
+// still running a minute past its time limit (all.sh's `limit`, which stops it itself) is
+// stopped here, its process group and its locks, and said as TIMEOUT.
 //   node tests/parallel.mjs -j N [--accept] name…
 import { spawn, execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { entries, clash, ALONE } from "./entries.mjs";
@@ -26,15 +28,26 @@ for (let i = 0; i < args.length; i++) {
 const known = new Map(entries().map((e) => [e.name, e]));
 const list = names.map((n) => known.get(n) || { name: n, ports: new Set(), outs: new Set([n]), shared: [] });
 
-// How long each took last time.
-const last = new Map();
-try {
-  for (const line of readFileSync(join(here, "out/.times"), "utf8").split("\n")) {
-    const [n, s] = line.split(" ");
-    if (n && +s >= 0) last.set(n, +s);
+// How long each took last time. (A run stopped at its limit, or skipped, is no time it took.)
+const timesOf = (text) => {
+  const m = new Map();
+  for (const line of text.split("\n")) {
+    const [n, s, status] = line.split(" ");
+    if (n && +s >= 0 && status !== "TIMEOUT" && status !== "skip") m.set(n, +s);
   }
+  return m;
+};
+let last = new Map();
+try {
+  last = timesOf(readFileSync(join(here, "out/.times"), "utf8"));
 } catch {}
 const guess = (e) => last.get(e.name) ?? 30;
+
+// How long an entry may run: as all.sh's `limit` says (MOTE_TEST_LIMIT seconds, 900 unsaid, or
+// three times its last time when that is longer). all.sh stops one that runs past it; this is
+// the same stop for a run that all.sh itself could not end (held in a wait), a minute later.
+const base = +process.env.MOTE_TEST_LIMIT > 0 ? Math.floor(+process.env.MOTE_TEST_LIMIT) : 900;
+const limitOf = (name) => Math.max(base, Math.round((last.get(name) ?? 0) * 3));
 
 const started = Date.now();
 const results = new Array(list.length);
@@ -72,9 +85,22 @@ function start(i) {
   let err = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (err += d));
+  // (Past its limit and a minute more: every process of it is stopped, and its locks let go.)
+  const most = limitOf(entry.name);
+  let overran = false;
+  const timer = setTimeout(() => {
+    overran = true;
+    stopGroup(child.pid);
+  }, (most + 60) * 1000);
   running.set(i, { entry, child, t0: Date.now() });
   child.on("close", (code) => {
+    clearTimeout(timer);
     running.delete(i);
+    if (overran) {
+      freeLocks(child.pid);
+      out = `TIMEOUT ${entry.name.padEnd(28)} ${String(most).padStart(6)} s\n` + out.split("\n").slice(-20).filter(Boolean).map((l) => `  ${l}\n`).join("");
+      code = 1;
+    }
     // (What the runner says on its standard error, a wait for a lock, goes with the entry.)
     const notes = err
       .split("\n")
@@ -127,6 +153,33 @@ function look() {
 }
 const watch = setInterval(look, 1000);
 
+// An entry's whole process group: asked to stop, then made to, five seconds later.
+function stopGroup(pid) {
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {}
+  setTimeout(() => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+  }, 5000).unref();
+}
+// The locks a stopped run held (tests/out/.locks/<entry>, /tmp/mote-test-ports/<port>), each a
+// folder holding the pid of the run that made it: those of this pid go.
+function freeLocks(pid) {
+  for (const dir of [join(here, "out/.locks"), "/tmp/mote-test-ports"]) {
+    let names = [];
+    try {
+      names = readdirSync(dir);
+    } catch {}
+    for (const n of names) {
+      try {
+        if (readFileSync(join(dir, n, "pid"), "utf8").trim() === String(pid)) rmSync(join(dir, n), { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
 const failed = [];
 const skipped = [];
 function finish() {
@@ -134,10 +187,7 @@ function finish() {
   // The last time each took, for the next run's order.
   const times = new Map(last);
   try {
-    for (const line of readFileSync(join(here, "out/.times"), "utf8").split("\n")) {
-      const [n, s] = line.split(" ");
-      if (n && +s >= 0) times.set(n, +s);
-    }
+    for (const [n, s] of timesOf(readFileSync(join(here, "out/.times"), "utf8"))) times.set(n, s);
   } catch {}
   try {
     writeFileSync(join(here, "out/.times"), [...times].map(([n, s]) => `${n} ${s}`).join("\n") + "\n");

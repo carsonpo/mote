@@ -17,8 +17,12 @@ Reading, receiving, checking and delivering mail, in Mote: the
 | `pkg:mail/deliver.mote` | Delivery to each recipient's mail exchangers, STARTTLS, MTA-STS, a queue tried again on a schedule, bounces made and read. | back end |
 
 Each file is taken alone (`use "pkg:mail/parse.mote"` brings none of
-`mailSend`'s settings with it). A program takes the extension as any
-other:
+`mailSend`'s settings with it). A program with a page may take any of them,
+`mail.mote` and the back end's files too: what its page reaches runs there,
+and the rest is the back end's, held to the back end's rules and nothing of
+it in the page (tests/mail_page: `mail.mote`, `parse.mote` and `auth.mote`
+beside a page that parses a message itself and in a worker). A program takes
+the extension as any other:
 
 ```toml
 [packages]

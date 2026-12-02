@@ -37,7 +37,7 @@ export default async (page) => {
   say("app.build() is the SHA-256 of build.txt: " + ((await text(page, "build")) === one));
   say("each file is the one build.txt names (shasum -c): " + readFileSync(`${OUT}/build.txt`, "utf8").trim().split("\n").every((l) => sha(`${OUT}/${l.slice(66)}`) === l.slice(0, 64)));
   say("kept: " + (await page.eval(
-    `caches.keys().then(async ks=>(await Promise.all(ks.sort().map(async k=>k.replace(/[0-9a-f]{64}/,"<build>")+" "+(await (await caches.open(k)).keys()).map(r=>new URL(r.url).pathname).sort().join(" ")))).join(" | "))`)));
+    `caches.keys().then(async ks=>(await Promise.all(ks.map(async k=>k.replace(/[0-9a-f]{64}/,"<build>")+" "+(await (await caches.open(k)).keys()).map(r=>new URL(r.url).pathname).sort().join(" ")))).sort().join(" | "))`)));
   say("the worker names no build and no file: " + (!/[0-9a-f]{16}/.test(worker) && !worker.includes("index.html\",")));
   say("nothing waits: " + JSON.stringify([await text(page, "waiting"), await text(page, "heard")]));
 

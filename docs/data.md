@@ -496,8 +496,44 @@ records, lists, bytes.
 - `db.set` is done when the browser has it: one that there was no room for
   fails.
 
-One store per page, named for the page's path
+One store for the app, the same at every route: a record written while the
+page is at `/signup` is there when it is opened at `/account`
 (`runtime/page/storage.mote`, part `DB`).
+
+**Its name** is `mote:` and the app's root, the folder its files are in:
+
+| The app | Its root |
+|---|---|
+| `routes=paths` | the page's `<base href>`, which the build writes: `/`, or its `base=` (`/shop/`) |
+| routes after `#` (the default) | the folder of the page's address: `/` for `/`, `/app/` for `/app/` and for `/app/index.html` alike. Its path never changes as it moves between routes. |
+| the service worker (`on push.received`) | the folder of `sw.js`, which is the same folder |
+
+**Stores an older build kept.** Before, the store was named for the path
+the page was at, so an app whose routes are paths had one for each path it
+was first opened at (`mote:/signup`, `mote:/account`). The first `db` call
+of a page moves them into the app's store, then deletes each, only once its
+copy is committed (a store another tab of the older build still holds open
+is deleted when that tab closes). Where two hold one key: **a value the
+app's own store has already is kept**; of the old stores, the first by name
+(`/account` before `/signup`) gives it. (IndexedDB keeps no time of a
+write, so "the newest" cannot be told.) The old stores are those whose name
+begins with the app's root: a route (a path whose last part has no `.`), or
+a file in the root itself (`/app/index.html`); never one inside a folder
+that has a store of its own, which is another app's. An app of routes after
+`#` at `/` or at `/app/` keeps the name it had, and moves nothing.
+
+A browser that cannot list its databases (`indexedDB.databases()`: Safari
+before 14, Firefox before 126) looks only for the store of the path the page
+is opened at: each old store is moved in when the page is first opened at
+its path.
+
+**Everything else a page keeps** was never per path, and is as it was: the
+origin's, shared by every route, and by every app on the origin. `persist`
+(localStorage, by the state's name), `sql` and local models (the origin's
+private files, `<name>.sqlite`), `fs`, `notify`'s inbox on the page
+(`mote:notify`), the language and the scheme the person chose, and the
+database `mote:handed` of what was shared into the app. Two apps on one
+origin share all of these: give each an origin of its own.
 
 ### Storage that stays
 
