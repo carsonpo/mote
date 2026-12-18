@@ -3203,6 +3203,32 @@ impl Checker {
                             );
                             Y::Unknown
                         }
+                        // Open a URL in a new tab/window (`screen.open(url): bool`) or close this tab (`screen.close()`).
+                        ("screen", "open") => {
+                            match args {
+                                [u] => {
+                                    self.fit(u, &Y::Str, "the address to open in a new tab");
+                                }
+                                _ => self.err(
+                                    p,
+                                    "H064",
+                                    "`screen.open` takes one address",
+                                    Some("screen.open(\"https://example.com\")"),
+                                ),
+                            }
+                            Y::Bool
+                        }
+                        ("screen", "close") => {
+                            if !args.is_empty() {
+                                self.err(
+                                    p,
+                                    "H064",
+                                    "`screen.close` takes no arguments",
+                                    Some("screen.close()"),
+                                );
+                            }
+                            Y::None
+                        }
                         // The print dialog, and filling the screen: for the page, or for one element.
                         ("screen", "print" | "fullscreen") => {
                             if m == "fullscreen" {

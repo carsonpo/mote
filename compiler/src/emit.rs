@@ -2259,8 +2259,13 @@ impl Gen {
                     let a = self.args(args);
                     return self.wait(format!("TRE({a})"));
                 }
-                if ns == "screen" && self.lookup(ns).is_none() && matches!(m.as_str(), "print" | "fullscreen") {
-                    let f = if m == "print" { "SCP" } else { "SCF" };
+                if ns == "screen" && self.lookup(ns).is_none() && matches!(m.as_str(), "print" | "fullscreen" | "open" | "close") {
+                    let f = match m.as_str() {
+                        "print" => "SCP",
+                        "fullscreen" => "SCF",
+                        "open" => "SCO",
+                        _ => "SCC",
+                    };
                     self.u(f);
                     return format!("{f}({})", self.args(args));
                 }
