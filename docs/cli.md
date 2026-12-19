@@ -77,6 +77,7 @@ Writes an installable app into `dist` (or `--out dir`):
 | `manifest.webmanifest` | Name, colours, icons: what makes it installable. |
 | `sw.js` | The service worker. It stores the build when installed and answers from that store first, so the app opens offline (a page of a program drawn ahead is asked of the back end first, and taken from the store only offline). A new build is a new store, fetched in the background. |
 | `icon.svg` or `icon.png` | The app's icon, if one sits beside the entry. With both, the SVG is the tab's icon and the PNG the home screen's (a phone takes no SVG there). Otherwise `icon-192.png` and `icon-512.png` are made: the app's first letter on its accent colour. |
+| `assets/r.<slug>.<hash>.js` | Split route ES module chunks (in standard builds and `mote dev`; kept inline under `--single`). Non-trivial top-level `route` arms — along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) used only by that route — ship as hashed chunks loaded on demand via `import()`, reducing `index.html` size. The `/` chunk is preloaded with `<link rel=modulepreload>`. |
 | `assets/<name>.<hash>.<ext>` | The files in `assets/` that the page names. |
 | `assets/<battery>.<hash>.wasm` | Each battery the program can use (`zip`, `img`, `pdf`, `syntax`, `search`, `re`, a chart's `plot`, `sqlite` with its glue as `assets/sqlite.<hash>.js`, …): the wasm as it is, under a name with its contents' hash in it. The page holds none of it and fetches each when something first calls it, once; a page that never calls a battery never downloads it. They are in the service worker's store, so an installed app has them offline. Serve them as `application/wasm`, compressed, and to be kept for good (`cache-control: public, max-age=31536000, immutable`), as the back end and `mote serve` do. |
 | everything under `public/` | As it is, under the names it has. |
@@ -128,6 +129,19 @@ that is not `--single` keeps out of the page). It opens from
 is still written if the program has one.)
 
 A page with nothing dynamic on it ships no JavaScript.
+
+**`--lib`** compiles a file's top-level `fn`s, constant `data`/`derive` values, batteries, and `wasm fn`s into one standalone ES module (`--out path.mjs`) that Bun can import directly without building a browser page or server.
+
+## mote run
+
+```text
+mote run file.mote --fn simulate --args input.json
+mote run file.mote --fn add --args '[2, 3]'
+mote run file.mote --fn add --args '{"a": 2, "b": 3}'
+cat input.json | mote run file.mote --fn simulate --args -
+```
+
+Compiles `file.mote` as a standalone ES module (`--lib`) into a temporary file, calls `--fn name` headless in Bun with the JSON arguments from `--args` (a file path, inline JSON, or `-` for stdin; positional array, named object, or single-parameter object), and prints the JSON return value to stdout. Requires Bun; no browser is launched.
 
 ## mote dev
 

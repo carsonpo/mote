@@ -94,6 +94,7 @@ mod routes;
 )]
 mod scan;
 mod share;
+mod split;
 mod srcmap;
 mod stream;
 mod sys;
@@ -240,9 +241,12 @@ const HELP: &str = "mote: .mote in, static HTML out
 
   mote build [entry] [--out dir]   write an installable app into dir (default: app.mote, dist)
              [--single]            one HTML file: no manifest, no service worker
+             [--lib]               an ES module of the file's fns for Bun (no browser, no server)
              [--api]               beside server/api.json (always written), openapi.json and client.ts
              [--check dir]         build it apart, and say whether dir (a build someone else made, or
                                    the files a server sends) is the same, byte for byte; writes nothing there
+  mote run   [entry] [--fn name] [--args file.json|json|-]
+                                   run one fn headless in Bun with JSON arguments and print its JSON result
   mote serve [dir] [--port n]      serve a built directory (default: dist, 4870)
              [--404]               an address with no file gets 404.html, with the status 404
   mote dev   [entry] [--port n]    serve it and reload on every save (default: 4870)
@@ -329,6 +333,7 @@ fn main() -> ExitCode {
     }
     let mut pos = Vec::new();
     let (mut out, mut port, mut json, mut single, mut perf) = (PathBuf::from("dist"), 4870u16, false, false, false);
+    let (mut lib, mut run_fn, mut run_args): (bool, Option<String>, Option<String>) = (false, None, None);
     let mut server = false;
     let (mut plan, mut drops) = (false, Vec::new());
     // `mote migrate --to postgres`: where to, the data folder, and its two words.
@@ -345,6 +350,19 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "--json" => json = true,
             "--single" => single = true,
+            "--lib" => lib = true,
+            "--fn" | "--args" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("mote: {} needs a value", args[i]);
+                    return ExitCode::from(2);
+                };
+                if args[i] == "--fn" {
+                    run_fn = Some(v.clone());
+                } else {
+                    run_args = Some(v.clone());
+                }
+                i += 1;
+            }
             "--perf" => perf = true,
             "--strict" => strict = true,
             "--server" => server = true,
@@ -426,6 +444,89 @@ fn main() -> ExitCode {
     let entry = PathBuf::from(pos.first().map(|s| s.as_str()).unwrap_or("app.mote"));
     match args.first().map(|s| s.as_str()) {
         Some("build") if check_dir.is_some() => check_build(&entry, &check_dir.unwrap_or_default(), single, api),
+        Some("build") if lib => match build::compile_lib(&entry) {
+            Ok(o) => {
+                let target = if out.extension().is_some_and(|e| e == "js" || e == "mjs") {
+                    out.clone()
+                } else {
+                    out.join("lib.js")
+                };
+                let made = std::fs::create_dir_all(target.parent().unwrap_or(std::path::Path::new(".")));
+                if let Err(e) = made.and_then(|_| std::fs::write(&target, &o.js)) {
+                    eprintln!("mote: can't write {}: {e}", target.display());
+                    return ExitCode::FAILURE;
+                }
+                let names: Vec<&str> = o.exports.iter().map(|(n, _)| n.as_str()).collect();
+                println!(
+                    "{}  {} bytes ({} exported fn{}: {})",
+                    target.display(),
+                    o.js.len(),
+                    names.len(),
+                    if names.len() == 1 { "" } else { "s" },
+                    names.join(", ")
+                );
+                ExitCode::SUCCESS
+            }
+            Err(errs) => report(&errs, json),
+        },
+        Some("run") => match build::compile_lib(&entry) {
+            Ok(o) => {
+                let fn_name = run_fn.unwrap_or_else(|| "main".into());
+                let Some((_, params)) = o.exports.iter().find(|(n, _)| n == &fn_name) else {
+                    let avail: Vec<&str> = o.exports.iter().map(|(n, _)| n.as_str()).collect();
+                    eprintln!(
+                        "mote: `{fn_name}` is not a top-level fn of {} (available: {})",
+                        entry.display(),
+                        if avail.is_empty() { "none".into() } else { avail.join(", ") }
+                    );
+                    return ExitCode::FAILURE;
+                };
+                let dir = std::env::temp_dir().join(format!("mote-run-{}", std::process::id()));
+                let lib_path = dir.join("lib.mjs");
+                let runner_path = dir.join("run.mjs");
+                let params_json: Vec<String> = params.iter().map(|p| diag::json_str(p)).collect();
+                let args_spec = run_args.as_deref().map(diag::json_str).unwrap_or_else(|| "null".into());
+                let runner = format!(
+                    concat!(
+                        "import {{ readFileSync, existsSync }} from \"node:fs\";\n",
+                        "import {{ {fn_name} as _fn }} from \"./lib.mjs\";\n",
+                        "const params = [{params}];\n",
+                        "const spec = {spec};\n",
+                        "let callArgs = [];\n",
+                        "if (spec !== null) {{\n",
+                        "  const raw = spec === \"-\" ? readFileSync(0, \"utf8\") : (existsSync(spec) ? readFileSync(spec, \"utf8\") : spec);\n",
+                        "  const parsed = JSON.parse(raw);\n",
+                        "  if (Array.isArray(parsed)) callArgs = parsed;\n",
+                        "  else if (parsed && typeof parsed === \"object\" && ((params.length > 1) || (params.length === 1 && Object.keys(parsed).length === 1 && Object.prototype.hasOwnProperty.call(parsed, params[0])))) callArgs = params.map(p => parsed[p]);\n",
+                        "  else callArgs = [parsed];\n",
+                        "}}\n",
+                        "const res = await _fn(...callArgs);\n",
+                        "if (res !== undefined) process.stdout.write(JSON.stringify(res) + \"\\n\");\n",
+                    ),
+                    fn_name = fn_name,
+                    params = params_json.join(","),
+                    spec = args_spec,
+                );
+                let ok = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::write(&lib_path, &o.js))
+                    .and_then(|_| std::fs::write(&runner_path, &runner));
+                if let Err(e) = ok {
+                    eprintln!("mote: can't write {}: {e}", runner_path.display());
+                    return ExitCode::FAILURE;
+                }
+                let status = std::process::Command::new("bun").arg(&runner_path).status();
+                let _ = std::fs::remove_dir_all(&dir);
+                match status {
+                    Ok(s) if s.success() => ExitCode::SUCCESS,
+                    Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                    Err(e) => {
+                        eprintln!("mote: can't run bun: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(errs) => report(&errs, json),
+        },
         Some("build") => match build::compile(&entry, if single { Mode::Single } else { Mode::Pwa }) {
             Ok(o) => {
                 if let Err(e) = build::keep_lock(&o) {

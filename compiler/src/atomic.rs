@@ -39,7 +39,7 @@ fn locals(params: &[String], body: &[Stmt]) -> HashSet<String> {
                         stmts(e, out)
                     }
                 }
-                Stmt::For(v, _, b) => {
+                Stmt::For(v, _, b, _) => {
                     out.insert(v.clone());
                     stmts(b, out)
                 }
@@ -51,7 +51,7 @@ fn locals(params: &[String], body: &[Stmt]) -> HashSet<String> {
     let mut out: HashSet<String> = params.iter().cloned().collect();
     stmts(body, &mut out);
     walk_stmts(body, &mut |e| {
-        if let Expr::Lambda(ps, _) = e {
+        if let Expr::Lambda(ps, _, _, _) = e {
             out.extend(ps.iter().cloned());
         }
     });
@@ -165,7 +165,7 @@ pub fn check(body: &Body, needs: &HashSet<String>) -> (Vec<Diag>, Vec<Diag>) {
                         blocks(e, inside, out)
                     }
                 }
-                Stmt::For(_, _, b) | Stmt::While(_, b) => blocks(b, inside, out),
+                Stmt::For(_, _, b, _) | Stmt::While(_, b) => blocks(b, inside, out),
                 _ => {}
             }
         }
@@ -196,7 +196,7 @@ pub fn check(body: &Body, needs: &HashSet<String>) -> (Vec<Diag>, Vec<Diag>) {
                                 each(e, p, f)
                             }
                         }
-                        Stmt::For(_, c, b) | Stmt::While(c, b) => {
+                        Stmt::For(_, c, b, _) | Stmt::While(c, b) => {
                             let p = crate::types::leftmost(c).unwrap_or(at);
                             f(c, p);
                             each(b, p, f)

@@ -199,7 +199,7 @@ pub struct Needs {
 
 /// The Content-Security-Policy of a page as built, without `frame-ancestors` (which a `<meta>`
 /// cannot say, and the back end says by `MOTE_FRAME`).
-pub fn csp(html: &str, said: &Said, needs: &Needs) -> String {
+pub fn csp_with(html: &str, extra_scripts: &[&str], said: &Said, needs: &Needs) -> String {
     let (scripts, styles) = inline(html);
     let uniq = |all: Vec<String>| {
         let mut out: Vec<String> = Vec::new();
@@ -210,7 +210,10 @@ pub fn csp(html: &str, said: &Said, needs: &Needs) -> String {
         }
         out
     };
-    let script_text: String = scripts.concat();
+    let mut script_text: String = scripts.concat();
+    for s in extra_scripts {
+        script_text.push_str(s);
+    }
     let mut script: Vec<String> = uniq(scripts.iter().map(|s| source_hash(s)).collect());
     if needs.own_scripts {
         script.insert(0, "'self'".into());
@@ -272,9 +275,12 @@ pub fn csp(html: &str, said: &Said, needs: &Needs) -> String {
 /// `Permissions-Policy`: what the page's own code never asks for is not to be had, by it or by
 /// anything in it. (Read off the page's script: the runtime's part for a camera is there only
 /// where the program uses one.)
-pub fn permissions(html: &str) -> String {
+pub fn permissions_with(html: &str, extra_scripts: &[&str]) -> String {
     let (scripts, _) = inline(html);
-    let text: String = scripts.concat();
+    let mut text: String = scripts.concat();
+    for s in extra_scripts {
+        text.push_str(s);
+    }
     let has = |word: &str| text.contains(word);
     let mut out = Vec::new();
     for (feature, used) in [

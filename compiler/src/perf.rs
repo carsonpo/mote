@@ -124,7 +124,7 @@ pub fn back_end_notes(
                         let each = ["map", "forEach", "filter", "flatMap", "some", "every", "find", "reduce"];
                         if each.contains(&m.as_str()) {
                             for a in args {
-                                if let Expr::Lambda(_, b) = a {
+                                if let Expr::Lambda(_, _, _, b) = a {
                                     walk(b, &mut |y| {
                                         if let Some(q) = query(y) {
                                             found.push((crate::types::leftmost(y).unwrap_or((0, 0)), q));
@@ -156,7 +156,7 @@ pub fn back_end_notes(
                         inside(e, looped, found, query);
                     }
                 }
-                Stmt::For(_, e, b) | Stmt::While(e, b) => {
+                Stmt::For(_, e, b, _) | Stmt::While(e, b) => {
                     exprs(e, looped, found);
                     inside(b, true, found, query);
                 }

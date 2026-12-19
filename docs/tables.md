@@ -270,7 +270,7 @@ button "Save the quote" press=save
 text (failure(save) ?? "")
 ```
 
-A sheet is `{name, rows, columns?, header?, freeze?, filter?, merge?}`:
+A sheet is `{name, rows, columns?, widths?, header?, freeze?, filter?, merge?}`:
 
 - **`rows`**: records (each key a column, in the order `columns` gives or
   as first seen; a header row of their names, or the columns' `title`s),
@@ -286,6 +286,10 @@ A sheet is `{name, rows, columns?, header?, freeze?, filter?, merge?}`:
 - **`columns`**: `[{key, title, width, hidden, format, bold, …}]`, in
   order. `width` is in characters; unsaid, a column is **fitted to what
   is in it** (6 to 60).
+- **`widths`**: a shorthand list of column widths in characters per sheet
+  (`widths: [24, 14, 18]`), handy for 2D cell-array `rows` without writing
+  full `columns` records. A `0` or omitted entry auto-fits; an explicit
+  `columns[i].width` takes precedence.
 - **`header`** (unsaid: true for records, false for lists) makes the
   first row bold and frozen. `freeze: 2` freezes that many rows, `freeze:
   [1, 1]` a row and a column, `freeze: 0` none.

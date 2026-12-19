@@ -377,7 +377,7 @@ pub fn describe(
             obj(fields)
         };
         match *thread {
-            3 | 4 => {
+            3 | 4 | crate::ast::SERVER_OFF => {
                 let Some((types, ret)) = door.api.get(name) else { continue };
                 let mut fields = vec![
                     ("name", s(name)),

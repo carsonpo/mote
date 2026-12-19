@@ -899,6 +899,53 @@ impl Gen {
                             }
                             format!(",{{{}}}", h.join(","))
                         };
+                        let shown = self.usage_route(pattern);
+                        if self.in_comp == 0 {
+                            if let Some(&route_idx) = self.split_plan.by_pos.get(pos) {
+                                self.u("RSL");
+                                let rinfo = self.split_plan.routes[route_idx].clone();
+                                let saved_used = std::mem::take(&mut self.used);
+                                let owned_asts: Vec<crate::ast::Item> = self
+                                    .split_items
+                                    .iter()
+                                    .filter(|it| match it {
+                                        crate::ast::Item::Func { name, .. }
+                                        | crate::ast::Item::Component { name, .. } => rinfo.owned_items.contains(name),
+                                        _ => false,
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let mut owned_code = String::new();
+                                self.emit_fns_and_comps(&owned_asts, false, &mut owned_code);
+                                self.pos = *pos;
+                                self.push();
+                                let mut params = Vec::new();
+                                for name in route_params(pattern) {
+                                    self.bind(name, K::Local(Vec::new()));
+                                    params.push(format!("{name}:${name}"));
+                                }
+                                let mut b = String::new();
+                                self.nodes(body, "f", &mut b);
+                                self.pop();
+                                let chunk_used = std::mem::replace(&mut self.used, saved_used);
+                                let chunk_id = self.split_chunks.len();
+                                self.split_chunks.push(crate::split::ChunkDraft {
+                                    slug: rinfo.slug,
+                                    is_home: rinfo.is_home,
+                                    owned_code,
+                                    params_js: format!("{{{}}}", params.join(",")),
+                                    shown_js: shown,
+                                    body_js: b,
+                                    used: chunk_used,
+                                });
+                                let head_arg = if head.is_empty() { ",0".to_string() } else { head };
+                                arms.push(format!(
+                                    "[{},p=>RSL(\"__MOTE_CHUNK_{chunk_id}__\",__M,p){head_arg},1]",
+                                    json_str(pattern),
+                                ));
+                                continue;
+                            }
+                        }
                         self.pos = *pos;
                         self.push();
                         let mut params = Vec::new();
@@ -909,8 +956,6 @@ impl Gen {
                         let mut b = String::new();
                         self.nodes(body, "f", &mut b);
                         self.pop();
-                        // (With usage on, the route says it is shown: emit/usage.rs.)
-                        let shown = self.usage_route(pattern);
                         arms.push(format!(
                             "[{},({{{}}})=>{{{shown}const f=F();{b}return f}}{head}]",
                             json_str(pattern),

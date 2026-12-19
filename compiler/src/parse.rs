@@ -266,7 +266,9 @@ impl Parser {
         }
     }
     fn at_end(&self) -> bool {
-        matches!(self.peek(), T::Nl | T::Eof | T::Dedent) || (self.inl > 0 && (self.is_p(";") || self.is_p("}")))
+        matches!(self.peek(), T::Nl | T::Eof | T::Dedent)
+            || (self.inl > 0
+                && (self.is_p(";") || self.is_p("}") || (self.i > 0 && self.at(0).line > self.t[self.i - 1].line)))
     }
     /// Skips the rest of the line and any block indented under it.
     fn sync(&mut self) {
@@ -308,7 +310,8 @@ impl Parser {
     }
     fn end_stmt(&mut self) {
         if self.inl > 0 {
-            if !self.eat_p(";") && !self.is_p("}") {
+            let nl = self.i > 0 && self.at(0).line > self.t[self.i - 1].line;
+            if !self.eat_p(";") && !self.is_p("}") && !nl {
                 self.err("H012", "expected `;` or `}`");
                 while !self.is_p("}") && !matches!(self.peek(), T::Eof) {
                     self.bump();
@@ -390,6 +393,7 @@ impl Parser {
                         name: format!("on${what}${}_{}", pos.0, pos.1),
                         params,
                         types,
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: false,
@@ -417,6 +421,7 @@ impl Parser {
                         name,
                         params,
                         types,
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: false,
@@ -595,6 +600,7 @@ impl Parser {
                         name,
                         params: Vec::new(),
                         types: Vec::new(),
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: false,
@@ -673,6 +679,7 @@ impl Parser {
                         name: format!("hook${when}${model}${op}${}_{}", pos.0, pos.1),
                         params,
                         types,
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: true,
@@ -720,6 +727,7 @@ impl Parser {
                         name: format!("route${method}${}_{}", pos.0, pos.1),
                         params,
                         types,
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: true,
@@ -748,6 +756,7 @@ impl Parser {
                         name: "call$guard".into(),
                         params,
                         types,
+                        muts: Vec::new(),
                         ret,
                         body,
                         pure: true,
@@ -777,6 +786,7 @@ impl Parser {
                         name: format!("onlog${log}${consumer}${}_{}", pos.0, pos.1),
                         params,
                         types,
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: true,
@@ -823,6 +833,7 @@ impl Parser {
                         name: format!("{word}${}_{}", pos.0, pos.1),
                         params,
                         types,
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: true,
@@ -853,6 +864,7 @@ impl Parser {
                         name: format!("{word}${}_{}{}", pos.0, pos.1, if once { "$once" } else { "" }),
                         params: Vec::new(),
                         types: Vec::new(),
+                        muts: Vec::new(),
                         ret: None,
                         body,
                         pure: true,
@@ -863,6 +875,14 @@ impl Parser {
                         newest: false,
                         pos,
                     });
+                }
+                "server"
+                    if matches!(&self.at(1).t, T::Id(k) if k == "off")
+                        && matches!(&self.at(2).t, T::Id(k) if k == "fn") =>
+                {
+                    self.bump();
+                    self.bump();
+                    self.thread = SERVER_OFF;
                 }
                 "server"
                     if matches!(&self.at(1).t, T::Id(k) if k == "live")
@@ -984,6 +1004,7 @@ impl Parser {
                         name,
                         params,
                         types,
+                        muts: Vec::new(),
                         ret,
                         body,
                         pure: true,
@@ -1041,6 +1062,7 @@ impl Parser {
                         name,
                         params,
                         types,
+                        muts: Vec::new(),
                         ret,
                         body,
                         pure: true,
@@ -1055,7 +1077,7 @@ impl Parser {
                 "action" | "fn" if named => {
                     self.bump();
                     let name = self.ident("a name");
-                    let (params, types) = self.typed_params();
+                    let (params, types, muts) = self.typed_params_mut();
                     let ret = if self.eat_p(":") { Some(self.ty()) } else { None };
                     let (requires, guard) = self.guard();
                     let word = self.pos();
@@ -1084,6 +1106,7 @@ impl Parser {
                         name,
                         params,
                         types,
+                        muts,
                         ret,
                         body,
                         pure: kw == "fn",
@@ -1618,14 +1641,24 @@ impl Parser {
     }
 
     fn typed_params(&mut self) -> (Vec<String>, Vec<Option<Ty>>) {
-        let (mut ps, mut ts) = (Vec::new(), Vec::new());
+        let (ps, ts, _) = self.typed_params_mut();
+        (ps, ts)
+    }
+
+    fn typed_params_mut(&mut self) -> (Vec<String>, Vec<Option<Ty>>, Vec<bool>) {
+        let (mut ps, mut ts, mut ms) = (Vec::new(), Vec::new(), Vec::new());
         if !self.eat_p("(") {
-            return (ps, ts);
+            return (ps, ts, ms);
         }
         while !self.is_p(")") && !matches!(self.peek(), T::Eof | T::Nl) {
             let from = self.i;
+            let is_mut = self.is_kw("mut") && matches!(self.at(1).t, T::Id(_));
+            if is_mut {
+                self.bump();
+            }
             ps.push(self.ident("a parameter name"));
             ts.push(if self.eat_p(":") { Some(self.ty()) } else { None });
+            ms.push(is_mut);
             let name = ps.last().cloned().unwrap_or_default();
             self.note("parameter", &name, from);
             if !self.eat_p(",") {
@@ -1633,11 +1666,7 @@ impl Parser {
             }
         }
         self.expect_p(")");
-        (ps, ts)
-    }
-
-    fn params(&mut self) -> Vec<String> {
-        self.typed_params().0
+        (ps, ts, ms)
     }
 
     // ---- statements ----
@@ -1662,9 +1691,55 @@ impl Parser {
         out
     }
 
+    fn brace_block(&mut self) -> Vec<Stmt> {
+        self.expect_p("{");
+        self.inl += 1;
+        let mut ss = Vec::new();
+        while !self.is_p("}") && !matches!(self.peek(), T::Eof) {
+            if self.eat_p(";") {
+                continue;
+            }
+            let start = self.i;
+            if let Some(s) = self.stmt() {
+                ss.push(s);
+            }
+            if self.i == start {
+                self.bump();
+            }
+        }
+        self.inl -= 1;
+        self.expect_p("}");
+        ss
+    }
+
+    fn is_object_brace(&self) -> bool {
+        if !self.is_p("{") {
+            return false;
+        }
+        match &self.at(1).t {
+            T::P("}") | T::P("...") => true,
+            T::Id(k) => {
+                if matches!(self.at(2).t, T::P(":")) {
+                    return true;
+                }
+                if matches!(
+                    k.as_str(),
+                    "let" | "if" | "for" | "while" | "return" | "break" | "continue" | "match" | "atomic"
+                ) {
+                    return false;
+                }
+                matches!(self.at(2).t, T::P(",") | T::P("}"))
+            }
+            T::Str(_) | T::Num(_) => matches!(self.at(2).t, T::P(":")),
+            _ => false,
+        }
+    }
+
     fn block_or_inline(&mut self) -> Vec<Stmt> {
         if self.inl == 0 && matches!(self.peek(), T::Nl) {
             self.block()
+        } else if self.inl > 0 && self.is_p("{") {
+            self.brace_block()
         } else {
             self.stmt().into_iter().collect()
         }
@@ -1757,8 +1832,8 @@ impl Parser {
                 self.err("H013", "expected `in`");
             }
             let it = self.expr();
-            let mut body = self.block();
-            let Some(index) = index else { return Some(Stmt::For(v, it, body)) };
+            let mut body = if self.inl > 0 && self.is_p("{") { self.brace_block() } else { self.block() };
+            let Some(index) = index else { return Some(Stmt::For(v, it, body, pos)) };
             // (A counter of no name beside the loop, and `let i` of it as each turn's first line: so
             // `continue` counts too, and `i` is each turn's own.)
             let counter = format!("{index}${}_{}", pos.0, pos.1);
@@ -1766,11 +1841,12 @@ impl Parser {
             body.insert(0, Stmt::Assign(at(), "+=", Expr::Num("1".into()), pos));
             body.insert(1, Stmt::Let(index, at(), pos));
             let start = Stmt::Let(counter.clone(), Expr::Unary("-", Box::new(Expr::Num("1".into()))), pos);
-            return Some(Stmt::If(Expr::Bool(true), vec![start, Stmt::For(v, it, body)], None));
+            return Some(Stmt::If(Expr::Bool(true), vec![start, Stmt::For(v, it, body, pos)], None));
         }
         if self.eat_kw("while") {
             let c = self.expr();
-            return Some(Stmt::While(c, self.block()));
+            let body = if self.inl > 0 && self.is_p("{") { self.brace_block() } else { self.block() };
+            return Some(Stmt::While(c, body));
         }
         // `detach f(x)`: the call goes on by itself; this fn does not wait for it.
         if self.is_kw("detach") && self.at(1).sp && matches!(self.at(1).t, T::Id(_)) {
@@ -1889,8 +1965,11 @@ impl Parser {
 
     fn lambda(&mut self) -> Option<Expr> {
         let mut ps = Vec::new();
+        let mut pts = Vec::new();
+        let mut ret = None;
         if let (T::Id(a), T::P("=>")) = (self.peek().clone(), &self.at(1).t) {
             ps.push(a);
+            pts.push(None);
             self.i += 2;
         } else if self.is_p("(") {
             let mut k = 1;
@@ -1904,16 +1983,46 @@ impl Parser {
                 }
                 k += 1;
             }
-            if !matches!(self.at(k).t, T::P("=>")) {
+            let has_ret = if matches!(self.at(k).t, T::P("=>")) {
+                false
+            } else if matches!(self.at(k).t, T::P(":")) {
+                // Scan past the return type annotation to confirm `=>` follows.
+                let mut j = k + 1;
+                let mut td = 0i32;
+                loop {
+                    match &self.at(j).t {
+                        T::P("(") | T::P("[") | T::P("{") => td += 1,
+                        T::P(")") | T::P("]") | T::P("}") if td > 0 => td -= 1,
+                        T::P("=>") if td == 0 => break true,
+                        T::Eof | T::Nl | T::P(";") | T::P(",") | T::P(")") | T::P("]") | T::P("}") | T::P("=")
+                            if td == 0 =>
+                        {
+                            break false;
+                        }
+                        T::Eof => break false,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            } else {
+                return None;
+            };
+            if !has_ret && !matches!(self.at(k).t, T::P("=>")) {
                 return None;
             }
-            ps = self.params();
-            self.bump();
+            let (p, t) = self.typed_params();
+            ps = p;
+            pts = t;
+            if has_ret && self.eat_p(":") {
+                ret = Some(self.ty());
+            }
+            self.expect_p("=>");
         } else {
             return None;
         }
-        let body = self.expr();
-        Some(Expr::Lambda(ps, Box::new(body)))
+        let body =
+            if self.is_p("{") && !self.is_object_brace() { Expr::Block(self.brace_block()) } else { self.expr() };
+        Some(Expr::Lambda(ps, pts, ret, Box::new(body)))
     }
 
     fn bin(&mut self, min: u8) -> Expr {

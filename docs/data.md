@@ -63,8 +63,8 @@ data in the back end's data folder.
 
 ## A file read as the program is built
 
-Data that ships with the program (a catalogue, a price list, the countries
-of the world) is a JSON file beside it, and one line:
+Data that ships with the program (a catalogue, a price list, an HTML template,
+or raw bytes) is a file beside it, and one line:
 
 ```text
 shape Style
@@ -74,24 +74,26 @@ shape Style
   sizes: string[]
 
 data styles: Style[] from "./styles.json"
+data template: text from "./report.template.html"
+data raw: bytes from "./fixture.bin"
 
 for s in styles key=s.id
   text `${s.name}: ${s.price}`
 ```
 
-- **Read once, when the program is built.** `styles` is what the file
-  holds, written out in the page: there is no request for it and nothing to
-  wait for or to fail. It is a `derive` of a value written out whole, so a
-  `server fn` may name it too ([back-end.md](back-end.md#server-fn)).
-- **With a type, it is checked against it**: a row with no `price`, or with
-  a text where a number is wanted, is a diagnostic at the `data` line.
-  Without one (`data prices from "./prices.json"`), its type is what the
-  file holds.
-- **It is in every page that names it**, whole. A megabyte of JSON is a
+- **JSON, text, or bytes.** Without `: text` or `: bytes`, the file is read as
+  JSON (and checked against any shape/type you give; without a type, its type
+  is what the file holds). `: text` (or `: string`) reads the file as UTF-8
+  text; `: bytes` embeds its raw bytes as a `bytes` value.
+- **Read once, when the program is built.** `styles`, `template`, and `raw` are
+  written out in the build: there is no request for them and nothing to wait
+  for or to fail. Each is a constant `derive`, so a `server fn` or headless
+  `mote run` / `--lib` module may read it too ([back-end.md](back-end.md#server-fn)).
+- **It is in every page that names it**, whole. A megabyte of data is a
   megabyte of page: for that, keep it on the back end (`fs.read` there, or a
   [model](models.md)) and send what a page asks for.
-- A file that is not there is `H333`; one that is not JSON, `H334`, at the
-  place in the file. The path is from the file that says it.
+- A file that is not there is `H333`; a JSON file that is not valid JSON, `H334`,
+  at the place in the file. The path is from the file that says it.
 
 ## persist and store
 

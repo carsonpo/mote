@@ -40,6 +40,8 @@ pub enum Type {
     None,
     /// A `Uint8Array`.
     Bytes,
+    /// A fixed-type numeric list (`f64[]`, `i32[]`, `f32[]`, `u32[]`).
+    TypedArray(TypedKind),
     Array(Box<Type>),
     Rec(Vec<(String, Type)>),
     /// A `shape` by name; its fields are looked up, so shapes may be recursive.
@@ -111,6 +113,8 @@ pub struct Checker {
     plain: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<Pos>>>,
     /// See `Door::outside`.
     outside: std::rc::Rc<std::cell::RefCell<HashMap<Pos, String>>>,
+    /// See `Door::index_fors`.
+    index_fors: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<Pos>>>,
     /// How many `component`s enclose what is being checked.
     depth: u32,
     /// The calls of a handle's method that wait (`repo.text(p)`, `run.line()`), by
@@ -166,6 +170,9 @@ pub struct Door {
     /// Each shape, and each model's row, the same way; and what each event a page hears carries.
     pub api_shapes: std::collections::BTreeMap<String, String>,
     pub api_events: std::collections::BTreeMap<String, String>,
+    /// `for x in xs` loops whose iterable is a known array, typed array, or bytes: emitted as
+    /// indexed `for` loops instead of `for..of`.
+    pub index_fors: std::collections::HashSet<Pos>,
 }
 
 /// A type as `api.json` writes it (docs/back-end.md, "Describing the back end"): "string",
@@ -178,6 +185,7 @@ pub fn api_type(t: &Type) -> String {
         Y::Bool => "\"bool\"".into(),
         Y::None => "\"none\"".into(),
         Y::Bytes => "\"bytes\"".into(),
+        Y::TypedArray(_) => "{\"list\":\"number\"}".into(),
         Y::Unknown | Y::Fn(..) => "\"json\"".into(),
         Y::Array(t) => format!("{{\"list\":{}}}", api_type(t)),
         Y::Opt(t) => format!("{{\"optional\":{}}}", api_type(t)),
@@ -262,6 +270,7 @@ pub fn check(
         ids: Default::default(),
         plain: Default::default(),
         outside: Default::default(),
+        index_fors: Default::default(),
         depth: 0,
         kit,
         errs: Vec::new(),
@@ -308,7 +317,7 @@ pub fn check(
     let waits = c.waits.borrow().clone();
     let mut door = Door::default();
     for it in &body.items {
-        if let Item::Func { name, thread: thread @ (3 | 4 | 10), types, pos, .. } = it {
+        if let Item::Func { name, thread: thread @ (3 | 4 | 10 | SERVER_OFF), types, pos, .. } = it {
             let t = c.rets.get(pos).cloned().unwrap_or(Y::Unknown);
             // (What another back end answers is not this one's to hide anything in.)
             if *thread != 10 {
@@ -352,6 +361,7 @@ pub fn check(
     door.ids = c.ids.borrow().clone();
     door.plain = c.plain.borrow().clone();
     door.outside = c.outside.borrow().clone();
+    door.index_fors = c.index_fors.borrow().clone();
     door.bytes |= schema.models.iter().any(|m| !m.local && m.fields.iter().any(|f| f.kind == 'y'));
     (c.errs, waits, door)
 }
@@ -1146,6 +1156,31 @@ const BYTES_METHODS: &[&str] = &[
     "read",
     "write",
 ];
+const TYPED_ARRAY_METHODS: &[&str] = &[
+    "set",
+    "fill",
+    "slice",
+    "subarray",
+    "copyWithin",
+    "sort",
+    "reverse",
+    "toSorted",
+    "toReversed",
+    "at",
+    "indexOf",
+    "lastIndexOf",
+    "includes",
+    "every",
+    "some",
+    "find",
+    "findIndex",
+    "forEach",
+    "map",
+    "filter",
+    "reduce",
+    "join",
+    "toArray",
+];
 /// The numbers `b.read(at, kind)` and `b.write(at, kind, v)` know: little-endian, or with `be` big-endian.
 pub const BYTES_KINDS: &[&str] =
     &["i8", "u16", "i16", "u32", "i32", "f32", "f64", "u16be", "i16be", "u32be", "i32be", "f32be", "f64be"];
@@ -1330,6 +1365,7 @@ impl Checker {
             Y::Bool => "bool".into(),
             Y::None => "none".into(),
             Y::Bytes => "bytes".into(),
+            Y::TypedArray(k) => format!("{}[]", k.name()),
             Y::Array(t) => format!("{}[]", self.show(t)),
             Y::Opt(t) => format!("{}?", self.show(t)),
             Y::Shape(n) => n.clone(),
@@ -1391,12 +1427,18 @@ impl Checker {
     fn resolve(&mut self, t: &Ty) -> Type {
         match t {
             Ty::Unknown => Y::Unknown,
-            Ty::Array(t) => Y::Array(Box::new(self.resolve(t))),
+            Ty::Array(inner) => match &**inner {
+                Ty::Name(n, _) => match TypedKind::from_name(n) {
+                    Some(k) => Y::TypedArray(k),
+                    None => Y::Array(Box::new(self.resolve(inner))),
+                },
+                _ => Y::Array(Box::new(self.resolve(inner))),
+            },
             Ty::Opt(t) => opt(self.resolve(t)),
             Ty::Record(fs) => Y::Rec(fs.iter().map(|(k, t)| (k.clone(), self.resolve(t))).collect()),
             Ty::Name(n, pos) => match n.as_str() {
                 "string" => Y::Str,
-                "number" | "int" => Y::Num,
+                "number" | "int" | "i32" | "u32" | "f64" | "f32" => Y::Num,
                 "bool" => Y::Bool,
                 "none" => Y::None,
                 "bytes" => Y::Bytes,
@@ -1596,6 +1638,9 @@ impl Checker {
             Y::Str => ("a string".into(), STR_METHODS.iter().map(|s| s.to_string()).collect()),
             Y::Array(_) => ("a list".into(), ARRAY_METHODS.iter().map(|s| s.to_string()).collect()),
             Y::Bytes => ("bytes".into(), BYTES_METHODS.iter().map(|s| s.to_string()).collect()),
+            Y::TypedArray(k) => {
+                (format!("{}[]", k.name()), TYPED_ARRAY_METHODS.iter().map(|s| s.to_string()).collect())
+            }
             Y::Rec(_) | Y::Shape(_) => {
                 (self.show(base), self.fields(base).unwrap_or_default().into_iter().map(|(k, _)| k).collect())
             }
@@ -1613,8 +1658,9 @@ impl Checker {
     fn member(&mut self, base: &Type, name: &str, p: Pos) -> Type {
         match base {
             Y::Unknown => Y::Unknown,
-            Y::Str | Y::Array(_) | Y::Bytes if name == "length" => Y::Num,
+            Y::Str | Y::Array(_) | Y::Bytes | Y::TypedArray(_) if name == "length" => Y::Num,
             Y::Bytes if BYTES_METHODS.contains(&name) => Y::Unknown,
+            Y::TypedArray(_) if TYPED_ARRAY_METHODS.contains(&name) => Y::Unknown,
             Y::Str if STR_METHODS.contains(&name) => Y::Unknown,
             Y::Array(_) if ARRAY_METHODS.contains(&name) => Y::Unknown,
             Y::Rec(_) | Y::Shape(_) => match self.fields(base).and_then(|fs| fs.into_iter().find(|(k, _)| k == name)) {
@@ -1866,24 +1912,48 @@ impl Checker {
                 match self.deopt(t, false, o, p) {
                     Y::Array(el) => *el,
                     Y::Str => Y::Str,
-                    Y::Bytes => Y::Num,
+                    Y::Bytes | Y::TypedArray(_) => Y::Num,
                     _ => Y::Unknown,
                 }
             }
             Expr::Call(c, args) => self.call(e, c, args),
-            Expr::Lambda(ps, body) => {
+            Expr::Lambda(ps, pts, ret, body) => {
                 let pt: Vec<Type> = match want.map(strip) {
                     Some(Y::Fn(pt, _)) => pt,
                     _ => Vec::new(),
                 };
+                let want_ret = ret.as_ref().map(|t| self.resolve(t));
                 self.push();
                 let mut types = Vec::new();
                 for (i, p) in ps.iter().enumerate() {
-                    let t = pt.get(i).cloned().unwrap_or(Y::Unknown);
+                    let t = match pts.get(i).and_then(|t| t.as_ref()) {
+                        Some(ty) => self.resolve(ty),
+                        None => pt.get(i).cloned().unwrap_or(Y::Unknown),
+                    };
                     self.bind(p, t.clone());
                     types.push(t);
                 }
-                let r = self.infer(body, None);
+                let r = match &**body {
+                    Expr::Block(ss) => {
+                        self.fns.push((want_ret.clone(), Vec::new(), false));
+                        self.block_of(ss, ps.clone());
+                        let (_, gave, fails) = self.fns.pop().unwrap();
+                        let inferred = gave
+                            .into_iter()
+                            .reduce(|a, b| self.join(a, b))
+                            .unwrap_or_else(|| want_ret.clone().unwrap_or(Y::None));
+                        let out = want_ret.unwrap_or(inferred);
+                        if fails {
+                            Y::Fail(Box::new(out))
+                        } else {
+                            out
+                        }
+                    }
+                    _ => match want_ret {
+                        Some(wr) => self.fit(body, &wr, "the value this function returns"),
+                        None => self.infer(body, None),
+                    },
+                };
                 self.pop();
                 Y::Fn(types, Box::new(r))
             }
@@ -1960,7 +2030,7 @@ impl Checker {
                     // `else err => …`: the handler gets the failure's message.
                     // (It reads as its words, a string; `err.kind`, `err.id`, `err.data`, `err.where`
                     // and `err.words` are the failure's own.)
-                    Expr::Lambda(ps, _) => {
+                    Expr::Lambda(ps, _, _, _) => {
                         let held = self.fail_vars.len();
                         self.fail_vars.extend(ps.first().cloned());
                         let t = self.infer(b, Some(&Y::Fn(vec![Y::Str], Box::new(Y::Unknown))));
@@ -1977,10 +2047,10 @@ impl Checker {
                 // (`else err => err?` too: the failure passed on as it came.)
                 let fails = |e: &Expr| {
                     matches!(e, Expr::Try(c) if matches!(&**c, Expr::Call(f, _) if matches!(&**f, Expr::Id(n, _) if n == "fail")))
-                        || matches!(e, Expr::Try(c) if matches!(&**c, Expr::Id(n, _) if matches!(&**b, Expr::Lambda(ps, _) if ps.first() == Some(n))))
+                        || matches!(e, Expr::Try(c) if matches!(&**c, Expr::Id(n, _) if matches!(&**b, Expr::Lambda(ps, _, _, _) if ps.first() == Some(n))))
                 };
                 let gives_nothing = match &**b {
-                    Expr::Lambda(_, body) => fails(body),
+                    Expr::Lambda(_, _, _, body) => fails(body),
                     b => fails(b),
                 };
                 if gives_nothing {
@@ -2036,7 +2106,7 @@ impl Checker {
             return;
         }
         let fix = match strip(t) {
-            Y::Array(_) => "use `for`, or `.join(\", \")`",
+            Y::Array(_) | Y::TypedArray(_) => "use `for`, or `.join(\", \")`",
             Y::Rec(_) | Y::Shape(_) => "show one of its fields",
             Y::Bytes => "show it as `.hex()`, `.base64()` or `.text()`",
             Y::Fn(..) => "call it",
@@ -2328,7 +2398,8 @@ impl Checker {
                         );
                         Y::Unknown
                     }
-                    "now" | "Number" | "parseInt" | "parseFloat" => Y::Num,
+                    "now" | "Number" | "parseInt" | "parseFloat" | "int" | "i32" | "u32" | "f64" | "f32" => Y::Num,
+                    "data$bytes" => Y::Bytes,
                     "Boolean" | "isNaN" => Y::Bool,
                     "log" | "back" | "forward" | "refresh" | "drawn" => Y::None,
                     // `wait(p)`: what a promise a `json` value holds comes to (json); a promise that is
@@ -2544,6 +2615,15 @@ impl Checker {
                     }
                     "pending" | "failed" => Y::Bool,
                     "failure" => opt(Y::Str),
+                    "progress" => {
+                        if self.server {
+                            Y::None
+                        } else {
+                            Y::Unknown
+                        }
+                    }
+                    "cancelled" => Y::Bool,
+                    "cancel" => Y::None,
                     "go" => {
                         if let Some(a) = args.first() {
                             self.fit(a, &Y::Str, "the address `go` takes");
@@ -3220,12 +3300,7 @@ impl Checker {
                         }
                         ("screen", "close") => {
                             if !args.is_empty() {
-                                self.err(
-                                    p,
-                                    "H064",
-                                    "`screen.close` takes no arguments",
-                                    Some("screen.close()"),
-                                );
+                                self.err(p, "H064", "`screen.close` takes no arguments", Some("screen.close()"));
                             }
                             Y::None
                         }
@@ -3442,6 +3517,57 @@ impl Checker {
                                 ),
                             }
                             Y::Bytes
+                        }
+                        // Typed numeric lists: `f64.new(n)`, `f64.of([...])`, `f64.shared(n)` (and i32, f32, u32).
+                        (ns @ ("f64" | "i32" | "f32" | "u32"), "new" | "shared") => {
+                            let kind = TypedKind::from_name(ns).unwrap();
+                            match args.first() {
+                                Some(a) => {
+                                    self.fit(a, &Y::Num, &format!("the length `{ns}.{m}` takes"));
+                                }
+                                None => self.err(
+                                    p,
+                                    "H064",
+                                    &format!("`{ns}.{m}` takes a length"),
+                                    Some(&format!("{ns}.{m}(1024): that many zeros")),
+                                ),
+                            }
+                            Y::TypedArray(kind)
+                        }
+                        (ns @ ("f64" | "i32" | "f32" | "u32"), "of") => {
+                            let kind = TypedKind::from_name(ns).unwrap();
+                            match args.first() {
+                                Some(a) => {
+                                    let fix = format!("{ns}.of([1, 2, 3]); so many zeros is `{ns}.new(n)`");
+                                    match self.infer(a, None) {
+                                        Y::Array(el) if matches!(*el, Y::Num | Y::Unknown) => {}
+                                        Y::TypedArray(_) | Y::Bytes | Y::Unknown => {}
+                                        t => {
+                                            let msg = format!(
+                                                "`{ns}.of` takes a list of numbers, and this is {}",
+                                                self.show(&t)
+                                            );
+                                            self.err(self.at(a), "H064", &msg, Some(&fix));
+                                        }
+                                    }
+                                }
+                                None => self.err(
+                                    p,
+                                    "H064",
+                                    &format!("`{ns}.of` takes a list of numbers"),
+                                    Some(&format!("{ns}.of([1, 2, 3])")),
+                                ),
+                            }
+                            Y::TypedArray(kind)
+                        }
+                        (ns @ ("f64" | "i32" | "f32" | "u32"), _) => {
+                            self.err(
+                                p,
+                                "H063",
+                                &format!("`{ns}` has no `{m}`"),
+                                Some(&format!("{ns} has `new(n)`, `of(list)`, `shared(n)`")),
+                            );
+                            Y::Unknown
                         }
                         // CBOR (RFC 8949), both ways: a value is `json`; `read` says how many bytes it took.
                         ("cbor", "decode" | "read" | "encode") => {
@@ -7060,6 +7186,104 @@ impl Checker {
                     _ => self.no_member(base, m, p, true),
                 }
             }
+            Y::TypedArray(kind) => {
+                let k = *kind;
+                match m {
+                    "set" => {
+                        match args.first().map(|a| (self.at(a), self.infer(a, None))) {
+                            Some((_, Y::TypedArray(_) | Y::Bytes | Y::Unknown)) => {}
+                            Some((_, Y::Array(el))) if matches!(*el, Y::Num | Y::Unknown) => {}
+                            Some((at, t)) => {
+                                let msg = format!(
+                                    "`set` writes numbers from a list or typed array, and this is {}",
+                                    self.show(&t)
+                                );
+                                self.err(at, "H064", &msg, Some("xs.set(other, at); one element is `xs[i] = v`"));
+                            }
+                            None => self.err(
+                                p,
+                                "H064",
+                                "`set` takes a list of numbers to copy in",
+                                Some("xs.set(other, at)"),
+                            ),
+                        }
+                        if let Some(a) = args.get(1) {
+                            self.fit(a, &Y::Num, "where `set` writes");
+                        }
+                        Y::None
+                    }
+                    "fill" | "copyWithin" => {
+                        for a in args.iter().take(3) {
+                            self.fit(a, &Y::Num, &format!("what `{m}` takes"));
+                        }
+                        Y::TypedArray(k)
+                    }
+                    "slice" | "subarray" | "reverse" | "toReversed" => {
+                        self.each(args);
+                        Y::TypedArray(k)
+                    }
+                    "sort" | "toSorted" => {
+                        if !args.is_empty() {
+                            self.callback(args, 0, vec![Y::Num, Y::Num]);
+                        }
+                        Y::TypedArray(k)
+                    }
+                    "at" => {
+                        self.each(args);
+                        opt(Y::Num)
+                    }
+                    "indexOf" | "lastIndexOf" => {
+                        self.each(args);
+                        Y::Num
+                    }
+                    "includes" => {
+                        self.each(args);
+                        Y::Bool
+                    }
+                    "every" | "some" => {
+                        self.callback(args, 0, vec![Y::Num, Y::Num]);
+                        Y::Bool
+                    }
+                    "find" => {
+                        self.callback(args, 0, vec![Y::Num, Y::Num]);
+                        opt(Y::Num)
+                    }
+                    "findIndex" => {
+                        self.callback(args, 0, vec![Y::Num, Y::Num]);
+                        Y::Num
+                    }
+                    "forEach" => {
+                        self.callback(args, 0, vec![Y::Num, Y::Num]);
+                        Y::None
+                    }
+                    "map" | "filter" => {
+                        self.callback(args, 0, vec![Y::Num, Y::Num]);
+                        Y::TypedArray(k)
+                    }
+                    "reduce" => {
+                        let acc = args.get(1).map(|a| self.infer(a, None)).unwrap_or(Y::Num);
+                        let r = self.callback(args, 0, vec![acc.clone(), Y::Num, Y::Num]);
+                        if matches!(r, Y::Unknown) {
+                            acc
+                        } else {
+                            r
+                        }
+                    }
+                    "join" => {
+                        self.each(args);
+                        Y::Str
+                    }
+                    "toArray" => {
+                        self.each(args);
+                        Y::Array(Box::new(Y::Num))
+                    }
+                    "length" => self.length_called(p),
+                    _ => {
+                        self.each(args);
+                        self.no_member(base, m, p, true)
+                    }
+                }
+            }
             Y::Bytes => {
                 self.each(args);
                 match m {
@@ -7325,7 +7549,7 @@ impl Checker {
         match self.deopt(t, false, e, p) {
             Y::Array(el) => *el,
             Y::Str => Y::Str,
-            Y::Bytes => Y::Num,
+            Y::Bytes | Y::TypedArray(_) => Y::Num,
             Y::Unknown => Y::Unknown,
             t => {
                 let msg = format!("can't loop over {}", self.show(&t));
@@ -7403,8 +7627,11 @@ impl Checker {
                     self.narrow_here(&th);
                 }
             }
-            Stmt::For(v, it, body) => {
+            Stmt::For(v, it, body, pos) => {
                 let t = self.infer(it, None);
+                if matches!(strip(&t), Y::Array(_) | Y::TypedArray(_) | Y::Bytes) {
+                    self.index_fors.borrow_mut().insert(*pos);
+                }
                 let et = self.elem(t, it);
                 self.push();
                 self.bind(v, et);
@@ -7628,8 +7855,30 @@ impl Checker {
         let mut listen_ports = Vec::new();
         for it in &b.items {
             match it {
-                Item::Func { name, params, types, ret, body, pos, pure, thread, requires, every, guard, newest: _ } => {
+                Item::Func {
+                    name,
+                    params,
+                    types,
+                    muts,
+                    ret,
+                    body,
+                    pos,
+                    pure,
+                    thread,
+                    requires,
+                    every,
+                    guard,
+                    newest: _,
+                } => {
                     self.pos = *pos;
+                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF) && muts.iter().any(|&m| m) {
+                        self.err(
+                            *pos,
+                            "H030",
+                            &format!("`{name}` runs on the back end, so its parameters cannot be `mut`"),
+                            Some("remove `mut` and return the changed value instead"),
+                        );
+                    }
                     // A fn of an `extern js` file: its types are what is checked (js.rs).
                     if crate::js::of(body).is_some() {
                         self.errs.extend(crate::js::declared(name, params, types, ret.as_ref(), *pos));
@@ -7723,7 +7972,7 @@ impl Checker {
                         self.err(*pos, "H116", msg, Some(fix));
                     }
                     if let Some(r) = requires.as_ref().filter(|_| *thread != 10) {
-                        if *thread < 3 || *thread > 4 && *thread != 8 {
+                        if !matches!(*thread, 3 | 4 | 8 | SERVER_OFF) {
                             self.err(*pos, "H094", "`requires` is for a `server fn`: it says who may call it", None);
                         } else if r == "peer" && *thread != 3 {
                             // (A page keeps a `live` value, and a route is an address of its own: neither is a call between back ends.)
@@ -7751,7 +8000,7 @@ impl Checker {
                         }
                     }
                     // What crosses to the back end is checked there against its type, so each needs one.
-                    if matches!(*thread, 3 | 4 | 10) {
+                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF) {
                         // (A handle is the back end's own: a folder, a started program, an answer still arriving.)
                         let handle = |t: Option<&Ty>| match t {
                             Some(Ty::Name(n, _)) if !self.shapes.contains_key(n) => {
@@ -7780,7 +8029,7 @@ impl Checker {
                     let mut quiet = Checker { errs: Vec::new(), ..self.shallow() };
                     let mut pt = quiet.params(params, types, *pos);
                     let mut declared = ret.as_ref().map(|t| self.resolve(t));
-                    if matches!(*thread, 3 | 4 | 10 | crate::c3::JOB) {
+                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF | crate::c3::JOB) {
                         for t in pt.iter().chain(&declared) {
                             let why = format!(
                                 "`{name}` runs on the back end, and a picked file is a hold on a file of the person's own machine"
@@ -8034,6 +8283,7 @@ impl Checker {
             ids: self.ids.clone(),
             plain: self.plain.clone(),
             outside: self.outside.clone(),
+            index_fors: self.index_fors.clone(),
             depth: self.depth,
             kit: self.kit,
             errs: Vec::new(),

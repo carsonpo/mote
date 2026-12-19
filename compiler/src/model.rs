@@ -227,7 +227,7 @@ pub fn show(e: &Expr) -> String {
         Expr::Object(fs) => {
             format!("{{{}}}", fs.iter().map(|(k, v)| format!("{k}: {}", show(v))).collect::<Vec<_>>().join(", "))
         }
-        Expr::Lambda(ps, b) => format!("{} => {}", ps.join(", "), show(b)),
+        Expr::Lambda(ps, _, _, b) => format!("{} => {}", ps.join(", "), show(b)),
         Expr::Tpl(_) => "`…`".into(),
         _ => "…".into(),
     }
@@ -272,9 +272,9 @@ pub fn rename(e: &Expr, f: &dyn Fn(&str) -> Option<Expr>) -> Expr {
         Expr::Member(o, n, opt) => Expr::Member(r(o), n.clone(), *opt),
         Expr::Index(a, b) => Expr::Index(r(a), r(b)),
         Expr::Call(c, args) => Expr::Call(r(c), args.iter().map(|a| rename(a, f)).collect()),
-        Expr::Lambda(ps, b) => {
+        Expr::Lambda(ps, pts, ret, b) => {
             let inner = |n: &str| if ps.iter().any(|p| p == n) { None } else { f(n) };
-            Expr::Lambda(ps.clone(), Box::new(rename(b, &inner)))
+            Expr::Lambda(ps.clone(), pts.clone(), ret.clone(), Box::new(rename(b, &inner)))
         }
         Expr::Unary(op, a) => Expr::Unary(op, r(a)),
         Expr::Bin(op, a, b) => Expr::Bin(op, r(a), r(b)),

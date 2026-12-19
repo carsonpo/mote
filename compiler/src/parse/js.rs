@@ -113,6 +113,7 @@ impl Parser {
                 name,
                 params,
                 types,
+                muts: Vec::new(),
                 ret,
                 body: crate::js::marks(&file, off, at),
                 pure: true,

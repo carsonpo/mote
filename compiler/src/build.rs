@@ -412,6 +412,23 @@ fn runtime_for(used: &BTreeSet<&'static str>, server: bool) -> (String, Vec<Stri
     (js, missing)
 }
 
+/// The exact page runtime parts in `parts` (without expanding `needs`), picked with the
+/// conditional flags implied by `all`. Used for split route chunks carrying only exclusive parts.
+fn runtime_exact(parts: &BTreeSet<&'static str>, all: &BTreeSet<&'static str>) -> String {
+    let secs = sections(false);
+    let mut on = if all.contains("TXB") { format!("{}C", asked()) } else { asked() };
+    if all.contains("PKW") {
+        on.push('P');
+    }
+    if all.contains("FKL") {
+        on.push('L');
+    }
+    secs.iter()
+        .filter(|s| parts.contains(s.name.as_str()))
+        .map(|s| format!("{}\n", crate::sys::pick(&s.js, &on)))
+        .collect()
+}
+
 /// The parts `used` names, and all they need.
 fn parts_with_needs(used: &BTreeSet<&'static str>, server: bool) -> BTreeSet<&'static str> {
     let secs = sections(server);
@@ -765,26 +782,55 @@ fn load(path: &Path, seen: &mut Vec<PathBuf>, errs: &mut Vec<Diag>, top: bool, p
                 if let (Expr::Id(n, _), [Expr::Str(rel)]) = (&**f, args.as_slice()) {
                     if n == "data$from" {
                         let file = path.parent().unwrap_or(Path::new(".")).join(rel);
+                        let is_text = matches!(&ty, Some(Ty::Name(t, _)) if t == "text" || t == "string");
+                        let is_bytes = matches!(&ty, Some(Ty::Name(t, _)) if t == "bytes");
                         let mut made = Expr::None;
                         if !rel.is_empty() {
-                            match read_source(&file) {
-                                Err(e) => errs.push(
-                                    Diag::new(*pos, "H333", &format!("can't read the data file `{rel}`: {e}")).fix(
-                                        "a data file is JSON beside this one: `data prices from \"./prices.json\"`",
+                            if is_bytes {
+                                match std::fs::read(&file) {
+                                    Err(e) => errs.push(
+                                        Diag::new(*pos, "H333", &format!("can't read the data file `{rel}`: {e}")).fix(
+                                            "a data file is beside this one: `data raw: bytes from \"./file.bin\"`",
+                                        ),
                                     ),
-                                ),
-                                Ok(read) => match crate::api::parse(&read) {
-                                    Ok(json) => made = data_expr(&json),
-                                    Err(why) => {
-                                        let mut d = Diag::new((1, 1), "H334", &format!("this is not JSON: {why}"));
-                                        d.file = file.display().to_string();
-                                        errs.push(d);
+                                    Ok(raw) => {
+                                        let b64 = crate::pwa::base64(&raw);
+                                        made = Expr::Call(
+                                            Box::new(Expr::Id("data$bytes".into(), *pos)),
+                                            vec![Expr::Str(b64)],
+                                        );
                                     }
-                                },
+                                }
+                            } else if is_text {
+                                match read_source(&file) {
+                                    Err(e) => errs.push(
+                                        Diag::new(*pos, "H333", &format!("can't read the data file `{rel}`: {e}")).fix(
+                                            "a data file is beside this one: `data page: text from \"./template.html\"`",
+                                        ),
+                                    ),
+                                    Ok(read) => made = Expr::Str(read),
+                                }
+                            } else {
+                                match read_source(&file) {
+                                    Err(e) => errs.push(
+                                        Diag::new(*pos, "H333", &format!("can't read the data file `{rel}`: {e}")).fix(
+                                            "a data file is JSON, text or bytes beside this one: `data prices from \"./prices.json\"`",
+                                        ),
+                                    ),
+                                    Ok(read) => match crate::api::parse(&read) {
+                                        Ok(json) => made = data_expr(&json),
+                                        Err(why) => {
+                                            let mut d = Diag::new((1, 1), "H334", &format!("this is not JSON: {why}"));
+                                            d.file = file.display().to_string();
+                                            errs.push(d);
+                                        }
+                                    },
+                                }
                             }
                         }
                         // (A file that could not be read has been said: nothing more is said of its type.)
                         let read = !matches!(made, Expr::None);
+                        let ty = if is_text { Some(Ty::Name("string".into(), *pos)) } else { ty };
                         let expr = match ty {
                             Some(t) if read => Expr::Typed(Box::new(made), t),
                             _ if read => made,
@@ -1084,7 +1130,7 @@ fn wanted(body: &mut Body, sources: &[PathBuf], errs: &mut Vec<Diag>) {
                 }
             }
             _ if *thread == WANTS_SAID => {
-                let Item::Func { name, params, types, ret, body: b, guard, every, pos, .. } = it.clone() else {
+                let Item::Func { name, params, types, muts, ret, body: b, guard, every, pos, .. } = it.clone() else {
                     continue;
                 };
                 made.push((
@@ -1093,6 +1139,7 @@ fn wanted(body: &mut Body, sources: &[PathBuf], errs: &mut Vec<Diag>) {
                         name,
                         params,
                         types,
+                        muts,
                         ret,
                         body: b,
                         pure: true,
@@ -1111,7 +1158,7 @@ fn wanted(body: &mut Body, sources: &[PathBuf], errs: &mut Vec<Diag>) {
                 let fix = format!("write it in the program (its entry, or any file it uses): `{want}` and its body; {from} calls it (`wants fn {name}` at {})", crate::ops::place(sources, *pos));
                 errs.push(Diag::new((1, 1), "H166", &msg).fix(&fix));
                 // (So that each call of it in the package is not said again as a name nobody declared.)
-                let Item::Func { name, params, types, ret, pos, .. } = it.clone() else { continue };
+                let Item::Func { name, params, types, muts, ret, pos, .. } = it.clone() else { continue };
                 let stub = vec![Stmt::Return(Some(Expr::Try(Box::new(Expr::Raw("undefined".into())))))];
                 made.push((
                     i,
@@ -1119,6 +1166,7 @@ fn wanted(body: &mut Body, sources: &[PathBuf], errs: &mut Vec<Diag>) {
                         name,
                         params,
                         types,
+                        muts,
                         ret,
                         body: stub,
                         pure: true,
@@ -1236,6 +1284,124 @@ pub fn compile_with(entry: &Path, mode: Mode, drops: &[String]) -> Result<Output
     body.package_names = (1..=placing.packages.len() as u32).map(|n| placing.name_of(n)).collect();
     let dir = entry.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     finish(body, &entry.display().to_string(), title_from(entry), errs, sources, mode, Some(&dir), drops)
+}
+
+/// Output of `mote build --lib` / `mote run`: a standalone ES module exporting the file's fns
+/// for Bun (no browser, no HTTP listener).
+pub struct LibOutput {
+    pub js: String,
+    /// Exported `(name, param_names)` in declaration order.
+    pub exports: Vec<(String, Vec<String>)>,
+}
+
+/// Compiles `entry` (and everything it `use`s) into a headless ES module for Bun.
+pub fn compile_lib(entry: &Path) -> Result<LibOutput, Vec<Diag>> {
+    GRAMMARS.set(false);
+    let mut errs = Vec::new();
+    let mut sources = Vec::new();
+    let placing = Placing::read(entry, &mut errs);
+    let mut body = load(entry, &mut sources, &mut errs, true, &placing);
+    READ.with(|r| *r.borrow_mut() = sources.clone());
+    body.packages = sources.iter().map(|file| placing.package_of(file)).collect();
+    body.package_names = (1..=placing.packages.len() as u32).map(|n| placing.name_of(n)).collect();
+    wanted(&mut body, &sources, &mut errs);
+    crate::c3::without_tests(&mut body);
+    let schema = crate::model::read(&body, &mut errs);
+    // All top-level callable fns run in Bun on the server runtime.
+    let mut all_fns: HashSet<String> = HashSet::new();
+    let mut exports: Vec<(String, Vec<String>)> = Vec::new();
+    for it in &body.items {
+        if let Item::Func { name, params, pure, thread, .. } = it {
+            if *pure
+                && matches!(*thread, 0..=4 | 11 | 12 | SERVER_OFF)
+                && !name.starts_with("on$")
+                && !name.contains('$')
+            {
+                all_fns.insert(name.clone());
+                exports.push((name.clone(), params.clone()));
+            }
+        }
+    }
+    let docs = schema_docs(&body, &sources);
+    let (terrs, method_waits, door) = crate::types::check(&body, 0, &schema, &all_fns, &HashSet::new(), &docs);
+    errs.extend(terrs);
+    let wasm_mod = crate::wasm::compile(&body, &mut errs);
+    let method_waits = std::rc::Rc::new(method_waits);
+    let async_fns = crate::emit::find_async(&body, &HashSet::new(), &method_waits, 0, false);
+    let mut s = Gen::new();
+    s.shape_tys = shape_tys(&body);
+    s.outside = std::rc::Rc::new(door.outside.clone());
+    s.schema = std::rc::Rc::new(schema);
+    s.server_mode = true;
+    s.js = crate::js::server_loads(&body, true);
+    s.server_needs = all_fns.clone();
+    s.async_fns = async_fns;
+    s.waits = method_waits;
+    s.index_fors = std::rc::Rc::new(door.index_fors.clone());
+    crate::wasm::set_roots(wasm_mod.as_ref());
+    let mut code = String::new();
+    if let Some(m) = &wasm_mod {
+        code.push_str(&m.loader());
+        code.push_str("WSL();\n");
+    }
+    // Emit constant `data` and literal `derive`s first so fns can read them.
+    for it in &body.items {
+        if let Item::Derive { name, expr, .. } = it {
+            if crate::ast::constant(expr) {
+                s.constant(name, expr, &mut code);
+            }
+        }
+    }
+    let fns: Vec<Item> = body
+        .items
+        .iter()
+        .filter(|it| matches!(it, Item::Func { name, .. } if all_fns.contains(name)))
+        .cloned()
+        .collect();
+    s.items(&fns, &mut code);
+    crate::wasm::set_roots(None);
+    if s.used.contains("RE") {
+        s.u("REI");
+    }
+    let (rt, missing) = server_runtime(&s.used);
+    if !missing.is_empty() {
+        let msg = format!("a headless fn uses something only a page has (runtime `{}`)", missing.join("`, `"));
+        s.errs.push(
+            Diag::new((1, 1), "H091", &msg)
+                .fix("headless / `--lib` runs on Bun (sql, fs, net, proc, env, crypto, xlsx, pdf, wasm)"),
+        );
+    }
+    errs.append(&mut s.errs);
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    for (name, f, wasm) in [
+        ("search", "SE", SEARCH),
+        ("syntax", "SY", SYNTAX),
+        ("font", "FT", FONT),
+        ("zip", "ZP", ZIP),
+        ("img", "IM", IMG),
+        ("xlsx", "XL", XLSX),
+        ("pdf", "PB", PDF),
+        ("argon2", "A2", ARGON2),
+        ("mlkem", "KEM", MLKEM),
+        ("pow", "POW", POW),
+        ("html", "HT", HTMLB),
+    ] {
+        if s.batteries.contains(name) {
+            code = format!("const {f}W=\"{}\";\n{code}", pwa::base64(&crate::flate::deflate(wasm, 9)));
+        }
+    }
+    if s.batteries.contains("grammar") || (s.batteries.contains("syntax") && GRAMMARS.get()) {
+        code = format!("const GRW=\"{}\";\n{code}", pwa::base64(&crate::flate::deflate(GRAMMAR, 9)));
+    }
+    let raw = format!("{rt}{code}");
+    let (mut js, _) = crate::srcmap::strip(&raw);
+    let exp_list: Vec<String> = exports.iter().map(|(n, _)| format!("${n} as {n}")).collect();
+    if !exp_list.is_empty() {
+        js.push_str(&format!("\nexport {{{}}};\n", exp_list.join(",")));
+    }
+    Ok(LibOutput { js, exports })
 }
 
 /// Compiles source text with no file behind it (tests).
@@ -1808,6 +1974,7 @@ fn finish(
     g.waits = method_waits.clone();
     g.el_ids = std::rc::Rc::new(door.ids.clone());
     g.plain = std::rc::Rc::new(door.plain.clone());
+    g.index_fors = std::rc::Rc::new(door.index_fors.clone());
     g.kit = kit;
     g.ask_said = said.ask_said;
     g.schema = std::rc::Rc::new(schema.clone());
@@ -2293,6 +2460,14 @@ fn finish(
         .collect();
     // (Nor is a `job fn`: the checker has refused a page's call of one.)
     g.server_fns = servers.difference(&peers).filter(|n| !job_fns.contains(*n)).cloned().collect();
+    g.server_off_fns = body
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Func { name, thread: SERVER_OFF, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
     // (Where the back end may act as someone, every page says so while it does: a banner of the runtime's own.)
     if crate::guard::acts(&body) {
         g.u("ACT");
@@ -2324,9 +2499,7 @@ fn finish(
     // The fns that say `wasm`, and what they reach, as one module (`wasm.rs`): its loader is
     // declared with the program, and each such fn begins by going in.
     let wasm = if errs.is_empty() { crate::wasm::compile(&body, &mut errs) } else { None };
-    crate::wasm::ROOTS.with(|r| {
-        *r.borrow_mut() = wasm.iter().flat_map(|m| m.roots.iter().cloned().enumerate().map(|(i, n)| (n, i))).collect()
-    });
+    crate::wasm::set_roots(wasm.as_ref());
     if let Some(m) = &wasm {
         decls.push_str(&m.loader());
         decls.push_str("WSL();");
@@ -2343,6 +2516,22 @@ fn finish(
     g.cs_gate = std::rc::Rc::new(cs_lazy.gate.clone());
     g.cs_warm = std::rc::Rc::new(cs_lazy.warm.clone());
     g.cs_fns = std::rc::Rc::new(crate::lazy::charsets_fns(&body));
+    g.compute_param_taint(&body.items, &body.view);
+    if matches!(mode, Mode::Pwa | Mode::Dev) {
+        let wasm_roots: HashSet<String> = wasm.iter().flat_map(|m| m.roots.iter().cloned()).collect();
+        g.split_plan = crate::split::plan(&body, &server_only, &g.worker_fns, &wasm_roots);
+        if !g.split_plan.is_empty() {
+            g.split_items = body
+                .items
+                .iter()
+                .filter(|it| match it {
+                    Item::Func { name, .. } | Item::Component { name, .. } => g.split_plan.owned_by.contains_key(name),
+                    _ => false,
+                })
+                .cloned()
+                .collect();
+        }
+    }
     g.items(&body.items, &mut decls);
     // The program's own push handler, for the service worker's `push.js` (sw.rs): written apart,
     // with what it uses counted apart, so the page carries none of it.
@@ -2622,6 +2811,8 @@ fn finish(
     let mut cs_waits = false;
     // (The compiler's own writing in the page's script, the runtime's left out: `written_wrong`.)
     let mut mine = String::new();
+    // Split route chunks finalized below: (filename, js_source, is_home).
+    let mut route_chunks: Vec<(String, String, bool)> = Vec::new();
     let (html, js) = match g.html_nodes(&body.view) {
         // Nothing on the page can change, so no JavaScript ships.
         Some(h) => (h, String::new()),
@@ -2631,6 +2822,36 @@ fn finish(
             let mut view = String::new();
             g.nodes(&body.view, "f", &mut view);
             g.settle();
+            // Parts that require shell-level setup or write to `core`'s live mutable bindings
+            // stay in the shell even if first referenced inside a split route chunk.
+            const SHELL_PINNED: &[&str] = &[
+                "SQ", "RE", "TXB", "RPC", "LV", "WK", "WX", "SY", "HT", "SE", "FT", "ZP", "IM", "PB", "SH", "SN", "MP",
+                "AU", "A2", "KEM", "POW", "PKY", "TRY", "NT", "NTK", "NTO", "NTE", "NTSO", "RTC", "RTCA", "RTA", "RTF",
+                "RTT", "RTH", "RTP", "RTPL", "RTQ", "GO", "UNS", "SC", "SCK", "SCI", "SCP", "SCF", "SCW", "SCO", "SCC",
+                "AG", "AHP", "APU", "APB", "APH", "CSP", "FH", "FR", "UG", "WD", "MD", "MWS", "MDKS", "MDS", "LVR",
+                "FUP", "NW", "NWS", "AC", "PD", "RC",
+            ];
+            let mut chunk_has_ch = false;
+            for draft in &mut g.split_chunks {
+                if g.dress_said && draft.used.contains("BX") {
+                    draft.used.insert("BXP");
+                    if draft.used.contains("BT") {
+                        draft.used.insert("BTP");
+                    }
+                }
+                let needed = parts_with_needs(&draft.used, false);
+                if needed.contains("CH") {
+                    chunk_has_ch = true;
+                }
+                for p in needed {
+                    if SHELL_PINNED.contains(&p) {
+                        g.used.insert(p);
+                    }
+                }
+            }
+            if carry.files && chunk_has_ch {
+                g.u("BL");
+            }
             // (What a run of a `newest` action waits for may be in a worker: it is stopped there.)
             if g.off_used && g.used.contains("NW") {
                 g.u("NWS");
@@ -2805,8 +3026,79 @@ fn finish(
                     g.u("BTP");
                 }
             }
-            mine = format!("{start}{decls}const f=F();{view}{put}{drawn}");
-            (String::new(), format!("{rew}{}{mine}", runtime(&g.used)))
+            let shell_rt = runtime(&g.used);
+            let mut bridge_js = String::new();
+            if !g.split_chunks.is_empty() {
+                let shell_closure = parts_with_needs(&g.used, false);
+                let mut all_used = g.used.clone();
+                for draft in &g.split_chunks {
+                    all_used.extend(draft.used.iter().copied());
+                }
+                let all_closure = parts_with_needs(&all_used, false);
+                let (shell_rt_clean, _) = crate::srcmap::strip(&shell_rt);
+                let (decls_clean, _) = crate::srcmap::strip(&decls);
+                let (start_clean, _) = crate::srcmap::strip(&start);
+                let shell_decls =
+                    crate::split::top_level_decls(&format!("{rew}{shell_rt_clean}{start_clean}{decls_clean}"));
+                let mut bridge_exports: BTreeSet<String> = BTreeSet::new();
+                let mut needs_live_core = false;
+                let drafts = std::mem::take(&mut g.split_chunks);
+                for (chunk_id, draft) in drafts.into_iter().enumerate() {
+                    let chunk_closure = parts_with_needs(&draft.used, false);
+                    let exclusive: BTreeSet<&'static str> = chunk_closure.difference(&shell_closure).copied().collect();
+                    let mut ex_rt = if exclusive.is_empty() {
+                        String::new()
+                    } else {
+                        crate::split::rewrite_core_live(&runtime_exact(&exclusive, &all_closure))
+                    };
+                    if exclusive.contains("CH") {
+                        let layouts = if g.chart_layouts { carry.of("layouts") } else { String::new() };
+                        ex_rt.push_str(&format!("CHI(\"{}\",\"{layouts}\");", carry.of("plot")));
+                    }
+                    let (owned_clean, _) = crate::srcmap::strip(&draft.owned_code);
+                    let (body_clean, _) = crate::srcmap::strip(&draft.body_js);
+                    let inner = format!(
+                        "{ex_rt}{owned_clean}return ({})=>{{{}const f=F();{}return f}};",
+                        draft.params_js, draft.shown_js, body_clean
+                    );
+                    let refs = crate::split::referenced_idents(&inner);
+                    let imports: Vec<String> = refs
+                        .intersection(&shell_decls)
+                        .filter(|id| !matches!(id.as_str(), "own" | "cur" | "__M"))
+                        .cloned()
+                        .collect();
+                    bridge_exports.extend(imports.iter().cloned());
+                    needs_live_core |= inner.contains("__M.own") || inner.contains("__M.cur");
+                    let chunk_js = if imports.is_empty() {
+                        format!("export default function(__M){{{inner}}}")
+                    } else {
+                        format!("export default function(__M){{const {{{}}}=__M;{inner}}}", imports.join(","))
+                    };
+                    if g.errs.is_empty() && errs.is_empty() {
+                        if let Err((at, why)) = crate::jscheck::check(&chunk_js) {
+                            let (line, col, near) = crate::jscheck::place(&chunk_js, at);
+                            let msg = format!(
+                                "internal: route chunk `{}` as written would not load: {why}, at its line {line}, column {col}: `{near}`",
+                                draft.slug
+                            );
+                            errs.push(Diag::new((1, 1), "H536", &msg).fix(INTERNAL_FIX));
+                        }
+                    }
+                    let hash = pwa::hash(&[chunk_js.as_bytes()]);
+                    let filename = format!("assets/r.{}.{hash}.js", draft.slug);
+                    let marker = format!("\"__MOTE_CHUNK_{chunk_id}__\"");
+                    view = view.replace(&marker, &crate::diag::json_str(&filename));
+                    route_chunks.push((filename, chunk_js, draft.is_home));
+                }
+                let mut entries: Vec<String> = bridge_exports.into_iter().collect();
+                if needs_live_core {
+                    entries.push("get own(){return own}".into());
+                    entries.push("get cur(){return cur}".into());
+                }
+                bridge_js = format!("const __M={{{}}};", entries.join(","));
+            }
+            mine = format!("{start}{decls}{bridge_js}const f=F();{view}{put}{drawn}");
+            (String::new(), format!("{rew}{shell_rt}{mine}"))
         }
     };
 
@@ -2868,13 +3160,16 @@ fn finish(
         s.async_fns = g.async_fns.clone();
         s.kit_async = g.kit_async.clone();
         s.waits = method_waits.clone();
+        s.index_fors = g.index_fors.clone();
         s.c3.jobs = job_fns.clone();
         s.c3.test = testing;
         s.c3.callable = body
             .items
             .iter()
             .filter_map(|it| match it {
-                Item::Func { name, thread: 3 | 4, requires, .. } if requires.as_deref() != Some("peer") => {
+                Item::Func { name, thread: 3 | 4 | SERVER_OFF, requires, .. }
+                    if requires.as_deref() != Some("peer") =>
+                {
                     Some(name.clone())
                 }
                 _ => None,
@@ -2942,7 +3237,7 @@ fn finish(
         let mut names = Vec::new();
         let mut first = (1, 1);
         for it in &body.items {
-            if let Item::Func { name, params, types, thread: 3 | 4, requires, pos, .. } = it {
+            if let Item::Func { name, params, types, thread: t @ (3 | 4 | SERVER_OFF), requires, pos, .. } = it {
                 first = *pos;
                 let ts: Vec<String> =
                     types.iter().map(|t| t.as_ref().map(|t| wire(t, &shapes)).unwrap_or("\"j\"".into())).collect();
@@ -2958,15 +3253,20 @@ fn finish(
                 // (Where a model's hidden fields stand in what it returns: the door leaves them out.)
                 let hidden = door.hides.get(name);
                 let guard = guards.guards.get(name);
-                if hidden.is_some() || guard.is_some() {
+                let is_off = *t == SERVER_OFF;
+                if hidden.is_some() || guard.is_some() || is_off {
                     rule = format!(
                         "{},{}",
                         if rule.is_empty() { ",null" } else { &rule },
                         hidden.map(|p| p.as_str()).unwrap_or("null")
                     );
                 }
-                if let Some(g) = guard {
-                    rule = format!("{rule},{g}");
+                if guard.is_some() || is_off {
+                    rule = format!("{rule},{}", guard.map(|g| g.as_str()).unwrap_or("null"));
+                }
+                if is_off {
+                    s.u("SOFF");
+                    rule.push_str(",4");
                 }
                 table.push(format!(
                     "{}:[${name},[{}],[{}]{rule}]",
@@ -3513,6 +3813,94 @@ fn finish(
             let (thread, _) = crate::srcmap::strip(&server_runtime(&BTreeSet::from(["AHW"])).0);
             code = format!("const AHWS={};\n{code}", crate::diag::json_str(&format!("{thread}AHW();\n")));
         }
+        // Off-thread worker script for `server off fn`s (runtime/server/off.mote).
+        if s.used.contains("SOFF") && !g.server_off_fns.is_empty() {
+            let mut wg = Gen::new();
+            wg.shape_tys = s.shape_tys.clone();
+            wg.outside = s.outside.clone();
+            wg.kit = kit;
+            wg.schema = s.schema.clone();
+            wg.server_mode = true;
+            wg.js_rets = js_rets.clone();
+            wg.js = crate::js::server_loads(&body, matches!(mode, Mode::Dev | Mode::Test));
+            wg.server_fns = servers.clone();
+            wg.server_only = server_only.clone();
+            wg.server_needs = server_needs.clone();
+            wg.async_fns = g.async_fns.clone();
+            wg.kit_async = g.kit_async.clone();
+            wg.waits = method_waits.clone();
+            wg.index_fors = g.index_fors.clone();
+            let mut wcode = String::new();
+            let w_fns: Vec<Item> = body
+                .items
+                .iter()
+                .filter(|it| matches!(it, Item::Func { name, thread, .. } if server_needs.contains(name) && matches!(*thread, 0..=4 | 11 | 12 | SERVER_OFF)))
+                .cloned()
+                .collect();
+            if let Some(m) = wasm
+                .as_ref()
+                .filter(|m| w_fns.iter().any(|it| matches!(it, Item::Func { name, .. } if m.roots.contains(name))))
+            {
+                crate::wasm::set_roots(Some(m));
+                wcode.push_str(&m.loader());
+                wcode.push_str("WSL();\n");
+            }
+            for it in &body.items {
+                if let Item::Derive { name, expr, .. } = it {
+                    if crate::ast::constant(expr) {
+                        wg.constant(name, expr, &mut wcode);
+                    }
+                }
+            }
+            wg.items(&w_fns, &mut wcode);
+            crate::wasm::set_roots(None);
+            if wg.used.contains("RE") {
+                wg.u("REI");
+            }
+            // Strip parts that only belong on the main server thread (`SOFF` and `LIVE` are bridged via postMessage).
+            let mut wparts = wg.used.clone();
+            wparts.remove("SOFF");
+            wparts.remove("LIVE");
+            wparts.remove("SRV");
+            let (wrt, _) = server_runtime(&wparts);
+            let mut wbats = String::new();
+            for (name, f, wasm) in [
+                ("search", "SE", SEARCH),
+                ("syntax", "SY", SYNTAX),
+                ("font", "FT", FONT),
+                ("zip", "ZP", ZIP),
+                ("img", "IM", IMG),
+                ("xlsx", "XL", XLSX),
+                ("pdf", "PB", PDF),
+                ("argon2", "A2", ARGON2),
+                ("mlkem", "KEM", MLKEM),
+                ("pow", "POW", POW),
+                ("html", "HT", HTMLB),
+            ] {
+                if wg.batteries.contains(name) {
+                    wbats.push_str(&format!("const {f}W=\"{}\";\n", pwa::base64(&crate::flate::deflate(wasm, 9))));
+                }
+            }
+            let mut off_entries: Vec<String> =
+                g.server_off_fns.iter().map(|n| format!("{}:${n}", crate::diag::json_str(n))).collect();
+            off_entries.sort();
+            let harness = format!(
+                concat!(
+                    "let _cf=null;\n",
+                    "function SOFFP(v){{postMessage({{t:\"p\",v}});}}\n",
+                    "function SOFFC(){{return _cf?Atomics.load(_cf,0)!==0:false;}}\n",
+                    "function EMIT(n,v){{postMessage({{t:\"e\",n,v}});}}\n",
+                    "const _FNS={{{entries}}};\n",
+                    "self.onmessage=async(ev)=>{{const d=ev.data;if(!d||d.t==\"c\")return;_cf=d.sab?new Int32Array(d.sab):null;",
+                    "try{{const r=await _FNS[d.fn](...(d.args||[]));postMessage({{t:\"r\",v:r}});}}",
+                    "catch(e){{postMessage({{t:\"x\",m:e?.message??String(e),k:e?.sort??e?.kind,d:e?.more??e?.data,s:!!e?.said}});}}",
+                    "finally{{_cf=null;}}}};\n"
+                ),
+                entries = off_entries.join(",")
+            );
+            let (wscript, _) = crate::srcmap::strip(&format!("{wrt}{wbats}{wcode}\n{harness}"));
+            code = format!("const SOWS={};\n{code}", crate::diag::json_str(&wscript));
+        }
         let hides: Vec<String> = door.shapes.iter().map(|(n, p)| format!("{}:{p}", crate::diag::json_str(n))).collect();
         let mut kept: Vec<String> = server_only.difference(&limbo).cloned().collect();
         kept.sort();
@@ -3719,6 +4107,14 @@ fn finish(
             icons.iter().find(|i| i.mime == "image/png").unwrap_or(&icons[0]).src
         ));
     }
+    // Split route ES module chunks: shipped as hashed files under `assets/r.<slug>.<hash>.js`.
+    // Preload the home (`/`) route chunk in `<head>` so first paint starts fetching immediately.
+    for (name, chunk_js, is_home) in &route_chunks {
+        files.push((name.clone(), chunk_js.as_bytes().to_vec()));
+        if *is_home && mode == Mode::Pwa {
+            o.push_str(&format!("<link rel=modulepreload href=\"{name}\">"));
+        }
+    }
     // The `extern js` files a stub was written for: beside the page, and beside the back end (js.rs).
     if mode != Mode::Dev && mode != Mode::Test {
         files.extend(crate::js::ship(&g.js, server_js.as_ref(), mode == Mode::Pwa));
@@ -3847,21 +4243,24 @@ fn finish(
     // top of its head. `policy`: the words of it, and of `Permissions-Policy`, for whatever
     // serves the page to say as headers.
     let mut policy: Option<(String, String)> = None;
+    let extra_chunk_scripts: Vec<&str> = route_chunks.iter().map(|(_, js, _)| js.as_str()).collect();
     let mut strict = |o: &mut String, files: &[(String, Vec<u8>)], worker: bool| {
         if !said.strict {
             return 0;
         }
         let needs = crate::policy::Needs {
-            own_scripts: files
-                .iter()
-                .any(|f| f.0.ends_with(".js") && !f.0.starts_with("server/") && !f.0.starts_with("assets/")),
+            own_scripts: files.iter().any(|f| {
+                f.0.ends_with(".js")
+                    && !f.0.starts_with("server/")
+                    && (!f.0.starts_with("assets/") || f.0.starts_with("assets/r."))
+            }),
             scripts: body.scripts.iter().map(|s| s.0.clone()).collect(),
             worker,
             base: g.paths,
         };
-        let csp = crate::policy::csp(o, &said, &needs);
+        let csp = crate::policy::csp_with(o, &extra_chunk_scripts, &said, &needs);
         let meta = crate::policy::meta(&csp);
-        policy = Some((csp, crate::policy::permissions(o)));
+        policy = Some((csp, crate::policy::permissions_with(o, &extra_chunk_scripts)));
         let at = o.find("<meta charset=utf-8>").map(|i| i + "<meta charset=utf-8>".len()).unwrap_or(0);
         o.insert_str(at, &meta);
         meta.len()

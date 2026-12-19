@@ -37,6 +37,8 @@ meets `else` or `?` at once · in markup a space ends a value: anything with an 
 mote dev app.mote       serve it, reload on save        mote check app.mote [--json]   what is wrong, and the fix
 mote test app.mote      run its `test` blocks (the back end's rules, hooks, fns, jobs): no browser  docs/testing.md
 mote build app.mote     dist/: installable, offline     mote build app.mote --single   one HTML file (opens from file://)
+mote build app.mote --lib [--out lib.js]   ES module of the file's fns for Bun (no browser, no server)
+mote run file.mote [--fn name] [--args args.json|json|-]   run one fn headless in Bun, print JSON result
                         a battery (zip img pdf syntax re sql charts …) is a file, assets/<name>.<hash>.wasm, fetched at its first call; --single holds them inside
 mote serve dist         serve a built directory         mote card                      this card
 mote editor vscode      set an editor up (cursor neovim helix …; `mote lsp` is its server)          docs/editor-plugin.md
@@ -55,9 +57,9 @@ derive left = todos.filter(t => !t.done).length        follows what it reads; ca
 action add  /  action set(v: string)                   statements; may write state
   `assume` + a block of assignments in an action: done at once, taken back if the action fails after it (a `server fn` says no);
     `+=` by as much, `=` only if nothing wrote since · model writes need none: they show at once         reactivity.md#assume
-fn total(xs: number[]) = xs.length                     pure; or `fn f(a: T): R` with a block · `T?` params at the end may be left out (none)
-wasm fn sum(xs: number[]): number                      experimental: it and the plain fns it calls as one WebAssembly module
-                                     (numbers bools shapes lists; same answers as JavaScript, which runs until it is ready) language.md#wasm-fn
+fn total(xs: number[]) = xs.length                     pure; or `fn f(a: T): R` with a block · `mut xs: T[]` lets a fn write into a param in place · `T?` params at the end may be left out (none)
+wasm fn sum(mut xs: f64[], idx: i32[]): f64[]          compiles it and plain fns it calls to WebAssembly: numbers, `int`, `i32`, `u32`, `f32`, `f64[]`, `i32[]`, `f32[]`, `u32[]`, bools, shapes, lists
+                                     `mut` params update in place (zero duplication when returned); `f64.shared(n)` / `i32.shared(n)` are zero-copy wasm memory views   language.md#wasm-fn
 shape Todo                           `field: type` lines indented under it
 component Badge(label: string, tone: string?)          declarations and markup indented under it
 use "./parts.mote"                   that file's declarations · `use "pkg:name/file.mote"` with mote.toml (the program's, first, from any file)
@@ -82,7 +84,7 @@ app "Shop" "Cabinets drawn by you"   a second string is the description · a sha
 
 ## Types and logic → docs/language.md
 ```text
-string number bool none bytes json · T[] · T? · a shape's name · {x: number} · image sheet video sound font
+string number int i32 u32 f64 f32 bool none bytes json · T[] · f64[] i32[] f32[] u32[] (TypedArrays: `f64.new(n)`, `f64.of([...])`, `f64.shared(n)`) · T? · a shape's name · {x: number} · image sheet video sound font
 ```
 Inferred except parameters, shape fields, and an empty or `none` first value. Structural. `json`
 fits anything, unchecked. No unions: `T?` is the one "or", and must be settled before `.` or
@@ -91,7 +93,7 @@ the rest of the block knows it is there). `find() pop() at()` give `T?`.
 ```text
 let x = e · x = e, += -= *= /= · if c … else if … else … · `if c stmt else stmt` on one line · match x (arms indented)
 a block declares a name once (a second `let x`, or one of a parameter: H022; `x = e` changes it); an inner block may hide an outer name
-for x in xs · for x, i in xs · while c · return e · break · continue · x => e · (a, b) => e · c ? a : b · a ?? b · a?.b
+for x in xs · for x, i in xs · while c · return e · break · continue · x => e · (a: T): R => { let …; return … } · c ? a : b · a ?? b · a?.b
 & | ^ ~ << >> >>> (32-bit; tighter than == and <, looser than + -: `x & 1 == 0` is `(x & 1) == 0`) · 0xff
 == and != are strict · none (no null, undefined) · `text ${e}` · r"\d+" raw · [a, ...b] · {k: v, k, ...o}
 writes: assign state, or change it in place (push pop shift unshift splice sort reverse fill remove(x), t.done = true)
@@ -122,7 +124,7 @@ Everything that leaves the page can fail, and none says async or await: the comp
 ```text
 x else fallback          the fallback on failure; `else err => …` gets the message
 x?                       pass the failure on: in a fn, the fn can now fail; in an action, the action stops · `c ? a()? : b()?`
-pending(a) failed(a) failure(a)      of an action or a resource: `button "Save" press=save disabled=pending(save)`
+pending(a) failed(a) failure(a) progress(a) cancel(a)   of an action or resource (`progress`/`cancel` for `server off fn`)
 pending(row)                         a model's row with a write the back end has not answered: opacity=(pending(m) ? 0.5 : 1)
 let xs: Post[] = net.get(url)?       json takes the type its `let` gives it
 fail("out of stock")?                a failure made on purpose: failure(action) has the words; only a fault is logged
@@ -173,6 +175,7 @@ routes  route "/planet/:id" (id is in scope) · route "*" · link "About" href="
         in-app (#/x), but for a whole address, `download`, `target=`, and /file/…
         route.origin · route.url · route.link("/join/abc") the whole address of a path, for someone else to open
         route "/pricing" title="Pricing" description="…" image="p.png": the tab follows it; the back end answers /pricing
+        non-trivial top-level routes split automatically into lazy ES chunks (`assets/r.<slug>.<hash>.js`) in `mote build` and `mote dev` (`--single` stays inline)
         with its own tags (strings written out: H172) · a page no back end serves: the app's (routes are after #)
         route.query("q") (reactive, or none) · route.setQuery({q: text, page: none}) (no new history entry)
         app "X" routes=paths: /planet/mars with the History API (back, forward, scroll put back, href="#id" scrolls); the
@@ -271,7 +274,7 @@ action ask
 button "Quote" press=ask
 text `${price} ${failure(ask) ?? ""}`
 ```
-`server fn` runs on Bun; the page calls it by name, as a call that waits and can fail. Its parameters need
+`server fn` runs on Bun; the page calls it by name, as a call that waits and can fail. `server off fn` runs in a Worker thread off the main loop with `progress(v)` / `cancelled()` (page: `progress(act)`, `cancel(act)`) and clean SIGTERM shutdown. Its parameters need
 types (they are checked on arrival). It cannot read the page's state (a `derive` written out whole, `derive most = 50`, it can). A fn only it uses is not in the page.
 `requires` says who may call it (below: `anyone`, `signedIn`, a rule).
 It has sql, fs, net, proc, tcp, ws, env("KEY"), route.origin (where the caller reached it), crypto.hash, re, search, syntax. `mote build` writes server/main.js:
@@ -447,7 +450,7 @@ extern server fn take(k: Kitchen): string at env("SHOP_URL")   declared where it
   called like any fn of the back end (never by a page); signed with MOTE_PEER_SECRET (same on both; `new,old` to change it);
   the answer is checked against the type; the other's `fail` words pass through · `at to` with a `to: string` parameter: the caller's address
   failing: err.kind is the other's own / said · offline · timeout · invalid · fault (err.id: the id both logs have the call under)
-data styles: Style[] from "./styles.json"   a JSON file beside it, read as it is built: the value written out, for the page and the back end; typed if said   data.md
+data styles: Style[] from "./styles.json"   JSON, `: text` (string), or `: bytes` file beside it, read as it is built: available to page and back end   data.md
 api Harbor from "./harbor.json" only ["listBoats", "getBoat"]   an OpenAPI 3 file kept beside it, read as it is built: a typed fn a
   listed operation (harborListBoats(options), harborGetBoat(boatId)) and only the shapes they reach, one harborCall (HARBOR_API,
   retries on a GET, Retry-After, kinds, the file's error words) · lines: base "…" · auth bearer secret("K") (basic, header "x", query "x")
@@ -595,7 +598,8 @@ zip     zip.gzip(data) zip.gunzip(b) zip.pack([{name, data}]) zip.unpack(b)     
 csv     csv.read(data)? string[][] · csv.records(data, Row, {delimiter, header, decimal, dates})? Row[] ·
         csv.open(file, Row)? r.next()? (rows, none at the end) · csv.write(rows, {delimiter, bom})  text   tables.md
 xlsx    xlsx.sheets(b)? xlsx.rows(b, {sheet})? xlsx.records(b, Row)? xlsx.read(b)? (kinds, formulas, merges) ·
-        xlsx.write([{name, rows, columns: [{key, title, format: "currency"}], filter: true}])? bytes   tables.md
+        xlsx.write([{name, rows, columns: [{key, title, width, format: "currency"}], widths: [24, 14], freeze: [1, 1], filter: true}])? bytes   tables.md
+        freeze: n rows, [rows, cols], or 0 (default: 1 if header, else 0) · widths: column widths in chars per sheet (0/omitted auto-fits)
 bytes   bytes("text") bytes.new(n) bytes.of([72, 105]) bytes.join([a, b]) bytes.hex(s) bytes.base64(s)
         b[i] b[i] = v b.slice() b.set(other, at) b.read(at, "u32") b.write(at, "u32", v) b.text() b.hex() b.url()  language.md
         b.text("windows-1251")? any WHATWG label ("unsupported": none such; the CJK sets by a battery, alike everywhere)

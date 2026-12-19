@@ -658,7 +658,7 @@ fn direct(params: &[String], body: &[Stmt], schema: &Schema, fns: &HashSet<&str>
                             lets(b, given, more);
                         }
                     }
-                    Stmt::For(_, _, b) | Stmt::While(_, b) | Stmt::Atomic(b, _) => lets(b, given, more),
+                    Stmt::For(_, _, b, _) | Stmt::While(_, b) | Stmt::Atomic(b, _) => lets(b, given, more),
                     _ => {}
                 }
             }
@@ -787,7 +787,7 @@ fn direct(params: &[String], body: &[Stmt], schema: &Schema, fns: &HashSet<&str>
                 fs.iter().any(|(k, _)| k == "file") && !fs.iter().any(|(k, _)| k == "folder")
             }
             Stmt::If(_, a, b) => answers_file(a) || b.as_deref().is_some_and(answers_file),
-            Stmt::For(_, _, b) | Stmt::While(_, b) | Stmt::Atomic(b, _) => answers_file(b),
+            Stmt::For(_, _, b, _) | Stmt::While(_, b) | Stmt::Atomic(b, _) => answers_file(b),
             _ => false,
         })
     }
@@ -991,7 +991,7 @@ pub fn survey(p: &Program, schema: &Schema, sources: &[PathBuf], entry: &str) ->
         let does = || whole(direct(params, body, schema, &names, &externs));
         let returns = ret.as_ref().map(ty).unwrap_or_default();
         match *thread {
-            3 | 4 => doors.push(Door {
+            3 | 4 | SERVER_OFF => doors.push(Door {
                 kind: if *thread == 4 { "live fn" } else { "fn" },
                 name: name.clone(),
                 params: typed,

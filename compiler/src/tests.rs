@@ -1959,3 +1959,164 @@ fn pdf_parts_are_records_and_its_calls_wait() {
     assert_eq!(bad("  let b = pdf.make([pdf.rect(0, 0, 9, 9, {fill: \"#12\"})])?"), ["H274"]);
     assert_eq!(bad("  let b = pdf.make([pdf.image(\"logo.png\")])?"), ["H275"]);
 }
+
+#[test]
+fn lambdas_accept_return_types_and_block_bodies() {
+    let h = ok(concat!(
+        "fn run(xs: number[]): number[]\n",
+        "  let a = xs.map((x: number): number => x * 2)\n",
+        "  let b = a.map(x => { let t = x + 1; return t * 3 })\n",
+        "  let c = b.map((x: number): number => {\n",
+        "    let y = x - 1\n",
+        "    if y < 0 return 0\n",
+        "    return y\n",
+        "  })\n",
+        "  return c\n",
+        "text `${run([1, 2]).length}`\n",
+    ));
+    assert!(h.contains("(($x)=>(($x*2)))") && h.contains("(($x)=>{let $t=($x+1);return ($t*3);})"), "{h}");
+    // Object-literal lambda bodies without parens still work.
+    let obj = ok("fn f(xs: string[]): {k: string}[] = xs.map(x => {k: x})\ntext `${f([\"a\"]).length}`\n");
+    assert!(obj.contains("(($x)=>({\"k\":$x}))"), "{obj}");
+    // Mismatched declared return type is reported.
+    let bad = ids("fn f(xs: number[]): number[] = xs.map((x: number): string => x * 2)\ntext `${f([1]).length}`\n");
+    assert!(bad.iter().any(|id| *id == "H067"), "{bad:?}");
+}
+
+#[test]
+fn data_from_supports_text_and_bytes_and_xlsx_widths() {
+    let dir = std::env::temp_dir().join(format!("mote-data-tb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tpl.html"), "<h1>__BODY__</h1>").unwrap();
+    std::fs::write(dir.join("raw.bin"), [1u8, 2, 3, 255]).unwrap();
+    let entry = dir.join("app.mote");
+    std::fs::write(
+        &entry,
+        concat!(
+            "data page: text from \"./tpl.html\"\n",
+            "data raw: bytes from \"./raw.bin\"\n",
+            "server fn render(s: string): string\n",
+            "  return page.replace(\"__BODY__\", s) + String(raw.length)\n",
+            "action save\n",
+            "  let b = xlsx.write([{name: \"S\", header: false, freeze: [1, 1], widths: [24, 12], rows: [[\"A\", 1]]}])?\n",
+            "  fs.save(b, \"s.xlsx\")?\n",
+            "button \"go\" press=save\n",
+            "text page\n",
+            "text raw.hex()\n",
+        ),
+    )
+    .unwrap();
+    let o = crate::build::compile(&entry, crate::build::Mode::Single).unwrap();
+    assert!(o.html.contains("\\x3ch1>__BODY__\\x3c/h1>"), "{}", o.html);
+    assert!(o.html.contains("BYB(\"AQID/w==\")"), "{}", o.html);
+    let srv = o.server.unwrap().0;
+    assert!(srv.contains("\\x3ch1>__BODY__\\x3c/h1>") && srv.contains("BYB(\"AQID/w==\")"), "{srv}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn route_code_splitting_keeps_route_code_and_heavy_parts_out_of_shell() {
+    let src = concat!(
+        "app \"SplitDemo\" routes=paths policy=strict\n",
+        "state title = \"Hello\"\n",
+        "fn homeFmt(s: string): string = `[${s}]`\n",
+        "component HomeCard(label: string)\n",
+        "  column\n",
+        "    h1 homeFmt(label)\n",
+        "    text \"welcome home\"\n",
+        "component ChartPanel()\n",
+        "  let pts = [{x: 1, y: 2}, {x: 2, y: 5}]\n",
+        "  column\n",
+        "    h2 \"Analytics\"\n",
+        "    LineChart data=pts x=\"x\" y=\"y\" label=\"L\"\n",
+        "component NoteDetail(nid: string)\n",
+        "  column\n",
+        "    h2 `Note ${nid}`\n",
+        "    text title\n",
+        "column\n",
+        "  row\n",
+        "    link \"Home\" href=\"/\"\n",
+        "    link \"Chart\" href=\"/chart\"\n",
+        "  route \"/\"\n",
+        "    HomeCard label=title\n",
+        "  route \"/chart\"\n",
+        "    ChartPanel\n",
+        "  route \"/notes/:id\"\n",
+        "    NoteDetail nid=id\n",
+        "  route \"*\"\n",
+        "    text \"404\"\n",
+    );
+    let o = crate::build::compile_str_built(src).unwrap();
+    let chunks: Vec<(&str, String)> = o
+        .files
+        .iter()
+        .filter(|(n, _)| n.starts_with("assets/r.") && n.ends_with(".js"))
+        .map(|(n, b)| (n.as_str(), String::from_utf8(b.clone()).unwrap()))
+        .collect();
+    assert_eq!(chunks.len(), 3, "expected 3 split route chunks: {:?}", chunks.iter().map(|c| c.0).collect::<Vec<_>>());
+    let home = chunks.iter().find(|(n, _)| n.starts_with("assets/r.home.")).expect("home chunk");
+    let chart = chunks.iter().find(|(n, _)| n.starts_with("assets/r.chart.")).expect("chart chunk");
+    let notes = chunks.iter().find(|(n, _)| n.starts_with("assets/r.notes_id.")).expect("notes chunk");
+    // Shell stays small: route-owned components/fns and heavy chart runtime stay OUT of index.html.
+    assert!(!o.html.contains("function $HomeCard"), "HomeCard leaked into shell");
+    assert!(!o.html.contains("function $homeFmt"), "homeFmt leaked into shell");
+    assert!(!o.html.contains("function $ChartPanel"), "ChartPanel leaked into shell");
+    assert!(!o.html.contains("function $NoteDetail"), "NoteDetail leaked into shell");
+    assert!(!o.html.contains("CHI("), "chart runtime leaked into shell");
+    // Chunks carry their exclusive items and exclusive runtime parts.
+    assert!(home.1.contains("function $HomeCard") && home.1.contains("function $homeFmt"), "{}", home.1);
+    assert!(chart.1.contains("function $ChartPanel") && chart.1.contains("CHI("), "{}", chart.1);
+    assert!(notes.1.contains("function $NoteDetail"), "{}", notes.1);
+    // Home chunk is preloaded in <head>, strict CSP includes 'self', and fallback "*" stays inline.
+    assert!(o.html.contains(&format!("<link rel=modulepreload href=\"{}\">", home.0)), "{}", o.html);
+    assert!(o.html.contains("script-src 'self'"), "{}", o.html);
+    assert!(o.html.contains("RSL(") && o.html.contains("const __M={"), "{}", o.html);
+    assert!(o.html.contains("404"), "tiny wildcard route stays inline");
+    // Deterministic across builds.
+    let o2 = crate::build::compile_str_built(src).unwrap();
+    assert_eq!(o.html, o2.html);
+    assert_eq!(o.files, o2.files);
+    // `--single` mode stays completely inline with no route chunk files.
+    let single = crate::build::compile_str(src).unwrap();
+    assert!(single.files.iter().all(|(n, _)| !n.starts_with("assets/r.")));
+    assert!(single.html.contains("function $ChartPanel") && single.html.contains("CHI("));
+}
+
+#[test]
+fn compile_lib_and_server_off_fn_work() {
+    let dir = std::env::temp_dir().join(format!("mote-lib-off-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("app.mote");
+    std::fs::write(
+        &entry,
+        concat!(
+            "fn add(a: number, b: number): number = a + b\n",
+            "server off fn heavy(n: number): number requires anyone\n",
+            "  let acc = 0\n",
+            "  let i = 0\n",
+            "  while i < n\n",
+            "    if cancelled() return -1\n",
+            "    acc += i\n",
+            "    if i % 10 == 0 progress({i, n})\n",
+            "    i += 1\n",
+            "  return acc\n",
+            "state out = 0\n",
+            "action go\n",
+            "  out = heavy(100)?\n",
+            "button \"Run\" press=go\n",
+            "button \"Stop\" press={cancel(go)}\n",
+            "text `${out} ${JSON.stringify(progress(go))}`\n",
+        ),
+    )
+    .unwrap();
+    let lib = crate::build::compile_lib(&entry).unwrap();
+    assert!(lib.exports.iter().any(|(n, _)| n == "add") && lib.exports.iter().any(|(n, _)| n == "heavy"));
+    assert!(lib.js.contains("export {") && lib.js.contains("$add as add"), "{}", lib.js);
+    let built = crate::build::compile(&entry, crate::build::Mode::Single).unwrap();
+    assert!(built.html.contains("PRG($go)") && built.html.contains("ACC($go)"), "{}", built.html);
+    let srv = built.server.unwrap().0;
+    assert!(srv.contains("const SOWS=") && srv.contains("SOFFR("), "{srv}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

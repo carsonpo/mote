@@ -13,6 +13,7 @@
 
 use crate::build::{compile, Mode};
 use crate::view::esc;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -57,6 +58,8 @@ struct Shared {
     starts: AtomicU64,
     /// The page of the last build that worked.
     html: Mutex<String>,
+    /// Generated build assets (e.g. split route chunks `assets/r.*.js`) of the last build that worked.
+    assets: Mutex<HashMap<String, Vec<u8>>>,
     /// The page that says what is wrong, while the last build failed.
     error: Mutex<Option<String>>,
     /// The number of the last build that worked (1 the first), sent as `x-mote-build`.
@@ -65,8 +68,8 @@ struct Shared {
     failed: AtomicBool,
     /// The paths of the program's routes (`server route`): a request for one is the back end's.
     routes: Mutex<Vec<String>>,
-    /// The page and routes of a build whose back end is starting: put in place as it is ready.
-    pending: Mutex<Option<(String, Vec<String>)>>,
+    /// The page, assets, and routes of a build whose back end is starting: put in place as it is ready.
+    pending: Mutex<Option<(String, HashMap<String, Vec<u8>>, Vec<String>)>>,
     version: AtomicU64,
     /// Where what the pages measure is kept (`perf.rs`).
     perf: PathBuf,
@@ -81,8 +84,9 @@ impl Shared {
     /// Puts the page and routes of the build that is starting in place (once), so that the page,
     /// the back end and the number `x-mote-build` says change together.
     fn swap(&self) {
-        let Some((html, routes)) = self.pending.lock().unwrap().take() else { return };
+        let Some((html, assets, routes)) = self.pending.lock().unwrap().take() else { return };
         *self.routes.lock().unwrap() = routes;
+        *self.assets.lock().unwrap() = assets;
         *self.html.lock().unwrap() = html;
         *self.error.lock().unwrap() = None;
         self.build.fetch_add(1, Ordering::SeqCst);
@@ -137,7 +141,13 @@ fn stop(held: &mut Option<std::process::Child>, base: &Path) {
 
 /// Writes a build of the back end into `next`, whole: its module, the source maps beside it, and
 /// the page (`index.html`, what the back end answers an address in the app with).
-fn write_next(base: &Path, js: &str, maps: &[(&'static str, String)], html: &str) -> std::io::Result<()> {
+fn write_next(
+    base: &Path,
+    js: &str,
+    maps: &[(&'static str, String)],
+    html: &str,
+    assets: &HashMap<String, Vec<u8>>,
+) -> std::io::Result<()> {
     let next = base.join("next");
     if next.exists() {
         std::fs::remove_dir_all(&next)?;
@@ -147,6 +157,13 @@ fn write_next(base: &Path, js: &str, maps: &[(&'static str, String)], html: &str
     // (Its source maps beside it, as a build has them: a fault is told by its `.mote` lines.)
     for (name, map) in maps {
         std::fs::write(next.join("server").join(name), map)?;
+    }
+    for (name, bytes) in assets {
+        let dst = next.join(name);
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(dst, bytes)?;
     }
     std::fs::write(next.join("index.html"), html)
 }
@@ -167,12 +184,16 @@ fn says_ready(port: u16) -> bool {
 
 /// Starts the back end afresh from a new build (or stops it, when the program has none now),
 /// and waits until it is ready (as long as [`START`]). The requests for it are held meanwhile.
-fn back(shared: &Arc<Shared>, entry: &Path, next: Option<(&str, &[(&'static str, String)], &str)>) {
+fn back(
+    shared: &Arc<Shared>,
+    entry: &Path,
+    next: Option<(&str, &[(&'static str, String)], &str, &HashMap<String, Vec<u8>>)>,
+) {
     let base = std::env::temp_dir().join(format!("mote-dev-{}", shared.back_port));
     let current = base.join("current");
     // (The new build is written whole while the last back end still answers.)
-    if let Some((js, maps, html)) = next {
-        if let Err(e) = write_next(&base, js, maps, html) {
+    if let Some((js, maps, html, assets)) = next {
+        if let Err(e) = write_next(&base, js, maps, html, assets) {
             eprintln!("mote: can't write the back end to {}: {e}", base.join("next").display());
             // (The last build stays, page and back end together.)
             *shared.pending.lock().unwrap() = None;
@@ -365,7 +386,7 @@ type Back = (String, Vec<(&'static str, String)>, Vec<String>);
 
 /// A build: its page, the files it was made of, its back end if it has one, and whether it
 /// worked (if not, the page says what is wrong).
-fn build(entry: &Path) -> (String, Vec<PathBuf>, Option<Back>, bool) {
+fn build(entry: &Path) -> (String, HashMap<String, Vec<u8>>, Vec<PathBuf>, Option<Back>, bool) {
     let built = compile(entry, Mode::Dev);
     // (What the models have become is kept beside the entry, as a build keeps it.)
     if let Some(Err(e)) = built.as_ref().ok().map(crate::build::keep_lock) {
@@ -394,10 +415,12 @@ fn build(entry: &Path) -> (String, Vec<PathBuf>, Option<Back>, bool) {
             if let Some(m) = o.page_map {
                 maps.push(("page.map", m));
             }
+            let assets: HashMap<String, Vec<u8>> = o.files.into_iter().collect();
             (
                 // (Last in the page, so that the page's script stands where its map says: a module runs
                 // after every plain script of the page, wherever that is.)
                 format!("{}<script>self.__motews=\"ws://\"+location.hostname+\":{port}/live\"</script>", o.html),
+                assets,
                 o.sources.into_iter().chain(o.js_files).collect(),
                 // (A route is told among what the back end answers as "POST /hooks/:token".)
                 o.server.map(|s| {
@@ -406,7 +429,10 @@ fn build(entry: &Path) -> (String, Vec<PathBuf>, Option<Back>, bool) {
                 true,
             )
         }
-        Ok(o) => (o.html, o.sources.into_iter().chain(o.js_files).collect(), None, true),
+        Ok(o) => {
+            let assets: HashMap<String, Vec<u8>> = o.files.into_iter().collect();
+            (o.html, assets, o.sources.into_iter().chain(o.js_files).collect(), None, true)
+        }
         Err(errs) => {
             let text: Vec<String> = errs.iter().map(|d| d.human()).collect();
             for t in &text {
@@ -416,7 +442,7 @@ fn build(entry: &Path) -> (String, Vec<PathBuf>, Option<Back>, bool) {
                 "<!doctype html><meta charset=utf-8><title>mote: error</title><pre style=\"font:14px ui-monospace,monospace;padding:16px;white-space:pre-wrap\">{}</pre><script>new EventSource(\"/__mote\").onmessage=()=>location.reload()</script>",
                 esc(&text.join("\n"), false)
             );
-            (page, vec![entry.to_path_buf()], None, false)
+            (page, HashMap::new(), vec![entry.to_path_buf()], None, false)
         }
     }
 }
@@ -751,6 +777,10 @@ fn handle(s: TcpStream, shared: &Shared, root: &Path) {
         return respond(s, "404 Not Found", "text/plain", b"not found");
     }
     if name.contains('.') && !name.contains("..") {
+        if let Some(bytes) = shared.assets.lock().unwrap().get(name).cloned() {
+            respond(s, "200 OK", content_type(name), &bytes);
+            return;
+        }
         match std::fs::read(root.join("public").join(name)).or_else(|_| std::fs::read(root.join(name))) {
             Ok(bytes) => respond(s, "200 OK", content_type(name), &bytes),
             // (A battery the page asks for, which a build would have written beside it: there
@@ -808,6 +838,7 @@ pub fn serve(entry: &Path, port: u16) -> ExitCode {
         upped: Condvar::new(),
         starts: AtomicU64::new(0),
         html: Mutex::new(String::new()),
+        assets: Mutex::new(HashMap::new()),
         error: Mutex::new(None),
         build: AtomicU64::new(0),
         failed: AtomicBool::new(false),
@@ -858,11 +889,11 @@ pub fn serve(entry: &Path, port: u16) -> ExitCode {
 /// next is said back (after a failure, what was watched before and the entry).
 fn take(shared: &Arc<Shared>, entry: &Path, watched: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
     let began = SystemTime::now();
-    let (html, files, server, ok) = build(entry);
+    let (html, assets, files, server, ok) = build(entry);
     let files = if ok {
         let routes = server.as_ref().map(|s| s.2.clone()).unwrap_or_default();
-        *shared.pending.lock().unwrap() = Some((html.clone(), routes));
-        back(shared, entry, server.as_ref().map(|s| (s.0.as_str(), s.1.as_slice(), html.as_str())));
+        *shared.pending.lock().unwrap() = Some((html.clone(), assets.clone(), routes));
+        back(shared, entry, server.as_ref().map(|s| (s.0.as_str(), s.1.as_slice(), html.as_str(), &assets)));
         shared.swap();
         files
     } else {

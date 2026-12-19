@@ -82,7 +82,7 @@ impl Gen {
         // A line of a test says which line it is before it runs: a `?` that fails is told with it.
         let pos = match s {
             Stmt::Let(_, _, p) | Stmt::Assign(_, _, _, p) | Stmt::Expr(_, p) | Stmt::Atomic(_, p) => Some(*p),
-            Stmt::If(c, _, _) | Stmt::While(c, _) | Stmt::For(_, c, _) | Stmt::Return(Some(c)) => {
+            Stmt::If(c, _, _) | Stmt::While(c, _) | Stmt::For(_, c, _, _) | Stmt::Return(Some(c)) => {
                 crate::types::leftmost(c)
             }
             _ => None,

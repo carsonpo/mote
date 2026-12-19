@@ -290,6 +290,25 @@ folder), `app.sqlite` and `files/`. Then start
 the back end. What was written after the snapshot is gone: that is what a
 restore is. Try it once before it is needed, on a copy.
 
+## server off fn
+
+A long-running back-end computation can be declared `server off fn` so it runs on a dedicated Bun Worker thread instead of blocking other RPCs, `/healthz`, or `SIGTERM` shutdown:
+
+```mote
+server off fn crunch(n: number): number requires anyone
+  let total = 0
+  let i = 0
+  while i < n
+    if cancelled() return -1
+    total += i
+    if i % 1000 == 0 progress({done: i, total: n})
+    i += 1
+  return total
+```
+
+- Inside a `server off fn`: call `progress(value)` to stream live progress updates to the caller, and check `cancelled()` (backed by `SharedArrayBuffer` / `Atomics`) to stop early when the client cancels, disconnects, or the server receives `SIGTERM`.
+- On the page: read `progress(action)` (reactive, reset to `none` when finished) and call `cancel(action)` to abort the in-flight run.
+
 ## Signing in
 
 ```mote

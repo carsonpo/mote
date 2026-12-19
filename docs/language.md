@@ -252,24 +252,36 @@ text `${farthest([{x: 3, y: 4}, {x: 6, y: 8}])}`
   compiled to JavaScript too: that runs until the module is ready (a moment
   after the page opens), in its place wherever there is no WebAssembly, and
   everywhere when the back end is started with `MOTE_WASM=off`.
-- What can go: numbers, bools, shapes whose fields can go, lists of those;
-  `let`, writes, `if`, `while`, `for … in`, `return`, `break`, `continue`;
-  arithmetic and comparisons, `Math.*`, `.length`, `xs[i]`, `xs.push(v)` on a
-  line of its own, a shape or a list written out where its type is known,
-  and calls of other plain fns. Anything else is refused (`H220`), and it
-  must say what it gives (`H221`).
-- It reads only what it is handed, and what it is handed is a copy: a write
-  to a parameter, or to part of one, is refused. Build what changes inside
-  it and return it.
+- What can go: numbers (`number`, `f64`, `f32`, `int`, `i32`, `u32`), bools,
+  typed numeric lists (`f64[]`, `i32[]`, `f32[]`, `u32[]`), shapes whose fields
+  can go, and lists of those; `let`, writes, `if`, `while`, `for … in`,
+  `return`, `break`, `continue`; arithmetic, bitwise ops (`&`, `|`, `^`, `~`,
+  `<<`, `>>`, `>>>`), scalar casts (`i32(x)`, `u32(x)`, `int(x)`, `f64(x)`,
+  `f32(x)`), comparisons, `Math.*`, `.length`, `xs[i]`, `xs.fill(v)`,
+  `f64.new(n)` / `i32.new(n)` / `f32.new(n)` / `u32.new(n)`, `xs.push(v)` on a
+  line of its own, a shape or a list written out where its type is known, and
+  calls of other plain fns. Anything else is refused (`H220`), and it must say
+  what it gives (`H221`).
+- **In-place updates and zero-copy views**: a parameter without `mut` is read-only
+  inside a `wasm fn` (`H220`). Marking a typed-array parameter `mut`
+  (`wasm fn scale(mut xs: f64[], k: number): f64[]`) lets the fn write into it
+  in place and writes changes back into the caller's array; returning that `mut`
+  parameter returns the caller's reference without copying. For hot loops called
+  repeatedly from JavaScript, allocate with `f64.shared(n)` / `i32.shared(n)` /
+  `f32.shared(n)` / `u32.shared(n)` to create a persistent typed-array view
+  backed directly by WebAssembly linear memory so calls pass only a pointer with
+  zero copying.
 - A number that is only ever whole (a counter, a length, an index) is kept
   as a whole number, and a `number` parameter used as one is taken to be one.
   When that turns out wrong for a call (it was handed 2.5, a sum went past
   what a number holds exactly, an index was outside its list), the call is
   run again as JavaScript: the answer is the same either way, only slower.
-  `int` in a type says a whole number outright.
+  `int`, `i32`, and `u32` say integer types outright (with native 32-bit
+  wrapping ops and no overflow traps for `i32`/`u32`).
 - Calls between the fns of the group cost nothing extra; each call from
-  outside copies its arguments in and its answer out, so a `wasm fn` should
-  be the fn with the loop in it, not a small fn called in a loop.
+  outside copies plain list/shape arguments in and its answer out (except
+  `shared` typed-array views, which cross with zero copy), so a `wasm fn`
+  should be the fn with the loop in it, not a small fn called in a loop.
 
 A parameter at the end that may be none (`T?`) may be left out of a call,
 and is none: so a fn, a `server fn` among them, can take one more thing
@@ -368,11 +380,19 @@ file's name (or its folder's, for `app.mote` and `index.mote`), capitalised.
 ## Types
 
 ```text
-string  number  bool  none  bytes  json
+string  number  int  i32  u32  f32  f64  bool  none  bytes  json
+f64[]   i32[]   f32[]  u32[]
 image  sheet  video  sound  font  database  element  pen  picked
 T[]     T?     a shape's name     {x: number, y: number}
 ```
 
+- **Typed numeric lists** (`f64[]`, `i32[]`, `f32[]`, `u32[]`) compile to `Float64Array`, `Int32Array`, `Float32Array`, and `Uint32Array`:
+  - Construct with `f64.new(n)` (zeroed), `f64.of([...])` (from a list), or `f64.shared(n)` (zero-copy persistent view backed by WASM linear memory when used with `wasm fn`). Same for `i32`, `f32`, and `u32`.
+  - Convert back to a plain list with `.toArray()`.
+  - Scalar integer/float types `int`, `i32`, `u32`, `f32`, `f64` keep index and loop arithmetic integer in `wasm fn` and can be cast explicitly (`i32(x)`, `u32(x)`, `int(x)`, `f64(x)`, `f32(x)`).
+- **`mut` parameters**: `fn addRow(mut out: Row[], r: Row)` marks a parameter as written to in place. Inside `wasm fn`, `mut` typed-array parameters write back in place (and returning a `mut` typed-array parameter returns the caller's reference without copying). Calling a `mut` parameter with `state` from an `action` notifies that state automatically; calling it with `state` from a pure `fn` or binding is refused (`H030`). Passing a fresh local to a helper `fn` is checked consistently from every entry point regardless of unrelated `state`.
+- **Lambdas** accept optional parameter types, return types (`(a: number): number => a * 2`), and multi-statement block bodies (`x => { let y = x + 1; return y * 2 }`), while `x => {a: 1, b: x}` remains an object literal.
+- **`data ... from`** accepts `json` (default), `text` (`data page: text from "./template.html"`), and `bytes` (`data raw: bytes from "./file.bin"`), available on both page and back end.
 - **Inferred** everywhere except parameters, shape fields, and an empty or
   `none` first value.
 - **Structural.** A literal fits a shape when its fields do. A misspelt or

@@ -85,7 +85,7 @@ impl Pass<'_> {
                 Expr::Member(r, m, _) => match &**r {
                     Expr::Id(ns, _) => match ns.as_str() {
                         "zip" => !matches!(m.as_str(), "entries" | "open" | "gunzipStream"),
-                        "img" | "bytes" => true,
+                        "img" | "bytes" | "f64" | "i32" | "f32" | "u32" => true,
                         "xlsx" => m == "write",
                         "vid" => m != "open",
                         "paint" => m == "image" || m == "flat",
@@ -107,7 +107,9 @@ impl Pass<'_> {
             Expr::Try(a) => Self::made_bytes(a),
             Expr::Call(c, _) => match &**c {
                 Expr::Id(n, _) => n == "bytes",
-                Expr::Member(r, _, _) => matches!(&**r, Expr::Id(ns, _) if ns == "bytes"),
+                Expr::Member(r, _, _) => {
+                    matches!(&**r, Expr::Id(ns, _) if matches!(ns.as_str(), "bytes" | "f64" | "i32" | "f32" | "u32"))
+                }
                 _ => false,
             },
             _ => false,
@@ -136,7 +138,7 @@ impl Pass<'_> {
                     self.strike(a, lambda, names);
                 }
             }
-            Expr::Lambda(_, body) => self.strike(body, true, names),
+            Expr::Lambda(_, _, _, body) => self.strike(body, true, names),
             Expr::Member(o, field, _) if matches!(field.as_str(), "width" | "height" | "length") && !lambda => {
                 if !matches!(&**o, Expr::Id(..)) {
                     self.strike(o, lambda, names);
@@ -180,7 +182,7 @@ impl Pass<'_> {
                     self.strike_stmts(a, lambda, names);
                     self.strike_stmts(b.as_deref().unwrap_or(&[]), lambda, names);
                 }
-                Stmt::For(v, it, body) => {
+                Stmt::For(v, it, body, _) => {
                     names.remove(v);
                     self.strike(it, lambda, names);
                     self.strike_stmts(body, lambda, names);
@@ -283,7 +285,7 @@ impl Pass<'_> {
                     self.eval(c, &after, None, mark)
                 }
                 Stmt::While(c, body) => self.repeat(c, body, &live, mark, true),
-                Stmt::For(_, it, body) => self.repeat(it, body, &live, mark, false),
+                Stmt::For(_, it, body, _) => self.repeat(it, body, &live, mark, false),
                 Stmt::Atomic(body, _) => self.block(body, &live, brk, cont, mark),
             };
         }
@@ -328,7 +330,7 @@ fn each_child(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         Expr::Member(a, _, _)
         | Expr::Unary(_, a)
         | Expr::Spread(a)
-        | Expr::Lambda(_, a)
+        | Expr::Lambda(_, _, _, a)
         | Expr::Try(a)
         | Expr::Typed(a, _) => f(a),
         Expr::Index(a, b) | Expr::Bin(_, a, b) | Expr::Else(a, b) => {
@@ -371,7 +373,7 @@ fn body(ss: &[Stmt], params: &[String], off: &HashSet<String>, out: &mut Moves) 
                     given(a, yes, no);
                     given(b.as_deref().unwrap_or(&[]), yes, no);
                 }
-                Stmt::For(v, _, b) => {
+                Stmt::For(v, _, b, _) => {
                     no.insert(v.clone());
                     given(b, yes, no);
                 }
@@ -397,7 +399,7 @@ fn body(ss: &[Stmt], params: &[String], off: &HashSet<String>, out: &mut Moves) 
                     lets(a, names);
                     lets(b.as_deref().unwrap_or(&[]), names);
                 }
-                Stmt::For(_, _, b) | Stmt::While(_, b) | Stmt::Atomic(b, _) => lets(b, names),
+                Stmt::For(_, _, b, _) | Stmt::While(_, b) | Stmt::Atomic(b, _) => lets(b, names),
                 _ => {}
             }
         }

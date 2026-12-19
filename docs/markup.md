@@ -1152,6 +1152,7 @@ column gap=12 padding=16
   `copy(route.link(`/join/${code}`))` is an invitation someone else can
   open. In a `server fn`, `route.origin` is the origin the caller reached
   the back end at ([back-end.md](back-end.md#what-a-server-fn-can-use)).
+- **Route-level code splitting**: In standard builds (`mote build`) and `mote dev`, non-trivial top-level `route` arms are split into hashed ES module chunks (`assets/r.<slug>.<hash>.js`) along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) used only by that route. The `/` route chunk is preloaded in `<head>` with `<link rel=modulepreload>`, and revisits mount synchronously from cache. (`--single` keeps everything inline.)
 - A route is built when it matches and removed when it stops matching; a
   `task`, `every` or `after` under it starts and stops with it
   ([reactivity.md](reactivity.md#tasks)).

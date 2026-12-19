@@ -4,6 +4,9 @@ use std::collections::HashMap;
 
 pub type Pos = (u32, u32);
 
+/// `server off fn`: runs on the back end in a dedicated Worker thread with progress & cancellation.
+pub const SERVER_OFF: u8 = 15;
+
 /// One part of a program as it is written: what it is, its name if it has one (a declaration's,
 /// a tag's, an operator), and where it starts and ends (the column just past it). The parser
 /// notes one for every declaration, statement, node of markup, attribute, parameter, type and
@@ -14,6 +17,51 @@ pub struct Span {
     pub name: String,
     pub start: Pos,
     pub end: Pos,
+}
+
+/// Element kind of a fixed-type numeric list (`f64[]`, `i32[]`, `f32[]`, `u32[]`),
+/// compiled to a JavaScript TypedArray (`Float64Array`, `Int32Array`, `Float32Array`, `Uint32Array`)
+/// and packed linear memory in WebAssembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TypedKind {
+    F64,
+    I32,
+    F32,
+    U32,
+}
+
+impl TypedKind {
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "f64" => Some(Self::F64),
+            "i32" => Some(Self::I32),
+            "f32" => Some(Self::F32),
+            "u32" => Some(Self::U32),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F64 => "f64",
+            Self::I32 => "i32",
+            Self::F32 => "f32",
+            Self::U32 => "u32",
+        }
+    }
+    pub fn js_ctor(self) -> &'static str {
+        match self {
+            Self::F64 => "Float64Array",
+            Self::I32 => "Int32Array",
+            Self::F32 => "Float32Array",
+            Self::U32 => "Uint32Array",
+        }
+    }
+    pub fn elem_shift(self) -> i32 {
+        match self {
+            Self::F64 => 3,
+            Self::I32 | Self::F32 | Self::U32 => 2,
+        }
+    }
 }
 
 /// A type as written: `string`, `Todo[]`, `number?`, `{x: number}`.
@@ -50,7 +98,8 @@ pub enum Expr {
     Member(Box<Expr>, String, bool),
     Index(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
-    Lambda(Vec<String>, Box<Expr>),
+    /// A lambda: `(a: T, b): R => expr` or `x => { let y = ...; return y }`.
+    Lambda(Vec<String>, Vec<Option<Ty>>, Option<Ty>, Box<Expr>),
     Unary(&'static str, Box<Expr>),
     Bin(&'static str, Box<Expr>, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -75,7 +124,7 @@ pub enum Stmt {
     Assign(Expr, &'static str, Expr, Pos),
     Expr(Expr, Pos),
     If(Expr, Vec<Stmt>, Option<Vec<Stmt>>),
-    For(String, Expr, Vec<Stmt>),
+    For(String, Expr, Vec<Stmt>, Pos),
     While(Expr, Vec<Stmt>),
     Return(Option<Expr>),
     Break,
@@ -298,11 +347,13 @@ pub enum Item {
         expr: Expr,
         pos: Pos,
     },
-    /// `action` (may write state) or `fn` (pure). `types` runs parallel to `params`.
+    /// `action` (may write state) or `fn` (pure). `types` and `muts` run parallel to `params`.
     Func {
         name: String,
         params: Vec<String>,
         types: Vec<Option<Ty>>,
+        /// Parameters explicitly marked `mut`: the fn may write into them in place.
+        muts: Vec<bool>,
         ret: Option<Ty>,
         body: Vec<Stmt>,
         pure: bool,
@@ -429,6 +480,11 @@ pub fn constant(e: &Expr) -> bool {
         Expr::Object(fs) => fs.iter().all(|(k, v)| !k.is_empty() && constant(v)),
         Expr::Typed(x, _) => constant(x),
         Expr::Unary("-", x) => matches!(**x, Expr::Num(_)),
+        Expr::Call(f, args)
+            if matches!(&**f, Expr::Id(n, _) if n == "data$bytes") && matches!(args.as_slice(), [Expr::Str(_)]) =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -444,7 +500,7 @@ pub fn walk(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         Expr::Member(a, _, _)
         | Expr::Unary(_, a)
         | Expr::Spread(a)
-        | Expr::Lambda(_, a)
+        | Expr::Lambda(_, _, _, a)
         | Expr::Try(a)
         | Expr::Typed(a, _) => walk(a, f),
         Expr::Index(a, b) | Expr::Bin(_, a, b) | Expr::Else(a, b) => {
@@ -572,7 +628,7 @@ pub fn walk_stmts(ss: &[Stmt], f: &mut dyn FnMut(&Expr)) {
                     walk_stmts(e, f)
                 }
             }
-            Stmt::For(_, e, b) | Stmt::While(e, b) => {
+            Stmt::For(_, e, b, _) | Stmt::While(e, b) => {
                 walk(e, f);
                 walk_stmts(b, f)
             }

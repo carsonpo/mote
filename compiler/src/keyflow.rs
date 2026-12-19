@@ -328,7 +328,7 @@ fn kids(e: &Expr) -> Vec<&Expr> {
             v.extend(args.iter());
             v
         }
-        Expr::Lambda(_, b) => vec![&**b],
+        Expr::Lambda(_, _, _, b) => vec![&**b],
         Expr::Unary(_, a) | Expr::Spread(a) | Expr::Typed(a, _) | Expr::Try(a) => vec![&**a],
         Expr::Bin(_, a, b) | Expr::Cond(_, a, b) | Expr::Else(a, b) => vec![&**a, &**b],
         Expr::Array(xs) => xs.iter().collect(),
@@ -671,7 +671,7 @@ impl<'a, 'b> Run<'a, 'b> {
                 self.eval(a).member("[]")
             }
             Expr::Call(c, args) => self.call(e, c, args),
-            Expr::Lambda(ps, body) => {
+            Expr::Lambda(ps, _, _, body) => {
                 let mut scope = HashMap::new();
                 for p in ps {
                     scope.insert(p.clone(), (T::default(), None));
@@ -905,7 +905,7 @@ impl<'a, 'b> Run<'a, 'b> {
                         self.block(b);
                     }
                 }
-                Stmt::For(v, e, b) => {
+                Stmt::For(v, e, b, _) => {
                     let t = self.eval(e).member("[]");
                     // (Twice: what a turn of the loop leaves is there for the next.)
                     for _ in 0..2 {
@@ -1060,7 +1060,7 @@ pub fn check(body: &Body, kit: u32, sources: &[PathBuf], errs: &mut Vec<Diag>) {
                             body: Some(body),
                             view: None,
                             back,
-                            door: matches!(*thread, 3 | 4),
+                            door: matches!(*thread, 3 | 4 | crate::ast::SERVER_OFF),
                             test: *thread == crate::c3::TEST,
                             pos: *pos,
                         },

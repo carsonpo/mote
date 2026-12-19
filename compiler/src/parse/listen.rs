@@ -78,6 +78,7 @@ impl Parser {
             name: format!("listen${name}${}_{}", pos.0, pos.1),
             params,
             types,
+            muts: Vec::new(),
             ret: None,
             body,
             pure: true,

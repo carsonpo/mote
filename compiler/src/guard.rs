@@ -872,7 +872,7 @@ pub fn plan(body: &Body, schema: &Schema, errs: &mut Vec<Diag>) -> Plan {
         if *thread == crate::listen::LISTEN {
             continue;
         }
-        if !matches!(*thread, 3 | 4 | 8) {
+        if !matches!(*thread, 3 | 4 | 8 | SERVER_OFF) {
             // (`requires` on anything else is said by the checker, H094; a `limit` is said here.)
             if g.limit.is_some() {
                 let msg = "`limit` is for a `server fn` or a `server route`: it says how often it may be called";
@@ -953,7 +953,7 @@ pub fn plan(body: &Body, schema: &Schema, errs: &mut Vec<Diag>) -> Plan {
 pub fn unguarded(body: &Body, kit: u32) -> Vec<Diag> {
     let mut out = Vec::new();
     for it in &body.items {
-        let Item::Func { name, thread: 3 | 4, requires: None, pos, .. } = it else { continue };
+        let Item::Func { name, thread: 3 | 4 | SERVER_OFF, requires: None, pos, .. } = it else { continue };
         if kit != 0 && pos.0 / crate::parse::FILE_LINES == kit {
             continue;
         }
@@ -1065,7 +1065,7 @@ pub fn secrets_leaving(body: &Body, schema: &Schema, errs: &mut Vec<Diag>) {
                         stmts(b, kept, door, schema, errs, at);
                     }
                 }
-                Stmt::For(_, e, b) | Stmt::While(e, b) => {
+                Stmt::For(_, e, b, _) | Stmt::While(e, b) => {
                     look(e, kept, schema, errs, *at);
                     stmts(b, kept, door, schema, errs, at);
                 }
@@ -1119,7 +1119,7 @@ pub fn secrets_leaving(body: &Body, schema: &Schema, errs: &mut Vec<Diag>) {
         let Item::Func { name, body: ss, thread, pos, .. } = it else { continue };
         let mut kept = Vec::new();
         let mut at = *pos;
-        let door = matches!(*thread, 3 | 4).then_some(name.as_str());
+        let door = matches!(*thread, 3 | 4 | SERVER_OFF).then_some(name.as_str());
         stmts(ss, &mut kept, door, schema, errs, &mut at);
     }
 }

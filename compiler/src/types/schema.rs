@@ -134,6 +134,7 @@ impl Checker {
             Y::None => ty1("null"),
             Y::Unknown => Json::Obj(vec![]),
             Y::Bytes => Json::Obj(vec![("type".into(), st("string")), ("contentEncoding".into(), st("base64"))]),
+            Y::TypedArray(_) => Json::Obj(vec![("type".into(), st("array")), ("items".into(), ty1("number"))]),
             Y::Fn(..) => return Err("a fn is not a value JSON can hold".into()),
             Y::Fail(t) => self.schema_of(t, strict, inside, defs)?,
             Y::Array(t) => Json::Obj(vec![

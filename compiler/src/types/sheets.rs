@@ -123,6 +123,7 @@ fn sheet_to_write() -> Type {
         ("name".into(), opt(Y::Str)),
         ("rows".into(), Y::Unknown),
         ("columns".into(), opt(Y::Array(Box::new(o(&column))))),
+        ("widths".into(), opt(Y::Array(Box::new(Y::Num)))),
         ("header".into(), opt(Y::Bool)),
         ("freeze".into(), may(Y::Unknown)),
         ("filter".into(), may(Y::Unknown)),

@@ -119,11 +119,25 @@ fn a_fn_no_page_reaches_may_write_into_what_it_was_handed() {
     // (As a `server fn` may: no page's state can be in it.)
     let fns = "shape Count\n  n: number\nfn bump(c: Count): number\n  c.n += 1\n  return c.n\n";
     ok(&unreached(fns));
-    // Once the page reaches it, the page's rule holds.
-    let reached = unreached(&format!(
+    // Passing a fresh local to a helper fn is allowed consistently whether or not the entry has unrelated state.
+    let local_ok = unreached(&format!(
         "{fns}action more\n  let c = {{n: 1}}\n  said = String(bump(c))\nbutton \"more\" press=more\n"
     ));
+    ok(&local_ok);
+    // Once reactive `state` flows into a non-`mut` parameter, H030 fires.
+    let reached = unreached(&format!(
+        "{fns}state c: Count = {{n: 1}}\naction more\n  said = String(bump(c))\nbutton \"more\" press=more\n"
+    ));
     assert!(said(&reached).contains("H030]: a `fn` can't write into `c`, which it was handed"), "{}", said(&reached));
+    // Marking the parameter `mut` lets an action pass state (and notifies it), while still refusing pure callers.
+    let mut_fns = "shape Count\n  n: number\nfn bump(mut c: Count): number\n  c.n += 1\n  return c.n\n";
+    let (mut_page, _) = ok(&unreached(&format!(
+        "{mut_fns}state c: Count = {{n: 1}}\naction more\n  said = String(bump(c))\nbutton \"more\" press=more\n"
+    )));
+    assert!(mut_page.contains("$c$.n()"), "{mut_page}");
+    let mut_from_fn =
+        unreached(&format!("{mut_fns}state c: Count = {{n: 1}}\nfn bad(): number = bump(c)\ntext `${{bad()}}`\n"));
+    assert!(said(&mut_from_fn).contains("H030"), "{}", said(&mut_from_fn));
     // And a `server fn` reaching it is the back end's, as it was.
     ok(&unreached(&format!("{fns}server fn counted(): number\n  return bump({{n: 2}})\n")));
 }

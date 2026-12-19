@@ -19,7 +19,10 @@ pub enum K {
     Item(Vec<String>),
     /// A `let`, loop or lambda variable, with the states it may alias.
     Local(Vec<String>),
-    Param,
+    /// A parameter; `true` when reactive `state` or a component `prop` can flow into it.
+    Param(bool),
+    /// A parameter explicitly marked `mut`: the fn may write into it in place.
+    MutParam,
     Prop,
     Func,
     Comp(Vec<String>),
@@ -283,6 +286,18 @@ pub struct Gen {
     /// and those of them in scope, by scope and name.
     pub plain: std::rc::Rc<HashSet<Pos>>,
     plain_here: HashSet<(usize, String)>,
+    /// `for x in xs` loops whose iterable is a known array, typed array, or bytes (`types::Door::index_fors`).
+    pub index_fors: std::rc::Rc<HashSet<Pos>>,
+    /// For each fn name, which parameter positions are marked `mut`.
+    pub fn_muts: HashMap<String, Vec<bool>>,
+    /// `(fn_name, param_index)` pairs that a non-plain `state` or component `prop` can flow into.
+    pub tainted_params: HashSet<(String, usize)>,
+    /// Route-level code splitting plan (empty when disabled, e.g. `--single` or `Mode::Test`).
+    pub split_plan: crate::split::Plan,
+    /// Top-level `Item::Func` / `Item::Component` owned by split routes, emitted into their chunks.
+    pub split_items: Vec<Item>,
+    /// Drafts of split route chunks captured while emitting `Node::Route` arms.
+    pub split_chunks: Vec<crate::split::ChunkDraft>,
     /// The components that write into some value where it stands (`ast::writes_in_place`): one
     /// of these is handed, with each prop, the way to tell the states the prop came from.
     pub writers: HashSet<String>,
@@ -301,6 +316,8 @@ pub struct Gen {
     pub worker_fns: HashSet<String>,
     /// The `server fn`s: a call from the page is sent to the back end.
     pub server_fns: HashSet<String>,
+    /// The `server off fn`s: run in a Worker thread on the back end with streaming progress & cancellation.
+    pub server_off_fns: HashSet<String>,
     /// The fns the page may not call at all: an `extern server fn` (another back end answers
     /// it) and a `server fn … requires peer` (only another back end calls it).
     pub peer_fns: HashSet<String>,
@@ -460,6 +477,12 @@ impl Gen {
             el_ids: Default::default(),
             plain: Default::default(),
             plain_here: Default::default(),
+            index_fors: Default::default(),
+            fn_muts: HashMap::new(),
+            tainted_params: HashSet::new(),
+            split_plan: crate::split::Plan::default(),
+            split_items: Vec::new(),
+            split_chunks: Vec::new(),
             writers: Default::default(),
             root_motion: false,
             kit_async: Waiting::default(),
@@ -472,6 +495,7 @@ impl Gen {
             sw: false,
             worker_fns: HashSet::new(),
             server_fns: HashSet::new(),
+            server_off_fns: HashSet::new(),
             peer_fns: HashSet::new(),
             extern_rets: HashMap::new(),
             js: Default::default(),
@@ -637,9 +661,10 @@ impl Gen {
                     out.insert(n.clone());
                 }
                 Some(K::Derive(s) | K::Item(s) | K::Local(s)) => out.extend(s),
-                Some(K::Param) => {
+                Some(K::Param(true)) => {
                     out.insert("*".into());
                 }
+                Some(K::Param(false)) => {}
                 Some(K::Prop) => {
                     out.insert(format!("*{n}"));
                 }
@@ -653,7 +678,7 @@ impl Gen {
                     args.iter().for_each(|a| self.srcs_into(a, out));
                 }
             }
-            Expr::Unary(_, a) | Expr::Spread(a) | Expr::Lambda(_, a) => self.srcs_into(a, out),
+            Expr::Unary(_, a) | Expr::Spread(a) | Expr::Lambda(_, _, _, a) => self.srcs_into(a, out),
             // A value under the type its `let` gives it, or under `?` or `else`, is still that
             // value. (Not in a `fn`, which may not write what it was handed: a json name for a
             // parameter's bytes is how a fn fills a buffer.)
@@ -708,12 +733,13 @@ impl Gen {
                 }
                 s
             }
-            Some(K::Param) => {
-                if direct && depth == 0 {
+            Some(K::Param(tainted)) => {
+                if (direct && depth == 0) || !tainted {
                     return;
                 }
                 vec!["*".into()]
             }
+            Some(K::MutParam) => return,
             Some(K::Prop) => {
                 if direct && depth == 0 {
                     return;
@@ -727,19 +753,19 @@ impl Gen {
         let handed = set.iter().any(|s| s == "*");
         let prop = set.iter().any(|s| s.len() > 1 && s.starts_with('*'));
         let named = set.iter().any(|s| !s.starts_with('*'));
-        if !named && !prop && !(handed && !self.unreached && !self.all_states().is_empty()) {
+        if !named && !prop && !(handed && !self.unreached) {
             return;
         }
         if !self.write_ok {
-            if self.pure && matches!(self.lookup(name), Some(K::Param | K::Local(_))) {
+            if self.pure && matches!(self.lookup(name), Some(K::Param(_) | K::Local(_))) {
                 // What it was handed may be the page's own: state, or part of it.
-                let whose = if matches!(self.lookup(name), Some(K::Param)) {
+                let whose = if matches!(self.lookup(name), Some(K::Param(_))) {
                     "which it was handed"
                 } else {
                     "which is not its own (it holds state, or what the fn was handed)"
                 };
                 let msg = format!("a `fn` can't write into `{name}`, {whose}");
-                let fix = "write into a copy and return that: `.slice()` of bytes or a list";
+                let fix = "mark the parameter `mut` (`fn f(mut xs: T[])`), or write into a copy and return that: `.slice()` of bytes or a list";
                 self.err(pos, "H030", &msg, Some(fix));
             } else if self.pure {
                 self.err(pos, "H030", "a `fn` can't change state", Some("make it an `action`"));
@@ -1050,35 +1076,40 @@ impl Gen {
             }
             Expr::Index(o, i) => format!("{}[{}]", self.expr(o), self.expr(i)),
             Expr::Call(callee, args) => self.call(callee, args),
-            Expr::Lambda(ps, body) => {
+            Expr::Lambda(ps, _, _, body) => {
                 self.push();
                 for p in ps {
                     self.bind(p, K::Local(Vec::new()));
                 }
                 let c = std::mem::replace(&mut self.can_await, false);
-                // `x => save(x)`, where `save` is an action that waits: the action is started and goes
-                // on by itself (it keeps its own `pending` and `failure`); the `=>` gives none at once.
-                let starts = match &**body {
-                    Expr::Call(f, args) => match &**f {
-                        Expr::Id(n, _)
-                            if self.fn_waits(n) && self.is_action(n) && matches!(self.lookup(n), Some(K::Func)) =>
-                        {
-                            Some((n.clone(), args))
-                        }
+                let b = if let Expr::Block(ss) = &**body {
+                    format!("{{{}}}", self.stmts(ss))
+                } else {
+                    // `x => save(x)`, where `save` is an action that waits: the action is started and goes
+                    // on by itself (it keeps its own `pending` and `failure`); the `=>` gives none at once.
+                    let starts = match &**body {
+                        Expr::Call(f, args) => match &**f {
+                            Expr::Id(n, _)
+                                if self.fn_waits(n) && self.is_action(n) && matches!(self.lookup(n), Some(K::Func)) =>
+                            {
+                                Some((n.clone(), args))
+                            }
+                            _ => None,
+                        },
                         _ => None,
-                    },
-                    _ => None,
-                };
-                let b = match starts {
-                    Some((n, args)) => {
-                        if !self.write_ok {
-                            let msg = format!("a binding or a `fn` can't start the action `{n}`");
-                            let fix = "start it where state may change: in an action, a handler, a task or a `watch`";
-                            self.err(self.pos, "H030", &msg, Some(fix));
+                    };
+                    match starts {
+                        Some((n, args)) => {
+                            if !self.write_ok {
+                                let msg = format!("a binding or a `fn` can't start the action `{n}`");
+                                let fix =
+                                    "start it where state may change: in an action, a handler, a task or a `watch`";
+                                self.err(self.pos, "H030", &msg, Some(fix));
+                            }
+                            format!("{{${n}({})}}", self.args(args))
                         }
-                        format!("{{${n}({})}}", self.args(args))
+                        None => format!("({})", self.expr(body)),
                     }
-                    None => format!("({})", self.expr(body)),
                 };
                 self.can_await = c;
                 self.pop();
@@ -1118,7 +1149,7 @@ impl Gen {
                 // sent (a check), and by the runtime if the back end refuses it later.
                 self.awaited = false;
                 let jb = match &**b {
-                    Expr::Lambda(ps, _) => {
+                    Expr::Lambda(ps, _, _, _) => {
                         self.u("ER");
                         self.fail_vars.push((ps.first().cloned().unwrap_or_default(), false));
                         let run = self.expr(b);
@@ -1142,7 +1173,7 @@ impl Gen {
                 let jb = match &**b {
                     // (`err` is the failure's words. Where the handler reads a field of the failure,
                     // `err.kind`, the failure itself is held beside it, as `$err$f`.)
-                    Expr::Lambda(ps, _) => {
+                    Expr::Lambda(ps, _, _, _) => {
                         self.u("ER");
                         self.fail_vars.push((ps.first().cloned().unwrap_or_default(), false));
                         let run = self.expr(b);
@@ -1329,6 +1360,24 @@ impl Gen {
                             "failed" => format!("(FLR({t})!=null)"),
                             _ => format!("FLR({t})"),
                         };
+                    }
+                    "progress" => {
+                        if self.server_mode {
+                            self.u("SOFF");
+                            return format!("SOFFP({})", self.args(args));
+                        }
+                        self.u("AC");
+                        let t = self.target(args);
+                        return format!("PRG({t})");
+                    }
+                    "cancelled" if self.server_mode => {
+                        self.u("SOFF");
+                        return "SOFFC()".into();
+                    }
+                    "cancel" if !self.server_mode => {
+                        self.u("AC");
+                        let t = self.target(args);
+                        return format!("ACC({t})");
                     }
                     "refresh" => return format!("({}.r.v++)", self.target(args)),
                     "uid" => return "crypto.randomUUID()".into(),
@@ -1540,6 +1589,25 @@ impl Gen {
                         self.u("BY");
                         return format!("BY({})", self.args(args));
                     }
+                    "data$bytes" => {
+                        self.u("BY");
+                        return format!("BYB({})", self.args(args));
+                    }
+                    "int" if self.lookup(n).is_none() && args.len() == 1 => {
+                        return format!("Math.trunc({})", self.expr(&args[0]));
+                    }
+                    "i32" if self.lookup(n).is_none() && args.len() == 1 => {
+                        return format!("(({})|0)", self.expr(&args[0]));
+                    }
+                    "u32" if self.lookup(n).is_none() && args.len() == 1 => {
+                        return format!("(({})>>>0)", self.expr(&args[0]));
+                    }
+                    "f64" if self.lookup(n).is_none() && args.len() == 1 => {
+                        return format!("(+({}))", self.expr(&args[0]));
+                    }
+                    "f32" if self.lookup(n).is_none() && args.len() == 1 => {
+                        return format!("Math.fround({})", self.expr(&args[0]));
+                    }
                     // `title("(3) Inbox")`, `badge(3)`: the page's title, and the number on the app's icon.
                     "title" | "badge" => {
                         self.u("TTL");
@@ -1708,6 +1776,21 @@ impl Gen {
                             format!("{}({a})", if m == "hex" { "BYH" } else { "BYB" })
                         }
                     };
+                }
+                if let Some(kind) = TypedKind::from_name(ns) {
+                    if self.lookup(ns).is_none() {
+                        let ctor = kind.js_ctor();
+                        let a = self.args(args);
+                        return match m.as_str() {
+                            "new" => format!("new {ctor}({a})"),
+                            "of" => format!("{ctor}.from({a})"),
+                            "shared" => format!(
+                                "((g=>(g.__motew===undefined&&typeof WSL!=\"undefined\"&&WSL(),g.__motews?g.__motews({},{a}):new {ctor}({a})))(globalThis))",
+                                json_str(kind.name())
+                            ),
+                            _ => format!("new {ctor}({a})"),
+                        };
+                    }
                 }
                 // Passkeys, the page's half: `navigator.credentials` (runtime/page/passkey.mote).
                 if ns == "passkey" && self.lookup(ns).is_none() {
@@ -2259,7 +2342,10 @@ impl Gen {
                     let a = self.args(args);
                     return self.wait(format!("TRE({a})"));
                 }
-                if ns == "screen" && self.lookup(ns).is_none() && matches!(m.as_str(), "print" | "fullscreen" | "open" | "close") {
+                if ns == "screen"
+                    && self.lookup(ns).is_none()
+                    && matches!(m.as_str(), "print" | "fullscreen" | "open" | "close")
+                {
                     let f = match m.as_str() {
                         "print" => "SCP",
                         "fullscreen" => "SCF",
@@ -2858,6 +2944,9 @@ impl Gen {
             if tables::MUTATING.contains(&m.as_str()) {
                 self.write(recv, false);
             }
+            if m == "toArray" && args.is_empty() {
+                return format!("Array.from({})", self.expr(recv));
+            }
             // A number of several bytes, read from bytes or written into them.
             let kind =
                 |a: Option<&Expr>| matches!(a, Some(Expr::Str(k)) if crate::types::BYTES_KINDS.contains(&k.as_str()));
@@ -2923,6 +3012,17 @@ impl Gen {
         }
         if let Expr::Id(n, _) = callee {
             let func = matches!(self.lookup(n), Some(K::Func));
+            if func {
+                if let Some(muts) = self.fn_muts.get(n).cloned() {
+                    for (i, is_mut) in muts.into_iter().enumerate() {
+                        if is_mut {
+                            if let Some(arg) = args.get(i) {
+                                self.write(arg, false);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(f) = self.bid(n, |k| matches!(k, K::Func)).filter(|_| func) {
                 let mut srcs = BTreeSet::new();
                 args.iter().for_each(|a| self.srcs_into(a, &mut srcs));
@@ -2941,7 +3041,20 @@ impl Gen {
             // A `server fn` called from the page: its name and arguments go to the back end.
             if func && !self.server_mode && !self.in_kit && self.server_fns.contains(n) {
                 self.u("RPC");
-                let js = format!("RPC(\"{n}\",[{}]{})", self.args(args), self.rpc_token());
+                let js = if self.server_off_fns.contains(n) {
+                    let act = match &self.cur_action {
+                        Some(a) => format!(",act:${a}"),
+                        None => String::new(),
+                    };
+                    let tok = match (self.newest, self.tok) {
+                        (1, _) => ",this",
+                        (2, true) => ",this",
+                        _ => "",
+                    };
+                    format!("RPC(\"{n}\",[{}],{{stream:1{act}}}{tok})", self.args(args))
+                } else {
+                    format!("RPC(\"{n}\",[{}]{})", self.args(args), self.rpc_token())
+                };
                 return self.wait(js);
             }
             if func && !self.in_kit && self.off_fns.contains(n) && self.can_off && self.can_await {
@@ -3123,7 +3236,7 @@ impl Gen {
     pub fn model_checks(&mut self, m: &crate::model::Info, page: bool) -> String {
         let wall = std::mem::replace(&mut self.wall, self.scopes.len());
         self.push();
-        self.bind("row", K::Param);
+        self.bind("row", K::Param(true));
         let mut out = Vec::new();
         for (e, why, reads) in m.checks.iter().filter(|c| !(page && m.hides(&c.2))) {
             let on_row = |n: &str| {
@@ -3173,7 +3286,7 @@ impl Gen {
     pub fn stmt(&mut self, s: &Stmt) -> String {
         let pos = match s {
             Stmt::Let(_, _, p) | Stmt::Assign(_, _, _, p) | Stmt::Expr(_, p) | Stmt::Atomic(_, p) => Some(*p),
-            Stmt::If(c, _, _) | Stmt::While(c, _) | Stmt::For(_, c, _) | Stmt::Return(Some(c)) => {
+            Stmt::If(c, _, _) | Stmt::While(c, _) | Stmt::For(_, c, _, _) | Stmt::Return(Some(c)) => {
                 crate::types::leftmost(c)
             }
             _ => None,
@@ -3228,7 +3341,7 @@ impl Gen {
                 let t = match target {
                     Expr::Id(n, ipos) => match self.lookup(n) {
                         Some(K::State) => format!("${n}.v"),
-                        Some(K::Local(_) | K::Param | K::Derive(_)) => format!("${n}"),
+                        Some(K::Local(_) | K::Param(_) | K::MutParam | K::Derive(_)) => format!("${n}"),
                         Some(_) => {
                             self.err(*ipos, "H032", &format!("`{n}` can't be assigned"), None);
                             format!("${n}")
@@ -3277,7 +3390,7 @@ impl Gen {
                 let e = els.as_ref().map(|e| format!("else{{{}}}", self.stmts(e))).unwrap_or_default();
                 format!("{pre}if({c}){{{t}}}{e}")
             }
-            Stmt::For(v, it, body) => {
+            Stmt::For(v, it, body, pos) => {
                 let i = self.expr(it);
                 let pre = self.drain();
                 let srcs = self.srcs(it);
@@ -3285,7 +3398,13 @@ impl Gen {
                 self.bind(v, K::Local(srcs));
                 let b = self.stmts(body);
                 self.pop();
-                format!("{pre}for(const ${v} of {i}){{{b}}}")
+                if self.index_fors.contains(pos) {
+                    let a = self.fresh();
+                    let k = self.fresh();
+                    format!("{pre}for(let {a}={i},{k}=0;{k}<{a}.length;{k}++){{const ${v}={a}[{k}];{b}}}")
+                } else {
+                    format!("{pre}for(const ${v} of {i}){{{b}}}")
+                }
             }
             Stmt::While(c, body) => {
                 let c = self.expr(c);
@@ -3342,7 +3461,7 @@ impl Gen {
             // In a block, `it` is what the event hands over (unless the page has an `it` of its own).
             Expr::Block(ss) if payload.is_some() && self.lookup("it").is_none() && names_it(ss) => {
                 self.push();
-                self.bind("it", K::Param);
+                self.bind("it", K::Param(true));
                 let b = self.stmts(ss);
                 self.pop();
                 format!("const $it={};{b}", payload.unwrap_or(""))
@@ -3562,7 +3681,7 @@ impl Gen {
                 // A prop is written through the caller, when the caller gave
                 // something that can be written (`Switch on=dark`).
                 Some(K::Prop) => true,
-                Some(K::Item(_) | K::Local(_) | K::Param | K::Derive(_)) => depth > 0,
+                Some(K::Item(_) | K::Local(_) | K::Param(_) | K::MutParam | K::Derive(_)) => depth > 0,
                 _ => false,
             },
             _ => false,
@@ -3578,11 +3697,370 @@ impl Gen {
         self.bind(name, K::Derive(Vec::new()));
     }
 
+    /// Computes interprocedural state-flow taint for top-level `fn` parameters: a parameter
+    /// `(name, i)` is tainted iff a non-plain `state` or component `prop` can flow into it
+    /// (directly, through derives/locals/calls, or when the fn is passed as a callback value).
+    /// This keeps H030 consistent across entry points regardless of unrelated `state` declarations.
+    pub fn compute_param_taint(&mut self, items: &[Item], view: &[Node]) {
+        let mut non_plain: HashSet<String> = HashSet::new();
+        let mut has_any_state = false;
+        let mut top_fns: HashMap<String, (Vec<String>, Vec<bool>, Vec<Stmt>, bool)> = HashMap::new();
+        for it in items {
+            match it {
+                Item::State { name, pos, .. } if !self.plain.contains(pos) => {
+                    non_plain.insert(name.clone());
+                    has_any_state = true;
+                }
+                Item::Component { body, .. } => {
+                    if body.items.iter().any(|c| matches!(c, Item::State { pos, .. } if !self.plain.contains(pos))) {
+                        has_any_state = true;
+                    }
+                }
+                Item::Func { name, params, muts, body, pure, .. } => {
+                    top_fns.insert(name.clone(), (params.clone(), muts.clone(), body.clone(), *pure));
+                }
+                _ => {}
+            }
+        }
+        if !has_any_state {
+            return;
+        }
+        fn expr_tainted(e: &Expr, tv: &HashSet<String>, in_fn: bool) -> bool {
+            match e {
+                Expr::Id(n, _) => tv.contains(n),
+                Expr::Member(o, _, _)
+                | Expr::Index(o, _)
+                | Expr::Unary(_, o)
+                | Expr::Spread(o)
+                | Expr::Typed(o, _)
+                | Expr::Try(o) => expr_tainted(o, tv, in_fn),
+                Expr::Bin(_, a, b) | Expr::Cond(_, a, b) | Expr::Else(a, b) => {
+                    expr_tainted(a, tv, in_fn) || expr_tainted(b, tv, in_fn)
+                }
+                Expr::Array(xs) => xs.iter().any(|x| expr_tainted(x, tv, in_fn)),
+                Expr::Object(fs) => fs.iter().any(|(_, x)| expr_tainted(x, tv, in_fn)),
+                Expr::Lambda(_, _, _, b) => expr_tainted(b, tv, in_fn),
+                Expr::Call(c, args) => {
+                    if !in_fn {
+                        expr_tainted(c, tv, in_fn) || args.iter().any(|a| expr_tainted(a, tv, in_fn))
+                    } else if let Expr::Member(o, m, _) = &**c {
+                        matches!(m.as_str(), "find" | "filter" | "at" | "slice" | "concat" | "values" | "entries")
+                            && expr_tainted(o, tv, in_fn)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        fn scan_expr(
+            e: &Expr,
+            tv: &HashSet<String>,
+            in_fn: bool,
+            top_fns: &HashMap<String, (Vec<String>, Vec<bool>, Vec<Stmt>, bool)>,
+            tainted: &mut HashSet<(String, usize)>,
+        ) {
+            match e {
+                Expr::Call(c, args) => {
+                    if let Expr::Id(f, _) = &**c {
+                        if let Some((_, muts, _, _)) = top_fns.get(f) {
+                            for (i, a) in args.iter().enumerate() {
+                                if !muts.get(i).copied().unwrap_or(false) && expr_tainted(a, tv, in_fn) {
+                                    tainted.insert((f.clone(), i));
+                                }
+                            }
+                            for a in args {
+                                scan_expr(a, tv, in_fn, top_fns, tainted);
+                            }
+                            return;
+                        }
+                    }
+                    scan_expr(c, tv, in_fn, top_fns, tainted);
+                    for a in args {
+                        scan_expr(a, tv, in_fn, top_fns, tainted);
+                    }
+                }
+                Expr::Id(n, _) => {
+                    // First-class fn value reference: conservatively taint all non-`mut` params.
+                    if let Some((ps, muts, _, true)) = top_fns.get(n) {
+                        for i in 0..ps.len() {
+                            if !muts.get(i).copied().unwrap_or(false) {
+                                tainted.insert((n.clone(), i));
+                            }
+                        }
+                    }
+                }
+                Expr::Member(o, _, _) | Expr::Unary(_, o) | Expr::Spread(o) | Expr::Typed(o, _) | Expr::Try(o) => {
+                    scan_expr(o, tv, in_fn, top_fns, tainted)
+                }
+                Expr::Index(o, i) | Expr::Bin(_, o, i) | Expr::Else(o, i) => {
+                    scan_expr(o, tv, in_fn, top_fns, tainted);
+                    scan_expr(i, tv, in_fn, top_fns, tainted);
+                }
+                Expr::Cond(c, a, b) => {
+                    scan_expr(c, tv, in_fn, top_fns, tainted);
+                    scan_expr(a, tv, in_fn, top_fns, tainted);
+                    scan_expr(b, tv, in_fn, top_fns, tainted);
+                }
+                Expr::Array(xs) => {
+                    for x in xs {
+                        scan_expr(x, tv, in_fn, top_fns, tainted);
+                    }
+                }
+                Expr::Object(fs) => {
+                    for (_, x) in fs {
+                        scan_expr(x, tv, in_fn, top_fns, tainted);
+                    }
+                }
+                Expr::Tpl(parts) => {
+                    for p in parts {
+                        if let crate::ast::TplE::Code(x) = p {
+                            scan_expr(x, tv, in_fn, top_fns, tainted);
+                        }
+                    }
+                }
+                Expr::Lambda(ps, _, _, b) => {
+                    let mut inner = tv.clone();
+                    for p in ps {
+                        inner.remove(p);
+                    }
+                    scan_expr(b, &inner, in_fn, top_fns, tainted);
+                }
+                Expr::Block(ss) => {
+                    let mut inner = tv.clone();
+                    scan_stmts(ss, &mut inner, in_fn, top_fns, tainted);
+                }
+                _ => {}
+            }
+        }
+        fn scan_stmts(
+            ss: &[Stmt],
+            tv: &mut HashSet<String>,
+            in_fn: bool,
+            top_fns: &HashMap<String, (Vec<String>, Vec<bool>, Vec<Stmt>, bool)>,
+            tainted: &mut HashSet<(String, usize)>,
+        ) {
+            for s in ss {
+                match s {
+                    Stmt::Let(n, e, _) => {
+                        scan_expr(e, tv, in_fn, top_fns, tainted);
+                        if expr_tainted(e, tv, in_fn) {
+                            tv.insert(n.clone());
+                        } else {
+                            tv.remove(n);
+                        }
+                    }
+                    Stmt::Assign(a, _, b, _) => {
+                        scan_expr(a, tv, in_fn, top_fns, tainted);
+                        scan_expr(b, tv, in_fn, top_fns, tainted);
+                        if let Expr::Id(n, _) = a {
+                            if expr_tainted(b, tv, in_fn) {
+                                tv.insert(n.clone());
+                            }
+                        }
+                    }
+                    Stmt::Expr(e, _) | Stmt::Return(Some(e)) => scan_expr(e, tv, in_fn, top_fns, tainted),
+                    Stmt::If(c, t, e) => {
+                        scan_expr(c, tv, in_fn, top_fns, tainted);
+                        let mut tv_t = tv.clone();
+                        scan_stmts(t, &mut tv_t, in_fn, top_fns, tainted);
+                        if let Some(e) = e {
+                            let mut tv_e = tv.clone();
+                            scan_stmts(e, &mut tv_e, in_fn, top_fns, tainted);
+                        }
+                    }
+                    Stmt::For(v, it, b, _) => {
+                        scan_expr(it, tv, in_fn, top_fns, tainted);
+                        let mut tv_b = tv.clone();
+                        if expr_tainted(it, tv, in_fn) {
+                            tv_b.insert(v.clone());
+                        } else {
+                            tv_b.remove(v);
+                        }
+                        scan_stmts(b, &mut tv_b, in_fn, top_fns, tainted);
+                    }
+                    Stmt::While(c, b) => {
+                        scan_expr(c, tv, in_fn, top_fns, tainted);
+                        let mut tv_b = tv.clone();
+                        scan_stmts(b, &mut tv_b, in_fn, top_fns, tainted);
+                    }
+                    Stmt::Atomic(b, _) => scan_stmts(b, tv, in_fn, top_fns, tainted),
+                    _ => {}
+                }
+            }
+        }
+        fn scan_nodes(
+            ns: &[Node],
+            tv: &HashSet<String>,
+            top_fns: &HashMap<String, (Vec<String>, Vec<bool>, Vec<Stmt>, bool)>,
+            tainted: &mut HashSet<(String, usize)>,
+        ) {
+            let mut cur = tv.clone();
+            for n in ns {
+                match n {
+                    Node::El(el) => {
+                        if let Some(t) = &el.text {
+                            scan_expr(t, &cur, false, top_fns, tainted);
+                        }
+                        for a in el.attrs.iter().chain(el.pseudo.iter().flat_map(|p| p.1.iter())) {
+                            scan_expr(&a.val, &cur, false, top_fns, tainted);
+                        }
+                        scan_nodes(&el.children, &cur, top_fns, tainted);
+                    }
+                    Node::Task(ss, _) => {
+                        let mut inner = cur.clone();
+                        scan_stmts(ss, &mut inner, false, top_fns, tainted);
+                    }
+                    Node::Timer { ms, body, .. } | Node::Watch { on: ms, body, .. } => {
+                        scan_expr(ms, &cur, false, top_fns, tainted);
+                        let mut inner = cur.clone();
+                        scan_stmts(body, &mut inner, false, top_fns, tainted);
+                    }
+                    Node::Shortcut { act, .. } => scan_expr(act, &cur, false, top_fns, tainted),
+                    Node::Let(name, e, _) => {
+                        scan_expr(e, &cur, false, top_fns, tainted);
+                        if expr_tainted(e, &cur, false) {
+                            cur.insert(name.clone());
+                        } else {
+                            cur.remove(name);
+                        }
+                    }
+                    Node::Route { body, .. } => scan_nodes(body, &cur, top_fns, tainted),
+                    Node::If(c, a, b, _) => {
+                        scan_expr(c, &cur, false, top_fns, tainted);
+                        scan_nodes(a, &cur, top_fns, tainted);
+                        scan_nodes(b, &cur, top_fns, tainted);
+                    }
+                    Node::For { var, iter, key, virt, body, .. } => {
+                        scan_expr(iter, &cur, false, top_fns, tainted);
+                        let mut inner = cur.clone();
+                        if expr_tainted(iter, &cur, false) {
+                            inner.insert(var.clone());
+                        } else {
+                            inner.remove(var);
+                        }
+                        if let Some(k) = key {
+                            scan_expr(k, &inner, false, top_fns, tainted);
+                        }
+                        for e in virt.iter().flat_map(|v| v.size.iter().chain(&v.sticky)) {
+                            scan_expr(e, &inner, false, top_fns, tainted);
+                        }
+                        scan_nodes(body, &inner, top_fns, tainted);
+                    }
+                    Node::Start(_) => {}
+                }
+            }
+        }
+        // Propagate top-level derives to fixed point.
+        let mut root_tv = non_plain;
+        loop {
+            let before = root_tv.len();
+            for it in items {
+                if let Item::Derive { name, expr, .. } = it {
+                    if expr_tainted(expr, &root_tv, false) {
+                        root_tv.insert(name.clone());
+                    }
+                }
+            }
+            if root_tv.len() == before {
+                break;
+            }
+        }
+        let mut tainted: HashSet<(String, usize)> = HashSet::new();
+        // Seed from top-level derives, resources, actions, components, and view.
+        for it in items {
+            match it {
+                Item::State { init: e, .. } | Item::Derive { expr: e, .. } | Item::Resource { expr: e, .. } => {
+                    scan_expr(e, &root_tv, false, &top_fns, &mut tainted);
+                }
+                Item::Func { params, body, pure: false, .. } => {
+                    let mut tv = root_tv.clone();
+                    for p in params {
+                        tv.remove(p);
+                    }
+                    scan_stmts(body, &mut tv, false, &top_fns, &mut tainted);
+                }
+                Item::Component { params, body, .. } => {
+                    let mut ctv = root_tv.clone();
+                    for p in params {
+                        ctv.insert(p.clone());
+                    }
+                    for cit in &body.items {
+                        if let Item::State { name, pos, .. } = cit {
+                            if !self.plain.contains(pos) {
+                                ctv.insert(name.clone());
+                            } else {
+                                ctv.remove(name);
+                            }
+                        }
+                    }
+                    loop {
+                        let before = ctv.len();
+                        for cit in &body.items {
+                            if let Item::Derive { name, expr, .. } = cit {
+                                if expr_tainted(expr, &ctv, false) {
+                                    ctv.insert(name.clone());
+                                }
+                            }
+                        }
+                        if ctv.len() == before {
+                            break;
+                        }
+                    }
+                    for cit in &body.items {
+                        match cit {
+                            Item::State { init: e, .. }
+                            | Item::Derive { expr: e, .. }
+                            | Item::Resource { expr: e, .. } => {
+                                scan_expr(e, &ctv, false, &top_fns, &mut tainted);
+                            }
+                            Item::Func { body, pure, .. } => {
+                                let mut tv = ctv.clone();
+                                scan_stmts(body, &mut tv, *pure, &top_fns, &mut tainted);
+                            }
+                            _ => {}
+                        }
+                    }
+                    scan_nodes(&body.view, &ctv, &top_fns, &mut tainted);
+                }
+                _ => {}
+            }
+        }
+        scan_nodes(view, &root_tv, &top_fns, &mut tainted);
+        // Fixed-point propagation through pure top-level fns.
+        loop {
+            let before = tainted.len();
+            for (fname, (params, muts, body, pure)) in &top_fns {
+                if !*pure {
+                    continue;
+                }
+                let mut tv = root_tv.clone();
+                for (i, p) in params.iter().enumerate() {
+                    if !muts.get(i).copied().unwrap_or(false) && tainted.contains(&(fname.clone(), i)) {
+                        tv.insert(p.clone());
+                    } else {
+                        tv.remove(p);
+                    }
+                }
+                scan_stmts(body, &mut tv, true, &top_fns, &mut tainted);
+            }
+            if tainted.len() == before {
+                break;
+            }
+        }
+        self.tainted_params = tainted;
+    }
+
     pub fn items(&mut self, items: &[Item], out: &mut String) {
         for it in items {
             let (name, k, pos) = match it {
                 Item::State { name, pos, .. } => (name, K::State, *pos),
-                Item::Func { name, pos, .. } => (name, K::Func, *pos),
+                Item::Func { name, muts, pos, .. } => {
+                    if muts.iter().any(|&m| m) {
+                        self.fn_muts.insert(name.clone(), muts.clone());
+                    }
+                    (name, K::Func, *pos)
+                }
                 Item::Component { name, params, pos, .. } => (name, K::Comp(params.clone()), *pos),
                 Item::Derive { name, pos, .. } | Item::Resource { name, pos, .. } => {
                     if self.scopes.last().unwrap().contains_key(name) {
@@ -3766,7 +4244,22 @@ impl Gen {
                 self.bind(name, K::Derive(Vec::new()));
             }
         }
+        let skip_owned = !self.server_mode && self.scopes.len() == 1 && !self.split_plan.is_empty();
+        self.emit_fns_and_comps(items, skip_owned, out);
+    }
+
+    pub fn emit_fns_and_comps(&mut self, items: &[Item], skip_owned: bool, out: &mut String) {
         for it in items {
+            if skip_owned {
+                match it {
+                    Item::Func { name, .. } | Item::Component { name, .. }
+                        if self.split_plan.owned_by.contains_key(name) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             // A plain fn nothing reaches yet is in no page and no back end. It is written here all
             // the same, and thrown away: for what that finds wrong with it (a name there is none of,
             // a write in a fn), but not that it does what only the back end can.
@@ -3819,7 +4312,7 @@ impl Gen {
                     (self.can_await, self.awaited) = (true, false);
                     self.push();
                     for p in params {
-                        self.bind(p, K::Param);
+                        self.bind(p, K::Param(false));
                     }
                     let at = part(body, "at$");
                     // (An address that is one of its parameters is the caller's to give, and is not sent.)
@@ -3847,7 +4340,7 @@ impl Gen {
                 // The program's own push handler runs in the service worker, not in the page: it is
                 // written into a file of its own (`push.js`, sw.rs), and the page carries none of it.
                 Item::Func { name, .. } if name.starts_with("on$push$received$") && !self.sw => {}
-                Item::Func { name, params, body, pure, pos, thread, newest, .. } => {
+                Item::Func { name, params, muts, body, pure, pos, thread, newest, .. } => {
                     self.pos = *pos;
                     let (w, p, c, a) = (self.write_ok, self.pure, self.can_await, self.awaited);
                     (self.write_ok, self.pure, self.can_await, self.awaited) = (!*pure, *pure, true, false);
@@ -3867,8 +4360,15 @@ impl Gen {
                     let me = self.bid(name, |k| matches!(k, K::Func));
                     self.cur = Summary::default();
                     self.push();
-                    for p in params {
-                        self.bind(p, K::Param);
+                    for (i, p) in params.iter().enumerate() {
+                        let k = if muts.get(i).copied().unwrap_or(false) {
+                            K::MutParam
+                        } else if self.scopes.len() == 2 {
+                            K::Param(self.tainted_params.contains(&(name.clone(), i)))
+                        } else {
+                            K::Param(!self.all_states().is_empty())
+                        };
+                        self.bind(p, k);
                     }
                     // (Inside its own body an action's name is itself: what a write that is refused
                     // later is handed, to keep the failure on.)
@@ -3922,10 +4422,7 @@ impl Gen {
                         (false, _) => {
                             let run = told(self, false, format!("()=>{{{b}}}")).unwrap_or(b.clone());
                             // (A fn that says `wasm` goes into the module as soon as it is there: `wasm.rs`.)
-                            let wasm = match crate::wasm::ROOTS.with(|r| r.borrow().get(name).copied()) {
-                                Some(i) if *pure => format!("{{const g=globalThis;if(g.__motew===undefined&&typeof WSL!=\"undefined\")WSL();if(g.__motew){{const r=g.__motewe({i},[{ps}]);if(r!==g.__motewe)return r}}}}"),
-                                _ => String::new(),
-                            };
+                            let wasm = if *pure { crate::wasm::entry_js(name, params) } else { String::new() };
                             format!("function ${name}({ps}){{{wasm}{run}}}")
                         }
                         (true, true) => format!("async function ${name}({ps}){{{b}}}"),
@@ -4287,7 +4784,7 @@ pub(crate) fn declared(params: &[String], body: &[Stmt]) -> HashSet<String> {
                         stmts(e, out)
                     }
                 }
-                Stmt::For(v, _, b) => {
+                Stmt::For(v, _, b, _) => {
                     out.insert(v.clone());
                     stmts(b, out)
                 }
@@ -4299,7 +4796,7 @@ pub(crate) fn declared(params: &[String], body: &[Stmt]) -> HashSet<String> {
     let mut out: HashSet<String> = params.iter().cloned().collect();
     stmts(body, &mut out);
     walk_stmts(body, &mut |e| {
-        if let Expr::Lambda(ps, _) = e {
+        if let Expr::Lambda(ps, _, _, _) = e {
             out.extend(ps.iter().cloned());
         }
     });
@@ -4322,7 +4819,7 @@ pub fn local_names(body: &Body) -> HashSet<String> {
                         lets(e, out)
                     }
                 }
-                Stmt::For(v, _, b) => {
+                Stmt::For(v, _, b, _) => {
                     out.insert(v.clone());
                     lets(b, out)
                 }
@@ -4333,7 +4830,7 @@ pub fn local_names(body: &Body) -> HashSet<String> {
     }
     fn see(e: &Expr, out: &mut HashSet<String>) {
         walk(e, &mut |x| match x {
-            Expr::Lambda(ps, _) => out.extend(ps.iter().cloned()),
+            Expr::Lambda(ps, _, _, _) => out.extend(ps.iter().cloned()),
             Expr::Block(ss) => lets(ss, out),
             _ => {}
         })
@@ -4484,7 +4981,7 @@ fn off_refusal(body: &Body, name: &str, shown: &str, words: bool) -> (String, St
         Some(Item::Resource { .. }) => {
             return (format!("`{name}` is a resource of the page's, which a worker has none of"), pass)
         }
-        Some(Item::Func { thread: 3..=10 | 13 | 14, .. }) => {
+        Some(Item::Func { thread: 3..=10 | 13 | 14 | SERVER_OFF, .. }) => {
             return (
                 format!("`{name}` is the back end's, and a worker does not call the back end"),
                 "call it in the action, and hand the off fn what it answered".into(),

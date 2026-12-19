@@ -6,6 +6,16 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **Route-level code splitting for pages.** Standard builds (`mote build`) and `mote dev` now split non-trivial top-level `route` arms — along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) exclusive to that route — into hashed ES module chunks (`assets/r.<slug>.<hash>.js`) loaded on demand via `import()`, with `<link rel=modulepreload>` for `/` and full `policy=strict` CSP/Permissions-Policy and `routes=paths` support (`--single` stays inline; [Routes](docs/markup.md#routes)).
+
+- **Typed numeric lists (`f64[]`, `i32[]`, `f32[]`, `u32[]`), integer types, `mut` parameters, and WASM zero-copy / in-place updates.** Construct typed arrays via `f64.new(n)`, `f64.of([...])`, or `f64.shared(n)` (persistent WASM linear-memory views backed by a non-mutating `WeakMap`); `int`/`i32`/`u32`/`f32`/`f64` stay native in `wasm fn` with hoisted `(data_ptr, len)` locals and a direct JS-to-WASM fast path; `mut` parameters (`fn f(mut xs: f64[])`) allow in-place writes in both JS (notifying `state` when called from an `action`) and WASM (in-place write-back and zero-duplication return); `for x in xs` over arrays, typed arrays, and bytes compiles to an indexed `for` loop; H030 checks are now consistent across entry points via interprocedural state-flow analysis ([Types](docs/language.md#types)).
+
+- **Headless execution and library builds (`mote run`, `mote build --lib`).** Run any top-level `fn` headless in Bun with JSON arguments (`mote run file.mote --fn name --args args.json`) or emit a standalone ES module (`mote build file.mote --lib --out mod.mjs`) without launching a browser ([mote run](docs/cli.md#mote-run)).
+
+- **Off-thread long `server off fn`s with streaming progress and cancellation.** `server off fn` runs on a Bun Worker thread so heavy work never blocks other RPCs or `SIGTERM`, with `progress(v)` and `cancelled()` on the back end and `progress(action)` and `cancel(action)` on the page ([server off fn](docs/back-end.md#server-off-fn)).
+
+- **Text and bytes `data ... from`, lambda return types and block bodies, and `xlsx.write` column widths.** `data page: text from "./file.html"` and `data raw: bytes from "./file.bin"` embed files on page and back end; lambdas accept return types `(a: T): R => ...` and multi-statement block bodies `x => { let ...; return ... }`; `xlsx.write` accepts `widths: number[]` per sheet alongside `columns: [{width}]` and `freeze` ([Types](docs/language.md#types), [Tables](docs/tables.md)).
+
 - **With the rooms of calls in Postgres, a join asked twice at once no
   longer faults.** Two joins of one id that waited for the database
   together (a page asks as its line opens and again once it is open, or two
