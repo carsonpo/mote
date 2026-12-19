@@ -2102,10 +2102,15 @@ fn compile_lib_and_server_off_fn_work() {
             "    if i % 10 == 0 progress({i, n})\n",
             "    i += 1\n",
             "  return acc\n",
+            "server fn viaPlain(n: number): number requires anyone\n",
+            "  return heavy(n)? + 1\n",
             "state out = 0\n",
             "action go\n",
             "  out = heavy(100)?\n",
+            "action goPlain\n",
+            "  out = viaPlain(100)?\n",
             "button \"Run\" press=go\n",
+            "button \"Plain\" press=goPlain\n",
             "button \"Stop\" press={cancel(go)}\n",
             "text `${out} ${JSON.stringify(progress(go))}`\n",
         ),
@@ -2116,7 +2121,12 @@ fn compile_lib_and_server_off_fn_work() {
     assert!(lib.js.contains("export {") && lib.js.contains("$add as add"), "{}", lib.js);
     let built = crate::build::compile(&entry, crate::build::Mode::Single).unwrap();
     assert!(built.html.contains("PRG($go)") && built.html.contains("ACC($go)"), "{}", built.html);
+    // Host properties on ReadableStreamDefaultReader chunks (`chunk.value`) and AbortController
+    // (`stop.abort()`) must never be renamed by `short` aliases in the page runtime.
+    assert!(built.html.contains(".value,{stream:true})") && built.html.contains(".abort()"), "{}", built.html);
+    assert!(!built.html.contains(".ab()"), "{}", built.html);
     let srv = built.server.unwrap().0;
     assert!(srv.contains("const SOWS=") && srv.contains("SOFFR("), "{srv}");
+    assert!(srv.contains("async function $viaPlain(") && srv.contains("SOFFR(\"heavy\",[$n],null,false)"), "{srv}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2828,8 +2828,8 @@ fn finish(
                 "SQ", "RE", "TXB", "RPC", "LV", "WK", "WX", "SY", "HT", "SE", "FT", "ZP", "IM", "PB", "SH", "SN", "MP",
                 "AU", "A2", "KEM", "POW", "PKY", "TRY", "NT", "NTK", "NTO", "NTE", "NTSO", "RTC", "RTCA", "RTA", "RTF",
                 "RTT", "RTH", "RTP", "RTPL", "RTQ", "GO", "UNS", "SC", "SCK", "SCI", "SCP", "SCF", "SCW", "SCO", "SCC",
-                "AG", "AHP", "APU", "APB", "APH", "CSP", "FH", "FR", "UG", "WD", "MD", "MWS", "MDKS", "MDS", "LVR",
-                "FUP", "NW", "NWS", "AC", "PD", "RC",
+                "AG", "AHP", "APU", "APB", "APH", "CSP", "FH", "FR", "UG", "WD", "MD", "MW", "MDK", "MDL", "MDM",
+                "MDQ", "LVR", "ACT", "ASM", "FUP", "NW", "NWS", "AC", "PD", "RC",
             ];
             let mut chunk_has_ch = false;
             for draft in &mut g.split_chunks {
@@ -3038,8 +3038,10 @@ fn finish(
                 let (shell_rt_clean, _) = crate::srcmap::strip(&shell_rt);
                 let (decls_clean, _) = crate::srcmap::strip(&decls);
                 let (start_clean, _) = crate::srcmap::strip(&start);
-                let shell_decls =
+                let mut shell_decls =
                     crate::split::top_level_decls(&format!("{rew}{shell_rt_clean}{start_clean}{decls_clean}"));
+                // `HARDEN` (`function MOTEH(){…}`) is prepended to the shell script later.
+                shell_decls.insert("MOTEH".to_string());
                 let mut bridge_exports: BTreeSet<String> = BTreeSet::new();
                 let mut needs_live_core = false;
                 let drafts = std::mem::take(&mut g.split_chunks);
@@ -3155,6 +3157,7 @@ fn finish(
         s.js = crate::js::server_loads(&body, matches!(mode, Mode::Dev | Mode::Test));
         s.usage = usage;
         s.server_fns = servers.clone();
+        s.server_off_fns = g.server_off_fns.clone();
         s.server_only = server_only.clone();
         s.server_needs = server_needs.clone();
         s.async_fns = g.async_fns.clone();

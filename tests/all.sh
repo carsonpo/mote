@@ -94,6 +94,21 @@ real_newest() {
   wait $pid 2>/dev/null
 }
 
+# `server off fn` from a built page: live progress, final result, cancel(action), and a plain
+# `server fn` dispatching a `server off fn` onto a Worker without blocking the main thread.
+real_server_off() {
+  out="$here/out"
+  rm -rf "$out/server_off" "$out/server_off-data"
+  "$mote" build "$here/server_off/app.mote" --out "$out/server_off" >/dev/null
+  taken 8660 && return
+  (cd "$out/server_off" && MOTE_DATA="$out/server_off-data" exec bun server/main.js --port 8660 >/dev/null 2>&1) &
+  pid=$!
+  ready "$pid" 8660
+  node "$here/real.mjs" http://localhost:8660/ "$here/server_off.real.mjs" 2>&1
+  kill $pid 2>/dev/null
+  wait $pid 2>/dev/null
+}
+
 # A dialog closed and opened again at once, each way one is closed.
 real_dialog_again() {
   "$mote" build "$here/dialog_again/app.mote" --out "$here/out/dialog_again" --single >/dev/null

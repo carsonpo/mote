@@ -12,7 +12,7 @@ change what a program means, and says so here.
 
 - **Headless execution and library builds (`mote run`, `mote build --lib`).** Run any top-level `fn` headless in Bun with JSON arguments (`mote run file.mote --fn name --args args.json`) or emit a standalone ES module (`mote build file.mote --lib --out mod.mjs`) without launching a browser ([mote run](docs/cli.md#mote-run)).
 
-- **Off-thread long `server off fn`s with streaming progress and cancellation.** `server off fn` runs on a Bun Worker thread so heavy work never blocks other RPCs or `SIGTERM`, with `progress(v)` and `cancelled()` on the back end and `progress(action)` and `cancel(action)` on the page ([server off fn](docs/back-end.md#server-off-fn)).
+- **Off-thread long `server off fn`s with streaming progress and cancellation.** `server off fn` runs on a Bun Worker thread (both when called from a page and when called from another `server fn`) so heavy work never blocks other RPCs or `SIGTERM`, with `progress(v)` and `cancelled()` on the back end and `progress(action)` and `cancel(action)` on the page ([server off fn](docs/back-end.md#server-off-fn)).
 
 - **Text and bytes `data ... from`, lambda return types and block bodies, and `xlsx.write` column widths.** `data page: text from "./file.html"` and `data raw: bytes from "./file.bin"` embed files on page and back end; lambdas accept return types `(a: T): R => ...` and multi-statement block bodies `x => { let ...; return ... }`; `xlsx.write` accepts `widths: number[]` per sheet alongside `columns: [{width}]` and `freeze` ([Types](docs/language.md#types), [Tables](docs/tables.md)).
 

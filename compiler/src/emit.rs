@@ -3057,6 +3057,14 @@ impl Gen {
                 };
                 return self.wait(js);
             }
+            // A `server off fn` called from another server-side fn runs on a Worker thread too
+            // (inside a Worker itself `server_off_fns` is empty so nested calls run inline).
+            if func && self.server_mode && self.server_off_fns.contains(n) && self.can_await {
+                self.u("SOFF");
+                let a = self.args(args);
+                let js = format!("SOFFR({},[{}],null,false)", json_str(n), a);
+                return self.wait(js);
+            }
             if func && !self.in_kit && self.off_fns.contains(n) && self.can_off && self.can_await {
                 self.off_used = true;
                 self.u("WK");
@@ -4677,6 +4685,17 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
         }));
     }
     let jobs = crate::c3::jobs(body);
+    let server_off: HashSet<&String> = if !of_kit {
+        body.items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Func { name, thread: crate::ast::SERVER_OFF, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
     loop {
         let before = set.len();
         for F { scope, name, body: stmts, pure, params } in &all {
@@ -4726,6 +4745,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                             hit |= set.contains(&(whose, n.clone()))
                                 || (whose == 0
                                     && ((!*pure && off.contains(n))
+                                        || (server_off.contains(n) && !server_off.contains(name))
                                         || n == "wait"
                                         || n == "lock$"
                                         || n == "drawn"

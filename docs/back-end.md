@@ -308,6 +308,7 @@ server off fn crunch(n: number): number requires anyone
 
 - Inside a `server off fn`: call `progress(value)` to stream live progress updates to the caller, and check `cancelled()` (backed by `SharedArrayBuffer` / `Atomics`) to stop early when the client cancels, disconnects, or the server receives `SIGTERM`.
 - On the page: read `progress(action)` (reactive, reset to `none` when finished) and call `cancel(action)` to abort the in-flight run.
+- Calling a `server off fn` from another `server fn` (or a `route` / `job`) also dispatches it onto a Worker thread off the main event loop; calls from inside another `server off fn` run inline in that Worker.
 
 ## Signing in
 
