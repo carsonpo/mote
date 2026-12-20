@@ -88,8 +88,10 @@ native shell:
   routes each call and `live` WebSocket to its own host.
 - **Zero-dependency native shell**: `desktop/` is a standalone Rust shell with
   zero external crates (~445 KB on macOS) linking directly to `AppKit`,
-  `WebKit`, and `Foundation`, with full App/Edit/View/Window menu bars,
-  adaptive window backgrounds, frame autosave, and pure-Rust Retina
+  `WebKit`, and `Foundation`, with a full-bleed transparent titlebar,
+  behind-window `NSVisualEffectView` vibrancy (ready for Liquid Glass UIs),
+  native window dragging on `.mote-drag` / `[data-mote-drag]` regions,
+  App/Edit/View/Window menu bars, frame autosave, and pure-Rust Retina
   `AppIcon.icns` generation. Zero-dependency Windows (Win32 + WebView2 COM) and
   Linux (dynamic `dlopen` GTK3 + WebKit2GTK) backends sit behind the same
   `platform` interface.

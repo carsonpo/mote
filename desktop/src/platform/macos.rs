@@ -254,7 +254,8 @@ pub fn run(config: Config) -> Result<(), String> {
             );
         }
 
-        // Create NSWindow centered on screen.
+        // Create NSWindow centered on screen with seamless full-bleed transparent titlebar
+        // and native behind-window vibrancy (no flat grey title bar chrome).
         let rect = NSRect {
             origin: NSPoint { x: 0.0, y: 0.0 },
             size: NSSize {
@@ -264,34 +265,42 @@ pub fn run(config: Config) -> Result<(), String> {
         };
         let init_win: extern "C" fn(Id, Sel, NSRect, usize, usize, Bool) -> Id =
             std::mem::transmute(objc_msgSend as *const c_void);
-        // NSWindowStyleMask: Titled(1) | Closable(2) | Miniaturizable(4) | Resizable(8) = 15
+        // NSWindowStyleMask: Titled(1) | Closable(2) | Miniaturizable(4) | Resizable(8) | FullSizeContentView(1<<15)
         // NSBackingStoreBuffered = 2
+        let style_mask: usize = 1 | 2 | 4 | 8 | (1 << 15);
         let window = init_win(
             msg_id_0(cls("NSWindow"), sel("alloc")),
             sel("initWithContentRect:styleMask:backing:defer:"),
             rect,
-            15,
+            style_mask,
             2,
             NO,
         );
         msg_void_1(window, sel("setTitle:"), ns_string(&config.title));
+        msg_void_bool(window, sel("setTitlebarAppearsTransparent:"), YES);
+        // NSWindowTitleHidden = 1
+        let set_title_vis: extern "C" fn(Id, Sel, isize) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        set_title_vis(window, sel("setTitleVisibility:"), 1);
+        msg_void_bool(window, sel("setOpaque:"), NO);
+        msg_void_bool(window, sel("setHasShadow:"), YES);
+        let clear_bg = msg_id_0(cls("NSColor"), sel("clearColor"));
+        msg_void_1(window, sel("setBackgroundColor:"), clear_bg);
+
         let set_min: extern "C" fn(Id, Sel, NSSize) =
             std::mem::transmute(objc_msgSend as *const c_void);
         set_min(
             window,
             sel("setMinSize:"),
             NSSize {
-                width: 480.0,
-                height: 360.0,
+                width: 640.0,
+                height: 440.0,
             },
         );
         // NSWindowCollectionBehaviorFullScreenPrimary = 1 << 7
         let set_behav: extern "C" fn(Id, Sel, usize) =
             std::mem::transmute(objc_msgSend as *const c_void);
         set_behav(window, sel("setCollectionBehavior:"), 1 << 7);
-        // Adaptive system window background prevents a bright white flash in dark mode before first paint.
-        let bg = msg_id_0(cls("NSColor"), sel("windowBackgroundColor"));
-        msg_void_1(window, sel("setBackgroundColor:"), bg);
         msg_void_0(window, sel("center"));
         if config.smoke_ms.is_none() && !config.app_id.is_empty() {
             let save_name = format!("mote.window.{}", config.app_id);
@@ -300,7 +309,28 @@ pub fn run(config: Config) -> Result<(), String> {
             let _ = set_save(window, sel("setFrameAutosaveName:"), ns_string(&save_name));
         }
 
-        // Create WKWebView filling the window content view.
+        // Native behind-window macOS vibrancy surface (Liquid Glass / frosted wallpaper bleed-through).
+        let init_vfx: extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let vfx = init_vfx(
+            msg_id_0(cls("NSVisualEffectView"), sel("alloc")),
+            sel("initWithFrame:"),
+            rect,
+        );
+        let set_isize: extern "C" fn(Id, Sel, isize) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let set_usize: extern "C" fn(Id, Sel, usize) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        // NSVisualEffectMaterialUnderWindowBackground = 21 (adaptive light/dark frosted glass)
+        set_isize(vfx, sel("setMaterial:"), 21);
+        // NSVisualEffectBlendingModeBehindWindow = 0
+        set_isize(vfx, sel("setBlendingMode:"), 0);
+        // NSVisualEffectStateActive = 1 (stay vibrant even when inactive)
+        set_isize(vfx, sel("setState:"), 1);
+        // NSViewWidthSizable(2) | NSViewHeightSizable(16) = 18
+        set_usize(vfx, sel("setAutoresizingMask:"), 18);
+
+        // Create transparent WKWebView pinned edge-to-edge over the native vibrancy surface.
         let init_wv: extern "C" fn(Id, Sel, NSRect, Id) -> Id =
             std::mem::transmute(objc_msgSend as *const c_void);
         let webview = init_wv(
@@ -309,6 +339,16 @@ pub fn run(config: Config) -> Result<(), String> {
             rect,
             wk_cfg,
         );
+        let num_bool: extern "C" fn(Id, Sel, Bool) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let no_obj = num_bool(cls("NSNumber"), sel("numberWithBool:"), NO);
+        msg_void_2(
+            webview,
+            sel("setValue:forKey:"),
+            no_obj,
+            ns_string("drawsBackground"),
+        );
+        set_usize(webview, sel("setAutoresizingMask:"), 18);
         if config.inspector
             && msg_bool_sel(webview, sel("respondsToSelector:"), sel("setInspectable:")) == YES
         {
@@ -319,7 +359,8 @@ pub fn run(config: Config) -> Result<(), String> {
         let nav_delegate = msg_id_0(msg_id_0(nav_cls, sel("alloc")), sel("init"));
         msg_void_1(webview, sel("setNavigationDelegate:"), nav_delegate);
 
-        msg_void_1(window, sel("setContentView:"), webview);
+        msg_void_1(vfx, sel("addSubview:"), webview);
+        msg_void_1(window, sel("setContentView:"), vfx);
 
         let _ = STATE.set(ShellState {
             config: config.clone(),
@@ -368,6 +409,29 @@ fn build_bootstrap_script(config: &Config) -> String {
             json_str(remote)
         ));
     }
+    // Native frameless drag-region + transparent vibrancy base styles + sleek translucent overlay scrollbars.
+    js.push_str(
+        r#"(()=>{
+const post=cmd=>window.webkit?.messageHandlers?.moteShell?.postMessage(JSON.stringify({id:0,cmd}));
+const interactive="button,a,input,textarea,select,option,[contenteditable],[role='button'],[data-no-drag]";
+addEventListener("mousedown",e=>{
+  if(e.button!==0)return;
+  const t=e.target;
+  if(!(t instanceof Element))return;
+  if(t.closest(interactive))return;
+  if(t.closest("[data-mote-drag],.mote-drag")||e.clientY<42)post("windowDrag");
+},true);
+addEventListener("dblclick",e=>{
+  const t=e.target;
+  if(!(t instanceof Element))return;
+  if(t.closest(interactive))return;
+  if(t.closest("[data-mote-drag],.mote-drag")||e.clientY<42)post("windowZoom");
+},true);
+const style=document.createElement("style");
+style.textContent="html,body{background:transparent!important;margin:0;padding:0;overscroll-behavior:none;}*{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,0.22) transparent;}::-webkit-scrollbar{width:7px;height:7px;}::-webkit-scrollbar-track{background:transparent;}::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.22);border-radius:999px;}::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,0.38);}";
+(document.head||document.documentElement).appendChild(style);
+})();"#,
+    );
     js
 }
 
@@ -699,6 +763,22 @@ unsafe fn handle_shell_command(
     payload: &Val,
 ) -> Result<Val, String> {
     match cmd {
+        "windowDrag" => {
+            let app = msg_id_0(cls("NSApplication"), sel("sharedApplication"));
+            let ev = msg_id_0(app, sel("currentEvent"));
+            if !ev.is_null() {
+                msg_void_1(
+                    state.window_ptr as Id,
+                    sel("performWindowDragWithEvent:"),
+                    ev,
+                );
+            }
+            Ok(Val::Null)
+        }
+        "windowZoom" => {
+            msg_void_1(state.window_ptr as Id, sel("performZoom:"), ptr::null_mut());
+            Ok(Val::Null)
+        }
         "setTitle" => {
             if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
                 msg_void_1(state.window_ptr as Id, sel("setTitle:"), ns_string(title));
