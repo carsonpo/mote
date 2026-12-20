@@ -14,6 +14,7 @@ mod atomic;
 mod aud;
 mod build;
 mod c3;
+mod desktop;
 mod dev;
 mod diag;
 mod editor;
@@ -242,6 +243,8 @@ const HELP: &str = "mote: .mote in, static HTML out
   mote build [entry] [--out dir]   write an installable app into dir (default: app.mote, dist)
              [--single]            one HTML file: no manifest, no service worker
              [--lib]               an ES module of the file's fns for Bun (no browser, no server)
+             [--desktop] [--standalone] [--remote url]
+                                   package a native desktop app (.app on macOS) with local `native fn` host
              [--api]               beside server/api.json (always written), openapi.json and client.ts
              [--check dir]         build it apart, and say whether dir (a build someone else made, or
                                    the files a server sends) is the same, byte for byte; writes nothing there
@@ -249,7 +252,8 @@ const HELP: &str = "mote: .mote in, static HTML out
                                    run one fn headless in Bun with JSON arguments and print its JSON result
   mote serve [dir] [--port n]      serve a built directory (default: dist, 4870)
              [--404]               an address with no file gets 404.html, with the status 404
-  mote dev   [entry] [--port n]    serve it and reload on every save (default: 4870)
+  mote dev   [entry] [--port n] [--desktop] [--remote url]
+                                   serve it and reload on every save (default: 4870; --desktop opens native window)
   mote check [entry] [--json]      report what is wrong, and the fix
              [--perf]              what is copied to workers, and what `mote dev` measured
              [--strict]            what is only a warning (a `server fn` with no `requires`) is an error
@@ -334,6 +338,7 @@ fn main() -> ExitCode {
     let mut pos = Vec::new();
     let (mut out, mut port, mut json, mut single, mut perf) = (PathBuf::from("dist"), 4870u16, false, false, false);
     let (mut lib, mut run_fn, mut run_args): (bool, Option<String>, Option<String>) = (false, None, None);
+    let (mut desktop, mut standalone, mut remote): (bool, bool, Option<String>) = (false, false, None);
     let mut server = false;
     let (mut plan, mut drops) = (false, Vec::new());
     // `mote migrate --to postgres`: where to, the data folder, and its two words.
@@ -351,6 +356,16 @@ fn main() -> ExitCode {
             "--json" => json = true,
             "--single" => single = true,
             "--lib" => lib = true,
+            "--desktop" => desktop = true,
+            "--standalone" => standalone = true,
+            "--remote" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("mote: --remote needs a URL");
+                    return ExitCode::from(2);
+                };
+                remote = Some(v.clone());
+                i += 1;
+            }
             "--fn" | "--args" => {
                 let Some(v) = args.get(i + 1) else {
                     eprintln!("mote: {} needs a value", args[i]);
@@ -646,6 +661,46 @@ fn main() -> ExitCode {
                         println!("  it does not start without its secrets: {}", names.join(", "));
                     }
                 }
+                // The desktop local host (`native fn`s): written to `desktop/host.js` beside its source map.
+                if let Some((djs, dcalls)) = &o.desktop_host {
+                    let dpath = out.join("desktop").join("host.js");
+                    if let Err(e) =
+                        std::fs::create_dir_all(out.join("desktop")).and_then(|_| std::fs::write(&dpath, djs))
+                    {
+                        eprintln!("mote: can't write {}: {e}", dpath.display());
+                        return ExitCode::FAILURE;
+                    }
+                    if let Some(dmap) = &o.desktop_map {
+                        let _ = std::fs::write(out.join("desktop").join("host.js.map"), dmap);
+                    }
+                    let answers = if dcalls.is_empty() { "lifecycle hooks".to_string() } else { dcalls.join(", ") };
+                    println!("{}  {} bytes: the desktop local host, answering {answers}", dpath.display(), djs.len());
+                }
+                // Native desktop bundle (`mote build --desktop`): packages the native shell + web assets + local host.
+                if desktop {
+                    if cfg!(target_os = "macos") {
+                        match desktop::package_macos(
+                            &out,
+                            &o.title,
+                            &all,
+                            o.desktop_host.as_ref().map(|(js, _)| (js.as_str(), o.desktop_map.as_deref())),
+                            remote.as_deref(),
+                            standalone,
+                        ) {
+                            Ok(bundle) => {
+                                println!("{}  native macOS desktop app bundle", bundle.display());
+                                println!("  launch it with: open {}", bundle.display());
+                            }
+                            Err(e) => {
+                                eprintln!("mote: --desktop failed: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        eprintln!("mote: --desktop packaging is currently implemented for macOS (.app); Windows/Linux bundles are planned next");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 // A program drawn ahead with no back end of its own: its pages are written drawn, as
                 // files, so that a host that only serves files sends them with their words too.
                 // (What an earlier build drew is not this build's.)
@@ -924,6 +979,7 @@ fn main() -> ExitCode {
             }
             Err(errs) => report(&errs, json),
         },
+        Some("dev") if desktop => dev::serve_desktop(&entry, port, remote.as_deref()),
         Some("dev") => dev::serve(&entry, port),
         Some("serve") => {
             dev::serve_dir(&PathBuf::from(pos.first().map(|s| s.as_str()).unwrap_or("dist")), port, not_found)

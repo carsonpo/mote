@@ -2131,3 +2131,79 @@ fn compile_lib_and_server_off_fn_work() {
     assert!(srv.contains("async function $viaPlain(") && srv.contains("SOFFR(\"heavy\",[$n],null,false)"), "{srv}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn desktop_native_fns_and_hybrid_partitioning() {
+    let pure = concat!(
+        "app \"DeskPad\"\n",
+        "native start\n",
+        "  log(\"desk-up\")\n",
+        "native stop\n",
+        "  log(\"desk-down\")\n",
+        "native fn localRead(name: string): string\n",
+        "  return \"local:\" + name\n",
+        "native off fn localWork(n: number): number\n",
+        "  let s = 0\n",
+        "  let i = 0\n",
+        "  while i < n\n",
+        "    if cancelled() return -1\n",
+        "    s += i\n",
+        "    if i % 5 == 0 progress({i})\n",
+        "    i += 1\n",
+        "  return s\n",
+        "native live fn localTick(prefix: string): string\n",
+        "  return prefix + \":ok\"\n",
+        "state picked = \"\"\n",
+        "state total = 0\n",
+        "live status: string = localTick(\"desk\") else \"\"\n",
+        "action pick\n",
+        "  if app.desktop\n",
+        "    desktop.setTitle(\"Picking on \" + desktop.platform)\n",
+        "    let p = desktop.openFile({title: \"Pick\"})?\n",
+        "    if p != none && p.length > 0\n",
+        "      picked = localRead(p[0])?\n",
+        "action runWork\n",
+        "  total = localWork(20)?\n",
+        "button \"Pick\" press=pick\n",
+        "button \"Work\" press=runWork\n",
+        "text `${picked} ${total} ${status}`\n",
+    );
+    let o = crate::build::compile_str_built(pure).unwrap();
+    // Pure desktop app emits desktop_host ONLY (no remote server/main.js).
+    assert!(o.server.is_none(), "pure desktop app should not emit remote server");
+    let (host, calls) = o.desktop_host.as_ref().expect("desktop_host emitted");
+    assert_eq!(calls, &vec!["localRead", "localWork", "localTick"]);
+    assert!(host.contains("MOTE_DESKTOP_TOKEN"), "desktop token check missing");
+    assert!(host.contains("const SOWS=") && host.contains("SOFFR("), "native off fn worker missing");
+    assert!(host.contains("BG(["), "native start/stop missing");
+    assert!(host.contains("LVS(") || host.contains("/live"), "native live missing");
+    assert!(o.html.contains("DSK()") && o.html.contains("DSKP()"), "{}", o.html);
+    assert!(o.html.contains("DSKF(\"setTitle\"") && o.html.contains("DSKI(\"openFile\""), "{}", o.html);
+    assert!(o.html.contains("native:1"), "native RPC marker missing");
+    assert!(o.html.contains(",1)"), "native live marker missing");
+
+    // Hybrid app: BOTH remote `server fn` and local `native fn` stay cleanly separated.
+    let hybrid = concat!(
+        "app \"HybridPad\"\n",
+        "server fn cloudEcho(s: string): string requires anyone\n",
+        "  return \"cloud:\" + s\n",
+        "native fn diskEcho(s: string): string\n",
+        "  return \"disk:\" + s\n",
+        "state a = \"\"\n",
+        "state b = \"\"\n",
+        "action go\n",
+        "  a = cloudEcho(\"hi\")?\n",
+        "  b = diskEcho(\"hi\")?\n",
+        "button \"Go\" press=go\n",
+        "text `${a} ${b}`\n",
+    );
+    let h = crate::build::compile_str_built(hybrid).unwrap();
+    let (srv, srv_calls, _) = h.server.as_ref().expect("remote server emitted");
+    let (desk, desk_calls) = h.desktop_host.as_ref().expect("desktop host emitted");
+    assert_eq!(srv_calls, &vec!["cloudEcho"]);
+    assert_eq!(desk_calls, &vec!["diskEcho"]);
+    assert!(srv.contains("$cloudEcho") && !srv.contains("$diskEcho"), "native fn leaked into remote server");
+    assert!(desk.contains("$diskEcho") && !desk.contains("$cloudEcho"), "server fn leaked into desktop host");
+    assert!(h.html.contains("RPC(\"cloudEcho\",[\"hi\"])"), "{}", h.html);
+    assert!(h.html.contains("RPC(\"diskEcho\",[\"hi\"],{native:1})"), "{}", h.html);
+}

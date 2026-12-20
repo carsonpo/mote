@@ -131,7 +131,7 @@ What every program is made of.
 
 | Page | What it answers |
 |---|---|
-| [language.md](language.md) | Declarations, types, `none` and `T?`, `wasm fn` (experimental), logic, built-in calls, a call that can fail, bytes, files and `use`, packages. |
+| [language.md](language.md) | Declarations, types (`f64[]`/`i32[]`/`f32[]`/`u32[]`, `int`/`i32`/`u32`/`f32`/`f64`), `mut` parameters, multi-statement lambdas, `none` and `T?`, `wasm fn` (experimental), logic, built-in calls, a call that can fail, bytes, files and `use`, packages. |
 | [js.md](js.md) | JavaScript of the program's own, a last resort (what comes first, and what it is for): `extern js` (the typed fns a file exports, on the page, in a worker, on the back end; an element handed to a widget; what ships), `extern script` (another site's script in the head, `integrity=`), and the edge of what the compiler checks. |
 | [reactivity.md](reactivity.md) | When things run and re-run: state, derive, resources, tasks, timers, `watch`; `newest` (a later run calls an earlier off); what is tracked; workers, and what is moved to them; `fns main` / `fns off` said once for a file or a package. |
 
@@ -141,7 +141,7 @@ What is on the screen, and what it hears.
 
 | Page | What it answers |
 |---|---|
-| [markup.md](markup.md) | Tags, text, values, styles, colour roles, conditional styles and `group`, binding, `if`/`for`/`match`, `try` / `else err` / `again` (a part of the page that fails shows a fallback), routes, components and slots, named slots, popovers, icons, assets. |
+| [markup.md](markup.md) | Tags, text, values, styles, colour roles, conditional styles and `group`, binding, `if`/`for`/`match`, `try` / `else err` / `again` (a part of the page that fails shows a fallback), routes (`routes=paths`, route-level code splitting), components and slots, named slots, popovers, icons, assets. |
 | [events.md](events.md) | Every event and what it hands a handler, `it` in a block, dragging (`drag=`, `dropped=`), every drag ending once (`pointercancel`), swiping (`swipe=`), paste, keys and chords, `shortcut` for the whole page, `ref=` and `el.…`. |
 | [kit.md](kit.md) | How the kit works, the everyday components, the index into [kit/](kit/). |
 | [kit/*.md](kit/) | Every kit component, by family: [base](kit/base.md), [more](kit/more.md), [chat](kit/chat.md), [ai](kit/ai.md), [code](kit/code.md), [markdown](kit/markdown.md), [flow](kit/flow.md), [editor](kit/editor.md), [richtext](kit/richtext.md), [terminal](kit/terminal.md). |
@@ -154,7 +154,7 @@ What is kept, in the browser and on the back end.
 
 | Page | What it answers |
 |---|---|
-| [data.md](data.md) | `persist` and `store`, `net`, `db`, `sql`, `fs`, `clipboard`, `crypto`, `zip`, notifications without a back end. |
+| [data.md](data.md) | `data ... from` (JSON, `text`, `bytes` embedded at build), `persist` and `store`, `net`, `db`, `sql`, `fs`, `clipboard`, `crypto`, `zip`, notifications without a back end. |
 | [tables.md](tables.md) | `csv` and `xlsx`: CSV and Excel workbooks read (typed into a shape, or a large CSV a piece at a time) and written, on a page and on the back end. |
 | [models.md](models.md) | `model` and `local model`: a schema that is also typed reads and writes; filters, `with`, `atomic`; `put` and `inc`; counting and summing by fields; rules (and a rule that reads a setting), hidden fields, hooks, `live` finds and what a write sends them; a write that shows at once (`pending(row)`, `confirmed`); models chosen at run time; `schema.lock`, `migrate` and changing a schema. |
 
@@ -164,8 +164,9 @@ The server a program brings with it.
 
 | Page | What it answers |
 |---|---|
-| [back-end.md](back-end.md) | `server fn`, signing in, `live` values, events, notifications, `proc`, `fs.folder`; who may do what (`rule`, `requires`, `limit`, `--access`), `secret()`, acting as someone; `job fn`, `server at`, `server every`; logs, failure kinds, `on failure`, stacks by `.mote` lines, health and stopping; a call answered once; calls to another Mote back end, `api.json`; snapshots, one database for several apps; running it. |
+| [back-end.md](back-end.md) | `server fn`, `server off fn` (Worker threads, `progress`, `cancel`), signing in, `live` values, events, notifications, `proc`, `fs.folder`; who may do what (`rule`, `requires`, `limit`, `--access`), `secret()`, acting as someone; `job fn`, `server at`, `server every`; logs, failure kinds, `on failure`, stacks by `.mote` lines, health and stopping; a call answered once; calls to another Mote back end, `api.json`; snapshots, one database for several apps; running it. |
 | [delivery.md](delivery.md) | How a build reaches a browser: the same source and compiler give the same bytes (`mote build --check`), `build.txt` and the build's hash (`app.build()`), `policy=strict` (a Content-Security-Policy made from the build, with HSTS, Referrer-Policy, COOP and Permissions-Policy; `connect=`), `update=ask` (`on app.update`, `app.check()`, `app.update()`), and what none of it protects from. |
+| [desktop.md](desktop.md) | Native desktop apps: `native fn`, `native off fn`, `native live fn`, `native start`/`stop`, `app.desktop`, `desktop.*` (file/folder/save dialogs, window title, badge, Reveal, external links), hybrid local + remote back ends, `mote build --desktop` (macOS `.app`, `--standalone`, `--remote`), and `mote dev --desktop`. |
 | [calls.md](calls.md) | Calls between browsers: `rtc.join`, a call's peers, mute, camera, screen sharing, messages, `video of=`; `server call` (who may be in a room); STUN and TURN. |
 
 ### Media and drawing
@@ -233,7 +234,7 @@ Building, checking, testing, and working on Mote itself.
 
 | Page | What it answers |
 |---|---|
-| [cli.md](cli.md) | `mote build/dev/serve/check/test/migrate/restore/tree/editor/lsp/card/runtime`, flags (`check --access`, `--perf`, `--api`, `--against`), outputs (source maps, `api.json`, `.env.example`, `Dockerfile`), diagnostics' ids and where they end (underlined in a terminal), project folders, `mote.toml`, environment. |
+| [cli.md](cli.md) | `mote build/dev/run/serve/check/test/migrate/restore/tree/editor/lsp/card/runtime`, flags (`build --lib`, `check --access`, `--perf`, `--api`, `--against`), outputs (split route chunks, source maps, `api.json`, `.env.example`, `Dockerfile`), diagnostics' ids and where they end (underlined in a terminal), project folders, `mote.toml`, environment. |
 | [testing.md](testing.md) | Tests in the program (`test`, `mote test`: the back end, with its own clock, stand-ins, `given env`), `tests/all.sh`, expectations, `tests/real.mjs` and writing a driver, unit tests, `docs/check.sh`. |
 | [editor-plugin.md](editor-plugin.md) | Your editor in one line (`mote editor vscode`, or Cursor, Windsurf, VSCodium, Neovim, Vim, Helix, Emacs); `mote lsp`, the language server: what is wrong as you type, hover with a declaration's comment, definitions, rename, completion, the outline. |
 | [internals.md](internals.md) | The compiler's passes and files, how runtime parts are chosen, batteries, adding a namespace end to end. |
@@ -271,7 +272,7 @@ Building, checking, testing, and working on Mote itself.
 | style on hover, or by the window's width | [markup.md](markup.md#conditional-styles) |
 | print the page or a part of it; fill the screen | [markup.md](markup.md#print-and-the-whole-screen) |
 | show one thing or another; show a list | [markup.md](markup.md#control) |
-| have several pages | [markup.md](markup.md#routes) |
+| have several pages; use path routes (`routes=paths`) and automatic route-level code splitting | [markup.md](markup.md#routes), [markup.md](markup.md#routes-as-paths) |
 | make a component; pass children to it | [markup.md](markup.md#components) |
 | use a ready-made button, dialog, table, menu | [kit.md](kit.md) |
 | open a dialog, a popover, a tooltip; show a toast | [markup.md](markup.md#popover-and-tip), [kit.md](kit.md), [language.md](language.md#built-in) |
@@ -281,8 +282,11 @@ Building, checking, testing, and working on Mote itself.
 | handle a failure; show "loading" | [language.md](language.md#a-call-that-can-fail), [reactivity.md](reactivity.md#resources) |
 | run something on a timer | [reactivity.md](reactivity.md#timers) |
 | keep heavy work off the page's thread | [reactivity.md](reactivity.md#workers) |
-| run a loop of numbers as WebAssembly (experimental), and see what it gains | [language.md](language.md#wasm-fn) (`wasm fn`), [../bench/README.md](../bench/README.md#wasm-fn-against-javascript) |
+| run a loop of numbers as WebAssembly (experimental), use typed numeric arrays (`f64[]`, `i32[]`, `.shared(n)`) and `mut` parameters | [language.md](language.md#wasm-fn), [language.md](language.md#types), [../bench/README.md](../bench/README.md#wasm-fn-against-javascript) |
 | call a server; keep a secret off the page | [back-end.md](back-end.md#server-fn) |
+| run heavy work on a back-end Worker thread with live progress and cancellation (`server off fn`) | [back-end.md](back-end.md#server-off-fn) |
+| embed a JSON, text, or binary file at build time (`data ... from`) | [data.md](data.md#a-file-read-as-the-program-is-built) |
+| run a Mote `fn` headless from the command line, or build a standalone ES module (`mote run`, `mote build --lib`) | [cli.md](cli.md#mote-run) |
 | run another program (git, a build, a test) | [back-end.md](back-end.md#other-programs) |
 | call another Mote app's back end, typed, with no secret in the code | [back-end.md](back-end.md#another-back-end) |
 | describe the back end to other tools (OpenAPI, a TypeScript client) | [back-end.md](back-end.md#describing-the-back-end) |

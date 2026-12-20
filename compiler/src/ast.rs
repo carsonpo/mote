@@ -6,6 +6,24 @@ pub type Pos = (u32, u32);
 
 /// `server off fn`: runs on the back end in a dedicated Worker thread with progress & cancellation.
 pub const SERVER_OFF: u8 = 15;
+/// `native fn`: runs on the local machine in the desktop native host.
+pub const NATIVE_FN: u8 = 40;
+/// `native live fn`: reactive subscription pushed from the local desktop native host.
+pub const NATIVE_LIVE: u8 = 41;
+/// `native off fn`: runs on a Worker thread in the local desktop native host with progress & cancel.
+pub const NATIVE_OFF: u8 = 42;
+/// `native start`: runs when the desktop native host starts up.
+pub const NATIVE_START: u8 = 43;
+/// `native stop`: runs when the desktop native host shuts down.
+pub const NATIVE_STOP: u8 = 44;
+
+pub fn is_native_thread(t: u8) -> bool {
+    matches!(t, NATIVE_FN | NATIVE_LIVE | NATIVE_OFF | NATIVE_START | NATIVE_STOP)
+}
+
+pub fn is_native_callable(t: u8) -> bool {
+    matches!(t, NATIVE_FN | NATIVE_LIVE | NATIVE_OFF)
+}
 
 /// One part of a program as it is written: what it is, its name if it has one (a declaration's,
 /// a tag's, an operator), and where it starts and ends (the column just past it). The parser

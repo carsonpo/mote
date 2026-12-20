@@ -1,16 +1,22 @@
 # The command line
 
-`mote build`, `dev`, `serve`, `check`, `card`, `runtime`: flags, what each
+`mote build`, `dev`, `run`, `serve`, `check`, `card`, `runtime`: flags, what each
 writes, the folders a project has, and `mote.toml`. Back to the
 [map](README.md).
 
 ```text
 mote build [entry] [--out dir]   write an installable app into dir (default: app.mote, dist)
            [--single]            one HTML file: no manifest, no service worker
+           [--lib]               standalone ES module of top-level fns for Bun (no browser, no server)
+           [--desktop] [--standalone] [--remote url]
+                                 package a native desktop app (.app on macOS) with local `native fn` host
            [--api]               beside server/api.json (always written), openapi.json and client.ts
+mote run   [entry] --fn name [--args json|file|-]
+                                 compile via --lib and run one fn headless in Bun, print JSON result
 mote serve [dir] [--port n]      serve a built directory (default: dist, 4870)
            [--404]               an address with no file gets 404.html, with the status 404
-mote dev   [entry] [--port n]    serve it and reload on every save (default: 4870)
+mote dev   [entry] [--port n] [--desktop] [--remote url]
+                                 serve it and reload on every save (default: 4870; --desktop opens native window)
 mote check [entry] [--json]      report what is wrong, and the fix
            [--perf]              what is copied to workers, and what `mote dev` measured
            [--strict]            what is only a warning (a `server fn` with no `requires`) is an error
@@ -77,7 +83,7 @@ Writes an installable app into `dist` (or `--out dir`):
 | `manifest.webmanifest` | Name, colours, icons: what makes it installable. |
 | `sw.js` | The service worker. It stores the build when installed and answers from that store first, so the app opens offline (a page of a program drawn ahead is asked of the back end first, and taken from the store only offline). A new build is a new store, fetched in the background. |
 | `icon.svg` or `icon.png` | The app's icon, if one sits beside the entry. With both, the SVG is the tab's icon and the PNG the home screen's (a phone takes no SVG there). Otherwise `icon-192.png` and `icon-512.png` are made: the app's first letter on its accent colour. |
-| `assets/r.<slug>.<hash>.js` | Split route ES module chunks (in standard builds and `mote dev`; kept inline under `--single`). Non-trivial top-level `route` arms — along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) used only by that route — ship as hashed chunks loaded on demand via `import()`, reducing `index.html` size. The `/` chunk is preloaded with `<link rel=modulepreload>`. |
+| `assets/r.<slug>.<hash>.js` | Split route ES module chunks (in standard builds and `mote dev`; kept inline under `--single`). Non-trivial top-level `route` arms — along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) used only by that route — ship as hashed chunks loaded on demand via `import()`, reducing `index.html` size. The `/` chunk is preloaded with `<link rel=modulepreload>` (and under `render=ahead`, the drawn route's chunk is preloaded and hydration waits for it before swapping). Route chunks with 16-char hashes are served `immutable`. |
 | `assets/<name>.<hash>.<ext>` | The files in `assets/` that the page names. |
 | `assets/<battery>.<hash>.wasm` | Each battery the program can use (`zip`, `img`, `pdf`, `syntax`, `search`, `re`, a chart's `plot`, `sqlite` with its glue as `assets/sqlite.<hash>.js`, …): the wasm as it is, under a name with its contents' hash in it. The page holds none of it and fetches each when something first calls it, once; a page that never calls a battery never downloads it. They are in the service worker's store, so an installed app has them offline. Serve them as `application/wasm`, compressed, and to be kept for good (`cache-control: public, max-age=31536000, immutable`), as the back end and `mote serve` do. |
 | everything under `public/` | As it is, under the names it has. |
@@ -155,10 +161,10 @@ Serves the page and reloads every open tab when a source file is saved
 printed, and shown in the page in place of the app.
 
 - Files with an extension are served from `public/`, then from beside the
-  entry (so `assets/hero.jpg` is served as it lies). A battery's file
-  (`assets/zip.<hash>.wasm`), which a build would write, is answered from
-  the compiler's own copy: the page fetches its batteries as a built one
-  does, when each is first called.
+  entry (so `assets/hero.jpg` is served as it lies). Split route chunks
+  (`assets/r.<slug>.<hash>.js`) and battery files (`assets/zip.<hash>.wasm`),
+  which a build would write, are served on demand from the in-memory build and
+  compiler: the page loads routes and fetches batteries just as a built one does.
 - A program with `server fn`s gets its back end too: run with Bun on the
   next port up (4871), started again on every change, with `/rpc/…` passed
   on to it. Its data is in `.data` beside the entry unless `MOTE_DATA` says
@@ -562,7 +568,7 @@ are kept in a file in the system's temporary folder, per entry. With
 | `H322`–`H325` | [`api Name from "spec.json"`](services.md#a-service-with-an-openapi-file): the file cannot be read, is not JSON, or is not OpenAPI 3 (`H322`); `only` names an operation the file has not (`H323`, with the nearest); something in the file that leads nowhere or is not read here (`H324`: a `$ref` to nothing or to another file, a parameter with no `name` or `in`, a path's `{name}` no parameter has, a body that is not JSON, a form or parts); a line of the declaration that is not one (`H325`: not `base`, `auth` or `header`; an `auth` that is not `bearer`, `basic`, `header "…"` or `query "…"`; no server and no `base`). |
 | `H326` | [`assume`](reactivity.md#assume-shown-before-the-answer-taken-back-if-it-fails): its block holds something that is not an assignment, or it is written outside an action of the page (a `fn`, a `server fn`). |
 | `H327`–`H332` | [`window: n`](models.md#a-long-list-a-window-at-a-time), a model's read kept a window at a time: written in a read that is not a `live` value's own (a `resource`, a `server fn`, a read inside another's arguments: `H327`); no `order`, or one not written out (`H328`); a `local model` (`H329`); beside `limit`, `last`, `after` or `with` (`H330`); a window that is not a whole number from 10 to 1000 (`H331`); no index of the model in that order, after the filter's fields (`H332`). |
-| `H333`, `H334` | [`data name from "file.json"`](data.md#a-file-read-as-the-program-is-built): the file cannot be read, or the line names none (`H333`); it is not JSON (`H334`, said of the file). |
+| `H333`, `H334` | [`data name from "file"`](data.md#a-file-read-as-the-program-is-built) (JSON, `: text`, or `: bytes`): the file cannot be read, or the line names none (`H333`); a JSON file is not valid JSON (`H334`, said of the file). |
 | `H335` | [`render=`](back-end.md#a-page-drawn-ahead) takes `ahead` or `page`. |
 | `H400`, `H401` | [`richtext`](kit/richtext.md#attributes): a `value=` that cannot be written back, with nothing to hear the edits (`input=`, `change=`, `edit=`) (`H400`); a word in `tools=`, written out, that is not one of its tools (`H401`). |
 | `H500` | [`richtext`](kit/richtext.md#several-people-at-once): `log=` with no `send=` (its own edits would never reach the others), or `send=` with no `log=` (it would send one unit and wait for ever). |
@@ -749,7 +755,7 @@ with `rustc` alone. No crate is downloaded. The binary is
 | What | Where |
 |---|---|
 | The commands and flags | `compiler/src/main.rs` |
-| Compiling an entry | `compiler/src/build.rs`: `compile`, `finish`, `Mode` |
+| Compiling an entry | `compiler/src/build.rs`: `compile`, `finish`, `Mode`; `compiler/src/split.rs` (route code splitting) |
 | `dev` and `serve` | `compiler/src/dev.rs` |
 | The manifest, the service worker, the made icon | `compiler/src/pwa.rs` |
 | Assets | `compiler/src/assets.rs` |

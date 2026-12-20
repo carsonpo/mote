@@ -317,7 +317,14 @@ pub fn check(
     let waits = c.waits.borrow().clone();
     let mut door = Door::default();
     for it in &body.items {
-        if let Item::Func { name, thread: thread @ (3 | 4 | 10 | SERVER_OFF), types, pos, .. } = it {
+        if let Item::Func {
+            name,
+            thread: thread @ (3 | 4 | 10 | SERVER_OFF | NATIVE_FN | NATIVE_LIVE | NATIVE_OFF),
+            types,
+            pos,
+            ..
+        } = it
+        {
             let t = c.rets.get(pos).cloned().unwrap_or(Y::Unknown);
             // (What another back end answers is not this one's to hide anything in.)
             if *thread != 10 {
@@ -1829,6 +1836,21 @@ impl Checker {
                     );
                 }
                 Y::Bool
+            }
+            Expr::Member(o, name, _)
+                if name == "desktop" && matches!(&**o, Expr::Id(r, _) if r == "app" && self.lookup(r).is_none()) =>
+            {
+                Y::Bool
+            }
+            Expr::Member(o, name, _) if matches!(&**o, Expr::Id(r, _) if r == "desktop" && self.lookup(r).is_none()) => {
+                match name.as_str() {
+                    "platform" => Y::Str,
+                    _ => {
+                        let fix = "desktop has platform, openFile(), openFolder(), saveFile(), setTitle(t), setBadge(t), reveal(path), openExternal(url)";
+                        self.err(self.at(e), "H063", &format!("desktop has no `{name}`"), Some(fix));
+                        Y::Unknown
+                    }
+                }
             }
             Expr::Member(o, name, _) if matches!(&**o, Expr::Id(r, _) if r == "screen" && self.lookup(r).is_none()) => {
                 match name.as_str() {
@@ -3455,6 +3477,29 @@ impl Checker {
                                 "H063",
                                 &format!("screen has no `{m}` to call"),
                                 Some("screen has print(), fullscreen(on), idle(ms), awake(on)"),
+                            );
+                            Y::Unknown
+                        }
+                        ("desktop", "openFile") => {
+                            self.each(args);
+                            Y::Fail(Box::new(opt(Y::Array(Box::new(Y::Str)))))
+                        }
+                        ("desktop", "openFolder" | "saveFile") => {
+                            self.each(args);
+                            Y::Fail(Box::new(opt(Y::Str)))
+                        }
+                        ("desktop", "setTitle" | "setBadge" | "reveal" | "openExternal") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, &format!("what `desktop.{m}` takes"));
+                            }
+                            Y::None
+                        }
+                        ("desktop", _) => {
+                            self.err(
+                                p,
+                                "H063",
+                                &format!("desktop has no `{m}` to call"),
+                                Some("desktop has openFile(), openFolder(), saveFile(), setTitle(t), setBadge(t), reveal(path), openExternal(url)"),
                             );
                             Y::Unknown
                         }
@@ -7871,7 +7916,9 @@ impl Checker {
                     newest: _,
                 } => {
                     self.pos = *pos;
-                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF) && muts.iter().any(|&m| m) {
+                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF | NATIVE_FN | NATIVE_LIVE | NATIVE_OFF)
+                        && muts.iter().any(|&m| m)
+                    {
                         self.err(
                             *pos,
                             "H030",
@@ -8000,7 +8047,7 @@ impl Checker {
                         }
                     }
                     // What crosses to the back end is checked there against its type, so each needs one.
-                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF) {
+                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF | NATIVE_FN | NATIVE_LIVE | NATIVE_OFF) {
                         // (A handle is the back end's own: a folder, a started program, an answer still arriving.)
                         let handle = |t: Option<&Ty>| match t {
                             Some(Ty::Name(n, _)) if !self.shapes.contains_key(n) => {
@@ -8029,7 +8076,10 @@ impl Checker {
                     let mut quiet = Checker { errs: Vec::new(), ..self.shallow() };
                     let mut pt = quiet.params(params, types, *pos);
                     let mut declared = ret.as_ref().map(|t| self.resolve(t));
-                    if matches!(*thread, 3 | 4 | 10 | SERVER_OFF | crate::c3::JOB) {
+                    if matches!(
+                        *thread,
+                        3 | 4 | 10 | SERVER_OFF | NATIVE_FN | NATIVE_LIVE | NATIVE_OFF | crate::c3::JOB
+                    ) {
                         for t in pt.iter().chain(&declared) {
                             let why = format!(
                                 "`{name}` runs on the back end, and a picked file is a hold on a file of the person's own machine"

@@ -318,6 +318,10 @@ pub struct Gen {
     pub server_fns: HashSet<String>,
     /// The `server off fn`s: run in a Worker thread on the back end with streaming progress & cancellation.
     pub server_off_fns: HashSet<String>,
+    /// `native fn` / `native live fn` / `native off fn`: routes to the local desktop host.
+    pub native_fns: HashSet<String>,
+    pub native_live: bool,
+    pub on_events: bool,
     /// The fns the page may not call at all: an `extern server fn` (another back end answers
     /// it) and a `server fn … requires peer` (only another back end calls it).
     pub peer_fns: HashSet<String>,
@@ -496,6 +500,9 @@ impl Gen {
             worker_fns: HashSet::new(),
             server_fns: HashSet::new(),
             server_off_fns: HashSet::new(),
+            native_fns: HashSet::new(),
+            native_live: false,
+            on_events: false,
             peer_fns: HashSet::new(),
             extern_rets: HashMap::new(),
             js: Default::default(),
@@ -965,6 +972,27 @@ impl Gen {
                     "[...wdt.langs]".into()
                 } else {
                     "wdn.v".into()
+                }
+            }
+            Expr::Member(o, name, _)
+                if name == "desktop" && matches!(&**o, Expr::Id(r, _) if r == "app" && self.lookup(r).is_none()) =>
+            {
+                if self.server_mode {
+                    "(!!process.env.MOTE_DESKTOP_TOKEN)".into()
+                } else {
+                    self.u("DSK");
+                    "DSK()".into()
+                }
+            }
+            Expr::Member(o, name, _)
+                if name == "platform"
+                    && matches!(&**o, Expr::Id(r, _) if r == "desktop" && self.lookup(r).is_none()) =>
+            {
+                if self.server_mode {
+                    "(process.platform==\"darwin\"?\"macos\":process.platform==\"win32\"?\"windows\":\"linux\")".into()
+                } else {
+                    self.u("DSK");
+                    "DSKP()".into()
                 }
             }
             Expr::Member(o, name, _) if matches!(&**o, Expr::Id(r, _) if r == "screen" && self.lookup(r).is_none()) => {
@@ -2355,6 +2383,17 @@ impl Gen {
                     self.u(f);
                     return format!("{f}({})", self.args(args));
                 }
+                if ns == "desktop" && self.lookup(ns).is_none() {
+                    self.u("DSK");
+                    if matches!(m.as_str(), "openFile" | "openFolder" | "saveFile") {
+                        let a = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "{}".into());
+                        return self.wait(format!("DSKI({},{a})", json_str(m)));
+                    }
+                    if matches!(m.as_str(), "setTitle" | "setBadge" | "reveal" | "openExternal") {
+                        let a = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
+                        return format!("DSKF({},{{value:{a}}})", json_str(m));
+                    }
+                }
                 if ns == "el" && self.lookup(ns).is_none() {
                     // An element held through `ref=`. Before it is on the page it is none: reads give 0, the rest do nothing.
                     let mut a: Vec<String> = args.iter().map(|x| self.expr(x)).collect();
@@ -3038,20 +3077,29 @@ impl Gen {
                 self.err(self.pos, "H122", &msg, Some(&fix));
                 return "0".into();
             }
-            // A `server fn` called from the page: its name and arguments go to the back end.
+            // A `server fn` or `native fn` called from the page: its name and arguments go to the host.
             if func && !self.server_mode && !self.in_kit && self.server_fns.contains(n) {
                 self.u("RPC");
+                let is_native = self.native_fns.contains(n);
                 let js = if self.server_off_fns.contains(n) {
                     let act = match &self.cur_action {
                         Some(a) => format!(",act:${a}"),
                         None => String::new(),
                     };
+                    let nat = if is_native { ",native:1" } else { "" };
                     let tok = match (self.newest, self.tok) {
                         (1, _) => ",this",
                         (2, true) => ",this",
                         _ => "",
                     };
-                    format!("RPC(\"{n}\",[{}],{{stream:1{act}}}{tok})", self.args(args))
+                    format!("RPC(\"{n}\",[{}],{{stream:1{act}{nat}}}{tok})", self.args(args))
+                } else if is_native {
+                    let tok = match (self.newest, self.tok) {
+                        (1, _) => ",this",
+                        (2, true) => ",this",
+                        _ => "",
+                    };
+                    format!("RPC(\"{n}\",[{}],{{native:1}}{tok})", self.args(args))
                 } else {
                     format!("RPC(\"{n}\",[{}]{})", self.args(args), self.rpc_token())
                 };
@@ -4193,7 +4241,12 @@ impl Gen {
                     continue;
                 };
                 self.u("LV");
-                self.live = true;
+                let is_native_live = self.native_fns.contains(&n);
+                if is_native_live {
+                    self.native_live = true;
+                } else {
+                    self.live = true;
+                }
                 // (A model's `find` that says `window`: kept a window at a time, runtime/page/window.mote.)
                 let windowed = n.ends_with(".find")
                     && matches!(args.get(1), Some(Expr::Object(fs)) if fs.iter().any(|(k, _)| k == "window"));
@@ -4206,8 +4259,9 @@ impl Gen {
                 };
                 let a: Vec<String> = args.iter().map(|x| self.read(x)).collect();
                 let f = fallback.map(|b| format!("()=>{}", self.body(b))).unwrap_or("0".into());
+                let nat = if !windowed && self.native_fns.contains(&n) { ",1" } else { "" };
                 let lv = format!(
-                    "{maker}(()=>[{}{}{}],{f})",
+                    "{maker}(()=>[{}{}{}],{f}{nat})",
                     json_str(&n),
                     if a.is_empty() { "" } else { "," },
                     a.join(",")
@@ -4479,9 +4533,10 @@ impl Gen {
                         out.push_str(&format!("FH(${name});"));
                     } else if let Some(ev) = name.strip_prefix("on$") {
                         self.u("LV");
-                        self.live = true;
+                        self.on_events = true;
                         if ev == "notified" {
                             // (A note sent to some devices only is heard by the pages of those.)
+                            self.live = true;
                             self.u("NTK");
                             out.push_str(&format!("ON({},NTH(${name}));", json_str(ev)));
                         } else {
@@ -4689,7 +4744,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
         body.items
             .iter()
             .filter_map(|it| match it {
-                Item::Func { name, thread: crate::ast::SERVER_OFF, .. } => Some(name),
+                Item::Func { name, thread: crate::ast::SERVER_OFF | crate::ast::NATIVE_OFF, .. } => Some(name),
                 _ => None,
             })
             .collect()
@@ -4717,6 +4772,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                             hit |= matches!(&**r, Expr::Id(ns, _) if !locals.contains(ns))
                                 && matches!(&**r, Expr::Id(ns, _) if matches!(ns.as_str(), "db" | "fs" | "zip" | "img" | "proc" | "tar")
                                 || (ns == "screen" && m == "awake")
+                                || (ns == "desktop" && matches!(m.as_str(), "openFile" | "openFolder" | "saveFile"))
                                 || (ns == "files" && m != "sending")
                                 || (ns == "csv" && m != "write")
                                 || ns == "xlsx"
@@ -5001,7 +5057,7 @@ fn off_refusal(body: &Body, name: &str, shown: &str, words: bool) -> (String, St
         Some(Item::Resource { .. }) => {
             return (format!("`{name}` is a resource of the page's, which a worker has none of"), pass)
         }
-        Some(Item::Func { thread: 3..=10 | 13 | 14 | SERVER_OFF, .. }) => {
+        Some(Item::Func { thread: 3..=10 | 13 | 14 | SERVER_OFF | NATIVE_FN..=NATIVE_STOP, .. }) => {
             return (
                 format!("`{name}` is the back end's, and a worker does not call the back end"),
                 "call it in the action, and hand the off fn what it answered".into(),

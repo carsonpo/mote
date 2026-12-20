@@ -228,6 +228,7 @@ pub const HARDEN: &str = "function MOTEH(){for(const f of[function(){},async fun
 const RELOAD: &str = "<script>new EventSource(\"/__mote\").onmessage=()=>location.reload();{const p={};let d=0;self.__hp=(n,t,w)=>{const e=p[n]||=[0,0,0,0];e[0]++;e[1]+=t;e[2]+=w;e[3]=Math.max(e[3],t-w);d=1};setInterval(()=>{d&&(d=0,fetch(\"/__mote/perf\",{method:\"POST\",body:Object.entries(p).map(([k,v])=>k+\" \"+v.join(\" \")).join(\"\\n\")}))},1000)}</script>";
 
 pub struct Output {
+    pub title: String,
     pub html: String,
     /// Bytes of JavaScript in the document, runtime included.
     pub js: usize,
@@ -274,6 +275,10 @@ pub struct Output {
     /// `server/page.map` and `server/main.js.map`, where nothing is served.
     pub page_map: Option<String>,
     pub server_map: Option<String>,
+    /// The desktop local host, when the program has `native fn`s: a module Bun runs locally
+    /// (`desktop/host.js`, bound to 127.0.0.1 with `MOTE_DESKTOP_TOKEN`), and the calls it answers.
+    pub desktop_host: Option<(String, Vec<String>)>,
+    pub desktop_map: Option<String>,
 }
 
 pub struct Models {
@@ -1313,7 +1318,7 @@ pub fn compile_lib(entry: &Path) -> Result<LibOutput, Vec<Diag>> {
     for it in &body.items {
         if let Item::Func { name, params, pure, thread, .. } = it {
             if *pure
-                && matches!(*thread, 0..=4 | 11 | 12 | SERVER_OFF)
+                && matches!(*thread, 0..=4 | 11 | 12 | SERVER_OFF | NATIVE_FN | NATIVE_LIVE | NATIVE_OFF)
                 && !name.starts_with("on$")
                 && !name.contains('$')
             {
@@ -2458,9 +2463,32 @@ fn finish(
             _ => None,
         })
         .collect();
-    // (Nor is a `job fn`: the checker has refused a page's call of one.)
-    g.server_fns = servers.difference(&peers).filter(|n| !job_fns.contains(*n)).cloned().collect();
-    g.server_off_fns = body
+    // Desktop local host fns (`native fn`, `native live fn`, `native off fn`, `native start`, `native stop`).
+    let native_all: HashSet<String> = body
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Func { name, thread, .. } if is_native_thread(*thread) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let native_fns: HashSet<String> = body
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Func { name, thread, .. } if is_native_callable(*thread) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let native_off_fns: HashSet<String> = body
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Func { name, thread: NATIVE_OFF, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let remote_off_fns: HashSet<String> = body
         .items
         .iter()
         .filter_map(|it| match it {
@@ -2468,6 +2496,11 @@ fn finish(
             _ => None,
         })
         .collect();
+    let remote_servers: HashSet<String> = servers.difference(&native_all).cloned().collect();
+    // (Nor is a `job fn`: the checker has refused a page's call of one.)
+    g.server_fns = servers.difference(&peers).filter(|n| !job_fns.contains(*n)).cloned().collect();
+    g.native_fns = native_fns.clone();
+    g.server_off_fns = remote_off_fns.union(&native_off_fns).cloned().collect();
     // (Where the back end may act as someone, every page says so while it does: a banner of the runtime's own.)
     if crate::guard::acts(&body) {
         g.u("ACT");
@@ -2828,8 +2861,8 @@ fn finish(
                 "SQ", "RE", "TXB", "RPC", "LV", "WK", "WX", "SY", "HT", "SE", "FT", "ZP", "IM", "PB", "SH", "SN", "MP",
                 "AU", "A2", "KEM", "POW", "PKY", "TRY", "NT", "NTK", "NTO", "NTE", "NTSO", "RTC", "RTCA", "RTA", "RTF",
                 "RTT", "RTH", "RTP", "RTPL", "RTQ", "GO", "UNS", "SC", "SCK", "SCI", "SCP", "SCF", "SCW", "SCO", "SCC",
-                "AG", "AHP", "APU", "APB", "APH", "CSP", "FH", "FR", "UG", "WD", "MD", "MW", "MDK", "MDL", "MDM",
-                "MDQ", "LVR", "ACT", "ASM", "FUP", "NW", "NWS", "AC", "PD", "RC",
+                "AG", "AHP", "APU", "APB", "APH", "CSP", "DSK", "FH", "FR", "UG", "WD", "MD", "MW", "MDK", "MDL",
+                "MDM", "MDQ", "LVR", "ACT", "ASM", "FUP", "NW", "NWS", "AC", "PD", "RC",
             ];
             let mut chunk_has_ch = false;
             for draft in &mut g.split_chunks {
@@ -2947,7 +2980,13 @@ fn finish(
             // own code was written (part FR; the back end's door: stack.mote).
             if faults_told
                 && g.hears
-                && (!servers.is_empty() || g.auth || g.live || g.notes || g.rtc || schema.any(false))
+                && (!remote_servers.is_empty()
+                    || g.auth
+                    || g.live
+                    || (g.on_events && native_all.is_empty())
+                    || g.notes
+                    || g.rtc
+                    || schema.any(false))
             {
                 g.u("FR");
             }
@@ -3126,9 +3165,17 @@ fn finish(
     // (And the logs and facts, as `STS` is given them: the mover copies them too.)
     let mut moving_streams: Option<String> = None;
     let mut server_segs = Vec::new();
+    let mut desktop_host = None;
+    let mut desktop_segs = Vec::new();
     // (The parts of the runtime the back end carries that open doors of their own: `access.rs`.)
     let mut doors: Vec<&'static str> = Vec::new();
-    let own_back_end = !servers.is_empty() || g.auth || g.live || g.notes || g.rtc || schema.any(false);
+    let own_back_end = !remote_servers.is_empty()
+        || g.auth
+        || g.live
+        || (g.on_events && native_all.is_empty())
+        || g.notes
+        || g.rtc
+        || schema.any(false);
     let has_back_end = own_back_end || ahead;
     // A program with no page (no markup, and no code of the page's): its back end answers 404 at
     // an address that no route and no file is, as for a file that is not there (`if PAGELESS`,
@@ -3156,8 +3203,8 @@ fn finish(
         s.js_rets = js_rets.clone();
         s.js = crate::js::server_loads(&body, matches!(mode, Mode::Dev | Mode::Test));
         s.usage = usage;
-        s.server_fns = servers.clone();
-        s.server_off_fns = g.server_off_fns.clone();
+        s.server_fns = remote_servers.clone();
+        s.server_off_fns = remote_off_fns.clone();
         s.server_only = server_only.clone();
         s.server_needs = server_needs.clone();
         s.async_fns = g.async_fns.clone();
@@ -3188,7 +3235,7 @@ fn finish(
         let fns: Vec<Item> = body
             .items
             .iter()
-            .filter(|it| matches!(it, Item::Func { name, .. } if server_needs.contains(name)))
+            .filter(|it| matches!(it, Item::Func { name, thread, .. } if server_needs.contains(name) && !is_native_thread(*thread)))
             .cloned()
             .collect();
         // (A model is a shape too, for an argument a `server fn` takes.)
@@ -3697,7 +3744,7 @@ fn finish(
             ));
         }
         // (With usage on, a page's line is also how what it saw reaches here, and how long it is here.)
-        if g.live || s.live || s.usage.on() {
+        if g.live || (g.on_events && (!remote_servers.is_empty() || native_all.is_empty())) || s.live || s.usage.on() {
             s.u("LIVE");
         }
         // Calls: rooms and their signalling, on the open line; and the program's word on who may be in one
@@ -3817,7 +3864,7 @@ fn finish(
             code = format!("const AHWS={};\n{code}", crate::diag::json_str(&format!("{thread}AHW();\n")));
         }
         // Off-thread worker script for `server off fn`s (runtime/server/off.mote).
-        if s.used.contains("SOFF") && !g.server_off_fns.is_empty() {
+        if s.used.contains("SOFF") && !remote_off_fns.is_empty() {
             let mut wg = Gen::new();
             wg.shape_tys = s.shape_tys.clone();
             wg.outside = s.outside.clone();
@@ -3826,7 +3873,7 @@ fn finish(
             wg.server_mode = true;
             wg.js_rets = js_rets.clone();
             wg.js = crate::js::server_loads(&body, matches!(mode, Mode::Dev | Mode::Test));
-            wg.server_fns = servers.clone();
+            wg.server_fns = remote_servers.clone();
             wg.server_only = server_only.clone();
             wg.server_needs = server_needs.clone();
             wg.async_fns = g.async_fns.clone();
@@ -3885,7 +3932,7 @@ fn finish(
                 }
             }
             let mut off_entries: Vec<String> =
-                g.server_off_fns.iter().map(|n| format!("{}:${n}", crate::diag::json_str(n))).collect();
+                remote_off_fns.iter().map(|n| format!("{}:${n}", crate::diag::json_str(n))).collect();
             off_entries.sort();
             let harness = format!(
                 concat!(
@@ -3948,6 +3995,288 @@ fn finish(
         }
         server_segs = segs;
         server = Some((module, names, kept));
+    }
+    // The desktop local host: `native fn`, `native live fn`, `native off fn`, `native start`, `native stop`.
+    // Reuses the full server runtime (`fs`, `proc`, `sql`, `net`, `crypto`, `off fn` workers, `live`, batteries)
+    // bound strictly to 127.0.0.1 with per-launch `MOTE_DESKTOP_TOKEN` verification.
+    if !native_all.is_empty() {
+        let mut d = Gen::new();
+        d.shape_tys = shape_tys(&body);
+        d.outside = g.outside.clone();
+        d.kit = kit;
+        d.schema = g.schema.clone();
+        d.server_mode = true;
+        d.js_rets = js_rets.clone();
+        d.js = crate::js::server_loads(&body, matches!(mode, Mode::Dev | Mode::Test));
+        d.server_fns = native_fns.clone();
+        d.server_off_fns = native_off_fns.clone();
+        d.server_only = server_only.clone();
+        d.server_needs = server_needs.clone();
+        d.async_fns = g.async_fns.clone();
+        d.kit_async = g.kit_async.clone();
+        d.waits = method_waits.clone();
+        d.index_fors = g.index_fors.clone();
+        let dfns: Vec<Item> = body
+            .items
+            .iter()
+            .filter(|it| {
+                matches!(
+                    it,
+                    Item::Func { name, thread, .. }
+                        if server_needs.contains(name)
+                            && (matches!(*thread, 0..=2 | 11 | 12) || is_native_thread(*thread))
+                )
+            })
+            .cloned()
+            .collect();
+        let shapes: HashSet<String> = body
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Shape { name, .. } => Some(name.clone()),
+                Item::Model(m) => Some(m.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut dcode = String::new();
+        if let Some(m) = wasm
+            .as_ref()
+            .filter(|m| dfns.iter().any(|it| matches!(it, Item::Func { name, .. } if m.roots.contains(name))))
+        {
+            crate::wasm::set_roots(Some(m));
+            dcode.push_str(&m.loader());
+            dcode.push_str("WSL();");
+        }
+        let mut dnamed: HashSet<String> = HashSet::new();
+        for it in &dfns {
+            if let Item::Func { body, .. } = it {
+                crate::ast::walk_stmts(body, &mut |x| {
+                    if let Expr::Id(n, _) = x {
+                        dnamed.insert(n.clone());
+                    }
+                });
+            }
+        }
+        for it in &body.items {
+            if let Item::Derive { name, expr, .. } = it {
+                if dnamed.contains(name) && crate::ast::constant(expr) {
+                    d.constant(name, expr, &mut dcode);
+                }
+            }
+        }
+        d.items(&dfns, &mut dcode);
+        crate::wasm::set_roots(None);
+        if server_js.is_none() {
+            server_js = Some(d.js.clone());
+        }
+        let mut dtable = Vec::new();
+        let mut dnames = Vec::new();
+        let mut dfirst = (1, 1);
+        for it in &body.items {
+            if let Item::Func { name, params, types, thread: t @ (NATIVE_FN | NATIVE_LIVE | NATIVE_OFF), pos, .. } = it
+            {
+                dfirst = *pos;
+                let ts: Vec<String> =
+                    types.iter().map(|t| t.as_ref().map(|t| wire(t, &shapes)).unwrap_or("\"j\"".into())).collect();
+                let ps: Vec<String> = params.iter().map(|p| crate::diag::json_str(p)).collect();
+                let is_off = *t == NATIVE_OFF;
+                let rule = if is_off {
+                    d.u("SOFF");
+                    ",null,null,null,4"
+                } else {
+                    ""
+                };
+                dtable.push(format!(
+                    "{}:[${name},[{}],[{}]{rule}]",
+                    crate::diag::json_str(name),
+                    ts.join(","),
+                    ps.join(",")
+                ));
+                dnames.push(name.clone());
+            }
+        }
+        let mut ddefs: Vec<String> = body
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Shape { name, fields, .. } => {
+                    Some(format!("{}:{}", crate::diag::json_str(name), wire(&Ty::Record(fields.clone()), &shapes)))
+                }
+                _ => None,
+            })
+            .collect();
+        for m in &schema.models {
+            ddefs.push(format!("{}:{}", crate::diag::json_str(&m.name), wire(&crate::model::row_type(m), &shapes)));
+        }
+        d.u("SRV");
+        if door.bytes {
+            d.u("WB");
+        }
+        if g.native_live || g.on_events || d.live {
+            d.u("LIVE");
+        }
+        let mut dstarts = Vec::new();
+        let mut dstops = Vec::new();
+        for it in &body.items {
+            if let Item::Func { name, thread: thread @ (NATIVE_START | NATIVE_STOP), pos, .. } = it {
+                let file = sources
+                    .get((pos.0 / FILE_LINES) as usize)
+                    .and_then(|f| f.file_name())
+                    .map(|f| format!("{}:", f.to_string_lossy()))
+                    .unwrap_or_else(|| "line ".into());
+                let word = if *thread == NATIVE_START { "start" } else { "stop" };
+                let label = crate::diag::json_str(&format!("native {word} ({file}{})", pos.0 % FILE_LINES));
+                if *thread == NATIVE_STOP {
+                    dstops.push(format!("[{label},${name}]"));
+                } else {
+                    dstarts.push(format!("[{label},${name}]"));
+                }
+            }
+        }
+        let mut dwork = String::new();
+        if !dstarts.is_empty() || !dstops.is_empty() {
+            d.u("BG");
+            dwork = format!("BG([{}],[],[{}]);\n", dstarts.join(","), dstops.join(","));
+        }
+        if d.used.contains("RE") {
+            d.u("REI");
+        }
+        let dcarried = d.used.clone();
+        let (drt, dmissing) = server_runtime(&dcarried);
+        if !dmissing.is_empty() {
+            let msg = format!("a `native fn` uses something only a page has (runtime `{}`)", dmissing.join("`, `"));
+            d.errs.push(
+                Diag::new(dfirst, "H091", &msg)
+                    .fix("a `native fn` has sql, fs, net, proc, env and crypto; do the rest in the page"),
+            );
+        }
+        errs.append(&mut d.errs);
+        for (name, f, wasm) in [
+            ("search", "SE", SEARCH),
+            ("syntax", "SY", SYNTAX),
+            ("font", "FT", FONT),
+            ("zip", "ZP", ZIP),
+            ("img", "IM", IMG),
+            ("xlsx", "XL", XLSX),
+            ("pdf", "PB", PDF),
+            ("argon2", "A2", ARGON2),
+            ("mlkem", "KEM", MLKEM),
+            ("pow", "POW", POW),
+            ("html", "HT", HTMLB),
+        ] {
+            if d.batteries.contains(name) {
+                dcode = format!("const {f}W=\"{}\";\n{dcode}", pwa::base64(&crate::flate::deflate(wasm, 9)));
+            }
+        }
+        if d.batteries.contains("grammar") || (d.batteries.contains("syntax") && GRAMMARS.get()) {
+            dcode = format!("const GRW=\"{}\";\n{dcode}", pwa::base64(&crate::flate::deflate(GRAMMAR, 9)));
+        }
+        if d.used.contains("SOFF") && !native_off_fns.is_empty() {
+            let mut wg = Gen::new();
+            wg.shape_tys = d.shape_tys.clone();
+            wg.outside = d.outside.clone();
+            wg.kit = kit;
+            wg.schema = d.schema.clone();
+            wg.server_mode = true;
+            wg.js_rets = js_rets.clone();
+            wg.js = crate::js::server_loads(&body, matches!(mode, Mode::Dev | Mode::Test));
+            wg.server_fns = native_fns.clone();
+            wg.server_only = server_only.clone();
+            wg.server_needs = server_needs.clone();
+            wg.async_fns = g.async_fns.clone();
+            wg.kit_async = g.kit_async.clone();
+            wg.waits = method_waits.clone();
+            wg.index_fors = g.index_fors.clone();
+            let mut wcode = String::new();
+            let w_fns: Vec<Item> = body
+                .items
+                .iter()
+                .filter(|it| {
+                    matches!(
+                        it,
+                        Item::Func { name, thread, .. }
+                            if server_needs.contains(name)
+                                && (matches!(*thread, 0..=2 | 11 | 12) || is_native_callable(*thread))
+                    )
+                })
+                .cloned()
+                .collect();
+            if let Some(m) = wasm
+                .as_ref()
+                .filter(|m| w_fns.iter().any(|it| matches!(it, Item::Func { name, .. } if m.roots.contains(name))))
+            {
+                crate::wasm::set_roots(Some(m));
+                wcode.push_str(&m.loader());
+                wcode.push_str("WSL();\n");
+            }
+            for it in &body.items {
+                if let Item::Derive { name, expr, .. } = it {
+                    if crate::ast::constant(expr) {
+                        wg.constant(name, expr, &mut wcode);
+                    }
+                }
+            }
+            wg.items(&w_fns, &mut wcode);
+            crate::wasm::set_roots(None);
+            if wg.used.contains("RE") {
+                wg.u("REI");
+            }
+            let mut wparts = wg.used.clone();
+            wparts.remove("SOFF");
+            wparts.remove("LIVE");
+            wparts.remove("SRV");
+            let (wrt, _) = server_runtime(&wparts);
+            let mut wbats = String::new();
+            for (name, f, wasm) in [
+                ("search", "SE", SEARCH),
+                ("syntax", "SY", SYNTAX),
+                ("font", "FT", FONT),
+                ("zip", "ZP", ZIP),
+                ("img", "IM", IMG),
+                ("xlsx", "XL", XLSX),
+                ("pdf", "PB", PDF),
+                ("argon2", "A2", ARGON2),
+                ("mlkem", "KEM", MLKEM),
+                ("pow", "POW", POW),
+                ("html", "HT", HTMLB),
+            ] {
+                if wg.batteries.contains(name) {
+                    wbats.push_str(&format!("const {f}W=\"{}\";\n", pwa::base64(&crate::flate::deflate(wasm, 9))));
+                }
+            }
+            let mut off_entries: Vec<String> =
+                native_off_fns.iter().map(|n| format!("{}:${n}", crate::diag::json_str(n))).collect();
+            off_entries.sort();
+            let harness = format!(
+                concat!(
+                    "let _cf=null;\n",
+                    "function SOFFP(v){{postMessage({{t:\"p\",v}});}}\n",
+                    "function SOFFC(){{return _cf?Atomics.load(_cf,0)!==0:false;}}\n",
+                    "function EMIT(n,v){{postMessage({{t:\"e\",n,v}});}}\n",
+                    "const _FNS={{{entries}}};\n",
+                    "self.onmessage=async(ev)=>{{const d=ev.data;if(!d||d.t==\"c\")return;_cf=d.sab?new Int32Array(d.sab):null;",
+                    "try{{const r=await _FNS[d.fn](...(d.args||[]));postMessage({{t:\"r\",v:r}});}}",
+                    "catch(e){{postMessage({{t:\"x\",m:e?.message??String(e),k:e?.sort??e?.kind,d:e?.more??e?.data,s:!!e?.said}});}}",
+                    "finally{{_cf=null;}}}};\n"
+                ),
+                entries = off_entries.join(",")
+            );
+            let (wscript, _) = crate::srcmap::strip(&format!("{wrt}{wbats}{wcode}\n{harness}"));
+            dcode = format!("const SOWS={};\n{dcode}", crate::diag::json_str(&wscript));
+        }
+        let dhides: Vec<String> =
+            door.shapes.iter().map(|(n, p)| format!("{}:{p}", crate::diag::json_str(n))).collect();
+        let (dtable, ddefs, dhides) = (dtable.join(","), ddefs.join(","), dhides.join(","));
+        let dmodule = format!(
+            "// Made by mote: desktop local host. Do not edit.\n{HARDEN}\n{drt}{dcode}\nSRV({{{dtable}}},{{{ddefs}}},{{{dhides}}},[]);\n{dwork}"
+        );
+        let (dmodule, dsegs) = crate::srcmap::strip(&dmodule);
+        if errs.is_empty() {
+            let dmine = format!("{dcode}\n{dwork}\n({{{dtable}}});({{{ddefs}}});({{{dhides}}});[];");
+            errs.extend(written_wrong("the desktop host", &dmodule, &dmine, &dcarried, true));
+        }
+        desktop_segs = dsegs;
+        desktop_host = Some((dmodule, dnames));
     }
     // A plain fn that does what only the back end can, and is the page's because something of the
     // page calls it: the message says what calls it, and what would make it the back end's.
@@ -4327,6 +4656,9 @@ fn finish(
     let server_map = server
         .as_ref()
         .map(|_| crate::srcmap::write("main.js", &server_segs, (0, 0), &name_of, &|n: &str| part_place(n, true), None));
+    let desktop_map = desktop_host.as_ref().map(|_| {
+        crate::srcmap::write("host.js", &desktop_segs, (0, 0), &name_of, &|n: &str| part_place(n, true), None)
+    });
     if let Some(at) = module_at {
         let shift = crate::srcmap::place(&o, at + moved);
         page_map = Some(crate::srcmap::write("index.html", &page_segs, shift, &name_of, &parts, None));
@@ -4382,6 +4714,7 @@ fn finish(
         }
     }
     Ok(Output {
+        title,
         html: o,
         js: js.len(),
         sources,
@@ -4410,6 +4743,8 @@ fn finish(
         secrets,
         page_map,
         server_map,
+        desktop_host,
+        desktop_map,
     })
 }
 

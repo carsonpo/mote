@@ -51,6 +51,12 @@ struct Shared {
     /// The back end, while one runs.
     back: Mutex<Option<std::process::Child>>,
     back_port: u16,
+    /// The desktop local host (`native fn`s), while running under `mote dev --desktop`.
+    desk: Mutex<Option<std::process::Child>>,
+    desk_port: u16,
+    desk_token: Option<String>,
+    /// The app's title from the last successful build.
+    title: Mutex<String>,
     /// Where it is, and the waiting for it to be ready.
     up: Mutex<Up>,
     upped: Condvar,
@@ -383,10 +389,11 @@ fn pass(mut s: TcpStream, shared: &Shared, first: &str, headers: &[String], body
 
 /// What a back end is started with: its module, the source maps beside it, and the paths of its routes.
 type Back = (String, Vec<(&'static str, String)>, Vec<String>);
+/// What a desktop local host is started with: its module and optional source map.
+type Desk = (String, Option<String>);
 
-/// A build: its page, the files it was made of, its back end if it has one, and whether it
-/// worked (if not, the page says what is wrong).
-fn build(entry: &Path) -> (String, HashMap<String, Vec<u8>>, Vec<PathBuf>, Option<Back>, bool) {
+/// A build: its title, page, generated assets, watched files, back end, desktop host, and whether it worked.
+fn build(entry: &Path) -> (String, String, HashMap<String, Vec<u8>>, Vec<PathBuf>, Option<Back>, Option<Desk>, bool) {
     let built = compile(entry, Mode::Dev);
     // (What the models have become is kept beside the entry, as a build keeps it.)
     if let Some(Err(e)) = built.as_ref().ok().map(crate::build::keep_lock) {
@@ -416,7 +423,9 @@ fn build(entry: &Path) -> (String, HashMap<String, Vec<u8>>, Vec<PathBuf>, Optio
                 maps.push(("page.map", m));
             }
             let assets: HashMap<String, Vec<u8>> = o.files.into_iter().collect();
+            let desk = o.desktop_host.map(|(js, _)| (js, o.desktop_map));
             (
+                o.title,
                 // (Last in the page, so that the page's script stands where its map says: a module runs
                 // after every plain script of the page, wherever that is.)
                 format!("{}<script>self.__motews=\"ws://\"+location.hostname+\":{port}/live\"</script>", o.html),
@@ -426,12 +435,14 @@ fn build(entry: &Path) -> (String, HashMap<String, Vec<u8>>, Vec<PathBuf>, Optio
                 o.server.map(|s| {
                     (s.0, maps, s.1.iter().filter_map(|n| n.split_once(' ').map(|p| p.1.to_string())).collect())
                 }),
+                desk,
                 true,
             )
         }
         Ok(o) => {
             let assets: HashMap<String, Vec<u8>> = o.files.into_iter().collect();
-            (o.html, assets, o.sources.into_iter().chain(o.js_files).collect(), None, true)
+            let desk = o.desktop_host.map(|(js, _)| (js, o.desktop_map));
+            (o.title, o.html, assets, o.sources.into_iter().chain(o.js_files).collect(), None, desk, true)
         }
         Err(errs) => {
             let text: Vec<String> = errs.iter().map(|d| d.human()).collect();
@@ -442,7 +453,7 @@ fn build(entry: &Path) -> (String, HashMap<String, Vec<u8>>, Vec<PathBuf>, Optio
                 "<!doctype html><meta charset=utf-8><title>mote: error</title><pre style=\"font:14px ui-monospace,monospace;padding:16px;white-space:pre-wrap\">{}</pre><script>new EventSource(\"/__mote\").onmessage=()=>location.reload()</script>",
                 esc(&text.join("\n"), false)
             );
-            (page, HashMap::new(), vec![entry.to_path_buf()], None, false)
+            ("Mote".into(), page, HashMap::new(), vec![entry.to_path_buf()], None, None, false)
         }
     }
 }
@@ -820,7 +831,71 @@ fn handle(s: TcpStream, shared: &Shared, root: &Path) {
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(if head_asked() { b"" } else { html.as_bytes() }));
 }
 
+/// Restarts the desktop local host (`desktop/host.js`) on the fixed dev loopback port
+/// with the session's `MOTE_DESKTOP_TOKEN`, waiting until `/readyz` responds 200.
+fn desk_restart(shared: &Arc<Shared>, entry: &Path, next: Option<&Desk>) {
+    let Some(token) = shared.desk_token.as_deref() else { return };
+    let base = std::env::temp_dir().join(format!("mote-dev-desk-{}", shared.desk_port));
+    let mut held = shared.desk.lock().unwrap();
+    stop(&mut held, &base);
+    let Some((js, map)) = next else { return };
+    let dir = base.join("desktop");
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("host.js"), js)) {
+        eprintln!("mote: can't write desktop host to {}: {e}", dir.display());
+        return;
+    }
+    if let Some(m) = map {
+        let _ = std::fs::write(dir.join("host.js.map"), m);
+    }
+    let mut cmd = std::process::Command::new("bun");
+    cmd.arg(dir.join("host.js"))
+        .arg("--port")
+        .arg(shared.desk_port.to_string())
+        .env("MOTE_DESKTOP_TOKEN", token)
+        .env("MOTE_DEV", "1");
+    if std::env::var_os("MOTE_DATA").is_none() {
+        cmd.env("MOTE_DATA", entry.parent().unwrap_or(Path::new(".")).join(".data"));
+    }
+    match cmd.spawn() {
+        Ok(c) => {
+            let _ = std::fs::write(base.join("pid"), c.id().to_string());
+            *held = Some(c);
+        }
+        Err(e) => {
+            eprintln!("mote: desktop local host needs Bun, and `bun` would not start: {e}");
+            return;
+        }
+    }
+    drop(held);
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        if says_ready(shared.desk_port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 pub fn serve(entry: &Path, port: u16) -> ExitCode {
+    serve_inner(entry, port, false, None)
+}
+
+pub fn serve_desktop(entry: &Path, port: u16, remote: Option<&str>) -> ExitCode {
+    serve_inner(entry, port, true, remote)
+}
+
+fn serve_inner(entry: &Path, port: u16, desktop_mode: bool, remote: Option<&str>) -> ExitCode {
+    let shell_bin = if desktop_mode {
+        match crate::desktop::find_shell() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("mote: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         Err(e) => {
@@ -828,12 +903,26 @@ pub fn serve(entry: &Path, port: u16) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let desk_port = if desktop_mode {
+        TcpListener::bind(("127.0.0.1", 0))
+            .ok()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or_else(|| port.wrapping_add(2))
+    } else {
+        0
+    };
+    let desk_token = desktop_mode.then(crate::desktop::random_token);
     BACK_PORT.store(port.wrapping_add(1) as u64, Ordering::SeqCst);
     let perf = crate::perf::path(entry);
     let _ = std::fs::remove_file(&perf);
     let shared = Arc::new(Shared {
         back: Mutex::new(None),
         back_port: port.wrapping_add(1),
+        desk: Mutex::new(None),
+        desk_port,
+        desk_token: desk_token.clone(),
+        title: Mutex::new("Mote".into()),
         up: Mutex::new(Up::Off("this program has no back end (no `server fn`)")),
         upped: Condvar::new(),
         starts: AtomicU64::new(0),
@@ -848,7 +937,44 @@ pub fn serve(entry: &Path, port: u16) -> ExitCode {
         perf,
     });
     let (mut files, again) = take(&shared, entry, Vec::new());
-    println!("http://localhost:{port}");
+    if desktop_mode {
+        println!("desktop dev: http://127.0.0.1:{port}");
+    } else {
+        println!("http://localhost:{port}");
+    }
+
+    if let Some(shell) = shell_bin {
+        let title = shared.title.lock().unwrap().clone();
+        let mut cmd = std::process::Command::new(&shell);
+        cmd.args(["--dev-url", &format!("http://127.0.0.1:{port}"), "--title", &title, "--inspector"]);
+        if let Some(tok) = &desk_token {
+            cmd.args(["--host-url", &format!("http://127.0.0.1:{desk_port}"), "--host-token", tok]);
+        }
+        if let Some(r) = remote {
+            cmd.args(["--remote", r]);
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let cleanup = shared.clone();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    stop(
+                        &mut cleanup.desk.lock().unwrap(),
+                        &std::env::temp_dir().join(format!("mote-dev-desk-{}", cleanup.desk_port)),
+                    );
+                    stop(
+                        &mut cleanup.back.lock().unwrap(),
+                        &std::env::temp_dir().join(format!("mote-dev-{}", cleanup.back_port)),
+                    );
+                    std::process::exit(0);
+                });
+            }
+            Err(e) => {
+                eprintln!("mote: failed to launch desktop shell {}: {e}", shell.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     let (watch, entry2) = (shared.clone(), entry.to_path_buf());
     std::thread::spawn(move || {
@@ -889,10 +1015,12 @@ pub fn serve(entry: &Path, port: u16) -> ExitCode {
 /// next is said back (after a failure, what was watched before and the entry).
 fn take(shared: &Arc<Shared>, entry: &Path, watched: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
     let began = SystemTime::now();
-    let (html, assets, files, server, ok) = build(entry);
+    let (title, html, assets, files, server, desk, ok) = build(entry);
     let files = if ok {
+        *shared.title.lock().unwrap() = title;
         let routes = server.as_ref().map(|s| s.2.clone()).unwrap_or_default();
         *shared.pending.lock().unwrap() = Some((html.clone(), assets.clone(), routes));
+        desk_restart(shared, entry, desk.as_ref());
         back(shared, entry, server.as_ref().map(|s| (s.0.as_str(), s.1.as_slice(), html.as_str(), &assets)));
         shared.swap();
         files

@@ -893,6 +893,46 @@ impl Parser {
                     self.bump();
                     self.thread = 4;
                 }
+                // Local desktop native host lifecycle: `native start` / `native stop`.
+                "native"
+                    if matches!(&self.at(1).t, T::Id(k) if k == "start" || k == "stop")
+                        && matches!(self.at(2).t, T::Nl) =>
+                {
+                    self.bump();
+                    let word = self.ident("start or stop");
+                    let body = self.block();
+                    b.items.push(Item::Func {
+                        name: format!("native_{word}${}_{}", pos.0, pos.1),
+                        params: Vec::new(),
+                        types: Vec::new(),
+                        muts: Vec::new(),
+                        ret: None,
+                        body,
+                        pure: true,
+                        thread: if word == "start" { crate::ast::NATIVE_START } else { crate::ast::NATIVE_STOP },
+                        requires: None,
+                        guard: None,
+                        every: None,
+                        newest: false,
+                        pos,
+                    });
+                }
+                "native"
+                    if matches!(&self.at(1).t, T::Id(k) if k == "off")
+                        && matches!(&self.at(2).t, T::Id(k) if k == "fn") =>
+                {
+                    self.bump();
+                    self.bump();
+                    self.thread = crate::ast::NATIVE_OFF;
+                }
+                "native"
+                    if matches!(&self.at(1).t, T::Id(k) if k == "live")
+                        && matches!(&self.at(2).t, T::Id(k) if k == "fn") =>
+                {
+                    self.bump();
+                    self.bump();
+                    self.thread = crate::ast::NATIVE_LIVE;
+                }
                 // `fns main` (or `off`, `auto`): where the plain fns below it in this file run.
                 "fns" if self.depth == 0 && matches!(self.at(1).t, T::Id(_) | T::Nl | T::Eof) => {
                     self.bump();
@@ -1023,13 +1063,14 @@ impl Parser {
                     }
                     self.bump();
                 }
-                "off" | "main" | "server"
+                "off" | "main" | "server" | "native"
                     if matches!(&self.at(1).t, T::Id(k) if k == "fn") && matches!(self.at(2).t, T::Id(_)) =>
                 {
                     self.bump();
                     self.thread = match kw.as_str() {
                         "off" => 1,
                         "main" => 2,
+                        "native" => crate::ast::NATIVE_FN,
                         // `server fn`: it runs on the back end, and the page calls it.
                         _ => 3,
                     };
