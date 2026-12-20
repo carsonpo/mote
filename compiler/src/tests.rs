@@ -2237,3 +2237,75 @@ fn desktop_native_fns_and_hybrid_partitioning() {
     assert!(h.html.contains("RPC(\"cloudEcho\",[\"hi\"])"), "{}", h.html);
     assert!(h.html.contains("RPC(\"diskEcho\",[\"hi\"],{native:1})"), "{}", h.html);
 }
+
+#[test]
+fn desktop_rich_os_apis_and_fs_watch() {
+    let src = concat!(
+        "app \"RichDesk\"\n",
+        "native fn startWatch(dir: string): string\n",
+        "  return fs.watch(dir, ev => emit(\"changed\", {kind: ev.kind, path: ev.path}))?\n",
+        "native fn stopWatch(id: string): bool\n",
+        "  return fs.unwatch(id)\n",
+        "state msg = \"\"\n",
+        "action setup\n",
+        "  desktop.tray({title: \"RD\", items: [{id: \"open\", label: \"Open\"}]})\n",
+        "  desktop.on(\"tray\", ev => { msg = `${ev.id}` })\n",
+        "  let hk = desktop.hotkey(\"quick\", \"cmd+shift+m\")?\n",
+        "  let s1 = desktop.secretSet(\"tok\", \"abc\")?\n",
+        "  let s = desktop.secretGet(\"tok\")?\n",
+        "  let s2 = desktop.secretDel(\"tok\")?\n",
+        "  let picked = desktop.menu([{id: \"a\", label: \"Alpha\"}])?\n",
+        "  let w1 = desktop.openWindow({title: \"Child\", path: \"/\", width: 640, height: 480})?\n",
+        "  let upd = desktop.checkUpdate()?\n",
+        "  if upd != none\n",
+        "    let u1 = desktop.installUpdate()?\n",
+        "    msg = `${u1}`\n",
+        "  let wid = startWatch(\"/tmp\")?\n",
+        "  let w2 = stopWatch(wid)?\n",
+        "  msg = `${hk} ${s1} ${s2} ${w1} ${w2} ${s ?? \"\"} ${picked ?? \"\"}`\n",
+        "button \"Setup\" press=setup\n",
+        "text msg\n",
+    );
+    let o = crate::build::compile_str_built(src).unwrap();
+    let (host, _) = o.desktop_host.as_ref().expect("desktop host");
+    assert!(host.contains("FSWA(") && host.contains("FSWU("), "fs.watch/unwatch missing in host");
+    assert!(host.contains("MOTE_PARENT_PID"), "parent-death watchdog missing in host");
+    for needle in [
+        "DSKF(\"tray\"",
+        "DSKO(\"tray\"",
+        "DSKI(\"hotkey\"",
+        "DSKI(\"secretSet\"",
+        "DSKI(\"secretGet\"",
+        "DSKI(\"secretDel\"",
+        "DSKI(\"menu\"",
+        "DSKI(\"openWindow\"",
+        "DSKI(\"checkUpdate\"",
+        "DSKI(\"installUpdate\"",
+    ] {
+        assert!(o.html.contains(needle), "missing {needle} in page HTML");
+    }
+
+    // `fs.watch` on the page is refused with H092.
+    let bad = "app \"BadWatch\"\naction go\n  let _ = fs.watch(\"/tmp\", ev => none)?\nbutton \"Go\" press=go\n";
+    let errs = crate::build::compile_str_built(bad).err().expect("fs.watch on page must fail");
+    assert!(errs.iter().any(|d| d.id == "H092"), "expected H092, got {errs:?}");
+
+    // `mote.toml [desktop]` config parsing.
+    let tmp = std::env::temp_dir().join(format!("mote-desk-toml-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("mote.toml"),
+        "[desktop]\nidentifier = \"com.example.studio\"\nversion = \"2.3.4\"\nwidth = 1280\nheight = 820\nmin_width = 720\nmin_height = 500\ntitlebar = \"standard\"\nvibrancy = \"hud\"\nscheme = \"mystudio\"\nupdate_url = \"https://example.com/latest.json\"\nupdate_pubkey = \"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"\n",
+    )
+    .unwrap();
+    let cfg = crate::desktop::load_config(&tmp.join("app.mote"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(cfg.identifier.as_deref(), Some("com.example.studio"));
+    assert_eq!(cfg.version, "2.3.4");
+    assert_eq!((cfg.width, cfg.height, cfg.min_width, cfg.min_height), (1280, 820, 720, 500));
+    assert_eq!(cfg.titlebar, "standard");
+    assert_eq!(cfg.vibrancy, "hud");
+    assert_eq!(cfg.scheme.as_deref(), Some("mystudio"));
+    assert_eq!(cfg.update_url.as_deref(), Some("https://example.com/latest.json"));
+}

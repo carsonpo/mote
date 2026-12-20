@@ -29,6 +29,8 @@ pub struct HostProcess {
     pub url: String,
     pub token: String,
     child: Option<Child>,
+    #[cfg(target_os = "windows")]
+    job: usize,
 }
 
 impl HostProcess {
@@ -56,6 +58,7 @@ impl HostProcess {
         cmd.args(["--port", "0"])
             .env("MOTE_DESKTOP_TOKEN", &token)
             .env("MOTE_DATA", &data_dir)
+            .env("MOTE_PARENT_PID", std::process::id().to_string())
             .env(
                 "MOTE_LOG",
                 std::env::var("MOTE_LOG").unwrap_or_else(|_| "info".into()),
@@ -64,12 +67,33 @@ impl HostProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
 
+        // Linux kernel-level parent-death signal: guarantees child receives SIGTERM if shell crashes.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            extern "C" {
+                fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+            }
+            unsafe {
+                cmd.pre_exec(|| {
+                    const PR_SET_PDEATHSIG: i32 = 1;
+                    const SIGTERM: usize = 15;
+                    let _ = prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+                    Ok(())
+                });
+            }
+        }
+
         let mut child = cmd.spawn().map_err(|e| {
             format!(
                 "mote-desktop: failed to start host {}: {e}",
                 host_path.display()
             )
         })?;
+
+        // Windows Job Object guard: kills host immediately if shell process exits or crashes.
+        #[cfg(target_os = "windows")]
+        let job_handle = attach_windows_job(&child);
 
         let stdout = child
             .stdout
@@ -128,6 +152,8 @@ impl HostProcess {
             url,
             token,
             child: Some(child),
+            #[cfg(target_os = "windows")]
+            job: job_handle,
         })
     }
 
@@ -150,6 +176,78 @@ impl HostProcess {
         }
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(target_os = "windows")]
+        if self.job != 0 {
+            extern "system" {
+                fn CloseHandle(h: usize) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.job);
+            }
+            self.job = 0;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_windows_job(child: &Child) -> usize {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct IoCounters {
+        _data: [u64; 6],
+    }
+    #[repr(C)]
+    struct BasicLimitInfo {
+        per_proc_time: i64,
+        per_job_time: i64,
+        limit_flags: u32,
+        min_ws: usize,
+        max_ws: usize,
+        active_limit: u32,
+        affinity: usize,
+        priority: u32,
+        sched_class: u32,
+    }
+    #[repr(C)]
+    struct ExtLimitInfo {
+        basic: BasicLimitInfo,
+        io: IoCounters,
+        proc_mem: usize,
+        job_mem: usize,
+        peak_proc_mem: usize,
+        peak_job_mem: usize,
+    }
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> usize;
+        fn SetInformationJobObject(
+            job: usize,
+            class: u32,
+            info: *const core::ffi::c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: usize, proc_handle: usize) -> i32;
+        fn CloseHandle(h: usize) -> i32;
+    }
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job == 0 {
+            return 0;
+        }
+        let mut info: ExtLimitInfo = std::mem::zeroed();
+        // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+        info.basic.limit_flags = 0x2000;
+        // JobObjectExtendedLimitInformation = 9
+        let ok = SetInformationJobObject(
+            job,
+            9,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<ExtLimitInfo>() as u32,
+        );
+        if ok != 0 && AssignProcessToJobObject(job, child.as_raw_handle() as usize) != 0 {
+            return job;
+        }
+        let _ = CloseHandle(job);
+        0
     }
 }
 

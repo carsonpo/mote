@@ -132,25 +132,74 @@ failure if called from a plain browser tab — guard with `if app.desktop`):
 | `desktop.setBadge(text)` | `none` | Sets the Dock/taskbar badge label (`""` clears it). |
 | `desktop.reveal(path)` | `none` | Reveals a file or folder in Finder / file explorer. |
 | `desktop.openExternal(url)` | `none` | Opens an `http://`, `https://`, or `mailto:` URL in the user's default browser. |
+| `desktop.secretGet(key)` | `string?` (can fail) | Reads a secret from the OS credential store (macOS Keychain / Linux `secret-tool`), scoped to the app identifier. |
+| `desktop.secretSet(key, val)` | `bool` (can fail) | Stores or updates a secret in the OS credential store. |
+| `desktop.secretDel(key)` | `bool` (can fail) | Deletes a secret from the OS credential store. |
+| `desktop.tray(opts)` | `none` | Shows or updates a native menu-bar / system tray icon (`{title?, tooltip?, items?: [{id, label, separator?}], clear?}`). Item clicks fire `"tray"`. |
+| `desktop.menu(items)` | `string?` (can fail) | Pops a native OS context menu at the cursor (`[{id, label, separator?}]`) and returns the clicked `id` (or `none`). |
+| `desktop.hotkey(id, acc)` | `bool` (can fail) | Registers a system-wide global hotkey (e.g. `"cmd+shift+m"`, or `""` to unregister). Fires `"hotkey"` with `{id}`. |
+| `desktop.openWindow(opts)` | `bool` (can fail) | Opens an additional native desktop window (`{title?, path?, width?, height?}`) sharing the same local host credentials. |
+| `desktop.on(event, fn)` | `none` | Listens for native shell events: `"tray"` (`{id}`), `"hotkey"` (`{id}`), `"drop"` (`{paths}` from Finder), `"deepLink"` (`{url}`), and `"update"` (`{version, url, notes, sha256}`). |
+| `desktop.checkUpdate()` | `json?` (can fail) | Fetches `update_url`, verifies its Ed25519 signature against `update_pubkey`, and returns `{version, url, notes, sha256}` if newer than the current version. |
+| `desktop.installUpdate()` | `bool` (can fail) | Downloads the verified update, verifies its SHA-256 hash, stages the replacement, and relaunches. |
 
-To read or write files outside `MOTE_DATA` after the user picks a folder with
-`desktop.openFolder()`, pass the path to `fs.folder(dir)` inside a `native fn`.
+To read, write, or live-watch files outside `MOTE_DATA` after the user picks a
+folder with `desktop.openFolder()`, pass the path to `fs.folder(dir)` or
+`fs.watch(dir, ev => …)` / `fs.unwatch(id)` inside a `native fn`.
 
-## Building and developing
+## `mote.toml` `[desktop]` configuration
+
+Place a `[desktop]` section in `mote.toml` beside your entry `.mote` file to
+configure window defaults, bundle metadata, custom URL schemes, signing, and
+signed auto-updates:
+
+```toml
+[desktop]
+identifier = "dev.mote.desk"
+version = "1.0.0"
+width = 1160
+height = 760
+min_width = 680
+min_height = 460
+titlebar = "unified"          # "unified" (default, transparent Liquid Glass) | "standard"
+vibrancy = "under-window"     # "under-window" (default) | "hud" | "sidebar" | "none"
+scheme = "motedesk"           # registers motedesk:// deep links (fires desktop.on("deepLink"))
+update_url = "https://releases.example.com/latest.json"
+update_pubkey = "<64-hex Ed25519 public key>"
+sign_identity = "Developer ID Application: Example Corp (TEAMID)"
+```
+
+## Building, packaging, signing & auto-updates
 
 ```sh
 # Develop with a live native window, Web Inspector, and hot reload + host restart on save
 mote dev app.mote --desktop
 
-# Build a macOS .app bundle into dist/<AppName>.app
+# Build a macOS .app bundle (default on macOS)
 mote build app.mote --desktop
 
 # Self-contained bundle: compiles desktop/host.js into a standalone binary via `bun build --compile`
 mote build app.mote --desktop --standalone
 
+# macOS signed + notarized .dmg disk image
+mote build app.mote --desktop --standalone --dmg --sign "Developer ID Application: …" --notarize "notary-profile"
+
+# Cross-stage Windows (.exe + NSIS installer.nsi + MSIX AppxManifest.xml) or Linux (.AppDir + .deb + .AppImage)
+mote build app.mote --desktop --target windows
+mote build app.mote --desktop --target linux
+
 # Hybrid desktop + cloud app: `native fn` runs locally, `server fn` talks to the remote URL
 mote build app.mote --desktop --remote https://api.example.com
+
+# Ed25519-signed desktop auto-updates
+mote sign-update --keygen
+mote sign-update dist/MyApp-1.1.0.zip --version 1.1.0 --url https://releases.example.com/MyApp-1.1.0.zip --notes "Faster scans" --key <64-hex-private> --out latest.json
 ```
+
+All three native shells attach kernel/OS parent-death guards (Linux
+`PR_SET_PDEATHSIG`, Windows Job Object `KILL_ON_JOB_CLOSE`, plus a
+`MOTE_PARENT_PID` watchdog in the host) so the local host process can never
+survive as an orphan if the window crashes or is force-quit.
 
 `mote build` writes `dist/desktop/host.js` (and `host.js.map`) whenever a
 program declares `native` items. Passing `--desktop` packages the native shell,

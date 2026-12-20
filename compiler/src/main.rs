@@ -243,8 +243,12 @@ const HELP: &str = "mote: .mote in, static HTML out
   mote build [entry] [--out dir]   write an installable app into dir (default: app.mote, dist)
              [--single]            one HTML file: no manifest, no service worker
              [--lib]               an ES module of the file's fns for Bun (no browser, no server)
-             [--desktop] [--standalone] [--remote url]
-                                   package a native desktop app (.app on macOS) with local `native fn` host
+             [--desktop] [--standalone] [--remote url] [--target macos|windows|linux]
+                                   [--dmg] [--sign identity] [--notarize profile]
+                                   package a native desktop app (.app/.dmg, Windows, Linux AppDir/.deb)
+  mote sign-update --keygen        generate an Ed25519 keypair for desktop auto-updates
+  mote sign-update <zip> --version v --url u --key hex [--notes n] [--out latest.json]
+                                   sign a desktop update manifest (Ed25519 + SHA-256)
              [--api]               beside server/api.json (always written), openapi.json and client.ts
              [--check dir]         build it apart, and say whether dir (a build someone else made, or
                                    the files a server sends) is the same, byte for byte; writes nothing there
@@ -335,10 +339,25 @@ fn main() -> ExitCode {
         println!("mote {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if matches!(args.first().map(|s| s.as_str()), Some("sign-update")) {
+        return match desktop::run_sign_update(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mote: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut pos = Vec::new();
     let (mut out, mut port, mut json, mut single, mut perf) = (PathBuf::from("dist"), 4870u16, false, false, false);
     let (mut lib, mut run_fn, mut run_args): (bool, Option<String>, Option<String>) = (false, None, None);
     let (mut desktop, mut standalone, mut remote): (bool, bool, Option<String>) = (false, false, None);
+    let (mut target_os, mut dmg, mut sign_id, mut notarize_prof): (
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<String>,
+    ) = (None, false, None, None);
     let mut server = false;
     let (mut plan, mut drops) = (false, Vec::new());
     // `mote migrate --to postgres`: where to, the data folder, and its two words.
@@ -358,6 +377,19 @@ fn main() -> ExitCode {
             "--lib" => lib = true,
             "--desktop" => desktop = true,
             "--standalone" => standalone = true,
+            "--dmg" => dmg = true,
+            "--target" | "--sign" | "--notarize" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("mote: {} needs a value", args[i]);
+                    return ExitCode::from(2);
+                };
+                match args[i].as_str() {
+                    "--target" => target_os = Some(v.clone()),
+                    "--sign" => sign_id = Some(v.clone()),
+                    _ => notarize_prof = Some(v.clone()),
+                }
+                i += 1;
+            }
             "--remote" => {
                 let Some(v) = args.get(i + 1) else {
                     eprintln!("mote: --remote needs a URL");
@@ -678,27 +710,32 @@ fn main() -> ExitCode {
                 }
                 // Native desktop bundle (`mote build --desktop`): packages the native shell + web assets + local host.
                 if desktop {
-                    if cfg!(target_os = "macos") {
-                        match desktop::package_macos(
-                            &out,
-                            &o.title,
-                            &all,
-                            o.desktop_host.as_ref().map(|(js, _)| (js.as_str(), o.desktop_map.as_deref())),
-                            remote.as_deref(),
-                            standalone,
-                        ) {
-                            Ok(bundle) => {
-                                println!("{}  native macOS desktop app bundle", bundle.display());
-                                println!("  launch it with: open {}", bundle.display());
-                            }
-                            Err(e) => {
-                                eprintln!("mote: --desktop failed: {e}");
-                                return ExitCode::FAILURE;
+                    let popts = desktop::PackageOpts {
+                        target: target_os.as_deref(),
+                        remote: remote.as_deref(),
+                        standalone,
+                        dmg,
+                        sign: sign_id.as_deref(),
+                        notarize: notarize_prof.as_deref(),
+                    };
+                    match desktop::package_desktop(
+                        &entry,
+                        &out,
+                        &o.title,
+                        &all,
+                        o.desktop_host.as_ref().map(|(js, _)| (js.as_str(), o.desktop_map.as_deref())),
+                        &popts,
+                    ) {
+                        Ok((bundle, notes)) => {
+                            println!("{}  native desktop bundle", bundle.display());
+                            for n in notes {
+                                println!("  {n}");
                             }
                         }
-                    } else {
-                        eprintln!("mote: --desktop packaging is currently implemented for macOS (.app); Windows/Linux bundles are planned next");
-                        return ExitCode::FAILURE;
+                        Err(e) => {
+                            eprintln!("mote: --desktop failed: {e}");
+                            return ExitCode::FAILURE;
+                        }
                     }
                 }
                 // A program drawn ahead with no back end of its own: its pages are written drawn, as

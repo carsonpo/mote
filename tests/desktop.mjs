@@ -226,4 +226,67 @@ if (process.platform === "darwin") {
   console.log("   macOS WKWebView end-to-end smoke test PASSED!");
 }
 
+// --- 4. Cross-platform packaging (Windows/Linux), macOS .dmg + sign, and Ed25519 sign-update ---
+console.log("4. Verifying Windows/Linux packagers, macOS .dmg + codesign, and Ed25519 sign-update...");
+const winOut = join(root, "tests/out/desktop_win");
+rmSync(winOut, { recursive: true, force: true });
+const bWin = spawnSync(mote, ["build", entry, "--desktop", "--target", "windows", "--out", winOut], { encoding: "utf8", cwd: root });
+assert(bWin.status === 0, `windows desktop build failed: ${bWin.stderr}`);
+assert(existsSync(join(winOut, "DeskSmoke-windows/installer.nsi")), "Windows installer.nsi missing");
+assert(existsSync(join(winOut, "DeskSmoke-windows/AppxManifest.xml")), "Windows AppxManifest.xml missing");
+assert(existsSync(join(winOut, "DeskSmoke-windows/resources/app.json")), "Windows resources/app.json missing");
+assert(existsSync(join(winOut, "DeskSmoke-windows/resources/desktop/host.js")), "Windows desktop/host.js missing");
+
+const linOut = join(root, "tests/out/desktop_linux");
+rmSync(linOut, { recursive: true, force: true });
+const bLin = spawnSync(mote, ["build", entry, "--desktop", "--target", "linux", "--out", linOut], { encoding: "utf8", cwd: root });
+assert(bLin.status === 0, `linux desktop build failed: ${bLin.stderr}`);
+assert(existsSync(join(linOut, "DeskSmoke.AppDir/AppRun")), "Linux AppRun missing");
+assert(existsSync(join(linOut, "DeskSmoke.AppDir/desksmoke.desktop")), "Linux .desktop missing");
+assert(existsSync(join(linOut, "DeskSmoke.AppDir/usr/share/desksmoke/app.json")), "Linux app.json missing");
+assert(existsSync(join(linOut, "desksmoke_1.0.0_amd64/DEBIAN/control")), "Linux .deb control missing");
+
+if (process.platform === "darwin") {
+  const dmgOut = join(root, "tests/out/desktop_dmg");
+  rmSync(dmgOut, { recursive: true, force: true });
+  const bDmg = spawnSync(mote, ["build", entry, "--desktop", "--sign", "-", "--dmg", "--out", dmgOut], { encoding: "utf8", cwd: root });
+  assert(bDmg.status === 0, `macos --dmg --sign build failed: ${bDmg.stdout}\n${bDmg.stderr}`);
+  assert(existsSync(join(dmgOut, "DeskSmoke-1.0.0.dmg")), "DeskSmoke-1.0.0.dmg missing");
+  console.log("   macOS ad-hoc codesign + UDZO .dmg verified.");
+}
+
+// Ed25519 keygen + update manifest signing + signature verification
+const kg = spawnSync(mote, ["sign-update", "--keygen"], { encoding: "utf8" });
+assert(kg.status === 0, `sign-update --keygen failed: ${kg.stderr}`);
+const kp = JSON.parse(kg.stdout);
+assert(kp.public?.length === 64 && kp.private?.length === 64, "invalid Ed25519 keypair hex lengths");
+const manifestPath = join(outDir, "latest.json");
+const su = spawnSync(
+  mote,
+  [
+    "sign-update",
+    join(outDir, "index.html"),
+    "--version",
+    "1.2.0",
+    "--url",
+    "https://releases.example.com/DeskSmoke-1.2.0.zip",
+    "--notes",
+    "Test release",
+    "--key",
+    kp.private,
+    "--out",
+    manifestPath,
+  ],
+  { encoding: "utf8" },
+);
+assert(su.status === 0, `sign-update failed: ${su.stderr}`);
+const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+assert(manifest.version === "1.2.0" && manifest.sha256.length === 64 && manifest.sig.length === 128, "manifest fields invalid");
+const cryptoMod = await import("node:crypto");
+const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+const pubObj = cryptoMod.createPublicKey({ key: Buffer.concat([spkiPrefix, Buffer.from(kp.public, "hex")]), format: "der", type: "spki" });
+const canon = Buffer.from(`${manifest.version}\n${manifest.url}\n${manifest.sha256}\n${manifest.notes}`, "utf8");
+assert(cryptoMod.verify(null, canon, pubObj, Buffer.from(manifest.sig, "hex")), "Ed25519 manifest signature failed verification");
+console.log("   Windows/Linux packagers + Ed25519 sign-update verified.");
+
 console.log("ALL DESKTOP E2E CHECKS PASSED!");
