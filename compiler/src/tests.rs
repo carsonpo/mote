@@ -2256,13 +2256,14 @@ fn desktop_rich_os_apis_and_fs_watch() {
         "  let s2 = desktop.secretDel(\"tok\")?\n",
         "  let picked = desktop.menu([{id: \"a\", label: \"Alpha\"}])?\n",
         "  let w1 = desktop.openWindow({title: \"Child\", path: \"/\", width: 640, height: 480})?\n",
+        "  let wv = desktop.webView({id: \"mail\", url: \"https://example.com\", left: 220, top: 44})?\n",
         "  let upd = desktop.checkUpdate()?\n",
         "  if upd != none\n",
         "    let u1 = desktop.installUpdate()?\n",
         "    msg = `${u1}`\n",
         "  let wid = startWatch(\"/tmp\")?\n",
         "  let w2 = stopWatch(wid)?\n",
-        "  msg = `${hk} ${s1} ${s2} ${w1} ${w2} ${s ?? \"\"} ${picked ?? \"\"}`\n",
+        "  msg = `${hk} ${s1} ${s2} ${w1} ${wv} ${w2} ${s ?? \"\"} ${picked ?? \"\"}`\n",
         "button \"Setup\" press=setup\n",
         "text msg\n",
     );
@@ -2279,6 +2280,7 @@ fn desktop_rich_os_apis_and_fs_watch() {
         "DSKI(\"secretDel\"",
         "DSKI(\"menu\"",
         "DSKI(\"openWindow\"",
+        "DSKI(\"webView\"",
         "DSKI(\"checkUpdate\"",
         "DSKI(\"installUpdate\"",
     ] {

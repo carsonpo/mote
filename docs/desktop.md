@@ -138,7 +138,8 @@ failure if called from a plain browser tab — guard with `if app.desktop`):
 | `desktop.tray(opts)` | `none` | Shows or updates a native menu-bar / system tray icon (`{title?, tooltip?, items?: [{id, label, separator?}], clear?}`). Item clicks fire `"tray"`. |
 | `desktop.menu(items)` | `string?` (can fail) | Pops a native OS context menu at the cursor (`[{id, label, separator?}]`) and returns the clicked `id` (or `none`). |
 | `desktop.hotkey(id, acc)` | `bool` (can fail) | Registers a system-wide global hotkey (e.g. `"cmd+shift+m"`, or `""` to unregister). Fires `"hotkey"` with `{id}`. |
-| `desktop.openWindow(opts)` | `bool` (can fail) | Opens an additional native desktop window (`{title?, path?, width?, height?}`) sharing the same local host credentials. |
+| `desktop.openWindow(opts)` | `bool` (can fail) | Opens an additional native desktop window (`{title?, path?, url?, width?, height?}`) — either a route on the local app or a remote `https://` web app sharing persistent WebKit storage. |
+| `desktop.webView(opts)` | `bool` (can fail) | Manages persistent native embedded child `WKWebView` panes inside the main window (`{id, url?, left?, top?, right?, bottom?, reload?, back?, forward?, hide?, close?}`), keeping tabs warm across switches with full first-party cookies and popup support (`"webView"` event reports `{id, url, title, loading, canGoBack, canGoForward}`). |
 | `desktop.on(event, fn)` | `none` | Listens for native shell events: `"tray"` (`{id}`), `"hotkey"` (`{id}`), `"drop"` (`{paths}` from Finder), `"deepLink"` (`{url}`), and `"update"` (`{version, url, notes, sha256}`). |
 | `desktop.checkUpdate()` | `json?` (can fail) | Fetches `update_url`, verifies its Ed25519 signature against `update_pubkey`, and returns `{version, url, notes, sha256}` if newer than the current version. |
 | `desktop.installUpdate()` | `bool` (can fail) | Downloads the verified update, verifies its SHA-256 hash, stages the replacement, and relaunches. |

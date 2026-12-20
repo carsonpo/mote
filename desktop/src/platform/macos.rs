@@ -158,6 +158,38 @@ unsafe fn msg_id_usize(obj: Id, s: Sel, a1: usize) -> Id {
 }
 
 #[inline]
+unsafe fn msg_rect_0(obj: Id, s: Sel) -> NSRect {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let f: extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        extern "C" {
+            fn objc_msgSend_stret();
+        }
+        let f: extern "C" fn(*mut NSRect, Id, Sel) =
+            std::mem::transmute(objc_msgSend_stret as *const c_void);
+        let mut out = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        f(&mut out, obj, s);
+        out
+    }
+}
+
+#[inline]
+unsafe fn msg_void_rect(obj: Id, s: Sel, r: NSRect) {
+    let f: extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s, r);
+}
+
+#[inline]
 unsafe fn ns_string(s: &str) -> Id {
     let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
     msg_id_cstr(cls("NSString"), sel("stringWithUTF8String:"), c.as_ptr())
@@ -182,12 +214,18 @@ struct ShellState {
     wk_cfg_ptr: usize,
     nav_delegate_ptr: usize,
     app_delegate_ptr: usize,
+    embed_wk_cfg_ptr: usize,
+    embed_nav_delegate_ptr: usize,
+    embed_ui_delegate_ptr: usize,
 }
 
 static STATE: OnceLock<ShellState> = OnceLock::new();
 static TRAY_ITEM: Mutex<usize> = Mutex::new(0);
 static CONTEXT_PICKED: Mutex<Option<String>> = Mutex::new(None);
 static HOTKEYS: OnceLock<Mutex<HotkeyRegistry>> = OnceLock::new();
+static EMBED_VIEWS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+static EMBED_IDS: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+static POPUP_WINDOWS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
 
 #[derive(Default)]
 struct HotkeyRegistry {
@@ -318,6 +356,31 @@ pub fn run(config: Config) -> Result<(), String> {
         let nav_cls = register_nav_delegate();
         let nav_delegate = msg_id_0(msg_id_0(nav_cls, sel("alloc")), sel("init"));
 
+        // Separate clean WKWebViewConfiguration for embedded/remote web apps (no `moteShell` or desktop token).
+        let embed_wk_cfg = msg_id_0(
+            msg_id_0(cls("WKWebViewConfiguration"), sel("alloc")),
+            sel("init"),
+        );
+        let embed_store = msg_id_0(cls("WKWebsiteDataStore"), sel("defaultDataStore"));
+        msg_void_1(embed_wk_cfg, sel("setWebsiteDataStore:"), embed_store);
+        let embed_prefs = msg_id_0(embed_wk_cfg, sel("preferences"));
+        msg_void_bool(embed_prefs, sel("setJavaScriptCanOpenWindowsAutomatically:"), YES);
+        if config.inspector {
+            let num_yes: extern "C" fn(Id, Sel, Bool) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let yes_obj = num_yes(cls("NSNumber"), sel("numberWithBool:"), YES);
+            msg_void_2(
+                embed_prefs,
+                sel("setValue:forKey:"),
+                yes_obj,
+                ns_string("developerExtrasEnabled"),
+            );
+        }
+        let embed_nav_cls = register_embed_nav_delegate();
+        let embed_nav_delegate = msg_id_0(msg_id_0(embed_nav_cls, sel("alloc")), sel("init"));
+        let embed_ui_cls = register_embed_ui_delegate();
+        let embed_ui_delegate = msg_id_0(msg_id_0(embed_ui_cls, sel("alloc")), sel("init"));
+
         let (window, webview) = create_window(
             &config,
             &config.title,
@@ -335,6 +398,9 @@ pub fn run(config: Config) -> Result<(), String> {
             wk_cfg_ptr: wk_cfg as usize,
             nav_delegate_ptr: nav_delegate as usize,
             app_delegate_ptr: app_delegate as usize,
+            embed_wk_cfg_ptr: embed_wk_cfg as usize,
+            embed_nav_delegate_ptr: embed_nav_delegate as usize,
+            embed_ui_delegate_ptr: embed_ui_delegate as usize,
         });
 
         // Navigate to dev URL or `mote://app/`.
@@ -1343,15 +1409,36 @@ unsafe fn handle_shell_command(
                 .get("title")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&state.config.title);
+            let url_opt = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let path = payload.get("path").and_then(|v| v.as_str()).unwrap_or("/");
             let width = payload
                 .get("width")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(840.0);
+                .unwrap_or(1140.0);
             let height = payload
                 .get("height")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(620.0);
+                .unwrap_or(760.0);
+            if url_opt.starts_with("https://") || url_opt.starts_with("http://") {
+                let mut child_cfg = state.config.clone();
+                child_cfg.titlebar = "standard".into();
+                child_cfg.vibrancy = "none".into();
+                let (win, wv) = create_window(
+                    &child_cfg,
+                    title,
+                    width,
+                    height,
+                    state.embed_wk_cfg_ptr as Id,
+                    state.embed_nav_delegate_ptr as Id,
+                    false,
+                );
+                msg_void_1(wv, sel("setUIDelegate:"), state.embed_ui_delegate_ptr as Id);
+                let ns_url = msg_id_1(cls("NSURL"), sel("URLWithString:"), ns_string(url_opt));
+                let req = msg_id_1(cls("NSURLRequest"), sel("requestWithURL:"), ns_url);
+                let _ = msg_id_1(wv, sel("loadRequest:"), req);
+                msg_void_1(win, sel("makeKeyAndOrderFront:"), ptr::null_mut());
+                return Ok(Val::Bool(true));
+            }
             let (win, wv) = create_window(
                 &state.config,
                 title,
@@ -1373,6 +1460,132 @@ unsafe fn handle_shell_command(
             let req = msg_id_1(cls("NSURLRequest"), sel("requestWithURL:"), ns_url);
             let _ = msg_id_1(wv, sel("loadRequest:"), req);
             msg_void_1(win, sel("makeKeyAndOrderFront:"), ptr::null_mut());
+            Ok(Val::Bool(true))
+        }
+        "webView" => {
+            let hide = payload.get("hide").and_then(|v| v.as_bool()).unwrap_or(false);
+            let close = payload.get("close").and_then(|v| v.as_bool()).unwrap_or(false);
+            let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let navigate = payload.get("navigate").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reload = payload.get("reload").and_then(|v| v.as_bool()).unwrap_or(false);
+            let back = payload.get("back").and_then(|v| v.as_bool()).unwrap_or(false);
+            let forward = payload.get("forward").and_then(|v| v.as_bool()).unwrap_or(false);
+            let left = payload.get("left").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let top = payload.get("top").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let right = payload.get("right").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let bottom = payload.get("bottom").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+            let views_lock = EMBED_VIEWS.get_or_init(|| Mutex::new(HashMap::new()));
+            let ids_lock = EMBED_IDS.get_or_init(|| Mutex::new(HashMap::new()));
+
+            if hide || id.is_empty() {
+                if let Ok(views) = views_lock.lock() {
+                    for &ptr in views.values() {
+                        msg_void_bool(ptr as Id, sel("setHidden:"), YES);
+                    }
+                }
+                let _ = msg_bool_id(
+                    state.window_ptr as Id,
+                    sel("makeFirstResponder:"),
+                    state.webview_ptr as Id,
+                );
+                return Ok(Val::Bool(true));
+            }
+
+            if close {
+                let removed = views_lock.lock().ok().and_then(|mut m| m.remove(id));
+                if let Some(ptr) = removed {
+                    if let Ok(mut im) = ids_lock.lock() {
+                        im.remove(&ptr);
+                    }
+                    let wv = ptr as Id;
+                    msg_void_1(wv, sel("setNavigationDelegate:"), ptr::null_mut());
+                    msg_void_1(wv, sel("setUIDelegate:"), ptr::null_mut());
+                    msg_void_0(wv, sel("removeFromSuperview"));
+                    msg_void_0(wv, sel("release"));
+                }
+                return Ok(Val::Bool(true));
+            }
+
+            let content_view = msg_id_0(state.window_ptr as Id, sel("contentView"));
+            let bounds = msg_rect_0(content_view, sel("bounds"));
+            let frame = NSRect {
+                origin: NSPoint { x: left, y: bottom },
+                size: NSSize {
+                    width: (bounds.size.width - left - right).max(160.0),
+                    height: (bounds.size.height - top - bottom).max(120.0),
+                },
+            };
+
+            let existing = views_lock.lock().ok().and_then(|m| m.get(id).copied());
+            let (wv, created) = if let Some(ptr) = existing {
+                (ptr as Id, false)
+            } else {
+                let init_wv: extern "C" fn(Id, Sel, NSRect, Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let created_wv = init_wv(
+                    msg_id_0(cls("WKWebView"), sel("alloc")),
+                    sel("initWithFrame:configuration:"),
+                    frame,
+                    state.embed_wk_cfg_ptr as Id,
+                );
+                let set_usize: extern "C" fn(Id, Sel, usize) =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                set_usize(created_wv, sel("setAutoresizingMask:"), 18);
+                if state.config.inspector
+                    && msg_bool_sel(created_wv, sel("respondsToSelector:"), sel("setInspectable:"))
+                        == YES
+                {
+                    msg_void_bool(created_wv, sel("setInspectable:"), YES);
+                }
+                msg_void_1(
+                    created_wv,
+                    sel("setNavigationDelegate:"),
+                    state.embed_nav_delegate_ptr as Id,
+                );
+                msg_void_1(
+                    created_wv,
+                    sel("setUIDelegate:"),
+                    state.embed_ui_delegate_ptr as Id,
+                );
+                msg_void_1(content_view, sel("addSubview:"), created_wv);
+                let ptr = created_wv as usize;
+                if let Ok(mut m) = views_lock.lock() {
+                    m.insert(id.to_string(), ptr);
+                }
+                if let Ok(mut im) = ids_lock.lock() {
+                    im.insert(ptr, id.to_string());
+                }
+                (created_wv, true)
+            };
+
+            if let Ok(views) = views_lock.lock() {
+                for (k, &ptr) in views.iter() {
+                    if k != id {
+                        msg_void_bool(ptr as Id, sel("setHidden:"), YES);
+                    }
+                }
+            }
+
+            msg_void_rect(wv, sel("setFrame:"), frame);
+            msg_void_bool(wv, sel("setHidden:"), NO);
+
+            if (created || navigate) && (url.starts_with("https://") || url.starts_with("http://"))
+            {
+                let ns_url = msg_id_1(cls("NSURL"), sel("URLWithString:"), ns_string(url));
+                let req = msg_id_1(cls("NSURLRequest"), sel("requestWithURL:"), ns_url);
+                let _ = msg_id_1(wv, sel("loadRequest:"), req);
+            } else if reload {
+                let _ = msg_id_0(wv, sel("reload"));
+            } else if back {
+                let _ = msg_id_0(wv, sel("goBack"));
+            } else if forward {
+                let _ = msg_id_0(wv, sel("goForward"));
+            }
+
+            let _ = msg_bool_id(state.window_ptr as Id, sel("makeFirstResponder:"), wv);
+            emit_embed_webview_state(wv, created);
             Ok(Val::Bool(true))
         }
         "checkUpdate" => {
@@ -1491,6 +1704,335 @@ unsafe fn register_nav_delegate() -> Class {
         sel("webView:decidePolicyForNavigationAction:decisionHandler:"),
         nav_decide_policy as *const c_void,
         enc.as_ptr(),
+    );
+    objc_registerClassPair(c);
+    c
+}
+
+// --- Embedded Child WKWebView Delegates (multi-app workspace + auth popups) ---
+
+#[repr(C)]
+struct ObjCBlockVoid {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+struct ObjCBlockBool {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: extern "C" fn(*mut c_void, Bool),
+}
+
+unsafe fn emit_embed_webview_state(wv: Id, loading: bool) {
+    let id = EMBED_IDS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|m| m.get(&(wv as usize)).cloned());
+    let Some(id) = id else { return };
+    let ns_url = msg_id_0(wv, sel("URL"));
+    let url = if ns_url.is_null() {
+        String::new()
+    } else {
+        from_ns_string(msg_id_0(ns_url, sel("absoluteString")))
+    };
+    let title = from_ns_string(msg_id_0(wv, sel("title")));
+    let can_back = msg_bool_0(wv, sel("canGoBack")) == YES;
+    let can_fwd = msg_bool_0(wv, sel("canGoForward")) == YES;
+    let payload = Val::Obj(BTreeMap::from([
+        ("id".into(), Val::Str(id)),
+        ("url".into(), Val::Str(url)),
+        ("title".into(), Val::Str(title)),
+        ("loading".into(), Val::Bool(loading)),
+        ("canGoBack".into(), Val::Bool(can_back)),
+        ("canGoForward".into(), Val::Bool(can_fwd)),
+    ]));
+    emit_shell_event("webView", &payload);
+}
+
+fn is_in_app_popup_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return lower.is_empty() || lower == "about:blank";
+    };
+    let host = rest.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+    host == "os.software"
+        || host.ends_with(".os.software")
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "openrouter.ai"
+        || host.ends_with(".openrouter.ai")
+        || host == "accounts.google.com"
+        || host == "github.com"
+}
+
+extern "C" fn embed_nav_decide_policy(
+    _this: Id,
+    _cmd: Sel,
+    _webview: Id,
+    action: Id,
+    decision_handler: *mut ObjCBlock,
+) {
+    unsafe {
+        let req = msg_id_0(action, sel("request"));
+        let url = msg_id_0(req, sel("URL"));
+        let url_str = from_ns_string(msg_id_0(url, sel("absoluteString")));
+        let allow = url_str.starts_with("https://")
+            || url_str.starts_with("http://")
+            || url_str.starts_with("about:")
+            || url_str.starts_with("blob:")
+            || url_str.starts_with("data:");
+        let invoke = (*decision_handler).invoke;
+        if allow {
+            invoke(decision_handler as *mut c_void, 1);
+        } else {
+            if !url.is_null() {
+                let ws = msg_id_0(cls("NSWorkspace"), sel("sharedWorkspace"));
+                let _ = msg_bool_id(ws, sel("openURL:"), url);
+            }
+            invoke(decision_handler as *mut c_void, 0);
+        }
+    }
+}
+
+extern "C" fn embed_nav_start(_this: Id, _cmd: Sel, wv: Id, _nav: Id) {
+    unsafe {
+        emit_embed_webview_state(wv, true);
+    }
+}
+
+extern "C" fn embed_nav_finish(_this: Id, _cmd: Sel, wv: Id, _nav: Id) {
+    unsafe {
+        emit_embed_webview_state(wv, false);
+    }
+}
+
+extern "C" fn embed_nav_fail(_this: Id, _cmd: Sel, wv: Id, _nav: Id, _err: Id) {
+    unsafe {
+        emit_embed_webview_state(wv, false);
+    }
+}
+
+unsafe fn register_embed_nav_delegate() -> Class {
+    let name = CString::new("MoteEmbedNavDelegate").unwrap();
+    let existing = objc_getClass(name.as_ptr());
+    if !existing.is_null() {
+        return existing;
+    }
+    let c = objc_allocateClassPair(cls("NSObject"), name.as_ptr(), 0);
+    let proto = objc_getProtocol(CString::new("WKNavigationDelegate").unwrap().as_ptr());
+    if !proto.is_null() {
+        class_addProtocol(c, proto);
+    }
+    class_addMethod(
+        c,
+        sel("webView:decidePolicyForNavigationAction:decisionHandler:"),
+        embed_nav_decide_policy as *const c_void,
+        CString::new("v@:@@@?").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webView:didStartProvisionalNavigation:"),
+        embed_nav_start as *const c_void,
+        CString::new("v@:@@").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webView:didFinishNavigation:"),
+        embed_nav_finish as *const c_void,
+        CString::new("v@:@@").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webView:didFailNavigation:withError:"),
+        embed_nav_fail as *const c_void,
+        CString::new("v@:@@@").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webView:didFailProvisionalNavigation:withError:"),
+        embed_nav_fail as *const c_void,
+        CString::new("v@:@@@").unwrap().as_ptr(),
+    );
+    objc_registerClassPair(c);
+    c
+}
+
+extern "C" fn embed_ui_create_webview(
+    _this: Id,
+    _cmd: Sel,
+    _wv: Id,
+    cfg: Id,
+    action: Id,
+    _features: Id,
+) -> Id {
+    unsafe {
+        let req = msg_id_0(action, sel("request"));
+        let url = msg_id_0(req, sel("URL"));
+        let url_str = if url.is_null() {
+            String::new()
+        } else {
+            from_ns_string(msg_id_0(url, sel("absoluteString")))
+        };
+        let nav_type = msg_isize_0(action, sel("navigationType"));
+        // Regular user-clicked target="_blank" links to external sites open in the default browser.
+        // Scripted `window.open` popups (like IdOS `/approve`) and `*.os.software` auth pages open natively
+        // in a popup WKWebView sharing the same configuration/cookies so `window.opener` & `window.close()` work.
+        if nav_type == 0 && !is_in_app_popup_url(&url_str) {
+            if !url.is_null() {
+                let ws = msg_id_0(cls("NSWorkspace"), sel("sharedWorkspace"));
+                let _ = msg_bool_id(ws, sel("openURL:"), url);
+            }
+            return ptr::null_mut();
+        }
+        let Some(state) = STATE.get() else {
+            return ptr::null_mut();
+        };
+        let rect = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: 540.0,
+                height: 680.0,
+            },
+        };
+        let init_win: extern "C" fn(Id, Sel, NSRect, usize, usize, Bool) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let win = init_win(
+            msg_id_0(cls("NSWindow"), sel("alloc")),
+            sel("initWithContentRect:styleMask:backing:defer:"),
+            rect,
+            1 | 2 | 4 | 8,
+            2,
+            NO,
+        );
+        msg_void_bool(win, sel("setReleasedWhenClosed:"), NO);
+        msg_void_1(win, sel("setTitle:"), ns_string("OS"));
+        msg_void_0(win, sel("center"));
+
+        let init_wv: extern "C" fn(Id, Sel, NSRect, Id) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let popup_wv = init_wv(
+            msg_id_0(cls("WKWebView"), sel("alloc")),
+            sel("initWithFrame:configuration:"),
+            rect,
+            cfg,
+        );
+        let set_usize: extern "C" fn(Id, Sel, usize) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        set_usize(popup_wv, sel("setAutoresizingMask:"), 18);
+        msg_void_1(
+            popup_wv,
+            sel("setNavigationDelegate:"),
+            state.embed_nav_delegate_ptr as Id,
+        );
+        msg_void_1(
+            popup_wv,
+            sel("setUIDelegate:"),
+            state.embed_ui_delegate_ptr as Id,
+        );
+        msg_void_1(win, sel("setContentView:"), popup_wv);
+        msg_void_1(win, sel("makeKeyAndOrderFront:"), ptr::null_mut());
+
+        if let Ok(mut m) = POPUP_WINDOWS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            m.insert(popup_wv as usize, win as usize);
+        }
+        popup_wv
+    }
+}
+
+extern "C" fn embed_ui_did_close(_this: Id, _cmd: Sel, wv: Id) {
+    unsafe {
+        let win = POPUP_WINDOWS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|mut m| m.remove(&(wv as usize)));
+        if let Some(win_ptr) = win {
+            msg_void_0(win_ptr as Id, sel("close"));
+        }
+        if let Some(state) = STATE.get() {
+            msg_void_1(state.window_ptr as Id, sel("makeKeyAndOrderFront:"), ptr::null_mut());
+        }
+    }
+}
+
+extern "C" fn embed_ui_alert(
+    _this: Id,
+    _cmd: Sel,
+    _wv: Id,
+    msg: Id,
+    _frame: Id,
+    completion: *mut ObjCBlockVoid,
+) {
+    unsafe {
+        let alert = msg_id_0(msg_id_0(cls("NSAlert"), sel("alloc")), sel("init"));
+        msg_void_1(alert, sel("setMessageText:"), msg);
+        let _ = msg_id_1(alert, sel("addButtonWithTitle:"), ns_string("OK"));
+        let _ = msg_isize_0(alert, sel("runModal"));
+        let invoke = (*completion).invoke;
+        invoke(completion as *mut c_void);
+    }
+}
+
+extern "C" fn embed_ui_confirm(
+    _this: Id,
+    _cmd: Sel,
+    _wv: Id,
+    msg: Id,
+    _frame: Id,
+    completion: *mut ObjCBlockBool,
+) {
+    unsafe {
+        let alert = msg_id_0(msg_id_0(cls("NSAlert"), sel("alloc")), sel("init"));
+        msg_void_1(alert, sel("setMessageText:"), msg);
+        let _ = msg_id_1(alert, sel("addButtonWithTitle:"), ns_string("OK"));
+        let _ = msg_id_1(alert, sel("addButtonWithTitle:"), ns_string("Cancel"));
+        // NSAlertFirstButtonReturn = 1000
+        let res = msg_isize_0(alert, sel("runModal"));
+        let invoke = (*completion).invoke;
+        invoke(completion as *mut c_void, if res == 1000 { YES } else { NO });
+    }
+}
+
+unsafe fn register_embed_ui_delegate() -> Class {
+    let name = CString::new("MoteEmbedUIDelegate").unwrap();
+    let existing = objc_getClass(name.as_ptr());
+    if !existing.is_null() {
+        return existing;
+    }
+    let c = objc_allocateClassPair(cls("NSObject"), name.as_ptr(), 0);
+    let proto = objc_getProtocol(CString::new("WKUIDelegate").unwrap().as_ptr());
+    if !proto.is_null() {
+        class_addProtocol(c, proto);
+    }
+    class_addMethod(
+        c,
+        sel("webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:"),
+        embed_ui_create_webview as *const c_void,
+        CString::new("@@:@@@@").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webViewDidClose:"),
+        embed_ui_did_close as *const c_void,
+        CString::new("v@:@").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:"),
+        embed_ui_alert as *const c_void,
+        CString::new("v@:@@@?").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:"),
+        embed_ui_confirm as *const c_void,
+        CString::new("v@:@@@?").unwrap().as_ptr(),
     );
     objc_registerClassPair(c);
     c

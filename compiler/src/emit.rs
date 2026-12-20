@@ -2394,7 +2394,7 @@ impl Gen {
                 }
                 if ns == "desktop" && self.lookup(ns).is_none() {
                     self.u("DSK");
-                    if matches!(m.as_str(), "openFile" | "openFolder" | "saveFile" | "openWindow") {
+                    if matches!(m.as_str(), "openFile" | "openFolder" | "saveFile" | "openWindow" | "webView") {
                         let a = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "{}".into());
                         return self.wait(format!("DSKI({},{a})", json_str(m)));
                     }
@@ -4828,6 +4828,7 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                                             | "menu"
                                             | "hotkey"
                                             | "openWindow"
+                                            | "webView"
                                             | "checkUpdate"
                                             | "installUpdate"
                                     ))

@@ -3536,6 +3536,10 @@ impl Checker {
                             self.each(args);
                             Y::Fail(Box::new(Y::Bool))
                         }
+                        ("desktop", "webView") => {
+                            self.each(args);
+                            Y::Fail(Box::new(Y::Bool))
+                        }
                         ("desktop", "on") => {
                             if let Some(a) = args.first() {
                                 self.fit(a, &Y::Str, "the event name `desktop.on` takes");
@@ -3558,7 +3562,7 @@ impl Checker {
                                 p,
                                 "H063",
                                 &format!("desktop has no `{m}` to call"),
-                                Some("desktop has openFile, openFolder, saveFile, setTitle, setBadge, reveal, openExternal, secretGet, secretSet, secretDel, tray, menu, hotkey, openWindow, on, checkUpdate, installUpdate"),
+                                Some("desktop has openFile, openFolder, saveFile, setTitle, setBadge, reveal, openExternal, secretGet, secretSet, secretDel, tray, menu, hotkey, openWindow, webView, on, checkUpdate, installUpdate"),
                             );
                             Y::Unknown
                         }
