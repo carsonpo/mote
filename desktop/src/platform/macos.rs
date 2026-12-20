@@ -390,6 +390,7 @@ pub fn run(config: Config) -> Result<(), String> {
             nav_delegate,
             config.smoke_ms.is_none() && !config.app_id.is_empty(),
         );
+        msg_void_1(webview, sel("setUIDelegate:"), embed_ui_delegate);
 
         let _ = STATE.set(ShellState {
             config: config.clone(),
@@ -1466,6 +1467,26 @@ unsafe fn handle_shell_command(
             let hide = payload.get("hide").and_then(|v| v.as_bool()).unwrap_or(false);
             let close = payload.get("close").and_then(|v| v.as_bool()).unwrap_or(false);
             let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(app_mode) = payload.get("appearance").and_then(|v| v.as_str()) {
+                let app = msg_id_0(cls("NSApplication"), sel("sharedApplication"));
+                let ns_app = match app_mode {
+                    "dark" => msg_id_1(
+                        cls("NSAppearance"),
+                        sel("appearanceNamed:"),
+                        ns_string("NSAppearanceNameDarkAqua"),
+                    ),
+                    "light" => msg_id_1(
+                        cls("NSAppearance"),
+                        sel("appearanceNamed:"),
+                        ns_string("NSAppearanceNameAqua"),
+                    ),
+                    _ => ptr::null_mut(),
+                };
+                msg_void_1(app, sel("setAppearance:"), ns_app);
+                if id.is_empty() && !hide && !close {
+                    return Ok(Val::Bool(true));
+                }
+            }
             let url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let navigate = payload.get("navigate").and_then(|v| v.as_bool()).unwrap_or(false);
             let reload = payload.get("reload").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1725,6 +1746,14 @@ struct ObjCBlockBool {
     flags: i32,
     reserved: i32,
     invoke: extern "C" fn(*mut c_void, Bool),
+}
+
+#[repr(C)]
+struct ObjCBlockId {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: extern "C" fn(*mut c_void, Id),
 }
 
 unsafe fn emit_embed_webview_state(wv: Id, loading: bool) {
@@ -1999,6 +2028,41 @@ extern "C" fn embed_ui_confirm(
     }
 }
 
+extern "C" fn embed_ui_open_panel(
+    _this: Id,
+    _cmd: Sel,
+    _wv: Id,
+    params: Id,
+    _frame: Id,
+    completion: *mut ObjCBlockId,
+) {
+    unsafe {
+        let panel = msg_id_0(cls("NSOpenPanel"), sel("openPanel"));
+        let multi = if !params.is_null() {
+            msg_bool_0(params, sel("allowsMultipleSelection"))
+        } else {
+            NO
+        };
+        let dirs = if !params.is_null() {
+            msg_bool_0(params, sel("allowsDirectories"))
+        } else {
+            NO
+        };
+        msg_void_bool(panel, sel("setCanChooseFiles:"), YES);
+        msg_void_bool(panel, sel("setCanChooseDirectories:"), dirs);
+        msg_void_bool(panel, sel("setAllowsMultipleSelection:"), multi);
+        // NSModalResponseOK = 1
+        let res = msg_isize_0(panel, sel("runModal"));
+        let invoke = (*completion).invoke;
+        if res == 1 {
+            let urls = msg_id_0(panel, sel("URLs"));
+            invoke(completion as *mut c_void, urls);
+        } else {
+            invoke(completion as *mut c_void, ptr::null_mut());
+        }
+    }
+}
+
 unsafe fn register_embed_ui_delegate() -> Class {
     let name = CString::new("MoteEmbedUIDelegate").unwrap();
     let existing = objc_getClass(name.as_ptr());
@@ -2021,6 +2085,12 @@ unsafe fn register_embed_ui_delegate() -> Class {
         sel("webViewDidClose:"),
         embed_ui_did_close as *const c_void,
         CString::new("v@:@").unwrap().as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:"),
+        embed_ui_open_panel as *const c_void,
+        CString::new("v@:@@@?").unwrap().as_ptr(),
     );
     class_addMethod(
         c,
