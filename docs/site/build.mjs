@@ -27,6 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { generateOgCards } from "./og_cards.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -71,12 +72,33 @@ if (flag("--finish")) {
   // Where the site will be (MOTE_URL), its pages are listed for whoever indexes it: each is an
   // address of its own, and arrives with its words (the app says routes=paths render=ahead).
   const origin = (process.env.MOTE_URL ?? "").replace(/\/+$/, "");
-  if (/^https?:\/\//.test(origin) && fs.existsSync(path.join(dist, "pages.json"))) {
+  if (fs.existsSync(path.join(dist, "pages.json"))) {
     const pages = JSON.parse(read(path.join(dist, "pages.json"))).pages;
-    const amp = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    const urls = pages.map((p) => `  <url><loc>${amp(origin + "/" + encodeURI(p.path))}</loc></url>`);
-    write(path.join(dist, "sitemap.xml"), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`);
-    if (!fs.existsSync(path.join(dist, "robots.txt"))) write(path.join(dist, "robots.txt"), `User-agent: *\nAllow: /\n\nSitemap: ${origin}/sitemap.xml\n`);
+    if (/^https?:\/\//.test(origin)) {
+      const amp = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+      const urls = pages.map((p) => `  <url><loc>${amp(origin + "/" + encodeURI(p.path))}</loc></url>`);
+      write(path.join(dist, "sitemap.xml"), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`);
+      if (!fs.existsSync(path.join(dist, "robots.txt"))) write(path.join(dist, "robots.txt"), `User-agent: *\nAllow: /\n\nSitemap: ${origin}/sitemap.xml\n`);
+    }
+    const hostLabel = origin ? origin.replace(/^https?:\/\//, "") : "motelang.com";
+    const cards = pages.map((p) => ({
+      slug: p.path === "" ? "home" : p.path.replaceAll("/", "-"),
+      section: p.path === "" ? "" : p.section || "Docs",
+      title: p.path === "" ? "Mote" : p.title,
+      summary:
+        p.path === ""
+          ? "One file holds the pages, the back end, the data and sign-in; one zero-dependency Rust compiler."
+          : p.blurb || "",
+      urlPath: p.path === "" ? hostLabel : `${hostLabel}/${p.path}`,
+    }));
+    const ogRes = await generateOgCards({
+      mote: moteBin,
+      theme: "docs",
+      outDir: path.join(dist, "og"),
+      cacheDir: path.join(here, ".og-cache"),
+      cards,
+    });
+    console.log(`  og cards: ${ogRes.total} total (${ogRes.rendered} rendered, ${ogRes.cached} cached)`);
   }
   const index = path.join(outDir, "llms.txt");
   const built = path.join(dist, "llms.txt");
@@ -241,6 +263,9 @@ if (flag("--static-finish")) {
 /assets/*
   ! Cache-Control
   Cache-Control: public, max-age=31536000, immutable
+/og/*
+  ! Cache-Control
+  Cache-Control: public, max-age=86400
 `,
   );
   console.log(`  drawn: ${drawn + 1} page(s), and ${stubs} heading address(es) that lead to them; _headers written`);

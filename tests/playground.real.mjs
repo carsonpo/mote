@@ -119,7 +119,7 @@ export default async (page) => {
   });
   await check('share: the back end answers the route\'s path with its own tags', async () => {
     const t = await q(`fetch('/batteries/share').then(r => r.text()).then(t => [...t.matchAll(/<title>([^<]*)|<meta property="(og:url|og:image)" content="([^"]*)">/g)].map(m => m[1] ?? m[2] + " " + m[3]).join(", "))`);
-    return is(t, 'Share · Mote playground, og:url https://playground.motelang.com/batteries/share, og:image https://playground.motelang.com/og.png');
+    return is(t, 'Share · Mote playground, og:url https://playground.motelang.com/batteries/share, og:image https://playground.motelang.com/og/batteries-share.png');
   });
   await go('/');
   await check('share: home has the app\'s own title again', async () => is(await q('document.title'), 'Mote playground'));
@@ -237,8 +237,8 @@ export default async (page) => {
   // ---- the back end, or its absence
   await go('/backend', `!!document.querySelector('#backend-conn')`);
   await check('back end', async () => {
-    await wait(`/answered|failed/.test(document.querySelector('#backend-conn').textContent)`, 200);
-    if ((await txt('#backend-conn')).includes('failed')) return like(`none here, and the page says so: ${await count('.backend-absent')} demos wait for it`, /: [1-9]\d* demos/, 'none here, and the page says so');
+    await wait(`/answered|failed|not enabled/.test(document.querySelector('#backend-conn').textContent)`, 200);
+    if (/failed|not enabled/.test(await txt('#backend-conn'))) return like(`none here, and the page says so: ${await count('.backend-absent')} demos wait for it`, /: [1-9]\d* demos/, 'none here, and the page says so');
     await click('#backend-ask'); await wait(`document.querySelector('#backend-quote-out').textContent.includes('83.50')`, 100);
     await click('#backend-wave'); await wait(`/^1 wave/.test(document.querySelector('#backend-hands').textContent.trim())`, 100);
     return is(`a server fn answered ${(await txt('#backend-quote-out')).includes('83.50') ? '83.50' : '?'}, an emit was heard: ${(await txt('#backend-hands')).slice(0, 6)}`, 'a server fn answered 83.50, an emit was heard: 1 wave');

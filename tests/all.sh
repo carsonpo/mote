@@ -2647,21 +2647,20 @@ real_stacks() {
   node "$here/stacks.real.mjs" "$out/stacks" "$out/stacks.log" 2>&1
 }
 
-# The playground (examples/playground), built with its back end and served by
-# Bun: every route with every demo the registry lists, and one thing worked
-# per family, the back end's pages included (tests/playground.real.mjs). Its
-# build is to say no warning.
+# The playground (examples/playground), built as a static site (route-split + pre-rendered
+# HTML + per-page OG cards) and served by `mote serve`: every route with every demo the
+# registry lists, and one thing worked per family (tests/playground.real.mjs).
 real_pg_playground() {
   out="$here/out"
-  rm -rf "$out/pg_playground" "$out/pg_playground-data"
-  "$mote" build "$here/../examples/playground/app.mote" --out "$out/pg_playground" 2>&1 | grep -E 'warning|error' | sed 's/ ([0-9]* bytes.*//'
-  (cd "$out/pg_playground" && PLAYGROUND_ADMINS="ada@playground.test" USAGE_AUTOMATION=count MOTE_PEER_SECRET=pg-test-secret-0123456789abcdef0123456789abcdef MOTE_URL=https://playground.motelang.com MOTE_DATA="$out/pg_playground-data" exec bun server/main.js --port 6541 >"$out/pg_playground.out" 2>"$out/pg_playground.log") &
+  rm -rf "$out/pg_playground"
+  MOTE_URL=https://playground.motelang.com MOTE_BIN="$mote" "$here/../examples/playground/build.sh" --out "$out/pg_playground" 2>&1 | grep -E 'warning|error' | sed 's/ ([0-9]* bytes.*//'
+  "$mote" serve "$out/pg_playground" --port 6541 --404 >"$out/pg_playground.out" 2>"$out/pg_playground.log" &
   pid=$!
   ready "$pid" 6541
   node "$here/real.mjs" http://localhost:6541/ "$here/playground.real.mjs" 2>&1
   kill $pid 2>/dev/null
   wait $pid 2>/dev/null
-  echo "what the back end logged: $(grep -c . "$out/pg_playground.log") lines on standard error, $(grep -cE '"level":"error"' "$out/pg_playground.out") faults in its log"
+  echo "what the server logged: $(grep -c . "$out/pg_playground.log") lines on standard error"
 }
 
 # The docs site, built from this checkout and served by its back end: every
