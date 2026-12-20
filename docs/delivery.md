@@ -210,7 +210,7 @@ build needs and no more:
 | Directive | What it is, and where it comes from |
 |---|---|
 | `default-src 'none'` | Whatever is not named below is refused. |
-| `script-src` | The hash of each inline script of the page: the one module that is the app, and the two or three lines beside it (the service worker's registration, a scheme restored before the first paint, the agents' stub). `'self'` only where the page loads a script file of its own (`mote.js` for [agents](agents.md): `agents=off` takes it away; an [`extern js`](js.md) file). `'wasm-unsafe-eval'` only where the page carries a part that runs a battery. The exact address of each [`extern script`](js.md#another-sites-script). Never `'unsafe-inline'`, never `'unsafe-eval'`. |
+| `script-src` | The hash of each inline script of the page: the one module that is the app, and the two or three lines beside it (the service worker's registration, a scheme restored before the first paint, the agents' stub). `'self'` only where the page loads a script file of its own (`mote.js` for [agents](agents.md): `agents=off` takes it away; an [`extern js`](js.md) file; or split route chunks `assets/r.<slug>.<hash>.js`). `'wasm-unsafe-eval'` only where the page (or a split route chunk) carries a part that runs a battery or `wasm fn`. The exact address of each [`extern script`](js.md#another-sites-script). Never `'unsafe-inline'`, never `'unsafe-eval'`. |
 | `style-src` | The hash of the page's one `<style>`. No `'unsafe-inline'`: a `style=` in text, and a `<style>` put in later, do not count. |
 | `img-src`, `media-src` | `'self' data: blob:` and the program's `images=`, `media=`. |
 | `font-src` | `'self' data:`. |
@@ -228,7 +228,7 @@ And beside it:
 | `Strict-Transport-Security: max-age=63072000; includeSubDomains` | From a back end, only on an answer to a request that came over https (there, or at a proxy that says `x-forwarded-proto: https`). |
 | `Referrer-Policy: no-referrer` | No address of the app is told to another site. |
 | `Cross-Origin-Opener-Policy: same-origin` | A window the app opens on another site, and one that opened the app, hold no handle on it. |
-| `Permissions-Policy` | The camera and the microphone, sharing the screen, and where the device is: each only where the page carries the part that asks for it. The sensors, payment, USB, serial, HID, Bluetooth and MIDI: never. |
+| `Permissions-Policy` | The camera and the microphone, sharing the screen, and where the device is: each only where the page (or any of its split route chunks) carries the part that asks for it. The sensors, payment, USB, serial, HID, Bluetooth and MIDI: never. |
 | `X-Content-Type-Options: nosniff` | As every answer of a back end has. |
 
 ### Who sends it
@@ -298,8 +298,8 @@ alone; under the policy its hash is in that page's `script-src`, and
 - **A script the build did not have**: one put into the page later, an
   `onclick=` in text, a file from another origin. `'self'` is in
   `script-src` only when the page loads files of its own, so a page with
-  `agents=off` and no `extern js` runs its one hashed module and nothing
-  else, whatever is on its origin.
+  `agents=off`, no `extern js`, and no split route chunks runs its one hashed
+  module and nothing else, whatever is on its origin.
 - **A framed page made from text** (a `data:` address, `srcdoc`), and so the
   kit's `HtmlPreview`, `JSXPreview` and `WebPreview` of a page a model wrote:
   `frame-src` is unsaid, so `data:` is refused and the frame stays empty.

@@ -1,8 +1,9 @@
 # Reading these docs
 
-This site is a Mote app (`docs/site/app.mote`). Its pages are the Markdown
-files in `docs/`, and the READMEs of `extensions/` (at `#/extensions`,
-`#/extensions/usage`, …), read by a build step and shown as they are:
+This site is a Mote app (`docs/site/app.mote`, built with `routes=paths
+render=ahead`). Its pages are the Markdown
+files in `docs/`, and the READMEs of `extensions/` (at `/extensions`,
+`/extensions/usage`, …), read by a build step and shown as they are:
 nothing is written twice. The sections at the side are the headings of
 `docs/README.md` that its tables of pages stand under, in that order. This page says how to get around it, and how a program can
 read the same docs without a browser.
@@ -13,13 +14,14 @@ Every page and every heading has an address of its own.
 
 | what | address | the same, as Markdown |
 |---|---|---|
-| a page | `#/language` | `language.md` |
-| a heading | `#/language/a-call-that-can-fail` | `language.md#a-call-that-can-fail` |
-| a page in a folder | `#/kit/markdown` | `kit/markdown.md` |
-| the map | `#/` | `index.md` |
+| a page | `/language` | `language.md` |
+| a heading | `/language/a-call-that-can-fail` | `language.md#a-call-that-can-fail` |
+| a page in a folder | `/kit/markdown` | `kit/markdown.md` |
+| the map | `/` | `index.md` |
 
 A heading's address is its words in lower case, with spaces as `-` and
-punctuation dropped. The `#` beside a heading is a link to it.
+punctuation dropped. The `#` beside a heading is a link to it. Addresses kept
+from before (`/#/language`, `/#/kit/markdown`) open the same page.
 
 ## Search
 
@@ -51,8 +53,9 @@ row gap=12 padding=24 align-items=center
 Where the site is served with its back end (`mote dev`, or `bun
 dist/server/main.js`) and `MOTE_DOCS_RUN=1` is set, **Edit** turns the
 source into an editor: change it, run it again, and what the compiler
-says is shown on the lines it points at. A site served as plain files has
-no compiler, so there the examples run as written.
+says is shown on the lines it points at. A static build
+(`docs/site/build.sh --static`) serves every page pre-rendered as plain files
+with no compiler back end, so there the examples run as written.
 
 The frame is sandboxed: a program in it cannot reach this page, and has no
 storage of its own, so what an example keeps with `persist` lasts until the

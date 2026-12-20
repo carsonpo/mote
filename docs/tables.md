@@ -261,8 +261,8 @@ state lines: Line[] = [{item: "Oak door", qty: 2, price: 412.5, due: 17944416000
 
 action save
   let book = xlsx.write([
-    {name: "Quote", rows: lines, columns: [{key: "item", title: "Item", width: 24}, {key: "qty", title: "Qty", format: "integer"}, {key: "price", title: "Price", format: "currency"}, {key: "due", title: "Due", format: "date"}], filter: true},
-    {name: "Total", header: false, rows: [["Total", {formula: "SUMPRODUCT(Quote!B2:B3,Quote!C2:C3)", format: "currency", bold: true}], [{value: "Our site", link: "https://example.com"}, {value: "Thank you", fill: "#fff3c4", align: "center", border: true}]], merge: []}
+    {name: "Quote", rows: lines, columns: [{key: "item", title: "Item", width: 24}, {key: "qty", title: "Qty", format: "integer"}, {key: "price", title: "Price", format: "currency"}, {key: "due", title: "Due", format: "date"}], freeze: [1, 1], filter: true},
+    {name: "Total", header: false, widths: [20, 22], rows: [["Total", {formula: "SUMPRODUCT(Quote!B2:B3,Quote!C2:C3)", format: "currency", bold: true}], [{value: "Our site", link: "https://example.com"}, {value: "Thank you", fill: "#fff3c4", align: "center", border: true}]], merge: []}
   ])?
   fs.save(book, "quote.xlsx")?
 

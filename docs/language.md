@@ -214,11 +214,17 @@ a worker or on the back end) state. Writing state in a fn is refused
 (`H030`: "make it an `action`"). Parameters need types (`H060`). The return
 type is inferred; write it (`fn f(a: T): R`) when you want it checked.
 
-Where a page reaches a fn, it may not write into what it was handed either
-(`c.n += 1` on a parameter: `H030`), since that may be the page's state; it
-writes into a copy and returns that. A fn only the back end reaches, or one
-nothing calls yet (a library's helper the program does not use), is not held
-to that: no page's state can be in what it is handed, as a `server fn` is not.
+Where a page reaches a fn, it may not write into a plain parameter (`c.n += 1`
+on a parameter: `H030`), since that may be the page's state; either write into
+a copy and return it, or mark the parameter **`mut`** (`fn addRow(mut xs: Row[],
+r: Row)`). Calling a `mut` parameter with `state` from an `action` writes in
+place and notifies that state automatically; calling it with `state` from a
+pure `fn` or binding is still refused (`H030`). Interprocedural state-flow
+checks keep `H030` consistent across entry points: passing a fresh local to a
+helper `fn` is allowed regardless of unrelated `state`. A fn only the back end
+reaches, or one nothing calls yet (a library's helper the program does not
+use), is not held to that: no page's state can be in what it is handed, as a
+`server fn` is not.
 
 A fn that loops or recurses and uses only its parameters and other such fns
 runs in a worker when an action, handler, task or resource calls it. That is
@@ -269,8 +275,9 @@ text `${farthest([{x: 3, y: 4}, {x: 6, y: 8}])}`
   parameter returns the caller's reference without copying. For hot loops called
   repeatedly from JavaScript, allocate with `f64.shared(n)` / `i32.shared(n)` /
   `f32.shared(n)` / `u32.shared(n)` to create a persistent typed-array view
-  backed directly by WebAssembly linear memory so calls pass only a pointer with
-  zero copying.
+  backed directly by WebAssembly linear memory (tracked in a non-mutating
+  `WeakMap`) so calls cross the JS-to-WASM boundary with a hoisted `(data, len)`
+  pointer and zero copying.
 - A number that is only ever whole (a counter, a length, an index) is kept
   as a whole number, and a `number` parameter used as one is taken to be one.
   When that turns out wrong for a call (it was handed 2.5, a sum went past
@@ -282,6 +289,45 @@ text `${farthest([{x: 3, y: 4}, {x: 6, y: 8}])}`
   outside copies plain list/shape arguments in and its answer out (except
   `shared` typed-array views, which cross with zero copy), so a `wasm fn`
   should be the fn with the loop in it, not a small fn called in a loop.
+
+```mote
+// docs: whole
+state buf: f64[] = f64.shared(5)
+state factor = 2
+state runs = 0
+
+task
+  let i = 0
+  while i < buf.length
+    buf[i] = i + 1
+    i += 1
+
+wasm fn scaleInPlace(mut xs: f64[], k: f64): f64[]
+  let n: i32 = i32(xs.length)
+  let i: i32 = 0
+  while i < n
+    xs[i] = xs[i] * k
+    i += 1
+  return xs
+
+action apply
+  scaleInPlace(buf, factor)
+  runs += 1
+
+action reset
+  let i = 0
+  while i < buf.length
+    buf[i] = i + 1
+    i += 1
+  runs = 0
+
+column gap=8 padding=16
+  row gap=8 align-items=center
+    button `Scale ×${factor}` press=apply
+    button "Reset" press=reset
+    text `runs: ${runs}` color=dim
+  text buf.toArray().map((x: number): string => x.toFixed(1)).join(", ")
+```
 
 A parameter at the end that may be none (`T?`) may be left out of a call,
 and is none: so a fn, a `server fn` among them, can take one more thing
@@ -389,10 +435,10 @@ T[]     T?     a shape's name     {x: number, y: number}
 - **Typed numeric lists** (`f64[]`, `i32[]`, `f32[]`, `u32[]`) compile to `Float64Array`, `Int32Array`, `Float32Array`, and `Uint32Array`:
   - Construct with `f64.new(n)` (zeroed), `f64.of([...])` (from a list), or `f64.shared(n)` (zero-copy persistent view backed by WASM linear memory when used with `wasm fn`). Same for `i32`, `f32`, and `u32`.
   - Convert back to a plain list with `.toArray()`.
-  - Scalar integer/float types `int`, `i32`, `u32`, `f32`, `f64` keep index and loop arithmetic integer in `wasm fn` and can be cast explicitly (`i32(x)`, `u32(x)`, `int(x)`, `f64(x)`, `f32(x)`).
+  - Scalar integer/float types `int`, `i32`, `u32`, `f32`, `f64` are compatible with `number` in JavaScript, stay native integer/float scalars in `wasm fn`, and can be cast explicitly (`i32(x)`, `u32(x)`, `int(x)`, `f64(x)`, `f32(x)`).
 - **`mut` parameters**: `fn addRow(mut out: Row[], r: Row)` marks a parameter as written to in place. Inside `wasm fn`, `mut` typed-array parameters write back in place (and returning a `mut` typed-array parameter returns the caller's reference without copying). Calling a `mut` parameter with `state` from an `action` notifies that state automatically; calling it with `state` from a pure `fn` or binding is refused (`H030`). Passing a fresh local to a helper `fn` is checked consistently from every entry point regardless of unrelated `state`.
 - **Lambdas** accept optional parameter types, return types (`(a: number): number => a * 2`), and multi-statement block bodies (`x => { let y = x + 1; return y * 2 }`), while `x => {a: 1, b: x}` remains an object literal.
-- **`data ... from`** accepts `json` (default), `text` (`data page: text from "./template.html"`), and `bytes` (`data raw: bytes from "./file.bin"`), available on both page and back end.
+- **`data ... from`** accepts `json` (default), `text` (`data page: text from "./template.html"`), and `bytes` (`data raw: bytes from "./file.bin"`), available on both page and back end ([data.md](data.md#a-file-read-as-the-program-is-built)).
 - **Inferred** everywhere except parameters, shape fields, and an empty or
   `none` first value.
 - **Structural.** A literal fits a shape when its fields do. A misspelt or
@@ -401,9 +447,8 @@ T[]     T?     a shape's name     {x: number, y: number}
   `JSON.parse` and `db.get` give. Give it a type where it lands:
   `let xs: Post[] = net.get(url)?`.
 - **No unions.** `T?` ("T or none") is the one "or".
-- `int` is accepted as another word for `number`. A function type
-  (`() => none`, `(a: T) => R`) may be written on a component's prop; it is
-  read and not checked.
+- A function type (`() => none`, `(a: T) => R`) may be written on a
+  component's prop; it is read and not checked.
 - `image` is `{width, height, data: bytes}` (with `depth`, `space` and
   `profile` if it has them); `sheet`, `video`, `sound`,
   `database` are small records with an `id` ([media.md](media.md),
@@ -411,6 +456,42 @@ T[]     T?     a shape's name     {x: number, y: number}
   facts ([text.md](text.md#font)); `element` is what `ref=` fills
   ([events.md](events.md#the-element-itself)); `pen` is what a `surface`
   draws with ([drawing.md](drawing.md)).
+
+```mote
+// docs: whole
+state weights: f64[] = f64.of([1, 2, 4, 3])
+
+fn normalize(mut xs: f64[])
+  let sum = 0
+  for v in xs
+    sum += v
+  if sum == 0 return
+  let i = 0
+  while i < xs.length
+    xs[i] = xs[i] / sum
+    i += 1
+
+derive summary = weights.toArray().map((w: number): string => {
+  let pct = Math.round(w * 100)
+  return `${pct}%`
+}).join(" · ")
+
+action norm
+  normalize(weights)
+
+action bump
+  let next = f64.new(weights.length)
+  for v, i in weights
+    next[i] = v + i + 1
+  weights = next
+
+column gap=8 padding=16
+  row gap=8
+    button "Normalize in place" press=norm
+    button "Add ramp" press=bump
+  text summary font-weight=600
+  text weights.toArray().map(x => x.toFixed(3)).join(", ") color=dim
+```
 
 ### none and T?
 
@@ -520,9 +601,9 @@ button "work" press=work
   line an `else` is always the `if`'s, never the fallback of a call that
   can fail (`if p save(p) else p` is refused, `H081`, and says so): put
   such a call, with its own `else`, on a line of its own under the `if`.
-- `for x in xs` · `for x, i in xs` (`i` counts the turns from 0, as in markup) · `while c` · `return e` · `break` · `continue`
+- `for x in xs` · `for x, i in xs` (`i` counts the turns from 0, as in markup; over arrays, typed arrays, and `bytes`, `for` compiles to an indexed loop) · `while c` · `return e` · `break` · `continue`
 - `atomic` + a block: the model operations in it are one ([models.md](models.md#atomic))
-- `x => e` · `(a, b) => e` (a lambda is one expression)
+- `x => e` · `(a: T, b: U): R => e` · `x => { let y = x + 1; return y * 2 }` (optional parameter and return types, and multi-statement block bodies; `x => {a: 1, b: x}` stays an object literal)
 - `c ? a : b` · `a ?? b` · `a?.b` · `!a` · `-a`
 - `+ - * / %` · `< <= > >=` · `==` and `!=` are strict · `&&` `||`
 - `& | ^ ~ << >> >>>` on numbers, as 32-bit integers (JavaScript's). They
@@ -1108,8 +1189,9 @@ Markup's refusals (`className`, `onClick`, `text Hello`, …) are in
 
 - **A one-line `if` holds one statement each side.** `if c a = 1 else
   a = 2` is fine; for more than one statement, use a block.
-- **A lambda is one expression.** For several statements, write a `for`
-  loop or a fn.
+- **Lambda block vs. object literal.** `x => { let y = x + 1; return y }` is a
+  multi-statement block body; `x => {a: 1, b: x}` is an object literal. Write
+  `return` inside a block body when it gives a value.
 - **`let` with `none` has no type.** `let x = none` is `json`; write
   `let x: T? = none` if it matters.
 - **Narrowing needs a name.** `if a.b != none` does not narrow `a.b`;
@@ -1119,8 +1201,8 @@ Markup's refusals (`className`, `onClick`, `text Hello`, …) are in
 - **A fn that is to run in a worker cannot read state.** Pass what it needs
   ([reactivity.md](reactivity.md#workers)).
 - **No `new`, no classes, no `try`.** Failure is `else` and `?`.
-- **Numbers are plain decimals.** `0xff`, `1_000` and `.5` are not read;
-  write `255`, `1000`, `0.5`.
+- **Numbers.** Plain decimals (`12`, `1.5`, `2e3`) and hex (`0xff`) are read;
+  `1_000` and `.5` are not — write `1000`, `0.5`.
 
 ## In the source
 
@@ -1131,6 +1213,7 @@ Markup's refusals (`className`, `onClick`, `text Hello`, …) are in
 | The tree | `compiler/src/ast.rs` |
 | Types, narrowing, the standard library's signatures | `compiler/src/types.rs`: `check`, `Checker::call`, `narrow`, `fit` |
 | Logic to JavaScript, tracing writes | `compiler/src/emit.rs`: `Gen::expr`, `Gen::call`, `Gen::write`, `Gen::items` |
+| `wasm fn` and typed numeric lists | `compiler/src/wasm.rs` |
 | Reading files, `use`, packages | `compiler/src/build.rs`: `load`, `package` |
 | Diagnostics | `compiler/src/diag.rs` |
 | Recorded behaviour | `compiler/src/tests.rs`; `tests/pages/*/app.mote` |

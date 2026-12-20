@@ -1152,7 +1152,7 @@ column gap=12 padding=16
   `copy(route.link(`/join/${code}`))` is an invitation someone else can
   open. In a `server fn`, `route.origin` is the origin the caller reached
   the back end at ([back-end.md](back-end.md#what-a-server-fn-can-use)).
-- **Route-level code splitting**: In standard builds (`mote build`) and `mote dev`, non-trivial top-level `route` arms are split into hashed ES module chunks (`assets/r.<slug>.<hash>.js`) along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) used only by that route. The `/` route chunk is preloaded in `<head>` with `<link rel=modulepreload>`, and revisits mount synchronously from cache. (`--single` keeps everything inline.)
+- **Route-level code splitting**: In standard builds (`mote build`) and `mote dev`, non-trivial top-level `route` arms are split into hashed ES module chunks (`assets/r.<slug>.<hash>.js`) along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) exclusive to that route, and loaded on demand via `import()`. The `/` route chunk is preloaded in `<head>` with `<link rel=modulepreload>`, revisits mount synchronously from cache, and 16-char hashed route chunks ship with immutable caching. Under [`render=ahead`](back-end.md#a-page-drawn-ahead), the drawn route's chunk is preloaded too and hydration holds its swap until that chunk loads (zero layout shift). Works with [`routes=paths`](#routes-as-paths) and [`policy=strict`](delivery.md#the-strict-policy); `mote build --single` keeps every route inline.
 - A route is built when it matches and removed when it stops matching; a
   `task`, `every` or `after` under it starts and stops with it
   ([reactivity.md](reactivity.md#tasks)).
@@ -1650,7 +1650,7 @@ draw it ([media.md](media.md#mental-model)).
 | `if`, `for`, effects | `runtime/page/core.mote` |
 | `for … virtual`, `seen=` | `runtime/page/virtual.mote` (parts `VR`, `VLS`, `SEEN`) |
 | Nodes, attributes, fields | `runtime/page/dom.mote` |
-| Routes | `runtime/page/routes.mote` |
+| Routes | `runtime/page/routes.mote`, `compiler/src/split.rs` (route-level code splitting) |
 | `screen`, `scheme`, print, the whole screen | `runtime/page/screen.mote`: parts `SC`, `SCP`, `SCF` |
 | `root`, `in root[…]`, `still`, less motion | `compiler/src/view.rs` (`root`), `compiler/src/parse.rs` (`root_cond`), `compiler/src/emit.rs` (`Css::render`), `runtime/page/screen.mote` (part `RO`) |
 | Dialogs, popovers, tips, `close()` | `runtime/page/popover.mote` (parts `DG`, `PO`, `CL`) |

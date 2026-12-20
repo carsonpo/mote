@@ -304,6 +304,7 @@ restore is. Try it once before it is needed, on a copy.
 A long-running back-end computation can be declared `server off fn` so it runs on a dedicated Bun Worker thread instead of blocking other RPCs, `/healthz`, or `SIGTERM` shutdown:
 
 ```mote
+// docs: whole
 server off fn crunch(n: number): number requires anyone
   let total = 0
   let i = 0
@@ -313,12 +314,27 @@ server off fn crunch(n: number): number requires anyone
     if i % 1000 == 0 progress({done: i, total: n})
     i += 1
   return total
+
+state result = 0
+
+action run
+  result = crunch(50000)?
+
+column gap=8 padding=16
+  row gap=8
+    button "Run" press=run disabled=pending(run)
+    button "Cancel" press={cancel(run)} disabled=(!pending(run))
+  if pending(run) && progress(run) != none
+    text `${progress(run)?.done ?? 0} / ${progress(run)?.total ?? 0}` color=dim
+  text `Result: ${result}`
+  if failed(run)
+    text (failure(run) ?? "") color=danger
 ```
 
 - Inside a `server off fn`: call `progress(value)` to stream live progress updates to the caller, and check `cancelled()` (backed by `SharedArrayBuffer` / `Atomics`) to stop early when the client cancels, disconnects, or the server receives `SIGTERM`.
 - On the page: read `progress(action)` (reactive, reset to `none` when finished) and call `cancel(action)` to abort the in-flight run.
 - Calling a `server off fn` from another `server fn` (or a `route` / `job`) also dispatches it onto a Worker thread off the main event loop; calls from inside another `server off fn` run inline in that Worker.
-- Long runs do not need to call `progress()` to stay alive: `/rpc/<name>` lifts Bun's 10 s idle timeout (`server.timeout(req, 0)`) and the stream sends a silent keep-alive frame every 4 seconds so neither Bun nor reverse proxies drop an idle stream.
+- Long runs do not need to call `progress()` to stay alive: `/rpc/<name>` lifts Bun's 10 s idle timeout (`server.timeout(req, 0)`) and the `application/x-mote-stream` response sends a silent `k:` keep-alive frame every 4 seconds so neither Bun nor reverse proxies drop an idle stream.
 
 ## Signing in
 
@@ -4157,14 +4173,16 @@ What to know:
   a press on that: the button or the link the script drew there takes it.
   What is typed into one of the first drawing's fields, and the caret, go
   over to the script's own field as the drawings change places.
-- **Batteries are drawn with, and asked for early.** A page that draws
+- **Batteries and split routes are drawn with, and asked for early.** A page that draws
   with a battery (the kit's `Markdown` and `Highlight` with `syntax`, a
-  pattern with `re`) is drawn with it here too: the Markdown is in the HTML
-  that arrives. In the browser the script fetches those batteries' files
+  pattern with `re`) or a [split route chunk](markup.md#routes) (`assets/r.<slug>.<hash>.js`)
+  is drawn with them here too: the route's markup and Markdown are in the HTML
+  that arrives. In the browser the script fetches those files
   before its own drawing is whole ([text.md](text.md#mental-model)), so the
-  page sent names them in its head (`<link rel=preload as=fetch>`): the
-  browser asks for them beside the page, and the first drawing stands until
-  they are in. A page drawn without a battery names none.
+  page sent names them in its head (`<link rel=preload as=fetch>` for batteries,
+  `<link rel=modulepreload>` for split route chunks): the
+  browser asks for them beside the page, and the first drawing stays on screen
+  until they are in (zero layout shift). A page drawn without them names none.
 - **Its head says what the page is.** The title the page set as it was
   drawn (`root title=`, `title(…)`) and its [`root
   description=`](markup.md#values-of-the-whole-page) are written into the `<title>` and the
@@ -5862,6 +5880,7 @@ For someone calling the back end from elsewhere, or debugging:
 | Which fns are the back end's, which stay out of the page | `compiler/src/emit.rs`: `find_server` |
 | Building `server/main.js`, the type table | `compiler/src/build.rs`: `finish`, `wire` |
 | The server, argument checks | `runtime/server/serve.mote`: parts `VAL`, `CTX`, `SRV` |
+| `server off fn` workers, `progress`/`cancelled`, `k:` keep-alives | `runtime/server/off.mote`: parts `SOFF`, `SOFFR` |
 | `sql`, `fs`, `fs.folder`, `env`, the data folder | `runtime/server/data.mote` |
 | `proc` | `runtime/server/proc.mote` |
 | Bytes across the door | `runtime/shared/bytes.mote`: part `WB`; `runtime/page/rpc.mote`: `RPC`; `runtime/server/serve.mote`: `VAL` (`y`), `SRV` |

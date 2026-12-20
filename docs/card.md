@@ -175,8 +175,8 @@ routes  route "/planet/:id" (id is in scope) · route "*" · link "About" href="
         in-app (#/x), but for a whole address, `download`, `target=`, and /file/…
         route.origin · route.url · route.link("/join/abc") the whole address of a path, for someone else to open
         route "/pricing" title="Pricing" description="…" image="p.png": the tab follows it; the back end answers /pricing
-        non-trivial top-level routes split automatically into lazy ES chunks (`assets/r.<slug>.<hash>.js`) in `mote build` and `mote dev` (`--single` stays inline)
         with its own tags (strings written out: H172) · a page no back end serves: the app's (routes are after #)
+        non-trivial top-level routes split automatically into lazy ES chunks (`assets/r.<slug>.<hash>.js`) in `mote build` and `mote dev` (`--single` stays inline)
         route.query("q") (reactive, or none) · route.setQuery({q: text, page: none}) (no new history entry)
         app "X" routes=paths: /planet/mars with the History API (back, forward, scroll put back, href="#id" scrolls); the
         host answers every path with the page (back end, mote dev/serve do; a build writes 404.html) · base="/shop/" below a
