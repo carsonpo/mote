@@ -3494,12 +3494,71 @@ impl Checker {
                             }
                             Y::None
                         }
+                        ("desktop", "secretGet") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "the key `desktop.secretGet` takes");
+                            }
+                            Y::Fail(Box::new(opt(Y::Str)))
+                        }
+                        ("desktop", "secretSet") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "the key `desktop.secretSet` takes");
+                            }
+                            if let Some(b) = args.get(1) {
+                                self.fit(b, &Y::Str, "the value `desktop.secretSet` takes");
+                            }
+                            Y::Fail(Box::new(Y::Bool))
+                        }
+                        ("desktop", "secretDel") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "the key `desktop.secretDel` takes");
+                            }
+                            Y::Fail(Box::new(Y::Bool))
+                        }
+                        ("desktop", "tray") => {
+                            self.each(args);
+                            Y::None
+                        }
+                        ("desktop", "menu") => {
+                            self.each(args);
+                            Y::Fail(Box::new(opt(Y::Str)))
+                        }
+                        ("desktop", "hotkey") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "the id `desktop.hotkey` takes");
+                            }
+                            if let Some(b) = args.get(1) {
+                                self.fit(b, &Y::Str, "the shortcut `desktop.hotkey` takes");
+                            }
+                            Y::Fail(Box::new(Y::Bool))
+                        }
+                        ("desktop", "openWindow") => {
+                            self.each(args);
+                            Y::Fail(Box::new(Y::Bool))
+                        }
+                        ("desktop", "on") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "the event name `desktop.on` takes");
+                            }
+                            if let Some(h) = args.get(1) {
+                                self.infer(h, Some(&Y::Fn(vec![Y::Unknown], Box::new(Y::None))));
+                            }
+                            Y::None
+                        }
+                        ("desktop", "checkUpdate") => {
+                            self.each(args);
+                            Y::Fail(Box::new(opt(Y::Unknown)))
+                        }
+                        ("desktop", "installUpdate") => {
+                            self.each(args);
+                            Y::Fail(Box::new(Y::Bool))
+                        }
                         ("desktop", _) => {
                             self.err(
                                 p,
                                 "H063",
                                 &format!("desktop has no `{m}` to call"),
-                                Some("desktop has openFile(), openFolder(), saveFile(), setTitle(t), setBadge(t), reveal(path), openExternal(url)"),
+                                Some("desktop has openFile, openFolder, saveFile, setTitle, setBadge, reveal, openExternal, secretGet, secretSet, secretDel, tray, menu, hotkey, openWindow, on, checkUpdate, installUpdate"),
                             );
                             Y::Unknown
                         }
@@ -5394,6 +5453,22 @@ impl Checker {
                                 p,
                             );
                             Y::Fail(Box::new(folder()))
+                        }
+                        ("fs", "watch") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "the folder path `fs.watch` takes");
+                            }
+                            if let Some(h) = args.get(1) {
+                                let ev = Y::Rec(vec![("kind".into(), Y::Str), ("path".into(), Y::Str)]);
+                                self.infer(h, Some(&Y::Fn(vec![ev], Box::new(Y::None))));
+                            }
+                            Y::Fail(Box::new(Y::Str))
+                        }
+                        ("fs", "unwatch") => {
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Str, "the watch id `fs.unwatch` takes");
+                            }
+                            Y::Bool
                         }
                         ("fs", "append" | "exists" | "info" | "entries" | "move" | "mkdir") => {
                             self.folder_call(m, args, p, "fs")

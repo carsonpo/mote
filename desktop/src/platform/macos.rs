@@ -3,10 +3,13 @@
 
 use super::{mime_for, Config};
 use crate::json::{self, json_str, Val};
+use crate::updater;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 type Id = *mut c_void;
 type Class = *mut c_void;
@@ -176,9 +179,67 @@ struct ShellState {
     config: Config,
     window_ptr: usize,
     webview_ptr: usize,
+    wk_cfg_ptr: usize,
+    nav_delegate_ptr: usize,
+    app_delegate_ptr: usize,
 }
 
 static STATE: OnceLock<ShellState> = OnceLock::new();
+static TRAY_ITEM: Mutex<usize> = Mutex::new(0);
+static CONTEXT_PICKED: Mutex<Option<String>> = Mutex::new(None);
+static HOTKEYS: OnceLock<Mutex<HotkeyRegistry>> = OnceLock::new();
+
+#[derive(Default)]
+struct HotkeyRegistry {
+    installed: bool,
+    next_num: u32,
+    by_name: HashMap<String, (u32, usize)>,
+    by_num: HashMap<u32, String>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct EventTypeSpec {
+    event_class: u32,
+    event_kind: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+
+extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(
+        target: *mut c_void,
+        handler: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+        num_types: u32,
+        list: *const EventTypeSpec,
+        user_data: *mut c_void,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn RegisterEventHotKey(
+        key_code: u32,
+        modifiers: u32,
+        hotkey_id: EventHotKeyID,
+        target: *mut c_void,
+        options: u32,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn UnregisterEventHotKey(hotkey_ref: *mut c_void) -> i32;
+    fn GetEventParameter(
+        event: *mut c_void,
+        name: u32,
+        desired_type: u32,
+        actual_type: *mut u32,
+        buffer_size: usize,
+        actual_size: *mut usize,
+        data: *mut c_void,
+    ) -> i32;
+}
 
 pub fn run(config: Config) -> Result<(), String> {
     unsafe {
@@ -254,131 +315,26 @@ pub fn run(config: Config) -> Result<(), String> {
             );
         }
 
-        // Create NSWindow centered on screen with seamless full-bleed transparent titlebar
-        // and native behind-window vibrancy (no flat grey title bar chrome).
-        let rect = NSRect {
-            origin: NSPoint { x: 0.0, y: 0.0 },
-            size: NSSize {
-                width: config.width,
-                height: config.height,
-            },
-        };
-        let init_win: extern "C" fn(Id, Sel, NSRect, usize, usize, Bool) -> Id =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        // NSWindowStyleMask: Titled(1) | Closable(2) | Miniaturizable(4) | Resizable(8) | FullSizeContentView(1<<15)
-        // NSBackingStoreBuffered = 2
-        let style_mask: usize = 1 | 2 | 4 | 8 | (1 << 15);
-        let window = init_win(
-            msg_id_0(cls("NSWindow"), sel("alloc")),
-            sel("initWithContentRect:styleMask:backing:defer:"),
-            rect,
-            style_mask,
-            2,
-            NO,
-        );
-        msg_void_1(window, sel("setTitle:"), ns_string(&config.title));
-        msg_void_bool(window, sel("setTitlebarAppearsTransparent:"), YES);
-        // NSWindowTitleHidden = 1
-        let set_title_vis: extern "C" fn(Id, Sel, isize) =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        set_title_vis(window, sel("setTitleVisibility:"), 1);
-        // Attach an empty unified NSToolbar so macOS insets the traffic lights concentrically
-        // at (~20, ~20) inside floating Liquid Glass sidebars instead of hugging the outer corner.
-        let toolbar = msg_id_1(
-            msg_id_0(cls("NSToolbar"), sel("alloc")),
-            sel("initWithIdentifier:"),
-            ns_string("MoteUnifiedToolbar"),
-        );
-        msg_void_bool(toolbar, sel("setShowsBaselineSeparator:"), NO);
-        msg_void_1(window, sel("setToolbar:"), toolbar);
-        if msg_bool_sel(window, sel("respondsToSelector:"), sel("setToolbarStyle:")) == YES {
-            // NSWindowToolbarStyleUnified = 3
-            set_title_vis(window, sel("setToolbarStyle:"), 3);
-        }
-        msg_void_bool(window, sel("setOpaque:"), NO);
-        msg_void_bool(window, sel("setHasShadow:"), YES);
-        let clear_bg = msg_id_0(cls("NSColor"), sel("clearColor"));
-        msg_void_1(window, sel("setBackgroundColor:"), clear_bg);
-
-        let set_min: extern "C" fn(Id, Sel, NSSize) =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        set_min(
-            window,
-            sel("setMinSize:"),
-            NSSize {
-                width: 640.0,
-                height: 440.0,
-            },
-        );
-        // NSWindowCollectionBehaviorFullScreenPrimary = 1 << 7
-        let set_behav: extern "C" fn(Id, Sel, usize) =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        set_behav(window, sel("setCollectionBehavior:"), 1 << 7);
-        msg_void_0(window, sel("center"));
-        if config.smoke_ms.is_none() && !config.app_id.is_empty() {
-            let save_name = format!("mote.window.{}", config.app_id);
-            let set_save: extern "C" fn(Id, Sel, Id) -> Bool =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            let _ = set_save(window, sel("setFrameAutosaveName:"), ns_string(&save_name));
-        }
-
-        // Native behind-window macOS vibrancy surface (Liquid Glass / frosted wallpaper bleed-through).
-        let init_vfx: extern "C" fn(Id, Sel, NSRect) -> Id =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        let vfx = init_vfx(
-            msg_id_0(cls("NSVisualEffectView"), sel("alloc")),
-            sel("initWithFrame:"),
-            rect,
-        );
-        let set_isize: extern "C" fn(Id, Sel, isize) =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        let set_usize: extern "C" fn(Id, Sel, usize) =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        // NSVisualEffectMaterialUnderWindowBackground = 21 (adaptive light/dark frosted glass)
-        set_isize(vfx, sel("setMaterial:"), 21);
-        // NSVisualEffectBlendingModeBehindWindow = 0
-        set_isize(vfx, sel("setBlendingMode:"), 0);
-        // NSVisualEffectStateActive = 1 (stay vibrant even when inactive)
-        set_isize(vfx, sel("setState:"), 1);
-        // NSViewWidthSizable(2) | NSViewHeightSizable(16) = 18
-        set_usize(vfx, sel("setAutoresizingMask:"), 18);
-
-        // Create transparent WKWebView pinned edge-to-edge over the native vibrancy surface.
-        let init_wv: extern "C" fn(Id, Sel, NSRect, Id) -> Id =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        let webview = init_wv(
-            msg_id_0(cls("WKWebView"), sel("alloc")),
-            sel("initWithFrame:configuration:"),
-            rect,
-            wk_cfg,
-        );
-        let num_bool: extern "C" fn(Id, Sel, Bool) -> Id =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        let no_obj = num_bool(cls("NSNumber"), sel("numberWithBool:"), NO);
-        msg_void_2(
-            webview,
-            sel("setValue:forKey:"),
-            no_obj,
-            ns_string("drawsBackground"),
-        );
-        set_usize(webview, sel("setAutoresizingMask:"), 18);
-        if config.inspector
-            && msg_bool_sel(webview, sel("respondsToSelector:"), sel("setInspectable:")) == YES
-        {
-            msg_void_bool(webview, sel("setInspectable:"), YES);
-        }
-
         let nav_cls = register_nav_delegate();
         let nav_delegate = msg_id_0(msg_id_0(nav_cls, sel("alloc")), sel("init"));
-        msg_void_1(webview, sel("setNavigationDelegate:"), nav_delegate);
 
-        msg_void_1(vfx, sel("addSubview:"), webview);
-        msg_void_1(window, sel("setContentView:"), vfx);
+        let (window, webview) = create_window(
+            &config,
+            &config.title,
+            config.width,
+            config.height,
+            wk_cfg,
+            nav_delegate,
+            config.smoke_ms.is_none() && !config.app_id.is_empty(),
+        );
 
         let _ = STATE.set(ShellState {
             config: config.clone(),
             window_ptr: window as usize,
             webview_ptr: webview as usize,
+            wk_cfg_ptr: wk_cfg as usize,
+            nav_delegate_ptr: nav_delegate as usize,
+            app_delegate_ptr: app_delegate as usize,
         });
 
         // Navigate to dev URL or `mote://app/`.
@@ -577,6 +533,47 @@ extern "C" fn app_reload(_this: Id, _cmd: Sel, _sender: Id) {
     }
 }
 
+extern "C" fn app_open_urls(_this: Id, _cmd: Sel, _app: Id, urls: Id) {
+    unsafe {
+        let count = msg_usize_0(urls, sel("count"));
+        for i in 0..count {
+            let u = msg_id_usize(urls, sel("objectAtIndex:"), i);
+            let s = from_ns_string(msg_id_0(u, sel("absoluteString")));
+            if !s.is_empty() {
+                emit_shell_event(
+                    "deepLink",
+                    &Val::Obj(BTreeMap::from([("url".into(), Val::Str(s))])),
+                );
+            }
+        }
+    }
+}
+
+extern "C" fn app_tray_pick(_this: Id, _cmd: Sel, sender: Id) {
+    unsafe {
+        let rep = msg_id_0(sender, sel("representedObject"));
+        if !rep.is_null() {
+            let id = from_ns_string(rep);
+            emit_shell_event(
+                "tray",
+                &Val::Obj(BTreeMap::from([("id".into(), Val::Str(id))])),
+            );
+        }
+    }
+}
+
+extern "C" fn app_ctx_pick(_this: Id, _cmd: Sel, sender: Id) {
+    unsafe {
+        let rep = msg_id_0(sender, sel("representedObject"));
+        if !rep.is_null() {
+            let id = from_ns_string(rep);
+            if let Ok(mut g) = CONTEXT_PICKED.lock() {
+                *g = Some(id);
+            }
+        }
+    }
+}
+
 unsafe fn register_app_delegate() -> Class {
     let name = CString::new("MoteAppDelegate").unwrap();
     let existing = objc_getClass(name.as_ptr());
@@ -592,6 +589,7 @@ unsafe fn register_app_delegate() -> Class {
         enc.as_ptr(),
     );
     let enc_void = CString::new("v@:@").unwrap();
+    let enc_void2 = CString::new("v@:@@").unwrap();
     class_addMethod(
         c,
         sel("applicationWillTerminate:"),
@@ -600,12 +598,260 @@ unsafe fn register_app_delegate() -> Class {
     );
     class_addMethod(
         c,
+        sel("application:openURLs:"),
+        app_open_urls as *const c_void,
+        enc_void2.as_ptr(),
+    );
+    class_addMethod(
+        c,
         sel("moteReload:"),
         app_reload as *const c_void,
         enc_void.as_ptr(),
     );
+    class_addMethod(
+        c,
+        sel("moteTrayPick:"),
+        app_tray_pick as *const c_void,
+        enc_void.as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("moteCtxPick:"),
+        app_ctx_pick as *const c_void,
+        enc_void.as_ptr(),
+    );
     objc_registerClassPair(c);
     c
+}
+
+// --- Native Window + Vibrancy + File-Drop Container ---
+
+extern "C" fn drop_dragging_entered(_this: Id, _cmd: Sel, _sender: Id) -> usize {
+    1 // NSDragOperationCopy
+}
+
+extern "C" fn drop_perform_drag(_this: Id, _cmd: Sel, sender: Id) -> Bool {
+    unsafe {
+        let pb = msg_id_0(sender, sel("draggingPasteboard"));
+        let urls = msg_id_2_class(
+            pb,
+            sel("readObjectsForClasses:options:"),
+            msg_id_1(cls("NSArray"), sel("arrayWithObject:"), cls("NSURL")),
+            ptr::null_mut(),
+        );
+        if urls.is_null() {
+            return NO;
+        }
+        let count = msg_usize_0(urls, sel("count"));
+        let mut paths = Vec::new();
+        for i in 0..count {
+            let u = msg_id_usize(urls, sel("objectAtIndex:"), i);
+            if msg_bool_0(u, sel("isFileURL")) == YES {
+                let p = from_ns_string(msg_id_0(u, sel("path")));
+                if !p.is_empty() {
+                    paths.push(Val::Str(p));
+                }
+            }
+        }
+        if !paths.is_empty() {
+            emit_shell_event(
+                "drop",
+                &Val::Obj(BTreeMap::from([("paths".into(), Val::Arr(paths))])),
+            );
+            return YES;
+        }
+        NO
+    }
+}
+
+#[inline]
+unsafe fn msg_bool_0(obj: Id, s: Sel) -> Bool {
+    let f: extern "C" fn(Id, Sel) -> Bool = std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s)
+}
+
+#[inline]
+unsafe fn msg_id_2_class(obj: Id, s: Sel, a1: Id, a2: Id) -> Id {
+    let f: extern "C" fn(Id, Sel, Id, Id) -> Id =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    f(obj, s, a1, a2)
+}
+
+unsafe fn register_drop_vfx_class() -> Class {
+    let name = CString::new("MoteVibrancyView").unwrap();
+    let existing = objc_getClass(name.as_ptr());
+    if !existing.is_null() {
+        return existing;
+    }
+    let c = objc_allocateClassPair(cls("NSVisualEffectView"), name.as_ptr(), 0);
+    let enc_u = CString::new("Q@:@").unwrap();
+    let enc_b = CString::new("c@:@").unwrap();
+    class_addMethod(
+        c,
+        sel("draggingEntered:"),
+        drop_dragging_entered as *const c_void,
+        enc_u.as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("performDragOperation:"),
+        drop_perform_drag as *const c_void,
+        enc_b.as_ptr(),
+    );
+    objc_registerClassPair(c);
+    c
+}
+
+unsafe fn create_window(
+    config: &Config,
+    title: &str,
+    width: f64,
+    height: f64,
+    wk_cfg: Id,
+    nav_delegate: Id,
+    autosave: bool,
+) -> (Id, Id) {
+    let rect = NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize { width, height },
+    };
+    let init_win: extern "C" fn(Id, Sel, NSRect, usize, usize, Bool) -> Id =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    let unified = config.titlebar != "standard";
+    let style_mask: usize = if unified {
+        1 | 2 | 4 | 8 | (1 << 15)
+    } else {
+        1 | 2 | 4 | 8
+    };
+    let window = init_win(
+        msg_id_0(cls("NSWindow"), sel("alloc")),
+        sel("initWithContentRect:styleMask:backing:defer:"),
+        rect,
+        style_mask,
+        2,
+        NO,
+    );
+    msg_void_1(window, sel("setTitle:"), ns_string(title));
+    let set_isize: extern "C" fn(Id, Sel, isize) =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    let set_usize: extern "C" fn(Id, Sel, usize) =
+        std::mem::transmute(objc_msgSend as *const c_void);
+
+    if unified {
+        msg_void_bool(window, sel("setTitlebarAppearsTransparent:"), YES);
+        set_isize(window, sel("setTitleVisibility:"), 1);
+        let toolbar = msg_id_1(
+            msg_id_0(cls("NSToolbar"), sel("alloc")),
+            sel("initWithIdentifier:"),
+            ns_string("MoteUnifiedToolbar"),
+        );
+        msg_void_bool(toolbar, sel("setShowsBaselineSeparator:"), NO);
+        msg_void_1(window, sel("setToolbar:"), toolbar);
+        if msg_bool_sel(window, sel("respondsToSelector:"), sel("setToolbarStyle:")) == YES {
+            set_isize(window, sel("setToolbarStyle:"), 3);
+        }
+    }
+
+    let use_vibrancy = config.vibrancy != "none";
+    if use_vibrancy {
+        msg_void_bool(window, sel("setOpaque:"), NO);
+        msg_void_bool(window, sel("setHasShadow:"), YES);
+        let clear_bg = msg_id_0(cls("NSColor"), sel("clearColor"));
+        msg_void_1(window, sel("setBackgroundColor:"), clear_bg);
+    } else {
+        let bg = msg_id_0(cls("NSColor"), sel("windowBackgroundColor"));
+        msg_void_1(window, sel("setBackgroundColor:"), bg);
+    }
+
+    let set_min: extern "C" fn(Id, Sel, NSSize) =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    set_min(
+        window,
+        sel("setMinSize:"),
+        NSSize {
+            width: config.min_width.max(320.0),
+            height: config.min_height.max(240.0),
+        },
+    );
+    set_usize(window, sel("setCollectionBehavior:"), 1 << 7);
+    msg_void_0(window, sel("center"));
+    if autosave {
+        let save_name = format!("mote.window.{}", config.app_id);
+        let set_save: extern "C" fn(Id, Sel, Id) -> Bool =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let _ = set_save(window, sel("setFrameAutosaveName:"), ns_string(&save_name));
+    }
+
+    let init_wv: extern "C" fn(Id, Sel, NSRect, Id) -> Id =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    let webview = init_wv(
+        msg_id_0(cls("WKWebView"), sel("alloc")),
+        sel("initWithFrame:configuration:"),
+        rect,
+        wk_cfg,
+    );
+    if use_vibrancy {
+        let num_bool: extern "C" fn(Id, Sel, Bool) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let no_obj = num_bool(cls("NSNumber"), sel("numberWithBool:"), NO);
+        msg_void_2(
+            webview,
+            sel("setValue:forKey:"),
+            no_obj,
+            ns_string("drawsBackground"),
+        );
+    }
+    set_usize(webview, sel("setAutoresizingMask:"), 18);
+    if config.inspector
+        && msg_bool_sel(webview, sel("respondsToSelector:"), sel("setInspectable:")) == YES
+    {
+        msg_void_bool(webview, sel("setInspectable:"), YES);
+    }
+    msg_void_1(webview, sel("setNavigationDelegate:"), nav_delegate);
+
+    if use_vibrancy {
+        let vfx_cls = register_drop_vfx_class();
+        let init_vfx: extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let vfx = init_vfx(msg_id_0(vfx_cls, sel("alloc")), sel("initWithFrame:"), rect);
+        let material: isize = match config.vibrancy.as_str() {
+            "hud" => 13,
+            "sidebar" => 7,
+            _ => 21, // NSVisualEffectMaterialUnderWindowBackground
+        };
+        set_isize(vfx, sel("setMaterial:"), material);
+        set_isize(vfx, sel("setBlendingMode:"), 0);
+        set_isize(vfx, sel("setState:"), 1);
+        set_usize(vfx, sel("setAutoresizingMask:"), 18);
+        let drag_types = msg_id_1(
+            cls("NSArray"),
+            sel("arrayWithObject:"),
+            ns_string("public.file-url"),
+        );
+        msg_void_1(vfx, sel("registerForDraggedTypes:"), drag_types);
+        msg_void_1(vfx, sel("addSubview:"), webview);
+        msg_void_1(window, sel("setContentView:"), vfx);
+    } else {
+        msg_void_1(window, sel("setContentView:"), webview);
+    }
+
+    (window, webview)
+}
+
+unsafe fn emit_shell_event(event: &str, data: &Val) {
+    let Some(state) = STATE.get() else { return };
+    let js = format!(
+        "window.__moteShellEvent&&window.__moteShellEvent({},{})",
+        json_str(event),
+        data.to_json()
+    );
+    let eval: extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc_msgSend as *const c_void);
+    eval(
+        state.webview_ptr as Id,
+        sel("evaluateJavaScript:completionHandler:"),
+        ns_string(&js),
+        ptr::null_mut(),
+    );
 }
 
 // --- WKURLSchemeHandler (`mote://app/...`) ---
@@ -793,13 +1039,21 @@ unsafe fn handle_shell_command(
             Ok(Val::Null)
         }
         "setTitle" => {
-            if let Some(title) = payload.get("title").and_then(|v| v.as_str()) {
+            if let Some(title) = payload
+                .get("value")
+                .or_else(|| payload.get("title"))
+                .and_then(|v| v.as_str())
+            {
                 msg_void_1(state.window_ptr as Id, sel("setTitle:"), ns_string(title));
             }
             Ok(Val::Null)
         }
         "setBadge" => {
-            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let text = payload
+                .get("value")
+                .or_else(|| payload.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let app = msg_id_0(cls("NSApplication"), sel("sharedApplication"));
             let dock = msg_id_0(app, sel("dockTile"));
             msg_void_1(dock, sel("setBadgeLabel:"), ns_string(text));
@@ -876,7 +1130,11 @@ unsafe fn handle_shell_command(
             Ok(if p.is_empty() { Val::Null } else { Val::Str(p) })
         }
         "reveal" => {
-            if let Some(path) = payload.get("path").and_then(|v| v.as_str()) {
+            if let Some(path) = payload
+                .get("value")
+                .or_else(|| payload.get("path"))
+                .and_then(|v| v.as_str())
+            {
                 let p = PathBuf::from(path);
                 let url = msg_id_1(
                     cls("NSURL"),
@@ -890,7 +1148,11 @@ unsafe fn handle_shell_command(
             Ok(Val::Null)
         }
         "openExternal" => {
-            let url_str = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let url_str = payload
+                .get("value")
+                .or_else(|| payload.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !(url_str.starts_with("https://")
                 || url_str.starts_with("http://")
                 || url_str.starts_with("mailto:"))
@@ -903,6 +1165,235 @@ unsafe fn handle_shell_command(
             let ws = msg_id_0(cls("NSWorkspace"), sel("sharedWorkspace"));
             let _ = msg_bool_id(ws, sel("openURL:"), url);
             Ok(Val::Null)
+        }
+        "secretGet" => {
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            if key.is_empty() {
+                return Err("desktop.secretGet requires a non-empty key".into());
+            }
+            let out = Command::new("/usr/bin/security")
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    &state.config.app_id,
+                    "-a",
+                    key,
+                    "-w",
+                ])
+                .output()
+                .map_err(|e| format!("keychain lookup failed: {e}"))?;
+            if !out.status.success() {
+                return Ok(Val::Null);
+            }
+            let val = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches('\n')
+                .to_string();
+            Ok(Val::Str(val))
+        }
+        "secretSet" => {
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let value = payload.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            if key.is_empty() {
+                return Err("desktop.secretSet requires a non-empty key".into());
+            }
+            let status = Command::new("/usr/bin/security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    &state.config.app_id,
+                    "-a",
+                    key,
+                    "-w",
+                    value,
+                ])
+                .status()
+                .map_err(|e| format!("keychain write failed: {e}"))?;
+            if !status.success() {
+                return Err("macOS Keychain refused writing secret".into());
+            }
+            Ok(Val::Bool(true))
+        }
+        "secretDel" => {
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            if key.is_empty() {
+                return Err("desktop.secretDel requires a non-empty key".into());
+            }
+            let status = Command::new("/usr/bin/security")
+                .args([
+                    "delete-generic-password",
+                    "-s",
+                    &state.config.app_id,
+                    "-a",
+                    key,
+                ])
+                .status()
+                .map_err(|e| format!("keychain delete failed: {e}"))?;
+            Ok(Val::Bool(status.success()))
+        }
+        "tray" => {
+            let clear = payload
+                .get("clear")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let bar = msg_id_0(cls("NSStatusBar"), sel("systemStatusBar"));
+            let mut slot = TRAY_ITEM.lock().unwrap();
+            if clear {
+                if *slot != 0 {
+                    msg_void_1(bar, sel("removeStatusItem:"), *slot as Id);
+                    *slot = 0;
+                }
+                return Ok(Val::Null);
+            }
+            let item = if *slot != 0 {
+                *slot as Id
+            } else {
+                let make_item: extern "C" fn(Id, Sel, f64) -> Id =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                // NSVariableStatusItemLength = -1.0
+                let it = make_item(bar, sel("statusItemWithLength:"), -1.0);
+                let _ = msg_id_0(it, sel("retain"));
+                *slot = it as usize;
+                it
+            };
+            let btn = msg_id_0(item, sel("button"));
+            if !btn.is_null() {
+                if let Some(t) = payload.get("title").and_then(|v| v.as_str()) {
+                    msg_void_1(btn, sel("setTitle:"), ns_string(t));
+                }
+                if let Some(tip) = payload.get("tooltip").and_then(|v| v.as_str()) {
+                    msg_void_1(btn, sel("setToolTip:"), ns_string(tip));
+                }
+            }
+            if let Some(Val::Arr(items)) = payload.get("items") {
+                let menu = msg_id_0(msg_id_0(cls("NSMenu"), sel("alloc")), sel("init"));
+                for entry in items {
+                    if entry
+                        .get("separator")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        add_separator(menu);
+                        continue;
+                    }
+                    let label = entry.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or(label);
+                    let mi = add_menu_item(menu, label, sel("moteTrayPick:"), "");
+                    msg_void_1(mi, sel("setTarget:"), state.app_delegate_ptr as Id);
+                    msg_void_1(mi, sel("setRepresentedObject:"), ns_string(id));
+                }
+                msg_void_1(item, sel("setMenu:"), menu);
+            }
+            Ok(Val::Null)
+        }
+        "menu" => {
+            if let Ok(mut g) = CONTEXT_PICKED.lock() {
+                *g = None;
+            }
+            let menu = msg_id_0(msg_id_0(cls("NSMenu"), sel("alloc")), sel("init"));
+            if let Some(Val::Arr(items)) = payload.get("items") {
+                for entry in items {
+                    if entry
+                        .get("separator")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        add_separator(menu);
+                        continue;
+                    }
+                    let label = entry.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or(label);
+                    let mi = add_menu_item(menu, label, sel("moteCtxPick:"), "");
+                    msg_void_1(mi, sel("setTarget:"), state.app_delegate_ptr as Id);
+                    msg_void_1(mi, sel("setRepresentedObject:"), ns_string(id));
+                }
+            }
+            let mouse_loc: extern "C" fn(Id, Sel) -> NSPoint =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let pt = mouse_loc(cls("NSEvent"), sel("mouseLocation"));
+            let popup: extern "C" fn(Id, Sel, Id, NSPoint, Id) -> Bool =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let _ = popup(
+                menu,
+                sel("popUpMenuPositioningItem:atLocation:inView:"),
+                ptr::null_mut(),
+                pt,
+                ptr::null_mut(),
+            );
+            let picked = CONTEXT_PICKED.lock().ok().and_then(|mut g| g.take());
+            Ok(match picked {
+                Some(id) => Val::Str(id),
+                None => Val::Null,
+            })
+        }
+        "hotkey" => {
+            let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let acc = payload
+                .get("accelerator")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if id.is_empty() {
+                return Err("desktop.hotkey requires an id".into());
+            }
+            let ok = register_global_hotkey(id, acc)?;
+            Ok(Val::Bool(ok))
+        }
+        "openWindow" => {
+            let title = payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&state.config.title);
+            let path = payload.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+            let width = payload
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(840.0);
+            let height = payload
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(620.0);
+            let (win, wv) = create_window(
+                &state.config,
+                title,
+                width,
+                height,
+                state.wk_cfg_ptr as Id,
+                state.nav_delegate_ptr as Id,
+                false,
+            );
+            let base = state.config.dev_url.as_deref().unwrap_or("mote://app");
+            let base = base.trim_end_matches('/');
+            let rel = if path.starts_with('/') {
+                path.to_string()
+            } else {
+                format!("/{path}")
+            };
+            let full = format!("{base}{rel}");
+            let ns_url = msg_id_1(cls("NSURL"), sel("URLWithString:"), ns_string(&full));
+            let req = msg_id_1(cls("NSURLRequest"), sel("requestWithURL:"), ns_url);
+            let _ = msg_id_1(wv, sel("loadRequest:"), req);
+            msg_void_1(win, sel("makeKeyAndOrderFront:"), ptr::null_mut());
+            Ok(Val::Bool(true))
+        }
+        "checkUpdate" => {
+            let url = state.config.update_url.as_deref().unwrap_or("");
+            let pk = state.config.update_pubkey.as_deref().unwrap_or("");
+            match updater::check_update(&state.config.version, url, pk)? {
+                Some(m) => {
+                    let v = updater::manifest_to_val(&m);
+                    emit_shell_event("update", &v);
+                    Ok(v)
+                }
+                None => Ok(Val::Null),
+            }
+        }
+        "installUpdate" => {
+            let ok = updater::install_pending_update()?;
+            if ok {
+                let app = msg_id_0(cls("NSApplication"), sel("sharedApplication"));
+                msg_void_1(app, sel("terminate:"), ptr::null_mut());
+            }
+            Ok(Val::Bool(ok))
         }
         "smokeDone" if state.config.smoke_ms.is_some() => {
             println!("SMOKE_RESULT:{}", payload.to_json());
@@ -1003,4 +1494,164 @@ unsafe fn register_nav_delegate() -> Class {
     );
     objc_registerClassPair(c);
     c
+}
+
+// --- Carbon Global Hotkeys ---
+
+const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+const K_EVENT_HOTKEY_PRESSED: u32 = 5;
+const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+const TYPE_EVENT_HOTKEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+const MOTE_HOTKEY_SIG: u32 = u32::from_be_bytes(*b"MOTE");
+
+extern "C" fn carbon_hotkey_handler(
+    _next: *mut c_void,
+    event: *mut c_void,
+    _user_data: *mut c_void,
+) -> i32 {
+    unsafe {
+        let mut hk_id = EventHotKeyID {
+            signature: 0,
+            id: 0,
+        };
+        let status = GetEventParameter(
+            event,
+            K_EVENT_PARAM_DIRECT_OBJECT,
+            TYPE_EVENT_HOTKEY_ID,
+            ptr::null_mut(),
+            std::mem::size_of::<EventHotKeyID>(),
+            ptr::null_mut(),
+            &mut hk_id as *mut _ as *mut c_void,
+        );
+        if status == 0 && hk_id.signature == MOTE_HOTKEY_SIG {
+            let name = HOTKEYS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.by_num.get(&hk_id.id).cloned());
+            if let Some(id) = name {
+                emit_shell_event(
+                    "hotkey",
+                    &Val::Obj(BTreeMap::from([("id".into(), Val::Str(id))])),
+                );
+            }
+        }
+        0
+    }
+}
+
+unsafe fn register_global_hotkey(id: &str, accelerator: &str) -> Result<bool, String> {
+    let reg = HOTKEYS.get_or_init(|| Mutex::new(HotkeyRegistry::default()));
+    let mut g = reg.lock().map_err(|_| "hotkey lock poisoned".to_string())?;
+    if !g.installed {
+        let spec = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOTKEY_PRESSED,
+        };
+        let mut handler_ref: *mut c_void = ptr::null_mut();
+        let st = InstallEventHandler(
+            GetApplicationEventTarget(),
+            carbon_hotkey_handler,
+            1,
+            &spec,
+            ptr::null_mut(),
+            &mut handler_ref,
+        );
+        if st != 0 {
+            return Err(format!(
+                "failed to install Carbon hotkey handler (status {st})"
+            ));
+        }
+        g.installed = true;
+    }
+    if let Some((old_num, old_ref)) = g.by_name.remove(id) {
+        g.by_num.remove(&old_num);
+        if old_ref != 0 {
+            let _ = UnregisterEventHotKey(old_ref as *mut c_void);
+        }
+    }
+    if accelerator.trim().is_empty() {
+        return Ok(true);
+    }
+    let (mods, keycode) = parse_macos_accelerator(accelerator)
+        .ok_or_else(|| format!("unsupported hotkey accelerator `{accelerator}`"))?;
+    g.next_num += 1;
+    let num = g.next_num;
+    let hk_id = EventHotKeyID {
+        signature: MOTE_HOTKEY_SIG,
+        id: num,
+    };
+    let mut out_ref: *mut c_void = ptr::null_mut();
+    let st = RegisterEventHotKey(
+        keycode,
+        mods,
+        hk_id,
+        GetApplicationEventTarget(),
+        0,
+        &mut out_ref,
+    );
+    if st != 0 {
+        return Err(format!(
+            "could not register global hotkey `{accelerator}` (status {st})"
+        ));
+    }
+    g.by_name.insert(id.to_string(), (num, out_ref as usize));
+    g.by_num.insert(num, id.to_string());
+    Ok(true)
+}
+
+fn parse_macos_accelerator(acc: &str) -> Option<(u32, u32)> {
+    // Carbon modifier masks: cmdKey=256, shiftKey=512, optionKey=2048, controlKey=4096
+    let mut mods: u32 = 0;
+    let mut key: Option<u32> = None;
+    for raw in acc.split('+') {
+        let tok = raw.trim().to_ascii_lowercase();
+        match tok.as_str() {
+            "cmd" | "command" | "meta" | "mod" | "super" => mods |= 256,
+            "shift" => mods |= 512,
+            "alt" | "opt" | "option" => mods |= 2048,
+            "ctrl" | "control" => mods |= 4096,
+            "a" => key = Some(0),
+            "s" => key = Some(1),
+            "d" => key = Some(2),
+            "f" => key = Some(3),
+            "h" => key = Some(4),
+            "g" => key = Some(5),
+            "z" => key = Some(6),
+            "x" => key = Some(7),
+            "c" => key = Some(8),
+            "v" => key = Some(9),
+            "b" => key = Some(11),
+            "q" => key = Some(12),
+            "w" => key = Some(13),
+            "e" => key = Some(14),
+            "r" => key = Some(15),
+            "y" => key = Some(16),
+            "t" => key = Some(17),
+            "1" => key = Some(18),
+            "2" => key = Some(19),
+            "3" => key = Some(20),
+            "4" => key = Some(21),
+            "6" => key = Some(22),
+            "5" => key = Some(23),
+            "9" => key = Some(25),
+            "7" => key = Some(26),
+            "8" => key = Some(28),
+            "0" => key = Some(29),
+            "o" => key = Some(31),
+            "u" => key = Some(32),
+            "i" => key = Some(34),
+            "p" => key = Some(35),
+            "l" => key = Some(37),
+            "j" => key = Some(38),
+            "k" => key = Some(40),
+            "n" => key = Some(45),
+            "m" => key = Some(46),
+            "space" => key = Some(49),
+            "tab" => key = Some(48),
+            "enter" | "return" => key = Some(36),
+            "esc" | "escape" => key = Some(53),
+            _ => return None,
+        }
+    }
+    key.map(|k| (mods, k))
 }

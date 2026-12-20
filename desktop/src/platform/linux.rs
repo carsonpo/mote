@@ -360,7 +360,11 @@ unsafe fn handle_cmd(st: &LinuxState, cmd: &str, payload: &Val) -> Result<Val, S
     const GTK_RESPONSE_CANCEL: c_int = -6;
     match cmd {
         "setTitle" => {
-            if let Some(t) = payload.get("title").and_then(|v| v.as_str()) {
+            if let Some(t) = payload
+                .get("value")
+                .or_else(|| payload.get("title"))
+                .and_then(|v| v.as_str())
+            {
                 if let Ok(c) = CString::new(t) {
                     (st.gtk_window_set_title)(st.window as *mut c_void, c.as_ptr());
                 }
@@ -494,14 +498,22 @@ unsafe fn handle_cmd(st: &LinuxState, cmd: &str, payload: &Val) -> Result<Val, S
             Ok(out)
         }
         "reveal" => {
-            if let Some(path) = payload.get("path").and_then(|v| v.as_str()) {
+            if let Some(path) = payload
+                .get("value")
+                .or_else(|| payload.get("path"))
+                .and_then(|v| v.as_str())
+            {
                 let target = Path::new(path).parent().unwrap_or(Path::new(path));
                 let _ = std::process::Command::new("xdg-open").arg(target).spawn();
             }
             Ok(Val::Null)
         }
         "openExternal" => {
-            let url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let url = payload
+                .get("value")
+                .or_else(|| payload.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !(url.starts_with("https://")
                 || url.starts_with("http://")
                 || url.starts_with("mailto:"))
@@ -513,6 +525,57 @@ unsafe fn handle_cmd(st: &LinuxState, cmd: &str, payload: &Val) -> Result<Val, S
             let _ = std::process::Command::new("xdg-open").arg(url).spawn();
             Ok(Val::Null)
         }
+        "secretGet" => {
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let out = std::process::Command::new("secret-tool")
+                .args(["lookup", "service", &st.config.app_id, "account", key])
+                .output()
+                .map_err(|e| format!("secret-tool failed: {e}"))?;
+            if !out.status.success() {
+                return Ok(Val::Null);
+            }
+            Ok(Val::Str(String::from_utf8_lossy(&out.stdout).into_owned()))
+        }
+        "secretSet" => {
+            use std::io::Write;
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let value = payload.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            let mut child = std::process::Command::new("secret-tool")
+                .args([
+                    "store",
+                    "--label",
+                    &format!("{} ({key})", st.config.title),
+                    "service",
+                    &st.config.app_id,
+                    "account",
+                    key,
+                ])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("secret-tool failed: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(value.as_bytes());
+            }
+            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+            Ok(Val::Bool(ok))
+        }
+        "secretDel" => {
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let status = std::process::Command::new("secret-tool")
+                .args(["clear", "service", &st.config.app_id, "account", key])
+                .status()
+                .map_err(|e| format!("secret-tool failed: {e}"))?;
+            Ok(Val::Bool(status.success()))
+        }
+        "checkUpdate" => {
+            let url = st.config.update_url.as_deref().unwrap_or("");
+            let pk = st.config.update_pubkey.as_deref().unwrap_or("");
+            match crate::updater::check_update(&st.config.version, url, pk)? {
+                Some(m) => Ok(crate::updater::manifest_to_val(&m)),
+                None => Ok(Val::Null),
+            }
+        }
+        "installUpdate" => Ok(Val::Bool(crate::updater::install_pending_update()?)),
         _ => Err(format!("unknown desktop command `{cmd}`")),
     }
 }

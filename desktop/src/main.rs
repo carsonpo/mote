@@ -7,6 +7,7 @@
 mod host;
 mod json;
 mod platform;
+mod updater;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,23 +16,40 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut title = String::from("Mote");
     let mut app_id = String::new();
+    let mut version = String::from("1.0.0");
     let mut width = 1120.0_f64;
     let mut height = 760.0_f64;
+    let mut min_width = 640.0_f64;
+    let mut min_height = 440.0_f64;
+    let mut titlebar = String::from("unified");
+    let mut vibrancy = String::from("under-window");
     let mut web_dir: Option<PathBuf> = None;
     let mut dev_url: Option<String> = None;
     let mut host_path: Option<PathBuf> = None;
     let mut host_url: Option<String> = None;
     let mut host_token: Option<String> = None;
     let mut remote_url: Option<String> = None;
+    let mut update_url: Option<String> = None;
+    let mut update_pubkey: Option<String> = None;
     let mut inspector = false;
     let mut smoke_ms: Option<u64> = None;
 
-    // Auto-discover bundle resources when launched from `<App>.app/Contents/MacOS/<App>`.
+    // Auto-discover bundle resources across macOS (.app/Contents/Resources), Windows (./resources), and Linux (../share/...).
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(resources) = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("Resources"))
+        let mut candidates = Vec::new();
+        if let Some(p) = exe.parent() {
+            candidates.push(p.join("resources"));
+            if let Some(pp) = p.parent() {
+                candidates.push(pp.join("Resources"));
+                candidates.push(pp.join("share"));
+                if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
+                    candidates.push(pp.join("share").join(stem.to_ascii_lowercase()));
+                }
+            }
+        }
+        if let Some(resources) = candidates
+            .into_iter()
+            .find(|d| d.join("app.json").is_file())
         {
             if let Ok(raw) = std::fs::read_to_string(resources.join("app.json")) {
                 if let Ok(val) = json::parse(&raw) {
@@ -41,15 +59,46 @@ fn main() -> ExitCode {
                     if let Some(id) = val.get("appId").and_then(|v| v.as_str()) {
                         app_id = id.to_string();
                     }
+                    if let Some(ver) = val.get("version").and_then(|v| v.as_str()) {
+                        if !ver.is_empty() {
+                            version = ver.to_string();
+                        }
+                    }
                     if let Some(w) = val.get("width").and_then(|v| v.as_f64()) {
                         width = w;
                     }
                     if let Some(h) = val.get("height").and_then(|v| v.as_f64()) {
                         height = h;
                     }
+                    if let Some(mw) = val.get("minWidth").and_then(|v| v.as_f64()) {
+                        min_width = mw;
+                    }
+                    if let Some(mh) = val.get("minHeight").and_then(|v| v.as_f64()) {
+                        min_height = mh;
+                    }
+                    if let Some(tb) = val.get("titlebar").and_then(|v| v.as_str()) {
+                        if !tb.is_empty() {
+                            titlebar = tb.to_string();
+                        }
+                    }
+                    if let Some(vb) = val.get("vibrancy").and_then(|v| v.as_str()) {
+                        if !vb.is_empty() {
+                            vibrancy = vb.to_string();
+                        }
+                    }
                     if let Some(r) = val.get("remote").and_then(|v| v.as_str()) {
                         if !r.is_empty() {
                             remote_url = Some(r.to_string());
+                        }
+                    }
+                    if let Some(u) = val.get("updateUrl").and_then(|v| v.as_str()) {
+                        if !u.is_empty() {
+                            update_url = Some(u.to_string());
+                        }
+                    }
+                    if let Some(pk) = val.get("updatePubkey").and_then(|v| v.as_str()) {
+                        if !pk.is_empty() {
+                            update_pubkey = Some(pk.to_string());
                         }
                     }
                 }
@@ -58,7 +107,12 @@ fn main() -> ExitCode {
             if bundled_web.is_dir() {
                 web_dir = Some(bundled_web);
             }
-            let bundled_bin = resources.join("desktop").join("host");
+            let bin_name = if cfg!(target_os = "windows") {
+                "host.exe"
+            } else {
+                "host"
+            };
+            let bundled_bin = resources.join("desktop").join(bin_name);
             let bundled_js = resources.join("desktop").join("host.js");
             if bundled_bin.is_file() {
                 host_path = Some(bundled_bin);
@@ -184,13 +238,20 @@ fn main() -> ExitCode {
     let cfg = platform::Config {
         title,
         app_id,
+        version,
         width,
         height,
+        min_width,
+        min_height,
+        titlebar,
+        vibrancy,
         web_dir,
         dev_url,
         host_url,
         host_token,
         remote_url,
+        update_url,
+        update_pubkey,
         inspector,
         smoke_ms,
     };

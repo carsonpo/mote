@@ -558,7 +558,11 @@ extern "system" fn on_web_message(
 unsafe fn handle_win_cmd(hwnd: Hwnd, cmd: &str, payload: &Val) -> Result<Val, String> {
     match cmd {
         "setTitle" => {
-            if let Some(t) = payload.get("title").and_then(|v| v.as_str()) {
+            if let Some(t) = payload
+                .get("value")
+                .or_else(|| payload.get("title"))
+                .and_then(|v| v.as_str())
+            {
                 let tw = wide(t);
                 SetWindowTextW(hwnd, tw.as_ptr());
             }
@@ -633,7 +637,11 @@ unsafe fn handle_win_cmd(hwnd: Hwnd, cmd: &str, payload: &Val) -> Result<Val, St
             Ok(Val::Null)
         }
         "openExternal" => {
-            let url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let url = payload
+                .get("value")
+                .or_else(|| payload.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !(url.starts_with("https://")
                 || url.starts_with("http://")
                 || url.starts_with("mailto:"))
@@ -654,6 +662,18 @@ unsafe fn handle_win_cmd(hwnd: Hwnd, cmd: &str, payload: &Val) -> Result<Val, St
             );
             Ok(Val::Null)
         }
+        "checkUpdate" => {
+            let st = WIN_STATE
+                .get()
+                .ok_or_else(|| "window state unavailable".to_string())?;
+            let url = st.config.update_url.as_deref().unwrap_or("");
+            let pk = st.config.update_pubkey.as_deref().unwrap_or("");
+            match crate::updater::check_update(&st.config.version, url, pk)? {
+                Some(m) => Ok(crate::updater::manifest_to_val(&m)),
+                None => Ok(Val::Null),
+            }
+        }
+        "installUpdate" => Ok(Val::Bool(crate::updater::install_pending_update()?)),
         _ => Err(format!("desktop.{cmd} not supported on this platform yet")),
     }
 }

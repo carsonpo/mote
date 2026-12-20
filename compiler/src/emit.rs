@@ -2394,9 +2394,39 @@ impl Gen {
                 }
                 if ns == "desktop" && self.lookup(ns).is_none() {
                     self.u("DSK");
-                    if matches!(m.as_str(), "openFile" | "openFolder" | "saveFile") {
+                    if matches!(m.as_str(), "openFile" | "openFolder" | "saveFile" | "openWindow") {
                         let a = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "{}".into());
                         return self.wait(format!("DSKI({},{a})", json_str(m)));
+                    }
+                    if matches!(m.as_str(), "checkUpdate" | "installUpdate") {
+                        return self.wait(format!("DSKI({},{{}})", json_str(m)));
+                    }
+                    if m == "menu" {
+                        let a = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "[]".into());
+                        return self.wait(format!("DSKI(\"menu\",{{items:{a}}})"));
+                    }
+                    if matches!(m.as_str(), "secretGet" | "secretDel") {
+                        let k = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
+                        return self.wait(format!("DSKI({},{{key:{k}}})", json_str(m)));
+                    }
+                    if m == "secretSet" {
+                        let k = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
+                        let v = args.get(1).map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
+                        return self.wait(format!("DSKI(\"secretSet\",{{key:{k},value:{v}}})"));
+                    }
+                    if m == "hotkey" {
+                        let id = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
+                        let acc = args.get(1).map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
+                        return self.wait(format!("DSKI(\"hotkey\",{{id:{id},accelerator:{acc}}})"));
+                    }
+                    if m == "tray" {
+                        let a = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "{}".into());
+                        return format!("DSKF(\"tray\",{a})");
+                    }
+                    if m == "on" {
+                        let ev = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
+                        let h = args.get(1).map(|x| self.expr(x)).unwrap_or_else(|| "()=>{}".into());
+                        return format!("DSKO({ev},{h})");
                     }
                     if matches!(m.as_str(), "setTitle" | "setBadge" | "reveal" | "openExternal") {
                         let a = args.first().map(|x| self.expr(x)).unwrap_or_else(|| "\"\"".into());
@@ -2825,12 +2855,12 @@ impl Gen {
                 }
                 if matches!(ns.as_str(), "net" | "db" | "fs") && self.lookup(ns).is_none() {
                     // The machine's own files, past the few a page is given: the back end's alone.
-                    if ns == "fs" && !self.server_mode && m == "folder" {
+                    if ns == "fs" && !self.server_mode && matches!(m.as_str(), "folder" | "watch" | "unwatch") {
                         self.err(
                             self.pos,
                             "H092",
-                            "`fs.folder` is the back end's: a page has its private files, and the files a person picks",
-                            Some("call it in a `server fn`, and return what the page may know"),
+                            &format!("`fs.{m}` is the back end's: a page has its private files, and the files a person picks"),
+                            Some("call it in a `server fn` or `native fn`, and return what the page may know"),
                         );
                         return "0".into();
                     }
@@ -2921,6 +2951,11 @@ impl Gen {
                         ("net", "send") => format!("NSD({},{},{})", arg(0), arg(1), arg(2)),
                         ("net", "stream") => format!("NST({},{},{})", arg(0), arg(1), arg(2)),
                         ("fs", "folder") => format!("FSF({})", arg(0)),
+                        ("fs", "watch") => format!("FSWA({},{})", arg(0), arg(1)),
+                        ("fs", "unwatch") => {
+                            self.u("FS");
+                            return format!("FSWU({})", arg(0));
+                        }
                         ("fs", "append") => format!("FSA({},{})", arg(0), arg(1)),
                         ("fs", "exists") => format!("FSE({})", arg(0)),
                         ("fs", "info") => format!("FSI({})", arg(0)),
@@ -4781,7 +4816,21 @@ pub fn find_async(body: &Body, off: &HashSet<String>, waits: &crate::types::Wait
                             hit |= matches!(&**r, Expr::Id(ns, _) if !locals.contains(ns))
                                 && matches!(&**r, Expr::Id(ns, _) if matches!(ns.as_str(), "db" | "fs" | "zip" | "img" | "proc" | "tar")
                                 || (ns == "screen" && m == "awake")
-                                || (ns == "desktop" && matches!(m.as_str(), "openFile" | "openFolder" | "saveFile"))
+                                || (ns == "desktop"
+                                    && matches!(
+                                        m.as_str(),
+                                        "openFile"
+                                            | "openFolder"
+                                            | "saveFile"
+                                            | "secretGet"
+                                            | "secretSet"
+                                            | "secretDel"
+                                            | "menu"
+                                            | "hotkey"
+                                            | "openWindow"
+                                            | "checkUpdate"
+                                            | "installUpdate"
+                                    ))
                                 || (ns == "files" && m != "sending")
                                 || (ns == "csv" && m != "write")
                                 || ns == "xlsx"

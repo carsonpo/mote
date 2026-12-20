@@ -13,13 +13,22 @@ mod windows;
 pub struct Config {
     pub title: String,
     pub app_id: String,
+    pub version: String,
     pub width: f64,
     pub height: f64,
+    pub min_width: f64,
+    pub min_height: f64,
+    /// `"unified"` (full-bleed transparent titlebar, default) or `"standard"`.
+    pub titlebar: String,
+    /// `"under-window"` (default), `"hud"`, `"sidebar"`, or `"none"`.
+    pub vibrancy: String,
     pub web_dir: Option<PathBuf>,
     pub dev_url: Option<String>,
     pub host_url: Option<String>,
     pub host_token: Option<String>,
     pub remote_url: Option<String>,
+    pub update_url: Option<String>,
+    pub update_pubkey: Option<String>,
     pub inspector: bool,
     /// Automated test mode: allow `smokeDone` IPC and exit with error if timeout (ms) elapses.
     pub smoke_ms: Option<u64>,
