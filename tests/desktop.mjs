@@ -44,11 +44,26 @@ assert(!existsSync(join(outDir, "server/main.js")), "pure desktop app must not e
 
 const appBundle = join(outDir, "DeskSmoke.app");
 const appBin = join(appBundle, "Contents/MacOS/DeskSmoke");
-assert(existsSync(appBin), "DeskSmoke.app/Contents/MacOS/DeskSmoke must exist");
-assert(existsSync(join(appBundle, "Contents/Info.plist")), "Info.plist must exist");
-assert(existsSync(join(appBundle, "Contents/Resources/app.json")), "Resources/app.json must exist");
-assert(existsSync(join(appBundle, "Contents/Resources/web/index.html")), "Resources/web/index.html must exist");
-assert(existsSync(join(appBundle, "Contents/Resources/desktop/host.js")), "Resources/desktop/host.js must exist");
+if (process.platform === "darwin") {
+  assert(existsSync(appBin), "DeskSmoke.app/Contents/MacOS/DeskSmoke must exist");
+  assert(existsSync(join(appBundle, "Contents/Info.plist")), "Info.plist must exist");
+  assert(existsSync(join(appBundle, "Contents/Resources/app.json")), "Resources/app.json must exist");
+  assert(existsSync(join(appBundle, "Contents/Resources/web/index.html")), "Resources/web/index.html must exist");
+  assert(existsSync(join(appBundle, "Contents/Resources/desktop/host.js")), "Resources/desktop/host.js must exist");
+} else if (process.platform === "linux") {
+  const appDir = join(outDir, "DeskSmoke.AppDir");
+  assert(existsSync(join(appDir, "AppRun")), "DeskSmoke.AppDir/AppRun must exist");
+  assert(existsSync(join(appDir, "usr/bin/desksmoke")), "DeskSmoke.AppDir/usr/bin/desksmoke must exist");
+  assert(existsSync(join(appDir, "usr/share/desksmoke/app.json")), "Linux app.json must exist");
+  assert(existsSync(join(appDir, "usr/share/desksmoke/web/index.html")), "Linux web/index.html must exist");
+  assert(existsSync(join(appDir, "usr/share/desksmoke/desktop/host.js")), "Linux desktop/host.js must exist");
+} else if (process.platform === "win32") {
+  const winDir = join(outDir, "DeskSmoke-windows");
+  assert(existsSync(join(winDir, "DeskSmoke.exe")), "DeskSmoke-windows/DeskSmoke.exe must exist");
+  assert(existsSync(join(winDir, "resources/app.json")), "Windows app.json must exist");
+  assert(existsSync(join(winDir, "resources/web/index.html")), "Windows web/index.html must exist");
+  assert(existsSync(join(winDir, "resources/desktop/host.js")), "Windows desktop/host.js must exist");
+}
 
 // --- 2. Direct token-authenticated desktop host protocol & lifecycle checks ---
 console.log("2. Verifying token-authenticated loopback host (HTTP, streaming off fn, WebSocket, SIGTERM)...");

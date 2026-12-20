@@ -157,6 +157,7 @@ fn from_wide(buf: &[u16]) -> String {
 
 // Minimal COM vtable wrappers for ICoreWebView2Controller & ICoreWebView2.
 struct WinState {
+    config: Config,
     hwnd: usize,
     start_url: String,
     bootstrap_js: String,
@@ -238,6 +239,7 @@ pub fn run(config: Config) -> Result<(), String> {
             return Err("mote-desktop: CreateWindowExW failed".into());
         }
         let _ = STATE.set(WinState {
+            config,
             hwnd: hwnd as usize,
             start_url,
             bootstrap_js,
