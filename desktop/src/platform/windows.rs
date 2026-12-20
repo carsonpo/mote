@@ -8,7 +8,7 @@ use crate::json::{self, json_str, Val};
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -663,7 +663,7 @@ unsafe fn handle_win_cmd(hwnd: Hwnd, cmd: &str, payload: &Val) -> Result<Val, St
             Ok(Val::Null)
         }
         "checkUpdate" => {
-            let st = WIN_STATE
+            let st = STATE
                 .get()
                 .ok_or_else(|| "window state unavailable".to_string())?;
             let url = st.config.update_url.as_deref().unwrap_or("");

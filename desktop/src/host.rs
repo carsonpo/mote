@@ -3,7 +3,7 @@
 //! reads the bound `127.0.0.1:<port>` address, and tears down the host cleanly on exit.
 
 use crate::json;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex};
@@ -281,6 +281,7 @@ fn random_token() -> Result<String, String> {
     let mut buf = [0u8; 32];
     #[cfg(unix)]
     {
+        use std::io::Read;
         let mut f = std::fs::File::open("/dev/urandom")
             .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
         f.read_exact(&mut buf)
