@@ -1879,6 +1879,7 @@ impl Gen {
                         let ops = &[
                             "decode", "png", "jpeg", "resize", "crop", "rotate", "mirror", "flip", "blur", "gray",
                             "invert", "adjust", "fit", "fill", "tiff", "bmp", "info", "frames", "convert", "depth",
+                            "draw",
                         ];
                         ("IM", "img", ops)
                     };

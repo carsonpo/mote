@@ -94,6 +94,34 @@ browser's own codecs read for a page (lossy WebP, AVIF) is not read there.
 | `img.fill(p, x, y, "#rrggbb", tolerance)` | The paint bucket: what joins (x, y) and is like it. Tolerance 0 to 255, 0 if left out. |
 | `img.depth(p, 16)` · `img.depth(p, 8)` | The same picture at that depth ([Deep pictures](#deep-pictures)). |
 | `img.convert(p, "display-p3")` | Its pixels taken to that colour space ([Colour](#colour)). |
+| `img.draw(width, height, ops, assets?)` | Draws a fresh `width × height` RGBA picture from a list of 2D ops (`fill`, `gradient`, `rect`, `circle`, `line`, `image`, `text`) with optional named `assets` (TrueType/OpenType/WOFF font `bytes`, or image `bytes` / `image` values). Works on both the back end (e.g. dynamic OG share cards) and the page. |
+
+`img.draw` ops:
+
+- `{kind: "fill", color}` — solid canvas fill (`#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`).
+- `{kind: "gradient", from, to, angle?, x?, y?, w?, h?, r?}` — linear gradient (`angle` in CSS degrees, default `135` top-left to bottom-right; optional rounded rect bounds).
+- `{kind: "rect", x, y, w, h, r?, fill?, stroke?, strokeWidth?}` — anti-aliased rounded rectangle.
+- `{kind: "circle", x, y, r, fill?, stroke?, strokeWidth?}` — anti-aliased circle.
+- `{kind: "line", x1, y1, x2, y2, color, width?}` — anti-aliased line segment.
+- `{kind: "image", name, x, y, w, h, r?, fit?, opacity?}` — composites `assets[name]` (`fit`: `"cover"`, `"contain"`, or `"stretch"`, optional rounded clip `r`).
+- `{kind: "text", text, x, y, size, color?, font?, maxWidth?, lineHeight?, maxLines?, align?}` — anti-aliased TrueType/OpenType/WOFF text (via `assets[font]`, or a built-in geometric sans fallback when `font` is omitted), with kerning, ligatures, word wrapping, `maxLines` ellipsis, and `"left"` / `"center"` / `"right"` alignment.
+
+```mote
+// docs: whole
+app "Card" routes=paths render=ahead
+
+server route GET "/og/:slug"(req) requires anyone
+  let title = req.params.slug.replace(".png", "")
+  let card = img.draw(1200, 630, [
+    {kind: "gradient", from: "#0f172a", to: "#1e1b4b", angle: 135},
+    {kind: "rect", x: 64, y: 64, w: 1072, h: 502, r: 28, fill: "#ffffff12", stroke: "#ffffff28", strokeWidth: 2},
+    {kind: "text", text: title, size: 64, x: 112, y: 260, maxWidth: 976, maxLines: 2, color: "#f8fafc"},
+  ])?
+  return {bytes: img.png(card)?, headers: {"content-type": "image/png", "cache-control": "public, max-age=3600"}}
+
+root title="Card" image="/og/hello.png"
+text "Dynamic OG card ready"
+```
 
 Every call can fail and gives a new picture.
 

@@ -544,3 +544,95 @@ fn a_picture_is_decoded_no_larger_than_it_is_wanted() {
         }
     }
 }
+
+#[test]
+fn draw_renders_shapes_gradients_and_truetype_text() {
+    let font =
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/font/mote-test.ttf"))
+            .unwrap();
+    // Build a binary command buffer: 1 font asset + gradient + rounded rect + circle + line + TTF text + builtin text.
+    let mut cmd = Vec::new();
+    let push_u32 = |v: &mut Vec<u8>, n: u32| v.extend_from_slice(&n.to_le_bytes());
+    let push_i32 = |v: &mut Vec<u8>, n: i32| v.extend_from_slice(&n.to_le_bytes());
+    let push_f32 = |v: &mut Vec<u8>, n: f32| v.extend_from_slice(&n.to_le_bytes());
+
+    push_u32(&mut cmd, 1); // 1 asset
+    cmd.push(0); // raw bytes
+    push_u32(&mut cmd, font.len() as u32);
+    cmd.extend_from_slice(&font);
+
+    push_u32(&mut cmd, 6); // 6 ops
+                           // 1: gradient
+    cmd.push(2);
+    push_u32(&mut cmd, 0x0f17_2aff);
+    push_u32(&mut cmd, 0x1e1b_4bff);
+    push_f32(&mut cmd, 135.0);
+    for v in [0.0f32, 0.0, 0.0, 0.0, 0.0] {
+        push_f32(&mut cmd, v);
+    }
+    // 2: rounded rect
+    cmd.push(3);
+    for v in [24.0f32, 24.0, 352.0, 152.0, 18.0] {
+        push_f32(&mut cmd, v);
+    }
+    push_u32(&mut cmd, 0xffff_ff22);
+    push_u32(&mut cmd, 0x6366_f1ff);
+    push_f32(&mut cmd, 2.0);
+    // 3: circle
+    cmd.push(4);
+    for v in [340.0f32, 56.0, 28.0] {
+        push_f32(&mut cmd, v);
+    }
+    push_u32(&mut cmd, 0x38bd_f8cc);
+    push_u32(&mut cmd, 0);
+    push_f32(&mut cmd, 0.0);
+    // 4: line
+    cmd.push(5);
+    for v in [44.0f32, 132.0, 280.0, 132.0] {
+        push_f32(&mut cmd, v);
+    }
+    push_u32(&mut cmd, 0xa5b4_fcff);
+    push_f32(&mut cmd, 2.0);
+    // 5: TTF text
+    cmd.push(7);
+    push_i32(&mut cmd, 0);
+    for v in [44.0f32, 92.0, 36.0] {
+        push_f32(&mut cmd, v);
+    }
+    push_u32(&mut cmd, 0xf8fa_fcff);
+    push_f32(&mut cmd, 310.0);
+    push_f32(&mut cmd, 1.2);
+    push_u32(&mut cmd, 2);
+    cmd.push(0);
+    let txt = b"Hello Mote";
+    push_u32(&mut cmd, txt.len() as u32);
+    cmd.extend_from_slice(txt);
+    // 6: builtin fallback text
+    cmd.push(7);
+    push_i32(&mut cmd, -1);
+    for v in [44.0f32, 162.0, 18.0] {
+        push_f32(&mut cmd, v);
+    }
+    push_u32(&mut cmd, 0x94a3_b8ff);
+    push_f32(&mut cmd, 310.0);
+    push_f32(&mut cmd, 1.2);
+    push_u32(&mut cmd, 1);
+    cmd.push(0);
+    let sub = b"DYNAMIC OG";
+    push_u32(&mut cmd, sub.len() as u32);
+    cmd.extend_from_slice(sub);
+
+    let im = draw::render(400, 200, &cmd).unwrap();
+    assert_eq!((im.w, im.h), (400, 200));
+    // Top-left pixel matches gradient start (~#0f172a), bottom-right matches gradient end (~#1e1b4b).
+    assert!(im.data[0].abs_diff(0x0f) <= 2 && im.data[2].abs_diff(0x2a) <= 2);
+    let last = (400 * 200 - 1) * 4;
+    assert!(im.data[last].abs_diff(0x1e) <= 2 && im.data[last + 2].abs_diff(0x4b) <= 2);
+    // Circle center (340, 56) was tinted cyan (#38bdf8).
+    let cpx = (56 * 400 + 340) * 4;
+    assert!(im.data[cpx + 2] > 180, "circle pixel: {:?}", &im.data[cpx..cpx + 4]);
+    // Encodes cleanly to a valid PNG and decodes back bit-identically.
+    let encoded = png::encode(&im).unwrap();
+    let decoded = decode(&encoded).unwrap();
+    assert_eq!(decoded, im);
+}

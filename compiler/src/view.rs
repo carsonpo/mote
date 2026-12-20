@@ -1130,13 +1130,14 @@ impl Gen {
                 out.push_str(&format!("E(()=>UNS({e}));"));
                 continue;
             }
-            // The page's title and the number on the app's icon: the runtime's `TTL`.
-            if name == "title" || name == "badge" || name == "description" {
+            // The page's title, description, share picture, and icon badge: the runtime's `TTL`.
+            if matches!(name, "title" | "badge" | "description" | "image") {
                 self.u("TTL");
                 let e = self.read(&a.val);
                 let call = match name {
                     "title" => "TTL",
                     "badge" => "BDG",
+                    "image" => "OGI",
                     _ => "DSC",
                 };
                 out.push_str(&format!("E(()=>{call}({e}));"));

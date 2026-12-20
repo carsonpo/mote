@@ -353,7 +353,13 @@ row gap=8 padding=16
   (a search engine, a link shown in a chat): `""` is the app's own. A
   browser shows it nowhere; it counts where the back end sends the page
   drawn ([`render=ahead`](back-end.md#a-page-drawn-ahead)), which writes
-  the title and the description the page set into the page's head.
+  the title, description, and share picture into the page's head.
+- `root image=…` sets the shared link's picture (`og:image` and
+  `twitter:image`, upgrading `twitter:card` to `summary_large_image`)
+  dynamically per page under `render=ahead`: a relative path such as
+  `"/og/" + slug + ".png"` is resolved to a full URL using the request
+  origin or `MOTE_URL`, and pairs with a `server route` rendering PNGs via
+  [`img.draw`](media.md#img). `""` puts back the app's own.
 - `root badge=n` and `badge(n)` put a number on the app's icon where the
   device shows one: an installed app on a desktop, or on a phone that
   allows it (`navigator.setAppBadge`). 0 takes it away. In a browser tab

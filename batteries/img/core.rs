@@ -9,8 +9,26 @@ use alloc::vec::Vec;
 
 #[path = "bmp.rs"]
 pub mod bmp;
+#[allow(dead_code)]
+#[path = "../font/cff.rs"]
+pub mod cff;
 #[path = "color.rs"]
 pub mod color;
+#[allow(dead_code)]
+#[path = "../font/face.rs"]
+pub mod face;
+#[allow(dead_code)]
+#[path = "../font/otl.rs"]
+pub mod otl;
+#[allow(dead_code)]
+#[path = "../font/sfnt.rs"]
+pub mod sfnt;
+pub(crate) use crate::flate;
+#[allow(unused_imports)]
+pub use face::*;
+#[allow(dead_code)]
+#[path = "draw.rs"]
+pub mod draw;
 #[path = "gif.rs"]
 pub mod gif;
 #[path = "info.rs"]

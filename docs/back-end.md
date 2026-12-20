@@ -4183,11 +4183,16 @@ What to know:
   `<link rel=modulepreload>` for split route chunks): the
   browser asks for them beside the page, and the first drawing stays on screen
   until they are in (zero layout shift). A page drawn without them names none.
-- **Its head says what the page is.** The title the page set as it was
-  drawn (`root title=`, `title(…)`) and its [`root
-  description=`](markup.md#values-of-the-whole-page) are written into the `<title>` and the
-  description tags of the page that is sent: what a search engine and a
-  shared link read is the page asked for, not the app's one line.
+- **Its head says what the page is.** The title (`root title=`, `title(…)`),
+  description ([`root description=`](markup.md#values-of-the-whole-page)), and
+  share picture (`root image=`) the page set as it was drawn are written into
+  `<title>`, `description`, `og:title`, `og:description`, `og:image`, and
+  `twitter:*` (upgrading `twitter:card` to `summary_large_image` when `root
+  image=` is set, and resolving relative paths like `"/og/" + slug + ".png"`
+  against `MOTE_URL` or the request origin): what a search engine and a shared
+  link read is the page asked for, not the app's one line. Pair `root image=`
+  with a `server route` calling [`img.draw`](media.md#img) + `img.png`
+  to generate per-page OG cards dynamically on the back end.
 - **An installed app asks first.** The app's service worker answers a page
   from the back end while it can be reached, and from what it stored only
   offline: a stored page holds the data of the day it was stored. (Without

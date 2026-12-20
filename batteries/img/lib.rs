@@ -117,7 +117,7 @@ pub unsafe extern "C" fn run(
     SIDE = (0, 0);
     let mut side: Option<Vec<u8>> = None;
     let done: Result<Made, Error> = (|| {
-        if matches!(op, 0 | 16 | 17) {
+        if matches!(op, 0 | 16 | 17 | 20) {
             let file = core::slice::from_raw_parts(ptr, len);
             return Ok(match op {
                 0 => {
@@ -132,6 +132,7 @@ pub unsafe extern "C" fn run(
                     Made::Picture(im)
                 }
                 16 => Made::File(img::info::info(file)?),
+                20 => Made::Picture(img::draw::render(w, h, file)?),
                 _ => {
                     let (all, delays) = match img::format(file) {
                         Some(img::Format::Gif) => img::gif::frames(file)?,

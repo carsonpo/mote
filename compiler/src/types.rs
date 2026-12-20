@@ -3713,6 +3713,29 @@ impl Checker {
                             );
                             Y::Unknown
                         }
+                        ("img", "draw") => {
+                            if args.len() < 3 || args.len() > 4 {
+                                self.err(
+                                    p,
+                                    "H064",
+                                    "`img.draw` takes width, height, ops, and an optional assets record",
+                                    Some("img.draw(1200, 630, [{kind: \"fill\", color: \"#0f172a\"}, {kind: \"text\", text: \"Hi\", x: 64, y: 120, size: 64, color: \"#fff\"}], {sans})"),
+                                );
+                            }
+                            if let Some(a) = args.first() {
+                                self.fit(a, &Y::Num, "the width for `img.draw`");
+                            }
+                            if let Some(a) = args.get(1) {
+                                self.fit(a, &Y::Num, "the height for `img.draw`");
+                            }
+                            if let Some(a) = args.get(2) {
+                                self.infer(a, None);
+                            }
+                            if let Some(a) = args.get(3) {
+                                self.infer(a, None);
+                            }
+                            return Y::Fail(Box::new(image()));
+                        }
                         ("img", _) => {
                             // After the picture (or, for decode, the file): numbers.
                             let (most, least, out) = match m.as_str() {
@@ -3741,7 +3764,7 @@ impl Checker {
                                         "exif" | "meta" | "metadata" => "write `img.info`",
                                         "preview" | "raw" => "write `img.decode`: a raw file gives its preview",
                                         "gif" | "webp" => "img writes png, jpeg, tiff and bmp",
-                                        _ => "img has decode, info, frames, png, jpeg, tiff, bmp, resize, fit, crop, rotate, mirror, flip, blur, gray, invert, adjust, fill, convert, depth",
+                                        _ => "img has decode, info, frames, png, jpeg, tiff, bmp, resize, fit, crop, rotate, mirror, flip, blur, gray, invert, adjust, fill, convert, depth, draw",
                                     };
                                     self.err(p, "H063", &format!("img has no `{m}`"), Some(fix));
                                     return Y::Unknown;
@@ -8556,11 +8579,13 @@ impl Checker {
                 }
                 continue;
             }
-            if el.tag == "root" && matches!(name, "title" | "badge" | "description") {
+            if el.tag == "root" && matches!(name, "title" | "badge" | "description" | "image") {
                 if name == "title" {
                     self.fit(&a.val, &opt(Y::Str), "the page's title, on `root`,");
                 } else if name == "description" {
                     self.fit(&a.val, &opt(Y::Str), "what the page says of itself, on `root`,");
+                } else if name == "image" {
+                    self.fit(&a.val, &opt(Y::Str), "the shared link's picture, on `root`,");
                 } else {
                     self.fit(&a.val, &opt(Y::Num), "the number on the app's icon, on `root`,");
                 }
