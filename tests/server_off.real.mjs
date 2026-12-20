@@ -47,5 +47,18 @@ export default async (page) => {
   out.push(`3. via plain server fn: ping while running ${pingedPlain && stillRunning}`);
   out.push(`   out ${await text("out")}; fail ${await text("failPlain")}; pend ${await text("pendPlain")}`);
 
+  // 4. Silent 15 s `server off fn` (zero progress() calls) and 12 s plain `server fn`
+  //    both survive past Bun's 10 s default idle timeout while ping stays responsive.
+  await page.click("#silent");
+  await page.click("#slowPlain");
+  await until(`document.getElementById("pendSilent").textContent === "true" && document.getElementById("pendSlow").textContent === "true"`);
+  await page.click("#ping");
+  const pingedLong = await until(`document.getElementById("pings").textContent === "3"`);
+  const slowDone = await until(`document.getElementById("pendSlow").textContent === "false"`, 1000);
+  const silentDone = await until(`document.getElementById("pendSilent").textContent === "false"`, 1000);
+  out.push(`4. past 10s idle timeout: ping ${pingedLong}, slowPlain ${slowDone}, silentOff ${silentDone}`);
+  out.push(`   slowOut ${await text("slowOut")}; failSlow ${await text("failSlow")}`);
+  out.push(`   silentOut ${await text("silentOut")}; failSilent ${await text("failSilent")}`);
+
   return out;
 };

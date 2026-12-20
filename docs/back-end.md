@@ -101,6 +101,15 @@ server fn quote(job: Job): Quote
   runs: `thumb: what was sent is more than 16777216 bytes` (status 413), a
   failure the page settles like any other. For anything large, a model's
   [`file` field](models.md#files) sends the bytes straight to disk.
+- **No 10-second idle cut-off on RPC calls.** Once a request passes auth,
+  validation and rate-limit guards, `/rpc/<name>` lifts Bun's default 10 s
+  idle timeout (`server.timeout(req, 0)`), so a `server fn` waiting on a
+  slow upstream call or running longer than 10 s is not dropped by Bun
+  (the page's optional `app … timeout=` sets a client-side limit; unset,
+  the page waits until it finishes). Non-RPC requests keep Bun's 10 s idle
+  timeout. Reverse proxies in front of the back end often enforce their own
+  idle read timeout (typically 30–60 s) on plain `server fn` responses;
+  use [`server off fn`](#server-off-fn) for longer work.
 - **A fn only a `server fn` uses is not in the page at all.** `mote build`
   says which: `only on the back end, not in the page: secretPrice`. A fn
   both sides use is in both.
@@ -309,6 +318,7 @@ server off fn crunch(n: number): number requires anyone
 - Inside a `server off fn`: call `progress(value)` to stream live progress updates to the caller, and check `cancelled()` (backed by `SharedArrayBuffer` / `Atomics`) to stop early when the client cancels, disconnects, or the server receives `SIGTERM`.
 - On the page: read `progress(action)` (reactive, reset to `none` when finished) and call `cancel(action)` to abort the in-flight run.
 - Calling a `server off fn` from another `server fn` (or a `route` / `job`) also dispatches it onto a Worker thread off the main event loop; calls from inside another `server off fn` run inline in that Worker.
+- Long runs do not need to call `progress()` to stay alive: `/rpc/<name>` lifts Bun's 10 s idle timeout (`server.timeout(req, 0)`) and the stream sends a silent keep-alive frame every 4 seconds so neither Bun nor reverse proxies drop an idle stream.
 
 ## Signing in
 

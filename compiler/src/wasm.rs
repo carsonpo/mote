@@ -2000,7 +2000,7 @@ impl Module {
                 "const o={{}},f=t[1];for(let i=0;i<f.length;i++)o[f[i][0]]=GET(m,f[i][1],x+i*8);return o}};",
                 "G.__motews=(k,n)=>{{const ta=TA[TK[k]];const m=G.__motew;if(!m)return new ta[0](n);const h=m.p(16),d=m.p((n||1)*ta[1]);const w=DV(m);w.setInt32(h,d,1);w.setInt32(h+4,n,1);w.setInt32(h+8,n||1,1);const v=new ta[0](m.memory.buffer,d,n);WM.set(v,[h,k]);return v}};",
                 "G.__motewe=(i,a)=>{{const m=G.__motew,t=WT[i],pt=t[0],mt=t[2],top=m.k();if(!_fs)_fs=WT.map((_,k)=>m[\"f\"+k]);try{{const n=a.length,ps=new Array(n);for(let j=0;j<n;j++)ps[j]=WW(m,pt[j],a[j]);const r=_fs[i](...ps);for(let k=0;k<mt.length;k++){{const j=mt[k];WB(m,pt[j],ps[j],a[j])}}",
-                "const rt=t[1],rta=TA[rt];if(rta){{for(let j=0;j<n;j++){{if(pt[j]===rt&&ps[j]===r){{const v=a[j];const e=WM.get(v);if(e&&v.buffer!==m.memory.buffer){{const w=DV(m),d=w.getInt32(r,1),n2=w.getInt32(r+4,1),nv=new rta[0](m.memory.buffer,d,n2);WM.set(nv,[r,rta[2]]);return nv}}return v}}}}}}",
+                "const rt=t[1],_ta=TA[rt];if(_ta){{for(let j=0;j<n;j++){{if(pt[j]===rt&&ps[j]===r){{const v=a[j];const e=WM.get(v);if(e&&v.buffer!==m.memory.buffer){{const w=DV(m),d=w.getInt32(r,1),n2=w.getInt32(r+4,1),nv=new _ta[0](m.memory.buffer,d,n2);WM.set(nv,[r,_ta[2]]);return nv}}return v}}}}}}",
                 "return WR(m,rt,r)}}",
                 "catch(e){{if(e instanceof WebAssembly.RuntimeError||e instanceof RangeError||e instanceof SyntaxError||e instanceof TypeError)return G.__motewe;throw e}}finally{{m.r(top)}}}};",
                 "const _wb=Uint8Array.from(atob(\"{b64}\"),c=>c.charCodeAt(0)),_wi={{m:{{{imports}}}}};",

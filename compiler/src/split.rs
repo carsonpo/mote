@@ -278,7 +278,7 @@ pub fn plan(
 ) -> Plan {
     let mut eligible = Vec::new();
     find_eligible_routes(&body.view, &mut eligible);
-    if eligible.len() < 2 {
+    if eligible.is_empty() {
         return Plan::default();
     }
     // Candidate splittable top-level items: components and client-side fns/actions.
@@ -372,19 +372,31 @@ pub fn plan(
     // Filter to routes worth splitting: owns >= 1 exclusive component (or >= 1 exclusive fn + >= 4 nodes),
     // or >= 8 AST nodes, or uses a heavy widget. Only activate splitting when at least one non-home
     // route (or >= 2 routes total) qualifies, so a tiny app with only `/` doesn't pay an extra fetch.
-    let comp_names: HashSet<String> = body
+    let comp_stats: HashMap<String, (usize, bool)> = body
         .items
         .iter()
         .filter_map(|it| match it {
-            Item::Component { name, .. } => Some(name.clone()),
+            Item::Component { name, body: cbody, .. } => Some((name.clone(), count_nodes_and_heavy(&cbody.view))),
             _ => None,
         })
         .collect();
+    let single_route = eligible.len() == 1;
     let mut candidates = Vec::new();
     for ((pattern, pos, rbody), owned) in eligible.into_iter().zip(per_route_owned) {
-        let (node_count, heavy) = count_nodes_and_heavy(rbody);
-        let owns_comp = owned.iter().any(|n| comp_names.contains(n));
-        let worth = owns_comp || heavy || node_count >= 8 || (!owned.is_empty() && node_count >= 6);
+        let (mut node_count, mut heavy) = count_nodes_and_heavy(rbody);
+        let mut owns_comp = false;
+        for n in &owned {
+            if let Some(&(c, h)) = comp_stats.get(n) {
+                owns_comp = true;
+                node_count += c;
+                heavy |= h;
+            }
+        }
+        let worth = if single_route {
+            heavy || node_count >= 8
+        } else {
+            owns_comp || heavy || node_count >= 8 || (!owned.is_empty() && node_count >= 6)
+        };
         if !worth {
             continue;
         }

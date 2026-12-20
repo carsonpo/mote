@@ -2127,6 +2127,7 @@ fn compile_lib_and_server_off_fn_work() {
     assert!(!built.html.contains(".ab()"), "{}", built.html);
     let srv = built.server.unwrap().0;
     assert!(srv.contains("const SOWS=") && srv.contains("SOFFR("), "{srv}");
+    assert!(srv.contains(".timeout?.(") && srv.contains("\"k:\""), "{srv}");
     assert!(srv.contains("async function $viaPlain(") && srv.contains("SOFFR(\"heavy\",[$n],null,false)"), "{srv}");
     let _ = std::fs::remove_dir_all(&dir);
 }
