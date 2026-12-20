@@ -282,6 +282,19 @@ pub fn run(config: Config) -> Result<(), String> {
         let set_title_vis: extern "C" fn(Id, Sel, isize) =
             std::mem::transmute(objc_msgSend as *const c_void);
         set_title_vis(window, sel("setTitleVisibility:"), 1);
+        // Attach an empty unified NSToolbar so macOS insets the traffic lights concentrically
+        // at (~20, ~20) inside floating Liquid Glass sidebars instead of hugging the outer corner.
+        let toolbar = msg_id_1(
+            msg_id_0(cls("NSToolbar"), sel("alloc")),
+            sel("initWithIdentifier:"),
+            ns_string("MoteUnifiedToolbar"),
+        );
+        msg_void_bool(toolbar, sel("setShowsBaselineSeparator:"), NO);
+        msg_void_1(window, sel("setToolbar:"), toolbar);
+        if msg_bool_sel(window, sel("respondsToSelector:"), sel("setToolbarStyle:")) == YES {
+            // NSWindowToolbarStyleUnified = 3
+            set_title_vis(window, sel("setToolbarStyle:"), 3);
+        }
         msg_void_bool(window, sel("setOpaque:"), NO);
         msg_void_bool(window, sel("setHasShadow:"), YES);
         let clear_bg = msg_id_0(cls("NSColor"), sel("clearColor"));
@@ -419,16 +432,16 @@ addEventListener("mousedown",e=>{
   const t=e.target;
   if(!(t instanceof Element))return;
   if(t.closest(interactive))return;
-  if(t.closest("[data-mote-drag],.mote-drag")||e.clientY<42)post("windowDrag");
+  if(t.closest("[data-mote-drag],.mote-drag")||e.clientY<52)post("windowDrag");
 },true);
 addEventListener("dblclick",e=>{
   const t=e.target;
   if(!(t instanceof Element))return;
   if(t.closest(interactive))return;
-  if(t.closest("[data-mote-drag],.mote-drag")||e.clientY<42)post("windowZoom");
+  if(t.closest("[data-mote-drag],.mote-drag")||e.clientY<52)post("windowZoom");
 },true);
 const style=document.createElement("style");
-style.textContent="html,body{background:transparent!important;margin:0;padding:0;overscroll-behavior:none;}*{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,0.22) transparent;}::-webkit-scrollbar{width:7px;height:7px;}::-webkit-scrollbar-track{background:transparent;}::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.22);border-radius:999px;}::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,0.38);}";
+style.textContent="html,body{background:transparent!important;margin:0;padding:0;overscroll-behavior:none;}button{-webkit-appearance:none;appearance:none;}*{scrollbar-width:thin;scrollbar-color:rgba(128,128,140,0.32) transparent;}::-webkit-scrollbar{width:7px;height:7px;}::-webkit-scrollbar-track{background:transparent;}::-webkit-scrollbar-thumb{background:rgba(128,128,140,0.32);border-radius:999px;}::-webkit-scrollbar-thumb:hover{background:rgba(128,128,140,0.52);}";
 (document.head||document.documentElement).appendChild(style);
 })();"#,
     );
