@@ -204,18 +204,18 @@ fn collect_refs_nodes(ns: &[Node], skip_routes: Option<&HashSet<Pos>>, out: &mut
     }
 }
 
-fn collect_refs_body(b: &Body, out: &mut BTreeSet<String>) {
+fn collect_refs_body(b: &Body, skip_routes: Option<&HashSet<Pos>>, out: &mut BTreeSet<String>) {
     for it in &b.items {
         match it {
             Item::State { init: e, .. } | Item::Derive { expr: e, .. } | Item::Resource { expr: e, .. } => {
                 collect_refs_expr(e, out);
             }
             Item::Func { body, .. } => collect_refs_stmts(body, out),
-            Item::Component { body, .. } => collect_refs_body(body, out),
+            Item::Component { body, .. } => collect_refs_body(body, None, out),
             _ => {}
         }
     }
-    collect_refs_nodes(&b.view, None, out);
+    collect_refs_nodes(&b.view, skip_routes, out);
 }
 
 fn count_nodes_and_heavy(ns: &[Node]) -> (usize, bool) {
@@ -268,8 +268,27 @@ fn find_eligible_routes<'a>(ns: &'a [Node], out: &mut Vec<(&'a str, Pos, &'a [No
     }
 }
 
-/// Plans which top-level `route` arms to split into lazy ES module chunks, and which top-level
-/// `component` / `fn` / `action` declarations each chunk exclusively owns.
+/// Collects names declared locally inside a component (`params` + local `items`).
+fn comp_locals(params: &[String], cbody: &Body) -> HashSet<String> {
+    let mut locals: HashSet<String> = params.iter().cloned().collect();
+    for it in &cbody.items {
+        match it {
+            Item::State { name, .. }
+            | Item::Derive { name, .. }
+            | Item::Resource { name, .. }
+            | Item::Func { name, .. }
+            | Item::Component { name, .. } => {
+                locals.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    locals
+}
+
+/// Plans which `route` arms (at top level or inside root-mounted shell components) to split into
+/// lazy ES module chunks, and which top-level `component` / `fn` / `action` declarations each chunk
+/// exclusively owns.
 pub fn plan(
     body: &Body,
     server_only: &HashSet<String>,
@@ -278,19 +297,68 @@ pub fn plan(
 ) -> Plan {
     let mut eligible = Vec::new();
     find_eligible_routes(&body.view, &mut eligible);
+
+    // Also find eligible `route` arms inside top-level shell components reachable from `body.view`
+    // (outside any top-level `route`), provided each route arm does not reference any local param
+    // or local item of its enclosing component.
+    let top_route_pos: HashSet<Pos> = eligible.iter().map(|(_, p, _)| *p).collect();
+    let mut top_view_refs = BTreeSet::new();
+    collect_refs_nodes(&body.view, Some(&top_route_pos), &mut top_view_refs);
+    let comp_map: HashMap<&str, (&[String], &Body)> = body
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Component { name, params, body: cbody, .. } => Some((name.as_str(), (params.as_slice(), cbody))),
+            _ => None,
+        })
+        .collect();
+    let mut shell_comps: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = top_view_refs.into_iter().filter(|n| comp_map.contains_key(n.as_str())).collect();
+    while let Some(cname) = work.pop() {
+        if !shell_comps.insert(cname.clone()) {
+            continue;
+        }
+        if let Some(&(params, cbody)) = comp_map.get(cname.as_str()) {
+            let locals = comp_locals(params, cbody);
+            let mut found = Vec::new();
+            find_eligible_routes(&cbody.view, &mut found);
+            let mut found_pos = HashSet::new();
+            for (pat, pos, rbody) in found {
+                let mut rrefs = BTreeSet::new();
+                collect_refs_nodes(rbody, None, &mut rrefs);
+                // Safe to split only if the route body captures no local param/item and uses no slot.
+                if rrefs.iter().all(|r| !locals.contains(r) && r != "slot") {
+                    found_pos.insert(pos);
+                    eligible.push((pat, pos, rbody));
+                }
+            }
+            let mut child_refs = BTreeSet::new();
+            collect_refs_nodes(&cbody.view, Some(&found_pos), &mut child_refs);
+            for r in child_refs {
+                if comp_map.contains_key(r.as_str()) && !shell_comps.contains(&r) {
+                    work.push(r);
+                }
+            }
+        }
+    }
+
     if eligible.is_empty() {
         return Plan::default();
     }
+    let all_route_pos: HashSet<Pos> = eligible.iter().map(|(_, p, _)| *p).collect();
     // Candidate splittable top-level items: components and client-side fns/actions.
-    // Keep server/worker/wasm/push-handler/lifecycle items in the shell.
+    // Keep shell components (that host routes) and server/worker/wasm/push-handler/lifecycle items in the shell.
     let mut movable: BTreeSet<String> = BTreeSet::new();
     let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for it in &body.items {
         match it {
             Item::Component { name, body: cbody, .. } => {
-                movable.insert(name.clone());
+                let is_shell_host = shell_comps.contains(name);
+                if !is_shell_host {
+                    movable.insert(name.clone());
+                }
                 let mut refs = BTreeSet::new();
-                collect_refs_body(cbody, &mut refs);
+                collect_refs_body(cbody, is_shell_host.then_some(&all_route_pos), &mut refs);
                 deps.insert(name.clone(), refs);
             }
             Item::Func { name, body: fbody, thread, .. }
@@ -325,8 +393,7 @@ pub fn plan(
         }
         seen
     };
-    let all_route_pos: HashSet<Pos> = eligible.iter().map(|(_, p, _)| *p).collect();
-    // Shell roots: all non-route view nodes + all non-movable top-level items (state, derive, resource, etc.).
+    // Shell roots: all non-route view nodes + all non-movable top-level items (state, derive, resource, shell comps, etc.).
     let mut shell_seeds = BTreeSet::new();
     collect_refs_nodes(&body.view, Some(&all_route_pos), &mut shell_seeds);
     for it in &body.items {
@@ -336,6 +403,11 @@ pub fn plan(
             }
             Item::Func { name, body: fbody, .. } if !movable.contains(name) => {
                 collect_refs_stmts(fbody, &mut shell_seeds);
+            }
+            Item::Component { name, .. } if !movable.contains(name) => {
+                if let Some(ds) = deps.get(name) {
+                    shell_seeds.extend(ds.iter().cloned());
+                }
             }
             _ => {}
         }

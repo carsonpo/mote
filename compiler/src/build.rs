@@ -2858,11 +2858,12 @@ fn finish(
             // Parts that require shell-level setup or write to `core`'s live mutable bindings
             // stay in the shell even if first referenced inside a split route chunk.
             const SHELL_PINNED: &[&str] = &[
-                "SQ", "RE", "TXB", "RPC", "LV", "WK", "WX", "SY", "HT", "SE", "FT", "ZP", "IM", "PB", "SH", "SN", "MP",
-                "AU", "A2", "KEM", "POW", "PKY", "TRY", "NT", "NTK", "NTO", "NTE", "NTSO", "RTC", "RTCA", "RTA", "RTF",
-                "RTT", "RTH", "RTP", "RTPL", "RTQ", "GO", "UNS", "SC", "SCK", "SCI", "SCP", "SCF", "SCW", "SCO", "SCC",
-                "AG", "AHP", "APU", "APB", "APH", "CSP", "DSK", "FH", "FR", "UG", "WD", "MD", "MW", "MDK", "MDL",
-                "MDM", "MDQ", "LVR", "ACT", "ASM", "FUP", "NW", "NWS", "AC", "PD", "RC",
+                "SQ", "RE", "TXB", "RPC", "LV", "WV", "WK", "WX", "SY", "HT", "SE", "FT", "ZP", "IM", "PB", "SH", "SN",
+                "MP", "AU", "A2", "KEM", "POW", "PKY", "TRY", "NT", "NTK", "NTO", "NTE", "NTSO", "RTC", "RTCA", "RTA",
+                "RTF", "RTT", "RTH", "RTP", "RTPL", "RTQ", "GO", "UNS", "SC", "SCK", "SCI", "SCP", "SCF", "SCW", "SCO",
+                "SCC", "AG", "AHP", "APU", "APB", "APH", "CSP", "DSK", "FH", "FR", "UG", "WD", "MD", "MW", "MDK",
+                "MDL", "MDM", "MDQ", "LVR", "ACT", "ASM", "FUP", "NW", "NWS", "AC", "PD", "RC", "TS", "RS", "FK", "ER",
+                "RXM", "RXO", "SHA", "HMAC", "PBK", "HKDF",
             ];
             let mut chunk_has_ch = false;
             for draft in &mut g.split_chunks {
@@ -3128,7 +3129,9 @@ fn finish(
                     let hash = pwa::hash(&[chunk_js.as_bytes()]);
                     let filename = format!("assets/r.{}.{hash}.js", draft.slug);
                     let marker = format!("\"__MOTE_CHUNK_{chunk_id}__\"");
-                    view = view.replace(&marker, &crate::diag::json_str(&filename));
+                    let quoted = crate::diag::json_str(&filename);
+                    view = view.replace(&marker, &quoted);
+                    decls = decls.replace(&marker, &quoted);
                     route_chunks.push((filename, chunk_js, draft.is_home));
                 }
                 let mut entries: Vec<String> = bridge_exports.into_iter().collect();

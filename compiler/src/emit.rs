@@ -587,6 +587,14 @@ impl Gen {
         self.serial += 1;
         self.serials.push(self.serial);
     }
+    pub fn swap_top_scope(
+        &mut self,
+        restore: Option<(Vec<HashMap<String, K>>, Vec<u32>)>,
+    ) -> (Vec<HashMap<String, K>>, Vec<u32>) {
+        let (next_scopes, next_serials) =
+            restore.unwrap_or_else(|| (vec![self.scopes[0].clone()], vec![self.serials[0]]));
+        (std::mem::replace(&mut self.scopes, next_scopes), std::mem::replace(&mut self.serials, next_serials))
+    }
     pub fn pop(&mut self) {
         self.scopes.pop();
         self.serials.pop();

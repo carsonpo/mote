@@ -2081,6 +2081,36 @@ fn route_code_splitting_keeps_route_code_and_heavy_parts_out_of_shell() {
     let single = crate::build::compile_str(src).unwrap();
     assert!(single.files.iter().all(|(n, _)| !n.starts_with("assets/r.")));
     assert!(single.html.contains("function $ChartPanel") && single.html.contains("CHI("));
+
+    // Routes hosted inside a root-mounted shell component (`component Shell`) are also split.
+    let shelled = concat!(
+        "app \"Shelled\" routes=paths\n",
+        "state title = \"Hi\"\n",
+        "component PgHome\n",
+        "  column\n",
+        "    h1 title\n",
+        "    text \"Home body\"\n",
+        "component PgAlpha\n",
+        "  column\n",
+        "    h2 \"Alpha\"\n",
+        "    text \"Alpha body\"\n",
+        "component Shell\n",
+        "  column\n",
+        "    row\n",
+        "      link \"Home\" href=\"/\"\n",
+        "      link \"Alpha\" href=\"/alpha\"\n",
+        "    route \"/\"\n",
+        "      PgHome\n",
+        "    route \"/alpha\"\n",
+        "      PgAlpha\n",
+        "Shell\n",
+    );
+    let sh = crate::build::compile_str_built(shelled).unwrap();
+    let sh_chunks: Vec<&str> =
+        sh.files.iter().filter(|(n, _)| n.starts_with("assets/r.")).map(|(n, _)| n.as_str()).collect();
+    assert_eq!(sh_chunks.len(), 2, "expected 2 shell-component route chunks: {sh_chunks:?}");
+    assert!(!sh.html.contains("function $PgHome") && !sh.html.contains("function $PgAlpha"), "route comps leaked");
+    assert!(!sh.html.contains("__MOTE_CHUNK_"), "unreplaced chunk placeholder in decls");
 }
 
 #[test]
