@@ -275,7 +275,30 @@ pub fn run(config: Config) -> Result<(), String> {
             NO,
         );
         msg_void_1(window, sel("setTitle:"), ns_string(&config.title));
+        let set_min: extern "C" fn(Id, Sel, NSSize) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        set_min(
+            window,
+            sel("setMinSize:"),
+            NSSize {
+                width: 480.0,
+                height: 360.0,
+            },
+        );
+        // NSWindowCollectionBehaviorFullScreenPrimary = 1 << 7
+        let set_behav: extern "C" fn(Id, Sel, usize) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        set_behav(window, sel("setCollectionBehavior:"), 1 << 7);
+        // Adaptive system window background prevents a bright white flash in dark mode before first paint.
+        let bg = msg_id_0(cls("NSColor"), sel("windowBackgroundColor"));
+        msg_void_1(window, sel("setBackgroundColor:"), bg);
         msg_void_0(window, sel("center"));
+        if config.smoke_ms.is_none() && !config.app_id.is_empty() {
+            let save_name = format!("mote.window.{}", config.app_id);
+            let set_save: extern "C" fn(Id, Sel, Id) -> Bool =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let _ = set_save(window, sel("setFrameAutosaveName:"), ns_string(&save_name));
+        }
 
         // Create WKWebView filling the window content view.
         let init_wv: extern "C" fn(Id, Sel, NSRect, Id) -> Id =
@@ -351,15 +374,33 @@ fn build_bootstrap_script(config: &Config) -> String {
 unsafe fn setup_menu_bar(app: Id, title: &str) {
     let menubar = msg_id_0(msg_id_0(cls("NSMenu"), sel("alloc")), sel("init"));
 
-    // Application menu (Cmd+H, Cmd+Q)
+    // Application menu
     let app_menu_item = msg_id_0(msg_id_0(cls("NSMenuItem"), sel("alloc")), sel("init"));
     let app_menu = msg_id_0(msg_id_0(cls("NSMenu"), sel("alloc")), sel("init"));
+    add_menu_item(
+        app_menu,
+        &format!("About {title}"),
+        sel("orderFrontStandardAboutPanel:"),
+        "",
+    );
+    add_separator(app_menu);
     add_menu_item(app_menu, &format!("Hide {title}"), sel("hide:"), "h");
+    let hide_others = add_menu_item(app_menu, "Hide Others", sel("hideOtherApplications:"), "h");
+    // NSEventModifierFlagOption (1 << 19) | NSEventModifierFlagCommand (1 << 20)
+    let set_mask: extern "C" fn(Id, Sel, usize) =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    set_mask(
+        hide_others,
+        sel("setKeyEquivalentModifierMask:"),
+        (1 << 19) | (1 << 20),
+    );
+    add_menu_item(app_menu, "Show All", sel("unhideAllApplications:"), "");
+    add_separator(app_menu);
     add_menu_item(app_menu, &format!("Quit {title}"), sel("terminate:"), "q");
     msg_void_1(app_menu_item, sel("setSubmenu:"), app_menu);
     msg_void_1(menubar, sel("addItem:"), app_menu_item);
 
-    // Edit menu (Cmd+Z, Cmd+X, Cmd+C, Cmd+V, Cmd+A) so standard shortcuts work in WKWebView inputs.
+    // Edit menu (Cmd+Z/X/C/V/A so standard editing shortcuts work inside WKWebView)
     let edit_menu_item = msg_id_0(msg_id_0(cls("NSMenuItem"), sel("alloc")), sel("init"));
     let edit_menu = msg_id_1(
         msg_id_0(cls("NSMenu"), sel("alloc")),
@@ -368,6 +409,7 @@ unsafe fn setup_menu_bar(app: Id, title: &str) {
     );
     add_menu_item(edit_menu, "Undo", sel("undo:"), "z");
     add_menu_item(edit_menu, "Redo", sel("redo:"), "Z");
+    add_separator(edit_menu);
     add_menu_item(edit_menu, "Cut", sel("cut:"), "x");
     add_menu_item(edit_menu, "Copy", sel("copy:"), "c");
     add_menu_item(edit_menu, "Paste", sel("paste:"), "v");
@@ -375,10 +417,54 @@ unsafe fn setup_menu_bar(app: Id, title: &str) {
     msg_void_1(edit_menu_item, sel("setSubmenu:"), edit_menu);
     msg_void_1(menubar, sel("addItem:"), edit_menu_item);
 
+    // View menu (Reload Cmd+R, Full Screen Ctrl+Cmd+F)
+    let view_menu_item = msg_id_0(msg_id_0(cls("NSMenuItem"), sel("alloc")), sel("init"));
+    let view_menu = msg_id_1(
+        msg_id_0(cls("NSMenu"), sel("alloc")),
+        sel("initWithTitle:"),
+        ns_string("View"),
+    );
+    add_menu_item(view_menu, "Reload", sel("moteReload:"), "r");
+    add_separator(view_menu);
+    let fs = add_menu_item(
+        view_menu,
+        "Enter Full Screen",
+        sel("toggleFullScreen:"),
+        "f",
+    );
+    // NSEventModifierFlagControl (1 << 18) | NSEventModifierFlagCommand (1 << 20)
+    set_mask(
+        fs,
+        sel("setKeyEquivalentModifierMask:"),
+        (1 << 18) | (1 << 20),
+    );
+    msg_void_1(view_menu_item, sel("setSubmenu:"), view_menu);
+    msg_void_1(menubar, sel("addItem:"), view_menu_item);
+
+    // Window menu (Minimize Cmd+M, Zoom, Close Cmd+W)
+    let win_menu_item = msg_id_0(msg_id_0(cls("NSMenuItem"), sel("alloc")), sel("init"));
+    let win_menu = msg_id_1(
+        msg_id_0(cls("NSMenu"), sel("alloc")),
+        sel("initWithTitle:"),
+        ns_string("Window"),
+    );
+    add_menu_item(win_menu, "Minimize", sel("performMiniaturize:"), "m");
+    add_menu_item(win_menu, "Zoom", sel("performZoom:"), "");
+    add_separator(win_menu);
+    add_menu_item(win_menu, "Close", sel("performClose:"), "w");
+    msg_void_1(win_menu_item, sel("setSubmenu:"), win_menu);
+    msg_void_1(menubar, sel("addItem:"), win_menu_item);
+    msg_void_1(app, sel("setWindowsMenu:"), win_menu);
+
     msg_void_1(app, sel("setMainMenu:"), menubar);
 }
 
-unsafe fn add_menu_item(menu: Id, title: &str, action: Sel, key: &str) {
+unsafe fn add_separator(menu: Id) {
+    let sep = msg_id_0(cls("NSMenuItem"), sel("separatorItem"));
+    msg_void_1(menu, sel("addItem:"), sep);
+}
+
+unsafe fn add_menu_item(menu: Id, title: &str, action: Sel, key: &str) -> Id {
     let init_item: extern "C" fn(Id, Sel, Id, Sel, Id) -> Id =
         std::mem::transmute(objc_msgSend as *const c_void);
     let item = init_item(
@@ -389,6 +475,7 @@ unsafe fn add_menu_item(menu: Id, title: &str, action: Sel, key: &str) {
         ns_string(key),
     );
     msg_void_1(menu, sel("addItem:"), item);
+    item
 }
 
 // --- NSApplicationDelegate ---
@@ -403,6 +490,14 @@ extern "C" fn app_should_terminate_after_last_window_closed(
 
 extern "C" fn app_will_terminate(_this: Id, _cmd: Sel, _note: Id) {
     crate::host::shutdown_active();
+}
+
+extern "C" fn app_reload(_this: Id, _cmd: Sel, _sender: Id) {
+    unsafe {
+        if let Some(state) = STATE.get() {
+            let _ = msg_id_0(state.webview_ptr as Id, sel("reload"));
+        }
+    }
 }
 
 unsafe fn register_app_delegate() -> Class {
@@ -424,6 +519,12 @@ unsafe fn register_app_delegate() -> Class {
         c,
         sel("applicationWillTerminate:"),
         app_will_terminate as *const c_void,
+        enc_void.as_ptr(),
+    );
+    class_addMethod(
+        c,
+        sel("moteReload:"),
+        app_reload as *const c_void,
         enc_void.as_ptr(),
     );
     objc_registerClassPair(c);

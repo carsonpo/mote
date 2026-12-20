@@ -183,6 +183,7 @@ fn main() -> ExitCode {
 
     let cfg = platform::Config {
         title,
+        app_id,
         width,
         height,
         web_dir,

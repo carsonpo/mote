@@ -140,6 +140,26 @@ pub fn package_macos(
     }
 
     let id = bundle_id(title);
+    // Write macOS Retina AppIcon.icns from `icon-512.png` or `icon.png` (pure-Rust ICNS `ic09` wrapper).
+    let icon_png = web_files
+        .iter()
+        .find(|(n, _)| n == "icon-512.png")
+        .or_else(|| web_files.iter().find(|(n, _)| n == "icon.png"))
+        .map(|(_, b)| b.as_slice());
+    let has_icon = if let Some(png) = icon_png {
+        let mut icns = Vec::with_capacity(png.len() + 16);
+        let chunk_len = (png.len() + 8) as u32;
+        let total_len = chunk_len + 8;
+        icns.extend_from_slice(b"icns");
+        icns.extend_from_slice(&total_len.to_be_bytes());
+        icns.extend_from_slice(b"ic09");
+        icns.extend_from_slice(&chunk_len.to_be_bytes());
+        icns.extend_from_slice(png);
+        std::fs::write(resources.join("AppIcon.icns"), icns).is_ok()
+    } else {
+        false
+    };
+    let icon_entry = if has_icon { "  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>\n" } else { "" };
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -153,7 +173,7 @@ pub fn package_macos(
   <string>{exec}</string>
   <key>CFBundleIdentifier</key>
   <string>{id}</string>
-  <key>CFBundlePackageType</key>
+{icon_entry}  <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
   <string>1.0.0</string>

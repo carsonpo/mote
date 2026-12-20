@@ -88,8 +88,11 @@ native shell:
   routes each call and `live` WebSocket to its own host.
 - **Zero-dependency native shell**: `desktop/` is a standalone Rust shell with
   zero external crates (~445 KB on macOS) linking directly to `AppKit`,
-  `WebKit`, and `Foundation`. Windows (WebView2) and Linux (WebKitGTK) backends
-  sit behind the same `platform` interface.
+  `WebKit`, and `Foundation`, with full App/Edit/View/Window menu bars,
+  adaptive window backgrounds, frame autosave, and pure-Rust Retina
+  `AppIcon.icns` generation. Zero-dependency Windows (Win32 + WebView2 COM) and
+  Linux (dynamic `dlopen` GTK3 + WebKit2GTK) backends sit behind the same
+  `platform` interface.
 
 ## Native host declarations
 
@@ -149,8 +152,12 @@ mote build app.mote --desktop --remote https://api.example.com
 
 `mote build` writes `dist/desktop/host.js` (and `host.js.map`) whenever a
 program declares `native` items. Passing `--desktop` packages the native shell,
-`Info.plist`, `Resources/app.json`, `Resources/web/` (HTML, split route chunks,
-and assets), and `Resources/desktop/host[.js]` into `dist/<AppName>.app`.
+`Info.plist`, a pure-Rust Retina `Resources/AppIcon.icns` (generated from the
+app's `icon.png`), `Resources/app.json`, `Resources/web/` (HTML, split route
+chunks, and assets), and `Resources/desktop/host[.js]` into `dist/<AppName>.app`.
+See `examples/desktop_studio/app.mote` for a complete native desktop example
+with folder picking, local file editing, Finder reveal, Dock badges, system
+telemetry, and off-thread scanning.
 
 Data written by `fs.*` and local `sql` inside the desktop host is stored under
 `MOTE_DATA`, which defaults to `~/Library/Application Support/<appId>` on macOS

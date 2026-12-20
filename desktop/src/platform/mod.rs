@@ -12,6 +12,7 @@ mod windows;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub title: String,
+    pub app_id: String,
     pub width: f64,
     pub height: f64,
     pub web_dir: Option<PathBuf>,
