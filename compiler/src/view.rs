@@ -764,6 +764,39 @@ impl Gen {
             p.attrs.push(("width".into(), "1em".into()));
             p.attrs.push(("height".into(), "1em".into()));
         }
+        // On macOS/iOS, prevent auto-capitalizing the first word by default while
+        // keeping typo autocorrection active (authors can override `autocapitalize`
+        // or pass `autocorrect=off spellcheck=false` for IDs / short names).
+        if matches!(p.tag, "input" | "textarea") {
+            let is_text_field = p.tag == "textarea"
+                || !p.attrs.iter().any(|(k, v)| {
+                    k == "type"
+                        && matches!(
+                            v.as_str(),
+                            "checkbox"
+                                | "radio"
+                                | "range"
+                                | "file"
+                                | "hidden"
+                                | "color"
+                                | "date"
+                                | "datetime-local"
+                                | "month"
+                                | "time"
+                                | "week"
+                                | "number"
+                                | "submit"
+                                | "reset"
+                                | "button"
+                                | "image"
+                        )
+                });
+            let has_autocap = p.attrs.iter().any(|a| a.0 == "autocapitalize")
+                || p.dyns.iter().any(|d| matches!(d, Dyn::Attr(n, ..) if n == "autocapitalize"));
+            if is_text_field && !has_autocap {
+                p.attrs.push(("autocapitalize".into(), "none".into()));
+            }
+        }
         Some(p)
     }
 
@@ -1351,6 +1384,8 @@ impl Gen {
                     } else if self.routed && p.tag == "a" && name == "href" && stays(el) {
                         self.u("HR");
                         format!("HR({val})")
+                    } else if name == "spellcheck" {
+                        format!("((v=>typeof v==\"boolean\"?String(v):v)({val}))")
                     } else {
                         val
                     };
