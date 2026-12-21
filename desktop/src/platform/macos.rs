@@ -1467,6 +1467,31 @@ unsafe fn handle_shell_command(
             let hide = payload.get("hide").and_then(|v| v.as_bool()).unwrap_or(false);
             let close = payload.get("close").and_then(|v| v.as_bool()).unwrap_or(false);
             let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(sel_str) = payload.get("hideSelector").and_then(|v| v.as_str()) {
+                if !sel_str.is_empty() {
+                    let embed_ucc = msg_id_0(
+                        state.embed_wk_cfg_ptr as Id,
+                        sel("userContentController"),
+                    );
+                    let js = format!(
+                        "(()=>{{try{{document.documentElement.dataset.moteEmbed='1';const q={};const h=()=>{{for(const n of document.querySelectorAll(q)){{if(n.style.display!=='none')n.style.setProperty('display','none','important');}}}};h();new MutationObserver(h).observe(document.documentElement,{{childList:true,subtree:true}});}}catch{{}}}})();",
+                        json_str(sel_str)
+                    );
+                    let init_script: extern "C" fn(Id, Sel, Id, isize, Bool) -> Id =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    let user_script = init_script(
+                        msg_id_0(cls("WKUserScript"), sel("alloc")),
+                        sel("initWithSource:injectionTime:forMainFrameOnly:"),
+                        ns_string(&js),
+                        1, // WKUserScriptInjectionTimeAtDocumentEnd
+                        YES,
+                    );
+                    msg_void_1(embed_ucc, sel("addUserScript:"), user_script);
+                }
+                if id.is_empty() && !hide && !close {
+                    return Ok(Val::Bool(true));
+                }
+            }
             if let Some(app_mode) = payload.get("appearance").and_then(|v| v.as_str()) {
                 let app = msg_id_0(cls("NSApplication"), sel("sharedApplication"));
                 let ns_app = match app_mode {
