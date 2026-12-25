@@ -1807,13 +1807,6 @@ unsafe fn emit_embed_webview_state(wv: Id, loading: bool) {
     emit_shell_event("webView", &payload);
 }
 
-fn is_external_passkey_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("https://id.os.software/approve")
-        || lower.starts_with("https://id.os.software/grant")
-        || lower.starts_with("https://id.os.software/#grant=")
-}
-
 fn is_in_app_popup_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let Some(rest) = lower
@@ -1823,14 +1816,7 @@ fn is_in_app_popup_url(url: &str) -> bool {
         return lower.is_empty() || lower == "about:blank";
     };
     let host = rest.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
-    host == "os.software"
-        || host.ends_with(".os.software")
-        || host == "localhost"
-        || host == "127.0.0.1"
-        || host == "openrouter.ai"
-        || host.ends_with(".openrouter.ai")
-        || host == "accounts.google.com"
-        || host == "github.com"
+    host == "localhost" || host == "127.0.0.1"
 }
 
 extern "C" fn embed_nav_decide_policy(
@@ -1942,11 +1928,8 @@ extern "C" fn embed_ui_create_webview(
             from_ns_string(msg_id_0(url, sel("absoluteString")))
         };
         let nav_type = msg_isize_0(action, sel("navigationType"));
-        // Passkey/WebAuthn approval flows (id.os.software/approve) must open in the user's real
-        // system browser (Safari/Chrome) because macOS WKWebView blocks WebAuthn in unsigned apps;
-        // the calling OS app polls its E2EE GrantRelay and unlocks automatically once approved!
-        // Regular user-clicked target="_blank" links to external sites also open in the default browser.
-        if is_external_passkey_url(&url_str) || (nav_type == 0 && !is_in_app_popup_url(&url_str)) {
+        // Regular user-clicked target="_blank" links to external sites open in the default browser.
+        if nav_type == 0 && !is_in_app_popup_url(&url_str) {
             if !url.is_null() {
                 let ws = msg_id_0(cls("NSWorkspace"), sel("sharedWorkspace"));
                 let _ = msg_bool_id(ws, sel("openURL:"), url);
