@@ -2008,6 +2008,8 @@ fn finish(
     let mut policy_at: Option<Pos> = None;
     let mut lists_at: Option<(Pos, String)> = None;
     let mut ask_at: Option<Pos> = None;
+    let mut offline = true;
+    let mut offline_at: Option<Pos> = None;
     // `edges=cover`: the page goes under a phone's notch and home bar.
     let mut edges = false;
     // `render=ahead`: the back end draws the page it sends (runtime/server/ahead.mote).
@@ -2156,6 +2158,18 @@ fn finish(
                         "H367",
                         "`update=` says how a new build takes over: `ask` (it waits until the page says `app.update()`) or `auto` (in the background, as unsaid)",
                         Some("app \"Mail\" update=ask, with `on app.update(u: {build: string, forced: bool})` to hear of one (docs/delivery.md#updates-that-ask)"),
+                    ),
+                    ("offline", Expr::Id(s, _)) if s == "on" || s == "off" => {
+                        offline = s == "on";
+                        if !offline {
+                            offline_at = Some(a.pos);
+                        }
+                    }
+                    ("offline", _) => g.err(
+                        a.pos,
+                        "H435",
+                        "`offline=` says whether the service worker caches the app for offline use: `on` (as unsaid) or `off` (always fetch fresh; unregisters any prior worker)",
+                        Some("app \"Site\" offline=off"),
                     ),
                     // The installed app, in its manifest: a name of its own and the addresses that are its,
                     // what may be shared into it, the links it handles, the files it opens, its shortcuts.
@@ -2353,6 +2367,14 @@ fn finish(
             "H368",
             "`update=ask` keeps the build a person agreed to, and `render=ahead` has the back end draw each page as it is asked for: an app says one or the other",
             Some("leave out `render=ahead` (the page is then drawn in the browser, from the build it keeps), or `update=ask`"),
+        );
+    }
+    if let (Some(_), Some(at)) = (ask_at, offline_at) {
+        g.err(
+            at,
+            "H368",
+            "`update=ask` relies on the offline service worker to hold a build, and `offline=off` turns that worker off",
+            Some("leave out `offline=off`, or leave out `update=ask`"),
         );
     }
     if base.is_some() && !g.paths {
@@ -4607,7 +4629,11 @@ fn finish(
             if let Some(p) = &push_js {
                 files.push((crate::sw::FILE.into(), p.clone().into_bytes()));
             }
-            o.push_str("<script>navigator.serviceWorker?.register(\"sw.js\")</script>");
+            if offline {
+                o.push_str("<script>navigator.serviceWorker?.register(\"sw.js\")</script>");
+            } else {
+                o.push_str("<script>navigator.serviceWorker?.getRegistrations?.().then(r=>r.forEach(w=>w.unregister()))</script>");
+            }
             moved = strict(&mut o, &files, true);
             let mut parts: Vec<&[u8]> = vec![o.as_bytes()];
             parts.extend(files.iter().map(|f| f.1.as_slice()));
@@ -4639,7 +4665,9 @@ fn finish(
             };
             files.push((
                 "sw.js".into(),
-                if said.ask {
+                if !offline {
+                    pwa::service_worker_off(&title).into_bytes()
+                } else if said.ask {
                     pwa::service_worker_ask(&title, g.used.contains("NT") || more.handler, &back_paths, &more)
                         .into_bytes()
                 } else {

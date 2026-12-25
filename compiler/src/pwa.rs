@@ -351,6 +351,21 @@ e.respondWith(caches.open(C).then(c=>c.match(r,{{ignoreSearch:true}})).then(m=>m
         + &more.share_part()
 }
 
+/// Self-unregistering service worker emitted for `offline=off`: never intercepts fetches,
+/// immediately clears any previous offline caches for this app, and unregisters itself so
+/// returning visitors never stay pinned to an older cached build.
+pub fn service_worker_off(title: &str) -> String {
+    let slug: String =
+        title.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let prefix = format!("mote:{slug}:");
+    format!(
+        "const P={p};\
+addEventListener(\"install\",()=>skipWaiting());\
+addEventListener(\"activate\",e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(n=>n.startsWith(P)).map(n=>caches.delete(n)))).then(()=>registration.unregister())));",
+        p = json_str(&prefix),
+    )
+}
+
 /// What the worker carries beyond its build, by what the program says: its own push handler
 /// (`on push.received`, sw.rs), notifications with buttons (`notify.show(…, {actions})`), and a
 /// share target (`app … share=`). All false: the worker is the bytes it was before there were any.

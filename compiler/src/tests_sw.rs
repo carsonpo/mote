@@ -144,3 +144,19 @@ fn the_manifest_says_what_the_app_line_says_and_nothing_when_it_says_nothing() {
     let e = said("app \"Mail\" handles=\"mailto\"\non app.handed(h: string)\n  log(h)\ntext \"hi\"\n");
     assert!(e.contains("H432"), "{e}");
 }
+
+#[test]
+fn offline_off_emits_self_unregistering_worker_and_no_cache_registration() {
+    let o = built("app \"Site\" offline=off\ntext \"fresh\"\n");
+    assert!(!o.html.contains("serviceWorker?.register(\"sw.js\")"), "{}", o.html);
+    assert!(o.html.contains("getRegistrations"), "{}", o.html);
+    let sw = file(&o, "sw.js");
+    assert!(sw.contains("registration.unregister()"), "{sw}");
+    assert!(!sw.contains("caches.open("), "{sw}");
+    assert!(!sw.contains("addEventListener(\"fetch\""), "{sw}");
+
+    let bad = said("app \"Site\" offline=maybe\ntext \"hi\"\n");
+    assert!(bad.contains("H435"), "{bad}");
+    let conflict = said("app \"Site\" update=ask offline=off\non app.update(u: {build: string, forced: bool})\n  log(u.build)\ntext \"hi\"\n");
+    assert!(conflict.contains("H368"), "{conflict}");
+}
