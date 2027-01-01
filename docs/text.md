@@ -23,18 +23,18 @@ column gap=8 padding=16
 Four tools, by how they run:
 
 - **`re`** is Mote's own regular expressions: JavaScript's syntax and its
-  answers, run by an engine in Rust (`batteries/re`, as wasm) where it is
+  answers, run by an engine of Mote's own (`batteries/re`, as wasm) where it is
   called, the same on the page and on the back end, in time that grows only
   in step with the text. It does not wait and cannot fail by type: it
   works in a derive or a binding. A fn that uses `re` stays on the main
   thread.
-- **`search`**, **`syntax`** and **`font`** are batteries: Mote's own Rust,
+- **`search`**, **`syntax`** and **`font`** are batteries: Mote's own code,
   compiled to wasm, run in a worker. Every call waits and can fail, so they
   go in an action, a task or a resource ([reactivity.md](reactivity.md)).
 
 **What they cost a page.** None of the four is in the page of a build. Each
-is a file beside it (`assets/syntax.<hash>.wasm`: 153 KB, 61 KB gzipped;
-`re` 156 and 60; `search` 45; `font` 73), fetched once, when something first
+is a file beside it (`assets/syntax.<hash>.wasm`: 104 KB, 39 KB gzipped;
+`re` 132 and 48; `search` 129 and 52; `font` 54 and 21), fetched once, when something first
 needs it, and kept by the browser for good. A battery is fetched by its
 first call, so a page that never calls `syntax.parse` never downloads it. `re`
 cannot wait where it is called, so it is fetched before the code that can
@@ -199,7 +199,7 @@ Source: `runtime/shared/patterns.mote`, part `RE`.
 
 ## search
 
-Full-text search, ranked by BM25. A battery, in Rust. An index is made of
+Full-text search, ranked by BM25. A battery. An index is made of
 **segments**: bytes made once from some documents, searched together, joined
 by a merge. A mailbox of hundreds of thousands of messages is a few dozen
 segments, and a message that arrives is a small segment more.
@@ -359,7 +359,7 @@ input value=query input={find()}
 own: seal it with `crypto.aes.seal` before it is written anywhere, and open
 it before `search.open`. It holds every word of its documents, in order:
 treat it as the documents themselves. The format is named by its first four
-bytes (`MSE1`, format 1, described at the top of `batteries/search/lib.rs`):
+bytes (`MSE1`, format 1, described at the top of `batteries/search/lib.fl`):
 Mote will read format-1 segments in every later version; a new format will
 come with the reading of the old one, and be said in the changelog. An index
 made before there were segments (its first bytes `HSB1`) is refused, `this
@@ -377,14 +377,14 @@ an index between visits can tell before it searches, `search.count(b) else
   and searches it under its rules: `index text fulltext` and
   `T.search(words)` ([models.md](models.md#full-text-search)).
 
-Source: `batteries/search/lib.rs` (its tables of characters,
-`batteries/search/fold.rs`, are written by `fold.mjs` from Unicode's own);
+Source: `batteries/search/lib.fl` (its tables of characters,
+`batteries/search/fold.bin`, are written by `fold_fl.mjs` from Unicode's own);
 `runtime/shared/batteries.mote`, part `SE`; a page's searchers,
 `runtime/page/workers.mote`, part `SK`.
 
 ## syntax
 
-Text to a tree. A battery, in Rust.
+Text to a tree. A battery.
 
 | Call | Gives |
 |---|---|
@@ -607,7 +607,7 @@ with GitHub's tables, struck text, task lists, footnotes and bare addresses.
   which a page can tell without looking inside it (the kit's `Markdown`
   uses this).
 
-Source: `batteries/syntax/lib.rs` (its header says what the tree is);
+Source: `batteries/syntax/lib.fl` (its header says what the tree is);
 `runtime/shared/batteries.mote`, part `SY`.
 
 ## HTML
@@ -640,7 +640,7 @@ column gap=8 padding=16
 ```
 
 **Where it is read, and why.** In the `html` battery (`batteries/html`,
-Mote's own Rust as wasm), not by the browser's `DOMParser`: the battery is
+Mote's own code as wasm), not by the browser's `DOMParser`: the battery is
 there in a worker and on the back end, where `DOMParser` is not, so a mailbox
 of thousands of letters is cleaned in the worker pool (or in an `off fn`, or
 a `server fn`) by the same code a page uses. It follows the HTML standard's
@@ -813,7 +813,7 @@ arrive, and a `details` opened.
 place). `htmlframe` is the page's. A mailbox's import is a loop in an `off
 fn`, or many calls from an action, which the pool spreads over its workers.
 
-**What it costs a page.** `assets/html.<hash>.wasm`: 231 KB, 84 KB gzipped
+**What it costs a page.** `assets/html.<hash>.wasm`: 149 KB, 56 KB gzipped
 (of which the named character references are a quarter), fetched by the
 first call, as every battery is.
 
@@ -942,7 +942,7 @@ Refused by the checker: `font.load` (`font.open`), `font.measure`
 (`font.layout`), `font.glyph` (`font.outline`), `font.register`
 (`font.use`), each with the right name (`H063`).
 
-Source: `batteries/font/lib.rs` (its header says what is read);
+Source: `batteries/font/lib.fl` (its header says what is read);
 `runtime/shared/batteries.mote`, part `FT`; `runtime/page/font.mote`, part
 `UFT`.
 
@@ -1020,14 +1020,14 @@ Markdown table); `font.*` under font. A component built on them is indexed in
 
 | What | Where |
 |---|---|
-| Signatures | `compiler/src/types.rs`: `Checker::call` (`re`, `search`, `syntax`, `font`); `font`, `glyph` |
-| Raw strings | `compiler/src/lex.rs` |
+| Signatures | `compiler-fl/ty_expr.fl`: `check_call` (`re`, `search`, `syntax`, `font`); `ty_builtins2.fl`: `t_font`, `t_glyph` |
+| Raw strings | `compiler-fl/lex.fl` |
 | `re` | `runtime/shared/patterns.mote` |
 | `search`, `syntax`, `font`, `html` drivers | `runtime/shared/batteries.mote`: parts `SE`, `SY`, `FT`, `HT`; a page's searchers, `runtime/page/workers.mote`: part `SK` |
-| `htmlframe` | `runtime/page/htmlframe.mote`: part `HF`; `compiler/src/tables.rs` (`widget`), `view.rs` |
-| `html` | `batteries/html/core.rs` (tokenizer, tree builder), `clean.rs` (allow-list, writing out, text), `css.rs`; `entities.rs` written by `tools/html-entities.mjs`; tested by `compiler/src/tests_html.rs` and `tests/html.real.mjs` (`real_html`, with the published corpus `tests/html/fetch.sh` fetches) |
+| `htmlframe` | `runtime/page/htmlframe.mote`: part `HF`; `compiler-fl/tables.fl` (`widget_sec`), `view.fl` |
+| `html` | `batteries/html/core.fl` (tokenizer, tree builder), `clean.fl` (allow-list, writing out, text), `css.fl`; `entities.bin` written by `tools/html-entities.mjs`; tested by `tests/battery_cases/text.mjs` and `tests/html.real.mjs` (`real_html`, with the published corpus `tests/html/fetch.sh` fetches) |
 | `font.use` | `runtime/page/font.mote`: part `UFT` |
-| The batteries | `batteries/search/lib.rs`, `batteries/syntax/lib.rs`, `batteries/font/lib.rs`; a grammar of your own is `batteries/grammar/lib.rs` (`batteries/syntax/grammar.rs` with the `re` engine), carried only by a program that has one |
+| The batteries | `batteries/search/lib.fl`, `batteries/syntax/lib.fl`, `batteries/font/lib.fl`; a grammar of your own is `batteries/grammar/lib.fl` (`batteries/syntax/grammar.fl` with the `re` engine), carried only by a program that has one |
 | On the back end | `runtime/server/batteries.mote` |
 | `Highlight`, `Markdown`, `CodeBlock` | `kit/code.mote` |
 | Recorded behaviour | `tests/re`, `tests/search`, `tests/search_grows`, `tests/syntax`, `tests/font`, `tests/kit_code.real.mjs`, `tests/kit_markdown.real.mjs` |

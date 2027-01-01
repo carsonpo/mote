@@ -1,0 +1,1012 @@
+// compiler-fl/api_desc.fl — `api.json` generation (`describe`) and `mote check --against`
+// contract diffing (`against`).
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "routes.fl" as rt
+use "usage.fl" as ug
+use "ty_core.fl" as tc
+use "emit_scan.fl" as es
+use "api_json.fl" as aj
+use "num.fl" as num
+use "model_rules.fl" as mr
+
+pub const MOTE_VERSION: Slice<u8> = "0.1.0"
+
+// ---------------------------------------------------------------------------
+// Source doc comments (`doc`) and `extern server fn` parts (`extern_part`)
+// ---------------------------------------------------------------------------
+
+linear struct FileLines {
+  file_idx: usize,
+  lines: Buf<StrBuf>,
+}
+
+impl FileLines {
+  pub fn drop(move self) with { Alloc } { self.lines.free() }
+}
+
+pub linear struct DocCache {
+  pub files: Buf<FileLines>,
+}
+
+impl DocCache {
+  pub fn drop(move self) with { Alloc } { self.files.free() }
+}
+
+pub fn doc_cache_new() -> DocCache with { Alloc } { DocCache { files: Buf<FileLines>::new() } }
+
+fn split_lines(text: Slice<u8>) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i < text.len {
+    if text[i] == 10 {
+      let mut end = i
+      if end > start {
+        let prev = end - 1
+        if prev < text.len && text[prev] == 13 { end = prev }
+      }
+      if start <= end && end <= text.len { out.push(mc::sb_of(text[start..end])) }
+      else { out.push(StrBuf::new()) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start < text.len {
+    let mut end = text.len
+    if end > start {
+      let prev = end - 1
+      if prev < text.len && text[prev] == 13 { end = prev }
+    }
+    if start <= end && end <= text.len { out.push(mc::sb_of(text[start..end])) }
+  }
+  out
+}
+
+fn cache_get_or_load(sources: Slice<StrBuf>, inout cache: DocCache, file_idx: usize) -> usize with { Alloc, Fs, Ffi } {
+  let mut i: usize = 0
+  while i < cache.files.len {
+    if cache.files[i].file_idx == file_idx { return i }
+    i = i + 1
+  }
+  let lines = if file_idx < sources.len {
+    match read_file(sources[file_idx].as_slice()) {
+      Ok(raw) => {
+        let ls = split_lines(raw.as_slice())
+        raw.free()
+        ls
+      }
+      Err(_) => Buf<StrBuf>::new(),
+    }
+  } else {
+    Buf<StrBuf>::new()
+  }
+  let idx = cache.files.len
+  cache.files.push(FileLines { file_idx: file_idx, lines: lines })
+  idx
+}
+
+fn file_lines_at(fl: FileLines, li: usize) -> Slice<u8> {
+  if li < fl.lines.len { fl.lines[li].as_slice() } else { "" }
+}
+
+pub fn doc_of(sources: Slice<StrBuf>, inout cache: DocCache, pos: dg::Pos) -> StrBuf with { Alloc, Fs, Ffi } {
+  let file_idx = (pos.line / ast::FILE_LINES) as usize
+  let line = (pos.line % ast::FILE_LINES) as usize
+  if line == 0 { return StrBuf::new() }
+  let ci = cache_get_or_load(sources, inout cache, file_idx)
+  if ci >= cache.files.len { return StrBuf::new() }
+  let mut said = Buf<StrBuf>::new()
+  let mut at = line - 1
+  while at > 0 {
+    let li = at - 1
+    if li >= cache.files[ci].lines.len { break }
+    let trimmed = str_trim(file_lines_at(cache.files[ci], li))
+    if !str_starts_with(trimmed, "//") { break }
+    let rest = if trimmed.len >= 2 { str_trim(trimmed[2..trimmed.len]) } else { "" }
+    said.push(mc::sb_of(rest))
+    at = at - 1
+  }
+  // reverse and join with " "
+  let mut joined = StrBuf::new()
+  let mut k = said.len
+  while k > 0 {
+    k = k - 1
+    if joined.len() > 0 { joined.push_byte(32) }
+    if k < said.len { joined.push_str(said[k].as_slice()) }
+  }
+  said.free()
+  let all = str_trim(joined.as_slice())
+  let res = if all.len > 0 && all[0] != 40 { mc::sb_of(all) } else { StrBuf::new() }
+  joined.free()
+  res
+}
+
+pub fn extern_part(a: ast::AstArena, stmts: ast::ListRef, which: Slice<u8>) -> u32 {
+  let mut i: usize = 0
+  while i < stmts.len as usize {
+    let su = ast::ast_id_at(a, stmts, i) as usize
+    if su < a.stmts.len {
+      let st = a.stmts[su]
+      if st.kind == ast::ST_LET && dg::slice_eq(ast::ast_slice(a, st.name), which) {
+        let eu = st.expr1 as usize
+        if eu < a.exprs.len && a.exprs[eu].kind == ast::EX_TYPED { return a.exprs[eu].a }
+        return st.expr1
+      }
+    }
+    i = i + 1
+  }
+  ast::NO_ID
+}
+
+// ---------------------------------------------------------------------------
+// Guard / settings helpers (`settings_read`, `own_item`)
+// ---------------------------------------------------------------------------
+
+pub fn own_item(a: ast::AstArena, body_id: u32, name: Slice<u8>) -> bool {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if (it.kind == ast::IT_FUNC || it.kind == ast::IT_STATE || it.kind == ast::IT_DERIVE
+          || it.kind == ast::IT_RESOURCE || it.kind == ast::IT_COMPONENT)
+        && dg::slice_eq(ast::ast_slice(a, it.name), name)
+      {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn walk_fn_env_events(
+  a: ast::AstArena, eid: u32, has_own_secret: bool,
+  inout env: Buf<StrBuf>, inout secrets: Buf<StrBuf>, inout events: Buf<tc::KVStr>, depth: usize,
+) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_ID {
+      let f = ast::ast_slice(a, a.exprs[cu].text)
+      if e.list.len >= 1 {
+        let a0u = ast::ast_id_at(a, e.list, 0) as usize
+        if a0u < a.exprs.len && a.exprs[a0u].kind == ast::EX_STR {
+          let key = ast::ast_slice(a, a.exprs[a0u].text)
+          let mut second_str = false
+          if e.list.len == 2 {
+            let a1u = ast::ast_id_at(a, e.list, 1) as usize
+            if a1u < a.exprs.len && a.exprs[a1u].kind == ast::EX_STR { second_str = true }
+          }
+          if (dg::slice_eq(f, "env") && (e.list.len == 1 || second_str)) || (dg::slice_eq(f, "secret") && second_str) {
+            let _ = es::strset_add(inout env, key)
+          } else if dg::slice_eq(f, "secret") && e.list.len == 1 && !has_own_secret {
+            let _ = es::strset_add(inout secrets, key)
+          } else if dg::slice_eq(f, "emit") {
+            if tc::kv_find(events.as_slice(), key) < 0 { tc::kv_set_sorted(inout events, key, "\"json\"") }
+          }
+        }
+      }
+      if dg::slice_eq(f, "emitTo") && e.list.len >= 2 {
+        let a1u = ast::ast_id_at(a, e.list, 1) as usize
+        if a1u < a.exprs.len && a.exprs[a1u].kind == ast::EX_STR {
+          let ev = ast::ast_slice(a, a.exprs[a1u].text)
+          if tc::kv_find(events.as_slice(), ev) < 0 { tc::kv_set_sorted(inout events, ev, "\"json\"") }
+        }
+      }
+    }
+    walk_fn_env_events(a, e.a, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      walk_fn_env_events(a, ast::ast_id_at(a, e.list, i), has_own_secret, inout env, inout secrets, inout events, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA {
+    walk_fn_env_events(a, e.a, has_own_secret, inout env, inout secrets, inout events, depth + 1); return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    walk_fn_env_events(a, e.a, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+    walk_fn_env_events(a, e.b, has_own_secret, inout env, inout secrets, inout events, depth + 1); return
+  }
+  if e.kind == ast::EX_COND {
+    walk_fn_env_events(a, e.a, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+    walk_fn_env_events(a, e.b, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+    walk_fn_env_events(a, e.c, has_own_secret, inout env, inout secrets, inout events, depth + 1); return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize { walk_fn_env_events(a, ast::ast_id_at(a, e.list, i), has_own_secret, inout env, inout secrets, inout events, depth + 1); i = i + 1 }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { walk_fn_env_events(a, a.obj_fields[fi].val, has_own_secret, inout env, inout secrets, inout events, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code { walk_fn_env_events(a, a.tpl_elems[ti].expr, has_own_secret, inout env, inout secrets, inout events, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_BLOCK {
+    walk_fn_stmts_env(a, e.list, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+  }
+}
+
+fn walk_fn_stmts_env(
+  a: ast::AstArena, ss: ast::ListRef, has_own_secret: bool,
+  inout env: Buf<StrBuf>, inout secrets: Buf<StrBuf>, inout events: Buf<tc::KVStr>, depth: usize,
+) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let st = a.stmts[su]
+      if st.kind == ast::ST_LET || st.kind == ast::ST_EXPR || st.kind == ast::ST_RETURN {
+        walk_fn_env_events(a, st.expr1, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+      } else if st.kind == ast::ST_ASSIGN {
+        walk_fn_env_events(a, st.expr1, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+        walk_fn_env_events(a, st.expr2, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+      } else if st.kind == ast::ST_IF {
+        walk_fn_env_events(a, st.expr1, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+        walk_fn_stmts_env(a, st.body1, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+        if st.has_else { walk_fn_stmts_env(a, st.body2, has_own_secret, inout env, inout secrets, inout events, depth + 1) }
+      } else if st.kind == ast::ST_FOR || st.kind == ast::ST_WHILE {
+        walk_fn_env_events(a, st.expr1, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+        walk_fn_stmts_env(a, st.body1, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+      } else if st.kind == ast::ST_ATOMIC {
+        walk_fn_stmts_env(a, st.body1, has_own_secret, inout env, inout secrets, inout events, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn sort_strbufs(inout xs: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 1
+  while i < xs.len {
+    let mut j = i
+    while j > 0 {
+      let prev = j - 1
+      if prev < xs.len && j < xs.len && tc::slice_cmp_tc(xs[prev].as_slice(), xs[j].as_slice()) > 0 {
+        let tmp = mc::sb_of(xs[prev].as_slice())
+        let cur = mc::sb_of(xs[j].as_slice())
+        xs[prev].clear(); xs[prev].push_str(cur.as_slice())
+        xs[j].clear(); xs[j].push_str(tmp.as_slice())
+        tmp.free(); cur.free()
+        j = prev
+      } else { break }
+    }
+    i = i + 1
+  }
+}
+
+fn find_door_api(door: tc::Door, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < door.api.len {
+    if dg::slice_eq(door.api[i].name.as_slice(), name) { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+fn build_params_json(
+  inout d: aj::JsonDoc, a: ast::AstArena, ps: ast::ListRef,
+  types: Slice<StrBuf>, skip_name: Slice<u8>,
+) -> u32 with { Alloc } {
+  let mut arr = Buf<u32>::new()
+  let mut i: usize = 0
+  while i < ps.len as usize && i < types.len {
+    let pu = (ps.off as usize) + i
+    if pu < a.params.len {
+      let pn = ast::ast_slice(a, a.params[pu].name)
+      if skip_name.len == 0 || !dg::slice_eq(pn, skip_name) {
+        let mut fs = Buf<aj::JField>::with_cap(2)
+        fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, pn)))
+        fs.push(aj::j_field(inout d, "type", aj::parse_into(inout d, types[i].as_slice())))
+        arr.push(aj::j_obj(inout d, fs.as_slice()))
+        fs.free()
+      }
+    }
+    i = i + 1
+  }
+  let id = aj::j_arr(inout d, arr.as_slice())
+  arr.free()
+  id
+}
+
+fn record_fields_plain(inout d: aj::JsonDoc, ty_text: Slice<u8>) -> u32 with { Alloc } {
+  let parsed = aj::parse(ty_text)
+  defer { parsed.drop() }
+  let rec = aj::j_get(parsed, parsed.root, "record")
+  let n = aj::j_obj_len(parsed, rec)
+  let mut arr = Buf<u32>::with_cap(n)
+  let mut i: usize = 0
+  while i < n {
+    let k = aj::j_obj_key(parsed, rec, i)
+    let v = aj::j_clone_into(inout d, parsed, aj::j_obj_val(parsed, rec, i), 0)
+    let mut fs = Buf<aj::JField>::with_cap(2)
+    fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, k)))
+    fs.push(aj::j_field(inout d, "type", v))
+    arr.push(aj::j_obj(inout d, fs.as_slice()))
+    fs.free()
+    i = i + 1
+  }
+  let id = aj::j_arr(inout d, arr.as_slice())
+  arr.free()
+  id
+}
+
+fn record_fields_model(inout d: aj::JsonDoc, ty_text: Slice<u8>, m: mc::ModelInfo) -> u32 with { Alloc } {
+  let parsed = aj::parse(ty_text)
+  defer { parsed.drop() }
+  let rec = aj::j_get(parsed, parsed.root, "record")
+  let n = aj::j_obj_len(parsed, rec)
+  let mut arr = Buf<u32>::with_cap(n)
+  let mut i: usize = 0
+  while i < n {
+    let k = aj::j_obj_key(parsed, rec, i)
+    let v = aj::j_clone_into(inout d, parsed, aj::j_obj_val(parsed, rec, i), 0)
+    let mut fs = Buf<aj::JField>::with_cap(4)
+    fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, k)))
+    fs.push(aj::j_field(inout d, "type", v))
+    let fi = mc::model_field_idx(m, k)
+    if fi >= 0 {
+      let fu = fi as usize
+      if fu < m.fields.len {
+        if m.fields[fu].hidden { fs.push(aj::j_field(inout d, "hidden", aj::j_bool(inout d, true))) }
+        if m.fields[fu].is_private { fs.push(aj::j_field(inout d, "private", aj::j_bool(inout d, true))) }
+      }
+    }
+    arr.push(aj::j_obj(inout d, fs.as_slice()))
+    fs.free()
+    i = i + 1
+  }
+  let id = aj::j_arr(inout d, arr.as_slice())
+  arr.free()
+  id
+}
+
+fn model_rule_text_at(m: mc::ModelInfo, ru: usize) -> Slice<u8> {
+  if ru < m.rules.len { m.rules[ru].text.as_slice() } else { "" }
+}
+
+// ---------------------------------------------------------------------------
+// `describe`: builds `dist/server/api.json`
+// ---------------------------------------------------------------------------
+
+pub fn describe(
+  a: ast::AstArena, body_id: u32, schema: mc::Schema, door: tc::Door,
+  kit: u32, sources: Slice<StrBuf>, needs: Slice<StrBuf>, build_id: Slice<u8>,
+) -> StrBuf with { Alloc, Fs, Ffi } {
+  let mut d = aj::jdoc_new()
+  defer { d.drop() }
+  let mut cache = doc_cache_new()
+  defer { cache.drop() }
+
+  let mut calls = Buf<u32>::new()
+  let mut externs = Buf<u32>::new()
+  let mut routes = Buf<u32>::new()
+  let mut events = Buf<tc::KVStr>::with_cap(door.api_events.len)
+  let mut ei: usize = 0
+  while ei < door.api_events.len {
+    tc::kv_set_sorted(inout events, door.api_events[ei].key.as_slice(), door.api_events[ei].val.as_slice())
+    ei = ei + 1
+  }
+  let mut env = Buf<StrBuf>::new()
+  let settings = mr::guard_settings_read(a, body_id)
+  ei = 0
+  while ei < settings.len { let _ = es::strset_add(inout env, settings[ei].key.as_slice()); ei = ei + 1 }
+  settings.free()
+  let mut secrets = Buf<StrBuf>::new()
+  let has_own_secret = own_item(a, body_id, "secret")
+
+  let bi = body_id as usize
+  if bi < a.bodies.len {
+    let items = a.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+        let fu = a.items[iu].ref1 as usize
+        if fu < a.funcs.len {
+          let f = a.funcs[fu]
+          let fname = ast::ast_slice(a, f.name)
+          if mc::strbuf_has(needs, fname) {
+            walk_fn_stmts_env(a, f.body, has_own_secret, inout env, inout secrets, inout events, 0)
+          }
+          let pos = dg::pos_new(f.pos_line, f.pos_col)
+          let said = doc_of(sources, inout cache, pos)
+          let mut has_limit = false
+          let mut limit_j: u32 = 0
+          if f.guard_id != ast::NO_ID {
+            let gu = f.guard_id as usize
+            if gu < a.guards.len && a.guards[gu].has_limit {
+              has_limit = true
+              let lg = a.guards[gu].limit
+              let mut lfs = Buf<aj::JField>::with_cap(3)
+              let mut csb = StrBuf::new()
+              let ci_n = lg.count as i64
+              if (ci_n as f64) == lg.count && ci_n >= 0 { csb.push_u64(ci_n as u64) }
+              else { num::push_f64(inout csb, lg.count) }
+              lfs.push(aj::j_field(inout d, "count", aj::j_num(inout d, csb.as_slice())))
+              csb.free()
+              lfs.push(aj::j_field(inout d, "per", aj::j_str(inout d, ast::ast_slice(a, lg.per))))
+              let by_j = if lg.has_by { aj::j_str(inout d, ast::ast_slice(a, lg.by)) } else { aj::j_null() }
+              lfs.push(aj::j_field(inout d, "by", by_j))
+              limit_j = aj::j_obj(inout d, lfs.as_slice())
+              lfs.free()
+            }
+          }
+          if f.thread == 3 || f.thread == 4 || f.thread == ast::SERVER_OFF {
+            let ai = find_door_api(door, fname)
+            if ai >= 0 {
+              let au = ai as usize
+              if au < door.api.len {
+                let mut fs = Buf<aj::JField>::with_cap(7)
+                fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, fname)))
+                fs.push(aj::j_field(inout d, "live", aj::j_bool(inout d, f.thread == 4)))
+                let req_j = if f.has_req { aj::j_str(inout d, ast::ast_slice(a, f.req_str)) } else { aj::j_null() }
+                fs.push(aj::j_field(inout d, "requires", req_j))
+                if has_limit { fs.push(aj::j_field(inout d, "limit", limit_j)) }
+                fs.push(aj::j_field(inout d, "params", build_params_json(inout d, a, f.params, door.api[au].params.as_slice(), "")))
+                fs.push(aj::j_field(inout d, "returns", aj::parse_into(inout d, door.api[au].ret.as_slice())))
+                if said.len() > 0 { fs.push(aj::j_field(inout d, "doc", aj::j_str(inout d, said.as_slice()))) }
+                calls.push(aj::j_obj(inout d, fs.as_slice()))
+                fs.free()
+              }
+            }
+          } else if f.thread == 10 {
+            let ai = find_door_api(door, fname)
+            if ai >= 0 {
+              let au = ai as usize
+              if au < door.api.len {
+                let at_eid = extern_part(a, f.body, "at$")
+                let mut given = StrBuf::new()
+                if at_eid != ast::NO_ID {
+                  let atu = at_eid as usize
+                  if atu < a.exprs.len && a.exprs[atu].kind == ast::EX_ID {
+                    let anm = ast::ast_slice(a, a.exprs[atu].text)
+                    let mut pk: usize = 0
+                    while pk < f.params.len as usize {
+                      let pu = (f.params.off as usize) + pk
+                      if pu < a.params.len && dg::slice_eq(ast::ast_slice(a, a.params[pu].name), anm) {
+                        given.push_str(anm); break
+                      }
+                      pk = pk + 1
+                    }
+                  }
+                }
+                let to_eid = extern_part(a, f.body, "timeout$")
+                let mut ms_j: u32 = aj::j_num(inout d, "30000")
+                if to_eid != ast::NO_ID {
+                  let tu = to_eid as usize
+                  if tu < a.exprs.len && a.exprs[tu].kind == ast::EX_NUM {
+                    ms_j = aj::j_num(inout d, ast::ast_slice(a, a.exprs[tu].text))
+                  } else {
+                    let shown = me::show_expr(a, to_eid)
+                    ms_j = aj::j_str(inout d, shown.as_slice()); shown.free()
+                  }
+                }
+                let mut at_j: u32 = aj::j_null()
+                if at_eid != ast::NO_ID {
+                  let shown = me::show_expr(a, at_eid)
+                  at_j = aj::j_str(inout d, shown.as_slice()); shown.free()
+                }
+                let mut fs = Buf<aj::JField>::with_cap(7)
+                fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, fname)))
+                fs.push(aj::j_field(inout d, "at", at_j))
+                let as_j = if f.has_req { aj::j_str(inout d, ast::ast_slice(a, f.req_str)) } else { aj::j_null() }
+                fs.push(aj::j_field(inout d, "as", as_j))
+                fs.push(aj::j_field(inout d, "timeout", ms_j))
+                fs.push(aj::j_field(inout d, "params", build_params_json(inout d, a, f.params, door.api[au].params.as_slice(), given.as_slice())))
+                fs.push(aj::j_field(inout d, "returns", aj::parse_into(inout d, door.api[au].ret.as_slice())))
+                if said.len() > 0 { fs.push(aj::j_field(inout d, "doc", aj::j_str(inout d, said.as_slice()))) }
+                externs.push(aj::j_obj(inout d, fs.as_slice()))
+                fs.free(); given.free()
+              }
+            }
+          } else if f.thread == 8 {
+            let ro = rt::route_of(a, fname, f.every_expr)
+            let mut fs = Buf<aj::JField>::with_cap(5)
+            fs.push(aj::j_field(inout d, "method", aj::j_str(inout d, ro.method)))
+            fs.push(aj::j_field(inout d, "path", aj::j_str(inout d, ro.pattern)))
+            let req_j = if f.has_req { aj::j_str(inout d, ast::ast_slice(a, f.req_str)) } else { aj::j_null() }
+            fs.push(aj::j_field(inout d, "requires", req_j))
+            if has_limit { fs.push(aj::j_field(inout d, "limit", limit_j)) }
+            if said.len() > 0 { fs.push(aj::j_field(inout d, "doc", aj::j_str(inout d, said.as_slice()))) }
+            routes.push(aj::j_obj(inout d, fs.as_slice()))
+            fs.free()
+          }
+          said.free()
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  // Shapes
+  let mut shapes = Buf<u32>::new()
+  if bi < a.bodies.len {
+    let items = a.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_SHAPE {
+        let it = a.items[iu]
+        let is_own = kit == 0 || (it.pos_line / ast::FILE_LINES) != kit
+        if is_own {
+          let nm = ast::ast_slice(a, it.name)
+          let si = tc::kv_find(door.api_shapes.as_slice(), nm)
+          if si >= 0 {
+            let su = si as usize
+            if su < door.api_shapes.len {
+              let f_arr = record_fields_plain(inout d, door.api_shapes[su].val.as_slice())
+              let mut fs = Buf<aj::JField>::with_cap(2)
+              fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, nm)))
+              fs.push(aj::j_field(inout d, "fields", f_arr))
+              shapes.push(aj::j_obj(inout d, fs.as_slice()))
+              fs.free()
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  // Models
+  let mut models = Buf<u32>::new()
+  let mut mi: usize = 0
+  while mi < schema.models.len {
+    if !schema.models[mi].is_local {
+      let mn = schema.models[mi].name.as_slice()
+      let si = tc::kv_find(door.api_shapes.as_slice(), mn)
+      if si >= 0 {
+        let su = si as usize
+        if su < door.api_shapes.len {
+          let f_arr = record_fields_model(inout d, door.api_shapes[su].val.as_slice(), schema.models[mi])
+          let mut page_fs = Buf<aj::JField>::new()
+          let mut oi: usize = 0
+          while oi < 4 {
+            let op = if oi == 0 { "read" } else if oi == 1 { "add" } else if oi == 2 { "change" } else { "remove" }
+            if !schema.models[mi].is_readonly || oi == 0 {
+              let ri = mc::model_rule_idx(schema.models[mi], op)
+              if ri >= 0 {
+                let ru = ri as usize
+                if ru < schema.models[mi].rules.len {
+                  page_fs.push(aj::j_field(inout d, op, aj::j_str(inout d, model_rule_text_at(schema.models[mi], ru))))
+                }
+              }
+            }
+            oi = oi + 1
+          }
+          let mut fs = Buf<aj::JField>::with_cap(5)
+          fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, mn)))
+          fs.push(aj::j_field(inout d, "key", aj::j_str(inout d, schema.models[mi].key.as_slice())))
+          fs.push(aj::j_field(inout d, "fields", f_arr))
+          if schema.models[mi].is_readonly { fs.push(aj::j_field(inout d, "readonly", aj::j_bool(inout d, true))) }
+          fs.push(aj::j_field(inout d, "page", aj::j_obj(inout d, page_fs.as_slice())))
+          models.push(aj::j_obj(inout d, fs.as_slice()))
+          fs.free(); page_fs.free()
+        }
+      }
+    }
+    mi = mi + 1
+  }
+
+  // Events
+  let mut ev_arr = Buf<u32>::with_cap(events.len)
+  ei = 0
+  while ei < events.len {
+    let mut fs = Buf<aj::JField>::with_cap(2)
+    fs.push(aj::j_field(inout d, "name", aj::j_str(inout d, events[ei].key.as_slice())))
+    fs.push(aj::j_field(inout d, "payload", aj::parse_into(inout d, events[ei].val.as_slice())))
+    ev_arr.push(aj::j_obj(inout d, fs.as_slice()))
+    fs.free()
+    ei = ei + 1
+  }
+  events.free()
+
+  // Rules
+  let mut rules = Buf<u32>::new()
+  if bi < a.bodies.len {
+    let items = a.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_RULE {
+        let it = a.items[iu]
+        let is_own = kit == 0 || (it.pos_line / ast::FILE_LINES) != kit
+        if is_own {
+          let mut rps = Buf<u32>::with_cap(it.list.len as usize)
+          let mut pk: usize = 0
+          while pk < it.list.len as usize {
+            let pu = (it.list.off as usize) + pk
+            if pu < a.params.len {
+              let pr = a.params[pu]
+              let mut tname = StrBuf::new()
+              if pr.ty != ast::NO_ID {
+                let tu = pr.ty as usize
+                if tu < a.tys.len && a.tys[tu].kind == ast::TY_NAME { tname.push_str(ast::ast_slice(a, a.tys[tu].name)) }
+                else { tname.push_str("json") }
+              } else { tname.push_str("json") }
+              let mut pfs = Buf<aj::JField>::with_cap(2)
+              pfs.push(aj::j_field(inout d, "name", aj::j_str(inout d, ast::ast_slice(a, pr.name))))
+              pfs.push(aj::j_field(inout d, "type", aj::j_str(inout d, tname.as_slice())))
+              rps.push(aj::j_obj(inout d, pfs.as_slice()))
+              pfs.free(); tname.free()
+            }
+            pk = pk + 1
+          }
+          let shown = me::show_expr(a, it.ref1)
+          let mut rfs = Buf<aj::JField>::with_cap(3)
+          rfs.push(aj::j_field(inout d, "name", aj::j_str(inout d, ast::ast_slice(a, it.name))))
+          rfs.push(aj::j_field(inout d, "params", aj::j_arr(inout d, rps.as_slice())))
+          rfs.push(aj::j_field(inout d, "test", aj::j_str(inout d, shown.as_slice())))
+          rules.push(aj::j_obj(inout d, rfs.as_slice()))
+          rfs.free(); rps.free(); shown.free()
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  sort_strbufs(inout env); sort_strbufs(inout secrets)
+  let mut env_arr = Buf<u32>::with_cap(env.len)
+  let mut k: usize = 0
+  while k < env.len { env_arr.push(aj::j_str(inout d, env[k].as_slice())); k = k + 1 }
+  let mut sec_arr = Buf<u32>::with_cap(secrets.len)
+  k = 0
+  while k < secrets.len { sec_arr.push(aj::j_str(inout d, secrets[k].as_slice())); k = k + 1 }
+  env.free(); secrets.free()
+
+  let mut top = Buf<aj::JField>::with_cap(12)
+  top.push(aj::j_field(inout d, "mote", aj::j_str(inout d, MOTE_VERSION)))
+  top.push(aj::j_field(inout d, "build", aj::j_str(inout d, build_id)))
+  top.push(aj::j_field(inout d, "calls", aj::j_arr(inout d, calls.as_slice())))
+  top.push(aj::j_field(inout d, "externs", aj::j_arr(inout d, externs.as_slice())))
+  top.push(aj::j_field(inout d, "models", aj::j_arr(inout d, models.as_slice())))
+  top.push(aj::j_field(inout d, "shapes", aj::j_arr(inout d, shapes.as_slice())))
+  top.push(aj::j_field(inout d, "events", aj::j_arr(inout d, ev_arr.as_slice())))
+  top.push(aj::j_field(inout d, "routes", aj::j_arr(inout d, routes.as_slice())))
+  top.push(aj::j_field(inout d, "rules", aj::j_arr(inout d, rules.as_slice())))
+  top.push(aj::j_field(inout d, "env", aj::j_arr(inout d, env_arr.as_slice())))
+  top.push(aj::j_field(inout d, "secrets", aj::j_arr(inout d, sec_arr.as_slice())))
+
+  let mut dummy_errs = dg::diags_new()
+  let ucfg = ug::of_body(a, body_id, inout dummy_errs)
+  dummy_errs.drop()
+  if ucfg.mode == 1 { top.push(aj::j_field(inout d, "usage", aj::j_str(inout d, "on"))) }
+  else if ucfg.mode == 2 { top.push(aj::j_field(inout d, "usage", aj::j_str(inout d, "signed in"))) }
+
+  let root = aj::j_obj(inout d, top.as_slice())
+  top.free(); calls.free(); externs.free(); models.free(); shapes.free(); ev_arr.free(); routes.free(); rules.free(); env_arr.free(); sec_arr.free()
+  aj::j_pretty(d, root)
+}
+
+// ---------------------------------------------------------------------------
+// `mote check --against`
+// ---------------------------------------------------------------------------
+
+linear struct ShapeTabEntry {
+  name: StrBuf,
+  node: u32, // J_OBJ inside doc (specifically the shape's `fields` array node)
+}
+
+impl ShapeTabEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+fn shape_table_of(d: aj::JsonDoc) -> Buf<ShapeTabEntry> with { Alloc } {
+  let mut out = Buf<ShapeTabEntry>::new()
+  let mut gi: usize = 0
+  while gi < 2 {
+    let grp = if gi == 0 { "shapes" } else { "models" }
+    let arr = aj::j_get(d, d.root, grp)
+    let n = aj::j_arr_len(d, arr)
+    let mut i: usize = 0
+    while i < n {
+      let sh = aj::j_arr_at(d, arr, i)
+      let nm = aj::j_str_val(d, aj::j_get(d, sh, "name"))
+      let fs = aj::j_get(d, sh, "fields")
+      out.push(ShapeTabEntry { name: mc::sb_of(nm), node: fs })
+      i = i + 1
+    }
+    gi = gi + 1
+  }
+  out
+}
+
+fn shape_table_find(tab: Slice<ShapeTabEntry>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < tab.len { if dg::slice_eq(tab[i].name.as_slice(), name) { return i as i64 }; i = i + 1 }
+  -1
+}
+
+fn spelled_fields_arr(d: aj::JsonDoc, fields_arr: u32, tab: Slice<ShapeTabEntry>, inout inside: Buf<StrBuf>, depth: usize) -> StrBuf with { Alloc } {
+  let n = aj::j_arr_len(d, fields_arr)
+  let mut parts = Buf<StrBuf>::with_cap(n)
+  let mut i: usize = 0
+  while i < n {
+    let f = aj::j_arr_at(d, fields_arr, i)
+    let k = aj::j_str_val(d, aj::j_get(d, f, "name"))
+    let vt = spelled(d, aj::j_get(d, f, "type"), tab, inout inside, depth + 1)
+    let mut s = StrBuf::new()
+    s.push_str(k); s.push_str(": "); s.push_str(vt.as_slice()); vt.free()
+    parts.push(move s)
+    i = i + 1
+  }
+  sort_strbufs(inout parts)
+  let joined = mc::strbuf_join(parts.as_slice(), ", "); parts.free()
+  let mut o = StrBuf::new(); o.push_byte(123); o.push_str(joined.as_slice()); o.push_byte(125); joined.free()
+  o
+}
+
+fn spelled(d: aj::JsonDoc, t: u32, tab: Slice<ShapeTabEntry>, inout inside: Buf<StrBuf>, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 64 { return mc::sb_of("json") }
+  let k = aj::j_kind(d, t)
+  if k == aj::J_STR { return mc::sb_of(aj::j_str_val(d, t)) }
+  if k == aj::J_OBJ && aj::j_obj_len(d, t) == 1 {
+    let kind = aj::j_obj_key(d, t, 0)
+    let of = aj::j_obj_val(d, t, 0)
+    if dg::slice_eq(kind, "list") {
+      let mut o = spelled(d, of, tab, inout inside, depth + 1); o.push_str("[]"); return o
+    }
+    if dg::slice_eq(kind, "optional") {
+      let mut o = spelled(d, of, tab, inout inside, depth + 1)
+      let sl = o.as_slice()
+      let mut ends_q = false
+      if sl.len > 0 {
+        let last = sl.len - 1
+        if last < sl.len && sl[last] == 63 { ends_q = true }
+      }
+      if !ends_q { o.push_byte(63) }
+      return o
+    }
+    if dg::slice_eq(kind, "record") {
+      let n = aj::j_obj_len(d, of)
+      let mut parts = Buf<StrBuf>::with_cap(n)
+      let mut i: usize = 0
+      while i < n {
+        let fk = aj::j_obj_key(d, of, i)
+        let vt = spelled(d, aj::j_obj_val(d, of, i), tab, inout inside, depth + 1)
+        let mut s = StrBuf::new(); s.push_str(fk); s.push_str(": "); s.push_str(vt.as_slice()); vt.free()
+        parts.push(move s); i = i + 1
+      }
+      sort_strbufs(inout parts)
+      let joined = mc::strbuf_join(parts.as_slice(), ", "); parts.free()
+      let mut o = StrBuf::new(); o.push_byte(123); o.push_str(joined.as_slice()); o.push_byte(125); joined.free()
+      return o
+    }
+    if dg::slice_eq(kind, "shape") {
+      let name = aj::j_str_val(d, of)
+      let si = shape_table_find(tab, name)
+      if si >= 0 && !mc::strbuf_has(inside.as_slice(), name) {
+        let su = si as usize
+        if su < tab.len {
+          inside.push(mc::sb_of(name))
+          let o = spelled_fields_arr(d, tab[su].node, tab, inout inside, depth + 1)
+          match inside.pop() { Some(v) => v.free(), None => {} }
+          return o
+        }
+      }
+      return mc::sb_of(name)
+    }
+  }
+  mc::sb_of("json")
+}
+
+fn written(d: aj::JsonDoc, t: u32, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 64 { return mc::sb_of("json") }
+  let k = aj::j_kind(d, t)
+  if k == aj::J_STR { return mc::sb_of(aj::j_str_val(d, t)) }
+  if k == aj::J_OBJ && aj::j_obj_len(d, t) == 1 {
+    let kind = aj::j_obj_key(d, t, 0)
+    let of = aj::j_obj_val(d, t, 0)
+    if dg::slice_eq(kind, "list") { let mut o = written(d, of, depth + 1); o.push_str("[]"); return o }
+    if dg::slice_eq(kind, "optional") { let mut o = written(d, of, depth + 1); o.push_byte(63); return o }
+    if dg::slice_eq(kind, "record") {
+      let n = aj::j_obj_len(d, of)
+      let mut o = StrBuf::new(); o.push_byte(123)
+      let mut i: usize = 0
+      while i < n {
+        if i > 0 { o.push_str(", ") }
+        o.push_str(aj::j_obj_key(d, of, i)); o.push_str(": ")
+        let vt = written(d, aj::j_obj_val(d, of, i), depth + 1)
+        o.push_str(vt.as_slice()); vt.free()
+        i = i + 1
+      }
+      o.push_byte(125); return o
+    }
+    return mc::sb_of(aj::j_str_val(d, of))
+  }
+  mc::sb_of("json")
+}
+
+fn call_sig(d: aj::JsonDoc, c: u32) -> StrBuf with { Alloc } {
+  let ps = aj::j_get(d, c, "params")
+  let n = aj::j_arr_len(d, ps)
+  let mut o = StrBuf::new(); o.push_byte(40)
+  let mut i: usize = 0
+  while i < n {
+    if i > 0 { o.push_str(", ") }
+    let p = aj::j_arr_at(d, ps, i)
+    o.push_str(aj::j_str_val(d, aj::j_get(d, p, "name"))); o.push_str(": ")
+    let wt = written(d, aj::j_get(d, p, "type"), 0); o.push_str(wt.as_slice()); wt.free()
+    i = i + 1
+  }
+  o.push_str("): ")
+  let rt_s = written(d, aj::j_get(d, c, "returns"), 0); o.push_str(rt_s.as_slice()); rt_s.free()
+  o
+}
+
+fn find_call_in_doc(d: aj::JsonDoc, name: Slice<u8>, peer_only: bool) -> u32 {
+  let calls = aj::j_get(d, d.root, "calls")
+  let n = aj::j_arr_len(d, calls)
+  let mut i: usize = 0
+  while i < n {
+    let c = aj::j_arr_at(d, calls, i)
+    if dg::slice_eq(aj::j_str_val(d, aj::j_get(d, c, "name")), name) {
+      if !peer_only || dg::slice_eq(aj::j_str_val(d, aj::j_get(d, c, "requires")), "peer") { return c }
+    }
+    i = i + 1
+  }
+  0
+}
+
+fn push_count(inout o: StrBuf, n: usize) with { Alloc } {
+  o.push_u64(n as u64); o.push_str(" parameter"); if n != 1 { o.push_byte(115) }
+}
+
+pub fn against(mine: aj::JsonDoc, all: Slice<aj::JsonDoc>) -> Buf<StrBuf> with { Alloc } {
+  let ours = shape_table_of(mine)
+  defer { ours.free() }
+  let mut out = Buf<StrBuf>::new()
+  let exts = aj::j_get(mine, mine.root, "externs")
+  let en = aj::j_arr_len(mine, exts)
+  let mut ei: usize = 0
+  while ei < en {
+    let ext = aj::j_arr_at(mine, exts, ei)
+    let name = aj::j_str_val(mine, aj::j_get(mine, ext, "name"))
+    let mut found_doc: i64 = -1
+    let mut found_call: u32 = 0
+    let mut ai: usize = 0
+    while ai < all.len {
+      let c = find_call_in_doc(all[ai], name, true)
+      if c != 0 { found_doc = ai as i64; found_call = c; break }
+      ai = ai + 1
+    }
+    if found_doc < 0 {
+      ai = 0
+      while ai < all.len {
+        let c = find_call_in_doc(all[ai], name, false)
+        if c != 0 { found_doc = ai as i64; found_call = c; break }
+        ai = ai + 1
+      }
+    }
+    if found_doc < 0 {
+      let mut near = Buf<StrBuf>::new()
+      ai = 0
+      while ai < all.len {
+        let calls = aj::j_get(all[ai], all[ai].root, "calls")
+        let cn = aj::j_arr_len(all[ai], calls)
+        let mut ci: usize = 0
+        while ci < cn {
+          let c = aj::j_arr_at(all[ai], calls, ci)
+          if dg::slice_eq(aj::j_str_val(all[ai], aj::j_get(all[ai], c, "requires")), "peer") {
+            near.push(mc::sb_of(aj::j_str_val(all[ai], aj::j_get(all[ai], c, "name"))))
+          }
+          ci = ci + 1
+        }
+        ai = ai + 1
+      }
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(name); msg.push_str("`: the other back end has no `server fn "); msg.push_str(name); msg.push_str("` (")
+      if near.len == 0 { msg.push_str("it has no `requires peer` fn at all") }
+      else {
+        let j = mc::strbuf_join(near.as_slice(), ", ")
+        msg.push_str("its `requires peer` fns are: "); msg.push_str(j.as_slice()); j.free()
+      }
+      msg.push_byte(41); near.free()
+      out.push(move msg)
+      ei = ei + 1; continue
+    }
+    let du = found_doc as usize
+    if du < all.len {
+      let others = shape_table_of(all[du])
+      let here_p = aj::j_get(mine, ext, "params")
+      let there_p = aj::j_get(all[du], found_call, "params")
+      let hn = aj::j_arr_len(mine, here_p)
+      let tn = aj::j_arr_len(all[du], there_p)
+      let mut wrong = Buf<StrBuf>::new()
+      if hn != tn {
+        let mut w = StrBuf::new(); w.push_str("it takes "); push_count(inout w, tn); w.push_str(" there, and "); push_count(inout w, hn); w.push_str(" here")
+        wrong.push(move w)
+      } else {
+        let mut pi: usize = 0
+        while pi < hn {
+          let pa = aj::j_arr_at(mine, here_p, pi)
+          let pb = aj::j_arr_at(all[du], there_p, pi)
+          let mut in1 = Buf<StrBuf>::new(); let mut in2 = Buf<StrBuf>::new()
+          let xa = spelled(mine, aj::j_get(mine, pa, "type"), ours.as_slice(), inout in1, 0)
+          let yb = spelled(all[du], aj::j_get(all[du], pb, "type"), others.as_slice(), inout in2, 0)
+          in1.free(); in2.free()
+          if !dg::slice_eq(xa.as_slice(), yb.as_slice()) {
+            let mut w = StrBuf::new()
+            w.push_str("parameter "); w.push_u64((pi + 1) as u64); w.push_str(" (`")
+            w.push_str(aj::j_str_val(all[du], aj::j_get(all[du], pb, "name"))); w.push_str("`) is `")
+            let wb = written(all[du], aj::j_get(all[du], pb, "type"), 0); w.push_str(wb.as_slice()); wb.free()
+            w.push_str("` there, and `")
+            let wa = written(mine, aj::j_get(mine, pa, "type"), 0); w.push_str(wa.as_slice()); wa.free()
+            w.push_str("` here (written out: `"); w.push_str(yb.as_slice()); w.push_str("` there, `"); w.push_str(xa.as_slice()); w.push_str("` here)")
+            wrong.push(move w)
+          }
+          xa.free(); yb.free()
+          pi = pi + 1
+        }
+      }
+      let mut in1 = Buf<StrBuf>::new(); let mut in2 = Buf<StrBuf>::new()
+      let xr = spelled(mine, aj::j_get(mine, ext, "returns"), ours.as_slice(), inout in1, 0)
+      let yr = spelled(all[du], aj::j_get(all[du], found_call, "returns"), others.as_slice(), inout in2, 0)
+      in1.free(); in2.free()
+      if !dg::slice_eq(xr.as_slice(), yr.as_slice()) {
+        let mut w = StrBuf::new()
+        w.push_str("it returns `")
+        let wb = written(all[du], aj::j_get(all[du], found_call, "returns"), 0); w.push_str(wb.as_slice()); wb.free()
+        w.push_str("` there, and `")
+        let wa = written(mine, aj::j_get(mine, ext, "returns"), 0); w.push_str(wa.as_slice()); wa.free()
+        w.push_str("` here (written out: `"); w.push_str(yr.as_slice()); w.push_str("` there, `"); w.push_str(xr.as_slice()); w.push_str("` here)")
+        wrong.push(move w)
+      }
+      xr.free(); yr.free()
+      if wrong.len > 0 {
+        let wj = mc::strbuf_join(wrong.as_slice(), "; ")
+        let st = call_sig(all[du], found_call)
+        let sh = call_sig(mine, ext)
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(name); msg.push_str("`: "); msg.push_str(wj.as_slice())
+        msg.push_str(". There: `server fn "); msg.push_str(name); msg.push_str(st.as_slice())
+        msg.push_str("`; here: `extern server fn "); msg.push_str(name); msg.push_str(sh.as_slice()); msg.push_byte(96)
+        wj.free(); st.free(); sh.free()
+        out.push(move msg)
+      }
+      wrong.free()
+      let req = aj::j_str_val(all[du], aj::j_get(all[du], found_call, "requires"))
+      if !dg::slice_eq(req, "peer") {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(name); msg.push_str("`: the other back end does not mark it `requires peer`: ")
+        if req.len == 0 { msg.push_str("anyone, any page included, may call it") }
+        else { msg.push_str("it says `requires "); msg.push_str(req); msg.push_str("`, so pages call it") }
+        msg.push_str(", and the call from here is not checked to be a back end's")
+        out.push(move msg)
+      }
+      others.free()
+    }
+    ei = ei + 1
+  }
+  out
+}

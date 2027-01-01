@@ -1,0 +1,955 @@
+// Pixel operations: streaming Catmull-Rom resize, Sink, crop, rotate, mirror, flip,
+// 3-pass box Gaussian blur, invert, flood fill, and brightness/contrast/saturation.
+
+use "./base.fl" as base
+use "pkg:rt/num.fl"
+
+pub struct Size2 {
+  pub w: usize,
+  pub h: usize,
+}
+
+linear struct Taps {
+  first: Buf<u32>,
+  count: usize,
+  weights: Buf<i32>,
+}
+
+impl Taps {
+  fn drop(move self) with { Alloc } {
+    self.first.free()
+    self.weights.free()
+  }
+}
+
+fn cubic(x_in: f32) -> f32 {
+  let x = if x_in < 0.0 { -x_in } else { x_in }
+  if x < 1.0 {
+    return (1.5 * x - 2.5) * x * x + 1.0
+  }
+  if x < 2.0 {
+    return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+  }
+  0.0
+}
+
+fn make_taps(from: usize, span: f32, to: usize) -> Taps with { Alloc } {
+  let ratio = span / (to as f32)
+  let wide = if ratio > 1.0 { ratio } else { 1.0 }
+  let raw_cnt = (sat_usize((4.0 * wide) as f64)) + 2
+  let count = base::min_usize(raw_cnt, from)
+  let mut first_buf = Buf<u32>::with_cap(to)
+  let mut weights = Buf<i32>::new()
+  weights.resize(to * count, 0)
+  let mut w = Buf<f32>::new()
+  w.resize(count, 0.0)
+  defer { w.free() }
+  let mut i: usize = 0
+  while i < to {
+    let centre = ((i as f32) + 0.5) * ratio - 0.5
+    let lo = centre - 2.0 * wide
+    let raw_first: usize = if lo < 0.0 { 0 } else { (lo as usize) + 1 }
+    let first = base::min_usize(raw_first, from - count)
+    let mut sum: f32 = 0.0
+    let mut k: usize = 0
+    while k < count && k < w.len {
+      let val = cubic((((first + k) as f32) - centre) / wide)
+      w[k] = val
+      sum = sum + val
+      k = k + 1
+    }
+    let base_o = i * count
+    let mut total: i32 = 0
+    let mut top: usize = 0
+    k = 0
+    while k < count && k < w.len {
+      let v = (w[k] / sum) * 16384.0
+      let iv = (v + (if v < 0.0 { -0.5 } else { 0.5 })) as i32
+      let oi = base_o + k
+      if oi < weights.len { weights[oi] = iv }
+      total = total + iv
+      let ti = base_o + top
+      if ti < weights.len && iv > weights[ti] {
+        top = k
+      }
+      k = k + 1
+    }
+    let ti = base_o + top
+    if ti < weights.len {
+      weights[ti] = weights[ti] + (16384 - total)
+    }
+    first_buf.push(first as u32)
+    i = i + 1
+  }
+  Taps { first: first_buf, count: count, weights: weights }
+}
+
+pub fn fitted(w: usize, h: usize, bw: usize, bh: usize) -> Size2 {
+  if w <= bw && h <= bh {
+    return Size2 { w: w, h: h }
+  }
+  let sx = (bw as f64) / (w as f64)
+  let sy = (bh as f64) / (h as f64)
+  let scale = if sx < sy { sx } else { sy }
+  let nw = base::max_usize(sat_usize(((w as f64) * scale) + 0.5), 1)
+  let nh = base::max_usize(sat_usize(((h as f64) * scale) + 0.5), 1)
+  Size2 { w: nw, h: nh }
+}
+
+pub linear struct Resize {
+  pub err: u32,
+  tx: Taps,
+  ty: Taps,
+  to_w: usize,
+  to_h: usize,
+  px: usize,
+  mid: Buf<i32>,
+  live: usize,
+  sums: Buf<i32>,
+  wide: Buf<i64>,
+  y: usize,
+  next: usize,
+  out: Buf<u8>,
+}
+
+impl Resize {
+  pub fn drop(move self) with { Alloc } {
+    self.tx.drop()
+    self.ty.drop()
+    self.mid.free()
+    self.sums.free()
+    self.wide.free()
+    self.out.free()
+  }
+}
+
+fn empty_resize(err: u32) -> Resize with { Alloc } {
+  Resize {
+    err: err,
+    tx: Taps { first: Buf<u32>::new(), count: 0, weights: Buf<i32>::new() },
+    ty: Taps { first: Buf<u32>::new(), count: 0, weights: Buf<i32>::new() },
+    to_w: 0,
+    to_h: 0,
+    px: 4,
+    mid: Buf<i32>::new(),
+    live: 1,
+    sums: Buf<i32>::new(),
+    wide: Buf<i64>::new(),
+    y: 0,
+    next: 0,
+    out: Buf<u8>::new(),
+  }
+}
+
+pub fn resize_new(from_w: usize, from_h: usize, span_w: f32, span_h: f32, to_w: usize, to_h: usize, deep: bool) -> Resize with { Alloc } {
+  if to_w == 0 || to_h == 0 { return empty_resize(base::ERR_ARGUMENT) }
+  let serr = base::sized(to_w, to_h)
+  if serr != base::ERR_OK { return empty_resize(serr) }
+  let tx = make_taps(from_w, span_w, to_w)
+  let ty = make_taps(from_h, span_h, to_h)
+  let mut live: usize = 1
+  let mut lo: usize = 0
+  let mut o: usize = 0
+  while o < to_h && o < ty.first.len {
+    while lo < ty.first.len && (ty.first[lo] as usize) + ty.count <= (ty.first[o] as usize) {
+      lo = lo + 1
+    }
+    let span_o = o - lo + 1
+    if span_o > live { live = span_o }
+    o = o + 1
+  }
+  let line = to_w * 4
+  let mut mid = Buf<i32>::new()
+  mid.resize(line, 0)
+  let mut sums = Buf<i32>::new()
+  let mut wide = Buf<i64>::new()
+  if deep { wide.resize(line * live, 8192) } else { sums.resize(line * live, 8192) }
+  let px: usize = if deep { 8 } else { 4 }
+  Resize {
+    err: base::ERR_OK,
+    tx: tx,
+    ty: ty,
+    to_w: to_w,
+    to_h: to_h,
+    px: px,
+    mid: mid,
+    live: live,
+    sums: sums,
+    wide: wide,
+    y: 0,
+    next: 0,
+    out: base::bytes_zero(to_w * px),
+  }
+}
+
+// The four inner loops below read and write by address: each checks once, for all of a row, that
+// what it will touch is there.
+
+// The fourth byte of every pixel is 255.
+fn all_opaque(src: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i + 16 <= src.len {
+    let a = src.load_u64_le(i) & src.load_u64_le(i + 8)
+    if (a & 0xff000000ff000000) != 0xff000000ff000000 { return false }
+    i = i + 16
+  }
+  i = i + 3
+  while i < src.len {
+    if src[i] != 255 { return false }
+    i = i + 4
+  }
+  true
+}
+
+@inline
+fn clamp_to(v: i32, top: i32) -> i32 {
+  if v < 0 { 0 } else if v > top { top } else { v }
+}
+
+fn across_8(first: Slice<u32>, weights: Slice<i32>, cnt: usize, to: usize, src: Slice<u8>, inout mid: Buf<i32>) with { Unsafe, Ffi } {
+  if to > first.len || to * cnt > weights.len || to * 4 > mid.len { return }
+  let opaque = all_opaque(src)
+  let sp = Ffi.slice_ptr(src) as usize
+  let mut wp = Ffi.slice_ptr(weights) as usize
+  let mut mp = Ffi.slice_ptr(mid.as_slice()) as usize
+  let mut x: usize = 0
+  while x < to && x < first.len {
+    let f = first[x] as usize
+    if (f + cnt) * 4 > src.len { return }
+    let mut p = sp + f * 4
+    let end = wp + cnt * 4
+    if opaque {
+      let mut r: i32 = 8192
+      let mut g: i32 = 8192
+      let mut b: i32 = 8192
+      while wp < end {
+        let k = __mem_load_u32(wp, 0) as i32
+        let v = __mem_load_u32(p, 0)
+        r = r + k * ((v & 255) as i32)
+        g = g + k * (((v >> 8) & 255) as i32)
+        b = b + k * (((v >> 16) & 255) as i32)
+        p = p + 4
+        wp = wp + 4
+      }
+      __mem_store_u32(mp, 0, clamp_to(r >> 14, 255) as u32)
+      __mem_store_u32(mp + 4, 0, clamp_to(g >> 14, 255) as u32)
+      __mem_store_u32(mp + 8, 0, clamp_to(b >> 14, 255) as u32)
+      __mem_store_u32(mp + 12, 0, 255)
+    } else {
+      let mut r: i64 = 0
+      let mut g: i64 = 0
+      let mut b: i64 = 0
+      let mut a: i64 = 0
+      while wp < end {
+        let k = __mem_load_u32(wp, 0) as i32
+        let v = __mem_load_u32(p, 0)
+        let ka = (k * ((v >> 24) as i32)) as i64
+        r = r + ka * ((v & 255) as i64)
+        g = g + ka * (((v >> 8) & 255) as i64)
+        b = b + ka * (((v >> 16) & 255) as i64)
+        a = a + ka
+        p = p + 4
+        wp = wp + 4
+      }
+      __mem_store_u32(mp, 0, clamp_to((((r / 255) as i32) + 8192) >> 14, 255) as u32)
+      __mem_store_u32(mp + 4, 0, clamp_to((((g / 255) as i32) + 8192) >> 14, 255) as u32)
+      __mem_store_u32(mp + 8, 0, clamp_to((((b / 255) as i32) + 8192) >> 14, 255) as u32)
+      __mem_store_u32(mp + 12, 0, clamp_to(((a as i32) + 8192) >> 14, 255) as u32)
+    }
+    mp = mp + 16
+    x = x + 1
+  }
+}
+
+fn across_16(first: Slice<u32>, weights: Slice<i32>, cnt: usize, to: usize, src: Slice<u8>, inout mid: Buf<i32>) with { Unsafe, Ffi } {
+  if to > first.len || to * cnt > weights.len || to * 4 > mid.len { return }
+  let sp = Ffi.slice_ptr(src) as usize
+  let mut wp = Ffi.slice_ptr(weights) as usize
+  let mut mp = Ffi.slice_ptr(mid.as_slice()) as usize
+  let mut x: usize = 0
+  while x < to && x < first.len {
+    let f = first[x] as usize
+    if (f + cnt) * 8 > src.len { return }
+    let mut p = sp + f * 8
+    let end = wp + cnt * 4
+    let mut s0: i64 = 0
+    let mut s1: i64 = 0
+    let mut s2: i64 = 0
+    let mut s3: i64 = 0
+    while wp < end {
+      let k = (__mem_load_u32(wp, 0) as i32) as i64
+      let v = __mem_load_u64(p, 0)
+      let ka = k * ((v >> 48) as i64)
+      s0 = s0 + ka * ((v & 0xffff) as i64)
+      s1 = s1 + ka * (((v >> 16) & 0xffff) as i64)
+      s2 = s2 + ka * (((v >> 32) & 0xffff) as i64)
+      s3 = s3 + ka
+      p = p + 8
+      wp = wp + 4
+    }
+    __mem_store_u32(mp, 0, base::clamp_i64((s0 / 65535 + 8192) >> 14, 0, 65535) as u32)
+    __mem_store_u32(mp + 4, 0, base::clamp_i64((s1 / 65535 + 8192) >> 14, 0, 65535) as u32)
+    __mem_store_u32(mp + 8, 0, base::clamp_i64((s2 / 65535 + 8192) >> 14, 0, 65535) as u32)
+    __mem_store_u32(mp + 12, 0, base::clamp_i64((s3 + 8192) >> 14, 0, 65535) as u32)
+    mp = mp + 16
+    x = x + 1
+  }
+}
+
+// `weight` times the row `mid`, added to the sums from place `at` on.
+fn add_8(inout sums: Buf<i32>, at: usize, mid: Slice<i32>, weight: i32) with { Unsafe, Ffi } {
+  if at + mid.len > sums.len { return }
+  let mut s = (Ffi.slice_ptr(sums.as_slice()) as usize) + at * 4
+  let mut p = Ffi.slice_ptr(mid) as usize
+  let end = p + mid.len * 4
+  while p + 16 <= end {
+    __mem_store_u32(s, 0, ((__mem_load_u32(s, 0) as i32) + weight * (__mem_load_u32(p, 0) as i32)) as u32)
+    __mem_store_u32(s + 4, 0, ((__mem_load_u32(s + 4, 0) as i32) + weight * (__mem_load_u32(p + 4, 0) as i32)) as u32)
+    __mem_store_u32(s + 8, 0, ((__mem_load_u32(s + 8, 0) as i32) + weight * (__mem_load_u32(p + 8, 0) as i32)) as u32)
+    __mem_store_u32(s + 12, 0, ((__mem_load_u32(s + 12, 0) as i32) + weight * (__mem_load_u32(p + 12, 0) as i32)) as u32)
+    s = s + 16
+    p = p + 16
+  }
+}
+
+fn add_16(inout sums: Buf<i64>, at: usize, mid: Slice<i32>, weight: i64) with { Unsafe, Ffi } {
+  if at + mid.len > sums.len { return }
+  let mut s = (Ffi.slice_ptr(sums.as_slice()) as usize) + at * 8
+  let mut p = Ffi.slice_ptr(mid) as usize
+  let end = p + mid.len * 4
+  while p < end {
+    __mem_store_u64(s, 0, ((__mem_load_u64(s, 0) as i64) + weight * ((__mem_load_u32(p, 0) as i32) as i64)) as u64)
+    s = s + 8
+    p = p + 4
+  }
+}
+
+@inline
+fn undo_8(v: i32, a: i32) -> u32 {
+  let c = clamp_to(v >> 14, 255)
+  if a == 255 { return c as u32 }
+  if a == 0 { return 0 }
+  let u = (c * 255 + a / 2) / a
+  if u > 255 { 255 } else { u as u32 }
+}
+
+// A row's sums made pixels, and the sums what they begin as.
+fn settle_8(inout sums: Buf<i32>, at: usize, line: usize, inout out: Buf<u8>) {
+  let mut i: usize = 0
+  while i + 4 <= line {
+    let q = at + i
+    if q < sums.len && q + 1 < sums.len && q + 2 < sums.len && q + 3 < sums.len && i <= out.len && i + 4 <= out.len {
+      let a = clamp_to(sums[q + 3] >> 14, 255)
+      out.store_u32_le(i, undo_8(sums[q], a) | (undo_8(sums[q + 1], a) << 8) | (undo_8(sums[q + 2], a) << 16) | ((a as u32) << 24))
+      sums[q] = 8192
+      sums[q + 1] = 8192
+      sums[q + 2] = 8192
+      sums[q + 3] = 8192
+    }
+    i = i + 4
+  }
+}
+
+fn undo_16(v: i64, a: i64) -> u64 {
+  let c = base::clamp_i64(v >> 14, 0, 65535)
+  if a == 65535 { return c as u64 }
+  if a == 0 { return 0 }
+  let u = (c * 65535 + a / 2) / a
+  if u > 65535 { 65535 } else { u as u64 }
+}
+
+fn settle_16(inout sums: Buf<i64>, at: usize, line: usize, inout out: Buf<u8>) {
+  let mut i: usize = 0
+  while i + 4 <= line {
+    let q = at + i
+    let o = i * 2
+    if q < sums.len && q + 1 < sums.len && q + 2 < sums.len && q + 3 < sums.len && o <= out.len && o + 8 <= out.len {
+      let a = base::clamp_i64(sums[q + 3] >> 14, 0, 65535)
+      out.store_u64_le(o, undo_16(sums[q], a) | (undo_16(sums[q + 1], a) << 16) | (undo_16(sums[q + 2], a) << 32) | ((a as u64) << 48))
+      sums[q] = 8192
+      sums[q + 1] = 8192
+      sums[q + 2] = 8192
+      sums[q + 3] = 8192
+    }
+    i = i + 4
+  }
+}
+
+/// The next row of the picture comes in; whether a row of the result is settled is `resize_next`'s to say.
+fn resize_row(inout r: Resize, src: Slice<u8>) with { Unsafe, Ffi } {
+  if r.px == 8 {
+    across_16(r.tx.first.as_slice(), r.tx.weights.as_slice(), r.tx.count, r.to_w, src, inout r.mid)
+  } else {
+    across_8(r.tx.first.as_slice(), r.tx.weights.as_slice(), r.tx.count, r.to_w, src, inout r.mid)
+  }
+  let line = r.to_w * 4
+  let y = r.y
+  r.y = y + 1
+  let live = r.live
+  let cnt = r.ty.count
+  if live == 0 { return }
+  let mut o = r.next
+  while o < r.to_h && o < r.ty.first.len {
+    let f = r.ty.first[o] as usize
+    if f > y { break }
+    let wi = o * cnt + y - f
+    if y - f < cnt && wi < r.ty.weights.len {
+      let weight = r.ty.weights[wi]
+      let at = (o % live) * line
+      if r.px == 8 {
+        add_16(inout r.wide, at, r.mid.as_slice(), weight as i64)
+      } else {
+        add_8(inout r.sums, at, r.mid.as_slice(), weight)
+      }
+    }
+    o = o + 1
+  }
+}
+
+/// Settles the next row of the result into `out`, if nothing more is to come to it.
+fn resize_next(inout r: Resize) -> bool {
+  let n = r.next
+  if n >= r.to_h || n >= r.ty.first.len || r.live == 0 { return false }
+  if (r.ty.first[n] as usize) + r.ty.count != r.y { return false }
+  let line = r.to_w * 4
+  let at = (n % r.live) * line
+  if r.px == 8 {
+    settle_16(inout r.wide, at, line, inout r.out)
+  } else {
+    settle_8(inout r.sums, at, line, inout r.out)
+  }
+  r.next = n + 1
+  true
+}
+
+// -----------------------------------------------------------------------------
+// Where a decoder puts its rows, top to bottom as they are stored: shrunk to fit if that was asked,
+// and turned upright, as they come. The picture itself is the decoder's (`sink_image`).
+
+pub linear struct Sink {
+  pub err: u32,
+  deep: bool,
+  turn: u8,
+  has_shrink: bool,
+  shrink: Resize,
+  y: usize,
+  size_w: usize,
+  size_h: usize,
+}
+
+impl Sink {
+  pub fn drop(move self) with { Alloc } {
+    self.shrink.drop()
+  }
+}
+
+/// One that takes nothing: `err` says why.
+pub fn sink_none(err: u32) -> Sink with { Alloc } {
+  Sink { err: err, deep: false, turn: 1, has_shrink: false, shrink: empty_resize(err), y: 0, size_w: 0, size_h: 0 }
+}
+
+pub fn sink_scaled(
+  rows_w: usize,
+  rows_h: usize,
+  span_w: f32,
+  span_h: f32,
+  w: usize,
+  h: usize,
+  deep: bool,
+  fit_in: usize,
+  turn: u8,
+) -> Sink with { Alloc } {
+  let fit = if fit_in == 0 { 0xffffffff } else { fit_in }
+  let sz = fitted(w, h, fit, fit)
+  let exact = rows_w == sz.w && rows_h == sz.h && span_w == (sz.w as f32) && span_h == (sz.h as f32)
+  let shrink = if exact { empty_resize(base::ERR_OK) } else { resize_new(rows_w, rows_h, span_w, span_h, sz.w, sz.h, deep) }
+  Sink {
+    err: shrink.err, deep: deep, turn: turn, has_shrink: !exact, shrink: shrink, y: 0, size_w: sz.w, size_h: sz.h,
+  }
+}
+
+pub fn sink_new(w: usize, h: usize, deep: bool, fit: usize, turn: u8) -> Sink with { Alloc } {
+  sink_scaled(w, h, w as f32, h as f32, w, h, deep, fit, turn)
+}
+
+/// The picture the sink's rows go to (`sink_row`).
+pub fn sink_image(s: Sink) -> base::Image with { Alloc } {
+  if s.err != base::ERR_OK { return base::img_err(s.err) }
+  let ow = if s.turn >= 5 { s.size_h } else { s.size_w }
+  let oh = if s.turn >= 5 { s.size_w } else { s.size_h }
+  if s.deep { base::img_new_deep(ow, oh) } else { base::img_new(ow, oh) }
+}
+
+/// A row's bytes put in the picture at `at`.
+pub fn put_bytes(inout out: Buf<u8>, at: usize, row: Slice<u8>) {
+  if at > out.len || at + row.len > out.len { return }
+  let mut i: usize = 0
+  let mut o = at
+  while i + 8 <= row.len && o <= out.len && o + 8 <= out.len {
+    out.store_u64_le(o, row.load_u64_le(i))
+    i = i + 8
+    o = o + 8
+  }
+  while i < row.len && o < out.len {
+    out[o] = row[i]
+    i = i + 1
+    o = o + 1
+  }
+}
+
+// A row's pixels, `n` of them from `from`, each `px` bytes, to places `step` bytes one from the next.
+pub fn spread(inout out: Buf<u8>, at_in: usize, step: usize, row: Slice<u8>, from: usize, n: usize, px: usize) {
+  let mut at = at_in
+  let mut i = from
+  let end = from + n * px
+  if end > row.len { return }
+  if px == 8 {
+    while i < end && i <= row.len && i + 8 <= row.len {
+      if at <= out.len && at + 8 <= out.len { out.store_u64_le(at, row.load_u64_le(i)) }
+      at = at + step
+      i = i + 8
+    }
+    return
+  }
+  while i < end && i <= row.len && i + 4 <= row.len {
+    if at <= out.len && at + 4 <= out.len { out.store_u32_le(at, row.load_u32_le(i)) }
+    at = at + step
+    i = i + 4
+  }
+}
+
+// Row `y` of a picture stored `w` by `h` (its bytes at `from`), put where orientation `turn` says it stands.
+fn keep_row(inout out: Buf<u8>, px: usize, turn: u8, w: usize, h: usize, y: usize, row: Slice<u8>, from: usize) {
+  if y >= h || w == 0 || from + w * px > row.len || from > row.len { return }
+  if turn <= 1 || turn == 4 || turn > 8 {
+    let dy = if turn == 4 { h - 1 - y } else { y }
+    let to = from + w * px
+    if from <= to && to <= row.len { put_bytes(inout out, dy * w * px, row[from..to]) }
+    return
+  }
+  // (The result is `w` across for a mirror or a half turn, `h` for a quarter turn.)
+  let last = w - 1
+  if turn == 2 { spread(inout out, (y * w + last) * px, 0 - px, row, from, w, px) }
+  else if turn == 3 { spread(inout out, ((h - 1 - y) * w + last) * px, 0 - px, row, from, w, px) }
+  else if turn == 5 { spread(inout out, y * px, h * px, row, from, w, px) }
+  else if turn == 6 { spread(inout out, (h - 1 - y) * px, h * px, row, from, w, px) }
+  else if turn == 7 { spread(inout out, (last * h + h - 1 - y) * px, 0 - h * px, row, from, w, px) }
+  else { spread(inout out, (last * h + y) * px, 0 - h * px, row, from, w, px) }
+}
+
+pub fn sink_row(inout s: Sink, inout out: base::Image, src: Slice<u8>) with { Unsafe, Ffi } {
+  let px: usize = if s.deep { 8 } else { 4 }
+  if !s.has_shrink {
+    keep_row(inout out.data, px, s.turn, s.size_w, s.size_h, s.y, src, 0)
+    s.y = s.y + 1
+    return
+  }
+  resize_row(inout s.shrink, src)
+  while resize_next(inout s.shrink) {
+    keep_row(inout out.data, px, s.turn, s.size_w, s.size_h, s.y, s.shrink.out.as_slice(), 0)
+    s.y = s.y + 1
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Whole-image operations
+
+pub fn resize(im: base::Image, w: usize, h: usize) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let px = base::img_px(im)
+  let mut r = resize_new(im.w, im.h, im.w as f32, im.h as f32, w, h, px == 8)
+  defer { r.drop() }
+  if r.err != base::ERR_OK { return base::img_err(r.err) }
+  let mut out = base::img_like(im, w, h)
+  let line = im.w * px
+  let mut made: usize = 0
+  let mut at: usize = 0
+  while at < at + line && at + line <= im.data.len {
+    resize_row(inout r, im.data.as_slice()[at..at + line])
+    while resize_next(inout r) {
+      put_bytes(inout out.data, made * w * px, r.out.as_slice())
+      made = made + 1
+    }
+    at = at + line
+  }
+  out
+}
+
+pub fn crop(im: base::Image, x: usize, y: usize, w: usize, h: usize) -> base::Image with { Alloc } {
+  crop_of(im.data.as_slice(), im.w, im.h, base::img_px(im), x, y, w, h)
+}
+
+/// The same of `all`, the bytes of a picture `all_w` by `all_h` of `px` bytes a pixel.
+pub fn crop_of(all: Slice<u8>, all_w: usize, all_h: usize, px: usize, x: usize, y: usize, w: usize, h: usize) -> base::Image with { Alloc } {
+  if w == 0 || h == 0 || x + w > all_w || y + h > all_h {
+    return base::img_err(base::ERR_ARGUMENT)
+  }
+  let mut d = Buf<u8>::with_cap(w * h * px)
+  let mut r: usize = 0
+  while r < h {
+    let from = ((y + r) * all_w + x) * px
+    let to = from + w * px
+    if from <= to && to <= all.len { d.extend_slice(all[from..to]) }
+    r = r + 1
+  }
+  base::Image { err: base::ERR_OK, w: w, h: h, data: d }
+}
+
+/// `all`, the bytes of a picture of `px` bytes a pixel, top to bottom.
+pub fn flip_of(all: Slice<u8>, w: usize, h: usize, px: usize) -> base::Image with { Alloc } {
+  let mut d = Buf<u8>::with_cap(all.len)
+  let mut y = h
+  while y > 0 {
+    y = y - 1
+    let from = y * w * px
+    let to = from + w * px
+    if from <= to && to <= all.len { d.extend_slice(all[from..to]) }
+  }
+  base::Image { err: base::ERR_OK, w: w, h: h, data: d }
+}
+
+/// Left to right.
+pub fn mirror_in_place(inout im: base::Image) {
+  let px = base::img_px(im)
+  let stride = im.w * px
+  let mut y: usize = 0
+  while y < im.h {
+    let mut a = y * stride
+    let mut b = a + stride
+    if px == 8 {
+      while a + 16 <= b {
+        b = b - 8
+        if a <= im.data.len && a + 8 <= im.data.len && b <= im.data.len && b + 8 <= im.data.len {
+          let t = im.data.load_u64_le(a)
+          im.data.store_u64_le(a, im.data.load_u64_le(b))
+          im.data.store_u64_le(b, t)
+        }
+        a = a + 8
+      }
+    } else {
+      while a + 8 <= b {
+        b = b - 4
+        if a <= im.data.len && a + 4 <= im.data.len && b <= im.data.len && b + 4 <= im.data.len {
+          let t = im.data.load_u32_le(a)
+          im.data.store_u32_le(a, im.data.load_u32_le(b))
+          im.data.store_u32_le(b, t)
+        }
+        a = a + 4
+      }
+    }
+    y = y + 1
+  }
+}
+
+/// Top to bottom.
+pub fn flip_in_place(inout im: base::Image) {
+  let stride = im.w * base::img_px(im)
+  let half = im.h / 2
+  let mut y: usize = 0
+  while y < half {
+    let mut a = y * stride
+    let mut b = (im.h - 1 - y) * stride
+    let end = a + stride
+    while a + 8 <= end {
+      if a <= im.data.len && a + 8 <= im.data.len && b <= im.data.len && b + 8 <= im.data.len {
+        let t = im.data.load_u64_le(a)
+        im.data.store_u64_le(a, im.data.load_u64_le(b))
+        im.data.store_u64_le(b, t)
+      }
+      a = a + 8
+      b = b + 8
+    }
+    if a < end && a <= im.data.len && a + 4 <= im.data.len && b <= im.data.len && b + 4 <= im.data.len {
+      let t = im.data.load_u32_le(a)
+      im.data.store_u32_le(a, im.data.load_u32_le(b))
+      im.data.store_u32_le(b, t)
+    }
+    y = y + 1
+  }
+}
+
+/// `quarters` quarter turns clockwise.
+pub fn rotate(move im: base::Image, quarters: u32) -> base::Image with { Alloc } {
+  let q = quarters % 4
+  if im.err != base::ERR_OK || q == 0 { return im }
+  if q == 2 {
+    mirror_in_place(inout im)
+    flip_in_place(inout im)
+    return im
+  }
+  let px = base::img_px(im)
+  let mut out = base::img_like(im, im.h, im.w)
+  let mut y: usize = 0
+  while y < im.h {
+    keep_row(inout out.data, px, if q == 1 { 6 } else { 8 }, im.w, im.h, y, im.data.as_slice(), y * im.w * px)
+    y = y + 1
+  }
+  im.drop()
+  out
+}
+
+/// EXIF orientation: 1 is upright; the rest are quarter turns and mirrors.
+pub fn upright(move im: base::Image, turn: u8) -> base::Image with { Alloc } {
+  let mut out = rotate(move im, if turn == 3 { 2 } else if turn >= 5 && turn <= 7 { 1 } else if turn == 8 { 3 } else { 0 })
+  if out.err != base::ERR_OK { return out }
+  if turn == 2 || turn == 5 { mirror_in_place(inout out) }
+  if turn == 4 || turn == 7 { flip_in_place(inout out) }
+  out
+}
+
+/// A whole picture, put through a sink.
+pub fn through(move im: base::Image, fit: usize, turn: u8) -> base::Image with { Alloc, Unsafe, Ffi } {
+  if im.err != base::ERR_OK { return im }
+  if fit == 0 || (im.w <= fit && im.h <= fit) { return upright(move im, turn) }
+  let mut s = sink_new(im.w, im.h, base::img_deep(im), fit, turn)
+  let mut out = sink_image(s)
+  let line = im.w * base::img_px(im)
+  let mut at: usize = 0
+  while out.err == base::ERR_OK && at < at + line && at + line <= im.data.len {
+    sink_row(inout s, inout out, im.data.as_slice()[at..at + line])
+    at = at + line
+  }
+  s.drop()
+  im.drop()
+  out
+}
+
+fn sqrt_f32_newton(v: f32) -> f32 {
+  let mut x: f32 = if v > 1.0 { v } else { 1.0 }
+  let mut i: usize = 0
+  while i < 40 {
+    x = 0.5 * (x + v / x)
+    i = i + 1
+  }
+  x
+}
+
+// One box blur of `n` pixels at `src`, `step` bytes one from the next, to those at `dst` as far
+// apart; the edge pixel stands in for what is past it. (`all`: 8 sums for the four channels, two
+// to a 64-bit number, so that they are kept together. Each is less than 2^20.)
+fn box_line(src: usize, dst: usize, step: usize, n: usize, r: usize) with { Unsafe } {
+  let width: u64 = (2 * r + 1) as u64
+  if width == 0 || n == 0 { return }
+  let inv: u64 = ((16777216 as u64) / width) + 1
+  let half: u64 = width / 2
+  let last = src + (n - 1) * step
+  // The first sum: the first pixel for each place before it, and it, and those after it.
+  let first = pairs(__mem_load_u32(src, 0))
+  let first_hi = pairs(__mem_load_u32(src, 0) >> 8)
+  let mut lo: u64 = first * ((r + 1) as u64)
+  let mut hi: u64 = first_hi * ((r + 1) as u64)
+  let mut ahead = src
+  let mut k: usize = 0
+  while k < r {
+    if ahead < last { ahead = ahead + step }
+    let v = __mem_load_u32(ahead, 0)
+    lo = lo + pairs(v)
+    hi = hi + pairs(v >> 8)
+    k = k + 1
+  }
+  let mut behind = src
+  let mut to = dst
+  let mut i: usize = 0
+  while i < n {
+    let a = (((lo & 0xffffffff) + half) * inv) >> 24
+    let b = (((hi & 0xffffffff) + half) * inv) >> 24
+    let c = (((lo >> 32) + half) * inv) >> 24
+    let d = (((hi >> 32) + half) * inv) >> 24
+    let v = (if a > 255 { 255 } else { a }) | ((if b > 255 { 255 } else { b }) << 8)
+      | ((if c > 255 { 255 } else { c }) << 16) | ((if d > 255 { 255 } else { d }) << 24)
+    __mem_store_u32(to, 0, v as u32)
+    to = to + step
+    if ahead < last { ahead = ahead + step }
+    let on = __mem_load_u32(ahead, 0)
+    let off = __mem_load_u32(behind, 0)
+    lo = lo + pairs(on) - pairs(off)
+    hi = hi + pairs(on >> 8) - pairs(off >> 8)
+    if i >= r && behind < last { behind = behind + step }
+    i = i + 1
+  }
+}
+
+// The first and third bytes of `v`, 32 bits apart.
+@inline
+fn pairs(v: u32) -> u64 { ((v & 255) as u64) | ((((v >> 16) & 255) as u64) << 32) }
+
+pub fn blur(inout im: base::Image, sigma: f32) -> u32 with { Alloc, Unsafe, Ffi } {
+  if sigma != sigma || sigma < 0.0 || sigma > 1000.0 { return base::ERR_ARGUMENT }
+  if base::img_deep(im) { return base::ERR_DEEP }
+  if sigma < 0.1 { return base::ERR_OK }
+  // Three box widths whose variances add up to sigma squared.
+  let ideal = sqrt_f32_newton(12.0 * sigma * sigma / 3.0 + 1.0)
+  let mut lo = sat_usize(ideal as f64)
+  if (lo & 1) == 0 && lo > 0 { lo = lo - 1 }
+  if lo < 1 { lo = 1 }
+  let lof = lo as f32
+  let m = sat_usize(((12.0 * sigma * sigma - ((3 * lo * lo + 12 * lo + 9) as f32)) / (-4.0 * lof - 4.0) + 0.5) as f64)
+  // Colour weighted by alpha while it is blurred.
+  let opaque = all_opaque(im.data.as_slice())
+  if !opaque { premultiply(inout im.data) }
+  let mut other = base::bytes_zero(im.data.len)
+  defer { other.free() }
+  let iw = im.w
+  let ih = im.h
+  if im.data.len < iw * ih * 4 { return base::ERR_ARGUMENT }
+  let here = Ffi.slice_ptr(im.data.as_slice()) as usize
+  let there = Ffi.slice_ptr(other.as_slice()) as usize
+  let mut pass: usize = 0
+  while pass < 3 {
+    let r = (if pass < m { lo } else { lo + 2 }) / 2
+    let mut y: usize = 0
+    while y < ih {
+      box_line(here + y * iw * 4, there + y * iw * 4, 4, iw, r)
+      y = y + 1
+    }
+    let mut x: usize = 0
+    while x < iw {
+      box_line(there + x * 4, here + x * 4, iw * 4, ih, r)
+      x = x + 1
+    }
+    pass = pass + 1
+  }
+  if !opaque { unmultiply(inout im.data) }
+  base::ERR_OK
+}
+
+fn premultiply(inout d: Buf<u8>) {
+  let mut i: usize = 0
+  while i + 4 <= d.len {
+    let v = d.load_u32_le(i)
+    let a = v >> 24
+    if a != 255 {
+      d.store_u32_le(i, (((v & 255) * a + 127) / 255) | ((((v >> 8) & 255) * a + 127) / 255 << 8) | ((((v >> 16) & 255) * a + 127) / 255 << 16) | (a << 24))
+    }
+    i = i + 4
+  }
+}
+
+fn unmultiply(inout d: Buf<u8>) {
+  let mut i: usize = 0
+  while i + 4 <= d.len {
+    let v = d.load_u32_le(i)
+    let a = v >> 24
+    if a > 0 && a < 255 {
+      let r = ((v & 255) * 255 + a / 2) / a
+      let g = (((v >> 8) & 255) * 255 + a / 2) / a
+      let b = (((v >> 16) & 255) * 255 + a / 2) / a
+      d.store_u32_le(i, (if r > 255 { 255 } else { r }) | ((if g > 255 { 255 } else { g }) << 8) | ((if b > 255 { 255 } else { b }) << 16) | (a << 24))
+    }
+    i = i + 4
+  }
+}
+
+pub fn invert_in_place(inout im: base::Image) {
+  let deep = base::img_deep(im)
+  let mask: u64 = if deep { 0x0000ffffffffffff } else { 0x00ffffff00ffffff }
+  let mut i: usize = 0
+  while i + 8 <= im.data.len {
+    im.data.store_u64_le(i, im.data.load_u64_le(i) ^ mask)
+    i = i + 8
+  }
+  if i + 4 <= im.data.len { im.data.store_u32_le(i, im.data.load_u32_le(i) ^ 0x00ffffff) }
+}
+
+// Whether two colours are as near as `tol` in every channel.
+@inline
+fn near(a: u32, b: u32, tol: u32) -> bool {
+  let mut x = a
+  let mut y = b
+  if x == y { return true }
+  let mut c: u32 = 0
+  while c < 4 {
+    let p = x & 255
+    let q = y & 255
+    if (if p > q { p - q } else { q - p }) > tol { return false }
+    x = x >> 8
+    y = y >> 8
+    c = c + 1
+  }
+  true
+}
+
+fn fill_go(d: Slice<u8>, inout seen: Buf<u8>, inout todo: Buf<u32>, j: usize, from: u32, tol: u32) with { Alloc } {
+  if j >= seen.len || seen[j] != 0 { return }
+  let at = j * 4
+  if at > d.len || at + 4 > d.len || !near(d.load_u32_le(at), from, tol) { return }
+  seen[j] = 1
+  todo.push(j as u32)
+}
+
+pub fn fill_in_place(inout im: base::Image, x: usize, y: usize, r0: u8, g0: u8, b0: u8, a0: u8, tol: u8) -> u32 with { Alloc } {
+  if x >= im.w || y >= im.h { return base::ERR_ARGUMENT }
+  if base::img_deep(im) { return base::ERR_DEEP }
+  let w = im.w
+  let h = im.h
+  if w == 0 || h == 0 { return base::ERR_ARGUMENT }
+  let start = y * w + x
+  let s4 = start * 4
+  if s4 > im.data.len || s4 + 4 > im.data.len { return base::ERR_ARGUMENT }
+  let from = im.data.load_u32_le(s4)
+  let rgba = (r0 as u32) | ((g0 as u32) << 8) | ((b0 as u32) << 16) | ((a0 as u32) << 24)
+  let mut seen = base::bytes_zero(w * h)
+  let mut todo = Buf<u32>::new()
+  defer { seen.free(); todo.free() }
+  todo.push(start as u32)
+  if start < seen.len { seen[start] = 1 }
+  while todo.len > 0 {
+    let i = todo.pop() as usize
+    let i4 = i * 4
+    if i4 <= im.data.len && i4 + 4 <= im.data.len { im.data.store_u32_le(i4, rgba) }
+    let px = i % w
+    if px > 0 { fill_go(im.data.as_slice(), inout seen, inout todo, i - 1, from, tol as u32) }
+    if px + 1 < w { fill_go(im.data.as_slice(), inout seen, inout todo, i + 1, from, tol as u32) }
+    if i >= w { fill_go(im.data.as_slice(), inout seen, inout todo, i - w, from, tol as u32) }
+    if i + w < w * h { fill_go(im.data.as_slice(), inout seen, inout todo, i + w, from, tol as u32) }
+  }
+  base::ERR_OK
+}
+
+// Cut to `lo` and `hi`, and 0 when it is not a number.
+@inline
+fn whole_f32(v: f32, lo: f32, hi: f32) -> f32 { if v >= hi { hi } else if v > lo { v } else { 0.0 } }
+
+pub fn adjust_in_place(inout im: base::Image, brightness: f32, contrast: f32, saturation: f32) {
+  let b = base::clamp_f32(brightness, -1.0, 1.0) * 255.0
+  let c = base::clamp_f32(contrast, -1.0, 1.0)
+  let s = base::clamp_f32(saturation, -1.0, 1.0) + 1.0
+  let denom = if 1.0 - c > (1.0 / 255.0) { 1.0 - c } else { 1.0 / 255.0 }
+  let slope = if c < 0.0 { 1.0 + c } else { 1.0 / denom }
+  if base::img_deep(im) {
+    let mut i: usize = 0
+    while i + 7 < im.data.len {
+      let r = (((im.data[i] as u16) | ((im.data[i + 1] as u16) << 8)) as f32) / 257.0
+      let g = (((im.data[i + 2] as u16) | ((im.data[i + 3] as u16) << 8)) as f32) / 257.0
+      let bl = (((im.data[i + 4] as u16) | ((im.data[i + 5] as u16) << 8)) as f32) / 257.0
+      let grey = 0.299 * r + 0.587 * g + 0.114 * bl
+      let xr = (grey + (r - grey) * s - 127.5) * slope + 127.5 + b
+      let xg = (grey + (g - grey) * s - 127.5) * slope + 127.5 + b
+      let xb = (grey + (bl - grey) * s - 127.5) * slope + 127.5 + b
+      let ur = whole_f32(xr * 257.0 + 0.5, 0.0, 65535.0) as u16
+      let ug = whole_f32(xg * 257.0 + 0.5, 0.0, 65535.0) as u16
+      let ub = whole_f32(xb * 257.0 + 0.5, 0.0, 65535.0) as u16
+      im.data[i] = (ur & 0xff) as u8
+      im.data[i + 1] = ((ur >> 8) & 0xff) as u8
+      im.data[i + 2] = (ug & 0xff) as u8
+      im.data[i + 3] = ((ug >> 8) & 0xff) as u8
+      im.data[i + 4] = (ub & 0xff) as u8
+      im.data[i + 5] = ((ub >> 8) & 0xff) as u8
+      i = i + 8
+    }
+    return
+  }
+  let mut i: usize = 0
+  while i + 3 < im.data.len {
+    let r = im.data[i] as f32
+    let g = im.data[i + 1] as f32
+    let bl = im.data[i + 2] as f32
+    let grey = 0.299 * r + 0.587 * g + 0.114 * bl
+    let xr = (grey + (r - grey) * s - 127.5) * slope + 127.5 + b
+    let xg = (grey + (g - grey) * s - 127.5) * slope + 127.5 + b
+    let xb = (grey + (bl - grey) * s - 127.5) * slope + 127.5 + b
+    im.data[i] = whole_f32(xr + 0.5, 0.0, 255.0) as u8
+    im.data[i + 1] = whole_f32(xg + 0.5, 0.0, 255.0) as u8
+    im.data[i + 2] = whole_f32(xb + 0.5, 0.0, 255.0) as u8
+    i = i + 4
+  }
+}

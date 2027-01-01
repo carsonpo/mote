@@ -1,0 +1,699 @@
+// compiler-fl/agents.fl — Agent metadata survey, `data-mote` control marking,
+// `agents.mote` parser & validator, and `agent.json` / `llms.txt` generator.
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "parse_expr.fl" as pe
+use "parse.fl" as prs
+use "stream.fl" as stm
+
+use "agents_survey.fl" as asv
+
+linear struct WordTok {
+  quoted: bool,
+  text: StrBuf,
+}
+
+impl WordTok {
+  fn drop(move self) with { Alloc } { self.text.free() }
+}
+
+linear struct LineWords {
+  ok: bool,
+  toks: Buf<WordTok>,
+}
+
+impl LineWords {
+  fn drop(move self) with { Alloc } { self.toks.free() }
+}
+
+fn is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 13 || b == 10 }
+
+fn parse_line_words(line: Slice<u8>) -> LineWords with { Alloc } {
+  let mut out = Buf<WordTok>::new()
+  let mut i: usize = 0
+  while i < line.len {
+    if is_ws(line[i]) {
+      i = i + 1
+    } else if line[i] == 47 && i + 1 < line.len && line[i + 1] == 47 {
+      break
+    } else if line[i] == 34 {
+      let mut s = StrBuf::new()
+      i = i + 1
+      let mut closed = false
+      while i < line.len {
+        let b = line[i]
+        if b == 34 { closed = true; i = i + 1; break }
+        if b == 92 && i + 1 < line.len {
+          let nx = line[i + 1]
+          s.push_byte(if nx == 110 { 10 } else { nx })
+          i = i + 2
+        } else {
+          s.push_byte(b)
+          i = i + 1
+        }
+      }
+      if !closed { s.free(); out.free(); return LineWords { ok: false, toks: Buf<WordTok>::new() } }
+      let wt = WordTok { quoted: true, text: s }
+      out.push(move wt)
+    } else {
+      let start = i
+      while i < line.len && !is_ws(line[i]) { i = i + 1 }
+      let wt = WordTok { quoted: false, text: mc::sb_of(line[start..i]) }
+      out.push(move wt)
+    }
+  }
+  LineWords { ok: true, toks: out }
+}
+
+fn push_agent_err(inout errs: dg::DiagList, file: Slice<u8>, line: u32, msg: Slice<u8>, fix: Slice<u8>) with { Alloc } {
+  let idx = dg::diags_push_fix(inout errs, line + 1, 1, "H099", msg, fix)
+  dg::diags_set_file(inout errs, idx, file)
+}
+
+pub fn read_notes_text(
+  path_str: Slice<u8>,
+  text: Slice<u8>,
+  s: asv::Survey,
+  inout errs: dg::DiagList,
+) -> asv::Notes with { Alloc } {
+  let mut n = asv::notes_new()
+  let mut line_no: u32 = 0
+  let mut pos: usize = 0
+  while pos <= text.len {
+    let start = pos
+    while pos < text.len && text[pos] != 10 { pos = pos + 1 }
+    let mut end = pos
+    if pos > start && pos <= text.len {
+      let pm1 = pos - 1
+      if pm1 < text.len && text[pm1] == 13 { end = pm1 }
+    }
+    let line = if start <= end && end <= text.len { text[start..end] } else { "" }
+    pos = pos + 1
+    let lw = parse_line_words(line)
+    if !lw.ok {
+      push_agent_err(inout errs, path_str, line_no, "a string is not closed", "close it with \"")
+      lw.drop()
+      line_no = line_no + 1; continue
+    }
+    if lw.toks.len == 0 {
+      lw.drop()
+      line_no = line_no + 1; continue
+    }
+    let indented = line.len > 0 && line[0] == 32
+    if indented {
+      if n.flows.len > 0 && lw.toks[0].quoted {
+        let last = n.flows.len - 1
+        if last < n.flows.len {
+          n.flows[last].steps.push(mc::sb_of(lw.toks[0].text.as_slice()))
+        }
+      } else {
+        push_agent_err(inout errs, path_str, line_no,
+          "an indented line is a step of the `flow` above it, as a string",
+          "flow \"Name\", then each step as \"…\" indented under it")
+      }
+      lw.drop()
+      line_no = line_no + 1; continue
+    }
+    let kind = lw.toks[0].text.as_slice()
+    if dg::slice_eq(kind, "about") || dg::slice_eq(kind, "note") || dg::slice_eq(kind, "flow") {
+      if lw.toks.len >= 2 && lw.toks[1].quoted {
+        let txt = lw.toks[1].text.as_slice()
+        if dg::slice_eq(kind, "about") {
+          n.has_about = true; n.about.clear(); n.about.push_str(txt)
+        } else if dg::slice_eq(kind, "note") {
+          n.notes.push(mc::sb_of(txt))
+        } else {
+          let fl = asv::FlowNote { name: mc::sb_of(txt), steps: Buf<StrBuf>::new() }
+          n.flows.push(move fl)
+        }
+      } else {
+        let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(kind); msg.push_str("` takes a string")
+        let mut fix = StrBuf::new(); fix.push_str(kind); fix.push_str(" \"…\"")
+        push_agent_err(inout errs, path_str, line_no, msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+      }
+    } else if dg::slice_eq(kind, "action") || dg::slice_eq(kind, "state") || dg::slice_eq(kind, "server")
+      || dg::slice_eq(kind, "route") || dg::slice_eq(kind, "model")
+    {
+      if lw.toks.len < 2 {
+        let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(kind); msg.push_str("` needs a name")
+        let mut fix = StrBuf::new(); fix.push_str(kind); fix.push_str(" name \"what it is for\"")
+        push_agent_err(inout errs, path_str, line_no, msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+      } else {
+        let quoted = lw.toks[1].quoted
+        let name = lw.toks[1].text.as_slice()
+        let mut known = false
+        if dg::slice_eq(kind, "action") {
+          let mut k: usize = 0
+          while k < s.actions.len { if dg::slice_eq(s.actions[k].name.as_slice(), name) { known = true; break }; k = k + 1 }
+        } else if dg::slice_eq(kind, "state") {
+          let mut k: usize = 0
+          while k < s.state.len { if dg::slice_eq(s.state[k].name.as_slice(), name) { known = true; break }; k = k + 1 }
+        } else if dg::slice_eq(kind, "server") {
+          let mut k: usize = 0
+          while k < s.server.len { if dg::slice_eq(s.server[k].name.as_slice(), name) { known = true; break }; k = k + 1 }
+        } else if dg::slice_eq(kind, "model") {
+          let mut k: usize = 0
+          while k < s.models.len { if dg::slice_eq(s.models[k].name.as_slice(), name) { known = true; break }; k = k + 1 }
+        } else {
+          known = quoted && mc::strbuf_has(s.routes.as_slice(), name)
+        }
+        if !known {
+          let mut have = StrBuf::new()
+          if dg::slice_eq(kind, "action") {
+            let mut k: usize = 0
+            while k < s.actions.len { if k > 0 { have.push_byte(32) }; have.push_str(s.actions[k].name.as_slice()); k = k + 1 }
+          } else if dg::slice_eq(kind, "state") {
+            let mut k: usize = 0
+            while k < s.state.len { if k > 0 { have.push_byte(32) }; have.push_str(s.state[k].name.as_slice()); k = k + 1 }
+          } else if dg::slice_eq(kind, "server") {
+            let mut k: usize = 0
+            while k < s.server.len { if k > 0 { have.push_byte(32) }; have.push_str(s.server[k].name.as_slice()); k = k + 1 }
+          } else if dg::slice_eq(kind, "model") {
+            let mut k: usize = 0
+            while k < s.models.len { if k > 0 { have.push_byte(32) }; have.push_str(s.models[k].name.as_slice()); k = k + 1 }
+          } else {
+            let mut k: usize = 0
+            while k < s.routes.len { if k > 0 { have.push_byte(32) }; have.push_str(s.routes[k].as_slice()); k = k + 1 }
+          }
+          let mut msg = StrBuf::new()
+          msg.push_str("the program has no "); msg.push_str(kind); msg.push_str(" `"); msg.push_str(name); msg.push_byte(96)
+          let mut fix = StrBuf::new(); fix.push_str("it has: "); fix.push_str(have.as_slice())
+          push_agent_err(inout errs, path_str, line_no, msg.as_slice(), fix.as_slice())
+          have.free(); msg.free(); fix.free()
+        } else {
+          let mut hidden = false
+          let mut k: usize = 2
+          while k < lw.toks.len {
+            if !lw.toks[k].quoted && dg::slice_eq(lw.toks[k].text.as_slice(), "hidden") { hidden = true; break }
+            k = k + 1
+          }
+          let mut has_txt = false
+          let mut txt = StrBuf::new()
+          if lw.toks.len >= 3 {
+            let idx2: usize = 2
+            if idx2 < lw.toks.len && lw.toks[idx2].quoted {
+              has_txt = true
+              txt.push_str(lw.toks[idx2].text.as_slice())
+            }
+          }
+          let sn = asv::SaidNote { kind: mc::sb_of(kind), name: mc::sb_of(name), has_text: has_txt, text: txt, hidden: hidden }
+          n.said.push(move sn)
+        }
+      }
+    } else {
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(kind); msg.push_str("` is not a line of agents.mote")
+      push_agent_err(inout errs, path_str, line_no, msg.as_slice(), "lines: about, note, flow, action, state, server, model, route")
+      msg.free()
+    }
+    lw.drop()
+    line_no = line_no + 1
+  }
+  n
+}
+
+pub fn read_notes_file(
+  has_dir: bool,
+  dir: Slice<u8>,
+  s: asv::Survey,
+  inout errs: dg::DiagList,
+  inout sources: Buf<StrBuf>,
+) -> asv::Notes with { Alloc, Fs, Ffi } {
+  if !has_dir { return asv::notes_new() }
+  let path = path_join(dir, "agents.mote")
+  let rd = read_file(path.as_slice())
+  match rd {
+    Ok(bytes) => {
+      sources.push(mc::sb_of(path.as_slice()))
+      let notes = read_notes_text(path.as_slice(), bytes.as_slice(), s, inout errs)
+      bytes.free()
+      path.free()
+      notes
+    }
+    Err(_) => {
+      path.free()
+      asv::notes_new()
+    }
+  }
+}
+
+// ---- `empty` & `describe` (`agent.json` + `llms.txt`) ----
+
+pub fn is_empty(s: asv::Survey, n: asv::Notes, marks: Slice<asv::MarkRec>) -> bool {
+  s.routes.len == 0 && s.actions.len == 0 && s.server.len == 0 && s.models.len == 0
+    && s.state.len == 0 && s.shortcuts.len == 0 && marks.len == 0
+    && !n.has_about && n.notes.len == 0 && n.flows.len == 0
+}
+
+fn find_said(n: asv::Notes, kind: Slice<u8>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < n.said.len {
+    if dg::slice_eq(n.said[i].kind.as_slice(), kind) && dg::slice_eq(n.said[i].name.as_slice(), name) {
+      return i as i64
+    }
+    i = i + 1
+  }
+  -1 as i64
+}
+
+fn push_params_json(inout o: StrBuf, ps: Slice<asv::NameTy>) with { Alloc } {
+  o.push_byte(91)
+  let mut i: usize = 0
+  while i < ps.len {
+    if i > 0 { o.push_byte(44) }
+    o.push_str("{\"name\":"); asv::push_jplain(inout o, ps[i].name.as_slice())
+    o.push_str(",\"type\":"); asv::push_jplain(inout o, ps[i].ty.as_slice()); o.push_byte(125)
+    i = i + 1
+  }
+  o.push_byte(93)
+}
+
+pub linear struct DescribeOut {
+  pub json: StrBuf,
+  pub text: StrBuf,
+}
+
+impl DescribeOut {
+  pub fn drop(move self) with { Alloc } { self.json.free(); self.text.free() }
+}
+
+fn note_is_hidden(n: asv::Notes, kind: Slice<u8>, name: Slice<u8>) -> bool {
+  let si = find_said(n, kind, name)
+  if si >= 0 {
+    let su = si as usize
+    if su < n.said.len { return n.said[su].hidden }
+  }
+  false
+}
+
+fn note_text_slice(n: asv::Notes, kind: Slice<u8>, name: Slice<u8>) -> StrBuf with { Alloc } {
+  let si = find_said(n, kind, name)
+  if si >= 0 {
+    let su = si as usize
+    if su < n.said.len && n.said[su].has_text { return mc::sb_of(n.said[su].text.as_slice()) }
+  }
+  StrBuf::new()
+}
+
+fn note_has_text(n: asv::Notes, kind: Slice<u8>, name: Slice<u8>) -> bool {
+  let si = find_said(n, kind, name)
+  if si >= 0 {
+    let su = si as usize
+    if su < n.said.len { return n.said[su].has_text }
+  }
+  false
+}
+
+fn push_params_sig(inout o: StrBuf, ps: Slice<asv::NameTy>) with { Alloc } {
+  let mut pk: usize = 0
+  while pk < ps.len {
+    if pk > 0 { o.push_str(", ") }
+    o.push_str(ps[pk].name.as_slice()); o.push_str(": ")
+    o.push_str(ps[pk].ty.as_slice())
+    pk = pk + 1
+  }
+}
+
+fn describe_model_one(
+  m: asv::ModelSaid,
+  n: asv::Notes,
+  inout mj: StrBuf,
+  inout msec: StrBuf,
+  inout first: bool,
+) with { Alloc } {
+  let nm = m.name.as_slice()
+  if note_is_hidden(n, "model", nm) { return }
+  if !first { mj.push_byte(44) }
+  first = false
+  mj.push_str("{\"name\":"); asv::push_jplain(inout mj, nm)
+  mj.push_str(",\"kept\":\""); mj.push_str(if m.is_local { "this browser" } else { "the back end" })
+  mj.push_str("\",\"fields\":"); push_params_json(inout mj, m.fields.as_slice())
+  mj.push_str(",\"calls\":[")
+  let mut ci: usize = 0
+  while ci < m.calls.len {
+    if ci > 0 { mj.push_byte(44) }
+    mj.push_str("{\"name\":"); asv::push_jplain(inout mj, m.calls[ci].op.as_slice())
+    mj.push_str(",\"takes\":"); asv::push_jplain(inout mj, m.calls[ci].takes.as_slice())
+    mj.push_str(",\"gives\":"); asv::push_jplain(inout mj, m.calls[ci].gives.as_slice())
+    if !m.is_local {
+      let mut cs = StrBuf::new()
+      cs.push_str("POST /rpc/"); cs.push_str(nm); cs.push_byte(46)
+      cs.push_str(m.calls[ci].op.as_slice()); cs.push_str(" with a JSON array of the arguments")
+      mj.push_str(",\"call\":"); asv::push_jplain(inout mj, cs.as_slice()); cs.free()
+      mj.push_str(",\"may\":"); asv::push_jplain(inout mj, m.calls[ci].who.as_slice())
+    }
+    mj.push_byte(125)
+    ci = ci + 1
+  }
+  mj.push_byte(93)
+  msec.push_str("\n**"); msec.push_str(nm); msec.push_str("**, kept ")
+  msec.push_str(if m.is_local { "in this browser (the page reads and writes it itself)" } else { "on the back end" })
+  if note_has_text(n, "model", nm) {
+    let wsb = note_text_slice(n, "model", nm)
+    let w = wsb.as_slice()
+    mj.push_str(",\"note\":"); asv::push_jplain(inout mj, w)
+    let mut wlen = w.len
+    while wlen > 0 {
+      let wm1 = wlen - 1
+      if wm1 < w.len && w[wm1] == 46 { wlen = wm1 } else { break }
+    }
+    msec.push_str(". ")
+    if wlen <= w.len { msec.push_str(w[0..wlen]) }
+    wsb.free()
+  }
+  mj.push_byte(125)
+  msec.push_str(". Its fields: ")
+  let mut fi: usize = 0
+  while fi < m.fields.len {
+    if fi > 0 { msec.push_str(", ") }
+    msec.push_str(m.fields[fi].name.as_slice()); msec.push_str(": ")
+    msec.push_str(m.fields[fi].ty.as_slice())
+    fi = fi + 1
+  }
+  msec.push_str("\n\n")
+  if !m.is_local && m.calls.len == 0 {
+    msec.push_str("- closed to the page: only the back end's own code reaches it\n")
+  }
+  if !m.is_local {
+    ci = 0
+    while ci < m.calls.len {
+      msec.push_str("- `POST /rpc/"); msec.push_str(nm); msec.push_byte(46)
+      msec.push_str(m.calls[ci].op.as_slice()); msec.push_str("` with `")
+      msec.push_str(m.calls[ci].takes.as_slice()); msec.push_str("` gives ")
+      msec.push_str(m.calls[ci].gives.as_slice()); msec.push_str(" (")
+      msec.push_str(m.calls[ci].who.as_slice()); msec.push_str(")\n")
+      ci = ci + 1
+    }
+  }
+}
+
+fn describe_flow_one(fl: asv::FlowNote, inout j: StrBuf, inout t: StrBuf) with { Alloc } {
+  j.push_str("{\"name\":"); asv::push_jplain(inout j, fl.name.as_slice()); j.push_str(",\"steps\":[")
+  t.push_str("\n**"); t.push_str(fl.name.as_slice()); t.push_str("**\n\n")
+  let mut k: usize = 0
+  while k < fl.steps.len {
+    if k > 0 { j.push_byte(44) }
+    asv::push_jplain(inout j, fl.steps[k].as_slice())
+    t.push_u64((k + 1) as u64); t.push_str(". "); t.push_str(fl.steps[k].as_slice()); t.push_byte(10)
+    k = k + 1
+  }
+  j.push_str("]}")
+}
+
+pub fn describe(title: Slice<u8>, s: asv::Survey, n: asv::Notes, marks: Slice<asv::MarkRec>) -> DescribeOut with { Alloc } {
+  let mut j = StrBuf::new()
+  j.push_str("{\"mote\":1,\"app\":"); asv::push_jplain(inout j, title)
+  let mut t = StrBuf::new()
+  t.push_str("# "); t.push_str(title); t.push_str("\n\n")
+  if n.has_about {
+    j.push_str(",\"about\":"); asv::push_jplain(inout j, n.about.as_slice())
+    t.push_str("> "); t.push_str(n.about.as_slice()); t.push_str("\n\n")
+  }
+  j.push_str(",\"how\":"); asv::push_jplain(inout j, asv::HOW)
+  t.push_str(asv::HOW)
+  t.push_str(" The same as data: the `<script id=\"mote-agent\">` block in the page, and `agent.json` beside it.\n")
+  let mut i: usize = 0
+  while i < n.notes.len {
+    t.push_byte(10); t.push_str(n.notes[i].as_slice()); t.push_byte(10)
+    i = i + 1
+  }
+
+  // Routes
+  let mut rj = StrBuf::new()
+  let mut rs = StrBuf::new()
+  let mut first = true
+  i = 0
+  while i < s.routes.len {
+    let r = s.routes[i].as_slice()
+    if !note_is_hidden(n, "route", r) {
+      if !first { rj.push_byte(44) }
+      first = false
+      rj.push_str("{\"path\":"); asv::push_jplain(inout rj, r)
+      rs.push_str("- `#"); rs.push_str(r); rs.push_byte(96)
+      if note_has_text(n, "route", r) {
+        let w = note_text_slice(n, "route", r)
+        rj.push_str(",\"note\":"); asv::push_jplain(inout rj, w.as_slice())
+        rs.push_str(": "); rs.push_str(w.as_slice())
+        w.free()
+      }
+      rj.push_byte(125); rs.push_byte(10)
+    }
+    i = i + 1
+  }
+  if !first {
+    j.push_str(",\"routes\":["); j.push_str(rj.as_slice()); j.push_byte(93)
+    t.push_str("\n## Pages\n\n"); t.push_str(rs.as_slice())
+  }
+  rj.free(); rs.free()
+
+  // Actions
+  let mut aj = StrBuf::new()
+  let mut asec = StrBuf::new()
+  first = true
+  i = 0
+  while i < s.actions.len {
+    let nm = s.actions[i].name.as_slice()
+    if !note_is_hidden(n, "action", nm) {
+      if !first { aj.push_byte(44) }
+      first = false
+      let mut on_page = false
+      let mut mk: usize = 0
+      while mk < marks.len { if dg::slice_eq(marks[mk].name.as_slice(), nm) { on_page = true; break }; mk = mk + 1 }
+      aj.push_str("{\"name\":"); asv::push_jplain(inout aj, nm)
+      aj.push_str(",\"params\":"); push_params_json(inout aj, s.actions[i].params.as_slice())
+      aj.push_str(",\"control\":"); aj.push_str(if on_page { "true" } else { "false" })
+      asec.push_str("- `"); asec.push_str(nm); asec.push_byte(40)
+      push_params_sig(inout asec, s.actions[i].params.as_slice())
+      asec.push_str(")`")
+      if on_page { asec.push_str(" — press `[data-mote=\""); asec.push_str(nm); asec.push_str("\"]`") }
+      if note_has_text(n, "action", nm) {
+        let w = note_text_slice(n, "action", nm)
+        aj.push_str(",\"note\":"); asv::push_jplain(inout aj, w.as_slice())
+        asec.push_str(": "); asec.push_str(w.as_slice())
+        w.free()
+      }
+      aj.push_byte(125); asec.push_byte(10)
+    }
+    i = i + 1
+  }
+  if !first {
+    j.push_str(",\"actions\":["); j.push_str(aj.as_slice()); j.push_byte(93)
+    t.push_str("\n## Actions\n\n"); t.push_str(asec.as_slice())
+  }
+  aj.free(); asec.free()
+
+  // Shortcuts
+  let mut kj = StrBuf::new()
+  let mut ksec = StrBuf::new()
+  first = true
+  i = 0
+  while i < s.shortcuts.len {
+    let skip = s.shortcuts[i].has_runs && note_is_hidden(n, "action", s.shortcuts[i].runs.as_slice())
+    if !skip {
+      if !first { kj.push_byte(44) }
+      first = false
+      kj.push_str("{\"keys\":"); asv::push_jplain(inout kj, s.shortcuts[i].chords.as_slice())
+      ksec.push_str("- `"); ksec.push_str(s.shortcuts[i].chords.as_slice()); ksec.push_byte(96)
+      if s.shortcuts[i].has_runs {
+        kj.push_str(",\"runs\":"); asv::push_jplain(inout kj, s.shortcuts[i].runs.as_slice())
+        ksec.push_str(": runs `"); ksec.push_str(s.shortcuts[i].runs.as_slice()); ksec.push_byte(96)
+      }
+      kj.push_str(",\"fields\":"); kj.push_str(if s.shortcuts[i].fields { "true" } else { "false" }); kj.push_byte(125)
+      if s.shortcuts[i].fields { ksec.push_str(" (also while a field has the caret)") }
+      ksec.push_byte(10)
+    }
+    i = i + 1
+  }
+  if !first {
+    j.push_str(",\"shortcuts\":["); j.push_str(kj.as_slice()); j.push_byte(93)
+    t.push_str("\n## Shortcuts\n\nKeys the whole page hears while what declares them is shown; `mod` is the command key on Apple's machines and Ctrl elsewhere. In a field only Escape is heard, but for those marked.\n\n")
+    t.push_str(ksec.as_slice())
+  }
+  kj.free(); ksec.free()
+
+  // State
+  let mut sj = StrBuf::new()
+  let mut ssec = StrBuf::new()
+  first = true
+  i = 0
+  while i < s.state.len {
+    let nm = s.state[i].name.as_slice()
+    if !note_is_hidden(n, "state", nm) {
+      if !first { sj.push_byte(44) }
+      first = false
+      let mut pref = mc::sb_of(nm); pref.push_byte(46)
+      let mut is_field = false
+      let mut mk: usize = 0
+      while mk < marks.len {
+        if dg::slice_eq(marks[mk].kind.as_slice(), "field")
+          && (dg::slice_eq(marks[mk].name.as_slice(), nm) || asv::starts_with(marks[mk].name.as_slice(), pref.as_slice()))
+        { is_field = true; break }
+        mk = mk + 1
+      }
+      pref.free()
+      sj.push_str("{\"name\":"); asv::push_jplain(inout sj, nm)
+      sj.push_str(",\"type\":"); asv::push_jplain(inout sj, s.state[i].ty.as_slice())
+      sj.push_str(",\"kept\":"); sj.push_str(if s.state[i].persist { "true" } else { "false" })
+      sj.push_str(",\"field\":"); sj.push_str(if is_field { "true" } else { "false" })
+      ssec.push_str("- `"); ssec.push_str(nm); ssec.push_str("`: "); ssec.push_str(s.state[i].ty.as_slice())
+      if s.state[i].persist { ssec.push_str(", kept between visits") }
+      if is_field { ssec.push_str(" — a field, `[data-mote=\""); ssec.push_str(nm); ssec.push_str("\"]`") }
+      if note_has_text(n, "state", nm) {
+        let w = note_text_slice(n, "state", nm)
+        sj.push_str(",\"note\":"); asv::push_jplain(inout sj, w.as_slice())
+        ssec.push_str(": "); ssec.push_str(w.as_slice())
+        w.free()
+      }
+      sj.push_byte(125); ssec.push_byte(10)
+    }
+    i = i + 1
+  }
+  if !first {
+    j.push_str(",\"state\":["); j.push_str(sj.as_slice()); j.push_byte(93)
+    t.push_str("\n## State\n\n"); t.push_str(ssec.as_slice())
+  }
+  sj.free(); ssec.free()
+
+  // Controls
+  let mut cj = StrBuf::new()
+  first = true
+  i = 0
+  while i < marks.len {
+    let mn = marks[i].name.as_slice()
+    let mk = marks[i].kind.as_slice()
+    let trimmed = if asv::starts_with(mn, "set-") && mn.len >= 4 { mn[4..mn.len] } else { mn }
+    let sk = if dg::slice_eq(mk, "field") { "state" } else { "action" }
+    if !note_is_hidden(n, sk, trimmed) {
+      if !first { cj.push_byte(44) }
+      first = false
+      cj.push_str("{\"name\":"); asv::push_jplain(inout cj, mn)
+      cj.push_str(",\"is\":\""); cj.push_str(mk); cj.push_str("\"}")
+    }
+    i = i + 1
+  }
+  if !first {
+    j.push_str(",\"controls\":["); j.push_str(cj.as_slice()); j.push_byte(93)
+  }
+  cj.free()
+
+  // Server calls
+  let mut svj = StrBuf::new()
+  let mut svsec = StrBuf::new()
+  first = true
+  i = 0
+  while i < s.server.len {
+    let nm = s.server[i].name.as_slice()
+    if !note_is_hidden(n, "server", nm) {
+      if !first { svj.push_byte(44) }
+      first = false
+      let mut call_str = StrBuf::new()
+      call_str.push_str("POST /rpc/"); call_str.push_str(nm); call_str.push_str(" with a JSON array of the arguments")
+      svj.push_str("{\"name\":"); asv::push_jplain(inout svj, nm)
+      svj.push_str(",\"params\":"); push_params_json(inout svj, s.server[i].params.as_slice())
+      svj.push_str(",\"gives\":"); asv::push_jplain(inout svj, s.server[i].gives.as_slice())
+      svj.push_str(",\"call\":"); asv::push_jplain(inout svj, call_str.as_slice())
+      call_str.free()
+      if s.server[i].has_req { svj.push_str(",\"requires\":"); asv::push_jplain(inout svj, s.server[i].req.as_slice()) }
+      if s.server[i].is_live { svj.push_str(",\"live\":true") }
+      svsec.push_str("- `POST /rpc/"); svsec.push_str(nm); svsec.push_str("` with `[")
+      push_params_sig(inout svsec, s.server[i].params.as_slice())
+      svsec.push_str("]` gives "); svsec.push_str(s.server[i].gives.as_slice())
+      if s.server[i].has_req { svsec.push_str(" (requires "); svsec.push_str(s.server[i].req.as_slice()); svsec.push_byte(41) }
+      if note_has_text(n, "server", nm) {
+        let w = note_text_slice(n, "server", nm)
+        svj.push_str(",\"note\":"); asv::push_jplain(inout svj, w.as_slice())
+        svsec.push_str(": "); svsec.push_str(w.as_slice())
+        w.free()
+      }
+      svj.push_byte(125); svsec.push_byte(10)
+    }
+    i = i + 1
+  }
+  if !first {
+    j.push_str(",\"server\":["); j.push_str(svj.as_slice()); j.push_byte(93)
+    t.push_str("\n## The back end's calls\n\nThe body is a JSON array of the arguments; the answer is JSON. A call that fails answers 422 with why.\n\n")
+    t.push_str(svsec.as_slice())
+  }
+  svj.free(); svsec.free()
+
+  // Models
+  let mut mj = StrBuf::new()
+  let mut msec = StrBuf::new()
+  first = true
+  i = 0
+  while i < s.models.len {
+    describe_model_one(s.models[i], n, inout mj, inout msec, inout first)
+    i = i + 1
+  }
+  if !first {
+    j.push_str(",\"models\":["); j.push_str(mj.as_slice()); j.push_byte(93)
+    t.push_str("\n## Models\n\nA filter is a record of fields: a value, a list of values (any of them), null, or one of {\"after\": v}, {\"before\": v}, {\"between\": [a, b]}, {\"startsWith\": text}. A call the rules refuse answers 422 with why.\n")
+    t.push_str(msec.as_slice())
+  }
+  mj.free(); msec.free()
+
+  // Flows
+  if n.flows.len > 0 {
+    j.push_str(",\"flows\":[")
+    t.push_str("\n## How to\n")
+    i = 0
+    while i < n.flows.len {
+      if i > 0 { j.push_byte(44) }
+      describe_flow_one(n.flows[i], inout j, inout t)
+      i = i + 1
+    }
+    j.push_byte(93)
+  }
+
+  // Notes
+  if n.notes.len > 0 {
+    j.push_str(",\"notes\":[")
+    i = 0
+    while i < n.notes.len {
+      if i > 0 { j.push_byte(44) }
+      asv::push_jplain(inout j, n.notes[i].as_slice())
+      i = i + 1
+    }
+    j.push_byte(93)
+  }
+  j.push_byte(125)
+  DescribeOut { json: j, text: t }
+}
+
+test "agents_survey_mark_notes_and_describe" {
+  provide { Alloc, Ffi } {
+    let src = "app \"Todo\"\nstate draft: string = \"\"\naction add\n  draft = \"\"\n\nview\n  route \"/\"\n    input value=draft\n    button \"Add\" press=add\n"
+    let mut p = pe::parser_in_file(src, 0)
+    let bid = prs::parse_body(inout p)
+    check p.errs.items.len == 0
+
+    let mut errs = dg::diags_new()
+    let sc = stm::read_schema(inout p.ast, bid, inout errs)
+    let sv = asv::survey(p.ast, bid, sc)
+    check sv.routes.len == 1
+    check sv.state.len == 1
+    check sv.actions.len == 1
+
+    let marks = asv::mark(inout p.ast, bid)
+    check marks.len == 2
+
+    let notes_src = "about \"Simple todo app.\"\nstate draft \"Title being typed.\"\naction add \"Adds the item.\"\nroute \"/\" \"Main list.\"\nflow \"Add item\"\n  \"type title into draft\"\n  \"press add\"\n"
+    let ns = read_notes_text("agents.mote", notes_src, sv, inout errs)
+    check errs.items.len == 0
+    check ns.has_about
+    check ns.flows.len == 1
+    check !is_empty(sv, ns, marks.as_slice())
+
+    let desc = describe("Todo", sv, ns, marks.as_slice())
+    check desc.json.len() > 100
+    check desc.text.len() > 100
+    desc.drop(); ns.drop(); marks.free(); sv.drop(); sc.drop(); errs.drop(); p.drop()
+  }
+}

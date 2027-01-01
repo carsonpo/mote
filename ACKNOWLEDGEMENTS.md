@@ -24,16 +24,16 @@ it is, some data is, and much of it follows what others worked out first.
   of that file.
 - **The [WHATWG Encoding Standard](https://encoding.spec.whatwg.org)**'s
   index files and labels, © WHATWG (Apple, Google, Mozilla, Microsoft), in
-  `runtime/shared/charsets.mote` and `batteries/charsets/tables.rs` and
-  `labels.rs`, made by `tools/charset-tables.mjs` at the commit and SHA-256s
+  `runtime/shared/charsets.mote` and `batteries/charsets/tables.bin`,
+  made by `tools/charset-tables.mjs` at the commit and SHA-256s
   written in `tools/charset-index.mjs`. The standard is under CC BY 4.0;
   as its licence says, the parts of it carried into source code, as these
   tables are, are under the BSD 3-Clause licence. The decoders in
-  `batteries/charsets/core.rs` follow the standard's algorithms.
+  `batteries/charsets/lib.fl` follow the standard's algorithms.
 
 ## Followed
 
-- **JPEG.** The decoder in `batteries/img/jpeg.rs` follows libjpeg's integer
+- **JPEG.** The decoder in `batteries/img/jpeg.fl` follows libjpeg's integer
   inverse DCT (`jidctint`), its "fancy" upsampling, and the AAN forward DCT.
   This software is based in part on the work of the Independent JPEG Group.
 - **QR codes.** The reader in `batteries/scan/` follows

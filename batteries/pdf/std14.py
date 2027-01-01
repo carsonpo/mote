@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Writes std14.rs: the advances of the 14 standard PDF fonts, which a PDF
+"""Writes std14.bin: the advances of the 14 standard PDF fonts, which a PDF
 names without embedding them. They are measured on the faces macOS carries
 under the same names (Helvetica, Times, Courier, Symbol, ZapfDingbats, all
 of the same designs and metrics), scaled to 1000 units to the em. The table
 is checked in; run this on a Mac only to make it again:
 
-    python3 batteries/pdf/std14.py > batteries/pdf/std14.rs
+    python3 batteries/pdf/std14.py
 
 Every PDF the battery writes lists these widths for the fonts it uses, so
 a reader that draws a standard font with a face of its own still sets each
-glyph where the battery measured it."""
+glyph where the battery measured it.
+
+The file, little-endian: the advance, in thousandths of an em, of each code
+32 to 255 as a u16, for Helvetica, its Bold, Oblique, BoldOblique; Times
+Roman, Bold, Italic, BoldItalic; Courier, the same four (WinAnsiEncoding's
+codes), then Symbol and ZapfDingbats (their own encodings' codes); two u32,
+how many characters each of those two has; and for each of Symbol's, then of
+ZapfDingbats', the character as a u32 and its code as a byte (enc.fl)."""
+import os
 import struct
 
 F = "/System/Library/Fonts/"
@@ -98,15 +106,7 @@ def face(file, ps):
     raise SystemExit("no " + ps + " in " + file)
 
 
-def row(ws):
-    return "[" + ", ".join(str(w) for w in ws) + "]"
-
-
-out = ["// Made by std14.py from the faces macOS carries: do not edit.",
-       "// The advance, in thousandths of an em, of each code 32 to 255.", ""]
-out.append("/// Helvetica, its Bold, Oblique, BoldOblique; Times Roman, Bold, Italic,")
-out.append("/// BoldItalic; Courier, the same four: WinAnsiEncoding's codes.")
-out.append("pub static WIN: [[u16; 224]; 12] = [")
+widths, counts, codes = [], [], b""
 for file, ps in FACES:
     d, t = face(file, ps)
     uni, adv = cmap(d, t, 0), advances(d, t)
@@ -120,22 +120,20 @@ for file, ps in FACES:
             u = 0x20
         g = uni.get(u) if u is not None else None
         ws.append(adv(g) if g else 0)
-    out.append("    " + row(ws) + ",")
-out.append("];")
-for name, file, ps in [("SYMBOL", "Symbol.ttf", "Symbol"), ("DINGBATS", "ZapfDingbats.ttf", "ZapfDingbatsITC")]:
+    widths += ws
+for file, ps in [("Symbol.ttf", "Symbol"), ("ZapfDingbats.ttf", "ZapfDingbatsITC")]:
     d, t = face(file, ps)
     uni, mac, adv = cmap(d, t, 0), cmap(d, t, 1), advances(d, t)
-    ws = [adv(mac[c]) if mac.get(c) else 0 for c in range(32, 256)]
+    widths += [adv(mac[c]) if mac.get(c) else 0 for c in range(32, 256)]
     code_of = {}
     for c in range(32, 256):
         if mac.get(c):
             code_of.setdefault(mac[c], c)
     pairs = sorted({(u, code_of[g]) for u, g in uni.items() if g in code_of and u >= 32 and not 0xF000 <= u <= 0xF0FF})
-    out.append("")
-    out.append(f"/// {ps}: its own encoding's codes; then each character it has, and its code.")
-    out.append(f"pub static {name}: [u16; 224] = {row(ws)};")
-    out.append(f"pub static {name}_CODES: [(u32, u8); {len(pairs)}] = [")
-    for k in range(0, len(pairs), 8):
-        out.append("    " + " ".join(f"(0x{u:04x}, {c})," for u, c in pairs[k:k + 8]))
-    out.append("];")
-print("\n".join(out))
+    counts.append(len(pairs))
+    codes += b"".join(struct.pack("<IB", u, c) for u, c in pairs)
+data = struct.pack(f"<{len(widths)}H2I", *widths, *counts) + codes
+out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "std14.bin")
+with open(out, "wb") as f:
+    f.write(data)
+print(f"std14.bin: {len(widths) // 224} faces, {counts[0]} + {counts[1]} characters, {len(data)} bytes")

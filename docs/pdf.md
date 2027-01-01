@@ -56,11 +56,11 @@ calls that make, read or change a file wait, and they can fail.
   to the glyphs used, with its kerning and ligatures, and with a map from
   its glyphs to their text, so the text copies and searches as written.
 
-Where the work happens: Mote's own wasm (`batteries/pdf`, Rust), in the
+Where the work happens: Mote's own wasm (`batteries/pdf`), in the
 worker pool on a page ([reactivity.md](reactivity.md#workers)) and in place
-in a `server fn`. A page that uses `pdf` carries about 215 KB more (its
-wasm, 420 KB, deflated and written in the page); one that uses `pdf.image`
-carries the `img` battery too (about 135 KB more), which decodes a picture
+in a `server fn`. A page that uses `pdf` carries about 175 KB more (its
+wasm, 332 KB, deflated and written in the page); one that uses `pdf.image`
+carries the `img` battery too (about 100 KB more), which decodes a picture
 that is neither a JPEG nor a plain PNG.
 
 ## Making a document
@@ -387,17 +387,17 @@ program from what `pdf.words` and `pdf.images` give.
 
 ## Where a new call goes
 
-A part: a field read in `batteries/pdf/layout.rs` (`Maker::part`), a
+A part: a field read in `batteries/pdf/layout.fl` (`Maker::part`), a
 constructor in `PDP` (`runtime/shared/pdf.mote`), and its type in
-`compiler/src/types/pdf.rs`. A call that waits: an op in `call`
-(`batteries/pdf/core.rs`), its place in `PDF_CALLS` and `PDF`'s
-arguments, its type.
+`compiler-fl/ty_pdf.fl`. A call that waits: an op in `run`
+(`batteries/pdf/lib.fl`), its place in `PDF`'s
+arguments (`compiler-fl/emit_expr.fl`), its type.
 
 ## In the source
 
 | Piece | File |
 |---|---|
-| The calls, their types, H270 to H275 | `compiler/src/types/pdf.rs`; emitted in `compiler/src/emit.rs` (`ns == "pdf"`) |
+| The calls, their types, H270 to H275 | `compiler-fl/ty_pdf.fl`; emitted in `compiler-fl/emit_expr.fl` (`ns == "pdf"`) |
 | The parts, the call, the driver | `runtime/shared/pdf.mote` (`PDP`, `PDF`, `PB`) |
-| The battery | `batteries/pdf/`: `core.rs` (the calls), `layout.rs` (making), `fonts.rs`, `image.rs`, `write.rs`, `file.rs` (reading a file), `obj.rs`, `filter.rs`, `crypt.rs`, `read.rs` (text, pictures, metadata), `form.rs`, `edit.rs` (updates, merging); `std14.py` and `glyphs.py` make its tables |
-| Its tests | `batteries/pdf/tests.rs` (`cargo test pdf::`), `tests/pdf/app.mote` (`tests/all.sh real_pdf`), `tests/fixtures/pdf/make.mjs`, `tests/fixtures/pdf/check.swift` (macOS's own reader's view of a file) |
+| The battery | `batteries/pdf/`: `lib.fl` (the calls), `layout.fl` (making), `fonts.fl`, `image.fl`, `write.fl`, `file.fl` (reading a file), `obj.fl`, `filter.fl`, `crypt.fl`, `read.fl` (text, pictures, metadata), `form.fl`, `edit.fl` (updates, merging); `std14.py` and `glyphs.py` make its tables |
+| Its tests | `tests/battery_cases/pages.mjs`, `tests/pdf/app.mote` (`tests/all.sh real_pdf`), `tests/fixtures/pdf/make.mjs`, `tests/fixtures/pdf/check.swift` (macOS's own reader's view of a file) |

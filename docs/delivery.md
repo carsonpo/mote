@@ -111,23 +111,21 @@ make that the same.
 
 The promise is about what `mote` writes, so the other half is which `mote`.
 Two builds agree when they were made by the same compiler: the same commit
-of Mote, built by the same `rustc`.
+of Mote, built by the same Flint.
 
-- **The batteries** (`batteries/*`, Rust compiled to wasm) are built from
-  source by `rustc` alone when the compiler is built, and carried inside
-  it; a build writes them out as `assets/<name>.<hash>.wasm`. They are not
-  checked in, with one exception: `batteries/sqlite/sqlite3.wasm` is SQLite's
-  own build, checked in and pinned. So the wasm in `dist/` depends on the
-  `rustc` that built the compiler. With one `rustc`, two checkouts in two
-  folders give the same wasm, byte for byte (the hashes in the files' names
-  say so at a glance).
+- **The batteries** (`batteries/*`, Flint compiled to wasm) are built from
+  source by `flint` alone (`./build.sh`), and carried inside the compiler; a
+  build writes them out as `assets/<name>.<hash>.wasm`. They are not checked
+  in, with one exception: `batteries/sqlite/sqlite3.wasm` is SQLite's own
+  build, checked in and pinned. So the wasm in `dist/` depends on the
+  `flint` that built them. With one `flint`, two checkouts in two folders
+  give the same wasm, byte for byte (the hashes in the files' names say so
+  at a glance).
 - **The compiler binary** itself is not promised to be the same bytes on
   two machines (its paths and its host are in it); what it writes is.
-- **To pin it**, name the `rustc` in whatever builds your compiler
-  (`rustup toolchain install 1.89.0`, `cargo +1.89.0 install --path
-  compiler`), and publish the Mote commit and `rustc --version` beside the
-  build's hash. Mote does not ship a `rust-toolchain.toml`: it builds with
-  any recent stable `rustc`, and which one is a deployment's choice.
+- **To pin it**, name the commit of Flint in whatever builds your compiler
+  (check it out, build it, and give it to `build.sh` as `FLINT_BIN`), and
+  publish that commit and Mote's beside the build's hash.
 
 ### Checking it
 
@@ -602,15 +600,15 @@ never called. The manifest's other fields (`name`, `icons`,
 
 ## In the source
 
-- `compiler/src/policy.rs`: SHA-256, `build.txt`, the policy read off the
+- `compiler-fl/policy.fl`: SHA-256, `build.txt`, the policy read off the
   page, `_headers`.
-- `compiler/src/pwa.rs` (`service_worker_ask`): the worker that keeps a build;
+- `compiler-fl/pwa.fl` (`service_worker_ask`): the worker that keeps a build;
   (`Installed`, `manifest_with`): the installed app's manifest; (`More`): a
   push handler, buttons and the share target in the worker.
-- `compiler/src/sw.rs`: `push.js`, what a push handler may use.
-- `compiler/src/build.rs` (`delivery`, and where the page's head is made
-  whole); `compiler/src/main.rs` (`build.txt`, `--check`).
-- `compiler/src/sys.rs` (`pick`): `if STRICT`, `if ASK`, `if SWORKER`.
+- `compiler-fl/sw.fl`: `push.js`, what a push handler may use.
+- `compiler-fl/build_prep.fl` (`delivery`, and where the page's head is made
+  whole); `compiler-fl/main.fl` (`build.txt`, `--check`).
+- `compiler-fl/sys.fl` (`pick`): `if STRICT`, `if ASK`, `if SWORKER`.
 - `runtime/page/delivery.mote`: `app.build()`, the page's side of
   `update=ask`, the strict policy's ways (`CSPA`, `CSPH`), and `on
   app.handed` (`APH`).

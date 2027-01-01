@@ -1,0 +1,1564 @@
+// Interactive PDF forms (ISO 32000-1 12.7): read fields, fill text/choice/check/radio
+// fields with regenerated appearance streams, and flatten widgets into page content.
+
+use "pkg:rt/num.fl"
+use "./../chars.fl" as uc
+use "./edit.fl" as ed
+use "./enc.fl" as enc
+use "./file.fl" as pf
+use "./json.fl" as js
+use "./layout.fl" as lay
+use "./obj.fl" as obj
+use "./read.fl" as rd
+
+struct OptPair {
+  exp_off: usize,
+  exp_len: usize,
+  shown_off: usize,
+  shown_len: usize,
+}
+
+struct FieldRec {
+  name_off: usize,
+  name_len: usize,
+  r: u32,
+  kind_off: usize,
+  kind_len: usize,
+  flags: u32,
+  value_obj: usize,
+  opt_off: usize,
+  opt_len: usize,
+  da_off: usize,
+  da_len: usize,
+  q: i64,
+  has_max_len: bool,
+  max_len: i64,
+  w_off: usize,
+  w_len: usize,
+}
+
+linear struct FieldList {
+  fields: Buf<FieldRec>,
+  options: Buf<OptPair>,
+  widgets: Buf<u32>,
+  pool: Buf<u8>,
+}
+
+impl FieldList {
+  fn drop(move self) with { Alloc } {
+    self.fields.free()
+    self.options.free()
+    self.widgets.free()
+    self.pool.free()
+  }
+}
+
+fn fl_put(inout fl: FieldList, s: Slice<u8>) -> js::BlobRef with { Alloc } {
+  let off = fl.pool.len
+  fl.pool.extend_slice(s)
+  js::blob_ref(off, s.len)
+}
+
+fn fl_slice(fl: FieldList, off: usize, len: usize) -> Slice<u8> {
+  let p = fl.pool.as_slice()
+  let end = off + len
+  if off <= p.len && end >= off && end <= p.len { return p[off..end] }
+  ""
+}
+
+fn seen_contains(xs: Slice<u32>, n: u32) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i] == n { return true }; i = i + 1 }
+  false
+}
+
+struct Inherited {
+  kind_off: usize, kind_len: usize,
+  flags: u32,
+  value_obj: usize,
+  da_off: usize, da_len: usize,
+  q: i64,
+}
+
+fn walk_fields(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  node: usize,
+  pre_off: usize,
+  pre_len: usize,
+  inh: Inherited,
+  inout seen: Buf<u32>,
+  inout fl: FieldList,
+  depth: usize,
+) with { Alloc } {
+  let rv = obj::obj_as_ref(doc.arena, node)
+  if !rv.ok { return }
+  if seen_contains(seen.as_slice(), rv.num) || depth > 32 { return }
+  seen.push(rv.num)
+  let mut nd = obj::OBJ_NONE
+  if let Option::Some(v) = pf::doc_dict(d, inout doc, node) { nd = v } else { return }
+
+  let mut tmp = Buf<u8>::new()
+  let mut raw = Buf<u8>::new()
+  defer { tmp.free(); raw.free() }
+
+  // Name
+  let t_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "T"))
+  let mut name_off = pre_off
+  let mut name_len = pre_len
+  raw.clear()
+  if obj::obj_push_str(doc.arena, t_obj, inout raw) {
+    tmp.clear()
+    if pre_len > 0 {
+      tmp.extend_slice(fl_slice(fl, pre_off, pre_len))
+      tmp.push(46) // '.'
+    }
+    obj::text_of_into(raw.as_slice(), inout tmp)
+    let sp = fl_put(inout fl, tmp.as_slice())
+    name_off = sp.off; name_len = sp.len
+  }
+
+  // FT
+  let mut kind_off = inh.kind_off
+  let mut kind_len = inh.kind_len
+  let ft_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "FT"))
+  raw.clear()
+  if obj::obj_push_name(doc.arena, ft_obj, inout raw) {
+    let sp = fl_put(inout fl, raw.as_slice())
+    kind_off = sp.off; kind_len = sp.len
+  }
+
+  // Ff
+  let mut flags = inh.flags
+  if let Option::Some(fv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, nd, "Ff")) { flags = sat_u32(fv) }
+
+  // V
+  let val_obj = if obj::dict_has(doc.arena, nd, "V") {
+    pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "V"))
+  } else {
+    inh.value_obj
+  }
+
+  // DA
+  let mut da_off = inh.da_off
+  let mut da_len = inh.da_len
+  let da_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "DA"))
+  raw.clear()
+  if obj::obj_push_str(doc.arena, da_obj, inout raw) {
+    tmp.clear()
+    uc::push_lossy(inout tmp, raw.as_slice())
+    let sp = fl_put(inout fl, tmp.as_slice())
+    da_off = sp.off; da_len = sp.len
+  }
+
+  // Q
+  let mut q = inh.q
+  if let Option::Some(qv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, nd, "Q")) { q = sat_i64(qv) }
+
+  // Kids
+  let kids_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "Kids"))
+  let mut kids = Buf<usize>::new()
+  let mut named_kids = Buf<usize>::new()
+  defer { kids.free(); named_kids.free() }
+  if obj::obj_kind(doc.arena, kids_obj) == obj::OBJ_ARR {
+    let klen = obj::obj_arr_len(doc.arena, kids_obj)
+    let mut ki: usize = 0
+    while ki < klen {
+      let k = obj::obj_arr_get(doc.arena, kids_obj, ki)
+      kids.push(k)
+      if let Option::Some(kd) = pf::doc_dict(d, inout doc, k) {
+        if obj::dict_has(doc.arena, kd, "T") { named_kids.push(k) }
+      }
+      ki = ki + 1
+    }
+  }
+  if named_kids.len > 0 {
+    let next_inh = Inherited { kind_off: kind_off, kind_len: kind_len, flags: flags, value_obj: val_obj, da_off: da_off, da_len: da_len, q: q }
+    let mut ki: usize = 0
+    while ki < named_kids.len {
+      walk_fields(d, inout doc, named_kids[ki], name_off, name_len, next_inh, inout seen, inout fl, depth + 1)
+      ki = ki + 1
+    }
+    return
+  }
+
+  let w_off = fl.widgets.len
+  if kids.len == 0 {
+    fl.widgets.push(rv.num)
+  } else {
+    let mut ki: usize = 0
+    while ki < kids.len {
+      let krv = obj::obj_as_ref(doc.arena, kids[ki])
+      if krv.ok { fl.widgets.push(krv.num) }
+      ki = ki + 1
+    }
+  }
+  let w_len = fl.widgets.len - w_off
+
+  let opt_off = fl.options.len
+  let opt_arr = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "Opt"))
+  if obj::obj_kind(doc.arena, opt_arr) == obj::OBJ_ARR {
+    let olen = obj::obj_arr_len(doc.arena, opt_arr)
+    let mut oi: usize = 0
+    while oi < olen {
+      let oo = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, opt_arr, oi))
+      let ok = obj::obj_kind(doc.arena, oo)
+      if ok == obj::OBJ_STR {
+        raw.clear(); tmp.clear()
+        let _ = obj::obj_push_str(doc.arena, oo, inout raw)
+        obj::text_of_into(raw.as_slice(), inout tmp)
+        let sp = fl_put(inout fl, tmp.as_slice())
+        fl.options.push(OptPair { exp_off: sp.off, exp_len: sp.len, shown_off: sp.off, shown_len: sp.len })
+      } else if ok == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, oo) >= 2 {
+        let e0 = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, oo, 0))
+        let e1 = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, oo, 1))
+        raw.clear(); tmp.clear()
+        if obj::obj_push_str(doc.arena, e0, inout raw) { obj::text_of_into(raw.as_slice(), inout tmp) }
+        let sp0 = fl_put(inout fl, tmp.as_slice())
+        raw.clear(); tmp.clear()
+        if obj::obj_push_str(doc.arena, e1, inout raw) { obj::text_of_into(raw.as_slice(), inout tmp) }
+        let sp1 = fl_put(inout fl, tmp.as_slice())
+        fl.options.push(OptPair { exp_off: sp0.off, exp_len: sp0.len, shown_off: sp1.off, shown_len: sp1.len })
+      }
+      oi = oi + 1
+    }
+  }
+  let opt_len = fl.options.len - opt_off
+
+  let mut has_ml = false
+  let mut ml: i64 = 0
+  if let Option::Some(mv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, nd, "MaxLen")) {
+    has_ml = true; ml = sat_i64(mv)
+  }
+
+  fl.fields.push(FieldRec {
+    name_off: name_off, name_len: name_len, r: rv.num, kind_off: kind_off, kind_len: kind_len, flags: flags, value_obj: val_obj,
+    opt_off: opt_off, opt_len: opt_len, da_off: da_off, da_len: da_len, q: q, has_max_len: has_ml, max_len: ml, w_off: w_off, w_len: w_len,
+  })
+}
+
+fn collect_all_fields(d: Slice<u8>, inout doc: pf::Doc) -> FieldList with { Alloc } {
+  let mut fl = FieldList {
+    fields: Buf<FieldRec>::new(),
+    options: Buf<OptPair>::new(),
+    widgets: Buf<u32>::new(),
+    pool: Buf<u8>::new(),
+  }
+  let mut cat = obj::OBJ_NONE
+  if let Option::Some(c) = pf::doc_catalog(d, inout doc) { cat = c } else { return fl }
+  let mut form = obj::OBJ_NONE
+  if let Option::Some(f) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, cat, "AcroForm")) { form = f } else { return fl }
+  let mut da_buf = Buf<u8>::new()
+  let da_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, form, "DA"))
+  let _ = obj::obj_push_str(doc.arena, da_obj, inout da_buf)
+  let da_at = fl.pool.len
+  uc::push_lossy(inout fl.pool, da_buf.as_slice())
+  let da_sp = js::blob_ref(da_at, fl.pool.len - da_at)
+  da_buf.free()
+
+  let mut seen = Buf<u32>::new()
+  defer { seen.free() }
+  let fs = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, form, "Fields"))
+  if obj::obj_kind(doc.arena, fs) == obj::OBJ_ARR {
+    let flen = obj::obj_arr_len(doc.arena, fs)
+    let mut i: usize = 0
+    while i < flen {
+      let inh = Inherited { kind_off: 0, kind_len: 0, flags: 0, value_obj: obj::OBJ_NONE, da_off: da_sp.off, da_len: da_sp.len, q: 0 }
+      walk_fields(d, inout doc, obj::obj_arr_get(doc.arena, fs, i), 0, 0, inh, inout seen, inout fl, 0)
+      i = i + 1
+    }
+  }
+  fl
+}
+
+fn kind_of(fl: FieldList, f: FieldRec) -> Slice<u8> {
+  let k = fl_slice(fl, f.kind_off, f.kind_len)
+  if js::slice_eq(k, "Tx") { return "text" }
+  if js::slice_eq(k, "Btn") {
+    if (f.flags & (1 << 16)) != 0 { return "button" }
+    if (f.flags & (1 << 15)) != 0 { return "radio" }
+    return "check"
+  }
+  if js::slice_eq(k, "Ch") { return "choice" }
+  if js::slice_eq(k, "Sig") { return "signature" }
+  "other"
+}
+
+struct StrRef { off: usize, len: usize }
+
+fn widget_states(d: Slice<u8>, inout doc: pf::Doc, wdict: usize, inout out: Buf<StrRef>, inout pool: Buf<u8>) with { Alloc } {
+  let mut ap = obj::OBJ_NONE
+  if let Option::Some(a) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, wdict, "AP")) { ap = a } else { return }
+  let mut kbuf = Buf<u8>::new()
+  defer { kbuf.free() }
+  let mut pass: usize = 0
+  while pass < 2 {
+    let key: Slice<u8> = if pass == 0 { "N" } else { "D" }
+    if let Option::Some(nd) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, ap, key)) {
+      if nd < doc.arena.nodes.len && doc.arena.nodes[nd].kind == obj::OBJ_DICT {
+        let mut cur = doc.arena.nodes[nd].off
+        while cur != obj::CHAIN_END && cur < doc.arena.entries.len {
+          let e = doc.arena.entries[cur]
+          if !e.deleted {
+            kbuf.clear()
+            let bs = doc.arena.bytes.as_slice()
+            let end = e.k_off + e.k_len
+            if e.k_off <= bs.len && end >= e.k_off && end <= bs.len { kbuf.extend_slice(bs[e.k_off..end]) }
+            let ks = kbuf.as_slice()
+            if !js::slice_eq(ks, "Off") {
+              let mut dup = false
+              let pp = pool.as_slice()
+              let mut i: usize = 0
+              while i < out.len {
+                let oe = out[i].off + out[i].len
+                if out[i].off <= pp.len && oe >= out[i].off && oe <= pp.len {
+                  if js::slice_eq(pp[out[i].off..oe], ks) { dup = true; break }
+                }
+                i = i + 1
+              }
+              if !dup {
+                let off = pool.len
+                pool.extend_slice(ks)
+                out.push(StrRef { off: off, len: ks.len })
+              }
+            }
+          }
+          cur = e.next
+        }
+      }
+    }
+    pass = pass + 1
+  }
+}
+
+/// (`stop`: an array that holds itself goes nowhere.)
+struct Walk { stop: bool }
+
+fn value_text_into(d: Slice<u8>, inout doc: pf::Doc, v_obj: usize, inout out: Buf<u8>, depth: usize, inout walk: Walk) with { Alloc } {
+  if depth > 250 { walk.stop = true }
+  if walk.stop { return }
+  let r = pf::doc_res(d, inout doc, v_obj)
+  let rk = obj::obj_kind(doc.arena, r)
+  if rk == obj::OBJ_STR {
+    let mut raw = Buf<u8>::new()
+    let _ = obj::obj_push_str(doc.arena, r, inout raw)
+    obj::text_of_into(raw.as_slice(), inout out)
+    raw.free()
+  } else if rk == obj::OBJ_NAME {
+    let mut raw = Buf<u8>::new()
+    let _ = obj::obj_push_name(doc.arena, r, inout raw)
+    uc::push_lossy(inout out, raw.as_slice())
+    raw.free()
+  } else if rk == obj::OBJ_ARR {
+    let alen = obj::obj_arr_len(doc.arena, r)
+    let mut i: usize = 0
+    while i < alen {
+      if i > 0 { out.extend_slice(", ") }
+      value_text_into(d, inout doc, obj::obj_arr_get(doc.arena, r, i), inout out, depth + 1, inout walk)
+      i = i + 1
+    }
+  }
+}
+
+struct WidgetPage {
+  w_num: u32,
+  page: usize,
+}
+
+fn find_widget_page(wps: Slice<WidgetPage>, w: u32) -> Option<usize> {
+  // (The last page that has it.)
+  let mut i: usize = wps.len
+  while i > 0 {
+    i = i - 1
+    if i < wps.len && wps[i].w_num == w { return Option::Some(wps[i].page) }
+  }
+  Option::None
+}
+
+pub fn read_fields(d: Slice<u8>, inout doc: pf::Doc) -> Buf<u8> with { Alloc } {
+  let pages = pf::doc_pages(d, inout doc)
+  let mut wps = Buf<WidgetPage>::new()
+  let mut pi: usize = 0
+  while pi < pages.len {
+    let annots = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, pages[pi].dict_id, "Annots"))
+    if obj::obj_kind(doc.arena, annots) == obj::OBJ_ARR {
+      let alen = obj::obj_arr_len(doc.arena, annots)
+      let mut ai: usize = 0
+      while ai < alen {
+        let rv = obj::obj_as_ref(doc.arena, obj::obj_arr_get(doc.arena, annots, ai))
+        if rv.ok { wps.push(WidgetPage { w_num: rv.num, page: pi }) }
+        ai = ai + 1
+      }
+    }
+    pi = pi + 1
+  }
+  let fl = collect_all_fields(d, inout doc)
+  defer { pages.free(); wps.free(); fl.drop() }
+
+  let mut o = Buf<u8>::new()
+  let mut val_buf = Buf<u8>::new()
+  let mut opts_list = Buf<StrRef>::new()
+  let mut opts_pool = Buf<u8>::new()
+  let mut st_list = Buf<StrRef>::new()
+  let mut st_pool = Buf<u8>::new()
+  let mut lossy = Buf<u8>::new()
+  defer { lossy.free(); val_buf.free(); opts_list.free(); opts_pool.free(); st_list.free(); st_pool.free() }
+
+  js::jout_raw(inout o, "[")
+  let mut fi: usize = 0
+  while fi < fl.fields.len {
+    let f = fl.fields[fi]
+    let kind = kind_of(fl, f)
+    let is_check_radio = js::slice_eq(kind, "check") || js::slice_eq(kind, "radio")
+
+    opts_list.clear(); opts_pool.clear()
+    let mut oi: usize = 0
+    while oi < f.opt_len {
+      let oidx = f.opt_off + oi
+      if oidx < fl.options.len {
+        let op = fl.options[oidx]
+        let off = opts_pool.len
+        opts_pool.extend_slice(fl_slice(fl, op.exp_off, op.exp_len))
+        opts_list.push(StrRef { off: off, len: opts_pool.len - off })
+      }
+      oi = oi + 1
+    }
+
+    val_buf.clear()
+    let mut walk = Walk { stop: false }
+    value_text_into(d, inout doc, f.value_obj, inout val_buf, 0, inout walk)
+    let mut checked = false
+    if is_check_radio {
+      let mut wi: usize = 0
+      while wi < f.w_len {
+        let widx = f.w_off + wi
+        if widx < fl.widgets.len {
+          let wref = obj::obj_ref(inout doc.arena, fl.widgets[widx], 0)
+          if let Option::Some(wd) = pf::doc_dict(d, inout doc, wref) {
+            st_list.clear(); st_pool.clear()
+            widget_states(d, inout doc, wd, inout st_list, inout st_pool)
+            let sp = st_pool.as_slice()
+            let mut si: usize = 0
+            while si < st_list.len {
+              let se = st_list[si].off + st_list[si].len
+              if st_list[si].off <= sp.len && se >= st_list[si].off && se <= sp.len {
+                lossy.clear()
+                uc::push_lossy(inout lossy, sp[st_list[si].off..se])
+                let ss = lossy.as_slice()
+                let mut dup = false
+                let opp = opts_pool.as_slice()
+                let mut j: usize = 0
+                while j < opts_list.len {
+                  let oe = opts_list[j].off + opts_list[j].len
+                  if opts_list[j].off <= opp.len && oe >= opts_list[j].off && oe <= opp.len {
+                    if js::slice_eq(opp[opts_list[j].off..oe], ss) { dup = true; break }
+                  }
+                  j = j + 1
+                }
+                if !dup {
+                  let off = opts_pool.len
+                  opts_pool.extend_slice(ss)
+                  opts_list.push(StrRef { off: off, len: ss.len })
+                }
+              }
+              si = si + 1
+            }
+          }
+        }
+        wi = wi + 1
+      }
+      if js::slice_eq(val_buf.as_slice(), "Off") { val_buf.clear() }
+      checked = val_buf.len > 0
+    }
+
+    let mut has_page = false
+    let mut page_i: usize = 0
+    let mut wi: usize = 0
+    while wi < f.w_len {
+      let widx = f.w_off + wi
+      if widx < fl.widgets.len {
+        if let Option::Some(p) = find_widget_page(wps.as_slice(), fl.widgets[widx]) {
+          has_page = true; page_i = p; break
+        }
+      }
+      wi = wi + 1
+    }
+
+    let mut x: f64 = 0.0
+    let mut y: f64 = 0.0
+    let mut w: f64 = 0.0
+    let mut h: f64 = 0.0
+    if has_page && page_i < pages.len && f.w_len > 0 && f.w_off < fl.widgets.len {
+      let wref = obj::obj_ref(inout doc.arena, fl.widgets[f.w_off], 0)
+      if let Option::Some(wd) = pf::doc_dict(d, inout doc, wref) {
+        let r = pf::doc_rect(d, inout doc, obj::dict_get(doc.arena, wd, "Rect"))
+        if r.ok {
+          let view = rd::make_viewer(d, inout doc, pages[page_i])
+          let a = rd::viewer_pt(view, r.x0, r.y0)
+          let b = rd::viewer_pt(view, r.x1, r.y1)
+          x = obj::m_min(a.x, b.x); y = obj::m_min(a.y, b.y)
+          w = obj::m_abs(a.x - b.x); h = obj::m_abs(a.y - b.y)
+        }
+      }
+    }
+
+    js::jout_next(inout o)
+    js::jout_raw(inout o, "{")
+    js::jout_key(inout o, "name"); js::jout_str(inout o, fl_slice(fl, f.name_off, f.name_len))
+    js::jout_key(inout o, "kind"); js::jout_str(inout o, kind)
+    js::jout_key(inout o, "value"); js::jout_str(inout o, val_buf.as_slice())
+    js::jout_key(inout o, "checked"); js::jout_raw(inout o, if checked { "true" } else { "false" })
+    js::jout_key(inout o, "options"); js::jout_raw(inout o, "[")
+    let opp = opts_pool.as_slice()
+    oi = 0
+    while oi < opts_list.len {
+      let oe = opts_list[oi].off + opts_list[oi].len
+      let os: Slice<u8> = if opts_list[oi].off <= opp.len && oe >= opts_list[oi].off && oe <= opp.len { opp[opts_list[oi].off..oe] } else { "" }
+      js::jout_next(inout o); js::jout_str(inout o, os)
+      oi = oi + 1
+    }
+    js::jout_raw(inout o, "]")
+    js::jout_key(inout o, "page"); js::jout_num(inout o, if has_page { page_i as f64 } else { -1.0 })
+    js::jout_key(inout o, "x"); js::jout_num(inout o, x)
+    js::jout_key(inout o, "y"); js::jout_num(inout o, y)
+    js::jout_key(inout o, "width"); js::jout_num(inout o, w)
+    js::jout_key(inout o, "height"); js::jout_num(inout o, h)
+    js::jout_key(inout o, "readOnly"); js::jout_raw(inout o, if (f.flags & 1) != 0 { "true" } else { "false" })
+    js::jout_key(inout o, "required"); js::jout_raw(inout o, if (f.flags & 2) != 0 { "true" } else { "false" })
+    js::jout_key(inout o, "multiline"); js::jout_raw(inout o, if js::slice_eq(kind, "text") && (f.flags & (1 << 12)) != 0 { "true" } else { "false" })
+    js::jout_key(inout o, "multiple"); js::jout_raw(inout o, if js::slice_eq(kind, "choice") && (f.flags & (1 << 21)) != 0 { "true" } else { "false" })
+    js::jout_key(inout o, "maxLength"); js::jout_num(inout o, if f.has_max_len { f.max_len as f64 } else { 0.0 })
+    js::jout_raw(inout o, "}")
+    fi = fi + 1
+  }
+  js::jout_raw(inout o, "]")
+  o
+}
+
+// ---- Appearance generation for filling ----
+
+fn parse_da(da: Slice<u8>, inout font_out: Buf<u8>, inout color_out: Buf<u8>) -> f64 with { Alloc } {
+  color_out.clear()
+  color_out.extend_slice("0 g")
+  let mut arena = obj::arena_new()
+  let mut lex = obj::lex_new(0)
+  let mut ops = Buf<usize>::new()
+  let mut tbuf = Buf<u8>::new()
+  defer { arena.drop(); ops.free(); tbuf.free() }
+  let mut size: f64 = 0.0
+  while true {
+    let here = lex.at
+    let or = obj::lex_obj(da, inout lex, inout arena)
+    if or.ok { ops.push(or.id); continue }
+    lex.at = here
+    let tok = obj::lex_tok(da, inout lex, inout tbuf)
+    if tok.kind == obj::TOK_END { break }
+    if tok.kind == obj::TOK_WORD {
+      let end = tok.off + tok.len
+      if tok.off <= da.len && end >= tok.off && end <= da.len {
+        let w = da[tok.off..end]
+        if js::slice_eq(w, "Tf") && ops.len >= 2 {
+          font_out.clear()
+          let i2 = ops.len - 2
+          let i1 = ops.len - 1
+          if i2 < ops.len {
+            let _ = obj::obj_push_name(arena, ops[i2], inout font_out)
+          }
+          size = 0.0
+          if i1 < ops.len {
+            if let Option::Some(sz) = obj::obj_as_num(arena, ops[i1]) { size = sz }
+          }
+        } else if js::slice_eq(w, "g") || js::slice_eq(w, "rg") || js::slice_eq(w, "k") {
+          color_out.clear()
+          let mut i: usize = 0
+          while i < ops.len {
+            if let Option::Some(v) = obj::obj_as_num(arena, ops[i]) { obj::w_n(inout color_out, v) }
+            i = i + 1
+          }
+          color_out.extend_slice(w)
+        }
+      }
+      ops.clear()
+    }
+  }
+  size
+}
+
+linear struct Pen {
+  name: Buf<u8>,
+  has_font: bool,
+  font_obj: usize,
+  fp: rd::FontPool,
+}
+
+impl Pen {
+  fn drop(move self) with { Alloc } {
+    self.name.free()
+    self.fp.drop()
+  }
+}
+
+fn pen_for(d: Slice<u8>, inout doc: pf::Doc, ch: ed::Changes, font_name: Slice<u8>) -> Pen with { Alloc } {
+  let mut fp = rd::font_pool_new()
+  if let Option::Some(cat) = pf::doc_catalog(d, inout doc) {
+    if let Option::Some(form) = ed::ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, cat, "AcroForm")) {
+      if let Option::Some(dr) = ed::ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, form, "DR")) {
+        if let Option::Some(fonts) = ed::ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, dr, "Font")) {
+          let r = obj::dict_get(doc.arena, fonts, font_name)
+          if let Option::Some(fd) = ed::ch_dict(d, inout doc, ch, r) {
+            if !obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, fd, "Subtype"), "Type0") {
+              let _ = rd::font_pool_add(d, inout doc, inout fp, fd, false, 0)
+              let mut nm = Buf<u8>::with_cap(font_name.len)
+              nm.extend_slice(font_name)
+              return Pen { name: nm, has_font: true, font_obj: r, fp: fp }
+            }
+          }
+        }
+      }
+    }
+  }
+  let mut nm = Buf<u8>::new()
+  nm.extend_slice("MoteHelv")
+  Pen { name: nm, has_font: false, font_obj: obj::OBJ_NONE, fp: fp }
+}
+
+fn pen_width(pen: Pen, code: u8) -> f64 {
+  if pen.has_font {
+    let w = rd::fp_width(pen.fp, 0, code as u32)
+    if w > 0.0 { return w }
+    return 0.5
+  }
+  if code >= 32 { return (enc::std14_width(0, code) as f64) / 1000.0 }
+  0.0
+}
+
+fn pen_encode(pen: Pen, s: Slice<u8>, inout out: Buf<u8>) -> bool with { Alloc } {
+  let mut all = true
+  let mut i: usize = 0
+  while i < s.len {
+    let st = enc::utf8_next(s, i)
+    i = st.next
+    let c_opt = if pen.has_font { rd::fp_simple_code_of(pen.fp, 0, st.cp) } else { enc::win_code(st.cp) }
+    if let Option::Some(c) = c_opt { out.push(c) } else { all = false; out.push(63) }
+  }
+  all
+}
+
+fn pen_measure(pen: Pen, codes: Slice<u8>) -> f64 {
+  let mut s: f64 = 0.0
+  let mut i: usize = 0
+  while i < codes.len { s = s + pen_width(pen, codes[i]); i = i + 1 }
+  s
+}
+
+fn make_helvetica(inout arena: obj::ObjArena) -> usize with { Alloc } {
+  let d = obj::obj_dict(inout arena)
+  let t = obj::obj_name(inout arena, "Font"); obj::dict_set(inout arena, d, "Type", t)
+  let st = obj::obj_name(inout arena, "Type1"); obj::dict_set(inout arena, d, "Subtype", st)
+  let bf = obj::obj_name(inout arena, "Helvetica"); obj::dict_set(inout arena, d, "BaseFont", bf)
+  let en = obj::obj_name(inout arena, "WinAnsiEncoding"); obj::dict_set(inout arena, d, "Encoding", en)
+  d
+}
+
+fn mk_colour(d: Slice<u8>, inout doc: pf::Doc, obj_id: usize, stroke: bool, inout out: Buf<u8>) -> bool with { Alloc } {
+  let a = pf::doc_res(d, inout doc, obj_id)
+  if obj::obj_kind(doc.arena, a) != obj::OBJ_ARR { return false }
+  let n = obj::obj_arr_len(doc.arena, a)
+  let mut vs = Buf<f64>::with_cap(n)
+  defer { vs.free() }
+  let mut i: usize = 0
+  while i < n {
+    if let Option::Some(v) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, a, i)) { vs.push(v) }
+    i = i + 1
+  }
+  if vs.len != 1 && vs.len != 3 && vs.len != 4 { return false }
+  obj::w_color(inout out, vs.as_slice(), stroke)
+  true
+}
+
+struct ShownLine {
+  off: usize,
+  len: usize,
+  k: usize,
+}
+
+struct NeedsFlag {
+  needs: bool,
+}
+
+fn usize_contains(xs: Slice<usize>, v: usize) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i] == v { return true }; i = i + 1 }
+  false
+}
+
+fn make_appearance(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  inout ch: ed::Changes,
+  widget_dict: usize,
+  fl: FieldList,
+  f: FieldRec,
+  lines_refs: Slice<StrRef>,
+  lines_pool: Slice<u8>,
+  selected: Slice<usize>,
+  is_list: bool,
+  inout nf: NeedsFlag,
+) -> Option<u32> with { Alloc } {
+  let r = pf::doc_rect(d, inout doc, obj::dict_get(doc.arena, widget_dict, "Rect"))
+  if !r.ok { return Option::None }
+  let w = r.x1 - r.x0
+  let h = r.y1 - r.y0
+  let mk = if let Option::Some(m) = ed::ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, widget_dict, "MK")) { m } else { obj::OBJ_NONE }
+  let mut turn: i64 = 0
+  if mk != obj::OBJ_NONE {
+    if let Option::Some(tv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, mk, "R")) { turn = sat_i64(tv) }
+  }
+  let bw = if turn == 90 || turn == 270 { h } else { w }
+  let bh = if turn == 90 || turn == 270 { w } else { h }
+
+  let mut fname = Buf<u8>::new()
+  let mut color = Buf<u8>::new()
+  defer { fname.free(); color.free() }
+  let mut size = parse_da(fl_slice(fl, f.da_off, f.da_len), inout fname, inout color)
+  let pen = pen_for(d, inout doc, ch, fname.as_slice())
+  defer { pen.drop() }
+  let multiline = ((f.flags & (1 << 12)) != 0) || is_list
+
+  let mut o = Buf<u8>::new()
+  let mut ctmp = Buf<u8>::new()
+  defer { o.free(); ctmp.free() }
+  if mk != obj::OBJ_NONE {
+    ctmp.clear()
+    if mk_colour(d, inout doc, obj::dict_get(doc.arena, mk, "BG"), false, inout ctmp) {
+      o.extend_slice(ctmp.as_slice()); o.extend_slice(" 0 0 ")
+      obj::w_n(inout o, bw); obj::w_n(inout o, bh); o.extend_slice("re f\n")
+    }
+    ctmp.clear()
+    if mk_colour(d, inout doc, obj::dict_get(doc.arena, mk, "BC"), true, inout ctmp) {
+      o.extend_slice(ctmp.as_slice()); o.extend_slice(" 1 w 0.5 0.5 ")
+      obj::w_n(inout o, bw - 1.0); obj::w_n(inout o, bh - 1.0); o.extend_slice("re S\n")
+    }
+  }
+  o.extend_slice("/Tx BMC\nq\n1 1 ")
+  obj::w_n(inout o, bw - 2.0); obj::w_n(inout o, bh - 2.0); o.extend_slice("re W n\n")
+
+  let mut enc_refs = Buf<StrRef>::with_cap(lines_refs.len)
+  let mut enc_pool = Buf<u8>::new()
+  defer { enc_refs.free(); enc_pool.free() }
+  let mut li: usize = 0
+  while li < lines_refs.len {
+    let lr = lines_refs[li]
+    let lend = lr.off + lr.len
+    let ls: Slice<u8> = if lr.off <= lines_pool.len && lend >= lr.off && lend <= lines_pool.len { lines_pool[lr.off..lend] } else { "" }
+    let eoff = enc_pool.len
+    if !pen_encode(pen, ls, inout enc_pool) { nf.needs = true }
+    enc_refs.push(StrRef { off: eoff, len: enc_pool.len - eoff })
+    li = li + 1
+  }
+
+  if size <= 0.0 {
+    if multiline {
+      size = 10.0
+    } else {
+      size = obj::m_clamp((bh - 4.0) / 1.15, 4.0, 12.0)
+      if enc_refs.len > 0 {
+        let e0 = enc_refs[0]
+        let eend = e0.off + e0.len
+        if e0.off <= enc_pool.len && eend >= e0.off && eend <= enc_pool.len {
+          let wide = pen_measure(pen, enc_pool.as_slice()[e0.off..eend])
+          if wide > 0.0 { size = obj::m_max(obj::m_min(size, (bw - 4.0) / wide), 4.0) }
+        }
+      }
+    }
+  }
+  let leading = size * 1.15
+  o.extend_slice("BT\n/"); o.extend_slice(pen.name.as_slice()); o.push(32)
+  obj::w_n(inout o, size); o.extend_slice("Tf\n"); o.extend_slice(color.as_slice()); o.push(10)
+
+  let mut shown = Buf<ShownLine>::new()
+  let mut shown_pool = Buf<u8>::new()
+  let mut cur_line = Buf<u8>::new()
+  let mut tried = Buf<u8>::new()
+  defer { shown.free(); shown_pool.free(); cur_line.free(); tried.free() }
+  let ep = enc_pool.as_slice()
+  li = 0
+  while li < enc_refs.len {
+    let er = enc_refs[li]
+    let eend = er.off + er.len
+    let codes: Slice<u8> = if er.off <= ep.len && eend >= er.off && eend <= ep.len { ep[er.off..eend] } else { "" }
+    if !multiline || is_list {
+      let off = shown_pool.len
+      shown_pool.extend_slice(codes)
+      shown.push(ShownLine { off: off, len: codes.len, k: li })
+    } else {
+      cur_line.clear()
+      let mut wstart: usize = 0
+      let mut ci: usize = 0
+      while ci <= codes.len {
+        if ci >= codes.len || codes[ci] == 32 {
+          let wd = codes[wstart..ci]
+          tried.clear()
+          tried.extend_slice(cur_line.as_slice())
+          if tried.len > 0 { tried.push(32) }
+          tried.extend_slice(wd)
+          if cur_line.len > 0 && pen_measure(pen, tried.as_slice()) * size > bw - 4.0 {
+            let off = shown_pool.len
+            shown_pool.extend_slice(cur_line.as_slice())
+            shown.push(ShownLine { off: off, len: cur_line.len, k: li })
+            cur_line.clear()
+            cur_line.extend_slice(wd)
+          } else {
+            cur_line.clear()
+            cur_line.extend_slice(tried.as_slice())
+          }
+          wstart = ci + 1
+        }
+        ci = ci + 1
+      }
+      let off = shown_pool.len
+      shown_pool.extend_slice(cur_line.as_slice())
+      shown.push(ShownLine { off: off, len: cur_line.len, k: li })
+    }
+    li = li + 1
+  }
+
+  let mut y = if multiline { bh - 2.0 - size } else { (bh - size * 0.75) / 2.0 }
+  let shp = shown_pool.as_slice()
+  let mut si: usize = 0
+  while si < shown.len {
+    let sl = shown[si]
+    let send = sl.off + sl.len
+    let codes: Slice<u8> = if sl.off <= shp.len && send >= sl.off && send <= shp.len { shp[sl.off..send] } else { "" }
+    let wide = pen_measure(pen, codes) * size
+    let x = if f.q == 1 { (bw - wide) / 2.0 }
+      else if f.q == 2 { bw - 2.0 - wide }
+      else { 2.0 }
+    if is_list && usize_contains(selected, sl.k) {
+      o.extend_slice("ET\n0.6 0.75 0.95 rg 1 ")
+      obj::w_n(inout o, y - size * 0.25); obj::w_n(inout o, bw - 2.0); obj::w_n(inout o, leading)
+      o.extend_slice("re f\n"); o.extend_slice(color.as_slice())
+      o.extend_slice("\nBT\n/"); o.extend_slice(pen.name.as_slice()); o.push(32)
+      obj::w_n(inout o, size); o.extend_slice("Tf\n")
+    }
+    o.extend_slice("1 0 0 1 "); obj::w_n(inout o, x); obj::w_n(inout o, y); o.extend_slice("Tm ")
+    obj::w_string(inout o, codes); o.extend_slice(" Tj\n")
+    y = y - leading
+    si = si + 1
+  }
+  o.extend_slice("ET\nQ\nEMC\n")
+
+  let font_ref = if pen.has_font {
+    pen.font_obj
+  } else {
+    let fn_n = ed::ch_alloc(inout ch)
+    let hf = make_helvetica(inout doc.arena)
+    ed::ch_set(inout ch, fn_n, hf)
+    obj::obj_ref(inout doc.arena, fn_n, 0)
+  }
+  let fdict = obj::obj_dict(inout doc.arena)
+  obj::dict_set(inout doc.arena, fdict, pen.name.as_slice(), font_ref)
+  let rdict = obj::obj_dict(inout doc.arena)
+  obj::dict_set(inout doc.arena, rdict, "Font", fdict)
+
+  let ap_d = obj::obj_dict(inout doc.arena)
+  let t = obj::obj_name(inout doc.arena, "XObject"); obj::dict_set(inout doc.arena, ap_d, "Type", t)
+  let st = obj::obj_name(inout doc.arena, "Form"); obj::dict_set(inout doc.arena, ap_d, "Subtype", st)
+  let mut bb = Buf<usize>::with_cap(4)
+  bb.push(obj::obj_int(inout doc.arena, 0)); bb.push(obj::obj_int(inout doc.arena, 0))
+  bb.push(obj::obj_num(inout doc.arena, bw)); bb.push(obj::obj_num(inout doc.arena, bh))
+  let bba = obj::obj_arr(inout doc.arena, bb.as_slice()); bb.free()
+  obj::dict_set(inout doc.arena, ap_d, "BBox", bba)
+  obj::dict_set(inout doc.arena, ap_d, "Resources", rdict)
+
+  if turn != 0 {
+    let mut ms = Buf<usize>::with_cap(6)
+    if turn == 90 {
+      ms.push(obj::obj_int(inout doc.arena, 0)); ms.push(obj::obj_int(inout doc.arena, 1))
+      ms.push(obj::obj_int(inout doc.arena, -1)); ms.push(obj::obj_int(inout doc.arena, 0))
+      ms.push(obj::obj_num(inout doc.arena, w)); ms.push(obj::obj_int(inout doc.arena, 0))
+    } else if turn == 180 {
+      ms.push(obj::obj_int(inout doc.arena, -1)); ms.push(obj::obj_int(inout doc.arena, 0))
+      ms.push(obj::obj_int(inout doc.arena, 0)); ms.push(obj::obj_int(inout doc.arena, -1))
+      ms.push(obj::obj_num(inout doc.arena, w)); ms.push(obj::obj_num(inout doc.arena, h))
+    } else if turn == 270 {
+      ms.push(obj::obj_int(inout doc.arena, 0)); ms.push(obj::obj_int(inout doc.arena, -1))
+      ms.push(obj::obj_int(inout doc.arena, 1)); ms.push(obj::obj_int(inout doc.arena, 0))
+      ms.push(obj::obj_int(inout doc.arena, 0)); ms.push(obj::obj_num(inout doc.arena, h))
+    } else {
+      ms.push(obj::obj_int(inout doc.arena, 1)); ms.push(obj::obj_int(inout doc.arena, 0))
+      ms.push(obj::obj_int(inout doc.arena, 0)); ms.push(obj::obj_int(inout doc.arena, 1))
+      ms.push(obj::obj_int(inout doc.arena, 0)); ms.push(obj::obj_int(inout doc.arena, 0))
+    }
+    if ms.len == 6 {
+      let ma = obj::obj_arr(inout doc.arena, ms.as_slice())
+      obj::dict_set(inout doc.arena, ap_d, "Matrix", ma)
+    }
+    ms.free()
+  }
+
+  let ap_n = ed::ch_alloc(inout ch)
+  ed::ch_set_stream(inout ch, ap_n, ap_d, o.as_slice())
+  Option::Some(ap_n)
+}
+
+fn err_res(msg: Slice<u8>) -> lay::BytesRes with { Alloc } {
+  let mut e = Buf<u8>::new(); e.extend_slice(msg)
+  lay::bytes_err_buf(move e)
+}
+
+pub fn fill_form(d: Slice<u8>, inout doc: pf::Doc, jdoc: js::JDoc, jroot: usize) -> lay::BytesRes with { Alloc } {
+  let mut ch = ed::ch_new(doc)
+  let fl = collect_all_fields(d, inout doc)
+  if fl.fields.len == 0 {
+    fl.drop(); ch.drop()
+    return err_res("this PDF has no form fields to fill")
+  }
+  defer { fl.drop() }
+  let mut nf = NeedsFlag { needs: false }
+
+  let vals_obj = js::j_get(jdoc, jroot, "values")
+  let vcnt = js::j_obj_count(jdoc, vals_obj)
+  let mut cur = js::j_obj_head(jdoc, vals_obj)
+  let mut left = vcnt
+  let jpool = jdoc.pool.as_slice()
+
+  let mut t_refs = Buf<StrRef>::new()
+  let mut t_pool = Buf<u8>::new()
+  let mut shown_refs = Buf<StrRef>::new()
+  let mut shown_pool = Buf<u8>::new()
+  let mut selected = Buf<usize>::new()
+  let mut st_list = Buf<StrRef>::new()
+  let mut st_pool = Buf<u8>::new()
+  let mut tmp = Buf<u8>::new()
+  defer { t_refs.free(); t_pool.free(); shown_refs.free(); shown_pool.free(); selected.free(); st_list.free(); st_pool.free(); tmp.free() }
+
+  while left > 0 && cur < jdoc.pairs.len {
+    let pair = jdoc.pairs[cur]
+    let kend = pair.k_off + pair.k_len
+    let name: Slice<u8> = if pair.k_off <= jpool.len && kend >= pair.k_off && kend <= jpool.len { jpool[pair.k_off..kend] } else { "" }
+    let v = pair.val
+
+    let mut found_fi: usize = 0xffffffff
+    let mut fi: usize = 0
+    while fi < fl.fields.len {
+      let fr = fl.fields[fi]
+      if js::slice_eq(fl_slice(fl, fr.name_off, fr.name_len), name) { found_fi = fi; break }
+      fi = fi + 1
+    }
+    if found_fi >= fl.fields.len {
+      let mut e = Buf<u8>::new()
+      e.extend_slice("the form has no field `"); e.extend_slice(name); e.extend_slice("`: it has ")
+      let limit = if fl.fields.len > 12 { 12 } else { fl.fields.len }
+      fi = 0
+      while fi < limit && fi < fl.fields.len {
+        if fi > 0 { e.extend_slice(", ") }
+        e.extend_slice(fl_slice(fl, fl.fields[fi].name_off, fl.fields[fi].name_len))
+        fi = fi + 1
+      }
+      if fl.fields.len > 12 { e.extend_slice(" …") }
+      ch.drop()
+      return lay::bytes_err_buf(move e)
+    }
+    let f = fl.fields[found_fi]
+    let kind = kind_of(fl, f)
+    let fref = obj::obj_ref(inout doc.arena, f.r, 0)
+    let mut fd = if let Option::Some(d0) = ed::ch_dict(d, inout doc, ch, fref) {
+      obj::dict_clone(inout doc.arena, d0)
+    } else {
+      obj::obj_dict(inout doc.arena)
+    }
+
+    if js::slice_eq(kind, "text") || js::slice_eq(kind, "choice") {
+      let is_choice = js::slice_eq(kind, "choice")
+      t_refs.clear(); t_pool.clear()
+      let vk = js::j_kind(jdoc, v)
+      if vk == js::J_STR {
+        let off = t_pool.len; let _ = js::j_push_str(jdoc, v, inout t_pool)
+        t_refs.push(StrRef { off: off, len: t_pool.len - off })
+      } else if vk == js::J_NUM {
+        let off = t_pool.len
+        if let Option::Some(nv) = js::j_raw_num(jdoc, v) { js::fmt_num_into(inout t_pool, nv, 6) }
+        t_refs.push(StrRef { off: off, len: t_pool.len - off })
+      } else if vk == js::J_ARR && is_choice {
+        let alen = js::j_arr_len(jdoc, v)
+        let mut ai: usize = 0
+        while ai < alen {
+          let xv = js::j_arr_get(jdoc, v, ai)
+          if js::j_is_str(jdoc, xv) {
+            let off = t_pool.len; let _ = js::j_push_str(jdoc, xv, inout t_pool)
+            t_refs.push(StrRef { off: off, len: t_pool.len - off })
+          }
+          ai = ai + 1
+        }
+      } else if vk == js::J_NULL {
+        t_refs.push(StrRef { off: 0, len: 0 })
+      } else {
+        let mut e = Buf<u8>::new()
+        e.extend_slice("the field `"); e.extend_slice(name); e.extend_slice("` takes a text")
+        ch.drop()
+        return lay::bytes_err_buf(move e)
+      }
+
+      tmp.clear()
+      if t_refs.len > 0 {
+        let r0 = t_refs[0]
+        let rend = r0.off + r0.len
+        if r0.off <= t_pool.len && rend >= r0.off && rend <= t_pool.len {
+          tmp.extend_slice(t_pool.as_slice()[r0.off..rend])
+        }
+      }
+      if !is_choice && f.has_max_len && f.max_len > 0 {
+        // Truncate by Unicode scalar count
+        let mut bi: usize = 0
+        let mut cnt: i64 = 0
+        while bi < tmp.len && cnt < f.max_len {
+          let st = enc::utf8_next(tmp.as_slice(), bi)
+          bi = st.next
+          cnt = cnt + 1
+        }
+        tmp.resize(bi, 0)
+      }
+
+      let is_list = is_choice && ((f.flags & (1 << 17)) == 0)
+      selected.clear()
+      if is_choice {
+        let tp = t_pool.as_slice()
+        let mut exports = Buf<usize>::new()
+        let mut ti: usize = 0
+        while ti < t_refs.len {
+          let tr = t_refs[ti]
+          let tend = tr.off + tr.len
+          let ts: Slice<u8> = if tr.off <= tp.len && tend >= tr.off && tend <= tp.len { tp[tr.off..tend] } else { "" }
+          let mut match_i: usize = 0xffffffff
+          let mut oi: usize = 0
+          while oi < f.opt_len {
+            let oidx = f.opt_off + oi
+            if oidx < fl.options.len {
+              let op = fl.options[oidx]
+              if js::slice_eq(fl_slice(fl, op.exp_off, op.exp_len), ts) || js::slice_eq(fl_slice(fl, op.shown_off, op.shown_len), ts) {
+                match_i = oi; break
+              }
+            }
+            oi = oi + 1
+          }
+          if match_i != 0xffffffff && f.opt_off + match_i < fl.options.len {
+            selected.push(match_i)
+            let oidx = f.opt_off + match_i
+            let op = fl.options[oidx]
+            exports.push(obj::obj_text_string(inout doc.arena, fl_slice(fl, op.exp_off, op.exp_len)))
+          } else if (f.flags & (1 << 18)) != 0 {
+            exports.push(obj::obj_text_string(inout doc.arena, ts))
+          } else {
+            exports.free()
+            let mut e = Buf<u8>::new()
+            e.extend_slice("the field `"); e.extend_slice(name); e.extend_slice("` has no option `"); e.extend_slice(ts); e.extend_slice("`: it has ")
+            oi = 0
+            while oi < f.opt_len {
+              let oidx = f.opt_off + oi
+              if oidx < fl.options.len {
+                if oi > 0 { e.extend_slice(", ") }
+                let op = fl.options[oidx]
+                e.extend_slice(fl_slice(fl, op.exp_off, op.exp_len))
+              }
+              oi = oi + 1
+            }
+            ch.drop()
+            return lay::bytes_err_buf(move e)
+          }
+          ti = ti + 1
+        }
+        let v_obj = if exports.len == 1 { exports[0] } else { obj::obj_arr(inout doc.arena, exports.as_slice()) }
+        exports.free()
+        obj::dict_set(inout doc.arena, fd, "V", v_obj)
+        if selected.len > 0 {
+          let mut ixs = Buf<usize>::with_cap(selected.len)
+          let mut si: usize = 0
+          while si < selected.len { ixs.push(obj::obj_int(inout doc.arena, selected[si] as i64)); si = si + 1 }
+          let ia = obj::obj_arr(inout doc.arena, ixs.as_slice()); ixs.free()
+          obj::dict_set(inout doc.arena, fd, "I", ia)
+        } else {
+          obj::dict_remove(inout doc.arena, fd, "I")
+        }
+      } else {
+        let v_obj = obj::obj_text_string(inout doc.arena, tmp.as_slice())
+        obj::dict_set(inout doc.arena, fd, "V", v_obj)
+      }
+      ed::ch_set(inout ch, f.r, fd)
+
+      // Build shown lines
+      shown_refs.clear(); shown_pool.clear()
+      if is_list {
+        let mut oi: usize = 0
+        while oi < f.opt_len {
+          let oidx = f.opt_off + oi
+          if oidx < fl.options.len {
+            let op = fl.options[oidx]
+            let off = shown_pool.len
+            shown_pool.extend_slice(fl_slice(fl, op.shown_off, op.shown_len))
+            shown_refs.push(StrRef { off: off, len: shown_pool.len - off })
+          }
+          oi = oi + 1
+        }
+      } else if is_choice {
+        let mut found = false
+        let mut oi: usize = 0
+        while oi < f.opt_len {
+          let oidx = f.opt_off + oi
+          if oidx < fl.options.len {
+            let op = fl.options[oidx]
+            if js::slice_eq(fl_slice(fl, op.exp_off, op.exp_len), tmp.as_slice()) || js::slice_eq(fl_slice(fl, op.shown_off, op.shown_len), tmp.as_slice()) {
+              let off = shown_pool.len
+              shown_pool.extend_slice(fl_slice(fl, op.shown_off, op.shown_len))
+              shown_refs.push(StrRef { off: off, len: shown_pool.len - off })
+              found = true; break
+            }
+          }
+          oi = oi + 1
+        }
+        if !found {
+          let off = shown_pool.len
+          shown_pool.extend_slice(tmp.as_slice())
+          shown_refs.push(StrRef { off: off, len: tmp.len })
+        }
+      } else if (f.flags & (1 << 13)) != 0 {
+        let off = shown_pool.len
+        let mut bi: usize = 0
+        while bi < tmp.len {
+          let st = enc::utf8_next(tmp.as_slice(), bi)
+          bi = st.next
+          shown_pool.push(42) // '*'
+        }
+        shown_refs.push(StrRef { off: off, len: shown_pool.len - off })
+      } else {
+        let ts = tmp.as_slice()
+        let mut lstart: usize = 0
+        let mut bi: usize = 0
+        while bi <= ts.len {
+          if bi >= ts.len || ts[bi] == 10 {
+            let off = shown_pool.len
+            shown_pool.extend_slice(ts[lstart..bi])
+            shown_refs.push(StrRef { off: off, len: bi - lstart })
+            lstart = bi + 1
+          }
+          bi = bi + 1
+        }
+      }
+
+      let mut wi: usize = 0
+      while wi < f.w_len {
+        let widx = f.w_off + wi
+        if widx < fl.widgets.len {
+          let wn = fl.widgets[widx]
+          let wd0 = if wn == f.r { fd } else {
+            let wref = obj::obj_ref(inout doc.arena, wn, 0)
+            if let Option::Some(x) = ed::ch_dict(d, inout doc, ch, wref) { x } else { obj::obj_dict(inout doc.arena) }
+          }
+          if let Option::Some(ap_n) = make_appearance(d, inout doc, inout ch, wd0, fl, f, shown_refs.as_slice(), shown_pool.as_slice(), selected.as_slice(), is_list, inout nf) {
+            let wd = if wn == f.r {
+              let fref2 = obj::obj_ref(inout doc.arena, f.r, 0)
+              if let Option::Some(x) = ed::ch_dict(d, inout doc, ch, fref2) { obj::dict_clone(inout doc.arena, x) } else { obj::obj_dict(inout doc.arena) }
+            } else {
+              obj::dict_clone(inout doc.arena, wd0)
+            }
+            let apd = obj::obj_dict(inout doc.arena)
+            let nref = obj::obj_ref(inout doc.arena, ap_n, 0)
+            obj::dict_set(inout doc.arena, apd, "N", nref)
+            obj::dict_set(inout doc.arena, wd, "AP", apd)
+            ed::ch_set(inout ch, wn, wd)
+            if wn == f.r { fd = wd }
+          }
+        }
+        wi = wi + 1
+      }
+    } else if js::slice_eq(kind, "check") || js::slice_eq(kind, "radio") {
+      let mut has_want = false
+      tmp.clear()
+      let vk = js::j_kind(jdoc, v)
+      if vk == js::J_NULL || vk == js::J_BOOL {
+        if let Option::Some(bv) = js::j_bool(jdoc, v) {
+          if bv {
+            if js::slice_eq(kind, "radio") {
+              let mut e = Buf<u8>::new()
+              e.extend_slice("the radio buttons `"); e.extend_slice(name); e.extend_slice("` take the name of the one to choose")
+              ch.drop()
+              return lay::bytes_err_buf(move e)
+            }
+            has_want = true
+            let mut got_st = false
+            if f.w_len > 0 && f.w_off < fl.widgets.len {
+              let wref = obj::obj_ref(inout doc.arena, fl.widgets[f.w_off], 0)
+              if let Option::Some(wd) = ed::ch_dict(d, inout doc, ch, wref) {
+                st_list.clear(); st_pool.clear()
+                widget_states(d, inout doc, wd, inout st_list, inout st_pool)
+                if st_list.len > 0 {
+                  let s0 = st_list[0]
+                  let send = s0.off + s0.len
+                  if s0.off <= st_pool.len && send >= s0.off && send <= st_pool.len {
+                    tmp.extend_slice(st_pool.as_slice()[s0.off..send])
+                    got_st = true
+                  }
+                }
+              }
+            }
+            if !got_st { tmp.extend_slice("Yes") }
+          }
+        }
+      } else if vk == js::J_STR {
+        let _ = js::j_push_str(jdoc, v, inout tmp)
+        if tmp.len > 0 && !js::slice_eq(tmp.as_slice(), "Off") { has_want = true }
+      } else {
+        let mut e = Buf<u8>::new()
+        e.extend_slice("the field `"); e.extend_slice(name); e.extend_slice("` takes true or false, or the name of a state")
+        ch.drop()
+        return lay::bytes_err_buf(move e)
+      }
+
+      let mut any = false
+      let mut wi: usize = 0
+      while wi < f.w_len {
+        let widx = f.w_off + wi
+        if widx < fl.widgets.len {
+          let wn = fl.widgets[widx]
+          let wd = if wn == f.r {
+            obj::dict_clone(inout doc.arena, fd)
+          } else {
+            let wref = obj::obj_ref(inout doc.arena, wn, 0)
+            if let Option::Some(x) = ed::ch_dict(d, inout doc, ch, wref) { obj::dict_clone(inout doc.arena, x) } else { obj::obj_dict(inout doc.arena) }
+          }
+          let mut has = false
+          if has_want {
+            st_list.clear(); st_pool.clear()
+            widget_states(d, inout doc, wd, inout st_list, inout st_pool)
+            let sp = st_pool.as_slice()
+            let mut si: usize = 0
+            while si < st_list.len {
+              let se = st_list[si].off + st_list[si].len
+              if st_list[si].off <= sp.len && se >= st_list[si].off && se <= sp.len {
+                if js::slice_eq(sp[st_list[si].off..se], tmp.as_slice()) { has = true; break }
+              }
+              si = si + 1
+            }
+          }
+          if has { any = true }
+          let as_id = obj::obj_name(inout doc.arena, if has { tmp.as_slice() } else { "Off" })
+          obj::dict_set(inout doc.arena, wd, "AS", as_id)
+          if wn == f.r { fd = wd }
+          ed::ch_set(inout ch, wn, wd)
+        }
+        wi = wi + 1
+      }
+      if has_want && !any {
+        let mut e = Buf<u8>::new()
+        e.extend_slice("the field `"); e.extend_slice(name); e.extend_slice("` has no state `")
+        uc::push_lossy(inout e, tmp.as_slice()); e.extend_slice("`: it has ")
+        let mut first_opt = true
+        wi = 0
+        while wi < f.w_len {
+          let widx = f.w_off + wi
+          if widx < fl.widgets.len {
+            let wref = obj::obj_ref(inout doc.arena, fl.widgets[widx], 0)
+            if let Option::Some(wd) = pf::doc_dict(d, inout doc, wref) {
+              st_list.clear(); st_pool.clear()
+              widget_states(d, inout doc, wd, inout st_list, inout st_pool)
+              let sp = st_pool.as_slice()
+              let mut si: usize = 0
+              while si < st_list.len {
+                let se = st_list[si].off + st_list[si].len
+                if st_list[si].off <= sp.len && se >= st_list[si].off && se <= sp.len {
+                  if !first_opt { e.extend_slice(", ") }
+                  first_opt = false
+                  uc::push_lossy(inout e, sp[st_list[si].off..se])
+                }
+                si = si + 1
+              }
+            }
+          }
+          wi = wi + 1
+        }
+        ch.drop()
+        return lay::bytes_err_buf(move e)
+      }
+      let fref3 = obj::obj_ref(inout doc.arena, f.r, 0)
+      let fd_final = if let Option::Some(x) = ed::ch_dict(d, inout doc, ch, fref3) { obj::dict_clone(inout doc.arena, x) } else { fd }
+      let v_id = obj::obj_name(inout doc.arena, if has_want { tmp.as_slice() } else { "Off" })
+      obj::dict_set(inout doc.arena, fd_final, "V", v_id)
+      ed::ch_set(inout ch, f.r, fd_final)
+    } else if js::slice_eq(kind, "signature") {
+      let mut e = Buf<u8>::new()
+      e.extend_slice("the field `"); e.extend_slice(name); e.extend_slice("` is for a signature, which pdf.fill does not make")
+      ch.drop()
+      return lay::bytes_err_buf(move e)
+    } else {
+      let mut e = Buf<u8>::new()
+      e.extend_slice("the field `"); e.extend_slice(name); e.extend_slice("` is a button, which holds no value")
+      ch.drop()
+      return lay::bytes_err_buf(move e)
+    }
+
+    cur = pair.next
+    left = left - 1
+  }
+
+  // Update AcroForm (strip XFA, set NeedAppearances if needed)
+  if let Option::Some(cat) = pf::doc_catalog(d, inout doc) {
+    let af_obj = obj::dict_get(doc.arena, cat, "AcroForm")
+    let af_rv = obj::obj_as_ref(doc.arena, af_obj)
+    if af_rv.ok {
+      if let Option::Some(af0) = ed::ch_dict(d, inout doc, ch, af_obj) {
+        let af = obj::dict_clone(inout doc.arena, af0)
+        obj::dict_remove(inout doc.arena, af, "XFA")
+        if nf.needs {
+          let tr = obj::obj_bool(inout doc.arena, true)
+          obj::dict_set(inout doc.arena, af, "NeedAppearances", tr)
+        }
+        ed::ch_set(inout ch, af_rv.num, af)
+      }
+    } else if let Option::Some(af0) = pf::doc_dict(d, inout doc, af_obj) {
+      let af = obj::dict_clone(inout doc.arena, af0)
+      obj::dict_remove(inout doc.arena, af, "XFA")
+      if nf.needs {
+        let tr = obj::obj_bool(inout doc.arena, true)
+        obj::dict_set(inout doc.arena, af, "NeedAppearances", tr)
+      }
+      let root_rv = obj::obj_as_ref(doc.arena, obj::dict_get(doc.arena, doc.trailer, "Root"))
+      if root_rv.ok {
+        let c2 = obj::dict_clone(inout doc.arena, cat)
+        obj::dict_set(inout doc.arena, c2, "AcroForm", af)
+        ed::ch_set(inout ch, root_rv.num, c2)
+      }
+    }
+  }
+
+  let out = ed::save(d, inout doc, move ch)
+  if js::j_b(jdoc, jroot, "flatten", false) {
+    let mut again = pf::doc_open(out.as_slice())
+    if !again.ok {
+      let mut e = Buf<u8>::with_cap(again.err_msg.len); e.extend_slice(again.err_msg.as_slice())
+      again.drop(); out.free()
+      return lay::bytes_err_buf(move e)
+    }
+    let res = flatten_form(out.as_slice(), inout again)
+    again.drop()
+    out.free()
+    return res
+  }
+  lay::bytes_ok(move out)
+}
+
+// ---- Flatten ----
+
+pub fn flatten_form(d: Slice<u8>, inout doc: pf::Doc) -> lay::BytesRes with { Alloc } {
+  let mut ch = ed::ch_new(doc)
+  let pages = pf::doc_pages(d, inout doc)
+  defer { pages.free() }
+  let mut any = false
+  let mut draw = Buf<u8>::new()
+  let mut wname = Buf<u8>::new()
+  let mut kept = Buf<usize>::new()
+  let mut sbuf = Buf<u8>::new()
+  defer { draw.free(); wname.free(); kept.free(); sbuf.free() }
+
+  let mut pi: usize = 0
+  while pi < pages.len {
+    let p = pages[pi]
+    let ann_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, p.dict_id, "Annots"))
+    let mut annots = Buf<usize>::new()
+    if obj::obj_kind(doc.arena, ann_obj) == obj::OBJ_ARR {
+      let alen = obj::obj_arr_len(doc.arena, ann_obj)
+      let mut ai: usize = 0
+      while ai < alen { annots.push(obj::obj_arr_get(doc.arena, ann_obj, ai)); ai = ai + 1 }
+    }
+    kept.clear(); draw.clear()
+    let xobjects = obj::obj_dict(inout doc.arena)
+    let mut k: usize = 0
+
+    let mut ai: usize = 0
+    while ai < annots.len {
+      let a = annots[ai]
+      let mut ad = obj::OBJ_NONE
+      if let Option::Some(v) = pf::doc_dict(d, inout doc, a) { ad = v } else { ai = ai + 1; continue }
+      if !obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, ad, "Subtype"), "Widget") {
+        kept.push(a)
+        ai = ai + 1
+        continue
+      }
+      any = true
+      let mut flags: u32 = 0
+      if let Option::Some(fv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, ad, "F")) { flags = sat_u32(fv) }
+      if (flags & 34) != 0 { ai = ai + 1; continue } // hidden (2) | noview (32)
+      let mut ap = obj::OBJ_NONE
+      if let Option::Some(v) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, ad, "AP")) { ap = v } else { ai = ai + 1; continue }
+      let n_obj = obj::dict_get(doc.arena, ap, "N")
+      let n_res = pf::doc_res(d, inout doc, n_obj)
+      let nk = obj::obj_kind(doc.arena, n_res)
+      let mut look = obj::OBJ_NONE
+      if nk == obj::OBJ_STREAM {
+        look = n_obj
+      } else if nk == obj::OBJ_DICT {
+        let st_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, ad, "AS"))
+        sbuf.clear()
+        if obj::obj_push_name(doc.arena, st_obj, inout sbuf) {
+          look = obj::dict_get(doc.arena, n_res, sbuf.as_slice())
+        } else {
+          ai = ai + 1; continue
+        }
+      } else {
+        ai = ai + 1; continue
+      }
+      let lrv = obj::obj_as_ref(doc.arena, look)
+      if !lrv.ok { ai = ai + 1; continue }
+      let mut s_oid = obj::OBJ_NONE
+      if let Option::Some(v) = pf::doc_get(d, inout doc, lrv.num) {
+        if obj::obj_kind(doc.arena, v) == obj::OBJ_STREAM { s_oid = v }
+      }
+      if s_oid == obj::OBJ_NONE { ai = ai + 1; continue }
+      let r = pf::doc_rect(d, inout doc, obj::dict_get(doc.arena, ad, "Rect"))
+      if !r.ok { ai = ai + 1; continue }
+      let mut sdict = obj::OBJ_NONE
+      if let Option::Some(v) = obj::obj_as_dict(doc.arena, s_oid) { sdict = v } else { ai = ai + 1; continue }
+      let mut bbox = pf::doc_rect(d, inout doc, obj::dict_get(doc.arena, sdict, "BBox"))
+      if !bbox.ok { bbox = pf::rect4(0.0, 0.0, r.x1 - r.x0, r.y1 - r.y0) }
+
+      let mut m: [6]f64 = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+      let ma = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, sdict, "Matrix"))
+      if obj::obj_kind(doc.arena, ma) == obj::OBJ_ARR {
+        // (What is no number is passed over; six are wanted.)
+        let mut mv: [6]f64 = [0.0; 6]
+        let mut got: usize = 0
+        let mlen = obj::obj_arr_len(doc.arena, ma)
+        let mut mi: usize = 0
+        while mi < mlen {
+          if let Option::Some(v) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, ma, mi)) {
+            if got < 6 { mv[got] = v }
+            got = got + 1
+          }
+          mi = mi + 1
+        }
+        if got == 6 { m = mv }
+      }
+      let px0 = m[0] * bbox.x0 + m[2] * bbox.y0 + m[4]; let py0 = m[1] * bbox.x0 + m[3] * bbox.y0 + m[5]
+      let px1 = m[0] * bbox.x1 + m[2] * bbox.y0 + m[4]; let py1 = m[1] * bbox.x1 + m[3] * bbox.y0 + m[5]
+      let px2 = m[0] * bbox.x0 + m[2] * bbox.y1 + m[4]; let py2 = m[1] * bbox.x0 + m[3] * bbox.y1 + m[5]
+      let px3 = m[0] * bbox.x1 + m[2] * bbox.y1 + m[4]; let py3 = m[1] * bbox.x1 + m[3] * bbox.y1 + m[5]
+      let x0 = obj::m_min(obj::m_min(px0, px1), obj::m_min(px2, px3))
+      let y0 = obj::m_min(obj::m_min(py0, py1), obj::m_min(py2, py3))
+      let x1 = obj::m_max(obj::m_max(px0, px1), obj::m_max(px2, px3))
+      let y1 = obj::m_max(obj::m_max(py0, py1), obj::m_max(py2, py3))
+      if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 { ai = ai + 1; continue }
+      let sx = (r.x1 - r.x0) / (x1 - x0)
+      let sy = (r.y1 - r.y0) / (y1 - y0)
+
+      if !obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, sdict, "Subtype"), "Form") {
+        let nd = obj::dict_clone(inout doc.arena, sdict)
+        let t = obj::obj_name(inout doc.arena, "XObject"); obj::dict_set(inout doc.arena, nd, "Type", t)
+        let st = obj::obj_name(inout doc.arena, "Form"); obj::dict_set(inout doc.arena, nd, "Subtype", st)
+        let mut raw = Buf<u8>::new()
+        pf::doc_push_raw(d, doc, s_oid, inout raw)
+        let ns = obj::obj_stream_own(inout doc.arena, nd, raw.as_slice())
+        raw.free()
+        ed::ch_set(inout ch, lrv.num, ns)
+      }
+      wname.clear(); wname.extend_slice("MoteW"); js::push_int_dec(inout wname, k as i64)
+      k = k + 1
+      let lref = obj::obj_ref(inout doc.arena, lrv.num, 0)
+      obj::dict_set(inout doc.arena, xobjects, wname.as_slice(), lref)
+      draw.extend_slice("q ")
+      obj::w_n(inout draw, sx); draw.extend_slice("0 0 ")
+      obj::w_n(inout draw, sy); obj::w_n(inout draw, r.x0 - x0 * sx); obj::w_n(inout draw, r.y0 - y0 * sy)
+      draw.extend_slice("cm /"); draw.extend_slice(wname.as_slice()); draw.extend_slice(" Do Q\n")
+      ai = ai + 1
+    }
+
+    let ann_len = annots.len
+    annots.free()
+    if k == 0 && kept.len == ann_len { pi = pi + 1; continue }
+    let pref = obj::obj_ref(inout doc.arena, p.num, p.gen)
+    if let Option::Some(pd0) = ed::ch_dict(d, inout doc, ch, pref) {
+      let pd = obj::dict_clone(inout doc.arena, pd0)
+      if k > 0 {
+        let base = obj::dict_clone(inout doc.arena, pd)
+        let pres = obj::dict_get(doc.arena, p.dict_id, "Resources")
+        obj::dict_set(inout doc.arena, base, "Resources", pres)
+        let res = if let Option::Some(rd) = ed::ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, base, "Resources")) {
+          obj::dict_clone(inout doc.arena, rd)
+        } else {
+          obj::obj_dict(inout doc.arena)
+        }
+        let xs = if let Option::Some(xd) = ed::ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, res, "XObject")) {
+          obj::dict_clone(inout doc.arena, xd)
+        } else {
+          obj::obj_dict(inout doc.arena)
+        }
+        if xobjects < doc.arena.nodes.len && doc.arena.nodes[xobjects].kind == obj::OBJ_DICT {
+          let mut cur = doc.arena.nodes[xobjects].off
+          while cur != obj::CHAIN_END && cur < doc.arena.entries.len {
+            let e = doc.arena.entries[cur]
+            if !e.deleted {
+              sbuf.clear()
+              let bs = doc.arena.bytes.as_slice()
+              let end = e.k_off + e.k_len
+              if e.k_off <= bs.len && end >= e.k_off && end <= bs.len { sbuf.extend_slice(bs[e.k_off..end]) }
+              obj::dict_set(inout doc.arena, xs, sbuf.as_slice(), e.val)
+            }
+            cur = e.next
+          }
+        }
+        obj::dict_set(inout doc.arena, res, "XObject", xs)
+        obj::dict_set(inout doc.arena, pd, "Resources", res)
+
+        let sn = ed::ch_alloc(inout ch)
+        let sd = obj::obj_dict(inout doc.arena)
+        ed::ch_set_stream(inout ch, sn, sd, draw.as_slice())
+
+        let mut list = Buf<usize>::new()
+        let qn = ed::ch_alloc(inout ch)
+        let qd = obj::obj_dict(inout doc.arena)
+        ed::ch_set_stream(inout ch, qn, qd, "q\n")
+        list.push(obj::obj_ref(inout doc.arena, qn, 0))
+        let co = obj::dict_get(doc.arena, pd, "Contents")
+        let ck = obj::obj_kind(doc.arena, co)
+        if ck == obj::OBJ_ARR {
+          let clen = obj::obj_arr_len(doc.arena, co)
+          let mut ci: usize = 0
+          while ci < clen { list.push(obj::obj_arr_get(doc.arena, co, ci)); ci = ci + 1 }
+        } else if ck != obj::OBJ_NULL {
+          let cr = pf::doc_res(d, inout doc, co)
+          if obj::obj_kind(doc.arena, cr) == obj::OBJ_ARR {
+            let clen = obj::obj_arr_len(doc.arena, cr)
+            let mut ci: usize = 0
+            while ci < clen { list.push(obj::obj_arr_get(doc.arena, cr, ci)); ci = ci + 1 }
+          } else {
+            list.push(co)
+          }
+        }
+        let cn = ed::ch_alloc(inout ch)
+        let cd = obj::obj_dict(inout doc.arena)
+        ed::ch_set_stream(inout ch, cn, cd, "\nQ\n")
+        list.push(obj::obj_ref(inout doc.arena, cn, 0))
+        list.push(obj::obj_ref(inout doc.arena, sn, 0))
+        let ca = obj::obj_arr(inout doc.arena, list.as_slice()); list.free()
+        obj::dict_set(inout doc.arena, pd, "Contents", ca)
+      }
+      if kept.len == 0 {
+        obj::dict_remove(inout doc.arena, pd, "Annots")
+      } else {
+        let ka = obj::obj_arr(inout doc.arena, kept.as_slice())
+        obj::dict_set(inout doc.arena, pd, "Annots", ka)
+      }
+      ed::ch_set(inout ch, p.num, pd)
+    }
+    pi = pi + 1
+  }
+
+  if let Option::Some(cat) = pf::doc_catalog(d, inout doc) {
+    if obj::dict_has(doc.arena, cat, "AcroForm") || any {
+      let c2 = obj::dict_clone(inout doc.arena, cat)
+      obj::dict_remove(inout doc.arena, c2, "AcroForm")
+      let root_rv = obj::obj_as_ref(doc.arena, obj::dict_get(doc.arena, doc.trailer, "Root"))
+      if root_rv.ok { ed::ch_set(inout ch, root_rv.num, c2) }
+    }
+  }
+  let bytes = ed::save(d, inout doc, move ch)
+  lay::bytes_ok(move bytes)
+}

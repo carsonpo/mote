@@ -138,7 +138,7 @@ them (`noscript` or `redis`).
 
 ```sh
 cd mote
-(cd compiler && cargo build)
+./build.sh && ./build.sh compiler
 MOTE_REDIS_URL='rediss://default:password@host:6379' tests/all.sh real_redis_live
 MOTE_REDIS_URL='https://:token@name.upstash.io' tests/all.sh real_redis_live
 ```

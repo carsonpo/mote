@@ -478,8 +478,8 @@ OpenAI's and Anthropic's strict modes ask. The whole of it is
 let tool = {name: "refund", description: "Refund a charge", input_schema: schema(Refund)}
 ```
 
-Source: `runtime/shared/check.mote` (part `CHK`), `compiler/src/types/outside.rs`
-(the shape described, `H318`), `compiler/src/types/schema.rs` (the schema).
+Source: `runtime/shared/check.mote` (part `CHK`), `compiler-fl/ty_outside.fl`
+(the shape described, `H318`), `compiler-fl/ty_schema.fl` (the schema).
 
 ## db
 
@@ -1074,7 +1074,7 @@ Every call above works in a page, in an `off fn` and in a `server fn`.
   `off fn` as it is; a reader or a writer does not (it stays where it was
   opened: `H410`). Open the file in the `off fn`.
 - **In a `server fn`**, `path` is in the data folder.
-- What inflates is the zip battery, in Rust: in a page each piece is
+- What inflates is the zip battery: in a page each piece is
   inflated by the worker pool (the stream's state, its last 32 KiB, goes
   with the piece and comes back), in a worker and on the back end in place.
 
@@ -1109,7 +1109,7 @@ read on the page, a .tgz of two gzip members with a pax header, and the back
 end's readers and writers (`tests/bigfiles_server/app.mote`, `mote test`).
 Source: `runtime/shared/files.mote` (parts `RDR`, `FSO`, `ZPS`, `TAR`),
 `runtime/page/storage.mote` (`FSOP`, `FWR`, `FS`), `runtime/server/data.mote`,
-`batteries/flate/core.rs` (`inflate_more`).
+`batteries/flate/core.fl` (`inflate_more`).
 
 ## clipboard
 
@@ -1324,9 +1324,9 @@ answers:
 | | Code | In constant time |
 |---|---|---|
 | AES-256-GCM, X25519, Ed25519; SHA-2, HMAC, HKDF, PBKDF2 | The host's: WebCrypto in a browser and in Bun (X25519 on the back end is `node:crypto`'s, since Bun's WebCrypto has none). | The host's own care. |
-| ML-KEM-768, with SHA-3 and SHAKE | Mote's, in Rust, as wasm (`batteries/mlkem`, 17 KB, 6 KB gzipped). | Written to be: no branch, no index into memory and no division depends on a secret; every reduction modulo q, and the division in Compress, is a multiplication and a shift (held to the true division over every value by a test); decapsulation compares the two ciphertexts whole and picks the key with a mask. The one loop whose length depends on data reads the public seed (FIPS 203's rejection sampling). What a wasm engine makes of that code is the engine's: it is given nothing secret to branch on, and no more than that can be promised of code that runs in a browser. |
+| ML-KEM-768, with SHA-3 and SHAKE | Mote's, as wasm (`batteries/mlkem`, 7 KB, 4 KB gzipped). | Written to be: no branch, no index into memory and no division depends on a secret; every reduction modulo q, and the division in Compress, is a multiplication and a shift (held to the true division over every value by a test); decapsulation compares the two ciphertexts whole and picks the key with a mask. The one loop whose length depends on data reads the public seed (FIPS 203's rejection sampling). What a wasm engine makes of that code is the engine's: it is given nothing secret to branch on, and no more than that can be promised of code that runs in a browser. |
 | Argon2id, with BLAKE2b | Mote's (`batteries/argon2`). | Argon2id's first half-pass reads memory by position alone, by design; its later passes read it by what it holds, as the `d` in its name says. |
-| The proof-of-work search | Mote's (`batteries/pow`, 2.4 KB). | Not, and need not be: nothing in it is secret. |
+| The proof-of-work search | Mote's (`batteries/pow`, 2 KB). | Not, and need not be: nothing in it is secret. |
 
 A battery that held a key or a password has its whole memory set to zero
 after each call, and is started afresh for the next. What a program itself
@@ -1517,8 +1517,7 @@ out of range), the Keccak team's ShortMsgKAT for SHA3-256, SHA3-512,
 SHAKE128 and SHAKE256, BLAKE2's own known answers for BLAKE2b (with and
 without a key), and the Argon2 reference implementation's known answer and
 Argon2id tests (up to 256 MiB). `tests/crypto/` (`tests/all.sh real_crypto
-real_crypto_vectors`; recorded in `tests/expect/real_crypto.txt`), and
-natively in `compiler/src/tests_crypto.rs`. The published sets are fetched,
+real_crypto_vectors`; recorded in `tests/expect/real_crypto.txt`). The published sets are fetched,
 not kept in the repository: `tests/crypto/fetch.sh` takes each from its
 source at a pinned commit and checks its SHA-256 (tests/crypto/README.md).
 
@@ -1866,18 +1865,18 @@ fetches data gets a `##` heading of its own here, and a line in the
 
 | What | Where |
 |---|---|
-| Signatures and messages | `compiler/src/types.rs`: `Checker::call` |
+| Signatures and messages | `compiler-fl/ty_expr.fl`: `check_call` |
 | Recorded behaviour of storage | `tests/room` (a full disk, a page killed), `tests/photos` (the pickers) |
-| What each call compiles to | `compiler/src/emit.rs`: `Gen::call` |
-| `db`, `fs`, `sql` in the page | `runtime/page/storage.mote`: parts `DB`, `FS` `FSK` (the chooser), `SQ`; `compiler/src/types/picks.rs` |
+| What each call compiles to | `compiler-fl/emit_expr.fl`: `g_call` |
+| `db`, `fs`, `sql` in the page | `runtime/page/storage.mote`: parts `DB`, `FS` `FSK` (the chooser), `SQ`; `compiler-fl/ty_outside.fl` |
 | `clipboard` | `runtime/page/popover.mote`: part `CB` |
 | `sql`, `fs` on the back end | `runtime/server/data.mote` (`SQS` cuts SQL into statements) |
 | `net` | `runtime/shared/net.mote`; the back end's `public: true`, `net.lookup`, `net.public`: `runtime/server/net.mote` (part `NETS`); tested by `tests/server_net.real.mjs` |
 | `crypto.hash`, `crypto.random`, bytes | `runtime/shared/bytes.mote` |
-| `crypto.aes`, `crypto.x25519`, `crypto.ed25519`, `crypto.mlkem768`, `crypto.pow`, `crypto.randomBytes`, `crypto.argon2id`, SHA-3 and BLAKE2b | `runtime/shared/keys.mote`: parts `AES` `X25` `EDS` `KEM` `POW` `RNB` `A2`; `batteries/mlkem`, `batteries/pow`, `batteries/argon2`; `compiler/src/types/keys.rs`; `crypto` in an `off fn`: `find_off` in `compiler/src/emit.rs`, and the worker's helpers in `build.rs`; tested by `tests/crypto/` and `compiler/src/tests_crypto.rs` |
+| `crypto.aes`, `crypto.x25519`, `crypto.ed25519`, `crypto.mlkem768`, `crypto.pow`, `crypto.randomBytes`, `crypto.argon2id`, SHA-3 and BLAKE2b | `runtime/shared/keys.mote`: parts `AES` `X25` `EDS` `KEM` `POW` `RNB` `A2`; `batteries/mlkem`, `batteries/pow`, `batteries/argon2`; `compiler-fl/ty_keys.fl`; `crypto` in an `off fn`: `find_off` in `compiler-fl/emit_off.fl`, and the worker's helpers in `build_page.fl`; tested by `tests/crypto/` |
 | `xml` | `runtime/shared/xml.mote`: part `XM`; tested by `tests/xml/unit.mote` (`tests/all.sh real_xml`) |
 | `crypto.sign`, `crypto.verify`, `crypto.jwt` | `runtime/server/sign.mote`: part `SIG`; tested by `tests/signatures.real.mjs` (keys made there, RFC 8037 A.4, RFC 7515 A.3, and every token refused) |
 | `crypto.argon2id`, `zip` | `runtime/page/batteries.mote`: parts `A2`, `ZP`; `batteries/argon2`, `batteries/zip` |
 | SQLite | `batteries/sqlite/` (`README.md`, `glue.js`) |
-| `notify`, `push` | `runtime/page/notify.mote`; `compiler/src/pwa.rs`, `service_worker` |
+| `notify`, `push` | `runtime/page/notify.mote`; `compiler-fl/pwa.fl`, `service_worker` |
 | Recorded behaviour | `tests/pages/feed`, `tests/sql`, `tests/pages/pack`, `tests/pages/vault`, `tests/desk`, `tests/bytes` (`zip.zlib`) |

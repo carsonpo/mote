@@ -6,7 +6,7 @@ Markdown, laid out: what react-markdown (with remark-gfm) and Streamdown are
 to a React app. It is a component of the kit, in Mote (`kit/code.mote`), and
 it has two halves:
 
-- **Reading** is the `syntax` battery's (`batteries/syntax/lib.rs`, Rust, in
+- **Reading** is the `syntax` battery's (`batteries/syntax/`, in
   a worker): `syntax.parse(text, "markdown")` gives the document as a tree
   ready to draw, with everything decided: which marks are emphasis, where a
   link goes, a heading's id, a footnote's number. Any page can ask for that

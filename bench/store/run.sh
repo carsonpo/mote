@@ -19,7 +19,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 work=$(cd "${SOFTBENCH:-$here/out/work}" && pwd) || { echo "run.sh: no $SOFTBENCH: run prepare.sh first" >&2; exit 1; }
-mote="${MOTE_BIN:-$root/compiler/target/debug/mote}"
+mote="${MOTE_BIN:-$root/build/mote}"
 chrome=${CHROME:-/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary}
 runs=${RUNS:-5}
 api_port=${API_PORT:-18787}

@@ -1,0 +1,689 @@
+// TIFF decoder (uncompressed, PackBits, LZW, Deflate, JPEG; strips/tiles; chunky/planar;
+// 1..16-bit + 32-bit float; horizontal predictor), camera RAW preview extractor,
+// and single-strip Deflate/uncompressed TIFF encoder.
+
+use "pkg:rt/flate/core.fl" as fl
+use "pkg:rt/num.fl"
+use "./base.fl" as base
+use "./ops.fl" as ops
+use "./tiff_ifd.fl" as tifd
+use "./gif.fl" as gif
+use "./jpeg.fl" as jpeg
+
+pub struct PreviewHit {
+  pub err: u32,
+  pub is_jpeg: bool,
+  pub jpeg_off: usize,
+  pub jpeg_len: usize,
+  pub dir_ifd: usize,
+}
+
+pub fn preview_of(d: Slice<u8>) -> PreviewHit with { Alloc, Unsafe, Ffi } {
+  if base::starts_with(d, "FUJIFILMCCD-RAW") {
+    let mut from: usize = 0
+    let mut len: usize = 0
+    match base::rd_u32_be(d, 84) { Option::Some(v) => { from = v as usize }, Option::None => { return PreviewHit { err: base::ERR_SHORT, is_jpeg: false, jpeg_off: 0, jpeg_len: 0, dir_ifd: 0 } } }
+    match base::rd_u32_be(d, 88) { Option::Some(v) => { len = v as usize }, Option::None => { return PreviewHit { err: base::ERR_SHORT, is_jpeg: false, jpeg_off: 0, jpeg_len: 0, dir_ifd: 0 } } }
+    if from <= d.len && len <= d.len - from && jpeg::is(d[from..(from + len)]) {
+      return PreviewHit { err: base::ERR_OK, is_jpeg: true, jpeg_off: from, jpeg_len: len, dir_ifd: 0 }
+    }
+    return PreviewHit { err: base::ERR_NO_PREVIEW, is_jpeg: false, jpeg_off: 0, jpeg_len: 0, dir_ifd: 0 }
+  }
+  let t = tifd::open(d)
+  if !t.ok { return PreviewHit { err: base::ERR_UNKNOWN, is_jpeg: false, jpeg_off: 0, jpeg_len: 0, dir_ifd: 0 } }
+  let ifds = tifd::collect_ifds(d, t.le, t.first)
+  defer { ifds.free() }
+  let mut best_area: usize = 0
+  let mut found = false
+  let mut best_is_jpeg = false
+  let mut best_joff: usize = 0
+  let mut best_jlen: usize = 0
+  let mut best_ifd: usize = 0
+
+  let mut i: usize = 0
+  while i < ifds.len {
+    let ifd_at = ifds[i]
+    let dir = tifd::parse_dir(d, t.le, ifd_at)
+    let dj_end = dir.jpeg_off + dir.jpeg_len
+    if dir.jpeg_len > 0 && dir.jpeg_off <= d.len && dj_end >= dir.jpeg_off && dj_end <= d.len {
+      let sz = jpeg::size_pixels(d[dir.jpeg_off..dj_end])
+      if sz > best_area {
+        best_area = sz; found = true; best_is_jpeg = true
+        best_joff = dir.jpeg_off; best_jlen = dir.jpeg_len
+      }
+    }
+    if (dir.comp == 6 || dir.comp == 7) && dir.offsets.len == 1 && dir.counts.len == 1 {
+      let o = dir.offsets[0]
+      let l = dir.counts[0]
+      let oe = o + l
+      if o <= d.len && oe >= o && oe <= d.len {
+        let sz = jpeg::size_pixels(d[o..oe])
+        if sz > best_area {
+          best_area = sz; found = true; best_is_jpeg = true
+          best_joff = o; best_jlen = l
+        }
+      }
+    }
+    let in_end = dir.inner_off + dir.inner_len
+    if dir.has_inner && dir.inner_off <= d.len && in_end >= dir.inner_off && in_end <= d.len {
+      let sz = jpeg::size_pixels(d[dir.inner_off..in_end])
+      if sz > best_area {
+        best_area = sz; found = true; best_is_jpeg = true
+        best_joff = dir.inner_off; best_jlen = dir.inner_len
+      }
+    }
+    let plain = (dir.comp == 1 || dir.comp == 5 || dir.comp == 8 || dir.comp == 32946 || dir.comp == 32773) && dir.photo <= 3
+    if plain && dir.w * dir.h > best_area && base::max_usize(dir.w, dir.h) <= 65535 {
+      best_area = dir.w * dir.h
+      found = true
+      best_is_jpeg = false
+      best_ifd = ifd_at
+    }
+    i = i + 1
+  }
+  if !found { return PreviewHit { err: base::ERR_NO_PREVIEW, is_jpeg: false, jpeg_off: 0, jpeg_len: 0, dir_ifd: 0 } }
+  PreviewHit { err: base::ERR_OK, is_jpeg: best_is_jpeg, jpeg_off: best_joff, jpeg_len: best_jlen, dir_ifd: best_ifd }
+}
+
+pub fn preview(d: Slice<u8>, how: base::How, inout meta: base::Meta) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let t = tifd::open(d)
+  let whole: u8 = if t.ok {
+    let d0 = tifd::parse_dir(d, t.le, t.first)
+    d0.turn
+  } else {
+    1
+  }
+  let ph = preview_of(d)
+  if ph.err != base::ERR_OK { return base::img_err(ph.err) }
+  if ph.is_jpeg {
+    let pe = ph.jpeg_off + ph.jpeg_len
+    if ph.jpeg_off <= d.len && pe >= ph.jpeg_off && pe <= d.len {
+      return jpeg::decode_as(d[ph.jpeg_off..pe], how, whole, inout meta)
+    }
+    return base::img_err(base::ERR_SHORT)
+  }
+  if !t.ok { return base::img_err(base::ERR_UNKNOWN) }
+  let dir = tifd::parse_dir(d, t.le, ph.dir_ifd)
+  let ie1 = dir.icc_off + dir.icc_len
+  if dir.has_icc && dir.icc_off <= d.len && ie1 >= dir.icc_off && ie1 <= d.len {
+    base::meta_set_icc(inout meta, d[dir.icc_off..ie1])
+  }
+  meta.turn = whole
+  let im = read_dir(d, t.le, dir, false)
+  ops::through(move im, how.fit, base::how_turn(how, whole))
+}
+
+pub fn decode(d: Slice<u8>, deep: bool, inout meta: base::Meta) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let t = tifd::open(d)
+  if !t.ok { return base::img_err(base::ERR_UNKNOWN) }
+  let dir = tifd::parse_dir(d, t.le, t.first)
+  meta.turn = dir.turn
+  let ie2 = dir.icc_off + dir.icc_len
+  if dir.has_icc && dir.icc_off <= d.len && ie2 >= dir.icc_off && ie2 <= d.len {
+    base::meta_set_icc(inout meta, d[dir.icc_off..ie2])
+  }
+  read_dir(d, t.le, dir, deep)
+}
+
+fn unpack_packbits(src: Slice<u8>, inout out: Buf<u8>, limit: usize) with { Alloc, Unsafe, Ffi } {
+  let mut at: usize = 0
+  while at < src.len && out.len < limit {
+    let n = base::i8_from_u8(src[at])
+    at = at + 1
+    if n >= 0 {
+      let take = base::min_usize((n as usize) + 1, src.len - at)
+      let ae = at + take
+      if at <= src.len && ae >= at && ae <= src.len {
+        out.extend_slice(src[at..ae])
+      }
+      at = at + take
+    } else if n != -128 {
+      if at >= src.len { break }
+      let b = src[at]
+      at = at + 1
+      let cnt = (1 - n) as usize
+      let mut k: usize = 0
+      while k < cnt { out.push(b); k = k + 1 }
+    }
+  }
+}
+
+fn read_jpeg_dir(d: Slice<u8>, dir: tifd::Dir) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let w = dir.w
+  let h = dir.h
+  if dir.comp == 6 {
+    let mut joff: usize = 0
+    let mut jlen: usize = 0
+    let mut ok = false
+    let dj_end = dir.jpeg_off + dir.jpeg_len
+    if dir.jpeg_len > 0 && dir.jpeg_off <= d.len && dj_end >= dir.jpeg_off && dj_end <= d.len
+      && jpeg::is(d[dir.jpeg_off..dj_end]) {
+      joff = dir.jpeg_off; jlen = dir.jpeg_len; ok = true
+    } else if dir.offsets.len == 1 && dir.counts.len == 1 {
+      let o = dir.offsets[0]; let l = dir.counts[0]
+      if o <= d.len && l <= d.len - o { joff = o; jlen = l; ok = true }
+    }
+    if !ok { return base::img_err(base::ERR_UNSUPPORTED) }
+    let je = joff + jlen
+    if joff > d.len || je < joff || je > d.len { return base::img_err(base::ERR_SHORT) }
+    let mut m = base::meta_new()
+    return jpeg::decode_with(d[joff..je], inout m)
+  }
+  if !(dir.photo == 1 || dir.photo == 6) || dir.planar { return base::img_err(base::ERR_UNSUPPORTED) }
+  let cw = if dir.has_tile { dir.tile_w } else { w }
+  let ch = if dir.has_tile { dir.tile_h } else if dir.rows == 0 { h } else { base::min_usize(dir.rows, h) }
+  if cw == 0 || ch == 0 { return base::img_err(base::ERR_DAMAGED) }
+  let across = base::div_ceil(w, cw)
+  let down = base::div_ceil(h, ch)
+  if across == 0 || down == 0 { return base::img_err(base::ERR_DAMAGED) }
+  let total_pieces = across * down
+  if dir.offsets.len < total_pieces || dir.counts.len < total_pieces { return base::img_err(base::ERR_DAMAGED) }
+  let mut out = base::img_new(w, h)
+  let mut file = Buf<u8>::new()
+  defer { file.free() }
+  let mut piece: usize = 0
+  while piece < total_pieces && piece < dir.offsets.len && piece < dir.counts.len {
+    let x0 = (piece % across) * cw
+    let y0 = (piece / across) * ch
+    let o = dir.offsets[piece]
+    let l = dir.counts[piece]
+    let oe = o + l
+    if o > d.len || oe < o || oe > d.len { return base::img_err(base::ERR_SHORT) }
+    let src = d[o..oe]
+    file.clear()
+    let te = dir.tables_off + dir.tables_len
+    if dir.has_tables && dir.tables_len > 4 && src.len > 2 && dir.tables_off <= d.len && te >= dir.tables_off && te <= d.len {
+      let te2 = te - 2
+      if te2 >= dir.tables_off && te2 <= d.len {
+        file.extend_slice(d[dir.tables_off..te2])
+        file.extend_slice(src[2..src.len])
+      } else {
+        file.extend_slice(src)
+      }
+    } else {
+      file.extend_slice(src)
+    }
+    let mut m = base::meta_new()
+    let part = jpeg::decode_with(file.as_slice(), inout m)
+    if part.err != base::ERR_OK { return base::img_err(part.err) }
+    let y_lim = base::min_usize(part.h, h - y0)
+    let x_bytes = base::min_usize(part.w, w - x0) * 4
+    let mut y: usize = 0
+    while y < y_lim {
+      let dst_off = ((y0 + y) * w + x0) * 4
+      let src_off = y * part.w * 4
+      let mut k: usize = 0
+      while k < x_bytes && src_off + k < part.data.len && dst_off + k < out.data.len {
+        out.data[dst_off + k] = part.data[src_off + k]
+        k = k + 1
+      }
+      y = y + 1
+    }
+    piece = piece + 1
+  }
+  out
+}
+
+fn read_sample(buf: Slice<u8>, rbase: usize, bits: usize, le: bool, i: usize) -> u32 {
+  if bits == 8 {
+    let idx = rbase + i
+    return if idx < buf.len { buf[idx] as u32 } else { 0 }
+  }
+  if bits == 16 {
+    let idx = rbase + 2 * i
+    if idx >= buf.len || idx + 2 > buf.len { return 0 }
+    if le { return (buf[idx] as u32) | ((buf[idx + 1] as u32) << 8) }
+    return ((buf[idx] as u32) << 8) | (buf[idx + 1] as u32)
+  }
+  if bits == 32 {
+    let idx = rbase + 4 * i
+    if idx >= buf.len || idx + 4 > buf.len { return 0 }
+    let raw: u32 = if le {
+      (buf[idx] as u32) | ((buf[idx + 1] as u32) << 8) | ((buf[idx + 2] as u32) << 16) | ((buf[idx + 3] as u32) << 24)
+    } else {
+      ((buf[idx] as u32) << 24) | ((buf[idx + 1] as u32) << 16) | ((buf[idx + 2] as u32) << 8) | (buf[idx + 3] as u32)
+    }
+    let v = f32_from_bits(raw)
+    let cl = if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 }
+    return (cl * 65535.0 + 0.5) as u32
+  }
+  let bit = i * bits
+  let idx = rbase + bit / 8
+  let sh = (8 - bits - (bit % 8)) as u32
+  let mask: u32 = (1 << (bits as u32)) - 1
+  if idx < buf.len { ((buf[idx] as u32) >> sh) & mask } else { 0 }
+}
+
+fn wide_sample(v: u32, bits: usize, top: u32) -> u16 {
+  if bits == 8 { return (v * 257) as u16 }
+  if bits == 16 || bits == 32 { return v as u16 }
+  if top == 0 { return 0 }
+  ((v * 65535) / top) as u16
+}
+
+pub fn read_dir(d: Slice<u8>, le: bool, dir: tifd::Dir, deep_req: bool) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let w = dir.w
+  let h = dir.h
+  let bits = dir.bits
+  let spp = dir.spp
+  let serr = base::sized(w, h)
+  if serr != base::ERR_OK { return base::img_err(serr) }
+  if dir.comp == 6 || dir.comp == 7 { return read_jpeg_dir(d, dir) }
+  let is_float = dir.kind == 3
+  let base_spp: usize = if dir.photo == 0 || dir.photo == 1 || dir.photo == 3 {
+    1
+  } else if dir.photo == 2 {
+    3
+  } else {
+    return base::img_err(base::ERR_UNSUPPORTED)
+  }
+  let ok_bits = if bits == 1 || bits == 2 || bits == 4 {
+    spp == 1 && base_spp == 1
+  } else if bits == 8 || bits == 16 {
+    !(dir.photo == 3 && bits == 16)
+  } else if bits == 32 {
+    is_float
+  } else {
+    false
+  }
+  let known = dir.comp == 1 || dir.comp == 5 || dir.comp == 8 || dir.comp == 32946 || dir.comp == 32773
+  if !ok_bits || !known || (is_float && bits != 32) || !(dir.kind == 1 || dir.kind == 3)
+    || spp < base_spp || spp > 8 || dir.fill != 1 {
+    return base::img_err(base::ERR_UNSUPPORTED)
+  }
+  if !(dir.predictor == 1 || dir.predictor == 2) || (dir.predictor == 2 && !(bits == 8 || bits == 16)) {
+    return base::img_err(base::ERR_UNSUPPORTED)
+  }
+  let alpha = tifd::dir_alpha(dir)
+  let deep = deep_req && bits >= 16
+
+  let mut map_r = Buf<u16>::new()
+  let mut map_g = Buf<u16>::new()
+  let mut map_b = Buf<u16>::new()
+  defer { map_r.free(); map_g.free(); map_b.free() }
+  if dir.photo == 3 {
+    if !dir.has_map { return base::img_err(base::ERR_DAMAGED) }
+    let n: usize = 1 << ((bits as u32) & 31)
+    if dir.map.count < 3 * n { return base::img_err(base::ERR_DAMAGED) }
+    let mut small = true
+    let mut mi: usize = 0
+    while mi < 3 * n {
+      if tifd::entry_int(d, le, dir.map, mi) >= 256 { small = false; break }
+      mi = mi + 1
+    }
+    let mult: u16 = if small { 257 } else { 1 }
+    mi = 0
+    while mi < n {
+      map_r.push((tifd::entry_int(d, le, dir.map, mi) as u16) * mult)
+      map_g.push((tifd::entry_int(d, le, dir.map, n + mi) as u16) * mult)
+      map_b.push((tifd::entry_int(d, le, dir.map, 2 * n + mi) as u16) * mult)
+      mi = mi + 1
+    }
+  }
+
+  let cw = if dir.has_tile { dir.tile_w } else { w }
+  let ch = if dir.has_tile { dir.tile_h } else if dir.rows == 0 { h } else { base::min_usize(dir.rows, h) }
+  if cw == 0 || ch == 0 || cw > 1048576 || ch > 1048576 { return base::img_err(base::ERR_DAMAGED) }
+  let across = base::div_ceil(w, cw)
+  let down = base::div_ceil(h, ch)
+  let planes = if dir.planar { spp } else { 1 }
+  let per = if dir.planar { 1 } else { spp }
+  let row_bytes = base::div_ceil(cw * per * bits, 8)
+  if dir.offsets.len < across * down * planes { return base::img_err(base::ERR_DAMAGED) }
+  if ((w * h * spp * bits) & 0xffffffff) / 8 / 1400 > d.len { return base::img_err(base::ERR_SHORT) }
+
+  let mut out = if deep { base::img_new_deep(w, h) } else { base::img_new(w, h) }
+  let px = base::img_px(out)
+  if !alpha || dir.planar {
+    let mut pi: usize = 0
+    while pi + px <= out.data.len {
+      if deep {
+        if pi + 7 < out.data.len {
+          out.data[pi + 6] = 255
+          out.data[pi + 7] = 255
+        }
+      } else {
+        if pi + 3 < out.data.len {
+          out.data[pi + 3] = 255
+        }
+      }
+      pi = pi + px
+    }
+  }
+
+  if across == 0 || down == 0 { return base::img_err(base::ERR_DAMAGED) }
+  let top: u32 = (1 << (base::min_usize(bits, 16) as u32)) - 1
+  let mut buf = Buf<u8>::new()
+  defer { buf.free() }
+  let mut plane: usize = 0
+  while plane < planes {
+    let mut piece: usize = 0
+    while piece < across * down {
+      let x0 = (piece % across) * cw
+      let y0 = (piece / across) * ch
+      let rows = if dir.has_tile { ch } else { base::min_usize(ch, h - y0) }
+      // (As 32 bits have it.)
+      let want = (rows * row_bytes) & 0xffffffff
+      let rows = if row_bytes > 0 { want / row_bytes } else { 0 }
+      if want > 0x7fffffff { return base::img_err(base::ERR_MEMORY) }
+      let idx = plane * across * down + piece
+      if idx >= dir.offsets.len { return base::img_err(base::ERR_DAMAGED) }
+      let from = dir.offsets[idx]
+      if from > d.len { return base::img_err(base::ERR_SHORT) }
+      let avail = d.len - from
+      let clen = if idx < dir.counts.len { base::min_usize(dir.counts[idx], avail) } else { avail }
+      let fe = from + clen
+      if fe < from || fe > d.len { return base::img_err(base::ERR_SHORT) }
+      let src = d[from..fe]
+      buf.clear()
+      if dir.comp == 1 {
+        let take = base::min_usize(want, src.len)
+        if take <= src.len { buf.extend_slice(src[0..take]) }
+        if buf.len < want { return base::img_err(base::ERR_SHORT) }
+      } else if dir.comp == 32773 {
+        unpack_packbits(src, inout buf, want)
+      } else if dir.comp == 5 {
+        let lerr = gif::lzw(src, 8, true, inout buf, want)
+        if lerr != base::ERR_OK { return base::img_err(lerr) }
+      } else {
+        let zr = fl::unzlib(src)
+        let e = zr.err
+        if e == fl::OK { buf.extend_slice(zr.buf.as_slice()) }
+        zr.free()
+        if e != fl::OK { return base::img_err(e) }
+      }
+      buf.resize(want, 0)
+
+      if dir.predictor == 2 {
+        let mut r: usize = 0
+        while r < rows {
+          let rb = r * row_bytes
+          if bits == 8 {
+            let mut bi = per
+            while bi < row_bytes && rb + bi < buf.len {
+              let p_idx = rb + bi - per
+              let cur_idx = rb + bi
+              if p_idx < buf.len && cur_idx < buf.len {
+                let prev_b = buf[p_idx]
+                buf[cur_idx] = (((buf[cur_idx] as u32) + (prev_b as u32)) & 0xff) as u8
+              }
+              bi = bi + 1
+            }
+          } else {
+            let step2 = 2 * per
+            let mut bi = step2
+            while bi + 1 < row_bytes && rb + bi + 1 < buf.len {
+              let c0 = rb + bi
+              let c1 = c0 + 1
+              let p0 = c0 - step2
+              let p1 = p0 + 1
+              if c0 < buf.len && c1 < buf.len && p0 < buf.len && p1 < buf.len {
+                let cur_v: u32 = if le {
+                  (buf[c0] as u32) | ((buf[c1] as u32) << 8)
+                } else {
+                  ((buf[c0] as u32) << 8) | (buf[c1] as u32)
+                }
+                let prv_v: u32 = if le {
+                  (buf[p0] as u32) | ((buf[p1] as u32) << 8)
+                } else {
+                  ((buf[p0] as u32) << 8) | (buf[p1] as u32)
+                }
+                let sum = (cur_v + prv_v) & 0xffff
+                if le {
+                  buf[c0] = (sum & 0xff) as u8
+                  buf[c1] = ((sum >> 8) & 0xff) as u8
+                } else {
+                  buf[c0] = ((sum >> 8) & 0xff) as u8
+                  buf[c1] = (sum & 0xff) as u8
+                }
+              }
+              bi = bi + 2
+            }
+          }
+          r = r + 1
+        }
+      }
+
+      let r_lim = base::min_usize(rows, h - y0)
+      let x_lim = base::min_usize(cw, w - x0)
+      let mut r: usize = 0
+      while r < r_lim {
+        let rb = r * row_bytes
+        let o = ((y0 + r) * w + x0) * px
+        let mut x: usize = 0
+        while x < x_lim {
+          let mut p: [4]u16 = [0, 0, 0, 0xffff]
+          let mut lo: usize = 0
+          let mut hi: usize = 4
+          let mut skip = false
+          if dir.planar {
+            let v = wide_sample(read_sample(buf.as_slice(), rb, bits, le, x), bits, top)
+            if base_spp == 1 && plane == 0 {
+              let gv: u16 = if dir.photo == 0 { v ^ 0xffff } else { v }
+              p[0] = gv; p[1] = gv; p[2] = gv; hi = 3
+            } else if base_spp == 3 && plane <= 2 {
+              p[plane] = v; lo = plane; hi = plane + 1
+            } else if alpha && ((base_spp == 1 && plane == 1) || (base_spp == 3 && plane == 3)) {
+              p[3] = v; lo = 3
+            } else {
+              skip = true
+            }
+          } else {
+            let s = x * spp
+            if dir.photo == 3 {
+              let ci = read_sample(buf.as_slice(), rb, bits, le, s) as usize
+              if ci >= map_r.len || ci >= map_g.len || ci >= map_b.len { return base::img_err(base::ERR_DAMAGED) }
+              p[0] = map_r[ci]; p[1] = map_g[ci]; p[2] = map_b[ci]
+            } else if dir.photo == 2 {
+              p[0] = wide_sample(read_sample(buf.as_slice(), rb, bits, le, s), bits, top)
+              p[1] = wide_sample(read_sample(buf.as_slice(), rb, bits, le, s + 1), bits, top)
+              p[2] = wide_sample(read_sample(buf.as_slice(), rb, bits, le, s + 2), bits, top)
+            } else {
+              let v0 = wide_sample(read_sample(buf.as_slice(), rb, bits, le, s), bits, top)
+              let gv: u16 = if dir.photo == 0 { v0 ^ 0xffff } else { v0 }
+              p[0] = gv; p[1] = gv; p[2] = gv
+            }
+            if alpha {
+              p[3] = wide_sample(read_sample(buf.as_slice(), rb, bits, le, s + base_spp), bits, top)
+            }
+          }
+          if !skip {
+            let at = o + x * px
+            let mut c = lo
+            while c < hi && c < 4 {
+              if deep {
+                let d0 = at + 2 * c
+                let d1 = d0 + 1
+                if d0 < out.data.len && d1 < out.data.len {
+                  out.data[d0] = (p[c] & 0xff) as u8
+                  out.data[d1] = ((p[c] >> 8) & 0xff) as u8
+                }
+              } else {
+                if at + c < out.data.len {
+                  out.data[at + c] = (p[c] >> 8) as u8
+                }
+              }
+              c = c + 1
+            }
+          }
+          x = x + 1
+        }
+        r = r + 1
+      }
+      piece = piece + 1
+    }
+    plane = plane + 1
+  }
+
+  // Un-premultiply associated alpha (extra == 1)
+  if alpha && dir.has_extra && dir.extra == 1 {
+    if deep {
+      let mut i: usize = 0
+      while i + 7 < out.data.len {
+        let a = ((out.data[i + 6] as u32) | ((out.data[i + 7] as u32) << 8))
+        if a > 0 && a < 65535 {
+          let mut c: usize = 0
+          while c < 3 {
+            let k = i + 2 * c
+            if k >= out.data.len || k + 1 >= out.data.len { break }
+            let v = (out.data[k] as u32) | ((out.data[k + 1] as u32) << 8)
+            let nv = (v * 65535 + a / 2) / a
+            let u = if nv > 65535 { 65535 } else { nv }
+            out.data[k] = (u & 0xff) as u8
+            out.data[k + 1] = ((u >> 8) & 0xff) as u8
+            c = c + 1
+          }
+        }
+        i = i + 8
+      }
+    } else {
+      let mut i: usize = 0
+      while i + 3 < out.data.len {
+        let a = out.data[i + 3] as u32
+        if a > 0 && a < 255 {
+          let mut c: usize = 0
+          while c < 3 {
+            let k = i + c
+            if k >= out.data.len { break }
+            let nv = ((out.data[k] as u32) * 255 + a / 2) / a
+            out.data[k] = if nv > 255 { 255 } else { nv as u8 }
+            c = c + 1
+          }
+        }
+        i = i + 4
+      }
+    }
+  }
+  out
+}
+
+fn push_ifd_entry(inout out: Buf<u8>, tag: u16, kind: u16, count: u32, val: u32) with { Alloc, Unsafe, Ffi } {
+  base::push_u16_le(inout out, tag)
+  base::push_u16_le(inout out, kind)
+  base::push_u32_le(inout out, count)
+  base::push_u32_le(inout out, val)
+}
+
+pub fn encode(im: base::Image, has_icc: bool, icc: Slice<u8>, packed: bool, inout out: Buf<u8>) -> u32 with { Alloc, Unsafe, Ffi } {
+  let deep = base::img_deep(im)
+  let px = base::img_px(im)
+  let wide = px / 4
+  let mut opaque = true
+  if deep {
+    let mut i: usize = 6
+    while i + 1 < im.data.len {
+      if im.data[i] != 255 || im.data[i + 1] != 255 { opaque = false; break }
+      i = i + 8
+    }
+  } else {
+    let mut i: usize = 3
+    while i < im.data.len {
+      if im.data[i] != 255 { opaque = false; break }
+      i = i + 4
+    }
+  }
+  let spp: usize = if opaque { 3 } else { 4 }
+  let step = spp * wide
+  let mut raw = base::bytes_zero(im.w * im.h * step)
+  defer { raw.free() }
+  let n_px = im.w * im.h
+  let mut pi: usize = 0
+  while pi < n_px {
+    let si = pi * px
+    let di = pi * step
+    let mut c: usize = 0
+    while c < step && si + c < im.data.len && di + c < raw.len {
+      raw[di + c] = im.data[si + c]
+      c = c + 1
+    }
+    pi = pi + 1
+  }
+
+  let mut payload = Buf<u8>::new()
+  defer { payload.free() }
+  if packed {
+    let row_len = im.w * step
+    let mut y: usize = 0
+    while y < im.h {
+      let rb = y * row_len
+      if deep {
+        let mut i = row_len
+        while i >= step + 2 {
+          i = i - 2
+          let c0 = rb + i
+          let c1 = c0 + 1
+          let p0 = c0 - step
+          let p1 = p0 + 1
+          if i >= step && c0 < raw.len && c1 < raw.len && p0 < raw.len && p1 < raw.len {
+            let v = (raw[c0] as u32) | ((raw[c1] as u32) << 8)
+            let b = (raw[p0] as u32) | ((raw[p1] as u32) << 8)
+            let d0 = (v + 65536 - b) & 0xffff
+            raw[c0] = (d0 & 0xff) as u8
+            raw[c1] = ((d0 >> 8) & 0xff) as u8
+          }
+        }
+      } else {
+        let mut i = row_len
+        while i > step {
+          i = i - 1
+          let c0 = rb + i
+          let p0 = c0 - step
+          if i >= step && c0 < raw.len && p0 < raw.len {
+            raw[c0] = (((raw[c0] as u32) + 256 - (raw[p0] as u32)) & 0xff) as u8
+          }
+        }
+      }
+      y = y + 1
+    }
+    let zc = fl::zlib(raw.as_slice(), 6)
+    payload.extend_slice(zc.as_slice())
+    zc.free()
+  } else {
+    payload.extend_slice(raw.as_slice())
+  }
+
+  out.extend_slice("II*")
+  out.push(0); out.push(0); out.push(0); out.push(0); out.push(0)
+  out.extend_slice(payload.as_slice())
+  if (out.len & 1) != 0 { out.push(0) }
+  let depth_at = out.len as u32
+  let mut k: usize = 0
+  while k < spp {
+    base::push_u16_le(inout out, (8 * wide) as u16)
+    k = k + 1
+  }
+  let res_at = out.len as u32
+  base::push_u32_le(inout out, 72)
+  base::push_u32_le(inout out, 1)
+  let icc_at = out.len as u32
+  if has_icc {
+    out.extend_slice(icc)
+    if (out.len & 1) != 0 { out.push(0) }
+  }
+  let ifd = out.len as u32
+  base::write_u32_le(inout out, 4, ifd)
+  let mut n_entries: u16 = 14
+  if packed { n_entries = n_entries + 1 }
+  if !opaque { n_entries = n_entries + 1 }
+  if has_icc { n_entries = n_entries + 1 }
+  base::push_u16_le(inout out, n_entries)
+  push_ifd_entry(inout out, 256, 4, 1, im.w as u32)
+  push_ifd_entry(inout out, 257, 4, 1, im.h as u32)
+  push_ifd_entry(inout out, 258, 3, spp as u32, depth_at)
+  push_ifd_entry(inout out, 259, 3, 1, if packed { 8 } else { 1 })
+  push_ifd_entry(inout out, 262, 3, 1, 2)
+  push_ifd_entry(inout out, 273, 4, 1, 8)
+  push_ifd_entry(inout out, 274, 3, 1, 1)
+  push_ifd_entry(inout out, 277, 3, 1, spp as u32)
+  push_ifd_entry(inout out, 278, 4, 1, im.h as u32)
+  push_ifd_entry(inout out, 279, 4, 1, payload.len as u32)
+  push_ifd_entry(inout out, 282, 5, 1, res_at)
+  push_ifd_entry(inout out, 283, 5, 1, res_at)
+  push_ifd_entry(inout out, 284, 3, 1, 1)
+  push_ifd_entry(inout out, 296, 3, 1, 2)
+  if packed { push_ifd_entry(inout out, 317, 3, 1, 2) }
+  if !opaque { push_ifd_entry(inout out, 338, 3, 1, 2) }
+  if has_icc { push_ifd_entry(inout out, 34675, 7, icc.len as u32, icc_at) }
+  base::push_u32_le(inout out, 0)
+  base::ERR_OK
+}

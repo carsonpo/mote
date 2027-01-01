@@ -11,8 +11,7 @@ vectors, in a page, in a worker (an `off fn`) and on the back end.
   on the back end (`tests/all.sh real_crypto_vectors`). The back end reads the vector files from
   the folder `VECTORS` names (the two entries give it); the page and the worker are sent them.
 - `fetch.sh`: fetches the published vectors into `vectors/`, which git ignores: they are not in
-  the repository. `compiler/src/tests_crypto.rs` holds the batteries' Rust to the same files
-  natively (`cargo test`).
+  the repository.
 - The RFCs' own vectors are written out in `checks.mote`: RFC 7748 (5.2 and 6.1), RFC 8032
   (7.1: tests 1, 2, 3, 1024 and SHA(abc)), RFC 9106 (5.3), and the AES-256-GCM cases 13, 14 and
   16 of McGrew and Viega's GCM specification. So are the checks no published set covers: X25519
@@ -31,11 +30,7 @@ needs `sh`, `curl`, `shasum` (or `sha256sum`), and `gunzip` for the one file pub
 compressed: 12 files, 11,293,464 bytes in all, 13 MB on disk with that one uncompressed.
 
 `tests/all.sh real_crypto` and `real_crypto_vectors` run it first, so their first run needs the
-network; offline, with nothing fetched, each says why and fails. `cargo test` passes offline: the
-five tests that read these files (`sha3_and_shake_match_the_keccak_teams_kats`,
-`mlkem768_matches_nist_acvp`, `mlkem768_matches_cctv`, `blake2b_matches_blake2_own_kat`,
-`argon2id_matches_the_reference`) each print one line saying they did not run and how to fetch
-the files, and the rest run.
+network; offline, with nothing fetched, each says why and fails.
 
 ## What is fetched, and what is checked of it
 

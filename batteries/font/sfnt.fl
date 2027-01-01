@@ -1,0 +1,499 @@
+// SFNT font packer, WOFF 1 unpacker (via flate/core.fl),
+// TTC face extractor, and glyph subsetter.
+
+use "pkg:rt/flate/core.fl" as fl
+use "./base.fl" as base
+use "./otl.fl" as otl
+
+struct PackRec {
+  tag: u32,
+  off: usize,
+  len: usize,
+}
+
+/// The sum of the big-endian words of a table, zeros after its end.
+fn sfnt_checksum(data: Slice<u8>, off: usize, len: usize) -> u32 {
+  let end = off + len
+  if off > end || end > data.len { return 0 }
+  let t = data[off..end]
+  // Two words at a time, their bytes added in pairs (a sum of 256 of them fits its 16 bits).
+  let mut s: u32 = 0
+  let mut i: usize = 0
+  while i + 8 <= t.len {
+    let mut even: u64 = 0
+    let mut odd: u64 = 0
+    let mut n: usize = 0
+    while n < 256 && i <= t.len && i + 8 <= t.len {
+      let w = t.load_u64_le(i)
+      even = even + (w & 0x00ff00ff00ff00ff)
+      odd = odd + ((w >> 8) & 0x00ff00ff00ff00ff)
+      i = i + 8
+      n = n + 1
+    }
+    let b0 = (even & 0xffff) + ((even >> 32) & 0xffff)
+    let b2 = ((even >> 16) & 0xffff) + (even >> 48)
+    let b1 = (odd & 0xffff) + ((odd >> 32) & 0xffff)
+    let b3 = ((odd >> 16) & 0xffff) + (odd >> 48)
+    s = s + (((b0 << 24) + (b1 << 16) + (b2 << 8) + b3) & 0xffffffff) as u32
+  }
+  let mut shift: u32 = 24
+  while i < t.len {
+    s = s + ((t[i] as u32) << shift)
+    shift = (shift + 24) & 31 // 24, 16, 8, 0, 24 …
+    i = i + 1
+  }
+  s
+}
+
+fn pack_tables(kind: u32, inout recs: Buf<PackRec>, inout blob: Buf<u8>) -> Buf<u8> with { Alloc } {
+  // Sort records by tag ascending (big-endian u32 matches lexicographic [u8; 4])
+  let mut i: usize = 1
+  while i < recs.len {
+    let key = recs[i]
+    let mut j = i
+    while j > 0 {
+      let jm = j - 1
+      if jm < recs.len && j < recs.len && recs[jm].tag > key.tag {
+        recs[j] = recs[jm]
+        j = jm
+      } else {
+        break
+      }
+    }
+    if j < recs.len { recs[j] = key }
+    i = i + 1
+  }
+  let n = recs.len
+  let mut o = Buf<u8>::new()
+  base::push_u32_be(inout o, kind)
+  let mut power: usize = 1
+  let mut log: usize = 0
+  while power * 2 <= n {
+    power = power * 2
+    log = log + 1
+  }
+  base::push_u16_be(inout o, n)
+  base::push_u16_be(inout o, power * 16)
+  base::push_u16_be(inout o, log)
+  base::push_u16_be(inout o, n * 16 - power * 16)
+
+  let mut at: usize = 12 + n * 16
+  let mut head_at: usize = 0
+  i = 0
+  while i < n {
+    let r = recs[i]
+    if r.tag == base::TAG_HEAD && r.len >= 12 {
+      let mut zi: usize = 8
+      while zi < 12 {
+        let idx = r.off + zi
+        if idx < blob.len { blob[idx] = 0 }
+        zi = zi + 1
+      }
+      head_at = at
+    }
+    let cs = sfnt_checksum(blob.as_slice(), r.off, r.len)
+    base::push_u32_be(inout o, r.tag)
+    base::push_u32_be(inout o, cs)
+    base::push_u32_be(inout o, at as u32)
+    base::push_u32_be(inout o, r.len as u32)
+    at = at + ((r.len + 3) / 4) * 4
+    i = i + 1
+  }
+  i = 0
+  while i < n {
+    let r = recs[i]
+    base::push_part(inout o, blob.as_slice(), r.off, r.len)
+    while (o.len & 3) != 0 {
+      o.push(0)
+    }
+    i = i + 1
+  }
+  if head_at > 0 && head_at + 12 <= o.len {
+    let total_sum = sfnt_checksum(o.as_slice(), 0, o.len)
+    let whole: u32 = ((0xb1b0afba as u64) + 0x100000000 - (total_sum as u64)) as u32
+    let p0 = head_at + 8
+    let p1 = head_at + 9
+    let p2 = head_at + 10
+    let p3 = head_at + 11
+    if p0 < o.len && p1 < o.len && p2 < o.len && p3 < o.len {
+      o[p0] = ((whole >> 24) & 0xff) as u8
+      o[p1] = ((whole >> 16) & 0xff) as u8
+      o[p2] = ((whole >> 8) & 0xff) as u8
+      o[p3] = (whole & 0xff) as u8
+    }
+  }
+  o
+}
+
+pub fn unwoff(d: Slice<u8>) -> Option<Buf<u8>> with { Alloc } {
+  let kind = base::u32_be(d, 4)?
+  let n = base::u16_at(d, 0, d.len, 12)?
+  let total_sfnt = base::u32_at(d, 0, d.len, 16)?
+  if total_sfnt > 268435456 {
+    return Option::None
+  }
+  let mut recs = Buf<PackRec>::with_cap(n)
+  let mut blob = Buf<u8>::new()
+  defer {
+    recs.free()
+    blob.free()
+  }
+  let mut total: usize = 0
+  let mut i: usize = 0
+  while i < n {
+    let r = 44 + i * 20
+    let tag = base::u32_be(d, r)?
+    let at = base::u32_at(d, 0, d.len, r + 4)?
+    let packed = base::u32_at(d, 0, d.len, r + 8)?
+    let orig_len = base::u32_at(d, 0, d.len, r + 12)?
+    if at > d.len || packed > d.len - at {
+      return Option::None
+    }
+    if orig_len > 268435456 || total > 268435456 - orig_len {
+      return Option::None
+    }
+    total = total + orig_len
+    let off = blob.len
+    if packed < orig_len {
+      let end = at + packed
+      if at <= end && end <= d.len {
+        let res = fl::unzlib(d[at..end])
+        if res.err != fl::OK || res.buf.len != orig_len {
+          res.free()
+          return Option::None
+        }
+        blob.extend_slice(res.buf.as_slice())
+        res.free()
+      } else {
+        return Option::None
+      }
+    } else {
+      if packed != orig_len {
+        return Option::None
+      }
+      base::push_part(inout blob, d, at, orig_len)
+    }
+    recs.push(PackRec { tag: tag, off: off, len: orig_len })
+    i = i + 1
+  }
+  Option::Some(pack_tables(kind, inout recs, inout blob))
+}
+
+pub fn alone(d: Slice<u8>, f: base::Font) -> Option<Buf<u8>> with { Alloc } {
+  let kind = base::u32_be(d, f.base)?
+  let mut recs = Buf<PackRec>::with_cap(f.tables.len)
+  let mut blob = Buf<u8>::new()
+  defer {
+    recs.free()
+    blob.free()
+  }
+  let mut i: usize = 0
+  while i < f.tables.len {
+    let t = f.tables[i]
+    if t.off <= d.len && t.len <= d.len - t.off {
+      let off = blob.len
+      base::push_part(inout blob, d, t.off, t.len)
+      recs.push(PackRec { tag: t.tag, off: off, len: t.len })
+    }
+    i = i + 1
+  }
+  Option::Some(pack_tables(kind, inout recs, inout blob))
+}
+
+struct CharMap {
+  ch: u32,
+  glyph: usize,
+}
+
+struct CmapRun {
+  first: u32,
+  last: u32,
+  glyph: usize,
+}
+
+fn build_cmap(chars: Slice<CharMap>) -> Buf<u8> with { Alloc } {
+  let mut runs = Buf<CmapRun>::new()
+  defer { runs.free() }
+  let mut wide = false
+  let mut i: usize = 0
+  while i < chars.len {
+    let c = chars[i].ch
+    let g = chars[i].glyph
+    if c > 0xffff { wide = true }
+    let mut merged = false
+    if runs.len > 0 {
+      let li = runs.len - 1
+      if li < runs.len {
+        let r = runs[li]
+        if r.last + 1 == c && r.glyph + ((c - r.first) as usize) == g {
+          runs[li] = CmapRun { first: r.first, last: c, glyph: r.glyph }
+          merged = true
+        }
+      }
+    }
+    if !merged {
+      runs.push(CmapRun { first: c, last: c, glyph: g })
+    }
+    i = i + 1
+  }
+
+  // Format 4 (BMP)
+  let mut small = Buf<CmapRun>::new()
+  defer { small.free() }
+  i = 0
+  while i < runs.len {
+    if runs[i].last < 0xffff {
+      small.push(runs[i])
+    }
+    i = i + 1
+  }
+  let n = small.len + 1
+  let mut power: usize = 1
+  let mut log: usize = 0
+  while power * 2 <= n {
+    power = power * 2
+    log = log + 1
+  }
+  let mut four = Buf<u8>::new()
+  defer { four.free() }
+  base::push_u16_be(inout four, 4)
+  base::push_u16_be(inout four, 16 + n * 8)
+  base::push_u16_be(inout four, 0)
+  base::push_u16_be(inout four, n * 2)
+  base::push_u16_be(inout four, power * 2)
+  base::push_u16_be(inout four, log)
+  base::push_u16_be(inout four, n * 2 - power * 2)
+  i = 0
+  while i < small.len {
+    base::push_u16_be(inout four, small[i].last as usize)
+    i = i + 1
+  }
+  base::push_u16_be(inout four, 0xffff)
+  base::push_u16_be(inout four, 0)
+  i = 0
+  while i < small.len {
+    base::push_u16_be(inout four, small[i].first as usize)
+    i = i + 1
+  }
+  base::push_u16_be(inout four, 0xffff)
+  i = 0
+  while i < small.len {
+    let delta = ((small[i].glyph + 0x10000) - ((small[i].first as usize) & 0xffff)) & 0xffff
+    base::push_u16_be(inout four, delta)
+    i = i + 1
+  }
+  base::push_u16_be(inout four, 1)
+  let mut z: usize = 0
+  while z < n * 2 {
+    four.push(0)
+    z = z + 1
+  }
+
+  // Format 12 (when any char > 0xffff)
+  let mut twelve = Buf<u8>::new()
+  defer { twelve.free() }
+  if wide {
+    base::push_u16_be(inout twelve, 12)
+    base::push_u16_be(inout twelve, 0)
+    base::push_u32_be(inout twelve, (16 + runs.len * 12) as u32)
+    base::push_u32_be(inout twelve, 0)
+    base::push_u32_be(inout twelve, runs.len as u32)
+    i = 0
+    while i < runs.len {
+      base::push_u32_be(inout twelve, runs[i].first)
+      base::push_u32_be(inout twelve, runs[i].last)
+      base::push_u32_be(inout twelve, runs[i].glyph as u32)
+      i = i + 1
+    }
+  }
+
+  let mut o = Buf<u8>::new()
+  let nrec: usize = if wide { 4 } else { 2 }
+  base::push_u16_be(inout o, 0)
+  base::push_u16_be(inout o, nrec)
+  let first = 4 + nrec * 8
+  if wide {
+    base::push_u16_be(inout o, 0); base::push_u16_be(inout o, 3); base::push_u32_be(inout o, first as u32)
+    base::push_u16_be(inout o, 0); base::push_u16_be(inout o, 4); base::push_u32_be(inout o, (first + four.len) as u32)
+    base::push_u16_be(inout o, 3); base::push_u16_be(inout o, 1); base::push_u32_be(inout o, first as u32)
+    base::push_u16_be(inout o, 3); base::push_u16_be(inout o, 10); base::push_u32_be(inout o, (first + four.len) as u32)
+  } else {
+    base::push_u16_be(inout o, 0); base::push_u16_be(inout o, 3); base::push_u32_be(inout o, first as u32)
+    base::push_u16_be(inout o, 3); base::push_u16_be(inout o, 1); base::push_u32_be(inout o, first as u32)
+  }
+  o.extend_slice(four.as_slice())
+  o.extend_slice(twelve.as_slice())
+  o
+}
+
+fn keep_tag_at(i: usize) -> u32 {
+  match i {
+    0 => base::TAG_HEAD,
+    1 => base::TAG_HHEA,
+    2 => base::TAG_MAXP,
+    3 => base::TAG_HMTX,
+    4 => base::TAG_OS2,
+    5 => base::TAG_NAME,
+    6 => base::TAG_POST,
+    7 => base::TAG_CVT,
+    8 => base::TAG_FPGM,
+    9 => base::TAG_PREP,
+    10 => base::TAG_GASP,
+    _ => base::TAG_CFF,
+  }
+}
+
+pub fn subset(d: Slice<u8>, f: base::Font, cps: Slice<u32>) -> Option<Buf<u8>> with { Alloc } {
+  if f.glyphs == 0 {
+    return Option::None
+  }
+  let mut keep = Buf<u8>::zeros(f.glyphs)
+  defer { keep.free() }
+  if keep.len > 0 { keep[0] = 1 }
+  let mut chars = Buf<CharMap>::new()
+  defer { chars.free() }
+  let mut i: usize = 0
+  while i < cps.len {
+    let cp = cps[i]
+    let g = base::font_glyph(d, f, cp)
+    if g != 0 && g < keep.len {
+      keep[g] = 1
+      chars.push(CharMap { ch: cp, glyph: g })
+    }
+    i = i + 1
+  }
+  // Sort and dedup chars by (ch, glyph)
+  i = 1
+  while i < chars.len {
+    let key = chars[i]
+    let mut j = i
+    while j > 0 {
+      let jm = j - 1
+      if jm < chars.len && j < chars.len && (chars[jm].ch > key.ch || (chars[jm].ch == key.ch && chars[jm].glyph > key.glyph)) {
+        chars[j] = chars[jm]
+        j = jm
+      } else {
+        break
+      }
+    }
+    if j < chars.len { chars[j] = key }
+    i = i + 1
+  }
+  if chars.len > 1 {
+    let mut w: usize = 1
+    i = 1
+    while i < chars.len {
+      let wm = w - 1
+      if wm < chars.len && (chars[i].ch != chars[wm].ch || chars[i].glyph != chars[wm].glyph) {
+        if w < chars.len { chars[w] = chars[i] }
+        w = w + 1
+      }
+      i = i + 1
+    }
+    while chars.len > w { let _ = chars.pop() }
+  }
+
+  let ligs = otl::ligatures_new(d, f, 1)
+  let mut round: usize = 0
+  while round < 4 {
+    if !otl::keep_ligatures_step(d, ligs, inout keep) {
+      break
+    }
+    round = round + 1
+  }
+  ligs.drop()
+
+  let mut recs = Buf<PackRec>::new()
+  let mut blob = Buf<u8>::new()
+  defer {
+    recs.free()
+    blob.free()
+  }
+  let has_glyf = base::table_span(f, base::TAG_GLYF).ok
+  if has_glyf {
+    let mut todo = Buf<usize>::new()
+    i = 0
+    while i < f.glyphs && i < keep.len {
+      if keep[i] != 0 { todo.push(i) }
+      i = i + 1
+    }
+    while todo.len > 0 {
+      let g = todo.pop()
+      let parts = base::font_parts(d, f, g)
+      let mut pi: usize = 0
+      while pi < parts.len {
+        let part = parts[pi]
+        if part < keep.len && keep[part] == 0 {
+          keep[part] = 1
+          todo.push(part)
+        }
+        pi = pi + 1
+      }
+      parts.free()
+    }
+    todo.free()
+
+    let mut glyf_out = Buf<u8>::new()
+    let mut loca_out = Buf<u8>::with_cap(f.glyphs * 4 + 4)
+    i = 0
+    while i < f.glyphs && i < keep.len {
+      base::push_u32_be(inout loca_out, glyf_out.len as u32)
+      if keep[i] != 0 {
+        let gs = base::font_glyf_span(d, f, i)
+        if gs.ok {
+          base::push_part(inout glyf_out, d, gs.off, gs.len)
+          while (glyf_out.len & 3) != 0 { glyf_out.push(0) }
+        }
+      }
+      i = i + 1
+    }
+    base::push_u32_be(inout loca_out, glyf_out.len as u32)
+    let goff = blob.len
+    blob.extend_slice(glyf_out.as_slice())
+    recs.push(PackRec { tag: base::TAG_GLYF, off: goff, len: glyf_out.len })
+    let loff = blob.len
+    blob.extend_slice(loca_out.as_slice())
+    recs.push(PackRec { tag: base::TAG_LOCA, off: loff, len: loca_out.len })
+    glyf_out.free()
+    loca_out.free()
+  }
+
+  let mut ti: usize = 0
+  while ti < 12 {
+    let tag = keep_tag_at(ti)
+    let ts = base::table_span(f, tag)
+    if ts.ok {
+      let off = blob.len
+      let mut tlen = ts.len
+      if tag == base::TAG_POST && tlen > 32 {
+        tlen = 32
+      }
+      base::push_part(inout blob, d, ts.off, tlen)
+      if tag == base::TAG_HEAD && has_glyf {
+        if tlen <= 51 { return Option::None }
+        let idx51 = off + 51
+        if idx51 < blob.len { blob[idx51] = 1 }
+      }
+      if tag == base::TAG_POST {
+        if tlen < 4 { return Option::None }
+        if off < blob.len && off + 1 < blob.len && off + 2 < blob.len && off + 3 < blob.len {
+          blob[off] = 0
+          blob[off + 1] = 3
+          blob[off + 2] = 0
+          blob[off + 3] = 0
+        }
+      }
+      recs.push(PackRec { tag: tag, off: off, len: tlen })
+    }
+    ti = ti + 1
+  }
+
+  let cm = build_cmap(chars.as_slice())
+  let coff = blob.len
+  blob.extend_slice(cm.as_slice())
+  recs.push(PackRec { tag: base::TAG_CMAP, off: coff, len: cm.len })
+  cm.free()
+
+  let kind: u32 = if has_glyf { base::TAG_SFNT } else { base::TAG_OTTO }
+  Option::Some(pack_tables(kind, inout recs, inout blob))
+}

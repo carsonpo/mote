@@ -4,7 +4,7 @@
 //
 // It is assumed built and served (docs/site/build.sh, then one of):
 //   mote serve docs/site/dist --port 5540
-//   MOTE_DOCS_RUN=1 MOTE_BIN=$PWD/compiler/target/debug/mote MOTE_DATA=/tmp/mote-docs \
+//   MOTE_DOCS_RUN=1 MOTE_BIN=$PWD/build/mote MOTE_DATA=/tmp/mote-docs \
 //     bun docs/site/dist/server/main.js --port 5540        (also checks editing an example)
 //   node tests/real.mjs http://localhost:5540/ tests/docs_site.real.mjs
 export default async (page) => {

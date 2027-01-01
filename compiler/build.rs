@@ -54,10 +54,23 @@ fn main() {
     println!("cargo:rerun-if-changed=../runtime");
     runtime_mote();
     println!("cargo:rerun-if-changed=../batteries");
+    println!("cargo:rerun-if-changed=../build/wasm");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../icons");
+    println!("cargo:rerun-if-env-changed=MOTE_WASM_DIR");
+    println!("cargo:rerun-if-env-changed=MOTE_FLINT_BATTERIES");
     icons();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let wasm_override_dir: Option<PathBuf> = std::env::var_os("MOTE_WASM_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if std::env::var("MOTE_FLINT_BATTERIES").ok().as_deref() == Some("1") {
+                Some(PathBuf::from("../build/wasm"))
+            } else {
+                None
+            }
+        });
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     // Whole-program optimisation for all. argon2id is built for speed (a
     // slow KDF is a weak one, and size barely differs) and so is img (a 20 MP
@@ -94,6 +107,16 @@ fn main() {
         // The legacy multi-byte character sets: for size (mostly its tables, read once).
         ("charsets", "opt-level=s"),
     ] {
+        if let Some(ref dir) = wasm_override_dir {
+            let prebuilt = dir.join(format!("{name}.wasm"));
+            if prebuilt.exists() {
+                println!("cargo:rerun-if-changed={}", prebuilt.display());
+                std::fs::copy(&prebuilt, out.join(format!("{name}.wasm"))).unwrap_or_else(|e| {
+                    panic!("could not copy Flint wasm battery {}: {e}", prebuilt.display())
+                });
+                continue;
+            }
+        }
         let src = format!("../batteries/{name}/lib.rs");
         // (The fuller chart battery is the plot battery's code with its rarer charts kept: `rare`.)
         let cfg: &[&str] = if name == "layouts" { &["--cfg", "rare"] } else { &[] };

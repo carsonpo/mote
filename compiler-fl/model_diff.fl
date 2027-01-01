@@ -1,0 +1,388 @@
+// compiler-fl/model_diff.fl — Full migration planner, schema-against-lock diff, and model table report.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rule_ir.fl" as mri
+use "model_sql.fl" as msql
+use "model_lock.fl" as mlk
+
+pub fn plan_migration(
+  has_old: bool,
+  old: mlk::Lock,
+  schema: mc::Schema,
+  drops: Slice<StrBuf>,
+  inout errs: dg::DiagList,
+) -> mlk::PlanRes with { Alloc } {
+  let mut kept = Buf<mlk::Kept>::with_cap(schema.models.len)
+  let mut i: usize = 0
+  while i < schema.models.len { kept.push(mlk::keep_model(schema.models[i])); i = i + 1 }
+  if !has_old {
+    return mlk::PlanRes {
+      lock: mlk::Lock { version: 1, models: kept, steps: Buf<mlk::LockStep>::new() },
+      sql: Buf<mlk::SqlStep>::new(),
+    }
+  }
+  let mut sql = Buf<mlk::SqlStep>::new()
+  let mut used = Buf<usize>::new()
+  let before = errs.items.len
+
+  i = 0
+  while i < schema.models.len {
+    let side = schema.models[i].is_local
+    let mname = schema.models[i].name.as_slice()
+    let mut old_idx: i64 = -1
+    let mut k: usize = 0
+    while k < old.models.len {
+      if dg::slice_eq(old.models[k].name.as_slice(), mname) && old.models[k].is_local == side {
+        old_idx = k as i64; break
+      }
+      k = k + 1
+    }
+    if old_idx < 0 && schema.models[i].has_was {
+      let was = schema.models[i].was.as_slice()
+      if mc::schema_model_idx(schema, was) < 0 {
+        k = 0
+        while k < old.models.len {
+          if dg::slice_eq(old.models[k].name.as_slice(), was) && old.models[k].is_local == side {
+            old_idx = k as i64; break
+          }
+          k = k + 1
+        }
+      }
+    }
+    let mut matched = false
+    if old_idx >= 0 {
+      let ou = old_idx as usize
+      if ou < old.models.len {
+        matched = true
+        used.push(ou)
+        mlk::plan_model_diff(schema.models[i], old.models[ou], drops, inout sql, inout errs)
+      }
+    }
+    if !matched {
+      let cs = msql::create_sql(schema.models[i])
+      let mut j: usize = 0
+      while j < cs.len {
+        let st = mlk::SqlStep { is_local: side, sql: mc::sb_of(cs[j].as_slice()) }
+        sql.push(move st); j = j + 1
+      }
+      cs.free()
+    }
+    i = i + 1
+  }
+
+  // Removed models
+  i = 0
+  while i < old.models.len {
+    if !mlk::usize_has(used.as_slice(), i) {
+      let oname = old.models[i].name.as_slice()
+      let olocal = old.models[i].is_local
+      if mc::strbuf_has(schema.dropped.as_slice(), oname) || mc::strbuf_has(drops, oname) {
+        if old.models[i].fulltext.len > 0 {
+          let fds = msql::fulltext_drop(oname)
+          let mut j: usize = 0
+          while j < fds.len {
+            let st = mlk::SqlStep { is_local: olocal, sql: mc::sb_of(fds[j].as_slice()) }
+            sql.push(move st); j = j + 1
+          }
+          fds.free()
+        }
+        let mut s = StrBuf::new()
+        s.push_str("DROP TABLE IF EXISTS "); msql::push_q(inout s, oname)
+        let st = mlk::SqlStep { is_local: olocal, sql: s }
+        sql.push(move st)
+      } else {
+        let midx = mc::schema_model_idx(schema, oname)
+        let mut msg = StrBuf::new()
+        let mut pos_line: u32 = 1
+        let mut pos_col: u32 = 1
+        let mut moved = false
+        if midx >= 0 {
+          let mu = midx as usize
+          if mu < schema.models.len {
+            moved = true
+            pos_line = schema.models[mu].pos.line
+            pos_col = schema.models[mu].pos.col
+          }
+        }
+        if moved {
+          msg.push_byte(96); msg.push_str(oname); msg.push_str("` was kept ")
+          msg.push_str(if olocal { "in the browser" } else { "on the back end" })
+          msg.push_str(" and is now kept ")
+          msg.push_str(if olocal { "on the back end" } else { "in the browser" })
+          msg.push_str(": its rows do not move by themselves")
+        } else {
+          msg.push_str("the model `"); msg.push_str(oname)
+          msg.push_str("` was kept and is not in the source any more: removing it loses its rows")
+        }
+        let mut fix = StrBuf::new()
+        fix.push_str("renamed? `model NewName was "); fix.push_str(oname)
+        fix.push_str("`. To let its rows go: `mote migrate --drop "); fix.push_str(oname)
+        fix.push_str("`, or the line `dropped "); fix.push_str(oname); fix.push_str("`, once")
+        dg::err_at(inout errs, dg::pos_new(pos_line, pos_col), "H115", msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+      }
+    }
+    i = i + 1
+  }
+  used.free()
+
+  if errs.items.len > before {
+    kept.free()
+    sql.free()
+    return mlk::PlanRes { lock: mlk::lock_clone(old), sql: Buf<mlk::SqlStep>::new() }
+  }
+  let mut steps = Buf<mlk::LockStep>::with_cap(old.steps.len + sql.len)
+  i = 0
+  while i < old.steps.len {
+    let st = mlk::LockStep { version: old.steps[i].version, is_local: old.steps[i].is_local, sql: mc::sb_of(old.steps[i].sql.as_slice()) }
+    steps.push(move st); i = i + 1
+  }
+  let mut ver = old.version
+  if sql.len > 0 {
+    ver = ver + 1
+    i = 0
+    while i < sql.len {
+      let st = mlk::LockStep { version: ver, is_local: sql[i].is_local, sql: mc::sb_of(sql[i].sql.as_slice()) }
+      steps.push(move st); i = i + 1
+    }
+  }
+  mlk::PlanRes { lock: mlk::Lock { version: ver, models: kept, steps: steps }, sql: sql }
+}
+
+pub linear struct AgainstRes {
+  pub wrong: Buf<StrBuf>,
+  pub both: Buf<StrBuf>,
+}
+
+impl AgainstRes {
+  pub fn drop(move self) with { Alloc } {
+    self.wrong.free()
+    self.both.free()
+  }
+}
+
+fn field_said(a: ast::AstArena, f: mc::Field) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_byte(96)
+  let t = me::ty_agents(a, f.ty)
+  o.push_str(t.as_slice()); t.free()
+  if f.opt { o.push_byte(63) }
+  o.push_byte(96)
+  if f.has_lit || f.fill != mc::FILL_NONE { o.push_str(" with a default") }
+  o
+}
+
+fn against_pair(
+  a_ours: ast::AstArena,
+  m: mc::ModelInfo,
+  a_theirs: ast::AstArena,
+  o: mc::ModelInfo,
+  name_a: Slice<u8>,
+  name_b: Slice<u8>,
+  inout wrong: Buf<StrBuf>,
+) with { Alloc } {
+  let mname = m.name.as_slice()
+  if !dg::slice_eq(m.key.as_slice(), o.key.as_slice()) {
+    let mut s = StrBuf::new()
+    s.push_byte(96); s.push_str(mname); s.push_str("`: the key is `"); s.push_str(m.key.as_slice())
+    s.push_str("` in "); s.push_str(name_a); s.push_str(" and `"); s.push_str(o.key.as_slice())
+    s.push_str("` in "); s.push_str(name_b)
+    wrong.push(move s)
+  }
+  let mut fnames = Buf<StrBuf>::new()
+  let mut k: usize = 0
+  while k < m.fields.len { fnames.push(mc::sb_of(m.fields[k].name.as_slice())); k = k + 1 }
+  k = 0
+  while k < o.fields.len {
+    let fnm = o.fields[k].name.as_slice()
+    if mc::model_field_idx(m, fnm) < 0 { fnames.push(mc::sb_of(fnm)) }
+    k = k + 1
+  }
+  k = 0
+  while k < fnames.len {
+    let fnm = fnames[k].as_slice()
+    let xi = mc::model_field_idx(m, fnm)
+    let yi = mc::model_field_idx(o, fnm)
+    let has_x = xi >= 0
+    let has_y = yi >= 0
+    if has_x && has_y {
+      let xu = xi as usize; let yu = yi as usize
+      if xu < m.fields.len && yu < o.fields.len {
+        if m.fields[xu].kind != o.fields[yu].kind {
+          let sx = field_said(a_ours, m.fields[xu])
+          let sy = field_said(a_theirs, o.fields[yu])
+          let mut s = StrBuf::new()
+          s.push_byte(96); s.push_str(mname); s.push_byte(46); s.push_str(fnm); s.push_str("`: ")
+          s.push_str(sx.as_slice()); s.push_str(" in "); s.push_str(name_a); s.push_str(", ")
+          s.push_str(sy.as_slice()); s.push_str(" in "); s.push_str(name_b); s.push_str(": the two keep it differently")
+          sx.free(); sy.free(); wrong.push(move s)
+        } else if m.fields[xu].opt != o.fields[yu].opt {
+          let x_opt = m.fields[xu].opt
+          let muted = if x_opt { m.is_readonly } else { o.is_readonly }
+          if !muted {
+            let may = if x_opt { name_a } else { name_b }
+            let must = if x_opt { name_b } else { name_a }
+            let mut s = StrBuf::new()
+            s.push_byte(96); s.push_str(mname); s.push_byte(46); s.push_str(fnm)
+            s.push_str("`: may be none in "); s.push_str(may); s.push_str(" and must be there in "); s.push_str(must)
+            s.push_str(": "); s.push_str(may); s.push_str(" could add a row "); s.push_str(must)
+            s.push_str(" cannot read (or say `readonly "); s.push_str(mname); s.push_str("` in "); s.push_str(may); s.push_byte(41)
+            wrong.push(move s)
+          }
+        }
+      }
+    } else if has_x {
+      let xu = xi as usize
+      if xu < m.fields.len && !m.fields[xu].opt && !o.is_readonly && !m.fields[xu].has_lit {
+        let sx = field_said(a_ours, m.fields[xu])
+        let mut s = StrBuf::new()
+        s.push_byte(96); s.push_str(mname); s.push_byte(46); s.push_str(fnm); s.push_str("`: ")
+        s.push_str(sx.as_slice()); s.push_str(" in "); s.push_str(name_a)
+        s.push_str(", and not declared in "); s.push_str(name_b); s.push_str(", which adds `")
+        s.push_str(mname); s.push_str("` rows: declare it in "); s.push_str(name_b)
+        s.push_str(" too, let it be none (`?`), or say `readonly "); s.push_str(mname); s.push_str("` in "); s.push_str(name_b)
+        sx.free(); wrong.push(move s)
+      }
+    } else if has_y {
+      let yu = yi as usize
+      if yu < o.fields.len && !o.fields[yu].opt && !m.is_readonly && !o.fields[yu].has_lit {
+        let sy = field_said(a_theirs, o.fields[yu])
+        let mut s = StrBuf::new()
+        s.push_byte(96); s.push_str(mname); s.push_byte(46); s.push_str(fnm); s.push_str("`: ")
+        s.push_str(sy.as_slice()); s.push_str(" in "); s.push_str(name_b)
+        s.push_str(", and not declared in "); s.push_str(name_a); s.push_str(", which adds `")
+        s.push_str(mname); s.push_str("` rows: declare it in "); s.push_str(name_a)
+        s.push_str(" too, let it be none (`?`), or say `readonly "); s.push_str(mname); s.push_str("` in "); s.push_str(name_a)
+        sy.free(); wrong.push(move s)
+      }
+    }
+    k = k + 1
+  }
+  fnames.free()
+}
+
+pub fn against(
+  a_ours: ast::AstArena,
+  ours: mc::Schema,
+  a_theirs: ast::AstArena,
+  theirs: mc::Schema,
+  name_a: Slice<u8>,
+  name_b: Slice<u8>,
+) -> AgainstRes with { Alloc } {
+  let mut wrong = Buf<StrBuf>::new()
+  let mut both = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < ours.models.len {
+    if !ours.models[i].is_local {
+      let mname = ours.models[i].name.as_slice()
+      let mut oidx: i64 = -1
+      let mut j: usize = 0
+      while j < theirs.models.len {
+        if !theirs.models[j].is_local && dg::slice_eq(theirs.models[j].name.as_slice(), mname) { oidx = j as i64; break }
+        j = j + 1
+      }
+      if oidx >= 0 {
+        let ou = oidx as usize
+        if ou < theirs.models.len {
+          both.push(mc::sb_of(mname))
+          against_pair(a_ours, ours.models[i], a_theirs, theirs.models[ou], name_a, name_b, inout wrong)
+        }
+      }
+    }
+    i = i + 1
+  }
+  AgainstRes { wrong: wrong, both: both }
+}
+
+linear struct TablePart {
+  ops: Buf<StrBuf>,
+  text: StrBuf,
+}
+
+impl TablePart {
+  fn drop(move self) with { Alloc } {
+    self.ops.free()
+    self.text.free()
+  }
+}
+
+fn model_table_line(m: mc::ModelInfo, wide: usize) -> StrBuf with { Alloc } {
+  let mut line = StrBuf::new()
+  line.push_str(m.name.as_slice())
+  let mut pad = m.name.len()
+  while pad < wide { line.push_byte(32); pad = pad + 1 }
+  line.push_str("  ")
+  if m.is_local {
+    line.push_str("kept in this browser: the page's own")
+  } else if m.rules.len == 0 {
+    line.push_str("closed to the page: only the back end's own code reaches it")
+  } else {
+    let mut parts = Buf<TablePart>::new()
+    let mut closed = Buf<StrBuf>::new()
+    let mut oi: usize = 0
+    while oi < 4 {
+      let op = if oi == 0 { "read" } else if oi == 1 { "add" } else if oi == 2 { "change" } else { "remove" }
+      let ridx = mc::model_rule_idx(m, op)
+      let mut has_r = false
+      if ridx >= 0 {
+        let ru = ridx as usize
+        if ru < m.rules.len {
+          has_r = true
+          let txt = m.rules[ru].text.as_slice()
+          let mut found = false
+          let mut p: usize = 0
+          while p < parts.len {
+            if dg::slice_eq(parts[p].text.as_slice(), txt) {
+              parts[p].ops.push(mc::sb_of(op))
+              found = true; break
+            }
+            p = p + 1
+          }
+          if !found {
+            let mut ops = Buf<StrBuf>::new(); ops.push(mc::sb_of(op))
+            let tp = TablePart { ops: ops, text: mc::sb_of(txt) }
+            parts.push(move tp)
+          }
+        }
+      }
+      if !has_r { closed.push(mc::sb_of(op)) }
+      oi = oi + 1
+    }
+    let mut p: usize = 0
+    while p < parts.len {
+      if p > 0 { line.push_str(" · ") }
+      let oj = mc::strbuf_join(parts[p].ops.as_slice(), ", ")
+      line.push_str(oj.as_slice()); oj.free()
+      line.push_byte(32); line.push_str(parts[p].text.as_slice())
+      p = p + 1
+    }
+    if closed.len > 0 {
+      if parts.len > 0 { line.push_str(" · ") }
+      let cj = mc::strbuf_join(closed.as_slice(), ", ")
+      line.push_str(cj.as_slice()); cj.free()
+      line.push_str(" closed")
+    }
+    parts.free(); closed.free()
+  }
+  line
+}
+
+pub fn model_table(schema: mc::Schema) -> Buf<StrBuf> with { Alloc } {
+  let mut wide: usize = 0
+  let mut i: usize = 0
+  while i < schema.models.len {
+    if schema.models[i].name.len() > wide { wide = schema.models[i].name.len() }
+    i = i + 1
+  }
+  let mut out = Buf<StrBuf>::with_cap(schema.models.len)
+  i = 0
+  while i < schema.models.len {
+    out.push(model_table_line(schema.models[i], wide))
+    i = i + 1
+  }
+  out
+}

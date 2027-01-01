@@ -1,0 +1,1567 @@
+// compiler-fl/build.fl — Top-level Mote compiler orchestrator:
+// `compile`, `compile_with`, `compile_str`, `compile_move`, `compile_lib`, and `finish`.
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "parse_base.fl" as pb
+use "parse.fl" as ps
+use "model_core.fl" as mc
+use "model.fl" as md
+use "model_lock.fl" as mlk
+use "model_diff.fl" as mdf
+use "stream.fl" as stm
+use "agents_survey.fl" as asv
+use "agents.fl" as ag
+use "c3.fl" as c3
+use "routes.fl" as rt
+use "words.fl" as wd
+use "ty_core.fl" as tc
+use "types.fl" as ty
+use "atomic.fl" as atm
+use "guard.fl" as gd
+use "guard_checks.fl" as gdc
+use "keyflow.fl" as kf
+use "js.fl" as js
+use "usage.fl" as ug
+use "pwa.fl" as pwa
+use "policy.fl" as pol
+use "share.fl" as sh
+use "moves.fl" as mv
+use "lazy.fl" as lz
+use "wasm_types.fl" as wt
+use "wasm.fl" as ws
+use "split_plan.fl" as sp
+use "srcmap.fl" as sm
+use "sys_util.fl" as su
+use "api_desc.fl" as ad
+use "access_types.fl" as at
+use "access_survey.fl" as acs
+use "access.fl" as acc
+use "emit_scan.fl" as es
+use "emit_off.fl" as eo
+use "emit_gen.fl" as eg
+use "emit_expr.fl" as ex
+use "view_prep.fl" as vp
+use "view.fl" as vw
+use "emit.fl" as em
+use "perf.fl" as pf
+use "build_types.fl" as bt
+use "build_rt.fl" as brt
+use "build_load.fl" as bl
+use "build_prep.fl" as bp
+use "build_helpers.fl" as bh
+use "build_page.fl" as bpg
+use "build_server.fl" as bsv
+use "build_desktop.fl" as bdk
+
+// ---------------------------------------------------------------------------
+// Process-reusable compiled runtime + battery cache
+// ---------------------------------------------------------------------------
+
+pub linear struct BuildCache {
+  pub secs_page: Buf<su::SysPart>,
+  pub secs_srv: Buf<su::SysPart>,
+  pub bats: Buf<brt::BatteryRec>,
+}
+
+impl BuildCache {
+  pub fn drop(move self) with { Alloc } {
+    self.secs_page.free()
+    self.secs_srv.free()
+    self.bats.free()
+  }
+}
+
+pub fn build_cache_init() -> BuildCache with { Alloc, Fs, Env, Ffi } {
+  BuildCache {
+    secs_page: brt::sections_compile(false),
+    secs_srv: brt::sections_compile(true),
+    bats: brt::batteries_init(),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers for `finish`
+// ---------------------------------------------------------------------------
+
+/// The folder a program is in, as its path says it: nothing for a bare name.
+
+fn append_diags(inout dst: dg::DiagList, src: dg::DiagList) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.items.len {
+    let r = src.items[i]
+    let idx = if r.has_fix {
+      dg::diags_push_fix(inout dst, r.line, r.col, dg::diags_slice(src, r.id), dg::diags_slice(src, r.msg), dg::diags_slice(src, r.fix))
+    } else {
+      dg::diags_push(inout dst, r.line, r.col, dg::diags_slice(src, r.id), dg::diags_slice(src, r.msg))
+    }
+    let f = dg::diags_slice(src, r.file)
+    if f.len > 0 { dg::diags_set_file(inout dst, idx, f) }
+    if r.end_line != 0 || r.end_col != 0 { dg::diags_set_end(inout dst, idx, r.end_line, r.end_col) }
+    i = i + 1
+  }
+}
+
+/// A plain fn that does what only the back end can, and is the page's because something of the
+/// page calls it: the message says what calls it, and what would make it the back end's.
+fn say_who_calls(a: ast::AstArena, body_id: u32, server_only: Slice<StrBuf>, inout errs: dg::DiagList) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let mut e: usize = 0
+  while e < errs.items.len {
+    let d = errs.items[e]
+    let id = dg::diags_slice(errs, d.id)
+    if d.file.len == 0 && (dg::slice_eq(id, "H092") || dg::slice_eq(id, "H112") || dg::slice_eq(id, "H122")) {
+      // The last thing of the file that starts at or before it (at one place, a plain fn last).
+      let mut b_line: u32 = 0
+      let mut b_col: u32 = 0
+      let mut b_name = ast::str_empty()
+      let mut b_fn = false
+      let mut any = false
+      let mut i: usize = 0
+      while i < items.len as usize {
+        let iu = ast::ast_id_at(a, items, i) as usize
+        if iu < a.items.len {
+          let it = a.items[iu]
+          let k = it.kind
+          let mut line = it.pos_line
+          let mut col = it.pos_col
+          let mut is_top = k == ast::IT_STATE || k == ast::IT_DERIVE || k == ast::IT_RESOURCE || k == ast::IT_COMPONENT || k == ast::IT_SHAPE || k == ast::IT_MODEL
+          let mut is_fn = false
+          let mut nm = ast::str_empty()
+          let fu = it.ref1 as usize
+          if k == ast::IT_FUNC && fu < a.funcs.len {
+            let f = a.funcs[fu]
+            line = f.pos_line; col = f.pos_col; is_top = true
+            nm = f.name
+            is_fn = f.is_pure && f.thread <= ast::THREAD_MAIN && !mc::strbuf_has(server_only, ast::ast_slice(a, f.name))
+          }
+          let before = line < d.line || (line == d.line && col <= d.col)
+          let later = !any || line > b_line || (line == b_line && (col > b_col || (col == b_col && (is_fn || !b_fn))))
+          if is_top && before && later && line / ast::FILE_LINES == d.line / ast::FILE_LINES {
+            any = true; b_line = line; b_col = col; b_fn = is_fn; b_name = nm
+          }
+        }
+        i = i + 1
+      }
+      if any && b_fn {
+        let name = ast::ast_slice(a, b_name)
+        let who = eo::who_on_page(a, body_id, name)
+        if who.len() > 0 {
+          let mut f = StrBuf::new()
+          if d.has_fix { f.push_str(dg::diags_slice(errs, d.fix)); f.push_str("; ") }
+          f.push_byte(96); f.push_str(name); f.push_str("` is a plain fn that "); f.push_str(who.as_slice())
+          f.push_str(" calls, so it is the page's too: a fn is the back end's when only `server fn`s call it (or nothing does yet). Call it from a `server fn` alone, or make it one")
+          let sp = dg::diags_pool_push(inout errs, f.as_slice())
+          f.free()
+          if e < errs.items.len { errs.items[e].fix = sp; errs.items[e].has_fix = true }
+        }
+        who.free()
+      }
+    }
+    e = e + 1
+  }
+}
+
+fn clone_diags(src: dg::DiagList) -> dg::DiagList with { Alloc } {
+  let mut out = dg::diags_new()
+  append_diags(inout out, src)
+  out
+}
+
+fn first_app_attr_pos(a: ast::AstArena, body_id: u32) -> dg::Pos {
+  let bi = body_id as usize
+  if bi < a.bodies.len {
+    let items = a.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_APP {
+        let lr = a.items[iu].list
+        if lr.len > 0 {
+          let au = lr.off as usize
+          if au < a.attrs.len { return dg::pos_new(a.attrs[au].pos_line, a.attrs[au].pos_col) }
+        }
+      }
+      i = i + 1
+    }
+  }
+  dg::pos_new(1, 1)
+}
+
+fn own_route_name(a: ast::AstArena, body_id: u32, depth: usize) -> bool {
+  if depth > 32 { return false }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if (it.kind == ast::IT_STATE || it.kind == ast::IT_DERIVE) && dg::slice_eq(ast::ast_slice(a, it.name), "route") {
+        return true
+      } else if it.kind == ast::IT_COMPONENT && own_route_name(a, it.ref1, depth + 1) {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn find_route_frag_expr(a: ast::AstArena, eid: u32, inout out: Buf<tc::PosStr>, depth: usize) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_MEMBER {
+    let mn = ast::ast_slice(a, e.text)
+    if dg::slice_eq(mn, "fragment") || dg::slice_eq(mn, "setFragment") || dg::slice_eq(mn, "takeFragment") {
+      let ou = e.a as usize
+      if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[ou].text), "route") {
+        let p = dg::pos_new(a.exprs[ou].pos_line, a.exprs[ou].pos_col)
+        let mut seen = false
+        let mut k: usize = 0
+        while k < out.len { if out[k].line == p.line && out[k].col == p.col { seen = true; break }; k = k + 1 }
+        if !seen { out.push(tc::PosStr { line: p.line, col: p.col, val: mc::sb_of(mn) }) }
+      }
+    }
+    find_route_frag_expr(a, e.a, inout out, depth + 1); return
+  }
+  if e.kind == ast::EX_CALL {
+    find_route_frag_expr(a, e.a, inout out, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize { find_route_frag_expr(a, ast::ast_id_at(a, e.list, i), inout out, depth + 1); i = i + 1 }
+    return
+  }
+  if e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA {
+    find_route_frag_expr(a, e.a, inout out, depth + 1); return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    find_route_frag_expr(a, e.a, inout out, depth + 1)
+    find_route_frag_expr(a, e.b, inout out, depth + 1); return
+  }
+  if e.kind == ast::EX_COND {
+    find_route_frag_expr(a, e.a, inout out, depth + 1)
+    find_route_frag_expr(a, e.b, inout out, depth + 1)
+    find_route_frag_expr(a, e.c, inout out, depth + 1); return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize { find_route_frag_expr(a, ast::ast_id_at(a, e.list, i), inout out, depth + 1); i = i + 1 }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { find_route_frag_expr(a, a.obj_fields[fi].val, inout out, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code { find_route_frag_expr(a, a.tpl_elems[ti].expr, inout out, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_BLOCK { find_route_frag_stmts(a, e.list, inout out, depth + 1) }
+}
+
+fn find_route_frag_stmts(a: ast::AstArena, ss: ast::ListRef, inout out: Buf<tc::PosStr>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let st = a.stmts[su]
+      if st.kind == ast::ST_LET || st.kind == ast::ST_EXPR || st.kind == ast::ST_RETURN {
+        find_route_frag_expr(a, st.expr1, inout out, depth + 1)
+      } else if st.kind == ast::ST_ASSIGN {
+        find_route_frag_expr(a, st.expr1, inout out, depth + 1)
+        find_route_frag_expr(a, st.expr2, inout out, depth + 1)
+      } else if st.kind == ast::ST_IF {
+        find_route_frag_expr(a, st.expr1, inout out, depth + 1)
+        find_route_frag_stmts(a, st.body1, inout out, depth + 1)
+        if st.has_else { find_route_frag_stmts(a, st.body2, inout out, depth + 1) }
+      } else if st.kind == ast::ST_FOR || st.kind == ast::ST_WHILE {
+        find_route_frag_expr(a, st.expr1, inout out, depth + 1)
+        find_route_frag_stmts(a, st.body1, inout out, depth + 1)
+      } else if st.kind == ast::ST_ATOMIC {
+        find_route_frag_stmts(a, st.body1, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn find_route_frag_nodes(a: ast::AstArena, ns: ast::ListRef, inout out: Buf<tc::PosStr>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          if el.text_expr != ast::NO_ID { find_route_frag_expr(a, el.text_expr, inout out, depth + 1) }
+          let mut k: usize = 0
+          while k < el.attrs.len as usize {
+            let au = (el.attrs.off as usize) + k
+            if au < a.attrs.len { find_route_frag_expr(a, a.attrs[au].val, inout out, depth + 1) }
+            k = k + 1
+          }
+          find_route_frag_nodes(a, el.children, inout out, depth + 1)
+        }
+      } else if n.kind == ast::ND_FOR || n.kind == ast::ND_ROUTE {
+        if n.expr1 != ast::NO_ID { find_route_frag_expr(a, n.expr1, inout out, depth + 1) }
+        find_route_frag_nodes(a, n.list1, inout out, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        find_route_frag_expr(a, n.expr1, inout out, depth + 1)
+        find_route_frag_nodes(a, n.list1, inout out, depth + 1)
+        find_route_frag_nodes(a, n.list2, inout out, depth + 1)
+      } else if n.kind == ast::ND_LET {
+        find_route_frag_expr(a, n.expr1, inout out, depth + 1)
+      } else if n.kind == ast::ND_START || n.kind == ast::ND_TASK || n.kind == ast::ND_TIMER || n.kind == ast::ND_WATCH {
+        if n.expr1 != ast::NO_ID { find_route_frag_expr(a, n.expr1, inout out, depth + 1) }
+        find_route_frag_stmts(a, n.list1, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn check_route_fragments(a: ast::AstArena, body_id: u32, inout g: eg::Gen) with { Alloc } {
+  if g.paths || own_route_name(a, body_id, 0) { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let mut found = Buf<tc::PosStr>::new()
+  find_route_frag_nodes(a, a.bodies[bi].view, inout found, 0)
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len { find_route_frag_stmts(a, a.funcs[fu].body, inout found, 0) }
+      } else if it.kind == ast::IT_DERIVE { find_route_frag_expr(a, it.ref1, inout found, 0) }
+      else if it.kind == ast::IT_STATE || it.kind == ast::IT_RESOURCE { find_route_frag_expr(a, it.ref2, inout found, 0) }
+      else if it.kind == ast::IT_COMPONENT {
+        let cbi = it.ref1 as usize
+        if cbi < a.bodies.len { find_route_frag_nodes(a, a.bodies[cbi].view, inout found, 0) }
+      }
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < found.len {
+    let mut msg = StrBuf::new()
+    msg.push_str("`route."); msg.push_str(found[i].val.as_slice())
+    msg.push_str("`: this app's routes are after `#`, so what stands after `#` is the route, and there is no fragment beside it")
+    eg::g_err(inout g, dg::pos_new(found[i].line, found[i].col), "H355", msg.as_slice(),
+      "say `app \"Name\" routes=paths`: the route is then the address's own path, and what stands after `#` is free (docs/markup.md#the-fragment). A host with no back end answers every path with 404.html, which the build writes")
+    msg.free()
+    i = i + 1
+  }
+  found.free()
+}
+
+fn load_source_contents(sources: Slice<StrBuf>, kit: u32) -> Buf<StrBuf> with { Alloc, Fs, Ffi } {
+  let mut out = Buf<StrBuf>::with_cap(sources.len)
+  let mut i: usize = 0
+  while i < sources.len {
+    if kit != 0 && (i as u32) == kit { out.push(StrBuf::new()) }
+    else {
+      match read_file(sources[i].as_slice()) {
+        Ok(b) => { let s = mc::sb_of(b.as_slice()); b.free(); out.push(move s) }
+        Err(_) => { out.push(StrBuf::new()) }
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn strip_newlines_indent(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(s.len)
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i <= s.len {
+    if i >= s.len || s[i] == 10 {
+      if start <= i && i <= s.len { o.push_str(str_trim_start(s[start..i])) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  o
+}
+
+fn attach_packages(inout a: ast::AstArena, body_id: u32, sources: Slice<StrBuf>, pl: bl::Placing) with { Alloc, Fs, Ffi } {
+  let mut pkgs = Buf<u32>::with_cap(sources.len)
+  let mut i: usize = 0
+  while i < sources.len { pkgs.push(bl::placing_package_of(pl, sources[i].as_slice())); i = i + 1 }
+  let pkgs_lr = ast::ast_add_ids(inout a, pkgs.as_slice()); pkgs.free()
+
+  let off = a.str_list.len as u32
+  let mut p: usize = 0
+  while p < pl.packages.len {
+    let nm = bl::placing_name_of(pl, (p as u32) + 1)
+    let sr = ast::ast_str(inout a, nm.as_slice()); nm.free()
+    a.str_list.push(sr)
+    p = p + 1
+  }
+  let pnames_lr = ast::ListRef { off: off, len: pl.packages.len as u32 }
+  let bi = body_id as usize
+  if bi < a.bodies.len {
+    a.bodies[bi].packages = pkgs_lr
+    a.bodies[bi].pkg_names = pnames_lr
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Core pipeline (`finish`)
+// ---------------------------------------------------------------------------
+
+pub linear struct FinishOpts {
+  pub body_id: u32,
+  pub shown: StrBuf,
+  pub title_in: StrBuf,
+  pub mode: u8,
+  pub has_dir: bool,
+  pub dir: StrBuf,
+  pub drops: Buf<StrBuf>,
+  pub has_grammars: bool,
+  pub moving_mode: bool,
+  pub record_seen: bool,
+}
+
+impl FinishOpts {
+  pub fn drop(move self) with { Alloc } {
+    self.shown.free(); self.title_in.free(); self.dir.free(); self.drops.free()
+  }
+}
+
+pub fn finish(
+  cache: BuildCache,
+  move p_in: pb::Parser, opts: FinishOpts,
+  move errs_in: dg::DiagList, move sources_in: Buf<StrBuf>,
+) -> bt::BuildOutput with { Alloc, Fs, Env, Ffi } {
+  let body_id = opts.body_id
+  let shown = opts.shown.as_slice()
+  let mode = opts.mode
+  let has_dir = opts.has_dir
+  let dir = opts.dir.as_slice()
+  let drops = opts.drops.as_slice()
+  let has_grammars = opts.has_grammars
+  let moving_mode = opts.moving_mode
+  let mut p = p_in
+  let mut errs = errs_in
+  let mut sources = sources_in
+  let mut title = mc::sb_of(opts.title_in.as_slice())
+  let mut warnings = dg::diags_new()
+
+  // 1. `wants fn` resolution & test stripping
+  bp::wanted(inout p.ast, body_id, sources.as_slice(), inout errs)
+  if mode != bt::MODE_TEST && bh::has_tests(p.ast, body_id) {
+    // Strip test items for non-test builds (test blocks are checked in MODE_TEST)
+    bh::without_tests(inout p.ast, body_id)
+  }
+
+  // 2. Delivery flags (`strict`, `ask`, `together`)
+  let said = bp::delivery(p.ast, body_id, mode)
+  defer { said.drop() }
+  let together = vp::says_together(p.ast, body_id)
+  let mut asked = StrBuf::new()
+  if said.strict { asked.push_byte(83) } // 'S'
+  if said.ask { asked.push_byte(65) }    // 'A'
+  if together { asked.push_byte(84) }    // 'T'
+  defer { asked.free() }
+
+  // 3. Slots, models, schema lock, agents survey, duplicates, kit
+  bp::fill_slots(inout p.ast, body_id, sources.as_slice(), shown, inout errs)
+  let schema = md::read_models(inout p.ast, body_id, inout errs)
+  let mut schema_m = schema
+  stm::read_streams_into(inout p.ast, body_id, inout schema_m.streams, inout errs)
+
+  let mut has_lock_path = false
+  let mut lock_path = StrBuf::new()
+  let mut has_lock_was = false
+  let mut lock_was = StrBuf::new()
+  if has_dir {
+    let lp = path_join(dir, "schema.lock")
+    let lp_exists = match read_file(lp.as_slice()) {
+      Ok(b) => { has_lock_was = true; lock_was.push_str(b.as_slice()); b.free(); true }
+      Err(_) => false,
+    }
+    if schema_m.models.len > 0 || lp_exists { has_lock_path = true; lock_path.push_str(lp.as_slice()) }
+    lp.free()
+  }
+  let old_lock = if has_lock_was { mlk::lock_parse(lock_was.as_slice()) } else { mlk::lock_new() }
+  let plan_res = mdf::plan_migration(has_lock_was, old_lock, schema_m, drops, inout errs)
+  old_lock.drop()
+
+  let survey = asv::survey(p.ast, body_id, schema_m)
+  defer { survey.drop() }
+  let agent_notes = ag::read_notes_file(has_dir, dir, survey, inout errs, inout sources)
+  defer { agent_notes.drop() }
+
+  let declared_twice = bp::twice(p.ast, body_id, sources.as_slice(), shown, inout errs)
+  defer { declared_twice.free() }
+  bp::shortcuts_twice(p.ast, body_id, sources.as_slice(), shown, inout errs)
+  let reads_route = vp::reads_route(p.ast, body_id, 0)
+  let kit = bp::with_kit(inout p, body_id, inout sources, inout errs)
+  bp::lone_props(inout p.ast, body_id)
+
+  // Check `agents=off`
+  let mut agents_off = false
+  let bi0 = body_id as usize
+  if bi0 < p.ast.bodies.len {
+    let items = p.ast.bodies[bi0].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(p.ast, items, i) as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_APP {
+        let lr = p.ast.items[iu].list
+        let mut ai: usize = 0
+        while ai < lr.len as usize {
+          let au = (lr.off as usize) + ai
+          if au < p.ast.attrs.len && dg::slice_eq(ast::ast_slice(p.ast, p.ast.attrs[au].name), "agents") {
+            let vu = p.ast.attrs[au].val as usize
+            if vu < p.ast.exprs.len && p.ast.exprs[vu].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(p.ast, p.ast.exprs[vu].text), "off") {
+              agents_off = true
+            }
+          }
+          ai = ai + 1
+        }
+      }
+      i = i + 1
+    }
+  }
+  let marks = if agents_off { Buf<asv::MarkRec>::new() } else { asv::mark(inout p.ast, body_id) }
+  defer { marks.free() }
+
+  // 4. Static checks: c3, server split, routes, words, types, atomic, guards, keyflow, extern js
+  c3::check_c3(p.ast, body_id, inout errs)
+  let srv_split = eo::find_server(p.ast, body_id, inout errs)
+  defer { srv_split.drop() }
+
+  let mut shipped_files = Buf<bt::FileBytes>::new()
+  if has_dir {
+    let pub_dir = path_join(dir, "public")
+    bl::public_files(pub_dir.as_slice(), "", inout shipped_files)
+    pub_dir.free()
+  }
+  let mut shipped_names = Buf<StrBuf>::with_cap(shipped_files.len + 7)
+  let mut i: usize = 0
+  while i < shipped_files.len { shipped_names.push(mc::sb_of(shipped_files[i].name.as_slice())); i = i + 1 }
+  shipped_files.free()
+  shipped_names.push(mc::sb_of("manifest.webmanifest")); shipped_names.push(mc::sb_of("sw.js"))
+  shipped_names.push(mc::sb_of("icon.png")); shipped_names.push(mc::sb_of("icon-192.png"))
+  shipped_names.push(mc::sb_of("icon-512.png")); shipped_names.push(mc::sb_of("agent.json"))
+  shipped_names.push(mc::sb_of("llms.txt"))
+  rt::check_routes(p.ast, body_id, shipped_names, inout errs)
+  shipped_names.free()
+
+  let mut back = Buf<StrBuf>::new()
+  i = 0
+  while i < srv_split.only.len {
+    let s = srv_split.only[i].as_slice()
+    if !mc::strbuf_has(srv_split.limbo.as_slice(), s) { back.push(mc::sb_of(s)) }
+    i = i + 1
+  }
+  let mut words_warned = dg::diags_new()
+  let wt_tbl = wd::settle(p.ast, body_id, inout errs, inout words_warned)
+  let docs = bl::schema_docs(p.ast, body_id, sources.as_slice())
+  let has_words = if bi0 < p.ast.bodies.len { p.ast.bodies[bi0].words.len > 0 } else { false }
+  let ty_out = ty::check_types_opt(inout p.ast, body_id, kit, schema_m, back.as_slice(), srv_split.limbo.as_slice(), has_words, wt_tbl, docs.as_slice(), opts.record_seen)
+  docs.free(); wt_tbl.drop(); back.free()
+  append_diags(inout errs, ty_out.errs)
+
+  let job_fns = c3::jobs(p.ast, body_id)
+  defer { job_fns.free() }
+  let mut atm_refused = dg::diags_new()
+  let srv_needs_cp = bsv::clone_sbufs(srv_split.needed.as_slice())
+  atm::check_atomic(p.ast, body_id, srv_needs_cp, inout warnings, inout atm_refused)
+  srv_needs_cp.free()
+  append_diags(inout warnings, words_warned); words_warned.drop()
+  gdc::constant_rules(p.ast, body_id, kit, inout warnings)
+  append_diags(inout errs, atm_refused); atm_refused.drop()
+
+  let guards = gd::plan(p.ast, body_id, schema_m, inout errs)
+  defer { guards.drop() }
+  let caps_chk = rt::body_caps(p.ast, body_id, inout errs); caps_chk.free()
+  gdc::secrets_leaving(p.ast, body_id, schema_m, inout errs)
+  kf::check_keyflow(p.ast, body_id, kit, sources.as_slice(), inout errs)
+  gdc::acting_guarded(p.ast, body_id, inout errs)
+  js::check_files(p.ast, body_id, inout errs)
+
+  let js_rets = bh::js_rets(p.ast, body_id)
+  defer { js_rets.free() }
+  let scripts_head = js::head_scripts(p.ast, body_id)
+  defer { scripts_head.free() }
+  let edge = bh::js_edge(p.ast, body_id)
+  let js_files = bh::js_all_files(p.ast, body_id)
+
+  // 5. Initialize page `Gen` & parse `app` settings
+  let mut g = eg::gen_new()
+  defer { g.drop() }
+  g.js_rets = bsv::clone_kv_entries(js_rets.as_slice())
+  let page_js_how: u8 = if mode == bt::MODE_DEV { 0 } else if mode == bt::MODE_PWA { 1 } else { 2 }
+  g.js.load = bh::js_page_loads(p.ast, body_id, page_js_how, has_dir, dir)
+  g.shape_tys = bt::shape_tys_of(p.ast, body_id)
+  g.outside = bsv::clone_pos_strs(ty_out.door.outside.as_slice())
+  g.waits = bsv::clone_waits(ty_out.waits.as_slice())
+  g.el_ids = bsv::clone_positions(ty_out.door.ids.as_slice())
+  g.plain = bsv::clone_positions(ty_out.door.plain.as_slice())
+  g.index_fors = bsv::clone_positions(ty_out.door.index_fors.as_slice())
+  g.kit = kit
+  g.ask_said = said.ask_said
+  g.schema = mc::schema_clone(schema_m)
+
+  // `server before T.add` / `change` hooks
+  if bi0 < p.ast.bodies.len {
+    let items = p.ast.bodies[bi0].items
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(p.ast, items, i) as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_FUNC {
+        let fu = p.ast.items[iu].ref1 as usize
+        if fu < p.ast.funcs.len && p.ast.funcs[fu].thread == 5 {
+          let nm = ast::ast_slice(p.ast, p.ast.funcs[fu].name)
+          // Split on '$' -> parts: hook$before$Model$add$line_col
+          if str_starts_with(nm, "hook$before$") {
+            let rest = if nm.len >= 12 { nm[12..nm.len] } else { "" }
+            let d = str_find(rest, "$")
+            if d < rest.len {
+              let mname = rest[0..d]
+              // (A second hook of the same write is told from the first by its place: `add$75_1`.)
+              let op_all = if d + 1 <= rest.len { rest[(d + 1)..rest.len] } else { "" }
+              let e = str_find(op_all, "$")
+              let op_raw = if e < op_all.len { op_all[0..e] } else { op_all }
+              if !dg::slice_eq(op_raw, "remove") {
+                let op = if dg::slice_eq(op_raw, "add") { "add" } else { "set" }
+                g.before_hooks.push(eg::BeforeHookEntry { model: mc::sb_of(mname), op: mc::sb_of(op) })
+              }
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  let usage = ug::of_body(p.ast, body_id, inout errs)
+  if mode != bt::MODE_SINGLE { g.usage = usage }
+
+  let mut cfg = bp::app_cfg_default()
+  defer { cfg.drop() }
+  let mut share = sh::share_new()
+  defer { share.drop() }
+  let mut installed = pwa::installed_default()
+  defer { installed.drop() }
+  bp::parse_app_settings(p.ast, body_id, mode, has_dir, dir, said, inout g, inout title, inout cfg, inout share, inout installed)
+
+  let first_app = first_app_attr_pos(p.ast, body_id)
+  if mode == bt::MODE_PWA && has_dir {
+    let svg_p = path_join(dir, "icon.svg")
+    let has_svg = match read_file(svg_p.as_slice()) { Ok(b) => { b.free(); true }, Err(_) => false }
+    svg_p.free()
+    if !has_svg {
+      let png_p = path_join(dir, "icon.png")
+      let mut png_b = BufU8::new()
+      let has_png = match read_file(png_p.as_slice()) { Ok(b) => { png_b.extend_slice(b.as_slice()); b.free(); true }, Err(_) => false }
+      png_p.free()
+      if has_png {
+        let sz = pwa::png_size(png_b.as_slice())
+        sh::share_find_default(inout share, dir, true, "icon.png", sz.ok, sz.w, sz.h, first_app, inout g.errs)
+      } else {
+        sh::share_find_default(inout share, dir, true, "icon-512.png", true, 512, 512, first_app, inout g.errs)
+      }
+      png_b.free()
+    } else {
+      sh::share_find_default(inout share, dir, false, "", false, 0, 0, first_app, inout g.errs)
+    }
+  }
+  bh::share_collect_routes(p.ast, body_id, mode == bt::MODE_PWA && has_dir, dir, inout share, inout g.errs)
+  check_route_fragments(p.ast, body_id, inout g)
+
+  g.app_head.clear()
+  g.app_head.push_str("{t:"); dg::push_json_str(inout g.app_head, title.as_slice())
+  if share.has_desc { g.app_head.push_str(",d:"); dg::push_json_str(inout g.app_head, share.desc.as_slice()) }
+  g.app_head.push_byte(125)
+  g.assets.has_dir = has_dir
+  if has_dir { g.assets.dir.clear(); g.assets.dir.push_str(dir) }
+  g.assets.how = page_js_how
+  g.routed = vp::has_routes(p.ast, body_id) || reads_route
+  g.paths = g.paths && g.routed
+  if g.paths { eg::g_u(inout g, "RTP") }
+  g.unsaved = vp::says_unsaved(p.ast, body_id)
+  g.words = has_words
+
+  // 6. Worker placement, async sets, peers/native partition, moves, wasm, split plan
+  let off_res = eo::find_off(p.ast, body_id, srv_split.only.as_slice(), inout errs)
+  let mut placed_off = bsv::clone_sbufs(off_res.off.as_slice())
+  let mut placed_kept = bsv::clone_sbufs(off_res.kept.as_slice())
+  es::strbuf_sort(inout placed_off); es::strbuf_sort(inout placed_kept)
+  let mut worker_fns = Buf<StrBuf>::new()
+  i = 0
+  while i < off_res.sent.len {
+    let w = off_res.sent[i].as_slice()
+    if !mc::strbuf_has(srv_split.only.as_slice(), w) { worker_fns.push(mc::sb_of(w)) }
+    i = i + 1
+  }
+  defer { worker_fns.free() }
+
+  let mut waits_set = bsv::clone_sbufs(off_res.off.as_slice())
+  i = 0; while i < srv_split.servers.len { let _ = es::strset_add(inout waits_set, srv_split.servers[i].as_slice()); i = i + 1 }
+  g.async_fns = es::find_async(p.ast, body_id, waits_set.as_slice(), ty_out.waits.as_slice(), kit, false)
+  let empty_s = Buf<StrBuf>::new()
+  g.kit_async = es::find_async(p.ast, body_id, empty_s.as_slice(), ty_out.waits.as_slice(), kit, true)
+  empty_s.free(); waits_set.free()
+  es::find_actions(p.ast, body_id, inout g.actions)
+  g.any_newest = es::any_newest(p.ast, body_id)
+  if ty_out.door.bytes { eg::g_u(inout g, "WB") }
+
+  let mut peers = Buf<StrBuf>::new(); defer { peers.free() }
+  let mut native_all = Buf<StrBuf>::new(); defer { native_all.free() }
+  let mut native_fns = Buf<StrBuf>::new(); defer { native_fns.free() }
+  let mut native_off_fns = Buf<StrBuf>::new(); defer { native_off_fns.free() }
+  let mut remote_off_fns = Buf<StrBuf>::new(); defer { remote_off_fns.free() }
+  if bi0 < p.ast.bodies.len {
+    let items = p.ast.bodies[bi0].items
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(p.ast, items, i) as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_FUNC {
+        let fu = p.ast.items[iu].ref1 as usize
+        if fu < p.ast.funcs.len {
+          let f = p.ast.funcs[fu]
+          let nm = ast::ast_slice(p.ast, f.name)
+          if f.thread == 10 || (f.thread == 3 && f.has_req && dg::slice_eq(ast::ast_slice(p.ast, f.req_str), "peer")) {
+            let _ = es::strset_add(inout peers, nm)
+          }
+          if bt::is_native_thread(f.thread) { let _ = es::strset_add(inout native_all, nm) }
+          if bt::is_native_callable(f.thread) { let _ = es::strset_add(inout native_fns, nm) }
+          if f.thread == ast::NATIVE_OFF { let _ = es::strset_add(inout native_off_fns, nm) }
+          if f.thread == ast::SERVER_OFF { let _ = es::strset_add(inout remote_off_fns, nm) }
+        }
+      }
+      i = i + 1
+    }
+  }
+  let mut remote_servers = Buf<StrBuf>::new(); defer { remote_servers.free() }
+  i = 0
+  while i < srv_split.servers.len {
+    let s = srv_split.servers[i].as_slice()
+    if !mc::strbuf_has(native_all.as_slice(), s) { remote_servers.push(mc::sb_of(s)) }
+    if !mc::strbuf_has(peers.as_slice(), s) && !mc::strbuf_has(job_fns.as_slice(), s) { g.server_fns.push(mc::sb_of(s)) }
+    i = i + 1
+  }
+  g.native_fns = bsv::clone_sbufs(native_fns.as_slice())
+  i = 0; while i < remote_off_fns.len { g.server_off_fns.push(mc::sb_of(remote_off_fns[i].as_slice())); i = i + 1 }
+  i = 0; while i < native_off_fns.len { let _ = es::strset_add(inout g.server_off_fns, native_off_fns[i].as_slice()); i = i + 1 }
+  if gdc::acts(p.ast, body_id) { eg::g_u(inout g, "ACT"); g.auth = true }
+  g.peer_fns = bsv::clone_sbufs(peers.as_slice())
+  if bi0 < p.ast.bodies.len {
+    let items = p.ast.bodies[bi0].items
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(p.ast, items, i) as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_FUNC {
+        let fu = p.ast.items[iu].ref1 as usize
+        if fu < p.ast.funcs.len && str_starts_with(ast::ast_slice(p.ast, p.ast.funcs[fu].name), "on$failure$") { g.hears = true }
+      }
+      i = i + 1
+    }
+  }
+  g.tries = vp::has_try(p.ast, body_id)
+  g.dev = mode == bt::MODE_DEV
+  g.server_only = bsv::clone_sbufs(srv_split.only.as_slice())
+  g.server_needs = bsv::clone_sbufs(srv_split.needed.as_slice())
+  g.limbo = bsv::clone_sbufs(srv_split.limbo.as_slice())
+
+  let mut moves = mv::moves_new()
+  let off_cp = bsv::clone_sbufs(off_res.off.as_slice())
+  mv::find_moves(p.ast, body_id, off_cp, inout moves)
+  off_cp.free()
+  i = 0
+  while i < moves.moved_lines.len && i < moves.moved_cols.len {
+    g.moves.push(dg::pos_new(moves.moved_lines[i], moves.moved_cols[i]))
+    i = i + 1
+  }
+  let mut notes = dg::diags_new()
+  i = 0
+  while i < moves.copied.len {
+    let cn = moves.copied[i].callee.as_slice()
+    if str_contains(cn, ".") || bp::heavy_param(p.ast, body_id, cn, moves.copied[i].arg_idx, 0) {
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(moves.copied[i].name.as_slice())
+      msg.push_str("` in `"); msg.push_str(cn); msg.push_str("(…)`")
+      let _ = dg::diags_push(inout notes, moves.copied[i].line, moves.copied[i].col, "P001", msg.as_slice())
+      msg.free()
+    }
+    i = i + 1
+  }
+  moves.drop()
+  g.off_fns = bsv::clone_sbufs(off_res.off.as_slice())
+  g.worker_fns = bsv::clone_sbufs(worker_fns.as_slice())
+  off_res.drop()
+  g.locals = es::local_names(p.ast, body_id)
+
+  let mut decls = StrBuf::new(); defer { decls.free() }
+  if bi0 < p.ast.bodies.len { vp::markup_lets(p.ast, p.ast.bodies[bi0].view, inout g.markup_lets, 0) }
+
+  let wasm_mod = if errs.items.len == 0 { ws::compile_wasm(p.ast, body_id, inout errs) } else { wt::wasm_module_none() }
+  defer { wasm_mod.drop() }
+  if wasm_mod.has {
+    g.wasm_mod = wt::wasm_mod_clone(wasm_mod)
+    let ld = ws::wasm_loader(wasm_mod); decls.push_str(ld.as_slice()); decls.push_str("WSL();"); ld.free()
+  }
+
+  let mut carry = brt::carry_new(mode == bt::MODE_PWA || mode == bt::MODE_DEV)
+  defer { carry.drop() }
+  let so_cp1 = bsv::clone_sbufs(srv_split.only.as_slice())
+  let re_lazy = if carry.files { lz::place_lazy(p.ast, body_id, so_cp1, 0) } else { lz::Lazy { start: false, gate: Buf<StrBuf>::new(), warm: Buf<StrBuf>::new() } }
+  so_cp1.free(); defer { re_lazy.drop() }
+  g.re_gate = bsv::clone_sbufs(re_lazy.gate.as_slice())
+  g.re_warm = bsv::clone_sbufs(re_lazy.warm.as_slice())
+
+  let so_cp2 = bsv::clone_sbufs(srv_split.only.as_slice())
+  let cs_lazy = if carry.files { lz::place_lazy(p.ast, body_id, so_cp2, 1) } else { lz::Lazy { start: false, gate: Buf<StrBuf>::new(), warm: Buf<StrBuf>::new() } }
+  so_cp2.free(); defer { cs_lazy.drop() }
+  g.cs_gate = bsv::clone_sbufs(cs_lazy.gate.as_slice())
+  g.cs_warm = bsv::clone_sbufs(cs_lazy.warm.as_slice())
+  g.cs_fns = lz::fns_reaching(p.ast, body_id, 1)
+
+  em::compute_param_taint(inout g, p.ast, body_id)
+  if mode == bt::MODE_PWA || mode == bt::MODE_DEV {
+    g.split_plan = sp::plan_split(p.ast, body_id, srv_split.only.as_slice(), g.worker_fns.as_slice(), wasm_mod.roots.as_slice())
+    if g.split_plan.routes.len > 0 && bi0 < p.ast.bodies.len {
+      let items = p.ast.bodies[bi0].items
+      i = 0
+      while i < items.len as usize {
+        let iid = ast::ast_id_at(p.ast, items, i)
+        let iu = iid as usize
+        if iu < p.ast.items.len {
+          let it = p.ast.items[iu]
+          if it.kind == ast::IT_FUNC {
+            let fu = it.ref1 as usize
+            if fu < p.ast.funcs.len && sp::split_plan_owned_by(g.split_plan, ast::ast_slice(p.ast, p.ast.funcs[fu].name)) >= 0 {
+              g.split_items.push(iid)
+            }
+          } else if it.kind == ast::IT_COMPONENT && sp::split_plan_owned_by(g.split_plan, ast::ast_slice(p.ast, it.name)) >= 0 {
+            g.split_items.push(iid)
+          }
+        }
+        i = i + 1
+      }
+    }
+  }
+  if bi0 < p.ast.bodies.len { vw::emit_items(inout g, p.ast, p.ast.bodies[bi0].items, inout decls) }
+
+  // 7. Push worker & page script
+  let push_js = bpg::emit_push_worker(p.ast, body_id, mode, srv_split.servers.as_slice(), cache.secs_page.as_slice(), asked.as_slice(), inout g, inout errs)
+  defer { push_js.free() }
+
+  let said_back_end = remote_servers.len > 0 || (g.on_events && native_all.len == 0) || mc::schema_any(schema_m, false)
+  let pb_ctx = bpg::PageBodyCtx {
+    body_id: body_id, mode: mode, has_own_back_end: said_back_end, has_grammars: has_grammars,
+    faults_told: cfg.faults_told, ahead: cfg.ahead, has_timeout: cfg.has_timeout,
+    call_timeout: mc::sb_of(cfg.call_timeout.as_slice()), strict: said.strict, ask: said.ask,
+    re_lazy_start: re_lazy.start, cs_lazy_start: cs_lazy.start,
+    asked: mc::sb_of(asked.as_slice()), worker_fns: bsv::clone_sbufs(worker_fns.as_slice()),
+  }
+  let pg_out = bpg::emit_page_body(
+    inout p.ast, pb_ctx, schema_m, plan_res.lock,
+    cache.secs_page.as_slice(), inout carry, cache.bats.as_slice(), inout decls, inout g, inout errs,
+  )
+  pb_ctx.drop()
+  defer { pg_out.drop() }
+  append_diags(inout errs, g.errs)
+  i = 0
+  while i < g.unbounded.len {
+    let _ = dg::diags_push(inout notes, g.unbounded[i].pos.line, g.unbounded[i].pos.col, "P002", g.unbounded[i].msg.as_slice())
+    i = i + 1
+  }
+
+  pf::back_end_notes(p.ast, body_id, schema_m, srv_split.only.as_slice(), inout notes)
+
+  // (Once the page is written: its markup may be what signs in, calls or notifies.)
+  let own_back_end = said_back_end || bpg::asks_back_end(g) || (g.on_events && native_all.len == 0)
+  let has_back_end = own_back_end || cfg.ahead
+  if bi0 < p.ast.bodies.len && p.ast.bodies[bi0].view.len == 0 && pg_out.js.len() == 0 {
+    asked.push_byte(78) // 'N' (PAGELESS)
+  }
+  sh::share_settle(inout share, has_back_end, inout errs, inout warnings, first_app)
+
+  // 8. Back end (`server/main.js`) & desktop local host (`desktop/host.js`)
+  let mut has_server = false
+  let mut server_js = StrBuf::new()
+  let mut server_calls = Buf<StrBuf>::new()
+  let mut server_kept = Buf<StrBuf>::new()
+  let mut server_segs = Buf<sm::Seg>::new()
+  let mut doors = Buf<StrBuf>::new()
+  let mut back_paths = Buf<StrBuf>::new()
+  let mut has_srv_js = false
+  let mut srv_js = Buf<tc::KVStr>::new()
+  if has_back_end {
+    let sctx = bsv::SrvCtx {
+      body_id: body_id, mode: mode, kit: kit, title: mc::sb_of(title.as_slice()),
+      shown: mc::sb_of(shown), sources: bsv::clone_sbufs(sources.as_slice()),
+      usage: usage, strict: said.strict, ahead: cfg.ahead, mover: moving_mode,
+      has_grammars: has_grammars, remote_servers: bsv::clone_sbufs(remote_servers.as_slice()),
+      remote_off_fns: bsv::clone_sbufs(remote_off_fns.as_slice()),
+      native_all: bsv::clone_sbufs(native_all.as_slice()),
+      peers: bsv::clone_sbufs(peers.as_slice()),
+      server_only: bsv::clone_sbufs(srv_split.only.as_slice()),
+      server_needs: bsv::clone_sbufs(srv_split.needed.as_slice()),
+      limbo: bsv::clone_sbufs(srv_split.limbo.as_slice()),
+      job_fns: bsv::clone_sbufs(job_fns.as_slice()),
+      plan_json: mlk::lock_plan_json(plan_res.lock, schema_m, false),
+      share_call: if mode == bt::MODE_PWA { sh::share_for_back_end(share, title.as_slice()) } else { StrBuf::new() },
+      asked: mc::sb_of(asked.as_slice()),
+    }
+    let sout = bsv::emit_server_module(
+      inout p.ast, sctx, g, schema_m, ty_out.door, guards, wasm_mod,
+      cache.secs_srv.as_slice(), inout errs, inout warnings,
+    )
+    if sout.added_bcap { asked.push_byte(66) }
+    sctx.drop()
+    has_server = true
+    server_js.push_str(sout.js.as_slice())
+    i = 0; while i < sout.calls.len { server_calls.push(mc::sb_of(sout.calls[i].as_slice())); i = i + 1 }
+    i = 0; while i < sout.kept.len { server_kept.push(mc::sb_of(sout.kept[i].as_slice())); i = i + 1 }
+    server_segs.clear()
+    i = 0
+    while i < sout.segs.len {
+      server_segs.push(sm::Seg { line: sout.segs[i].line, col: sout.segs[i].col, is_part: sout.segs[i].is_part, pos: sout.segs[i].pos, part_name: mc::sb_of(sout.segs[i].part_name.as_slice()) })
+      i = i + 1
+    }
+    i = 0; while i < sout.doors.len { doors.push(mc::sb_of(sout.doors[i].as_slice())); i = i + 1 }
+    i = 0; while i < sout.back_paths.len { back_paths.push(mc::sb_of(sout.back_paths[i].as_slice())); i = i + 1 }
+    if sout.has_srv_js {
+      has_srv_js = true
+      srv_js.clear()
+      i = 0
+      while i < sout.srv_js.len {
+        srv_js.push(tc::KVStr { key: mc::sb_of(sout.srv_js[i].key.as_slice()), val: mc::sb_of(sout.srv_js[i].val.as_slice()) })
+        i = i + 1
+      }
+    }
+    sout.drop()
+  }
+
+  let mut has_desktop_host = false
+  let mut desktop_js = StrBuf::new()
+  let mut desktop_calls = Buf<StrBuf>::new()
+  let mut desktop_segs = Buf<sm::Seg>::new()
+  if native_all.len > 0 {
+    let dctx = bdk::DesktopHostCtx {
+      body_id: body_id, mode: mode, kit: kit, has_grammars: has_grammars,
+      sources: bsv::clone_sbufs(sources.as_slice()),
+      native_fns: bsv::clone_sbufs(native_fns.as_slice()),
+      native_off_fns: bsv::clone_sbufs(native_off_fns.as_slice()),
+      server_only: bsv::clone_sbufs(srv_split.only.as_slice()),
+      server_needs: bsv::clone_sbufs(srv_split.needed.as_slice()),
+      asked: mc::sb_of(asked.as_slice()),
+    }
+    let dout = bdk::emit_desktop_host(p.ast, dctx, g, schema_m, ty_out.door, wasm_mod, cache.secs_srv.as_slice(), inout errs)
+    dctx.drop()
+    has_desktop_host = true
+    desktop_js.push_str(dout.js.as_slice())
+    i = 0; while i < dout.calls.len { desktop_calls.push(mc::sb_of(dout.calls[i].as_slice())); i = i + 1 }
+    desktop_segs.clear()
+    i = 0
+    while i < dout.segs.len {
+      desktop_segs.push(sm::Seg { line: dout.segs[i].line, col: dout.segs[i].col, is_part: dout.segs[i].is_part, pos: dout.segs[i].pos, part_name: mc::sb_of(dout.segs[i].part_name.as_slice()) })
+      i = i + 1
+    }
+    if !has_srv_js {
+      has_srv_js = true
+      srv_js.clear()
+      i = 0
+      while i < dout.srv_js.len {
+        srv_js.push(tc::KVStr { key: mc::sb_of(dout.srv_js[i].key.as_slice()), val: mc::sb_of(dout.srv_js[i].val.as_slice()) })
+        i = i + 1
+      }
+    }
+    dout.drop()
+  }
+
+  // 9. Map diagnostics to files and fail early if errors
+  say_who_calls(p.ast, body_id, srv_split.only.as_slice(), inout errs)
+  bh::map_diags_to_files(p.ast, body_id, sources.as_slice(), shown, inout errs)
+  bh::map_diags_to_files(p.ast, body_id, sources.as_slice(), shown, inout notes)
+  let none_twice = Buf<StrBuf>::new()
+  bh::dedup_errs(inout notes, none_twice.as_slice())
+  none_twice.free()
+  bh::map_diags_to_files(p.ast, body_id, sources.as_slice(), shown, inout warnings)
+  if errs.items.len > 0 {
+    bh::dedup_errs(inout errs, declared_twice.as_slice())
+    let mut bout = bt::build_output_err(move errs, move sources)
+    i = 0
+    while i < ty_out.door.seen_read.len {
+      bout.seen_read.push(tc::PosStr { line: ty_out.door.seen_read[i].line, col: ty_out.door.seen_read[i].col, val: mc::sb_of(ty_out.door.seen_read[i].val.as_slice()) })
+      i = i + 1
+    }
+    i = 0
+    while i < ty_out.door.seen_decl.len {
+      bout.seen_decl.push(tc::SeenDecl { line: ty_out.door.seen_decl[i].line, name: mc::sb_of(ty_out.door.seen_decl[i].name.as_slice()), ty: mc::sb_of(ty_out.door.seen_decl[i].ty.as_slice()) })
+      i = i + 1
+    }
+    server_js.free(); server_calls.free(); server_kept.free(); server_segs.free()
+    doors.free(); back_paths.free(); srv_js.free()
+    desktop_js.free(); desktop_calls.free(); desktop_segs.free()
+    placed_off.free(); placed_kept.free(); notes.drop(); warnings.drop()
+    edge.free(); js_files.free(); title.free()
+    lock_path.free(); lock_was.free(); plan_res.drop(); schema_m.drop(); ty_out.drop()
+    p.drop()
+    return bout
+  }
+
+  // 10. Assemble HTML, PWA assets, CSP, and source maps
+  let src_names = bh::rel_source_names(sources.as_slice(), kit, has_dir, dir)
+  defer { src_names.free() }
+  let src_contents = if mode == bt::MODE_DEV { load_source_contents(sources.as_slice(), kit) } else { Buf<StrBuf>::new() }
+  defer { src_contents.free() }
+
+  let mut has_agent = false
+  let mut ag_json = StrBuf::new()
+  let mut ag_text = StrBuf::new()
+  if !cfg.agents_off && !ag::is_empty(survey, agent_notes, marks.as_slice()) {
+    let desc = ag::describe(title.as_slice(), survey, agent_notes, marks.as_slice())
+    has_agent = true
+    ag_json.push_str(desc.json.as_slice())
+    ag_text.push_str(desc.text.as_slice())
+    desc.drop()
+  }
+  // (The `extern js` files a stub was written for: beside the page, and beside the back end.)
+  let mut shipped_js = Buf<bt::FileBytes>::new()
+  if mode != bt::MODE_DEV && mode != bt::MODE_TEST {
+    bh::js_ship(g.js.used.as_slice(), has_srv_js, srv_js.as_slice(), mode == bt::MODE_PWA, inout shipped_js)
+  }
+  let asm_ctx = bpg::HtmlAsmCtx {
+    body_id: body_id, mode: mode, has_dir: has_dir, dir: mc::sb_of(dir),
+    title: mc::sb_of(title.as_slice()), scripts_head: mc::sb_of(scripts_head.as_slice()),
+    asked: mc::sb_of(asked.as_slice()), push_js: mc::sb_of(push_js.as_slice()),
+    own_back_end: own_back_end, has_contents: mode == bt::MODE_DEV,
+    back_paths: bsv::clone_sbufs(back_paths.as_slice()),
+    src_names: bsv::clone_sbufs(src_names.as_slice()),
+    src_contents: bsv::clone_sbufs(src_contents.as_slice()),
+    has_agent: has_agent, agent_json: ag_json, agent_text: ag_text,
+    carry_files: brt::carry_written(carry, cache.bats.as_slice()), js_files: shipped_js,
+  }
+  let asm = bpg::assemble_html_and_pwa(
+    p.ast, asm_ctx, cfg, said, share, installed,
+    inout g, pg_out, cache.secs_page.as_slice(), cache.bats.as_slice(),
+  )
+  asm_ctx.drop()
+  back_paths.free()
+
+  let mut files = Buf<bt::FileBytes>::with_cap(asm.files.len + 4)
+  i = 0
+  while i < asm.files.len {
+    let mut b = BufU8::with_cap(asm.files[i].bytes.len); b.extend_slice(asm.files[i].bytes.as_slice())
+    files.push(bt::FileBytes { name: mc::sb_of(asm.files[i].name.as_slice()), bytes: b })
+    i = i + 1
+  }
+  srv_js.free()
+
+  let srv_locs = brt::part_places_of(cache.secs_srv.as_slice())
+  defer { srv_locs.free() }
+  let empty_c = Buf<StrBuf>::new()
+  let mut has_server_map = false
+  let mut server_map = StrBuf::new()
+  if has_server {
+    has_server_map = true
+    let sm_s = sm::write_map("main.js", server_segs.as_slice(), 0, 0, src_names.as_slice(), srv_locs.as_slice(), false, empty_c.as_slice())
+    server_map.push_str(sm_s.as_slice()); sm_s.free()
+  }
+  server_segs.free()
+  let mut has_desktop_map = false
+  let mut desktop_map = StrBuf::new()
+  if has_desktop_host {
+    has_desktop_map = true
+    let dm_s = sm::write_map("host.js", desktop_segs.as_slice(), 0, 0, src_names.as_slice(), srv_locs.as_slice(), false, empty_c.as_slice())
+    desktop_map.push_str(dm_s.as_slice()); dm_s.free()
+  }
+  desktop_segs.free(); empty_c.free()
+
+  // 11. ModelsOut, `api.json`, env/secrets, `BUILD_MARK` / `POLICY_MARK` / `ACCESS_MARK`
+  let mut models_out = bt::models_out_empty()
+  if schema_m.models.len > 0 || has_lock_path {
+    models_out.present = true
+    let ltxt = mlk::lock_text(plan_res.lock)
+    if has_lock_path && !(has_lock_was && dg::slice_eq(lock_was.as_slice(), ltxt.as_slice())) {
+      models_out.has_lock = true
+      models_out.lock_path.push_str(lock_path.as_slice())
+      models_out.lock_text.push_str(ltxt.as_slice())
+    }
+    ltxt.free()
+    i = 0
+    while i < plan_res.sql.len {
+      models_out.pending.push(bt::PendingSql { is_local: plan_res.sql[i].is_local, sql: mc::sb_of(plan_res.sql[i].sql.as_slice()) })
+      i = i + 1
+    }
+    models_out.version = plan_res.lock.version
+    let tbl = mdf::model_table(schema_m)
+    i = 0; while i < tbl.len { models_out.table.push(mc::sb_of(tbl[i].as_slice())); i = i + 1 }; tbl.free()
+    models_out.schema.drop()
+    models_out.schema = mc::schema_clone(schema_m)
+  }
+  lock_path.free(); lock_was.free(); plan_res.drop()
+
+  let mut has_api = false
+  let mut api_json = StrBuf::new()
+  let mut build_hash = StrBuf::new()
+  if has_server {
+    let mut combined = BufU8::with_cap(asm.html.len() + server_js.len())
+    combined.extend_slice(asm.html.as_slice()); combined.extend_slice(server_js.as_slice())
+    let bh_s = pwa::hash_bytes(combined.as_slice()); combined.free()
+    build_hash.push_str(bh_s.as_slice()); bh_s.free()
+    let desc = ad::describe(p.ast, body_id, schema_m, ty_out.door, kit, sources.as_slice(), srv_split.needed.as_slice(), build_hash.as_slice())
+    has_api = true; api_json.push_str(desc.as_slice()); desc.free()
+  }
+
+  let env_keys = bh::collect_env_or_secret_keys(p.ast, body_id, sources.as_slice(), false)
+  let secret_keys = bh::collect_env_or_secret_keys(p.ast, body_id, sources.as_slice(), true)
+
+  if has_server {
+    if str_contains(server_js.as_slice(), bt::BUILD_MARK) {
+      let r1 = bt::str_replace_all(server_js.as_slice(), bt::BUILD_MARK, build_hash.as_slice())
+      server_js.clear(); server_js.push_str(r1.as_slice()); r1.free()
+    }
+    if str_contains(server_js.as_slice(), bt::POLICY_MARK) {
+      let mut given = StrBuf::new()
+      given.push_str("{csp:"); dg::push_json_str(inout given, if asm.has_policy { asm.policy_csp.as_slice() } else { "" })
+      given.push_str(",permissions:"); dg::push_json_str(inout given, if asm.has_policy { asm.policy_perm.as_slice() } else { "" })
+      given.push_byte(125)
+      let r2 = bt::str_replace_all(server_js.as_slice(), bt::POLICY_MARK, given.as_slice())
+      server_js.clear(); server_js.push_str(r2.as_slice()); r2.free(); given.free()
+    }
+    if str_contains(server_js.as_slice(), bt::ACCESS_MARK) {
+      let prog = at::Program {
+        body_id: body_id, kit: kit,
+        needs: bsv::clone_sbufs(srv_split.needed.as_slice()),
+        only: bsv::clone_sbufs(srv_split.only.as_slice()),
+        parts: bsv::clone_sbufs(doors.as_slice()),
+      }
+      let fnm = path_file_name(shown)
+      let rep = acs::survey(inout p.ast, prog, schema_m, sources.as_slice(), if fnm.len > 0 { fnm } else { shown })
+      let rj = acc::report_json(rep, "")
+      let flat = strip_newlines_indent(rj.as_slice())
+      let r3 = bt::str_replace_all(server_js.as_slice(), bt::ACCESS_MARK, flat.as_slice())
+      server_js.clear(); server_js.push_str(r3.as_slice()); r3.free()
+      flat.free(); rj.free(); rep.drop(); prog.drop()
+    }
+  }
+  build_hash.free()
+
+  let mut drawn = Buf<StrBuf>::new()
+  if cfg.ahead && !own_back_end && mode == bt::MODE_PWA {
+    drawn.push(mc::sb_of("/"))
+    i = 0
+    while i < survey.routes.len {
+      let r = survey.routes[i].as_slice()
+      if str_starts_with(r, "/") && !dg::slice_eq(r, "/") && !str_contains(r, ":") && !str_contains(r, "*") {
+        let _ = es::strset_add(inout drawn, r)
+      }
+      i = i + 1
+    }
+  }
+
+  let html_out = mc::sb_of(asm.html.as_slice())
+  let has_page_map = asm.has_page_map
+  let page_map = mc::sb_of(asm.page_map.as_slice())
+  asm.drop()
+  schema_m.drop()
+  let mut s_read = Buf<tc::PosStr>::with_cap(ty_out.door.seen_read.len)
+  i = 0
+  while i < ty_out.door.seen_read.len {
+    s_read.push(tc::PosStr { line: ty_out.door.seen_read[i].line, col: ty_out.door.seen_read[i].col, val: mc::sb_of(ty_out.door.seen_read[i].val.as_slice()) })
+    i = i + 1
+  }
+  let mut s_decl = Buf<tc::SeenDecl>::with_cap(ty_out.door.seen_decl.len)
+  i = 0
+  while i < ty_out.door.seen_decl.len {
+    s_decl.push(tc::SeenDecl { line: ty_out.door.seen_decl[i].line, name: mc::sb_of(ty_out.door.seen_decl[i].name.as_slice()), ty: mc::sb_of(ty_out.door.seen_decl[i].ty.as_slice()) })
+    i = i + 1
+  }
+  ty_out.drop()
+
+  let prog_needs = if has_server { bsv::clone_sbufs(srv_split.needed.as_slice()) } else { Buf<StrBuf>::new() }
+  let prog_only = if has_server { bsv::clone_sbufs(srv_split.only.as_slice()) } else { Buf<StrBuf>::new() }
+  let prog_ast = if has_server { ast::ast_clone(p.ast) } else { ast::ast_new() }
+  p.drop()
+
+  bt::BuildOutput {
+    ok: true, errs: errs, title: title, html: html_out, js_len: pg_out.js.len(),
+    sources: sources, js_files: js_files, files: files, notes: notes,
+    placed_off: placed_off, placed_kept: placed_kept,
+    has_server: has_server, server_js: server_js, server_calls: server_calls, server_kept: server_kept,
+    has_api: has_api, api_json: api_json, models: models_out,
+    env: env_keys, secrets: secret_keys, warnings: warnings, edge: edge, drawn: drawn,
+    has_page_map: has_page_map, page_map: page_map, has_server_map: has_server_map, server_map: server_map,
+    has_desktop_host: has_desktop_host, desktop_js: desktop_js, desktop_calls: desktop_calls,
+    has_desktop_map: has_desktop_map, desktop_map: desktop_map,
+    has_program: has_server, prog_ast: prog_ast, prog_body: body_id, prog_kit: kit,
+    prog_needs: prog_needs, prog_only: prog_only, prog_parts: doors,
+    read_n: 0, seen_read: s_read, seen_decl: s_decl,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points (`compile_with`, `compile`, `compile_move`, `compile_str`, `compile_lib`)
+// ---------------------------------------------------------------------------
+
+pub fn compile_with_cache(
+  cache: BuildCache, entry: Slice<u8>, mode: u8,
+  drops: Slice<StrBuf>, unsaved: Slice<bt::UnsavedFile>, moving: bool,
+) -> bt::BuildOutput with { Alloc, Fs, Ffi, Env } {
+  compile_with_cache_opt(cache, entry, mode, drops, unsaved, moving, false)
+}
+
+pub fn compile_for_lsp(
+  cache: BuildCache, entry: Slice<u8>, unsaved: Slice<bt::UnsavedFile>,
+) -> bt::BuildOutput with { Alloc, Fs, Ffi, Env } {
+  let empty_d = Buf<StrBuf>::new()
+  let out = compile_with_cache_opt(cache, entry, bt::MODE_SINGLE, empty_d.as_slice(), unsaved, false, true)
+  empty_d.free()
+  out
+}
+
+fn compile_with_cache_opt(
+  cache: BuildCache, entry: Slice<u8>, mode: u8,
+  drops: Slice<StrBuf>, unsaved: Slice<bt::UnsavedFile>, moving: bool, record_seen: bool,
+) -> bt::BuildOutput with { Alloc, Fs, Ffi, Env } {
+  let mut errs = dg::diags_new()
+  let mut sources = Buf<StrBuf>::new()
+  let pl = bl::placing_read(entry, inout errs)
+  let mut p = pb::parser_in_file("", 0)
+  let mut has_grammars = false
+  let body_id = bl::load_program(inout p, entry, inout sources, inout errs, true, pl, unsaved, inout has_grammars)
+  attach_packages(inout p.ast, body_id, sources.as_slice(), pl)
+  pl.drop()
+  let read_n = sources.len
+  // (What the checker saw in the program's tests, which the second pass is without.)
+  let mut t_read = Buf<tc::PosStr>::new()
+  let mut t_decl = Buf<tc::SeenDecl>::new()
+
+  // Two-pass check when program contains `test` blocks and mode != MODE_TEST
+  if mode != bt::MODE_TEST && bh::has_tests(p.ast, body_id) {
+    let mut errs_t = dg::diags_new()
+    let mut srcs_t = Buf<StrBuf>::new()
+    let pl_t = bl::placing_read(entry, inout errs_t)
+    let mut p_t = pb::parser_in_file("", 0)
+    let mut hg_t = false
+    let bid_t = bl::load_program(inout p_t, entry, inout srcs_t, inout errs_t, true, pl_t, unsaved, inout hg_t)
+    attach_packages(inout p_t.ast, bid_t, srcs_t.as_slice(), pl_t)
+    pl_t.drop()
+    let par_t = bl::folder_of(entry)
+    let ttl_t = bl::title_from(entry)
+    let opts_t = FinishOpts {
+      body_id: bid_t, shown: mc::sb_of(entry), title_in: ttl_t, mode: bt::MODE_TEST,
+      has_dir: true, dir: mc::sb_of(par_t),
+      drops: bsv::clone_sbufs(drops), has_grammars: hg_t, moving_mode: false, record_seen: record_seen,
+    }
+    let mut res_t = finish(cache, move p_t, opts_t, move errs_t, move srcs_t)
+    opts_t.drop()
+    if !res_t.ok {
+      p.drop(); errs.drop(); sources.free(); t_read.free(); t_decl.free()
+      res_t.read_n = read_n
+      return res_t
+    }
+    let mut ti: usize = 0
+    while ti < res_t.seen_read.len {
+      t_read.push(tc::PosStr { line: res_t.seen_read[ti].line, col: res_t.seen_read[ti].col, val: mc::sb_of(res_t.seen_read[ti].val.as_slice()) })
+      ti = ti + 1
+    }
+    ti = 0
+    while ti < res_t.seen_decl.len {
+      t_decl.push(tc::SeenDecl { line: res_t.seen_decl[ti].line, name: mc::sb_of(res_t.seen_decl[ti].name.as_slice()), ty: mc::sb_of(res_t.seen_decl[ti].ty.as_slice()) })
+      ti = ti + 1
+    }
+    res_t.drop()
+  }
+
+  let par = bl::folder_of(entry)
+  let ttl = bl::title_from(entry)
+  let opts = FinishOpts {
+    body_id: body_id, shown: mc::sb_of(entry), title_in: ttl, mode: mode,
+    has_dir: true, dir: mc::sb_of(par),
+    drops: bsv::clone_sbufs(drops), has_grammars: has_grammars, moving_mode: moving, record_seen: record_seen,
+  }
+  let mut out = finish(cache, move p, opts, move errs, move sources)
+  opts.drop()
+  out.read_n = read_n
+  // (After its own: of two at one place the first is the one found.)
+  let mut ti: usize = 0
+  while ti < t_read.len {
+    out.seen_read.push(tc::PosStr { line: t_read[ti].line, col: t_read[ti].col, val: mc::sb_of(t_read[ti].val.as_slice()) })
+    ti = ti + 1
+  }
+  ti = 0
+  while ti < t_decl.len {
+    out.seen_decl.push(tc::SeenDecl { line: t_decl[ti].line, name: mc::sb_of(t_decl[ti].name.as_slice()), ty: mc::sb_of(t_decl[ti].ty.as_slice()) })
+    ti = ti + 1
+  }
+  t_read.free(); t_decl.free()
+  out
+}
+
+pub fn compile_with(entry: Slice<u8>, mode: u8, drops: Slice<StrBuf>) -> bt::BuildOutput with { Alloc, Fs, Env, Ffi } {
+  let cache = build_cache_init()
+  let empty_u = Buf<bt::UnsavedFile>::new()
+  let out = compile_with_cache(cache, entry, mode, drops, empty_u.as_slice(), false)
+  empty_u.free(); cache.drop()
+  out
+}
+
+pub fn compile(entry: Slice<u8>, mode: u8) -> bt::BuildOutput with { Alloc, Fs, Env, Ffi } {
+  let empty_d = Buf<StrBuf>::new()
+  let out = compile_with(entry, mode, empty_d.as_slice())
+  empty_d.free()
+  out
+}
+
+pub fn compile_move(entry: Slice<u8>) -> bt::BuildOutput with { Alloc, Fs, Env, Ffi } {
+  let cache = build_cache_init()
+  let empty_d = Buf<StrBuf>::new()
+  let empty_u = Buf<bt::UnsavedFile>::new()
+  let out = compile_with_cache(cache, entry, bt::MODE_SINGLE, empty_d.as_slice(), empty_u.as_slice(), true)
+  empty_d.free(); empty_u.free(); cache.drop()
+  out
+}
+
+pub fn compile_str_with(cache: BuildCache, src: Slice<u8>, mode: u8) -> bt::BuildOutput with { Alloc, Fs, Ffi, Env } {
+  let mut p = pb::parser_in_file(src, 0)
+  let bid = ps::parse_body(inout p)
+  let errs = clone_diags(p.errs)
+  dg::diags_truncate(inout p.errs, 0)
+  let empty_s = Buf<StrBuf>::new()
+  let opts = FinishOpts {
+    body_id: bid, shown: mc::sb_of("page.mote"), title_in: mc::sb_of("Page"), mode: mode,
+    has_dir: false, dir: StrBuf::new(), drops: Buf<StrBuf>::new(),
+    has_grammars: false, moving_mode: false, record_seen: false,
+  }
+  let out = finish(cache, move p, opts, move errs, move empty_s)
+  opts.drop()
+  out
+}
+
+pub fn compile_str(src: Slice<u8>) -> bt::BuildOutput with { Alloc, Fs, Env, Ffi } {
+  let cache = build_cache_init()
+  let out = compile_str_with(cache, src, bt::MODE_SINGLE)
+  cache.drop()
+  out
+}
+
+// ---------------------------------------------------------------------------
+// Headless library build (`compile_lib`)
+// ---------------------------------------------------------------------------
+
+pub fn compile_lib_with(cache: BuildCache, entry: Slice<u8>) -> bt::LibOutput with { Alloc, Fs, Ffi } {
+  let mut errs = dg::diags_new()
+  let mut sources = Buf<StrBuf>::new()
+  let pl = bl::placing_read(entry, inout errs)
+  let mut p = pb::parser_in_file("", 0)
+  let mut has_grammars = false
+  let empty_u = Buf<bt::UnsavedFile>::new()
+  let body_id = bl::load_program(inout p, entry, inout sources, inout errs, true, pl, empty_u.as_slice(), inout has_grammars)
+  empty_u.free()
+  attach_packages(inout p.ast, body_id, sources.as_slice(), pl)
+  pl.drop()
+
+  bp::wanted(inout p.ast, body_id, sources.as_slice(), inout errs)
+  bh::without_tests(inout p.ast, body_id)
+  let schema = md::read_models(inout p.ast, body_id, inout errs)
+  let mut schema_m = schema
+  stm::read_streams_into(inout p.ast, body_id, inout schema_m.streams, inout errs)
+
+  let mut all_fns = Buf<StrBuf>::new()
+  let mut exports = Buf<bt::LibExport>::new()
+  let mut fn_ids = Buf<u32>::new()
+  let bi = body_id as usize
+  if bi < p.ast.bodies.len {
+    let items = p.ast.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iid = ast::ast_id_at(p.ast, items, i)
+      let iu = iid as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_FUNC {
+        let fu = p.ast.items[iu].ref1 as usize
+        if fu < p.ast.funcs.len {
+          let f = p.ast.funcs[fu]
+          let nm = ast::ast_slice(p.ast, f.name)
+          let t = f.thread
+          if f.is_pure && (t <= 4 || t == 11 || t == 12 || t == ast::SERVER_OFF || bt::is_native_callable(t))
+            && !str_starts_with(nm, "on$") && !str_contains(nm, "$")
+          {
+            let _ = es::strset_add(inout all_fns, nm)
+            fn_ids.push(iid)
+            let mut ps = Buf<StrBuf>::with_cap(f.params.len as usize)
+            let mut k: usize = 0
+            while k < f.params.len as usize {
+              let pu = (f.params.off as usize) + k
+              if pu < p.ast.params.len { ps.push(mc::sb_of(ast::ast_slice(p.ast, p.ast.params[pu].name))) }
+              k = k + 1
+            }
+            exports.push(bt::LibExport { name: mc::sb_of(nm), params: ps })
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  let docs = bl::schema_docs(p.ast, body_id, sources.as_slice())
+  let empty_l = Buf<StrBuf>::new()
+  let empty_wt = wd::words_table_empty()
+  let ty_out = ty::check_types(inout p.ast, body_id, 0, schema_m, all_fns.as_slice(), empty_l.as_slice(), false, empty_wt, docs.as_slice())
+  docs.free(); empty_wt.drop(); empty_l.free()
+  append_diags(inout errs, ty_out.errs)
+
+  let wasm_mod = ws::compile_wasm(p.ast, body_id, inout errs)
+  let empty_o = Buf<StrBuf>::new()
+  let mut s = eg::gen_new()
+  s.async_fns = es::find_async(p.ast, body_id, empty_o.as_slice(), ty_out.waits.as_slice(), 0, false)
+  empty_o.free()
+  s.shape_tys = bt::shape_tys_of(p.ast, body_id)
+  s.outside = bsv::clone_pos_strs(ty_out.door.outside.as_slice())
+  s.schema = mc::schema_clone(schema_m)
+  s.server_mode = true
+  s.js.load = bh::js_server_loads(p.ast, body_id, true)
+  s.server_needs = bsv::clone_sbufs(all_fns.as_slice())
+  s.waits = bsv::clone_waits(ty_out.waits.as_slice())
+  s.index_fors = bsv::clone_positions(ty_out.door.index_fors.as_slice())
+
+  let mut code = StrBuf::new()
+  if wasm_mod.has {
+    s.wasm_mod = wt::wasm_mod_clone(wasm_mod)
+    let ld = ws::wasm_loader(wasm_mod); code.push_str(ld.as_slice()); code.push_str("WSL();\n"); ld.free()
+  }
+  if bi < p.ast.bodies.len {
+    let items = p.ast.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(p.ast, items, i) as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_DERIVE && ast::is_constant(p.ast, p.ast.items[iu].ref1, 0) {
+        ex::g_constant(inout s, p.ast, ast::ast_slice(p.ast, p.ast.items[iu].name), p.ast.items[iu].ref1, inout code)
+      }
+      i = i + 1
+    }
+  }
+  vw::emit_fns_and_comps_ids(inout s, p.ast, fn_ids.as_slice(), false, inout code)
+  fn_ids.free()
+  if mc::strbuf_has(s.used.as_slice(), "RE") { eg::g_u(inout s, "REI") }
+
+  let rt = brt::runtime_for(cache.secs_srv.as_slice(), s.used.as_slice(), "", true)
+  if rt.missing.len > 0 {
+    let mj = mc::strbuf_join(rt.missing.as_slice(), "`, `")
+    let mut msg = StrBuf::new(); msg.push_str("a headless fn uses something only a page has (runtime `"); msg.push_str(mj.as_slice()); msg.push_str("`)")
+    eg::g_err(inout s, dg::pos_new(1, 1), "H091", msg.as_slice(), "headless / `--lib` runs on Bun (sql, fs, net, proc, env, crypto, xlsx, pdf, wasm)")
+    mj.free(); msg.free()
+  }
+  append_diags(inout errs, s.errs)
+  bh::map_diags_to_files(p.ast, body_id, sources.as_slice(), entry, inout errs)
+  let none_twice = Buf<StrBuf>::new()
+  bh::dedup_errs(inout errs, none_twice.as_slice())
+  none_twice.free()
+  if errs.items.len > 0 {
+    rt.drop(); code.free(); s.drop(); wasm_mod.drop(); ty_out.drop()
+    all_fns.free(); schema_m.drop(); sources.free(); p.drop(); exports.free()
+    return bt::LibOutput { ok: false, errs: errs, js: StrBuf::new(), exports: Buf<bt::LibExport>::new() }
+  }
+
+  let bat = brt::server_battery_prefix(s.batteries.as_slice(), has_grammars, true)
+  let mut raw = StrBuf::with_cap(rt.js.len() + bat.len() + code.len() + 64)
+  raw.push_str(rt.js.as_slice()); raw.push_str(bat.as_slice()); raw.push_str(code.as_slice())
+  let st = sm::strip(raw.as_slice())
+  let mut js_out = mc::sb_of(st.text.as_slice())
+  if exports.len > 0 {
+    js_out.push_str("\nexport {")
+    let mut i: usize = 0
+    while i < exports.len {
+      if i > 0 { js_out.push_byte(44) }
+      js_out.push_byte(36); js_out.push_str(exports[i].name.as_slice())
+      js_out.push_str(" as "); js_out.push_str(exports[i].name.as_slice())
+      i = i + 1
+    }
+    js_out.push_str("};\n")
+  }
+  st.drop(); raw.free(); bat.free(); rt.drop(); code.free(); s.drop()
+  wasm_mod.drop(); ty_out.drop(); all_fns.free(); schema_m.drop(); sources.free(); p.drop()
+
+  bt::LibOutput { ok: true, errs: errs, js: js_out, exports: exports }
+}
+
+pub fn compile_lib(entry: Slice<u8>) -> bt::LibOutput with { Alloc, Fs, Env, Ffi } {
+  let cache = build_cache_init()
+  let out = compile_lib_with(cache, entry)
+  cache.drop()
+  out
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end tests
+// ---------------------------------------------------------------------------
+
+fn dump_errs(tag: Slice<u8>, errs: dg::DiagList) with { Fs } {
+  let mut i: usize = 0
+  while i < errs.items.len {
+    Fs.print_str(tag); Fs.print_str(": ")
+    Fs.print_str(dg::diags_slice(errs, errs.items[i].id)); Fs.print_str(" ")
+    Fs.print_str(dg::diags_slice(errs, errs.items[i].msg)); Fs.print_str("\n")
+    i = i + 1
+  }
+}
+
+test "build_e2e_static_reactive_and_fullstack" {
+  provide { Alloc, Fs, Env, Ffi } {
+    let cache = build_cache_init()
+
+    // 1. Static page: zero JS shipped
+    let s1 = compile_str_with(cache, "app \"Hello\"\n\nh1 \"World\" color=#0a6cff\n", bt::MODE_SINGLE)
+    if !s1.ok { dump_errs("s1", s1.errs) }
+    check s1.ok
+    check s1.js_len == 0
+    check str_contains(s1.html.as_slice(), "<!doctype html>")
+    check str_contains(s1.html.as_slice(), "<title>Hello</title>")
+    check str_contains(s1.html.as_slice(), "World")
+    s1.drop()
+
+    // 2. Reactive counter page: compiles JS + CSS + source map
+    let s2 = compile_str_with(cache, "app \"Counter\"\nstate n = 0\naction inc\n  n += 1\nbutton \"+\" press=inc\np\n  text n\n", bt::MODE_SINGLE)
+    if !s2.ok { dump_errs("s2", s2.errs) }
+    check s2.ok
+    check s2.js_len > 0
+    check s2.has_page_map
+    check str_contains(s2.html.as_slice(), "<script type=module>")
+    s2.drop()
+
+    // 3. Full-stack app with model + server fn + api.json
+    let s3 = compile_str_with(cache, "app \"Notes\"\nmodel Note\n  title: string\n  read anyone\n  add anyone\nserver fn ping(x: string): string requires anyone\n  return \"pong:\" + x\naction go\n  let r = ping(\"hi\")?\n  toast(r)\nbutton \"Ping\" press=go\n", bt::MODE_PWA)
+    if !s3.ok { dump_errs("s3", s3.errs) }
+    check s3.ok
+    check s3.has_server
+    check s3.has_api
+    check s3.models.present
+    check s3.server_calls.len == 1
+    check str_contains(s3.server_js.as_slice(), "SRV(")
+    check str_contains(s3.api_json.as_slice(), "\"ping\"")
+    s3.drop()
+
+    cache.drop()
+  }
+}

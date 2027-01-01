@@ -1,0 +1,1797 @@
+// compiler-fl/build_prep.fl — Pre-typecheck & pre-emit program passes:
+// `with_kit`, `lone_props`, `wanted` (`wants fn`), `twice`, `shortcuts_twice`,
+// `fill_slots`, `delivery`, `parse_app_settings`, `check_route_fragments`, `heavy_param`.
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "parse_base.fl" as pb
+use "parse.fl" as ps
+use "pwa.fl" as pwa
+use "policy.fl" as pol
+use "share.fl" as sh
+use "ops.fl" as ops
+use "runtime_embed.fl" as re
+use "emit_scan.fl" as es
+use "emit_css.fl" as ec
+use "emit_gen.fl" as eg
+use "build_types.fl" as bt
+use "lit.fl" as lit
+
+// ---------------------------------------------------------------------------
+// Kit loading & injection (`with_kit`)
+// ---------------------------------------------------------------------------
+
+fn kit_source_all() -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(524288)
+  let mut i: usize = 0
+  while i < re::KIT_COUNT {
+    if i > 0 { o.push_byte(10) }
+    o.push_str(re::kit_part(i))
+    i = i + 1
+  }
+  o
+}
+
+fn collect_upper_tags(a: ast::AstArena, ns: ast::ListRef, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let tag = ast::ast_slice(a, a.els[eu].tag)
+          if tag.len > 0 && tag[0] >= 65 && tag[0] <= 90 { let _ = es::strset_add(inout out, tag) }
+          collect_upper_tags(a, a.els[eu].children, inout out, depth + 1)
+        }
+      } else if n.kind == ast::ND_ROUTE || n.kind == ast::ND_FOR {
+        collect_upper_tags(a, n.list1, inout out, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        collect_upper_tags(a, n.list1, inout out, depth + 1)
+        collect_upper_tags(a, n.list2, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn body_tags(a: ast::AstArena, body_id: u32, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 32 { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  collect_upper_tags(a, a.bodies[bi].view, inout out, 0)
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      body_tags(a, a.items[iu].ref1, inout out, depth + 1)
+    }
+    i = i + 1
+  }
+}
+
+fn nodes_says(a: ast::AstArena, ns: ast::ListRef, tag: Slice<u8>, prop: Slice<u8>, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          if dg::slice_eq(ast::ast_slice(a, el.tag), tag) {
+            let mut ai: usize = 0
+            while ai < el.attrs.len as usize {
+              let au = (el.attrs.off as usize) + ai
+              if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), prop) { return true }
+              ai = ai + 1
+            }
+          }
+          if nodes_says(a, el.children, tag, prop, depth + 1) { return true }
+        }
+      } else if n.kind == ast::ND_ROUTE || n.kind == ast::ND_FOR {
+        if nodes_says(a, n.list1, tag, prop, depth + 1) { return true }
+      } else if n.kind == ast::ND_IF {
+        if nodes_says(a, n.list1, tag, prop, depth + 1) || nodes_says(a, n.list2, tag, prop, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn body_says(a: ast::AstArena, body_id: u32, tag: Slice<u8>, prop: Slice<u8>, depth: usize) -> bool {
+  if depth > 32 { return false }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  if nodes_says(a, a.bodies[bi].view, tag, prop, 0) { return true }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      if body_says(a, a.items[iu].ref1, tag, prop, depth + 1) { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn covers(a: ast::AstArena, body_id: u32) -> bool {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_APP {
+      let attrs = a.items[iu].list
+      let mut ai: usize = 0
+      while ai < attrs.len as usize {
+        let au = (attrs.off as usize) + ai
+        if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), "edges") {
+          let vu = a.attrs[au].val as usize
+          if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[vu].text), "cover") {
+            return true
+          }
+        }
+        ai = ai + 1
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn expr_mentions_safe_area(a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 24 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_STR { return str_contains(ast::ast_slice(a, e.text), "env(safe-area-inset-") }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len {
+        if !a.tpl_elems[ti].is_code && str_contains(ast::ast_slice(a, a.tpl_elems[ti].text), "env(safe-area-inset-") { return true }
+        if a.tpl_elems[ti].is_code && expr_mentions_safe_area(a, a.tpl_elems[ti].expr, depth + 1) { return true }
+      }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_COND {
+    return expr_mentions_safe_area(a, e.b, depth + 1) || expr_mentions_safe_area(a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_BIN {
+    return expr_mentions_safe_area(a, e.a, depth + 1) || expr_mentions_safe_area(a, e.b, depth + 1)
+  }
+  false
+}
+
+fn strip_edges_nodes(inout a: ast::AstArena, ns: ast::ListRef, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          let mut kept = Buf<ast::AttrRec>::new()
+          let mut dropped = false
+          let mut ai: usize = 0
+          while ai < el.attrs.len as usize {
+            let au = (el.attrs.off as usize) + ai
+            if au < a.attrs.len {
+              if expr_mentions_safe_area(a, a.attrs[au].val, 0) { dropped = true }
+              else { kept.push(a.attrs[au]) }
+            }
+            ai = ai + 1
+          }
+          if dropped {
+            let off = a.attrs.len as u32
+            ai = 0; while ai < kept.len { a.attrs.push(kept[ai]); ai = ai + 1 }
+            if eu < a.els.len { a.els[eu].attrs = ast::ListRef { off: off, len: kept.len as u32 } }
+          }
+          kept.free()
+          strip_edges_nodes(inout a, el.children, depth + 1)
+        }
+      } else if n.kind == ast::ND_ROUTE || n.kind == ast::ND_FOR {
+        strip_edges_nodes(inout a, n.list1, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        strip_edges_nodes(inout a, n.list1, depth + 1)
+        strip_edges_nodes(inout a, n.list2, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn strip_edges_body(inout a: ast::AstArena, body_id: u32, depth: usize) with { Alloc } {
+  if depth > 32 { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let view = a.bodies[bi].view
+  let items = a.bodies[bi].items
+  strip_edges_nodes(inout a, view, 0)
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      let cbid = a.items[iu].ref1
+      strip_edges_body(inout a, cbid, depth + 1)
+    }
+    i = i + 1
+  }
+}
+
+pub fn with_kit(inout p: pb::Parser, body_id: u32, inout sources: Buf<StrBuf>, inout errs: dg::DiagList) -> u32 with { Alloc, Ffi } {
+  let edges = covers(p.ast, body_id)
+  let mut used = Buf<StrBuf>::new()
+  defer { used.free() }
+  body_tags(p.ast, body_id, inout used, 0)
+
+  let mut own = Buf<StrBuf>::new()
+  defer { own.free() }
+  let bi = body_id as usize
+  if bi >= p.ast.bodies.len { return 0 }
+  let orig_items = p.ast.bodies[bi].items
+  let mut i: usize = 0
+  while i < orig_items.len as usize {
+    let iu = ast::ast_id_at(p.ast, orig_items, i) as usize
+    if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_COMPONENT {
+      let _ = es::strset_add(inout own, ast::ast_slice(p.ast, p.ast.items[iu].name))
+    }
+    i = i + 1
+  }
+  let mut need_any = false
+  i = 0
+  while i < used.len {
+    if !mc::strbuf_has(own.as_slice(), used[i].as_slice()) { need_any = true; break }
+    i = i + 1
+  }
+  if !need_any { return 0 }
+
+  let file: u32 = if sources.len > 1 { sources.len as u32 } else { 1 }
+  while sources.len < file as usize { sources.push(mc::sb_of("page.mote")) }
+  sources.push(mc::sb_of("kit.mote (built in)"))
+
+  let kit_src = kit_source_all()
+  pb::parser_reset_source(inout p, kit_src.as_slice(), file)
+  p.fns = 0
+  let kit_bid = ps::parse_body(inout p)
+  kit_src.free()
+  // Append parser errors if any
+  let mut ei: usize = 0
+  while ei < p.errs.items.len {
+    let r = p.errs.items[ei]
+    let _ = dg::diags_push_fix(inout errs, r.line, r.col, dg::diags_slice(p.errs, r.id), dg::diags_slice(p.errs, r.msg), dg::diags_slice(p.errs, r.fix))
+    ei = ei + 1
+  }
+  dg::diags_truncate(inout p.errs, 0)
+
+  let kbi = kit_bid as usize
+  if kbi >= p.ast.bodies.len { return file }
+  let kit_items = p.ast.bodies[kbi].items
+
+  // `without_sheet`: if Drawer is never given `modal=`, replace its view with the dialog `else` branch.
+  if !body_says(p.ast, body_id, "Drawer", "modal", 0) {
+    i = 0
+    while i < kit_items.len as usize {
+      let iu = ast::ast_id_at(p.ast, kit_items, i) as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_COMPONENT
+        && dg::slice_eq(ast::ast_slice(p.ast, p.ast.items[iu].name), "Drawer")
+      {
+        let dbi = p.ast.items[iu].ref1 as usize
+        if dbi < p.ast.bodies.len && p.ast.bodies[dbi].view.len > 0 {
+          let n0 = ast::ast_id_at(p.ast, p.ast.bodies[dbi].view, 0) as usize
+          if n0 < p.ast.nodes.len && p.ast.nodes[n0].kind == ast::ND_IF {
+            let dialog_list = p.ast.nodes[n0].list2
+            p.ast.bodies[dbi].view = dialog_list
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  let mut take = Buf<usize>::new()
+  defer { take.free() }
+  let mut guard: usize = 0
+  while guard < 64 {
+    let before = take.len
+    i = 0
+    while i < kit_items.len as usize {
+      let iu = ast::ast_id_at(p.ast, kit_items, i) as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_COMPONENT {
+        let nm = ast::ast_slice(p.ast, p.ast.items[iu].name)
+        let mut already = false
+        let mut k: usize = 0
+        while k < take.len { if take[k] == i { already = true; break }; k = k + 1 }
+        if !already && mc::strbuf_has(used.as_slice(), nm) && !mc::strbuf_has(own.as_slice(), nm) {
+          take.push(i)
+          body_tags(p.ast, p.ast.items[iu].ref1, inout used, 0)
+        }
+      }
+      i = i + 1
+    }
+    if take.len == before { break }
+    guard = guard + 1
+  }
+  // Sort `take` ascending
+  let mut si: usize = 1
+  while si < take.len {
+    let mut sj = si
+    while sj > 0 {
+      let pm1 = sj - 1
+      if pm1 < take.len && sj < take.len && take[pm1] > take[sj] {
+        let tmp = take[pm1]; take[pm1] = take[sj]; take[sj] = tmp
+        sj = pm1
+      } else { break }
+    }
+    si = si + 1
+  }
+
+  let mut combined = Buf<u32>::with_cap(take.len + (orig_items.len as usize))
+  i = 0
+  while i < take.len {
+    let iid = ast::ast_id_at(p.ast, kit_items, take[i])
+    if !edges {
+      let iu = iid as usize
+      if iu < p.ast.items.len && p.ast.items[iu].kind == ast::IT_COMPONENT {
+        let cbid = p.ast.items[iu].ref1
+        strip_edges_body(inout p.ast, cbid, 0)
+      }
+    }
+    combined.push(iid)
+    i = i + 1
+  }
+  i = 0
+  while i < orig_items.len as usize { combined.push(ast::ast_id_at(p.ast, orig_items, i)); i = i + 1 }
+  let new_lr = ast::ast_add_ids(inout p.ast, combined.as_slice())
+  combined.free()
+  if bi < p.ast.bodies.len { p.ast.bodies[bi].items = new_lr }
+  file
+}
+
+// ---------------------------------------------------------------------------
+// `lone_props`: `AdminPanel trusted` -> `AdminPanel trusted=true`
+// ---------------------------------------------------------------------------
+
+linear struct BoolComp {
+  name: StrBuf,
+  props: Buf<StrBuf>,
+}
+
+impl BoolComp {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.props.free() }
+}
+
+fn bool_comp_has_prop(comps: Slice<BoolComp>, tag: Slice<u8>, prop: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < comps.len {
+    if dg::slice_eq(comps[i].name.as_slice(), tag) {
+      return mc::strbuf_has(comps[i].props.as_slice(), prop)
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn is_bool_ty(a: ast::AstArena, tid: u32) -> bool {
+  if tid == ast::NO_ID { return false }
+  let u = tid as usize
+  if u >= a.tys.len { return false }
+  let t = a.tys[u]
+  if t.kind == ast::TY_NAME { return dg::slice_eq(ast::ast_slice(a, t.name), "bool") }
+  if t.kind == ast::TY_OPT {
+    let iu = t.inner as usize
+    return iu < a.tys.len && a.tys[iu].kind == ast::TY_NAME && dg::slice_eq(ast::ast_slice(a, a.tys[iu].name), "bool")
+  }
+  false
+}
+
+fn lone_props_nodes(inout a: ast::AstArena, ns: ast::ListRef, comps: Slice<BoolComp>, inout names: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let held = names.len
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          if el.text_expr != ast::NO_ID {
+            let tu = el.text_expr as usize
+            if tu < a.exprs.len && a.exprs[tu].kind == ast::EX_ID {
+              let tex = a.exprs[tu]
+              let word = ast::ast_slice(a, tex.text)
+              let tag = ast::ast_slice(a, el.tag)
+              let mut has_attr = false
+              let mut ai: usize = 0
+              while ai < el.attrs.len as usize {
+                let au = (el.attrs.off as usize) + ai
+                if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), word) { has_attr = true; break }
+                ai = ai + 1
+              }
+              if !has_attr && !mc::strbuf_has(names.as_slice(), word) && bool_comp_has_prop(comps, tag, word) {
+                let mut be = ast::expr_simple(ast::EX_BOOL, ast::str_empty()); be.bval = true
+                let bid = ast::ast_add_expr(inout a, be)
+                let new_attr = ast::AttrRec {
+                  name: tex.text,
+                  pos_line: tex.pos_line,
+                  pos_col: tex.pos_col,
+                  val: bid,
+                }
+                let off = a.attrs.len as u32
+                a.attrs.push(new_attr)
+                ai = 0
+                while ai < el.attrs.len as usize {
+                  let au = (el.attrs.off as usize) + ai
+                  if au < a.attrs.len { a.attrs.push(a.attrs[au]) }
+                  ai = ai + 1
+                }
+                if eu < a.els.len {
+                  a.els[eu].attrs = ast::ListRef { off: off, len: el.attrs.len + 1 }
+                  a.els[eu].text_expr = ast::NO_ID
+                }
+              }
+            }
+          }
+          lone_props_nodes(inout a, el.children, comps, inout names, depth + 1)
+        }
+      } else if n.kind == ast::ND_LET {
+        names.push(mc::sb_of(ast::ast_slice(a, n.name)))
+      } else if n.kind == ast::ND_FOR {
+        let at = names.len
+        names.push(mc::sb_of(ast::ast_slice(a, n.name)))
+        if n.name2.len > 0 { names.push(mc::sb_of(ast::ast_slice(a, n.name2))) }
+        lone_props_nodes(inout a, n.list1, comps, inout names, depth + 1)
+        while names.len > at {
+          let mut stop = false
+          match names.pop() { Some(v) => v.free(), None => { stop = true } }
+          if stop { break }
+        }
+      } else if n.kind == ast::ND_ROUTE {
+        lone_props_nodes(inout a, n.list1, comps, inout names, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        lone_props_nodes(inout a, n.list1, comps, inout names, depth + 1)
+        lone_props_nodes(inout a, n.list2, comps, inout names, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+  while names.len > held {
+    let mut stop = false
+    match names.pop() { Some(v) => v.free(), None => { stop = true } }
+    if stop { break }
+  }
+}
+
+pub fn lone_props(inout a: ast::AstArena, body_id: u32) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let mut comps = Buf<BoolComp>::new()
+  defer { comps.free() }
+  let mut base_names = Buf<StrBuf>::new()
+  defer { base_names.free() }
+
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_COMPONENT {
+        let mut ps = Buf<StrBuf>::new()
+        let mut k: usize = 0
+        while k < it.list.len as usize {
+          let pu = (it.list.off as usize) + k
+          if pu < a.params.len && is_bool_ty(a, a.params[pu].ty) {
+            ps.push(mc::sb_of(ast::ast_slice(a, a.params[pu].name)))
+          }
+          k = k + 1
+        }
+        if ps.len > 0 { comps.push(BoolComp { name: mc::sb_of(ast::ast_slice(a, it.name)), props: ps }) }
+        else { ps.free() }
+      } else if it.kind == ast::IT_STATE || it.kind == ast::IT_DERIVE || it.kind == ast::IT_RESOURCE {
+        let _ = es::strset_add(inout base_names, ast::ast_slice(a, it.name))
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len { let _ = es::strset_add(inout base_names, ast::ast_slice(a, a.funcs[fu].name)) }
+      }
+    }
+    i = i + 1
+  }
+  if comps.len == 0 { return }
+
+  let view = a.bodies[bi].view
+  let mut known = Buf<StrBuf>::with_cap(base_names.len + 16)
+  i = 0; while i < base_names.len { known.push(mc::sb_of(base_names[i].as_slice())); i = i + 1 }
+  lone_props_nodes(inout a, view, comps.as_slice(), inout known, 0)
+  known.free()
+
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      let it = a.items[iu]
+      let cbi = it.ref1 as usize
+      if cbi < a.bodies.len {
+        let mut ck = Buf<StrBuf>::with_cap(base_names.len + (it.list.len as usize))
+        let mut k: usize = 0
+        while k < base_names.len { ck.push(mc::sb_of(base_names[k].as_slice())); k = k + 1 }
+        k = 0
+        while k < it.list.len as usize {
+          let pu = (it.list.off as usize) + k
+          if pu < a.params.len { ck.push(mc::sb_of(ast::ast_slice(a, a.params[pu].name))) }
+          k = k + 1
+        }
+        let cview = a.bodies[cbi].view
+        lone_props_nodes(inout a, cview, comps.as_slice(), inout ck, 0)
+        ck.free()
+      }
+    }
+    i = i + 1
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `wanted`: `wants fn` checking & default/stub promotion
+// ---------------------------------------------------------------------------
+
+fn fn_sig_str(a: ast::AstArena, f: ast::FuncRec) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("fn "); o.push_str(ast::ast_slice(a, f.name)); o.push_byte(40)
+  let mut i: usize = 0
+  while i < f.params.len as usize {
+    let pu = (f.params.off as usize) + i
+    if pu < a.params.len {
+      if i > 0 { o.push_str(", ") }
+      o.push_str(ast::ast_slice(a, a.params[pu].name)); o.push_str(": ")
+      if a.params[pu].ty != ast::NO_ID {
+        let tt = me::ty_text(a, a.params[pu].ty); o.push_str(tt.as_slice()); tt.free()
+      } else { o.push_str("…") }
+    }
+    i = i + 1
+  }
+  o.push_byte(41)
+  if f.ret_ty != ast::NO_ID {
+    let rt = me::ty_text(a, f.ret_ty); o.push_str(": "); o.push_str(rt.as_slice()); rt.free()
+  }
+  o
+}
+
+fn whose_file(a: ast::AstArena, body_id: u32, pos: dg::Pos, sources: Slice<StrBuf>) -> StrBuf with { Alloc } {
+  let fidx = (pos.line / ast::FILE_LINES) as usize
+  let bi = body_id as usize
+  if bi < a.bodies.len {
+    let pkgs = a.bodies[bi].packages
+    let pnames = a.bodies[bi].pkg_names
+    if fidx < pkgs.len as usize {
+      let pku = (pkgs.off as usize) + fidx
+      if pku < a.id_pool.len {
+        let n = a.id_pool[pku]
+        if n > 0 && ((n - 1) as usize) < pnames.len as usize {
+          let pnu = (pnames.off as usize) + ((n - 1) as usize)
+          if pnu < a.str_list.len {
+            let pnm = ast::ast_slice(a, a.str_list[pnu])
+            if pnm.len > 0 {
+              let mut o = StrBuf::new(); o.push_str("pkg:"); o.push_str(pnm); return o
+            }
+          }
+        }
+      }
+    }
+  }
+  if fidx < sources.len {
+    let fnm = path_file_name(sources[fidx].as_slice())
+    if fnm.len > 0 { return mc::sb_of(fnm) }
+  }
+  mc::sb_of("this file")
+}
+
+pub fn wanted(inout a: ast::AstArena, body_id: u32, sources: Slice<StrBuf>, inout errs: dg::DiagList) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let n = items.len as usize
+  let mut any_wants = false
+  let mut i: usize = 0
+  while i < n {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && (a.funcs[fu].thread == bt::WANTS || a.funcs[fu].thread == bt::WANTS_SAID) { any_wants = true; break }
+    }
+    i = i + 1
+  }
+  if !any_wants { return }
+
+  let mut keep = Buf<bool>::with_cap(n)
+  i = 0; while i < n { keep.push(true); i = i + 1 }
+  let mut wanted_names = Buf<StrBuf>::new()
+
+  i = 0
+  while i < n {
+    let iid = ast::ast_id_at(a, items, i)
+    let iu = iid as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && (a.funcs[fu].thread == bt::WANTS || a.funcs[fu].thread == bt::WANTS_SAID) {
+        let f = a.funcs[fu]
+        let fname = mc::sb_of(ast::ast_slice(a, f.name))
+        let fpos = dg::pos_new(f.pos_line, f.pos_col)
+        if i < keep.len { keep[i] = false }
+        let _ = es::strset_add(inout wanted_names, fname.as_slice())
+        let want_s = fn_sig_str(a, f)
+        let from_s = whose_file(a, body_id, fpos, sources)
+
+        // Check earlier `wants fn` of same name
+        let mut dup_idx: i64 = -1
+        let mut j: usize = 0
+        while j < i {
+          let ju = ast::ast_id_at(a, items, j) as usize
+          if ju < a.items.len && a.items[ju].kind == ast::IT_FUNC {
+            let jfu = a.items[ju].ref1 as usize
+            if jfu < a.funcs.len && (a.funcs[jfu].thread == bt::WANTS || a.funcs[jfu].thread == bt::WANTS_SAID)
+              && dg::slice_eq(ast::ast_slice(a, a.funcs[jfu].name), fname.as_slice())
+            { dup_idx = jfu as i64; break }
+          }
+          j = j + 1
+        }
+        if dup_idx >= 0 {
+          let du = dup_idx as usize
+          if du < a.funcs.len {
+            let other_s = fn_sig_str(a, a.funcs[du])
+            if !dg::slice_eq(other_s.as_slice(), want_s.as_slice()) {
+              let wf2 = whose_file(a, body_id, dg::pos_new(a.funcs[du].pos_line, a.funcs[du].pos_col), sources)
+              let mut msg = StrBuf::new()
+              msg.push_str(from_s.as_slice()); msg.push_str(" wants `"); msg.push_str(want_s.as_slice())
+              msg.push_str("`, and "); msg.push_str(wf2.as_slice()); msg.push_str(" wants `"); msg.push_str(other_s.as_slice()); msg.push_byte(96)
+              dg::err_at(inout errs, fpos, "H166", msg.as_slice(),
+                "two packages that want a fn of one name want it alike: say the same parameters and type in both")
+              msg.free(); wf2.free()
+            }
+            other_s.free()
+          }
+          fname.free(); want_s.free(); from_s.free(); i = i + 1; continue
+        }
+
+        // Check program's own declaration
+        let mut theirs: i64 = -1
+        j = 0
+        while j < n {
+          let ju = ast::ast_id_at(a, items, j) as usize
+          if ju < a.items.len && a.items[ju].kind == ast::IT_FUNC {
+            let jfu = a.items[ju].ref1 as usize
+            if jfu < a.funcs.len {
+              let jf = a.funcs[jfu]
+              let jt = jf.thread
+              if jf.is_pure && (jt <= 2 || jt == 11 || jt == 12) && dg::slice_eq(ast::ast_slice(a, jf.name), fname.as_slice()) {
+                theirs = jfu as i64; break
+              }
+            }
+          }
+          j = j + 1
+        }
+        if theirs >= 0 {
+          let tu = theirs as usize
+          if tu < a.funcs.len {
+            let given_s = fn_sig_str(a, a.funcs[tu])
+            if !dg::slice_eq(given_s.as_slice(), want_s.as_slice()) {
+              let mut msg = StrBuf::new()
+              msg.push_str(from_s.as_slice()); msg.push_str(" wants `"); msg.push_str(want_s.as_slice())
+              msg.push_str("`, and the program declares `"); msg.push_str(given_s.as_slice()); msg.push_byte(96)
+              let mut fix = StrBuf::new()
+              fix.push_str("declare it as "); fix.push_str(from_s.as_slice()); fix.push_str(" wants it: `"); fix.push_str(want_s.as_slice()); fix.push_byte(96)
+              dg::err_at(inout errs, dg::pos_new(a.funcs[tu].pos_line, a.funcs[tu].pos_col), "H166", msg.as_slice(), fix.as_slice())
+              msg.free(); fix.free()
+            }
+            given_s.free()
+          }
+        } else if f.thread == bt::WANTS_SAID {
+          a.funcs[fu].is_pure = true
+          a.funcs[fu].thread = 0
+          a.funcs[fu].has_req = false
+          a.funcs[fu].newest = false
+          if i < keep.len { keep[i] = true }
+        } else {
+          let mut src_buf = Buf<StrBuf>::with_cap(sources.len)
+          let mut si: usize = 0
+          while si < sources.len { src_buf.push(mc::sb_of(sources[si].as_slice())); si = si + 1 }
+          let pl = ops::place_str(src_buf, fpos.line)
+          src_buf.free()
+          let mut msg = StrBuf::new()
+          msg.push_str("the program must declare `"); msg.push_str(want_s.as_slice()); msg.push_str("` for "); msg.push_str(from_s.as_slice())
+          let mut fix = StrBuf::new()
+          fix.push_str("write it in the program (its entry, or any file it uses): `"); fix.push_str(want_s.as_slice())
+          fix.push_str("` and its body; "); fix.push_str(from_s.as_slice()); fix.push_str(" calls it (`wants fn ")
+          fix.push_str(fname.as_slice()); fix.push_str("` at "); fix.push_str(pl.as_slice()); fix.push_byte(41)
+          dg::err_at(inout errs, dg::pos_new(1, 1), "H166", msg.as_slice(), fix.as_slice())
+          msg.free(); fix.free(); pl.free()
+          // Stub body: `return undefined?`
+          let raw_e = ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_RAW, ast::ast_str(inout a, "undefined")))
+          let mut try_e = ast::expr_simple(ast::EX_TRY, ast::str_empty()); try_e.a = raw_e
+          let tid = ast::ast_add_expr(inout a, try_e)
+          let mut ret_s = ast::stmt_simple(ast::ST_RETURN)
+          ret_s.expr1 = tid
+          let rsid = ast::ast_add_stmt(inout a, ret_s)
+          let mut sids = Buf<u32>::with_cap(1); sids.push(rsid)
+          let blr = ast::ast_add_ids(inout a, sids.as_slice()); sids.free()
+          if fu < a.funcs.len {
+            a.funcs[fu].body = blr
+            a.funcs[fu].is_pure = true
+            a.funcs[fu].thread = 0
+            a.funcs[fu].has_req = false
+            a.funcs[fu].guard_id = ast::NO_ID
+            a.funcs[fu].every_expr = ast::NO_ID
+            a.funcs[fu].newest = false
+          }
+          if i < keep.len { keep[i] = true }
+        }
+        fname.free(); want_s.free(); from_s.free()
+      }
+    }
+    i = i + 1
+  }
+
+  let mut kept_ids = Buf<u32>::with_cap(n)
+  i = 0
+  while i < n && i < keep.len {
+    if keep[i] { kept_ids.push(ast::ast_id_at(a, items, i)) }
+    i = i + 1
+  }
+  keep.free()
+  let new_items = ast::ast_add_ids(inout a, kept_ids.as_slice())
+  kept_ids.free()
+  let w_off = a.str_list.len as u32
+  i = 0; while i < wanted_names.len { a.str_list.push(ast::ast_str(inout a, wanted_names[i].as_slice())); i = i + 1 }
+  let w_lr = ast::ListRef { off: w_off, len: wanted_names.len as u32 }
+  wanted_names.free()
+  if bi < a.bodies.len {
+    a.bodies[bi].items = new_items
+    a.bodies[bi].wanted = w_lr
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `twice` & `shortcuts_twice`
+// ---------------------------------------------------------------------------
+
+linear struct SeenDecl {
+  space: u8,
+  name: StrBuf,
+  kind: StrBuf,
+  pos: dg::Pos,
+}
+
+impl SeenDecl {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.kind.free() }
+}
+
+pub fn twice(a: ast::AstArena, body_id: u32, sources: Slice<StrBuf>, shown: Slice<u8>, inout errs: dg::DiagList) -> Buf<StrBuf> with { Alloc } {
+  let mut again = Buf<StrBuf>::new()
+  let mut seen = Buf<SeenDecl>::new()
+  defer { seen.free() }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return again }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      let mut has = false
+      let mut space: u8 = 0
+      let mut nm = StrBuf::new()
+      let mut kind = StrBuf::new()
+      let mut pos = dg::pos_new(it.pos_line, it.pos_col)
+      if it.kind == ast::IT_STATE { has = true; space = 0; nm.push_str(ast::ast_slice(a, it.name)); kind.push_str("a state") }
+      else if it.kind == ast::IT_DERIVE { has = true; space = 0; nm.push_str(ast::ast_slice(a, it.name)); kind.push_str("a derive") }
+      else if it.kind == ast::IT_RESOURCE {
+        has = true; space = 0; nm.push_str(ast::ast_slice(a, it.name))
+        kind.push_str(if it.flag { "a live value" } else { "a resource" })
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len {
+          let f = a.funcs[fu]
+          let fnm = ast::ast_slice(a, f.name)
+          if !str_contains(fnm, "$") && f.thread < 5 {
+            has = true; space = 0; nm.push_str(fnm); pos = dg::pos_new(f.pos_line, f.pos_col)
+            if f.thread == 3 { kind.push_str("a server fn") }
+            else if f.thread == 4 { kind.push_str("a server live fn") }
+            else if f.is_pure { kind.push_str("a fn") }
+            else { kind.push_str("an action") }
+          }
+        }
+      } else if it.kind == ast::IT_SHAPE { has = true; space = 1; nm.push_str(ast::ast_slice(a, it.name)); kind.push_str("a shape") }
+      else if it.kind == ast::IT_MODEL {
+        let mu = it.ref1 as usize
+        if mu < a.models.len {
+          has = true; space = 1; nm.push_str(ast::ast_slice(a, a.models[mu].name)); kind.push_str("a model")
+          pos = dg::pos_new(a.models[mu].pos_line, a.models[mu].pos_col)
+        }
+      } else if it.kind == ast::IT_COMPONENT { has = true; space = 2; nm.push_str(ast::ast_slice(a, it.name)); kind.push_str("a component") }
+
+      if has {
+        let mut hit: i64 = -1
+        let mut j: usize = 0
+        while j < seen.len {
+          if seen[j].space == space && dg::slice_eq(seen[j].name.as_slice(), nm.as_slice()) { hit = j as i64; break }
+          j = j + 1
+        }
+        if hit >= 0 {
+          let hu = hit as usize
+          if hu < seen.len {
+            let at = seen[hu].pos
+            let fi = (at.line / ast::FILE_LINES) as usize
+            let fstr = if fi < sources.len { sources[fi].as_slice() } else { shown }
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(nm.as_slice()); msg.push_str("` is declared twice: "); msg.push_str(kind.as_slice())
+            msg.push_str(" here, and "); msg.push_str(seen[hu].kind.as_slice()); msg.push_str(" at "); msg.push_str(fstr)
+            msg.push_byte(58); msg.push_u64((at.line % ast::FILE_LINES) as u64)
+            dg::err_at(inout errs, pos, "H022", msg.as_slice(),
+              "a name is one thing in a program, whichever file declares it: rename one of the two, or take one away")
+            msg.free()
+          }
+          again.push(mc::sb_of(nm.as_slice()))
+        } else {
+          seen.push(SeenDecl { space: space, name: mc::sb_of(nm.as_slice()), kind: mc::sb_of(kind.as_slice()), pos: pos })
+        }
+      }
+      nm.free(); kind.free()
+    }
+    i = i + 1
+  }
+  again
+}
+
+linear struct SeenChord {
+  chord: StrBuf,
+  pos: dg::Pos,
+}
+
+impl SeenChord {
+  pub fn drop(move self) with { Alloc } { self.chord.free() }
+}
+
+pub fn shortcuts_twice(a: ast::AstArena, body_id: u32, sources: Slice<StrBuf>, shown: Slice<u8>, inout errs: dg::DiagList) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let view = a.bodies[bi].view
+  let mut seen = Buf<SeenChord>::new()
+  defer { seen.free() }
+  let mut i: usize = 0
+  while i < view.len as usize {
+    let nu = ast::ast_id_at(a, view, i) as usize
+    if nu < a.nodes.len && a.nodes[nu].kind == ast::ND_SHORTCUT {
+      let n = a.nodes[nu]
+      let pos = dg::pos_new(n.pos_line, n.pos_col)
+      let cs = tb::chords(ast::ast_slice(a, n.name))
+      let mut ci: usize = 0
+      while ci < cs.len {
+        let ch = cs[ci].as_slice()
+        let mut hit: i64 = -1
+        let mut j: usize = 0
+        while j < seen.len { if dg::slice_eq(seen[j].chord.as_slice(), ch) { hit = j as i64; break }; j = j + 1 }
+        if hit >= 0 {
+          let hu = hit as usize
+          if hu < seen.len {
+            let at = seen[hu].pos
+            let fi = (at.line / ast::FILE_LINES) as usize
+            let fstr = if fi < sources.len { sources[fi].as_slice() } else { shown }
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(ch); msg.push_str("` is a shortcut twice: here, and at "); msg.push_str(fstr)
+            msg.push_byte(58); msg.push_u64((at.line % ast::FILE_LINES) as u64)
+            dg::err_at(inout errs, pos, "H022", msg.as_slice(),
+              "a chord runs one thing at a time: take one line away, or put each under the `if` or the route it belongs to")
+            msg.free()
+          }
+        } else {
+          seen.push(SeenChord { chord: mc::sb_of(ch), pos: pos })
+        }
+        ci = ci + 1
+      }
+      cs.free()
+    }
+    i = i + 1
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `fill_slots`: `slot "name"` -> `fill "name"` component instances
+// ---------------------------------------------------------------------------
+
+linear struct FillProp {
+  name: StrBuf,
+  is_opt: bool,
+}
+
+impl FillProp {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+linear struct FillInfo {
+  slot: StrBuf,
+  comp: StrBuf,
+  pos: dg::Pos,
+  props: Buf<FillProp>,
+}
+
+impl FillInfo {
+  pub fn drop(move self) with { Alloc } { self.slot.free(); self.comp.free(); self.props.free() }
+}
+
+fn check_inner_fills(a: ast::AstArena, body_id: u32, inout errs: dg::DiagList, depth: usize) with { Alloc } {
+  if depth > 32 { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      let cbi = a.items[iu].ref1 as usize
+      if cbi < a.bodies.len {
+        let fl = a.bodies[cbi].fills
+        let mut fi: usize = 0
+        while fi < fl.len as usize {
+          let fu = (fl.off as usize) + fi
+          if fu < a.fills.len {
+            let slot = ast::ast_slice(a, a.fills[fu].slot)
+            let mut msg = StrBuf::new(); msg.push_str("`fill \""); msg.push_str(slot); msg.push_str("\"` is written inside a component")
+            dg::err_at(inout errs, dg::pos_new(a.fills[fu].pos_line, a.fills[fu].pos_col), "H048", msg.as_slice(),
+              "a fill stands at the top of a file, as a component does")
+            msg.free()
+          }
+          fi = fi + 1
+        }
+        check_inner_fills(a, a.items[iu].ref1, inout errs, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn fill_prop_is_opt(f: FillInfo, pi: usize) -> bool {
+  if pi < f.props.len { f.props[pi].is_opt } else { true }
+}
+
+fn fill_prop_name(f: FillInfo, pi: usize) -> Slice<u8> {
+  if pi < f.props.len { f.props[pi].name.as_slice() } else { "" }
+}
+
+fn fill_prop_has(f: FillInfo, name: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < f.props.len { if dg::slice_eq(f.props[i].name.as_slice(), name) { return true }; i = i + 1 }
+  false
+}
+
+fn fill_slots_nodes(
+  inout a: ast::AstArena, ns: ast::ListRef, fills: Slice<FillInfo>,
+  sources: Slice<StrBuf>, shown: Slice<u8>, inout seen: Buf<StrBuf>, inout errs: dg::DiagList, depth: usize,
+) -> ast::ListRef with { Alloc } {
+  if depth > 64 { return ns }
+  let mut out = Buf<u32>::with_cap(ns.len as usize)
+  let mut changed = false
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nid = ast::ast_id_at(a, ns, i)
+    let nu = nid as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          let txu = el.text_expr as usize
+          if dg::slice_eq(ast::ast_slice(a, el.tag), "slot") && el.text_expr != ast::NO_ID
+            && txu < a.exprs.len && a.exprs[txu].kind == ast::EX_STR
+          {
+            changed = true
+            let sname = mc::sb_of(ast::ast_slice(a, a.exprs[txu].text))
+            let _ = es::strset_add(inout seen, sname.as_slice())
+            let el_pos = dg::pos_new(el.pos_line, el.pos_col)
+            if el.children.len > 0 {
+              let mut msg = StrBuf::new(); msg.push_str("`slot \""); msg.push_str(sname.as_slice()); msg.push_str("\"` takes no children: `fill \""); msg.push_str(sname.as_slice()); msg.push_str("\"` blocks say what it draws")
+              dg::err_at(inout errs, el_pos, "H048", msg.as_slice(), ""); msg.free()
+            }
+            let mut fi: usize = 0
+            while fi < fills.len {
+              if dg::slice_eq(fills[fi].slot.as_slice(), sname.as_slice()) {
+                let mut missing = Buf<StrBuf>::new()
+                let mut pi: usize = 0
+                while pi < fills[fi].props.len {
+                  if !fill_prop_is_opt(fills[fi], pi) {
+                    let pname = fill_prop_name(fills[fi], pi)
+                    let mut given = false
+                    let mut ai: usize = 0
+                    while ai < el.attrs.len as usize {
+                      let au = (el.attrs.off as usize) + ai
+                      if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), pname) { given = true; break }
+                      ai = ai + 1
+                    }
+                    if !given { missing.push(mc::sb_of(pname)) }
+                  }
+                  pi = pi + 1
+                }
+                if missing.len > 0 {
+                  let fpos = fills[fi].pos
+                  let fidx = (fpos.line / ast::FILE_LINES) as usize
+                  let fstr = if fidx < sources.len { sources[fidx].as_slice() } else { shown }
+                  let mj = mc::strbuf_join(missing.as_slice(), "`, `")
+                  let mut msg = StrBuf::new()
+                  msg.push_str("`slot \""); msg.push_str(sname.as_slice()); msg.push_str("\"` gives no `"); msg.push_str(mj.as_slice())
+                  msg.push_str("`, which the fill at "); msg.push_str(fstr); msg.push_byte(58); msg.push_u64((fpos.line % ast::FILE_LINES) as u64); msg.push_str(" takes")
+                  let mut fix = StrBuf::new()
+                  fix.push_str("give it here (`slot \""); fix.push_str(sname.as_slice()); fix.push_str("\" "); fix.push_str(missing[0].as_slice()); fix.push_str("=…`), or make the fill's prop optional: `T?`")
+                  dg::err_at(inout errs, el_pos, "H072", msg.as_slice(), fix.as_slice())
+                  mj.free(); msg.free(); fix.free(); missing.free()
+                } else {
+                  missing.free()
+                  let a_off = a.attrs.len as u32
+                  let mut a_cnt: u32 = 0
+                  let mut ai: usize = 0
+                  while ai < el.attrs.len as usize {
+                    let au = (el.attrs.off as usize) + ai
+                    if au < a.attrs.len && fill_prop_has(fills[fi], ast::ast_slice(a, a.attrs[au].name)) {
+                      a.attrs.push(a.attrs[au]); a_cnt = a_cnt + 1
+                    }
+                    ai = ai + 1
+                  }
+                  let comp_el = ast::ElRec {
+                    tag: ast::ast_str(inout a, fills[fi].comp.as_slice()),
+                    pos_line: el.pos_line, pos_col: el.pos_col,
+                    text_expr: ast::NO_ID,
+                    attrs: ast::ListRef { off: a_off, len: a_cnt },
+                    pseudo: ast::list_empty(),
+                    children: ast::list_empty(),
+                  }
+                  let eid = a.els.len as u32
+                  a.els.push(comp_el)
+                  let mut nd = ast::node_simple(ast::ND_EL, el.pos_line, el.pos_col)
+                  nd.expr1 = eid
+                  out.push(ast::ast_add_node(inout a, nd))
+                }
+              }
+              fi = fi + 1
+            }
+            sname.free()
+            i = i + 1; continue
+          }
+          let nch = fill_slots_nodes(inout a, el.children, fills, sources, shown, inout seen, inout errs, depth + 1)
+          if eu < a.els.len { a.els[eu].children = nch }
+        }
+      } else if n.kind == ast::ND_ROUTE || n.kind == ast::ND_FOR {
+        let nb = fill_slots_nodes(inout a, n.list1, fills, sources, shown, inout seen, inout errs, depth + 1)
+        if nu < a.nodes.len { a.nodes[nu].list1 = nb }
+      } else if n.kind == ast::ND_IF {
+        let nb1 = fill_slots_nodes(inout a, n.list1, fills, sources, shown, inout seen, inout errs, depth + 1)
+        let nb2 = fill_slots_nodes(inout a, n.list2, fills, sources, shown, inout seen, inout errs, depth + 1)
+        if nu < a.nodes.len { a.nodes[nu].list1 = nb1; a.nodes[nu].list2 = nb2 }
+      }
+    }
+    out.push(nid)
+    i = i + 1
+  }
+  if !changed { out.free(); return ns }
+  let res = ast::ast_add_ids(inout a, out.as_slice())
+  out.free()
+  res
+}
+
+fn fill_slots_body(
+  inout a: ast::AstArena, body_id: u32, fills: Slice<FillInfo>,
+  sources: Slice<StrBuf>, shown: Slice<u8>, inout seen: Buf<StrBuf>, inout errs: dg::DiagList, depth: usize,
+) with { Alloc } {
+  if depth > 32 { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let view = a.bodies[bi].view
+  let items = a.bodies[bi].items
+  let nv = fill_slots_nodes(inout a, view, fills, sources, shown, inout seen, inout errs, 0)
+  if bi < a.bodies.len { a.bodies[bi].view = nv }
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      let cbid = a.items[iu].ref1
+      fill_slots_body(inout a, cbid, fills, sources, shown, inout seen, inout errs, depth + 1)
+    }
+    i = i + 1
+  }
+}
+
+pub fn fill_slots(inout a: ast::AstArena, body_id: u32, sources: Slice<StrBuf>, shown: Slice<u8>, inout errs: dg::DiagList) with { Alloc } {
+  check_inner_fills(a, body_id, inout errs, 0)
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let fl = a.bodies[bi].fills
+  let items = a.bodies[bi].items
+  let mut fills = Buf<FillInfo>::with_cap(fl.len as usize)
+  defer { fills.free() }
+  let mut fi: usize = 0
+  while fi < fl.len as usize {
+    let fu = (fl.off as usize) + fi
+    if fu < a.fills.len {
+      let slot = ast::ast_slice(a, a.fills[fu].slot)
+      let comp = ast::ast_slice(a, a.fills[fu].comp)
+      let pos = dg::pos_new(a.fills[fu].pos_line, a.fills[fu].pos_col)
+      let mut props = Buf<FillProp>::new()
+      let mut ii: usize = 0
+      while ii < items.len as usize {
+        let iu = ast::ast_id_at(a, items, ii) as usize
+        if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT && dg::slice_eq(ast::ast_slice(a, a.items[iu].name), comp) {
+          let ps = a.items[iu].list
+          let mut pk: usize = 0
+          while pk < ps.len as usize {
+            let pu = (ps.off as usize) + pk
+            if pu < a.params.len {
+              let tid = a.params[pu].ty
+              let tu = tid as usize
+              let is_opt = tid != ast::NO_ID && tu < a.tys.len && a.tys[tu].kind == ast::TY_OPT
+              props.push(FillProp { name: mc::sb_of(ast::ast_slice(a, a.params[pu].name)), is_opt: is_opt })
+            }
+            pk = pk + 1
+          }
+          break
+        }
+        ii = ii + 1
+      }
+      fills.push(FillInfo { slot: mc::sb_of(slot), comp: mc::sb_of(comp), pos: pos, props: props })
+    }
+    fi = fi + 1
+  }
+  let mut seen = Buf<StrBuf>::new()
+  defer { seen.free() }
+  fill_slots_body(inout a, body_id, fills.as_slice(), sources, shown, inout seen, inout errs, 0)
+  fi = 0
+  while fi < fills.len {
+    if !mc::strbuf_has(seen.as_slice(), fills[fi].slot.as_slice()) {
+      let s = fills[fi].slot.as_slice()
+      let mut msg = StrBuf::new(); msg.push_str("`fill \""); msg.push_str(s); msg.push_str("\"`: no `slot \""); msg.push_str(s); msg.push_str("\"` is written anywhere in the program")
+      let mut fix = StrBuf::new(); fix.push_str("write `slot \""); fix.push_str(s); fix.push_str("\"` where this should be drawn")
+      dg::err_at(inout errs, fills[fi].pos, "H048", msg.as_slice(), fix.as_slice())
+      msg.free(); fix.free()
+    }
+    fi = fi + 1
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `delivery`, `language_tag`, `AppCfg`, `parse_app_settings`, `heavy_param`
+// ---------------------------------------------------------------------------
+
+pub fn delivery(a: ast::AstArena, body_id: u32, mode: u8) -> pol::PolicySaid with { Alloc } {
+  let mut said = pol::policy_said_default()
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return said }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_APP {
+      let attrs = a.items[iu].list
+      let mut ai: usize = 0
+      while ai < attrs.len as usize {
+        let au = (attrs.off as usize) + ai
+        if au < a.attrs.len {
+          let an = ast::ast_slice(a, a.attrs[au].name)
+          let vu = a.attrs[au].val as usize
+          if vu < a.exprs.len {
+            let ve = a.exprs[vu]
+            if dg::slice_eq(an, "policy") && ve.kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, ve.text), "strict") {
+              said.strict = mode != bt::MODE_DEV && mode != bt::MODE_TEST
+            } else if dg::slice_eq(an, "update") && ve.kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, ve.text), "ask") {
+              said.ask = mode == bt::MODE_PWA
+              said.ask_said = true
+            } else if ve.kind == ast::EX_STR && (dg::slice_eq(an, "connect") || dg::slice_eq(an, "images") || dg::slice_eq(an, "media") || dg::slice_eq(an, "frames")) {
+              let s = ast::ast_slice(a, ve.text)
+              let mut start: usize = 0
+              let mut k: usize = 0
+              while k <= s.len {
+                let is_ws = k >= s.len || s[k] == 32 || s[k] == 9 || s[k] == 10 || s[k] == 13
+                if is_ws {
+                  if k > start && k <= s.len {
+                    let w = s[start..k]
+                    if pol::source_ok(w) {
+                      if dg::slice_eq(an, "connect") { said.connect.push(mc::sb_of(w)) }
+                      else if dg::slice_eq(an, "images") { said.images.push(mc::sb_of(w)) }
+                      else if dg::slice_eq(an, "media") { said.media.push(mc::sb_of(w)) }
+                      else { said.frames.push(mc::sb_of(w)) }
+                    }
+                  }
+                  start = k + 1
+                }
+                k = k + 1
+              }
+            }
+          }
+        }
+        ai = ai + 1
+      }
+    }
+    i = i + 1
+  }
+  said
+}
+
+pub fn language_tag(s: Slice<u8>) -> bool {
+  if s.len == 0 { return false }
+  let mut part_idx: usize = 0
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i <= s.len {
+    if i >= s.len || s[i] == 45 {
+      let len = i - start
+      if part_idx == 0 {
+        if len < 2 || len > 3 { return false }
+        let mut k = start
+        while k < i && k < s.len {
+          let b = s[k]
+          if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false }
+          k = k + 1
+        }
+      } else {
+        if len < 1 || len > 8 { return false }
+        let mut k = start
+        while k < i && k < s.len {
+          let b = s[k]
+          if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)) { return false }
+          k = k + 1
+        }
+      }
+      part_idx = part_idx + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  true
+}
+
+pub linear struct AppCfg {
+  pub has_theme: bool,
+  pub theme: StrBuf,
+  pub has_scheme: bool,
+  pub scheme: StrBuf,
+  pub has_toasts: bool,
+  pub toasts: StrBuf,
+  pub offline: bool,
+  pub edges: bool,
+  pub ahead: bool,
+  pub has_base: bool,
+  pub base: StrBuf,
+  pub has_timeout: bool,
+  pub call_timeout: StrBuf,
+  pub faults_told: bool,
+  pub lang: StrBuf,
+  pub agents_off: bool,
+}
+
+impl AppCfg {
+  pub fn drop(move self) with { Alloc } {
+    self.theme.free(); self.scheme.free(); self.toasts.free()
+    self.base.free(); self.call_timeout.free(); self.lang.free()
+  }
+}
+
+pub fn app_cfg_default() -> AppCfg with { Alloc } {
+  AppCfg {
+    has_theme: false, theme: StrBuf::new(),
+    has_scheme: false, scheme: StrBuf::new(),
+    has_toasts: false, toasts: StrBuf::new(),
+    offline: true, edges: false, ahead: false,
+    has_base: false, base: StrBuf::new(),
+    has_timeout: false, call_timeout: StrBuf::new(),
+    faults_told: true, lang: mc::sb_of("en"), agents_off: false,
+  }
+}
+
+fn is_safe_scheme(w: Slice<u8>) -> bool {
+  dg::slice_eq(w, "bitcoin") || dg::slice_eq(w, "ftp") || dg::slice_eq(w, "ftps") || dg::slice_eq(w, "geo")
+    || dg::slice_eq(w, "im") || dg::slice_eq(w, "irc") || dg::slice_eq(w, "ircs") || dg::slice_eq(w, "magnet")
+    || dg::slice_eq(w, "mailto") || dg::slice_eq(w, "matrix") || dg::slice_eq(w, "mms") || dg::slice_eq(w, "news")
+    || dg::slice_eq(w, "nntp") || dg::slice_eq(w, "openpgp4fpr") || dg::slice_eq(w, "sftp") || dg::slice_eq(w, "sip")
+    || dg::slice_eq(w, "sms") || dg::slice_eq(w, "smsto") || dg::slice_eq(w, "ssh") || dg::slice_eq(w, "tel")
+    || dg::slice_eq(w, "urn") || dg::slice_eq(w, "webcal") || dg::slice_eq(w, "wtai") || dg::slice_eq(w, "xmpp")
+}
+
+fn is_all_lower(s: Slice<u8>) -> bool {
+  if s.len == 0 { return false }
+  let mut i: usize = 0
+  while i < s.len { if s[i] < 97 || s[i] > 122 { return false }; i = i + 1 }
+  true
+}
+
+fn is_all_alnum(s: Slice<u8>) -> bool {
+  if s.len == 0 { return false }
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_mime_like(s: Slice<u8>) -> bool {
+  let mut has_slash = false
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 47 { has_slash = true }
+    else if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 42 || b == 46 || b == 43 || b == 45) {
+      return false
+    }
+    i = i + 1
+  }
+  has_slash
+}
+
+fn valid_base_path(s: Slice<u8>) -> bool {
+  if s.len == 0 || s[0] != 47 { return false }
+  let last = s.len - 1
+  if last >= s.len || s[last] != 47 { return false }
+  if str_contains(s, "//") { return false }
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 34 || b == 60 || b == 62 || b == 63 || b == 35 || b == 32 || b == 92 { return false }
+    i = i + 1
+  }
+  true
+}
+
+
+pub fn parse_app_settings(
+  a: ast::AstArena, body_id: u32, mode: u8, has_dir: bool, dir: Slice<u8>,
+  said: pol::PolicySaid, inout g: eg::Gen, inout title: StrBuf,
+  inout cfg: AppCfg, inout share: sh::Share, inout installed: pwa::Installed,
+) with { Alloc, Fs, Ffi } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let mut has_policy = false
+  let mut has_lists = false; let mut lists_pos = dg::pos_zero(); let mut lists_name = StrBuf::new()
+  let mut has_ask = false; let mut ask_pos = dg::pos_zero()
+  let mut has_offline_off = false; let mut offline_pos = dg::pos_zero()
+  let mut base_pos = dg::pos_zero()
+  defer { lists_name.free() }
+
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_APP {
+      let it = a.items[iu]
+      title.clear(); title.push_str(ast::ast_slice(a, it.name))
+      let attrs = it.list
+      let mut ai: usize = 0
+      while ai < attrs.len as usize {
+        let au = (attrs.off as usize) + ai
+        if au < a.attrs.len {
+          let an = ast::ast_slice(a, a.attrs[au].name)
+          let apos = dg::pos_new(a.attrs[au].pos_line, a.attrs[au].pos_col)
+          let vu = a.attrs[au].val as usize
+          let vk = if vu < a.exprs.len { a.exprs[vu].kind } else { 0 }
+          let vt = if vu < a.exprs.len { ast::ast_slice(a, a.exprs[vu].text) } else { "" }
+
+          if dg::slice_eq(an, "accent") && vk == ast::EX_COLOR {
+            ec::css_set_accent(inout g.css, vt)
+            cfg.has_theme = true; cfg.theme.clear(); cfg.theme.push_str(vt)
+          } else if dg::slice_eq(an, "scheme") && vk == ast::EX_ID && (dg::slice_eq(vt, "dark") || dg::slice_eq(vt, "light")) {
+            cfg.has_scheme = true; cfg.scheme.clear(); cfg.scheme.push_str(vt)
+            g.css.schemed = true
+          } else if dg::slice_eq(an, "agents") && vk == ast::EX_ID && (dg::slice_eq(vt, "off") || dg::slice_eq(vt, "on")) {
+            cfg.agents_off = dg::slice_eq(vt, "off")
+          } else if dg::slice_eq(an, "writes") {
+            if vk == ast::EX_ID && (dg::slice_eq(vt, "confirmed") || dg::slice_eq(vt, "instant")) {
+              g.writes_confirmed = dg::slice_eq(vt, "confirmed")
+            } else {
+              eg::g_err(inout g, apos, "H126", "`writes=` says whether a write of a model from the page shows at once",
+                "writes=confirmed (each waits for the back end before it shows), or leave it out: they show at once")
+            }
+          } else if dg::slice_eq(an, "timeout") {
+            if vk == ast::EX_NUM && lit::lit_of(vt).ok {
+              cfg.has_timeout = true; cfg.call_timeout.clear(); cfg.call_timeout.push_str(vt)
+            } else {
+              eg::g_err(inout g, apos, "H126", "`timeout=` is how long a call to the back end may take, in milliseconds",
+                "timeout=30000 for thirty seconds; unsaid, or timeout=0, a call may take as long as it takes")
+            }
+          } else if dg::slice_eq(an, "description") {
+            if vk == ast::EX_STR {
+              if share.has_desc {
+                eg::g_err(inout g, apos, "H168", "the app's description is said twice",
+                  "say it once: app \"Shop\" \"One line on what it is\" (the second string is the description), or description=\"…\"")
+              }
+              share.has_desc = true; share.desc.clear(); share.desc.push_str(vt)
+            } else {
+              eg::g_err(inout g, apos, "H168", "`description=` is what a shared link to the page shows, and takes a string",
+                "app \"Shop\" \"One line on what it is\" image=\"share.png\" (a file of its own) url=\"https://example.com\" (its whole address)")
+            }
+          } else if dg::slice_eq(an, "url") {
+            if vk == ast::EX_STR && (str_starts_with(vt, "https://") || str_starts_with(vt, "http://")) {
+              let mut end = vt.len
+              while end > 0 { let em1 = end - 1; if em1 < vt.len && vt[em1] == 47 { end = em1 } else { break } }
+              share.has_url = true; share.url.clear()
+              if end <= vt.len { share.url.push_str(vt[0..end]) }
+            } else {
+              eg::g_err(inout g, apos, "H168", "`url=` is what a shared link to the page shows, and takes a string",
+                "app \"Shop\" \"One line on what it is\" image=\"share.png\" (a file of its own) url=\"https://example.com\" (its whole address)")
+            }
+          } else if dg::slice_eq(an, "image") {
+            if vk == ast::EX_STR {
+              let own_ok = mode == bt::MODE_PWA && has_dir
+              let mut pic_ok = false
+              let pic = sh::share_picture(inout share, vt, apos, own_ok, dir, inout g.errs, inout pic_ok)
+              if pic_ok {
+                share.has_image = true
+                share.image.src.clear(); share.image.src.push_str(pic.src.as_slice())
+                share.image.is_icon = pic.is_icon
+                share.image.has_size = pic.has_size; share.image.w = pic.w; share.image.h = pic.h
+                share.image.has_said = pic.has_said; share.image.said_line = pic.said_line; share.image.said_col = pic.said_col
+              }
+              pic.drop()
+            } else {
+              eg::g_err(inout g, apos, "H168", "`image=` is what a shared link to the page shows, and takes a string",
+                "app \"Shop\" \"One line on what it is\" image=\"share.png\" (a file of its own) url=\"https://example.com\" (its whole address)")
+            }
+          } else if dg::slice_eq(an, "usage") || dg::slice_eq(an, "dnt") || dg::slice_eq(an, "visitors")
+            || dg::slice_eq(an, "paths") || dg::slice_eq(an, "geo") || dg::slice_eq(an, "vitals") || dg::slice_eq(an, "autocapture")
+          {
+            // Handled by usage.fl
+          } else if dg::slice_eq(an, "faults") {
+            if vk == ast::EX_ID && (dg::slice_eq(vt, "off") || dg::slice_eq(vt, "on")) { cfg.faults_told = dg::slice_eq(vt, "on") }
+            else {
+              eg::g_err(inout g, apos, "H126", "`faults=` says whether a page tells its back end of a fault in its own code",
+                "faults=off keeps it in the page (`f.at` is then none); unsaid, a page with `on failure` and a back end tells it")
+            }
+          } else if dg::slice_eq(an, "routes") {
+            if vk == ast::EX_ID && (dg::slice_eq(vt, "paths") || dg::slice_eq(vt, "hash")) { g.paths = dg::slice_eq(vt, "paths") }
+            else {
+              eg::g_err(inout g, apos, "H247", "`routes=` says where a route stands in the address: `paths` (`/notes/3`) or `hash` (`#/notes/3`, unsaid)",
+                "app \"Shop\" routes=paths, and a host that answers every route's path with the page (docs/markup.md#routes-as-paths)")
+            }
+          } else if dg::slice_eq(an, "base") {
+            if vk == ast::EX_STR && valid_base_path(vt) {
+              cfg.has_base = true; cfg.base.clear(); cfg.base.push_str(vt); base_pos = apos
+            } else {
+              eg::g_err(inout g, apos, "H247", "`base=` is the path the page lives at on its host, with a `/` at each end",
+                "base=\"/shop/\" for a page served at https://example.com/shop/; unsaid, it is the host's root, \"/\"")
+            }
+          } else if dg::slice_eq(an, "policy") {
+            if vk == ast::EX_ID && dg::slice_eq(vt, "strict") { has_policy = true }
+            else {
+              eg::g_err(inout g, apos, "H365", "`policy=strict` is the one word `policy` takes: the page is sent with a Content-Security-Policy made from its own build, and the headers that go with it",
+                "app \"Mail\" policy=strict connect=\"https://api.example.com\"; or leave it out (docs/delivery.md#the-strict-policy)")
+            }
+          } else if dg::slice_eq(an, "connect") || dg::slice_eq(an, "images") || dg::slice_eq(an, "media") || dg::slice_eq(an, "frames") {
+            if vk == ast::EX_STR {
+              if !has_lists { has_lists = true; lists_pos = apos; lists_name.push_str(an) }
+              let mut st: usize = 0; let mut k: usize = 0
+              while k <= vt.len {
+                let ws = k >= vt.len || vt[k] == 32 || vt[k] == 9 || vt[k] == 10 || vt[k] == 13
+                if ws {
+                  if k > st && k <= vt.len && !pol::source_ok(vt[st..k]) {
+                    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(an); msg.push_str("=` lists origins, and `"); msg.push_str(vt[st..k]); msg.push_str("` is not one")
+                    eg::g_err(inout g, apos, "H366", msg.as_slice(),
+                      "origins with spaces between: \"https://api.example.com wss://relay.example.com:8443 https://*.example.com\"; or a scheme alone: \"https:\", \"data:\". The page's own origin is always there; a path, a `*` alone and a word in quotes are not taken")
+                    msg.free(); break
+                  }
+                  st = k + 1
+                }
+                k = k + 1
+              }
+            } else {
+              let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(an); msg.push_str("=` is a list of origins, in one string")
+              eg::g_err(inout g, apos, "H366", msg.as_slice(), "connect=\"https://api.example.com wss://relay.example.com\""); msg.free()
+            }
+          } else if dg::slice_eq(an, "update") {
+            if vk == ast::EX_ID && (dg::slice_eq(vt, "ask") || dg::slice_eq(vt, "auto")) {
+              if dg::slice_eq(vt, "ask") { has_ask = true; ask_pos = apos }
+            } else {
+              eg::g_err(inout g, apos, "H367", "`update=` says how a new build takes over: `ask` (it waits until the page says `app.update()`) or `auto` (in the background, as unsaid)",
+                "app \"Mail\" update=ask, with `on app.update(u: {build: string, forced: bool})` to hear of one (docs/delivery.md#updates-that-ask)")
+            }
+          } else if dg::slice_eq(an, "offline") {
+            if vk == ast::EX_ID && (dg::slice_eq(vt, "on") || dg::slice_eq(vt, "off")) {
+              cfg.offline = dg::slice_eq(vt, "on")
+              if !cfg.offline { has_offline_off = true; offline_pos = apos }
+            } else {
+              eg::g_err(inout g, apos, "H435", "`offline=` says whether the service worker caches the app for offline use: `on` (as unsaid) or `off` (always fetch fresh; unregisters any prior worker)",
+                "app \"Site\" offline=off")
+            }
+          } else if dg::slice_eq(an, "id") {
+            let mut ok = vk == ast::EX_STR && vt.len > 0
+            let mut k: usize = 0
+            while ok && k < vt.len {
+              let b = vt[k]
+              if b <= 32 || b == 34 || b == 60 { ok = false }
+              k = k + 1
+            }
+            if ok { installed.has_id = true; installed.id.clear(); installed.id.push_str(vt) }
+            else {
+              eg::g_err(inout g, apos, "H430", "`id=` is the name the browser knows the installed app, as a string",
+                "app \"Mail\" id=\"mail\" scope=\"/\": an id the app keeps whatever its start address becomes, and a scope that is a path with a `/` at its end (unsaid: \"./\" for both)")
+            }
+          } else if dg::slice_eq(an, "scope") {
+            let mut ok = vk == ast::EX_STR && (str_starts_with(vt, "/") || str_starts_with(vt, "./"))
+            if ok && vt.len > 0 { let l = vt.len - 1; if l >= vt.len || vt[l] != 47 { ok = false } }
+            let mut k: usize = 0
+            while ok && k < vt.len {
+              let b = vt[k]
+              if b <= 32 || b == 34 || b == 60 || b == 63 || b == 35 { ok = false }
+              k = k + 1
+            }
+            if ok { installed.has_scope = true; installed.app_scope.clear(); installed.app_scope.push_str(vt) }
+            else {
+              eg::g_err(inout g, apos, "H430", "`scope=` is the path of the addresses that are the installed app, as a string",
+                "app \"Mail\" id=\"mail\" scope=\"/\": an id the app keeps whatever its start address becomes, and a scope that is a path with a `/` at its end (unsaid: \"./\" for both)")
+            }
+          } else if dg::slice_eq(an, "share") {
+            if vk == ast::EX_STR {
+              let mut st: usize = 0; let mut k: usize = 0
+              let mut got_any = false
+              while k <= vt.len {
+                let ws = k >= vt.len || vt[k] == 32 || vt[k] == 9 || vt[k] == 10 || vt[k] == 13
+                if ws {
+                  if k > st && k <= vt.len {
+                    let w = vt[st..k]
+                    if dg::slice_eq(w, "text") || dg::slice_eq(w, "links") { got_any = true }
+                    else if (w.len > 1 && w[0] == 46 && is_all_alnum(w[1..w.len])) || is_mime_like(w) {
+                      installed.share_kinds.push(mc::sb_of(w)); got_any = true
+                    } else {
+                      let mut msg = StrBuf::new(); msg.push_str("`share=` says what may be shared into the app, and `"); msg.push_str(w); msg.push_str("` is none of it")
+                      eg::g_err(inout g, apos, "H431", msg.as_slice(), "words with spaces between: `text`, `links`, and the kinds of files: share=\"text links image/* .eml\""); msg.free()
+                    }
+                  }
+                  st = k + 1
+                }
+                k = k + 1
+              }
+              if got_any { installed.has_share = true }
+            } else {
+              eg::g_err(inout g, apos, "H431", "`share=` takes a string", "app \"Mail\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\"")
+            }
+          } else if dg::slice_eq(an, "handles") {
+            if vk == ast::EX_STR {
+              let mut st: usize = 0; let mut k: usize = 0
+              while k <= vt.len {
+                let ws = k >= vt.len || vt[k] == 32 || vt[k] == 9 || vt[k] == 10 || vt[k] == 13
+                if ws {
+                  if k > st && k <= vt.len {
+                    let w = vt[st..k]
+                    let web_plus = str_starts_with(w, "web+") && w.len > 4 && is_all_lower(w[4..w.len])
+                    if is_safe_scheme(w) || web_plus { installed.handles.push(mc::sb_of(w)) }
+                    else {
+                      let mut msg = StrBuf::new(); msg.push_str("`handles=` names the links the app opens, and a browser lets no site open `"); msg.push_str(w); msg.push_str("` links")
+                      eg::g_err(inout g, apos, "H431", msg.as_slice(), "a scheme a browser lets a site handle (`mailto`, `tel`, `webcal`, `xmpp`, …), or one of the app's own that begins `web+`: handles=\"mailto web+notes\""); msg.free()
+                    }
+                  }
+                  st = k + 1
+                }
+                k = k + 1
+              }
+            } else {
+              eg::g_err(inout g, apos, "H431", "`handles=` takes a string", "app \"Mail\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\"")
+            }
+          } else if dg::slice_eq(an, "opens") {
+            if vk == ast::EX_STR {
+              let mut st: usize = 0; let mut k: usize = 0
+              while k <= vt.len {
+                let ws = k >= vt.len || vt[k] == 32 || vt[k] == 9 || vt[k] == 10 || vt[k] == 13
+                if ws {
+                  if k > st && k <= vt.len {
+                    let w = vt[st..k]
+                    if w.len > 1 && w[0] == 46 && is_all_alnum(w[1..w.len]) {
+                      let mut lw = StrBuf::with_cap(w.len)
+                      let mut j: usize = 0
+                      while j < w.len { let b = w[j]; lw.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b }); j = j + 1 }
+                      installed.opens.push(move lw)
+                    } else {
+                      let mut msg = StrBuf::new(); msg.push_str("`opens=` names the endings of the files the app opens, and `"); msg.push_str(w); msg.push_str("` is not one")
+                      eg::g_err(inout g, apos, "H431", msg.as_slice(), "endings with a dot, spaces between: opens=\".eml .mbox\""); msg.free()
+                    }
+                  }
+                  st = k + 1
+                }
+                k = k + 1
+              }
+            } else {
+              eg::g_err(inout g, apos, "H431", "`opens=` takes a string", "app \"Mail\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\"")
+            }
+          } else if dg::slice_eq(an, "shortcuts") {
+            if vk == ast::EX_STR {
+              let mut st: usize = 0; let mut k: usize = 0
+              while k <= vt.len {
+                if k >= vt.len || vt[k] == 59 {
+                  if k > st && k <= vt.len {
+                    let one = str_trim(vt[st..k])
+                    if one.len > 0 {
+                      let sep = str_find(one, ": ")
+                      let mut ok = false
+                      if sep < one.len {
+                        let nm = str_trim(one[0..sep])
+                        let ur = if sep + 2 <= one.len { str_trim(one[(sep + 2)..one.len]) } else { "" }
+                        if nm.len > 0 && ur.len > 0 && !str_contains(ur, " ") {
+                          installed.shortcuts.push(pwa::ShortcutRec { name: mc::sb_of(nm), url: mc::sb_of(ur) })
+                          ok = true
+                        }
+                      }
+                      if !ok {
+                        let mut msg = StrBuf::new(); msg.push_str("a shortcut is a name, `: ` and the address it opens, and `"); msg.push_str(one); msg.push_str("` is not")
+                        eg::g_err(inout g, apos, "H433", msg.as_slice(), "shortcuts=\"New message: #/compose; Inbox: #/inbox\" (`;` between them)"); msg.free()
+                      }
+                    }
+                  }
+                  st = k + 1
+                }
+                k = k + 1
+              }
+            } else {
+              eg::g_err(inout g, apos, "H433", "`shortcuts=` takes a string: names and the addresses they open",
+                "shortcuts=\"New message: #/compose; Inbox: #/inbox\"")
+            }
+          } else if dg::slice_eq(an, "edges") {
+            if vk == ast::EX_ID && dg::slice_eq(vt, "cover") { cfg.edges = true }
+            else {
+              eg::g_err(inout g, apos, "H188", "`edges=cover` is the one word `edges` takes: the page goes to the screen's edges, under a phone's notch and home bar",
+                "app \"Shop\" edges=cover, and keep what matters clear of them: padding-bottom=\"max(16px, env(safe-area-inset-bottom))\"; or leave it out")
+            }
+          } else if dg::slice_eq(an, "render") {
+            if vk == ast::EX_ID && dg::slice_eq(vt, "ahead") { cfg.ahead = mode != bt::MODE_SINGLE }
+            else if vk == ast::EX_ID && dg::slice_eq(vt, "page") { }
+            else {
+              eg::g_err(inout g, apos, "H335", "`render=` says where the page is first drawn: `ahead` (by the back end, as it is sent) or `page` (in the browser, as unsaid)",
+                "app \"Shop\" render=ahead")
+            }
+          } else if dg::slice_eq(an, "lang") {
+            if (vk == ast::EX_STR || vk == ast::EX_ID) && language_tag(vt) { cfg.lang.clear(); cfg.lang.push_str(vt) }
+            else {
+              eg::g_err(inout g, apos, "H231", "`lang=` is the language the page is written in, as a language tag",
+                "lang=\"de\", lang=\"pt-BR\", lang=\"zh-Hant\": a language's two or three letters, then a region or script after a `-`; unsaid, it is \"en\"")
+            }
+          } else if dg::slice_eq(an, "toasts") && (vk == ast::EX_STR || vk == ast::EX_ID) {
+            let mut ws = Buf<StrBuf>::new()
+            let mut st: usize = 0; let mut k: usize = 0
+            let mut edges_c: usize = 0; let mut sides_c: usize = 0
+            while k <= vt.len {
+              let is_ws = k >= vt.len || vt[k] == 32 || vt[k] == 9 || vt[k] == 10 || vt[k] == 13
+              if is_ws {
+                if k > st && k <= vt.len {
+                  let w = vt[st..k]
+                  let nw = if dg::slice_eq(w, "centre") { "center" } else { w }
+                  if dg::slice_eq(nw, "top") || dg::slice_eq(nw, "bottom") { edges_c = edges_c + 1 }
+                  else if dg::slice_eq(nw, "left") || dg::slice_eq(nw, "center") || dg::slice_eq(nw, "right") { sides_c = sides_c + 1 }
+                  ws.push(mc::sb_of(nw))
+                }
+                st = k + 1
+              }
+              k = k + 1
+            }
+            if ws.len == 0 || edges_c != 1 || sides_c != ws.len - 1 || ws.len > 2 {
+              let mut msg = StrBuf::new(); msg.push_str("`toasts=\""); msg.push_str(vt); msg.push_str("\"` is not a place for notes")
+              eg::g_err(inout g, apos, "H047", msg.as_slice(),
+                "an edge and a side: toasts=\"top\", \"top right\", \"bottom left\", \"bottom center\" (unsaid: \"bottom right\")"); msg.free()
+            }
+            let joined = mc::strbuf_join(ws.as_slice(), " ")
+            cfg.has_toasts = true; cfg.toasts.clear(); cfg.toasts.push_str(joined.as_slice())
+            joined.free(); ws.free()
+          } else {
+            let mut msg = StrBuf::new(); msg.push_str("`app` has no setting `"); msg.push_str(an); msg.push_byte(96)
+            eg::g_err(inout g, apos, "H047", msg.as_slice(),
+              "settings: accent=#rrggbb scheme=dark (or light) lang=\"de\" toasts=\"top right\" edges=cover routes=paths base=\"/shop/\" agents=off writes=confirmed timeout=30000 usage=on faults=off policy=strict update=ask description=\"…\" image=\"share.png\" url=\"https://…\" id=\"mail\" scope=\"/\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\" shortcuts=\"New: #/new\"")
+            msg.free()
+          }
+        }
+        ai = ai + 1
+      }
+    }
+    i = i + 1
+  }
+
+  if !has_policy && has_lists {
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(lists_name.as_slice()); msg.push_str("=` is a list of the strict policy, and this app does not say `policy=strict`")
+    eg::g_err(inout g, lists_pos, "H366", msg.as_slice(),
+      "app \"Mail\" policy=strict connect=\"https://api.example.com\"; without the policy a page may ask anywhere")
+    msg.free()
+  }
+  if !installed.has_share && installed.handles.len == 0 && installed.opens.len == 0 {
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+        let fu = a.items[iu].ref1 as usize
+        if fu < a.funcs.len && str_starts_with(ast::ast_slice(a, a.funcs[fu].name), "on$app$handed$") {
+          eg::g_err(inout g, dg::pos_new(a.funcs[fu].pos_line, a.funcs[fu].pos_col), "H434",
+            "`on app.handed` hears what is shared into the installed app, the links it handles and the files it opens, and this app takes none of them",
+            "app \"Mail\" share=\"text links image/*\" handles=\"mailto\" opens=\".eml\" (any of the three)")
+        }
+      }
+      i = i + 1
+    }
+  }
+  if !said.ask_said {
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+        let fu = a.items[iu].ref1 as usize
+        if fu < a.funcs.len && str_starts_with(ast::ast_slice(a, a.funcs[fu].name), "on$app$update$") {
+          eg::g_err(inout g, dg::pos_new(a.funcs[fu].pos_line, a.funcs[fu].pos_col), "H369",
+            "`on app.update` hears of a build that waits to be asked for, and this app's builds take over by themselves",
+            "app \"Mail\" update=ask")
+        }
+      }
+      i = i + 1
+    }
+  }
+  if has_ask && cfg.ahead {
+    eg::g_err(inout g, ask_pos, "H368",
+      "`update=ask` keeps the build a person agreed to, and `render=ahead` has the back end draw each page as it is asked for: an app says one or the other",
+      "leave out `render=ahead` (the page is then drawn in the browser, from the build it keeps), or `update=ask`")
+  }
+  if has_ask && has_offline_off {
+    eg::g_err(inout g, offline_pos, "H368",
+      "`update=ask` relies on the offline service worker to hold a build, and `offline=off` turns that worker off",
+      "leave out `offline=off`, or leave out `update=ask`")
+  }
+  if cfg.has_base && !g.paths {
+    eg::g_err(inout g, base_pos, "H247",
+      "`base=` is where the page lives, for routes that are paths: this app's are after `#`",
+      "app \"Shop\" routes=paths base=\"/shop/\"; a page whose routes are after `#` finds its files beside itself, wherever it is")
+  }
+}
+
+pub fn heavy_param(a: ast::AstArena, body_id: u32, name: Slice<u8>, idx: usize, depth: usize) -> bool {
+  if depth > 32 { return false }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), name) {
+          let ps = a.funcs[fu].params
+          if idx < ps.len as usize {
+            let pu = (ps.off as usize) + idx
+            if pu < a.params.len && a.params[pu].ty != ast::NO_ID {
+              let tu = a.params[pu].ty as usize
+              if tu < a.tys.len && a.tys[tu].kind == ast::TY_NAME {
+                let tn = ast::ast_slice(a, a.tys[tu].name)
+                if dg::slice_eq(tn, "number") || dg::slice_eq(tn, "int") || dg::slice_eq(tn, "string") || dg::slice_eq(tn, "bool") {
+                  return false
+                }
+              }
+            }
+          }
+          return true
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        if heavy_param(a, it.ref1, name, idx, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}

@@ -1,0 +1,298 @@
+// The zip battery: DEFLATE with its wrappers (`flate`), and the `.zip` container over it.
+
+use "pkg:rt/flate/core.fl" as fl
+use "pkg:rt/rt.fl"
+
+// Errors, over those of `flate` (1 damaged, 2 short, 3 memory, 6 checksum).
+/// No end-of-archive record: this is something else.
+const NOT_ZIP: u32 = 4
+/// Encryption, zip64, several disks, or a method other than store and deflate.
+const UNSUPPORTED: u32 = 5
+/// Over 65,535 files or 4 GiB: that needs zip64, which is not written.
+const TOO_LARGE: u32 = 7
+
+/// The most one buffer may hold.
+const MOST: usize = 0x7fffffff
+
+fn push16(inout b: Buf<u8>, v: u32) with { Alloc } { b.push(v as u8); b.push((v >> 8) as u8) }
+
+fn push32(inout b: Buf<u8>, v: u32) with { Alloc } {
+  b.push(v as u8); b.push((v >> 8) as u8); b.push((v >> 16) as u8); b.push((v >> 24) as u8)
+}
+
+/// (0 past the end: those who read there have looked first.)
+fn u16_at(d: Slice<u8>, at: usize) -> usize {
+  if at + 1 < d.len && at < d.len { return (d[at] as usize) | ((d[at + 1] as usize) << 8) }
+  0
+}
+
+fn u32_at(d: Slice<u8>, at: usize) -> u32 {
+  if at <= d.len && at + 4 <= d.len { return d.load_u32_le(at) }
+  0
+}
+
+fn fits(d: Slice<u8>, at: usize, n: usize) -> bool { at + n <= d.len }
+
+/// The part of `d` from `at` on, `n` long (it fits).
+fn part(d: Slice<u8>, at: usize, n: usize) -> Slice<u8> {
+  let to = min(at + n, d.len)
+  d[min(at, to)..to]
+}
+
+// Files cross the wasm boundary as a frame: a u32 count, then for each file a u32 name length, the
+// name (UTF-8), a u32 data length, the data. All integers little-endian.
+
+/// Whether a frame is whole.
+fn whole(d: Slice<u8>) -> bool {
+  if !fits(d, 0, 4) { return false }
+  let mut at: usize = 4
+  for _i in 0..u32_at(d, 0) {
+    for _part in 0..2 {
+      if !fits(d, at, 4) { return false }
+      at = at + 4 + (u32_at(d, at) as usize)
+      if at > d.len { return false }
+    }
+  }
+  true
+}
+
+/// A zip of the files in `files` (a frame). `time` is the MS-DOS date and time every entry
+/// carries: date in the high 16 bits.
+fn pack(files: Slice<u8>, time: u32, level: u32) -> fl::Made with { Alloc } {
+  let mut out = Buf<u8>::new()
+  let mut dir = Buf<u8>::new()
+  defer { dir.free() }
+  if !whole(files) { return fl::Made { err: fl::SHORT, buf: out } }
+  let count = u32_at(files, 0)
+  if count > 0xffff { return fl::Made { err: TOO_LARGE, buf: out } }
+  let mut at: usize = 4
+  for _i in 0..count {
+    let nl = u32_at(files, at) as usize
+    let name = part(files, at + 4, nl)
+    at = at + 4 + nl
+    let dl = u32_at(files, at) as usize
+    let data = part(files, at + 4, dl)
+    at = at + 4 + dl
+    let packed = fl::deflate(data, level)
+    let smaller = packed.len < dl
+    let size = if smaller { packed.len } else { dl }
+    let start = out.len
+    if nl > 0xffff || dl > 0xfffffffe || start + size > 0xfffffffe {
+      packed.free()
+      return fl::Made { err: TOO_LARGE, buf: out }
+    }
+    // What the local header and the directory entry share: version needed, flags (bit 11: the
+    // name is UTF-8), method, time, date, CRC, both sizes, name length, extra length.
+    push32(inout out, 0x04034b50)
+    let head = out.len
+    push32(inout out, 0x08000014)
+    push16(inout out, if smaller { 8 } else { 0 })
+    push32(inout out, time)
+    push32(inout out, fl::crc32(data))
+    push32(inout out, size as u32)
+    push32(inout out, dl as u32)
+    push16(inout out, nl as u32)
+    push16(inout out, 0)
+    push32(inout dir, 0x02014b50)
+    push16(inout dir, 20)
+    if head <= out.len { dir.extend_slice(out.slice(head, out.len)) }
+    // No comment, disk 0, no attributes, then where the entry starts.
+    push32(inout dir, 0); push32(inout dir, 0); push16(inout dir, 0)
+    push32(inout dir, start as u32)
+    dir.extend_slice(name)
+    out.extend_slice(name)
+    if smaller { out.extend_slice(packed.as_slice()) } else { out.extend_slice(data) }
+    packed.free()
+  }
+  let from = out.len
+  if from + dir.len > 0xfffffffe { return fl::Made { err: TOO_LARGE, buf: out } }
+  out.extend_slice(dir.as_slice())
+  push32(inout out, 0x06054b50)
+  push32(inout out, 0)
+  push16(inout out, count)
+  push16(inout out, count)
+  push32(inout out, dir.len as u32)
+  push32(inout out, from as u32)
+  push16(inout out, 0)
+  fl::Made { err: fl::OK, buf: out }
+}
+
+/// One file of the archive, from its directory entry at `at`, onto the frame `out`. Says where the
+/// next entry is; or `err` is set.
+fn unpack_one(zip: Slice<u8>, at: usize, inout out: Buf<u8>, inout kept: u32, inout err: u32) -> usize with { Alloc } {
+  if !fits(zip, at, 4) || u32_at(zip, at) != 0x02014b50 { err = fl::DAMAGED; return at }
+  if !fits(zip, at, 46) { err = fl::SHORT; return at }
+  let flags = u16_at(zip, at + 8)
+  let method = u16_at(zip, at + 10)
+  let crc = u32_at(zip, at + 16)
+  let packed = u32_at(zip, at + 20) as usize
+  let size = u32_at(zip, at + 24) as usize
+  let nl = u16_at(zip, at + 28)
+  let local = u32_at(zip, at + 42) as usize
+  if !fits(zip, at, 46 + nl) { err = fl::SHORT; return at }
+  let name = part(zip, at + 46, nl)
+  let next = at + 46 + nl + u16_at(zip, at + 30) + u16_at(zip, at + 32)
+  if (flags & 1) != 0 || packed == 0xffffffff || size == 0xffffffff || local == 0xffffffff { err = UNSUPPORTED; return at }
+  let tail = name.len - 1
+  if tail < name.len && name[tail] == b'/' { return next }
+  // The local header has its own name and extra lengths; the data follows them.
+  if !fits(zip, local, 4) || u32_at(zip, local) != 0x04034b50 { err = fl::DAMAGED; return at }
+  if !fits(zip, local, 30) { err = fl::SHORT; return at }
+  let from = local + 30 + u16_at(zip, local + 26) + u16_at(zip, local + 28)
+  if !fits(zip, from, packed) { err = fl::SHORT; return at }
+  let body = part(zip, from, packed)
+  if out.len + 8 + nl + size > MOST { err = fl::MEMORY; return at }
+  push32(inout out, nl as u32)
+  out.extend_slice(name)
+  push32(inout out, size as u32)
+  let start = out.len
+  if method == 0 { out.extend_slice(body) }
+  else if method == 8 { let _used = fl::inflate_into(body, inout out, inout err) }
+  else { err = UNSUPPORTED }
+  if err != fl::OK { return at }
+  if start <= out.len && (out.len - start != size || fl::crc32(out.slice(start, out.len)) != crc) { err = fl::CHECKSUM; return at }
+  kept = kept + 1
+  next
+}
+
+/// The files of a zip, as a frame. Directories are left out; every file's CRC is checked.
+fn unpack(zip: Slice<u8>) -> fl::Made with { Alloc } {
+  let mut out = Buf<u8>::new()
+  // The end record is the last thing in the file, bar a comment of up to 64 KiB.
+  if zip.len < 22 { return fl::Made { err: NOT_ZIP, buf: out } }
+  let mut end = zip.len - 22
+  let floor = if end > 0xffff { end - 0xffff } else { 0 }
+  while u32_at(zip, end) != 0x06054b50 {
+    if end == floor { return fl::Made { err: NOT_ZIP, buf: out } }
+    end = end - 1
+  }
+  let count = u16_at(zip, end + 10)
+  let mut at = u32_at(zip, end + 16) as usize
+  if u16_at(zip, end + 4) != 0 || count == 0xffff || at == 0xffffffff { return fl::Made { err: UNSUPPORTED, buf: out } }
+  push32(inout out, 0)
+  let mut kept: u32 = 0
+  let mut err = fl::OK
+  for _i in 0..count {
+    if err == fl::OK { at = unpack_one(zip, at, inout out, inout kept, inout err) }
+  }
+  if out.len >= 4 { out.store_u32_le(0, kept) }
+  fl::Made { err: err, buf: out }
+}
+
+/// One step of a raw DEFLATE stream inflated a piece at a time (`flate`'s `inflate_more`). In: the
+/// most to give (u32), the state's length (u32), the state, then the piece. Out: how much of the
+/// piece was used (u32), whether the stream ended (u32), the CRC-32 of all it has given (u32), how
+/// many bytes that is (u32 low, u32 high), the new state's length (u32), the state, then what it
+/// gave.
+fn more(d: Slice<u8>) -> fl::Made with { Alloc } {
+  let n = u32_at(d, 4) as usize
+  if !fits(d, 0, 8) || !fits(d, 8, n) { return fl::Made { err: fl::DAMAGED, buf: Buf<u8>::new() } }
+  let s = fl::inflate_more(part(d, 8, n), part(d, 8 + n, d.len - 8 - n), u32_at(d, 0) as usize)
+  let err = s.err
+  let mut out = Buf<u8>::new()
+  if err == fl::OK {
+    out.resize(24 + s.state.len + s.out.len, 0)
+    out.clear()
+    push32(inout out, s.used as u32)
+    push32(inout out, if s.done { 1 } else { 0 })
+    push32(inout out, s.crc)
+    push32(inout out, (s.total & 0xffffffff) as u32)
+    push32(inout out, (s.total >> 32) as u32)
+    push32(inout out, s.state.len as u32)
+    out.extend_slice(s.state.as_slice())
+    out.extend_slice(s.out.as_slice())
+  }
+  s.free()
+  fl::Made { err: err, buf: out }
+}
+
+/// `op`: 0 deflate, 1 inflate, 2 gzip, 3 gunzip, 4 pack (`arg` is the DOS date and time), 5 unpack,
+/// 6 zlib, 7 unzlib, 8 inflate a piece of a stream (`more`). Returns 0, or an error's number.
+@export
+pub fn run(op: u32, data: Slice<u8>, arg: u32) -> u32 with { Alloc, Ffi } {
+  if op == 0 { rt_give(move fl::deflate(data, 6)); return 0 }
+  if op == 2 { rt_give(move fl::gzip(data, 6)); return 0 }
+  if op == 6 { rt_give(move fl::zlib(data, 6)); return 0 }
+  if op == 1 { return done(move fl::inflate(data)) }
+  if op == 3 { return done(move fl::gunzip(data)) }
+  if op == 4 { return done(move pack(data, arg, 6)) }
+  if op == 5 { return done(move unpack(data)) }
+  if op == 8 { return done(move more(data)) }
+  done(move fl::unzlib(data))
+}
+
+fn done(move m: fl::Made) -> u32 with { Alloc, Ffi } {
+  let err = m.err
+  if err != fl::OK { m.free(); return err }
+  rt_leave(m.buf.as_slice())
+  consume(move m)
+  0
+}
+
+test "zip pack/unpack and streaming inflate_more roundtrip" {
+  provide { Alloc } {
+    // Frame with 1 file: "hello.txt" -> "hello flint zip world! hello flint zip world!"
+    let name: Slice<u8> = "hello.txt"
+    let payload: Slice<u8> = "hello flint zip world! hello flint zip world!"
+    let mut frame = Buf<u8>::new()
+    push32(inout frame, 1)
+    push32(inout frame, name.len as u32)
+    frame.extend_slice(name)
+    push32(inout frame, payload.len as u32)
+    frame.extend_slice(payload)
+
+    let packed = pack(frame.as_slice(), 0, 6)
+    check packed.err == fl::OK
+    let unpacked = unpack(packed.buf.as_slice())
+    check unpacked.err == fl::OK
+    check unpacked.buf.len == frame.len
+    let mut i: usize = 0
+    while i < frame.len && i < unpacked.buf.len {
+      check frame[i] == unpacked.buf[i]
+      i = i + 1
+    }
+    packed.free()
+    unpacked.free()
+    frame.free()
+
+    // Streaming inflate_more on 3-byte chunks of deflated payload
+    let def = fl::deflate(payload, 6)
+    let mut st = Buf<u8>::new()
+    let mut got = Buf<u8>::new()
+    let mut pos: usize = 0
+    let mut done = false
+    while !done {
+      let end = if pos + 3 < def.len { pos + 3 } else { def.len }
+      let mut req = Buf<u8>::new()
+      push32(inout req, 16)
+      push32(inout req, st.len as u32)
+      req.extend_slice(st.as_slice())
+      if pos <= end && end <= def.len {
+        req.extend_slice(def.slice(pos, end))
+      }
+      let step = more(req.as_slice())
+      req.free()
+      check step.err == fl::OK
+      let used = u32_at(step.buf.as_slice(), 0) as usize
+      let is_done = u32_at(step.buf.as_slice(), 4) != 0
+      let new_st_len = u32_at(step.buf.as_slice(), 20) as usize
+      st.clear()
+      if 24 + new_st_len <= step.buf.len {
+        st.extend_slice(step.buf.slice(24, 24 + new_st_len))
+        got.extend_slice(step.buf.slice(24 + new_st_len, step.buf.len))
+      }
+      step.free()
+      pos = pos + used
+      done = is_done
+    }
+    check got.len == payload.len
+    i = 0
+    while i < payload.len && i < got.len {
+      check got[i] == payload[i]
+      i = i + 1
+    }
+    st.free()
+    got.free()
+    def.free()
+  }
+}

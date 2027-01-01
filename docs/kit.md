@@ -32,7 +32,7 @@ column gap=12 padding=24 max-width=420
 A kit component is an ordinary Mote component, written in Mote
 (`kit/*.mote`), built into the compiler. Nothing is imported: **a capitalised
 tag that the page does not declare itself is looked for in the kit**
-(`compiler/src/build.rs`, `with_kit`).
+(`compiler-fl/build_prep.fl`, `with_kit`).
 
 - **A page carries only the components it uses**, and the ones those use.
 - **A page's own component of the same name takes the kit's place**, for
@@ -276,14 +276,14 @@ A new everyday component: a line in "The everyday components" here. A new
 family: its own section in the page for its source file (`kit/base.md`,
 `kit/more.md`, …), and its name in the index row. A new source file: a new
 page under `kit/`, a row in the index, and its name in `KIT` in
-`compiler/src/build.rs`.
+`compiler-fl/build.fl`.
 
 ## In the source
 
 | What | Where |
 |---|---|
 | The components | `kit/kit.mote`, `base.mote`, `more.mote`, `chat.mote`, `ai.mote`, `flow.mote`, `code.mote` |
-| Embedding the kit, taking only what is used | `compiler/src/build.rs`: `KIT`, `with_kit` |
-| A kit component sees only its own names | `compiler/src/types.rs` (`Checker::body`, `built_in`); `compiler/src/emit.rs` (`Gen::items`, `wall`) |
-| Components, props, slots | `compiler/src/view.rs`: `Gen::instance` |
+| Embedding the kit, taking only what is used | `compiler-fl/runtime_embed.fl` (written by `gen_embed.mjs`), `build_prep.fl`: `with_kit` |
+| A kit component sees only its own names | `compiler-fl/types.fl` (`check_body`, `built_in`); `compiler-fl/view.fl` (`emit_items`) |
+| Components, props, slots | `compiler-fl/view.fl`: `v_instance` |
 | Recorded behaviour | `tests/kit.real.mjs`, `tests/kit_*.real.mjs` (run by `tests/all.sh real_kit real_kitall`) |

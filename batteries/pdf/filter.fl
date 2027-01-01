@@ -1,0 +1,490 @@
+// PDF stream filters (ISO 32000-1, 7.4): Flate, LZW, ASCII85, ASCIIHex, RunLength,
+// and TIFF/PNG predictors.
+
+use "pkg:rt/flate/core.fl" as fl
+use "./json.fl" as js
+use "./obj.fl" as obj
+
+pub struct FilterSpec {
+  pub name_id: usize,  // OBJ_NAME node in ObjArena
+  pub parms_id: usize, // OBJ_DICT node in ObjArena (or OBJ_NONE)
+}
+
+pub fn filter_spec(name_id: usize, parms_id: usize) -> FilterSpec {
+  FilterSpec { name_id: name_id, parms_id: parms_id }
+}
+
+pub linear struct Decoded {
+  pub ok: bool,
+  pub err_code: u8,
+  pub data: Buf<u8>,
+  pub has_stopped: bool,
+  pub stopped_name_id: usize,
+  pub stopped_parms_id: usize,
+}
+
+impl Decoded {
+  pub fn drop(move self) with { Alloc } {
+    self.data.free()
+  }
+}
+
+/// Compress bytes with zlib (FlateDecode, level 6).
+pub fn zlib_pack(data: Slice<u8>) -> Buf<u8> with { Alloc } { fl::zlib(data, 6) }
+
+/// IEEE CRC-32 (used by PNG writer).
+pub fn crc32_of(data: Slice<u8>) -> u32 { fl::crc32(data) }
+
+/// Inflate with or without zlib wrapper; keeps partial output on damaged streams.
+pub fn flate_decode(d: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let wrapped = d.len >= 2 && (d[0] & 15) == 8 && ((d[0] as u32) * 256 + (d[1] as u32)) % 31 == 0
+  let mut out = Buf<u8>::new()
+  let mut err: u32 = 0
+  if wrapped && d.len >= 2 { let _used = fl::inflate_into(d[2..d.len], inout out, inout err) }
+  if out.len == 0 { let _used = fl::inflate_into(d, inout out, inout err) }
+  out
+}
+
+struct LzwEntry {
+  start: usize,
+  len: usize,
+}
+
+/// LZW (7.4.4) with codes of 9 to 12 bits.
+pub fn lzw_decode(d: Slice<u8>, early: bool) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::new()
+  let mut table = Buf<LzwEntry>::with_cap(4096)
+  defer { table.free() }
+  let mut i: usize = 0
+  while i < 258 { table.push(LzwEntry { start: 0, len: 0 }); i = i + 1 }
+  let mut width: u32 = 9
+  let mut bits: u32 = 0
+  let mut n: u32 = 0
+  let mut has_prev = false
+  let mut prev_start: usize = 0
+  let mut prev_len: usize = 0
+  let mut at: usize = 0
+  while true {
+    while n < width && at < d.len {
+      bits = (bits << 8) | (d[at] as u32)
+      n = n + 8
+      at = at + 1
+    }
+    if n < width { break }
+    let shift = n - width
+    let mask = ((1 as u32) << width) - 1
+    let code = ((bits >> shift) & mask) as usize
+    n = n - width
+    if code == 256 {
+      table.clear()
+      i = 0
+      while i < 258 { table.push(LzwEntry { start: 0, len: 0 }); i = i + 1 }
+      width = 9
+      has_prev = false
+      continue
+    }
+    if code == 257 { break }
+    let start = out.len
+    if code < 256 {
+      out.push(code as u8)
+    } else if code < table.len {
+      let e = table[code]
+      let mut k: usize = 0
+      while k < e.len {
+        let idx = e.start + k
+        if idx < out.len {
+          let b = out[idx]
+          out.push(b)
+        }
+        k = k + 1
+      }
+    } else if has_prev {
+      let mut k: usize = 0
+      while k < prev_len {
+        let idx = prev_start + k
+        if idx < out.len {
+          let b = out[idx]
+          out.push(b)
+        }
+        k = k + 1
+      }
+      if prev_start < out.len {
+        let b = out[prev_start]
+        out.push(b)
+      }
+    } else {
+      break
+    }
+    if has_prev && table.len < 4096 && start >= prev_len {
+      table.push(LzwEntry { start: start - prev_len, len: prev_len + 1 })
+    }
+    has_prev = true
+    prev_start = start
+    prev_len = out.len - start
+    let grow = table.len + (if early { 1 } else { 0 })
+    if grow >= 2048 { width = 12 }
+    else if grow >= 1024 { width = 11 }
+    else if grow >= 512 { width = 10 }
+    else { width = 9 }
+  }
+  out
+}
+
+pub fn ascii85_decode(d: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::new()
+  let mut group: [5]u32 = [0; 5]
+  let mut k: usize = 0
+  let mut i: usize = 0
+  if d.len >= 2 && d[0] == 60 && d[1] == 126 { i = 2 } // "<~"
+  while i < d.len {
+    let c = d[i]
+    i = i + 1
+    if c == 126 { break } // '~'
+    if c == 122 && k == 0 { // 'z'
+      out.push(0); out.push(0); out.push(0); out.push(0)
+    } else if c >= 33 && c <= 117 {
+      if k < 5 { group[k] = (c - 33) as u32 }
+      k = k + 1
+      if k == 5 {
+        let mut v: u32 = 0
+        let mut g: usize = 0
+        while g < 5 {
+          v = (v * 85 + group[g]) & 0xffffffff
+          g = g + 1
+        }
+        out.push(((v >> 24) & 255) as u8)
+        out.push(((v >> 16) & 255) as u8)
+        out.push(((v >> 8) & 255) as u8)
+        out.push((v & 255) as u8)
+        k = 0
+      }
+    }
+  }
+  if k > 1 {
+    let mut g = k
+    while g < 5 { group[g] = 84; g = g + 1 }
+    let mut v: u32 = 0
+    g = 0
+    while g < 5 {
+      v = (v * 85 + group[g]) & 0xffffffff
+      g = g + 1
+    }
+    let bytes: [4]u8 = [
+      ((v >> 24) & 255) as u8,
+      ((v >> 16) & 255) as u8,
+      ((v >> 8) & 255) as u8,
+      (v & 255) as u8,
+    ]
+    g = 0
+    while g + 1 < k && g < 4 {
+      out.push(bytes[g])
+      g = g + 1
+    }
+  }
+  out
+}
+
+pub fn ascii_hex_decode(d: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::new()
+  let mut has_half = false
+  let mut half: u8 = 0
+  let mut i: usize = 0
+  while i < d.len {
+    let c = d[i]
+    i = i + 1
+    if c == 62 { break } // '>'
+    let mut v: i32 = -1
+    if c >= 48 && c <= 57 { v = (c - 48) as i32 }
+    else if c >= 97 && c <= 102 { v = (c - 97 + 10) as i32 }
+    else if c >= 65 && c <= 70 { v = (c - 65 + 10) as i32 }
+    if v >= 0 {
+      if has_half {
+        out.push((half << 4) | (v as u8))
+        has_half = false
+      } else {
+        half = v as u8
+        has_half = true
+      }
+    }
+  }
+  if has_half { out.push(half << 4) }
+  out
+}
+
+pub fn run_length_decode(d: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::new()
+  let mut i: usize = 0
+  while i < d.len {
+    let n = d[i] as usize
+    i = i + 1
+    if n == 128 { break }
+    if n < 128 {
+      let mut end = i + n + 1
+      if end > d.len { end = d.len }
+      if i <= d.len && end >= i && end <= d.len {
+        out.extend_slice(d[i..end])
+      }
+      i = end
+    } else if i < d.len {
+      let b = d[i]
+      let rep = 257 - n
+      let mut k: usize = 0
+      while k < rep { out.push(b); k = k + 1 }
+      i = i + 1
+    }
+  }
+  out
+}
+
+fn abs_i32(x: i32) -> i32 {
+  if x < 0 { return 0 - x }
+  x
+}
+
+fn predict(arena: obj::ObjArena, move d_in: Buf<u8>, parms_id: usize) -> Buf<u8> with { Alloc } {
+  let mut predictor: i64 = 1
+  if let Option::Some(v) = obj::obj_as_int(arena, obj::dict_get(arena, parms_id, "Predictor")) { predictor = v }
+  if predictor <= 1 { return d_in }
+
+  let mut colors_i: i64 = 1
+  if let Option::Some(v) = obj::obj_as_int(arena, obj::dict_get(arena, parms_id, "Colors")) { colors_i = v }
+  if colors_i < 1 { colors_i = 1 }
+  if colors_i > 32 { colors_i = 32 }
+  let colors = colors_i as usize
+
+  let mut bpc_i: i64 = 8
+  if let Option::Some(v) = obj::obj_as_int(arena, obj::dict_get(arena, parms_id, "BitsPerComponent")) { bpc_i = v }
+  if bpc_i < 1 { bpc_i = 1 }
+  if bpc_i > 16 { bpc_i = 16 }
+  let bpc = bpc_i as usize
+
+  let mut cols_i: i64 = 1
+  if let Option::Some(v) = obj::obj_as_int(arena, obj::dict_get(arena, parms_id, "Columns")) { cols_i = v }
+  if cols_i < 1 { cols_i = 1 }
+  if cols_i > 1048576 { cols_i = 1048576 }
+  let columns = cols_i as usize
+
+  let bpp = (colors * bpc + 7) / 8
+  let row = (colors * bpc * columns + 7) / 8
+  if row == 0 { return d_in }
+
+  if predictor == 2 {
+    let mut d = d_in
+    if bpc == 8 {
+      let mut base: usize = 0
+      while base < d.len {
+        let mut rlen = row
+        if base + rlen > d.len { rlen = d.len - base }
+        let mut i = bpp
+        while i < rlen {
+          let dst_i = base + i
+          let src_i = base + i - bpp
+          if dst_i < d.len && src_i < d.len {
+            d[dst_i] = ((d[dst_i] as u32 + d[src_i] as u32) & 255) as u8
+          }
+          i = i + 1
+        }
+        base = base + row
+      }
+    } else if bpc == 16 {
+      let mut base: usize = 0
+      while base < d.len {
+        let mut rlen = row
+        if base + rlen > d.len { rlen = d.len - base }
+        let mut i = bpp
+        while i + 1 < rlen {
+          let dst_i = base + i
+          let src_i = base + i - bpp
+          if dst_i < d.len && src_i < d.len && dst_i + 1 < d.len && src_i + 1 < d.len {
+            let v1 = ((d[dst_i] as u32) << 8) | (d[dst_i + 1] as u32)
+            let v2 = ((d[src_i] as u32) << 8) | (d[src_i + 1] as u32)
+            let v = (v1 + v2) & 0xffff
+            d[dst_i] = ((v >> 8) & 255) as u8
+            d[dst_i + 1] = (v & 255) as u8
+          }
+          i = i + 2
+        }
+        base = base + row
+      }
+    }
+    return d
+  }
+
+  let mut out = Buf<u8>::with_cap(d_in.len)
+  let mut prior = Buf<u8>::zeros(row)
+  let mut cur = Buf<u8>::zeros(row)
+  defer { prior.free(); cur.free(); d_in.free() }
+  let stride = row + 1
+  let mut base: usize = 0
+  while base < d_in.len {
+    let rem = d_in.len - base
+    if rem < 2 { break }
+    let kind = d_in[base]
+    let mut i: usize = 0
+    while i < row && i < cur.len {
+      let si = base + 1 + i
+      if si < d_in.len { cur[i] = d_in[si] } else { cur[i] = 0 }
+      i = i + 1
+    }
+    i = 0
+    while i < row && i < cur.len {
+      let a: i32 = if i >= bpp && i - bpp < cur.len { cur[i - bpp] as i32 } else { 0 }
+      let b: i32 = if i < prior.len { prior[i] as i32 } else { 0 }
+      let c: i32 = if i >= bpp && i - bpp < prior.len { prior[i - bpp] as i32 } else { 0 }
+      let mut add: i32 = 0
+      if kind == 1 { add = a }
+      else if kind == 2 { add = b }
+      else if kind == 3 { add = (a + b) / 2 }
+      else if kind == 4 {
+        let p = a + b - c
+        let pa = abs_i32(p - a)
+        let pb = abs_i32(p - b)
+        let pc = abs_i32(p - c)
+        if pa <= pb && pa <= pc { add = a }
+        else if pb <= pc { add = b }
+        else { add = c }
+      }
+      if i < cur.len {
+        cur[i] = ((cur[i] as i32 + add) & 255) as u8
+      }
+      i = i + 1
+    }
+    out.extend_slice(cur.as_slice())
+    i = 0
+    while i < row && i < prior.len && i < cur.len {
+      prior[i] = cur[i]
+      i = i + 1
+    }
+    base = base + stride
+  }
+  out
+}
+
+fn copy_slice(s: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut b = Buf<u8>::with_cap(s.len)
+  b.extend_slice(s)
+  b
+}
+
+/// Decode `data` through each filter in `filters`.
+pub fn decode(arena: obj::ObjArena, data: Slice<u8>, filters: Slice<FilterSpec>) -> Decoded with { Alloc } {
+  let mut has_cur = false
+  let mut cur = Buf<u8>::new()
+  let mut nbuf = Buf<u8>::new()
+  defer { nbuf.free() }
+  let mut i: usize = 0
+  while i < filters.len {
+    let f = filters[i]
+    nbuf.clear()
+    let _ = obj::obj_push_name(arena, f.name_id, inout nbuf)
+    let name = nbuf.as_slice()
+    let input = if has_cur { cur.as_slice() } else { data }
+
+    if js::slice_eq(name, "FlateDecode") || js::slice_eq(name, "Fl") {
+      let dec = flate_decode(input)
+      let next = predict(arena, move dec, f.parms_id)
+      cur.clear(); cur.extend_slice(next.as_slice()); next.free()
+      has_cur = true
+    } else if js::slice_eq(name, "LZWDecode") || js::slice_eq(name, "LZW") {
+      let mut early_i: i64 = 1
+      if let Option::Some(v) = obj::obj_as_int(arena, obj::dict_get(arena, f.parms_id, "EarlyChange")) { early_i = v }
+      let dec = lzw_decode(input, early_i != 0)
+      let next = predict(arena, move dec, f.parms_id)
+      cur.clear(); cur.extend_slice(next.as_slice()); next.free()
+      has_cur = true
+    } else if js::slice_eq(name, "ASCII85Decode") || js::slice_eq(name, "A85") {
+      let next = ascii85_decode(input)
+      cur.clear(); cur.extend_slice(next.as_slice()); next.free()
+      has_cur = true
+    } else if js::slice_eq(name, "ASCIIHexDecode") || js::slice_eq(name, "AHx") {
+      let next = ascii_hex_decode(input)
+      cur.clear(); cur.extend_slice(next.as_slice()); next.free()
+      has_cur = true
+    } else if js::slice_eq(name, "RunLengthDecode") || js::slice_eq(name, "RL") {
+      let next = run_length_decode(input)
+      cur.clear(); cur.extend_slice(next.as_slice()); next.free()
+      has_cur = true
+    } else if js::slice_eq(name, "Crypt") {
+      if !has_cur {
+        cur.clear(); cur.extend_slice(data)
+        has_cur = true
+      }
+    } else if js::slice_eq(name, "DCTDecode") || js::slice_eq(name, "DCT")
+      || js::slice_eq(name, "JPXDecode")
+      || js::slice_eq(name, "CCITTFaxDecode") || js::slice_eq(name, "CCF")
+      || js::slice_eq(name, "JBIG2Decode") {
+      if !has_cur {
+        cur.clear(); cur.extend_slice(data)
+      }
+      return Decoded {
+        ok: true,
+        err_code: 0,
+        data: cur,
+        has_stopped: true,
+        stopped_name_id: f.name_id,
+        stopped_parms_id: f.parms_id,
+      }
+    } else {
+      cur.free()
+      return Decoded {
+        ok: false,
+        err_code: 1,
+        data: Buf<u8>::new(),
+        has_stopped: false,
+        stopped_name_id: obj::OBJ_NONE,
+        stopped_parms_id: obj::OBJ_NONE,
+      }
+    }
+    i = i + 1
+  }
+  if !has_cur {
+    cur.clear(); cur.extend_slice(data)
+  }
+  Decoded {
+    ok: true,
+    err_code: 0,
+    data: cur,
+    has_stopped: false,
+    stopped_name_id: obj::OBJ_NONE,
+    stopped_parms_id: obj::OBJ_NONE,
+  }
+}
+
+/// Extract direct (non-indirect) filter specs from a dict (used for XRef streams before Doc is ready).
+pub fn filters_of_direct(arena: obj::ObjArena, dict_id: usize) -> Buf<FilterSpec> with { Alloc } {
+  let mut out = Buf<FilterSpec>::new()
+  let f = obj::dict_get(arena, dict_id, "Filter")
+  let mut p = obj::dict_get(arena, dict_id, "DecodeParms")
+  if obj::obj_kind(arena, p) == obj::OBJ_NULL {
+    p = obj::dict_get(arena, dict_id, "DP")
+  }
+  let fk = obj::obj_kind(arena, f)
+  if fk == obj::OBJ_NAME {
+    let mut pid = obj::OBJ_NONE
+    let pk = obj::obj_kind(arena, p)
+    if pk == obj::OBJ_DICT { pid = p }
+    else if pk == obj::OBJ_ARR && obj::obj_arr_len(arena, p) > 0 {
+      let x = obj::obj_arr_get(arena, p, 0)
+      if obj::obj_kind(arena, x) == obj::OBJ_DICT { pid = x }
+    }
+    out.push(FilterSpec { name_id: f, parms_id: pid })
+  } else if fk == obj::OBJ_ARR {
+    let n = obj::obj_arr_len(arena, f)
+    let pk = obj::obj_kind(arena, p)
+    let mut i: usize = 0
+    while i < n {
+      let nf = obj::obj_arr_get(arena, f, i)
+      if obj::obj_kind(arena, nf) == obj::OBJ_NAME {
+        let mut pid = obj::OBJ_NONE
+        if pk == obj::OBJ_DICT && i == 0 { pid = p }
+        else if pk == obj::OBJ_ARR && i < obj::obj_arr_len(arena, p) {
+          let x = obj::obj_arr_get(arena, p, i)
+          if obj::obj_kind(arena, x) == obj::OBJ_DICT { pid = x }
+        }
+        out.push(FilterSpec { name_id: nf, parms_id: pid })
+      }
+      i = i + 1
+    }
+  }
+  out
+}

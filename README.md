@@ -21,13 +21,17 @@ row gap=12 padding=24 align-items=center
 
 ## Build and run
 
-The compiler is Rust with no dependencies. It builds wherever Rust does
-(it is made and tested on macOS; Linux works the same), and needs Rust's
-`wasm32-unknown-unknown` target for the batteries it carries:
+The compiler is written in [Flint](https://github.com/carsonpo/flint) and is
+one binary with no dependencies. It is made and tested on macOS (Apple
+silicon); Linux works the same. To build it, in a checkout of Mote, you need
+Flint and [Bun](https://bun.sh):
 
 ```
-rustup target add wasm32-unknown-unknown
-cargo install --path compiler      # `mote` on your PATH (or: cd compiler && cargo build)
+git clone https://github.com/carsonpo/flint ../flint        # the language the compiler is written in
+(cd ../flint && cargo build --release)                      # (building Flint itself needs Rust)
+export FLINT_BIN=$PWD/../flint/target/release/flint
+./build.sh && ./build.sh compiler                           # the batteries, then build/mote
+export PATH="$PWD/build:$PATH"                              # `mote` on your PATH
 
 mote dev app.mote                  # serve it at http://localhost:4870, reload on save
 mote check app.mote                # say what is wrong, and the fix
@@ -44,9 +48,10 @@ back end, `dist/server/main.js`, which runs on [Bun](https://bun.sh)
 
 | | |
 |---|---|
-| `compiler/` | The compiler (Rust). |
+| `compiler-fl/` | The compiler, in Flint. |
+| `desktop/` | The native window a desktop app runs in, in Flint. |
 | `runtime/` | What a page and the back end run on, written in Mote. |
-| `batteries/` | The standard library's heavy parts (Rust, built to wasm), and SQLite. |
+| `batteries/` | The standard library's heavy parts (Flint, built to wasm), and SQLite. |
 | `kit/` | The components that come with Mote. |
 | `extensions/` | Packages a program can take with one `use`: usage, an admin page, Google sign-in. |
 | `icons/` | The icons a program can name (Lucide's), and their licence. |

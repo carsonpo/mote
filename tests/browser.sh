@@ -13,7 +13,7 @@ if [ -z "$chrome" ]; then
 fi
 out="$here/out"
 mkdir -p "$out"
-"${MOTE_BIN:-$here/../compiler/target/debug/mote}" build "$here/pages/$name/app.mote" --out "$out/$name" >/dev/null
+"${MOTE_BIN:-$here/../build/mote}" build "$here/pages/$name/app.mote" --out "$out/$name" >/dev/null
 # Each run starts with empty storage, whatever the profile kept.
 sed 's|<body>|<body><script>localStorage.clear()</script>|' "$out/$name/index.html" > "$out/$name.test.html"
 cat "$here/$name.drive.html" >> "$out/$name.test.html"

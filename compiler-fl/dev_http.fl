@@ -1,0 +1,604 @@
+// compiler-fl/dev_http.fl — HTTP/1.1 framing, `_headers` rule engine,
+// static asset serving (`mote serve`), and proxy helpers for `mote dev`.
+
+use "std/fs.fl"
+use "std/net.fl"
+use "std/env.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "model_core.fl" as mc
+use "policy.fl" as pol
+use "ops.fl" as ops
+use "build_types.fl" as bt
+use "why.fl" as wy
+use "flate.fl" as fz
+use "num.fl" as num
+use "procs.fl" as pr
+
+// ---------------------------------------------------------------------------
+// Content types & `_headers` rule matching
+// ---------------------------------------------------------------------------
+
+pub fn content_type(path: Slice<u8>) -> Slice<u8> {
+  let ext = path_extension(path)
+  if dg::slice_eq(ext, "html") { return "text/html; charset=utf-8" }
+  if dg::slice_eq(ext, "js") { return "text/javascript" }
+  if dg::slice_eq(ext, "css") { return "text/css" }
+  if dg::slice_eq(ext, "json") || dg::slice_eq(ext, "webmanifest") { return "application/json" }
+  if dg::slice_eq(ext, "svg") { return "image/svg+xml" }
+  if dg::slice_eq(ext, "png") { return "image/png" }
+  if dg::slice_eq(ext, "jpg") || dg::slice_eq(ext, "jpeg") { return "image/jpeg" }
+  if dg::slice_eq(ext, "webp") { return "image/webp" }
+  if dg::slice_eq(ext, "wasm") { return "application/wasm" }
+  if dg::slice_eq(ext, "txt") || dg::slice_eq(ext, "md") { return "text/plain; charset=utf-8" }
+  "application/octet-stream"
+}
+
+pub fn paths_page(page: Slice<u8>) -> bool {
+  let lim = if page.len < 400 { page.len } else { 400 }
+  if lim <= page.len { return str_contains(page[0..lim], " data-routes=paths") }
+  false
+}
+
+fn ascii_eq_ci(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    let mut ca = a[i]; let mut cb = b[i]
+    if ca >= 65 && ca <= 90 { ca = ca + 32 }
+    if cb >= 65 && cb <= 90 { cb = cb + 32 }
+    if ca != cb { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn starts_ci(s: Slice<u8>, pfx: Slice<u8>) -> bool {
+  if pfx.len > s.len { return false }
+  ascii_eq_ci(s[0..pfx.len], pfx)
+}
+
+fn match_rule_go(p: Slice<u8>, pi: usize, s: Slice<u8>, si: usize, depth: usize) -> bool {
+  if depth > 64 { return false }
+  if pi >= p.len { return si >= s.len }
+  let c = p[pi]
+  if c == 42 { // '*'
+    let mut k = si
+    while k <= s.len {
+      if match_rule_go(p, pi + 1, s, k, depth + 1) { return true }
+      k = k + 1
+    }
+    return false
+  }
+  if c == 58 && pi + 1 < p.len {
+    let c1 = p[pi + 1]
+    if (c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122) {
+      let mut end = pi + 1
+      while end < p.len {
+        let ch = p[end]
+        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 { end = end + 1 }
+        else { break }
+      }
+      let mut most = si
+      while most < s.len && s[most] != 47 { most = most + 1 }
+      let mut k = si + 1
+      while k <= most {
+        if match_rule_go(p, end, s, k, depth + 1) { return true }
+        k = k + 1
+      }
+      return false
+    }
+  }
+  if si < s.len && s[si] == c { return match_rule_go(p, pi + 1, s, si + 1, depth + 1) }
+  false
+}
+
+pub fn header_rule_matches(pattern: Slice<u8>, path: Slice<u8>) -> bool {
+  let scheme = str_find(pattern, "://")
+  let pat = if scheme < pattern.len && scheme + 3 <= pattern.len {
+    let rest = pattern[(scheme + 3)..pattern.len]
+    let sl = str_find(rest, "/")
+    if sl < rest.len { rest[sl..rest.len] } else { "/" }
+  } else { pattern }
+  match_rule_go(pat, 0, path, 0, 0)
+}
+
+linear struct HdrKV { name: StrBuf, val: StrBuf }
+impl HdrKV { fn drop(move self) with { Alloc } { self.name.free(); self.val.free() } }
+
+pub fn headers_of(root: Slice<u8>, path: Slice<u8>) -> StrBuf with { Alloc, Fs, Ffi } {
+  let hp = path_join(root, pol::HEADERS_FILE)
+  let mut text = StrBuf::new()
+  let ok = match read_file(hp.as_slice()) {
+    Ok(b) => { text.push_str(b.as_slice()); b.free(); true }
+    Err(_) => false,
+  }
+  hp.free()
+  if !ok { text.free(); return StrBuf::new() }
+  defer { text.free() }
+
+  let mut got = Buf<HdrKV>::new()
+  defer { got.free() }
+  let mut on = false
+  let tsl = text.as_slice()
+  let mut st: usize = 0
+  let mut i: usize = 0
+  while i <= tsl.len {
+    if i >= tsl.len || tsl[i] == 10 {
+      let mut end = i
+      if end > st { let pm1 = end - 1; if pm1 < tsl.len && tsl[pm1] == 13 { end = pm1 } }
+      let line = if st <= end && end <= tsl.len { tsl[st..end] } else { "" }
+      let tr = str_trim(line)
+      if tr.len > 0 && tr[0] != 35 {
+        if line.len > 0 && line[0] != 32 && line[0] != 9 {
+          on = header_rule_matches(tr, path)
+        } else if on {
+          if tr[0] == 33 { // '!'
+            let rm = if tr.len > 1 { str_trim(tr[1..tr.len]) } else { "" }
+            let mut k: usize = 0
+            while k < got.len {
+              if ascii_eq_ci(got[k].name.as_slice(), rm) {
+                let mut j = k + 1
+                while j < got.len {
+                  let n2 = mc::sb_of(got[j].name.as_slice()); let v2 = mc::sb_of(got[j].val.as_slice())
+                  if j - 1 < got.len {
+                    got[j - 1].name.clear(); got[j - 1].name.push_str(n2.as_slice())
+                    got[j - 1].val.clear(); got[j - 1].val.push_str(v2.as_slice())
+                  }
+                  n2.free(); v2.free(); j = j + 1
+                }
+                match got.pop() { Some(x) => x.drop(), None => {} }
+              } else { k = k + 1 }
+            }
+          } else {
+            let col = str_find(tr, ":")
+            if col < tr.len {
+              let nm = str_trim(tr[0..col])
+              let vl = if col + 1 <= tr.len { str_trim(tr[(col + 1)..tr.len]) } else { "" }
+              let mut found = false
+              let mut k: usize = 0
+              while k < got.len {
+                if ascii_eq_ci(got[k].name.as_slice(), nm) {
+                  got[k].val.push_str(", "); got[k].val.push_str(vl); found = true; break
+                }
+                k = k + 1
+              }
+              if !found { got.push(HdrKV { name: mc::sb_of(nm), val: mc::sb_of(vl) }) }
+            }
+          }
+        }
+      }
+      st = i + 1
+    }
+    i = i + 1
+  }
+
+  let mut out = StrBuf::new()
+  i = 0
+  while i < got.len {
+    out.push_str(got[i].name.as_slice()); out.push_str(": "); out.push_str(got[i].val.as_slice()); out.push_str("\r\n")
+    i = i + 1
+  }
+  out
+}
+
+pub fn cache_line(extra: Slice<u8>, own: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut st: usize = 0
+  let mut i: usize = 0
+  while i <= extra.len {
+    if i >= extra.len || extra[i] == 10 {
+      let line = if st <= i && i <= extra.len { extra[st..i] } else { "" }
+      if starts_ci(line, "cache-control:") { return StrBuf::new() }
+      st = i + 1
+    }
+    i = i + 1
+  }
+  let mut o = StrBuf::new()
+  o.push_str("Cache-Control: "); o.push_str(own); o.push_str("\r\n")
+  o
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 request reader & response writers
+// ---------------------------------------------------------------------------
+
+pub linear struct HttpReq {
+  pub ok: bool,
+  pub cut: bool,   // its head came, and not all of its body
+  pub first_line: StrBuf,
+  pub method: StrBuf,
+  pub path: StrBuf,
+  pub raw_target: StrBuf,
+  pub is_head: bool,
+  pub accepts_gzip: bool,
+  pub headers: Buf<StrBuf>,
+  pub body: Buf<u8>,
+}
+
+impl HttpReq {
+  pub fn drop(move self) with { Alloc } {
+    self.first_line.free(); self.method.free(); self.path.free(); self.raw_target.free()
+    self.headers.free(); self.body.free()
+  }
+}
+
+fn find_crlf2(b: Slice<u8>) -> i64 {
+  if b.len < 4 { return -1 }
+  let lim = b.len - 3
+  let mut i: usize = 0
+  while i < lim {
+    if i + 3 < b.len && b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+fn accepts_gzip_val(v: Slice<u8>) -> bool with { Alloc, Ffi } {
+  let mut st: usize = 0
+  let mut i: usize = 0
+  while i <= v.len {
+    if i >= v.len || v[i] == 44 {
+      let part = if st <= i && i <= v.len { str_trim(v[st..i]) } else { "" }
+      let semi = str_find(part, ";")
+      let tok = str_trim(if semi < part.len { part[0..semi] } else { part })
+      if ascii_eq_ci(tok, "gzip") || dg::slice_eq(tok, "*") {
+        // (Each `q=` after it says how much it is wanted: 0 is not at all.)
+        let mut wanted = true
+        let mut at = semi + 1
+        while at < part.len {
+          let rest = part[at..part.len]
+          let n = str_find(rest, ";")
+          let one = str_trim(if n < rest.len { rest[0..n] } else { rest })
+          if starts_ci(one, "q=") && one.len >= 2 && !(num::f64_or(one[2..one.len], 1.0) > 0.0) { wanted = false }
+          at = at + (if n < rest.len { n } else { rest.len }) + 1
+        }
+        if wanted { return true }
+      }
+      st = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn read_http_req(fd: i32, max_body: usize) -> HttpReq with { Alloc, Net, Ffi } {
+  let mut req = HttpReq {
+    ok: false, cut: false, first_line: StrBuf::new(), method: StrBuf::new(),
+    path: StrBuf::new(), raw_target: StrBuf::new(), is_head: false,
+    accepts_gzip: false, headers: Buf<StrBuf>::new(), body: Buf<u8>::new(),
+  }
+  let mut buf = BufU8::with_cap(4096)
+  defer { buf.free() }
+  let mut hdr_end: i64 = -1
+  while buf.len < 1048576 {
+    let mut got: usize = 0
+    match tcp_read_some(fd, inout buf, 4096) {
+      Ok(n) => { got = n }
+      Err(_) => { return req }
+    }
+    // (One who says no more has said it all.)
+    if got == 0 { if buf.len > 0 { hdr_end = buf.len as i64 }; break }
+    hdr_end = find_crlf2(buf.as_slice())
+    if hdr_end >= 0 { break }
+  }
+  if hdr_end < 0 { return req }
+  let he = hdr_end as usize
+  if he > buf.len { return req }
+  let head_sl = buf.as_slice()[0..he]
+
+  let mut content_len: usize = 0
+  let mut st: usize = 0
+  let mut line_no: usize = 0
+  let mut i: usize = 0
+  while i <= head_sl.len {
+    if i >= head_sl.len || head_sl[i] == 10 {
+      let mut end = i
+      if end > st { let pm1 = end - 1; if pm1 < head_sl.len && head_sl[pm1] == 13 { end = pm1 } }
+      let ln = if st <= end && end <= head_sl.len { head_sl[st..end] } else { "" }
+      if line_no == 0 {
+        req.first_line.push_str(ln)
+        let sp1 = str_find(ln, " ")
+        if sp1 < ln.len {
+          req.method.push_str(ln[0..sp1])
+          req.is_head = dg::slice_eq(req.method.as_slice(), "HEAD")
+          let rest = if sp1 + 1 <= ln.len { ln[(sp1 + 1)..ln.len] } else { "" }
+          let sp2 = str_find(rest, " ")
+          let tgt = if sp2 < rest.len { rest[0..sp2] } else { rest }
+          req.raw_target.push_str(tgt)
+          let qm = str_find(tgt, "?")
+          req.path.push_str(if qm < tgt.len { tgt[0..qm] } else { tgt })
+        }
+      } else if ln.len > 0 {
+        req.headers.push(mc::sb_of(ln))
+        if starts_ci(ln, "content-length:") && ln.len >= 15 {
+          let pr = str_parse_u64(str_trim(ln[15..ln.len]))
+          if pr.ok { content_len = pr.val as usize }
+        } else if starts_ci(ln, "accept-encoding:") && ln.len >= 16 {
+          req.accepts_gzip = accepts_gzip_val(ln[16..ln.len])
+        }
+      }
+      line_no = line_no + 1
+      st = i + 1
+    }
+    i = i + 1
+  }
+  if req.path.len() == 0 { req.path.push_str("/") }
+
+  let body_start = he + 4
+  let want = if content_len < max_body { content_len } else { max_body }
+  if body_start < buf.len {
+    let avail = buf.len - body_start
+    let take = if avail < want { avail } else { want }
+    if body_start + take <= buf.len { req.body.extend_slice(buf.as_slice()[body_start..(body_start + take)]) }
+  }
+  while req.body.len < want {
+    let rem = want - req.body.len
+    let chunk = if rem < 65536 { rem } else { 65536 }
+    let mut got: usize = 0
+    match tcp_read_some(fd, inout req.body, chunk) {
+      Ok(n) => { got = n }
+      Err(_) => { req.cut = true; return req }
+    }
+    if got == 0 { req.cut = true; return req }
+  }
+  req.ok = true
+  req
+}
+
+pub fn respond(fd: i32, status: Slice<u8>, ctype: Slice<u8>, body: Slice<u8>, extra: Slice<u8>, is_head: bool) with { Alloc, Net } {
+  let cl = cache_line(extra, "no-store")
+  let mut h = StrBuf::with_cap(256 + extra.len)
+  h.push_str("HTTP/1.1 "); h.push_str(status)
+  h.push_str("\r\nContent-Type: "); h.push_str(ctype)
+  h.push_str("\r\nContent-Length: "); h.push_u64(body.len as u64); h.push_str("\r\n")
+  h.push_str(cl.as_slice()); h.push_str(extra); h.push_str("Connection: close\r\n\r\n")
+  cl.free()
+  let _ = tcp_write_all(fd, h.as_slice())
+  h.free()
+  if !is_head && body.len > 0 { let _ = tcp_write_all(fd, body) }
+}
+
+pub fn redirect_hash(fd: i32, name: Slice<u8>) with { Alloc, Net } {
+  let mut end = name.len
+  while end > 0 {
+    let pm1 = end - 1
+    if pm1 < name.len && name[pm1] == 47 { end = pm1 } else { break }
+  }
+  let mut h = StrBuf::with_cap(128 + end)
+  h.push_str("HTTP/1.1 302 Found\r\nLocation: /#/")
+  if end <= name.len { h.push_str(name[0..end]) }
+  h.push_str("\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+  let _ = tcp_write_all(fd, h.as_slice())
+  h.free()
+}
+
+fn is_hex8(s: Slice<u8>) -> bool {
+  if s.len != 8 { return false }
+  let mut i: usize = 0
+  while i < 8 {
+    let b = s[i]
+    if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_hashed_asset(name: Slice<u8>) -> bool {
+  if !str_starts_with(name, "assets/") || name.len <= 7 { return false }
+  let rest = name[7..name.len]
+  if str_contains(rest, "/") { return false }
+  // Check second-to-last dot segment or last dot segment
+  let mut d1: i64 = -1
+  let mut d2: i64 = -1
+  let mut i = rest.len
+  while i > 0 {
+    i = i - 1
+    if i < rest.len && rest[i] == 46 {
+      if d1 < 0 { d1 = i as i64 } else { d2 = i as i64; break }
+    }
+  }
+  if d1 < 0 { return false }
+  let d1u = d1 as usize
+  let last = if d1u + 1 <= rest.len { rest[(d1u + 1)..rest.len] } else { "" }
+  if is_hex8(last) && d2 >= 0 { return true }
+  if d2 >= 0 {
+    let d2u = (d2 as usize) + 1
+    if d2u <= d1u && d1u <= rest.len && is_hex8(rest[d2u..d1u]) { return true }
+  }
+  false
+}
+
+pub fn respond_file(fd: i32, root: Slice<u8>, name: Slice<u8>, body: Slice<u8>, gzip: bool, extra: Slice<u8>, is_head: bool) with { Alloc, Fs, Net, Ffi } {
+  let hashed = is_hashed_asset(name)
+  let mut use_gz = false
+  let mut gz_bytes = BufU8::new()
+  if gzip && ops::zips(name, body.len) {
+    let mut gname = mc::sb_of(name); gname.push_str(".gz")
+    let gp = path_join(root, gname.as_slice()); gname.free()
+    let fp = path_join(root, name)
+    let m_gz = match mtime_ns(gp.as_slice()) { Ok(v) => v, Err(_) => 0 }
+    let m_orig = match mtime_ns(fp.as_slice()) { Ok(v) => v, Err(_) => 0 }
+    if m_gz >= m_orig && m_gz > 0 {
+      match read_file(gp.as_slice()) {
+        Ok(b) => { gz_bytes.extend_slice(b.as_slice()); b.free(); use_gz = true }
+        Err(_) => {}
+      }
+    }
+    gp.free(); fp.free()
+    if !use_gz {
+      let z = fz::gzip(body, 6)
+      gz_bytes.extend_slice(z.as_slice()); z.free()
+      use_gz = true
+    }
+  }
+  let cl = cache_line(extra, if hashed { "public, max-age=31536000, immutable" } else { "no-store" })
+  let out_len = if use_gz { gz_bytes.len } else { body.len }
+  let mut h = StrBuf::with_cap(256 + extra.len)
+  h.push_str("HTTP/1.1 200 OK\r\nContent-Type: "); h.push_str(content_type(name))
+  h.push_str("\r\nContent-Length: "); h.push_u64(out_len as u64); h.push_str("\r\n")
+  h.push_str(cl.as_slice()); h.push_str("Vary: Accept-Encoding\r\n")
+  if use_gz { h.push_str("Content-Encoding: gzip\r\n") }
+  h.push_str(extra); h.push_str("Connection: close\r\n\r\n")
+  cl.free()
+  let _ = tcp_write_all(fd, h.as_slice()); h.free()
+  if !is_head {
+    if use_gz { let _ = tcp_write_all(fd, gz_bytes.as_slice()) }
+    else if body.len > 0 { let _ = tcp_write_all(fd, body) }
+  }
+  gz_bytes.free()
+}
+
+// ---------------------------------------------------------------------------
+// `mote serve`: static directory server
+// ---------------------------------------------------------------------------
+
+fn is_kept_hidden(name: Slice<u8>) -> bool {
+  if dg::slice_eq(name, "Dockerfile") || dg::slice_eq(name, pol::HEADERS_FILE) { return true }
+  let mut st: usize = 0
+  let mut i: usize = 0
+  while i <= name.len {
+    if i >= name.len || name[i] == 47 {
+      if st < i && i <= name.len {
+        let part = name[st..i]
+        if part.len > 0 && part[0] == 46 && !dg::slice_eq(part, ".well-known") { return true }
+      }
+      st = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn serve_one(cfd: i32, root: Slice<u8>, not_found: bool) with { Alloc, Fs, Net, Env, Ffi } {
+  let req = read_http_req(cfd, 0)
+  if !req.ok { req.drop(); return }
+  let extra = headers_of(root, req.path.as_slice())
+  let psl = req.path.as_slice()
+  let mut trim_s: usize = 0
+  while trim_s < psl.len && psl[trim_s] == 47 { trim_s = trim_s + 1 }
+  let mut name = mc::sb_of(if trim_s <= psl.len { psl[trim_s..psl.len] } else { "" })
+  if name.len() == 0 || str_ends_with(name.as_slice(), "/") { name.push_str("index.html") }
+  let nsl = name.as_slice()
+  let kept = is_kept_hidden(nsl)
+  let fp = path_join(root, nsl)
+  if kept {
+    respond(cfd, "404 Not Found", "text/plain", "not found", extra.as_slice(), req.is_head)
+  } else if !str_contains(nsl, "..") && is_file(fp.as_slice()) {
+    match read_file(fp.as_slice()) {
+      Ok(b) => { respond_file(cfd, root, nsl, b.as_slice(), req.accepts_gzip, extra.as_slice(), req.is_head); b.free() }
+      Err(_) => { respond(cfd, "404 Not Found", "text/plain", "not found", extra.as_slice(), req.is_head) }
+    }
+  } else {
+    let idx_p = path_join(fp.as_slice(), "index.html")
+    if !str_contains(nsl, ".") && !str_contains(nsl, "..") && is_file(idx_p.as_slice()) {
+      match read_file(idx_p.as_slice()) {
+        Ok(b) => { respond(cfd, "200 OK", "text/html; charset=utf-8", b.as_slice(), extra.as_slice(), req.is_head); b.free() }
+        Err(_) => { respond(cfd, "404 Not Found", "text/plain", "not found", extra.as_slice(), req.is_head) }
+      }
+    } else if not_found {
+      let f404 = path_join(root, "404.html")
+      match read_file(f404.as_slice()) {
+        Ok(b) => { respond(cfd, "404 Not Found", "text/html; charset=utf-8", b.as_slice(), extra.as_slice(), req.is_head); b.free() }
+        Err(_) => { respond(cfd, "404 Not Found", "text/plain", "not found", extra.as_slice(), req.is_head) }
+      }
+      f404.free()
+    } else if !str_contains(nsl, ".") {
+      let fi = path_join(root, "index.html")
+      let mut handled = false
+      match read_file(fi.as_slice()) {
+        Ok(page) => {
+          if paths_page(page.as_slice()) {
+            let f404 = path_join(root, "404.html")
+            let mut used404 = false
+            match read_file(f404.as_slice()) {
+              Ok(p4) => {
+                if paths_page(p4.as_slice()) { respond(cfd, "200 OK", "text/html; charset=utf-8", p4.as_slice(), extra.as_slice(), req.is_head); used404 = true }
+                p4.free()
+              }
+              Err(_) => {}
+            }
+            f404.free()
+            if !used404 { respond(cfd, "200 OK", "text/html; charset=utf-8", page.as_slice(), extra.as_slice(), req.is_head) }
+            handled = true
+          }
+          page.free()
+        }
+        Err(_) => {}
+      }
+      fi.free()
+      if !handled { redirect_hash(cfd, nsl) }
+    } else {
+      respond(cfd, "404 Not Found", "text/plain", "not found", extra.as_slice(), req.is_head)
+    }
+    idx_p.free()
+  }
+  fp.free(); name.free(); extra.free(); req.drop()
+}
+
+/// Answers one connection, apart from the rest: `given` is its descriptor, the folder, and whether `404.html` is for
+/// what there is none of.
+fn answer_apart(given: Slice<u8>) with { Alloc, Fs, Net, Env, Ffi } {
+  let cfd = pr::part_n(given, 0) as i32
+  serve_one(cfd, pr::part(given, 1), pr::part_n(given, 2) == 1)
+  let _ = tcp_close(cfd)
+}
+
+extern "C" fn answer_thread(arg: u64) -> u64 {
+  provide { Alloc, Fs, Net, Env, Ffi } {
+    let given = pr::taken(arg)
+    answer_apart(given.as_slice())
+    given.free()
+    0
+  }
+}
+
+pub fn serve_dir(root: Slice<u8>, port: u16, not_found: bool) -> i32 with { Alloc, Fs, Net, Env, Ffi } {
+  net_ignore_sigpipe()
+  let mut listen_fd: i32 = -1
+  match tcp_bind_loopback(port) {
+    Ok(b) => { listen_fd = b.fd }
+    Err(_) => {
+      let e = wy::last_code()
+      eprint("mote: can't listen on port "); let mut ps = StrBuf::new(); ps.push_u64(port as u64); wy::push_why(inout ps, e); eprintln(ps.as_slice()); ps.free()
+      return 1
+    }
+  }
+  let mut banner = StrBuf::new(); banner.push_str("http://localhost:"); banner.push_u64(port as u64); banner.push_byte(10)
+  Fs.print_str(banner.as_slice()); banner.free()
+
+  pr::let_go()
+  while true {
+    let mut cfd: i32 = -1
+    match tcp_accept_fd(listen_fd) {
+      Ok(fd) => { cfd = fd }
+      Err(_) => { continue }
+    }
+    let mut given = StrBuf::new()
+    pr::give_n(inout given, cfd as u64); pr::give(inout given, root); pr::give_n(inout given, if not_found { 1 } else { 0 })
+    let other = pr::apart(answer_thread, given.as_slice())
+    if other == 0 {
+      let _ = tcp_close(listen_fd)
+      answer_apart(given.as_slice())
+      pr::end(0)
+    }
+    // (Where there can be no more, it is answered here.)
+    if other < 0 { answer_apart(given.as_slice()) } else if pr::is_copy() { let _ = tcp_close(cfd) }
+    pr::forget(other)
+    given.free()
+  }
+  let _ = tcp_close(listen_fd)
+  0
+}
+
+test "dev_http_headers_rules" {
+  provide { Alloc, Ffi } {
+    check header_rule_matches("/*", "/")
+    check header_rule_matches("/assets/*", "/assets/a.1a2b3c4d.wasm")
+    check header_rule_matches("/docs/:page", "/docs/one")
+    check !header_rule_matches("/docs/:page", "/docs/one/two")
+    check header_rule_matches("https://example.com/only", "/only")
+    check !header_rule_matches("https://example.com/only", "/onlyx")
+    check is_hashed_asset("assets/a.1a2b3c4d.wasm")
+    check !is_hashed_asset("assets/plain.wasm")
+  }
+}

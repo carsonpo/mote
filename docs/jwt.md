@@ -96,5 +96,5 @@ taken back, and no key's secret in the log. `real_identity_vectors` checks
 and A.3, RFC 8037 and keys OpenSSL made.
 
 Source: `runtime/server/auth.mote` (keys, tokens, part `AUB` for the
-bearer), `runtime/server/guard.mote` (`scope`, `apiCall`), `compiler/src/guard.rs`,
+bearer), `runtime/server/guard.mote` (`scope`, `apiCall`), `compiler-fl/guard.fl`,
 `extensions/jwt/jwt.mote`.

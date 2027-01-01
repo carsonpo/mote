@@ -1,0 +1,686 @@
+// compiler-fl/emit_ns_sys.fl — JS emitters for back-end/system namespaces (`auth`, `sql`,
+// `crypto`, `files`, `tcp`, `ws`, `proc`, `net`, `db`, `fs`, `webhook`), stream calls,
+// model calls, and e3 admin calls.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "ty_e3.fl" as te3
+use "ty_keys.fl" as tkey
+use "emit_scan.fl" as es
+use "emit_gen.fl" as eg
+use "emit_ns_web.fl" as nw
+
+fn find_op_idx(m: Slice<u8>, list: Slice<u8>) -> i32 {
+  let mut idx: i32 = 0
+  let mut i: usize = 0
+  while i <= list.len {
+    let start = i
+    while i < list.len && list[i] != 124 { i = i + 1 }
+    if start <= i && i <= list.len && dg::slice_eq(m, list[start..i]) { return idx }
+    idx = idx + 1
+    i = i + 1
+  }
+  -1
+}
+
+fn obj_has_field(a: ast::AstArena, eid: u32, key: Slice<u8>) -> bool {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len || a.exprs[u].kind != ast::EX_OBJECT { return false }
+  let fs = a.exprs[u].list
+  let mut i: usize = 0
+  while i < fs.len as usize {
+    let fi = (fs.off as usize) + i
+    if fi < a.obj_fields.len && dg::slice_eq(ast::ast_slice(a, a.obj_fields[fi].key), key) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn model_has_visible_check(m: mc::ModelInfo) -> bool {
+  let mut i: usize = 0
+  while i < m.checks.len {
+    if !mc::model_hides(m, m.checks[i].reads.as_slice()) { return true }
+    i = i + 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Stream & Model calls
+// ---------------------------------------------------------------------------
+
+pub fn emit_stream_call(inout g: eg::Gen, name: Slice<u8>, op: Slice<u8>, args_js: Slice<StrBuf>) -> nw::EmitRes with { Alloc } {
+  if !g.server_mode { return nw::res_str("0") }
+  eg::g_u(inout g, "ST")
+  let aj = nw::join_args(args_js)
+  let mut c = StrBuf::new()
+  c.push_str("ST("); dg::push_json_str(inout c, name); c.push_byte(44); dg::push_json_str(inout c, op)
+  c.push_str(",["); c.push_str(aj.as_slice()); c.push_str("])")
+  aj.free()
+  let w = eg::g_wait(inout g, c.as_slice()); c.free(); nw::res_ok(move w)
+}
+
+pub fn emit_model_call(
+  inout g: eg::Gen, name: Slice<u8>, op: Slice<u8>, args_js: Slice<StrBuf>, as_me: bool, used: bool,
+) -> StrBuf with { Alloc } {
+  let mi = mc::schema_model_idx(g.schema, name)
+  if mi < 0 { return mc::sb_of("0") }
+  let mu = mi as usize
+  if mu >= g.schema.models.len { return mc::sb_of("0") }
+  if !mc::is_model_read(op) && !mc::is_model_write(op) { return mc::sb_of("0") }
+
+  let is_local = g.schema.models[mu].is_local
+  let has_vis_chk = model_has_visible_check(g.schema.models[mu])
+
+  // Test mode: remote models go through TCALL
+  if !is_local && g.c3.door && g.server_mode {
+    eg::g_u(inout g, "MD")
+    let aj = nw::join_args(args_js)
+    let mut mop = StrBuf::new(); mop.push_str(name); mop.push_byte(46); mop.push_str(op)
+    let mut c = StrBuf::new(); c.push_str("TCALL("); dg::push_json_str(inout c, mop.as_slice()); c.push_str(",["); c.push_str(aj.as_slice()); c.push_str("])")
+    mop.free(); aj.free()
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return w
+  }
+
+  let mut parts = Buf<StrBuf>::with_cap(args_js.len)
+  defer { parts.free() }
+  let mut i: usize = 0
+  while i < args_js.len { parts.push(mc::sb_of(args_js[i].as_slice())); i = i + 1 }
+
+  let mut quoted = StrBuf::new()
+  defer { quoted.free() }
+  dg::push_json_str(inout quoted, name); quoted.push_byte(44); dg::push_json_str(inout quoted, op)
+
+  if is_local {
+    if g.server_mode {
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(name); msg.push_str("` is a `local model`, kept in the browser: the back end cannot reach it")
+      let p = g.pos
+      eg::g_err(inout g, p, "H113", msg.as_slice(), "make it a `model`, or hand the back end what it needs as an argument")
+      msg.free(); return mc::sb_of("0")
+    }
+    eg::g_u(inout g, "MD"); eg::g_u(inout g, "SQ"); g.local_models = true
+    let aj = mc::strbuf_join(parts.as_slice(), ",")
+    let mut c = StrBuf::new(); c.push_str("MD("); c.push_str(quoted.as_slice()); c.push_str(",["); c.push_str(aj.as_slice()); c.push_byte(93)
+    if g.has_atomic { c.push_str(",0,"); c.push_str(g.atomic.as_slice()) }
+    c.push_byte(41); aj.free()
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return w
+  }
+
+  if g.server_mode {
+    eg::g_u(inout g, "MD")
+    let aj = mc::strbuf_join(parts.as_slice(), ",")
+    let mut c = StrBuf::new(); c.push_str("MD("); c.push_str(quoted.as_slice()); c.push_str(",["); c.push_str(aj.as_slice()); c.push_str("],")
+    c.push_u64(if as_me { 1 } else { 0 })
+    if g.has_atomic { c.push_byte(44); c.push_str(g.atomic.as_slice()) }
+    c.push_byte(41); aj.free()
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return w
+  }
+
+  if g.has_atomic {
+    let mut msg = StrBuf::new(); msg.push_str("`atomic` in the page makes one of operations on local models, and `")
+    msg.push_str(name); msg.push_str("` is kept on the back end")
+    let p = g.pos
+    eg::g_err(inout g, p, "H114", msg.as_slice(), "do them together in a `server fn`, inside `atomic` there")
+    msg.free()
+  }
+  eg::g_u(inout g, "RPC"); g.remote_models = true
+
+  let row_idx: i32 = if dg::slice_eq(op, "add") || dg::slice_eq(op, "addAll") { 0 }
+    else if dg::slice_eq(op, "set") || dg::slice_eq(op, "setAll") || dg::slice_eq(op, "take") { 1 }
+    else { -1 }
+  if row_idx >= 0 && has_vis_chk {
+    let ru = row_idx as usize
+    if ru < parts.len {
+      eg::g_u(inout g, "MDK")
+      let _ = es::strset_add(inout g.page_checks, name)
+      let mut wrapped = StrBuf::new()
+      wrapped.push_str("MDK("); dg::push_json_str(inout wrapped, name); wrapped.push_byte(44)
+      wrapped.push_str(parts[ru].as_slice()); wrapped.push_byte(41)
+      parts[ru].clear(); parts[ru].push_str(wrapped.as_slice())
+      wrapped.free()
+    }
+  }
+
+  if eg::g_at_once(g, name, op, g.has_late_else, used) {
+    eg::g_u(inout g, "MW"); eg::g_u(inout g, "LVR")
+    let _ = es::strset_add(inout g.page_writes, name)
+    let aj = mc::strbuf_join(parts.as_slice(), ",")
+    let mut c = StrBuf::new(); c.push_str("MW("); c.push_str(quoted.as_slice()); c.push_str(",["); c.push_str(aj.as_slice()); c.push_str("],")
+    if g.has_cur_action { c.push_byte(36); c.push_str(g.cur_action.as_slice()) } else { c.push_byte(48) }
+    c.push_byte(44)
+    if g.has_late_else { c.push_str(g.late_else.as_slice()); g.has_late_else = false; g.late_else.clear() } else { c.push_byte(48) }
+    c.push_byte(41); aj.free()
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return w
+  }
+
+  let aj = mc::strbuf_join(parts.as_slice(), ",")
+  let tok = if mc::is_model_read(op) { eg::g_rpc_token(g) } else { "" }
+  let mut mop = StrBuf::new(); mop.push_str(name); mop.push_byte(46); mop.push_str(op)
+  let mut c = StrBuf::new(); c.push_str("RPC("); dg::push_json_str(inout c, mop.as_slice()); c.push_str(",["); c.push_str(aj.as_slice()); c.push_byte(93); c.push_str(tok); c.push_byte(41)
+  mop.free(); aj.free()
+  let w = eg::g_wait(inout g, c.as_slice()); c.free(); w
+}
+
+// ---------------------------------------------------------------------------
+// E3 (`models.list`, `models.of`, `app.*`, `auth.list`, `auth.sessions`)
+// ---------------------------------------------------------------------------
+
+pub fn emit_e3_models_of(inout g: eg::Gen, name_js: Slice<u8>, m: Slice<u8>, args_js: Slice<StrBuf>, as_me: bool) -> StrBuf with { Alloc } {
+  if !g.server_mode || !te3::is_e3_generic_op(m) { return mc::sb_of("0") }
+  eg::g_u(inout g, "MDG")
+  let aj = nw::join_args(args_js)
+  let mut c = StrBuf::new()
+  c.push_str("MDGO("); c.push_str(name_js); c.push_byte(44); dg::push_json_str(inout c, m)
+  c.push_str(",["); c.push_str(aj.as_slice()); c.push_str("],"); c.push_u64(if as_me { 1 } else { 0 })
+  if g.has_atomic { c.push_byte(44); c.push_str(g.atomic.as_slice()) }
+  c.push_byte(41); aj.free()
+  let w = eg::g_wait(inout g, c.as_slice()); c.free(); w
+}
+
+pub fn emit_e3_simple(inout g: eg::Gen, ns: Slice<u8>, m: Slice<u8>, args_js: Slice<StrBuf>) -> nw::EmitRes with { Alloc } {
+  if dg::slice_eq(ns, "app") && (dg::slice_eq(m, "build") || dg::slice_eq(m, "check") || dg::slice_eq(m, "update")) {
+    if g.server_mode {
+      if dg::slice_eq(m, "build") { eg::g_u(inout g, "APBS"); let w = eg::g_wait(inout g, "APBS()"); return nw::res_ok(move w) }
+      return nw::res_str("0")
+    }
+    let f = if dg::slice_eq(m, "build") {
+      eg::g_u(inout g, "APB"); g.build_asked = true; "APB()"
+    } else if dg::slice_eq(m, "check") { "APUC()" } else { "APUS()" }
+    if !dg::slice_eq(m, "build") {
+      eg::g_u(inout g, "APU")
+      if !g.ask_said {
+        let mut msg = StrBuf::new(); msg.push_str("`app."); msg.push_str(m)
+        msg.push_str("` is for a build that waits to be asked for, and this app's builds take over by themselves")
+        let p = g.pos
+        eg::g_err(inout g, p, "H369", msg.as_slice(), "app \"Mail\" update=ask"); msg.free()
+      }
+    }
+    let w = eg::g_wait(inout g, f); return nw::res_ok(move w)
+  }
+
+  let mut part = StrBuf::new()
+  let mut f = StrBuf::new()
+  if dg::slice_eq(ns, "models") {
+    if dg::slice_eq(m, "list") { part.push_str("MDG"); f.push_str("MDGL") }
+    else { part.free(); f.free(); return nw::res_str("0") }
+  } else if dg::slice_eq(ns, "app") {
+    if dg::slice_eq(m, "info") { part.push_str("INFO"); f.push_str("INFO") }
+    else if dg::slice_eq(m, "access") { part.push_str("INFO"); f.push_str("INFA") }
+    else { part.free(); f.free(); return nw::res_str("0") }
+  } else if dg::slice_eq(ns, "auth") {
+    if dg::slice_eq(m, "list") { part.push_str("AUL"); f.push_str("AULL") }
+    else if dg::slice_eq(m, "sessions") { part.push_str("AUL"); f.push_str("AULS") }
+    else { part.free(); f.free(); return nw::res_none() }
+  } else {
+    part.free(); f.free(); return nw::res_none()
+  }
+
+  if !g.server_mode {
+    if dg::slice_eq(ns, "auth") {
+      let mut msg = StrBuf::new(); msg.push_str("`auth."); msg.push_str(m); msg.push_str("` is the back end's: it does not ask who is calling")
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", msg.as_slice(), "call it in a `server fn` whose `requires` says who may, and return what the page may know")
+      msg.free()
+    }
+    part.free(); f.free(); return nw::res_str("0")
+  }
+  if dg::slice_eq(m, "access") { g.e3_access = true }
+  if dg::slice_eq(ns, "auth") { g.auth = true; eg::g_u(inout g, "AUTH") }
+  eg::g_u(inout g, part.as_slice())
+  let aj = nw::join_args(args_js)
+  let mut c = StrBuf::new(); c.push_str(f.as_slice()); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+  part.free(); f.free(); aj.free()
+  let w = eg::g_wait(inout g, c.as_slice()); c.free(); nw::res_ok(move w)
+}
+
+// ---------------------------------------------------------------------------
+// Crypto subgroups (`crypto.aes.*`, `crypto.cert.*`, `crypto.jwt.*`, ...)
+// ---------------------------------------------------------------------------
+
+pub fn emit_crypto_sub(inout g: eg::Gen, group: Slice<u8>, m: Slice<u8>, args_js: Slice<StrBuf>) -> nw::EmitRes with { Alloc } {
+  let aj = nw::join_args(args_js)
+  defer { aj.free() }
+
+  if tkey::is_crypto_group(group) {
+    if dg::slice_eq(group, "hkdf") {
+      eg::g_u(inout g, "HKDF")
+      let mut c = StrBuf::new(); c.push_str("HKDF("); c.push_str(aj.as_slice()); c.push_str(",0,1)")
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    let part = if dg::slice_eq(group, "aes") { "AES" }
+      else if dg::slice_eq(group, "x25519") { "X25" }
+      else if dg::slice_eq(group, "ed25519") { "EDS" }
+      else { "KEM" }
+    let raw_op = if dg::slice_eq(group, "aes") { find_op_idx(m, "seal|open|key") }
+      else if dg::slice_eq(group, "x25519") { find_op_idx(m, "keyPair|shared") }
+      else if dg::slice_eq(group, "ed25519") { find_op_idx(m, "keyPair|sign|verify") }
+      else { find_op_idx(m, "keyPair|encaps|decaps") }
+    let op: u64 = if raw_op >= 0 { raw_op as u64 } else { 0 }
+    eg::g_u(inout g, part)
+    if dg::slice_eq(part, "KEM") {
+      g.off_used = true; eg::g_battery(inout g, "mlkem")
+      let k = eg::g_token(g, true)
+      let mut c = StrBuf::new(); c.push_str("W(\"KEM\",["); c.push_u64(op); c.push_byte(44); c.push_str(aj.as_slice()); c.push_byte(93); c.push_str(k); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    let mut c = StrBuf::new(); c.push_str(part); c.push_byte(40); c.push_u64(op); c.push_byte(44); c.push_str(aj.as_slice()); c.push_byte(41)
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(group, "cert") {
+    if !g.server_mode {
+      let mut msg = StrBuf::new(); msg.push_str("`crypto.cert."); msg.push_str(m); msg.push_str("` is the back end's: what a page checked proves nothing to the back end")
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", msg.as_slice(), "do it in a `server fn`, and return what the page may know")
+      msg.free(); return nw::res_str("0")
+    }
+    eg::g_u(inout g, "X509")
+    let mut c = StrBuf::new(); c.push_str("CRTC("); c.push_str(aj.as_slice()); c.push_byte(41)
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(group, "jwt") {
+    if !g.server_mode {
+      let mut msg = StrBuf::new(); msg.push_str("`crypto.jwt."); msg.push_str(m); msg.push_str("` is the back end's: what a page checked proves nothing to the back end")
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", msg.as_slice(), "do it in a `server fn`, and return what the page may know")
+      msg.free(); return nw::res_str("0")
+    }
+    eg::g_u(inout g, "SIG")
+    let f = if dg::slice_eq(m, "read") { "JWTR" } else if dg::slice_eq(m, "sign") { "JWTS" } else { "JWTV" }
+    let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  nw::res_none()
+}
+
+// ---------------------------------------------------------------------------
+// System namespaces (`auth`, `sql`, `crypto`, `files`, `tcp`, `ws`, `proc`, `net`, `db`, `fs`, `webhook`)
+// ---------------------------------------------------------------------------
+
+fn is_server_only_auth(m: Slice<u8>) -> bool {
+  dg::slice_eq(m, "find") || dg::slice_eq(m, "setPassword") || dg::slice_eq(m, "signInAs")
+    || dg::slice_eq(m, "signOutAll") || dg::slice_eq(m, "as") || dg::slice_eq(m, "actor")
+    || dg::slice_eq(m, "create") || dg::slice_eq(m, "setEmail") || dg::slice_eq(m, "limit")
+    || dg::slice_eq(m, "verified") || dg::slice_eq(m, "setVerified") || dg::slice_eq(m, "secondFactor")
+    || dg::slice_eq(m, "hasSecondFactor") || dg::slice_eq(m, "secondPassed") || dg::slice_eq(m, "secondAt")
+    || dg::slice_eq(m, "keyMake") || dg::slice_eq(m, "keys") || dg::slice_eq(m, "keyRevoke")
+    || dg::slice_eq(m, "token") || dg::slice_eq(m, "jwks") || dg::slice_eq(m, "rotateKeys")
+    || dg::slice_eq(m, "bearer") || dg::slice_eq(m, "importUsers")
+}
+
+fn auth_rt_fn(m: Slice<u8>) -> Slice<u8> {
+  if dg::slice_eq(m, "signUp") { return "AUN" }
+  if dg::slice_eq(m, "signIn") { return "AUI" }
+  if dg::slice_eq(m, "signOut") { return "AUO" }
+  if dg::slice_eq(m, "me") { return "AUM" }
+  if dg::slice_eq(m, "changePassword") { return "AUW" }
+  if dg::slice_eq(m, "find") { return "AUQ" }
+  if dg::slice_eq(m, "setPassword") { return "AUP" }
+  if dg::slice_eq(m, "signInAs") { return "AUA" }
+  if dg::slice_eq(m, "signOutAll") { return "AUX" }
+  if dg::slice_eq(m, "create") { return "AUCR" }
+  if dg::slice_eq(m, "setEmail") { return "AUSE" }
+  if dg::slice_eq(m, "limit") { return "AULT" }
+  if dg::slice_eq(m, "verified") { return "AUVQ" }
+  if dg::slice_eq(m, "setVerified") { return "AUVS" }
+  if dg::slice_eq(m, "as") { return "AUAS" }
+  if dg::slice_eq(m, "asEnd") { return "AUAE" }
+  if dg::slice_eq(m, "actor") { return "AUAC" }
+  if dg::slice_eq(m, "secondFactor") { return "AUFS" }
+  if dg::slice_eq(m, "hasSecondFactor") { return "AUFH" }
+  if dg::slice_eq(m, "owed") { return "AUOW" }
+  if dg::slice_eq(m, "secondPassed") { return "AUSP" }
+  if dg::slice_eq(m, "secondAt") { return "AUSA" }
+  if dg::slice_eq(m, "keyMake") { return "AUKM" }
+  if dg::slice_eq(m, "keys") { return "AUKL" }
+  if dg::slice_eq(m, "keyRevoke") { return "AUKR" }
+  if dg::slice_eq(m, "token") { return "AUTK" }
+  if dg::slice_eq(m, "jwks") { return "AUJW" }
+  if dg::slice_eq(m, "rotateKeys") { return "AURK" }
+  if dg::slice_eq(m, "bearer") { return "AUBN" }
+  if dg::slice_eq(m, "importUsers") { return "AUIM" }
+  ""
+}
+
+pub fn emit_ns_sys(
+  inout g: eg::Gen, a: ast::AstArena, ns: Slice<u8>, m: Slice<u8>,
+  args: ast::ListRef, args_js: Slice<StrBuf>, watched: bool,
+) -> nw::EmitRes with { Alloc } {
+  let aj = nw::join_args(args_js)
+  defer { aj.free() }
+
+  // `webhook.check` / `webhook.once`
+  if dg::slice_eq(ns, "webhook") {
+    if !g.server_mode { return nw::res_str("0") }
+    let part = if dg::slice_eq(m, "check") { "WHK" } else if dg::slice_eq(m, "once") { "WHO" } else { "" }
+    if part.len == 0 { return nw::res_str("0") }
+    let f = if dg::slice_eq(m, "check") { "WHC" } else { "WHO" }
+    eg::g_u(inout g, part)
+    let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  // `net.pace` / `net.breaker` / `net.health`
+  if dg::slice_eq(ns, "net") && (dg::slice_eq(m, "pace") || dg::slice_eq(m, "breaker") || dg::slice_eq(m, "health")) {
+    if !g.server_mode { return nw::res_str("0") }
+    eg::g_u(inout g, "NETS"); eg::g_u(inout g, "NPC")
+    if dg::slice_eq(m, "pace") {
+      let mut o = StrBuf::new(); o.push_str("NPA("); o.push_str(aj.as_slice()); o.push_byte(41); return nw::res_ok(move o)
+    }
+    if dg::slice_eq(m, "breaker") {
+      let mut o = StrBuf::new(); o.push_str("NBK("); o.push_str(aj.as_slice()); o.push_byte(41); return nw::res_ok(move o)
+    }
+    let w = eg::g_wait(inout g, "NHL()"); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(ns, "auth") {
+    let f = auth_rt_fn(m)
+    if f.len == 0 { return nw::res_str("0") }
+    if !g.server_mode && is_server_only_auth(m) {
+      let mut msg = StrBuf::new(); msg.push_str("`auth."); msg.push_str(m); msg.push_str("` is the back end's: it does not ask who is calling")
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", msg.as_slice(), "call it in a `server fn` that checks who may (a reset token, a role), and return what the page may know")
+      msg.free(); return nw::res_str("0")
+    }
+    g.auth = true
+    if g.server_mode {
+      eg::g_u(inout g, "AUTH")
+      let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    eg::g_u(inout g, "RPC")
+    let mut c = StrBuf::new(); c.push_str("RPC(\"auth."); c.push_str(m); c.push_str("\",["); c.push_str(aj.as_slice()); c.push_str("])")
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(ns, "sql") {
+    if find_op_idx(m, "open|load|run|batch|bytes|close|version") < 0 { return nw::res_str("0") }
+    eg::g_u(inout g, "SQ")
+    let mut c = StrBuf::new(); c.push_str("SQ(\""); c.push_str(m); c.push_byte(34)
+    if aj.len() > 0 { c.push_byte(44); c.push_str(aj.as_slice()) }
+    c.push_byte(41)
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(ns, "crypto") {
+    if dg::slice_eq(m, "sign") || dg::slice_eq(m, "verify") {
+      if !g.server_mode {
+        let mut msg = StrBuf::new(); msg.push_str("`crypto."); msg.push_str(m); msg.push_str("` is the back end's: a private key is never the page's, and what the page checked proves nothing")
+        let p = g.pos; eg::g_err(inout g, p, "H092", msg.as_slice(), "do it in a `server fn`, and return what the page may know")
+        msg.free(); return nw::res_str("0")
+      }
+      eg::g_u(inout g, "SIG")
+      let mut c = StrBuf::new(); c.push_str(if dg::slice_eq(m, "sign") { "SIGN(" } else { "SIGV(" }); c.push_str(aj.as_slice()); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    if dg::slice_eq(m, "keyPair") || dg::slice_eq(m, "thumbprint") || dg::slice_eq(m, "seal") || dg::slice_eq(m, "open") || dg::slice_eq(m, "cert") {
+      if !g.server_mode {
+        let mut msg = StrBuf::new(); msg.push_str("`crypto."); msg.push_str(m); msg.push_str("` is the back end's: a key it holds is never the page's")
+        let p = g.pos; eg::g_err(inout g, p, "H092", msg.as_slice(), "do it in a `server fn`, and return what the page may know")
+        msg.free(); return nw::res_str("0")
+      }
+      eg::g_u(inout g, if dg::slice_eq(m, "cert") { "X509" } else { "SIG" })
+      let f = if dg::slice_eq(m, "keyPair") { "KEYP" }
+        else if dg::slice_eq(m, "thumbprint") { "KEYT" }
+        else if dg::slice_eq(m, "cert") { "CRTX" }
+        else if dg::slice_eq(m, "seal") { "SEAL" }
+        else { "OPEN" }
+      let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    if dg::slice_eq(m, "argon2id") {
+      eg::g_u(inout g, "A2"); g.off_used = true; eg::g_battery(inout g, "argon2")
+      let k = eg::g_token(g, true)
+      let mut c = StrBuf::new(); c.push_str("W(\"A2\",["); c.push_str(aj.as_slice()); c.push_byte(93); c.push_str(k); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    if dg::slice_eq(m, "hash") {
+      if args.len >= 2 {
+        let a1 = ast::ast_id_at(a, args, 1) as usize
+        if a1 < a.exprs.len && a.exprs[a1].kind == ast::EX_STR {
+          let hk = ast::ast_slice(a, a.exprs[a1].text)
+          if dg::slice_eq(hk, "md5") {
+            eg::g_u(inout g, "MD5")
+            let mut c = StrBuf::new(); c.push_str("MD5("); c.push_str(nw::arg_or(args_js, 0, "0")); c.push_byte(41)
+            let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+          }
+          let which = find_op_idx(hk, "sha3-256|sha3-512|shake128|shake256|blake2b")
+          if which >= 0 {
+            g.off_used = true
+            let data = nw::arg_or(args_js, 0, "0")
+            if which == 4 {
+              eg::g_u(inout g, "A2"); eg::g_battery(inout g, "argon2")
+              let t = eg::g_token(g, true)
+              let how = nw::arg_or(args_js, 2, "{}")
+              let mut c = StrBuf::new(); c.push_str("W(\"A2\",["); c.push_str(data); c.push_str(",0,{blake2b:"); c.push_str(how); c.push_str("}]"); c.push_str(t); c.push_byte(41)
+              let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+            }
+            eg::g_u(inout g, "KEM"); eg::g_battery(inout g, "mlkem")
+            let t = eg::g_token(g, true)
+            let mut c = StrBuf::new(); c.push_str("W(\"KEM\",[3,"); c.push_str(data); c.push_byte(44); c.push_u64(which as u64)
+            if args_js.len >= 3 { c.push_str(",("); c.push_str(args_js[2].as_slice()); c.push_str(").length") }
+            c.push_byte(93); c.push_str(t); c.push_byte(41)
+            let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+          }
+        }
+      }
+      eg::g_u(inout g, "SHA")
+      let mut c = StrBuf::new(); c.push_str("SHA("); c.push_str(aj.as_slice()); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    if dg::slice_eq(m, "hmac") || dg::slice_eq(m, "pbkdf2") || dg::slice_eq(m, "hkdf") {
+      let f = if dg::slice_eq(m, "hmac") { "HMAC" } else if dg::slice_eq(m, "pbkdf2") { "PBK" } else { "HKDF" }
+      eg::g_u(inout g, f)
+      let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    if dg::slice_eq(m, "reveal") {
+      let mut o = StrBuf::new(); o.push_byte(40); o.push_str(aj.as_slice()); o.push_byte(41); return nw::res_ok(move o)
+    }
+    if dg::slice_eq(m, "encrypt") || dg::slice_eq(m, "decrypt") {
+      if !g.server_mode {
+        let mut msg = StrBuf::new(); msg.push_str("`crypto."); msg.push_str(m); msg.push_str("` is the back end's: a private key is never the page's")
+        let p = g.pos; eg::g_err(inout g, p, "H092", msg.as_slice(), "do it in a `server fn`, and return what the page may know")
+        msg.free(); return nw::res_str("0")
+      }
+      eg::g_u(inout g, "OAEP")
+      let mut c = StrBuf::new(); c.push_str(if dg::slice_eq(m, "encrypt") { "ENC(" } else { "DEC(" }); c.push_str(aj.as_slice()); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    if dg::slice_eq(m, "equal") || dg::slice_eq(m, "crc32") || dg::slice_eq(m, "random") || dg::slice_eq(m, "randomBytes") {
+      let f = if dg::slice_eq(m, "equal") { "CEQ" } else if dg::slice_eq(m, "crc32") { "CRC" } else if dg::slice_eq(m, "random") { "RND" } else { "RNB" }
+      eg::g_u(inout g, f)
+      let mut o = StrBuf::new(); o.push_str(f); o.push_byte(40); o.push_str(aj.as_slice()); o.push_byte(41)
+      return nw::res_ok(move o)
+    }
+    if dg::slice_eq(m, "pow") {
+      eg::g_u(inout g, "POW"); g.off_used = true; eg::g_battery(inout g, "pow")
+      let k = eg::g_token(g, true)
+      let mut c = StrBuf::new(); c.push_str("W(\"POW\",["); c.push_str(aj.as_slice()); c.push_byte(93); c.push_str(k); c.push_byte(41)
+      let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+    }
+    return nw::res_str("0")
+  }
+
+  if dg::slice_eq(ns, "files") {
+    if dg::slice_eq(m, "sending") && !g.server_mode { eg::g_u(inout g, "FUP"); return nw::res_str("FUS()") }
+    if dg::slice_eq(m, "upload") && g.server_mode {
+      let p = g.pos
+      eg::g_err(inout g, p, "H091", "`files.upload` is the page's: it sends a file to the back end", "in a `server fn`, bytes become a file with `files.keep(data, name)`")
+      return nw::res_str("0")
+    }
+    if !g.server_mode && (dg::slice_eq(m, "keep") || dg::slice_eq(m, "bytes") || dg::slice_eq(m, "path") || dg::slice_eq(m, "derive")) {
+      let mut msg = StrBuf::new(); msg.push_str("`files."); msg.push_str(m); msg.push_str("` is the back end's: the files are kept there")
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", msg.as_slice(), "the page sends a file with `files.upload(data, name)`, and shows one by its `url`")
+      msg.free(); return nw::res_str("0")
+    }
+    let f = if dg::slice_eq(m, "upload") { "FUP" }
+      else if dg::slice_eq(m, "keep") { "FLK" }
+      else if dg::slice_eq(m, "bytes") { "FLB" }
+      else if dg::slice_eq(m, "path") { "FLP" }
+      else if dg::slice_eq(m, "derive") { "FLV" }
+      else { "" }
+    if f.len == 0 { return nw::res_str("0") }
+    eg::g_u(inout g, if g.server_mode { "FILE" } else { "FUP" })
+    let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(ns, "tcp") || dg::slice_eq(ns, "ws") {
+    if !g.server_mode {
+      let msg = if dg::slice_eq(ns, "tcp") {
+        "`tcp` is the back end's: a page cannot open a connection to another machine of its own"
+      } else {
+        "`ws.open` is the back end's: a page that wants a line of its own to the back end has `live` values and `on` events"
+      }
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", msg, "open it in a `server fn` (or a fn one calls), and return what the page may know")
+      return nw::res_str("0")
+    }
+    let is_tcp = dg::slice_eq(ns, "tcp")
+    let f = if is_tcp && dg::slice_eq(m, "open") { "TCO" }
+      else if is_tcp && dg::slice_eq(m, "take") { "TCT" }
+      else if is_tcp && dg::slice_eq(m, "pools") { "TCPS" }
+      else if !is_tcp && dg::slice_eq(m, "open") { "WSO" }
+      else { "" }
+    if f.len == 0 { return nw::res_str("0") }
+    eg::g_u(inout g, if is_tcp { "TCP" } else { "WSC" })
+    let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+    if dg::slice_eq(f, "TCPS") { return nw::res_ok(move c) }
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(ns, "proc") {
+    if !g.server_mode {
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", "`proc` is the back end's: a page cannot start a program", "call it in a `server fn`, and return what the page may know")
+      return nw::res_str("0")
+    }
+    let f = if dg::slice_eq(m, "run") { "PRR" } else if dg::slice_eq(m, "start") { "PRS" } else { "" }
+    if f.len == 0 { return nw::res_str("0") }
+    eg::g_u(inout g, "PROC")
+    let mut c = StrBuf::new(); c.push_str(f); c.push_byte(40); c.push_str(aj.as_slice()); c.push_byte(41)
+    let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+  }
+
+  if dg::slice_eq(ns, "net") || dg::slice_eq(ns, "db") || dg::slice_eq(ns, "fs") {
+    if dg::slice_eq(ns, "fs") && !g.server_mode && (dg::slice_eq(m, "folder") || dg::slice_eq(m, "watch") || dg::slice_eq(m, "unwatch")) {
+      let mut msg = StrBuf::new(); msg.push_str("`fs."); msg.push_str(m); msg.push_str("` is the back end's: a page has its private files, and the files a person picks")
+      let p = g.pos
+      eg::g_err(inout g, p, "H092", msg.as_slice(), "call it in a `server fn` or `native fn`, and return what the page may know")
+      msg.free(); return nw::res_str("0")
+    }
+    if dg::slice_eq(ns, "net") && dg::slice_eq(m, "form") {
+      eg::g_u(inout g, "NET")
+      let mut o = StrBuf::new(); o.push_str("NFM("); o.push_str(aj.as_slice()); o.push_byte(41); return nw::res_ok(move o)
+    }
+    if dg::slice_eq(ns, "net") && (dg::slice_eq(m, "lookup") || dg::slice_eq(m, "public")) {
+      if !g.server_mode {
+        let mut msg = StrBuf::new(); msg.push_str("`net."); msg.push_str(m); msg.push_str("` is the back end's: a page cannot look a host's name up")
+        let p = g.pos
+        eg::g_err(inout g, p, "H092", msg.as_slice(), "call it in a `server fn`; to fetch an address a person gave, `net.send(\"GET\", url, {public: true})` there")
+        msg.free(); return nw::res_str("0")
+      }
+      eg::g_u(inout g, "NETS")
+      if dg::slice_eq(m, "lookup") && args.len > 1 {
+        eg::g_u(inout g, "NRC")
+        let mut c = StrBuf::new(); c.push_str("NRC("); c.push_str(aj.as_slice()); c.push_byte(41)
+        let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+      }
+      if dg::slice_eq(m, "lookup") {
+        let mut c = StrBuf::new(); c.push_str("NLK("); c.push_str(aj.as_slice()); c.push_byte(41)
+        let w = eg::g_wait(inout g, c.as_slice()); c.free(); return nw::res_ok(move w)
+      }
+      let mut o = StrBuf::new(); o.push_str("NPB("); o.push_str(aj.as_slice()); o.push_byte(41); return nw::res_ok(move o)
+    }
+
+    let sealed = dg::slice_eq(ns, "fs") && (dg::slice_eq(m, "open") || dg::slice_eq(m, "writer"))
+      && args.len >= 2 && obj_has_field(a, ast::ast_id_at(a, args, 1), "seal")
+    if sealed { eg::g_u(inout g, "SLD") }
+    if dg::slice_eq(ns, "net") && g.server_mode { eg::g_u(inout g, "NETS") }
+
+    let a0 = nw::arg_or(args_js, 0, "void 0")
+    let a1 = nw::arg_or(args_js, 1, "void 0")
+    let a2 = nw::arg_or(args_js, 2, "void 0")
+    let net_fn = if g.server_mode { "NETH" } else { "NET" }
+    let mut js = StrBuf::new()
+
+    if dg::slice_eq(ns, "fs") && dg::slice_eq(m, "unwatch") {
+      eg::g_u(inout g, "FS")
+      js.push_str("FSWU("); js.push_str(a0); js.push_byte(41); return nw::res_ok(move js)
+    }
+
+    if dg::slice_eq(ns, "net") {
+      if dg::slice_eq(m, "send") && g.server_mode { js.push_str("NSS("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(44); js.push_str(a2); js.push_byte(41) }
+      else if dg::slice_eq(m, "stream") && g.server_mode { js.push_str("NTS("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(44); js.push_str(a2); js.push_byte(41) }
+      else if dg::slice_eq(m, "send") && watched { js.push_str("NSD("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(44); js.push_str(a2); js.push_str(",NXP)") }
+      else if dg::slice_eq(m, "send") { js.push_str("NSD("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(44); js.push_str(a2); js.push_byte(41) }
+      else if dg::slice_eq(m, "stream") { js.push_str("NST("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(44); js.push_str(a2); js.push_byte(41) }
+      else if dg::slice_eq(m, "get") { js.push_str(net_fn); js.push_str("(\"GET\","); js.push_str(a0); js.push_str(",void 0,"); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "text") { js.push_str(net_fn); js.push_str("(\"GET\","); js.push_str(a0); js.push_str(",void 0,"); js.push_str(a1); js.push_str(",1)") }
+      else if dg::slice_eq(m, "bytes") { js.push_str(net_fn); js.push_str("(\"GET\","); js.push_str(a0); js.push_str(",void 0,"); js.push_str(a1); js.push_str(",2)") }
+      else if dg::slice_eq(m, "del") { js.push_str(net_fn); js.push_str("(\"DELETE\","); js.push_str(a0); js.push_str(",void 0,"); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "post") { js.push_str(net_fn); js.push_str("(\"POST\","); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(44); js.push_str(a2); js.push_byte(41) }
+      else if dg::slice_eq(m, "put") { js.push_str(net_fn); js.push_str("(\"PUT\","); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(44); js.push_str(a2); js.push_byte(41) }
+      else { js.push_byte(48) }
+    } else if dg::slice_eq(ns, "db") {
+      if dg::slice_eq(m, "get") { js.push_str("DB(0,\"get\",["); js.push_str(a0); js.push_str("])") }
+      else if dg::slice_eq(m, "set") { js.push_str("DB(1,\"put\",["); js.push_str(a1); js.push_byte(44); js.push_str(a0); js.push_str("])") }
+      else if dg::slice_eq(m, "del") { js.push_str("DB(1,\"delete\",["); js.push_str(a0); js.push_str("])") }
+      else if dg::slice_eq(m, "keys") { js.push_str("DB(0,\"getAllKeys\",[])") }
+      else if dg::slice_eq(m, "all") { js.push_str("DBA()") }
+      else if dg::slice_eq(m, "persist") { js.push_str("DBP()") }
+      else if dg::slice_eq(m, "persisted") { js.push_str("DBK()") }
+      else if dg::slice_eq(m, "room") { js.push_str("DBM()") }
+      else { js.push_byte(48) }
+    } else {
+      // fs
+      if dg::slice_eq(m, "folder") { js.push_str("FSF("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "watch") { js.push_str("FSWA("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "append") { js.push_str("FSA("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "exists") { js.push_str("FSE("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "info") { js.push_str("FSI("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "entries") { js.push_str("FSX("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "move") { js.push_str("FSM("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "mkdir") { js.push_str("FSN("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "text") { js.push_str("FSR("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "bytes") { js.push_str("FSB("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "pick") {
+        let ph = es::picked_how(a, 0, if args.len >= 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID })
+        js.push_str("FSK("); js.push_str(a0); js.push_str(ph.as_slice()); js.push_byte(41); ph.free()
+      } else if dg::slice_eq(m, "pickMany") {
+        let ph = es::picked_how(a, 1, if args.len >= 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID })
+        js.push_str("FSK("); js.push_str(a0); js.push_str(",1"); js.push_str(ph.as_slice()); js.push_byte(41); ph.free()
+      } else if dg::slice_eq(m, "pickFolder") {
+        let ph = es::picked_how(a, 1, if args.len >= 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID })
+        js.push_str("FSK("); js.push_str(a0); js.push_str(",2"); js.push_str(ph.as_slice()); js.push_byte(41); ph.free()
+      } else if dg::slice_eq(m, "write") { js.push_str("FSW("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "del") { js.push_str("FSD("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "list") { js.push_str("FSL("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "save") { js.push_str("FSS("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "open") && sealed { js.push_str("SLO("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "writer") && sealed { js.push_str("SLW("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else if dg::slice_eq(m, "open") { js.push_str("FSO("); js.push_str(a0); js.push_byte(41) }
+      else if dg::slice_eq(m, "writer") { js.push_str("FWR("); js.push_str(a0); js.push_byte(44); js.push_str(a1); js.push_byte(41) }
+      else { js.push_byte(48) }
+    }
+
+    let part = if dg::slice_eq(ns, "fs") && dg::slice_eq(m, "open") { "FSO" }
+      else if dg::slice_eq(ns, "fs") && dg::slice_eq(m, "writer") { "FWR" }
+      else if dg::slice_eq(ns, "fs") && !g.server_mode && (dg::slice_eq(m, "append") || dg::slice_eq(m, "exists") || dg::slice_eq(m, "info") || dg::slice_eq(m, "entries") || dg::slice_eq(m, "move") || dg::slice_eq(m, "mkdir")) { "FSM" }
+      else if dg::slice_eq(ns, "net") { "NET" }
+      else if dg::slice_eq(ns, "db") && (dg::slice_eq(m, "persisted") || dg::slice_eq(m, "room")) { "ROOM" }
+      else if dg::slice_eq(ns, "db") { "DB" }
+      else if str_starts_with(m, "pick") && !g.server_mode { "FSK" }
+      else { "FS" }
+    eg::g_u(inout g, part)
+    let w = eg::g_wait(inout g, js.as_slice()); js.free(); return nw::res_ok(move w)
+  }
+
+  nw::res_none()
+}

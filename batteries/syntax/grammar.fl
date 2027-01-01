@@ -1,0 +1,2064 @@
+// PEG grammar compiler & packrat parser (with direct left-recursion & recovery).
+
+use "../chars.fl" as ch
+use "../re/parse.fl" as rps
+use "../re/raw.fl" as raw
+use "../re/vm.fl" as rvm
+
+// ---- Expression kinds ----
+const EK_RE:    u8 = 0
+const EK_LIT:   u8 = 1
+const EK_CLASS: u8 = 2
+const EK_ANY:   u8 = 3
+const EK_RULE:  u8 = 4
+const EK_SEQ:   u8 = 5
+const EK_ALT:   u8 = 6
+const EK_STAR:  u8 = 7
+const EK_PLUS:  u8 = 8
+const EK_OPT:   u8 = 9
+const EK_AND:   u8 = 10
+const EK_NOT:   u8 = 11
+const EK_LABEL: u8 = 12
+
+struct Expr {
+  kind: u8,
+  a: u32,     // Re: pat_idx; Lit: off; Class: ranges_off; Rule: rule_idx; Seq/Alt: kids_off; Unary: child; Label: name_off
+  b: u32,     // Lit: len; Class: ranges_len; Seq/Alt: kids_len; Label: name_len
+  c: u32,     // Label: child
+  flag: bool, // Class: negated
+}
+
+struct CharRange {
+  a: u32,
+  b: u32,
+}
+
+struct PatRec {
+  said_off: usize,
+  said_len: usize,
+  handle: u64,
+}
+
+struct RuleRec {
+  name_off: usize,
+  name_len: usize,
+  expr: u32,
+  token: bool,
+  col_off: usize,
+  col_len: usize,
+  line: u32,
+  left: bool,
+}
+
+pub linear struct Grammar {
+  pub ok: bool,
+  pub err_line: u32,
+  pub err_col: u32,
+  pub err_msg: Buf<u8>,
+  rules: Buf<RuleRec>,
+  exprs: Buf<Expr>,
+  ekids: Buf<u32>,
+  cranges: Buf<CharRange>,
+  pats: Buf<PatRec>,
+  strings: Buf<u8>,
+  skip_idx: i32,
+  word_off: Buf<usize>,
+  word_len: Buf<usize>,
+}
+
+impl Grammar {
+  pub fn drop(move self) with { Alloc, Ffi } {
+    let mut i: usize = 0
+    while i < self.pats.len {
+      rvm::re_free(self.pats[i].handle)
+      i = i + 1
+    }
+    self.err_msg.free()
+    self.rules.free()
+    self.exprs.free()
+    self.ekids.free()
+    self.cranges.free()
+    self.pats.free()
+    self.strings.free()
+    self.word_off.free()
+    self.word_len.free()
+  }
+}
+
+// ---- Character & string helpers ----
+
+fn slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+/// Whether the two are the same in lower case.
+fn same_lower(a: Slice<u8>, b: Slice<u8>) -> bool with { Alloc } {
+  let x = ch::lowercase(a)
+  let y = ch::lowercase(b)
+  let same = slice_eq(x.as_slice(), y.as_slice())
+  x.free()
+  y.free()
+  same
+}
+
+fn slice_starts_with(a: Slice<u8>, p: Slice<u8>) -> bool {
+  if a.len < p.len { return false }
+  let mut i: usize = 0
+  while i < p.len && i < a.len {
+    if a[i] != p[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_word_cp(c: u32) -> bool { ch::is_alphanumeric(c) || c == 95 }
+
+fn hex_digit(c: u32) -> i32 {
+  if c >= 48 && c <= 57 { return (c - 48) as i32 }
+  if c >= 65 && c <= 70 { return (c - 55) as i32 }
+  if c >= 97 && c <= 102 { return (c - 87) as i32 }
+  -1
+}
+
+fn is_valid_scalar(n: u32) -> bool {
+  n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff)
+}
+
+fn is_punct_cp(c: u32) -> bool {
+  c == 61 || c == 124 || c == 40 || c == 41 || c == 42 || c == 43 || c == 63
+    || c == 38 || c == 33 || c == 46 || c == 58 || c == 64
+}
+
+fn g_str(g: Grammar, off: usize, len: usize) -> Slice<u8> {
+  if off <= g.strings.len && off + len <= g.strings.len {
+    return g.strings.as_slice()[off..off + len]
+  }
+  ""
+}
+
+fn grammar_err(line: u32, col: u32, msg: Slice<u8>) -> Grammar with { Alloc } {
+  let mut mb = Buf<u8>::with_cap(msg.len)
+  mb.extend_slice(msg)
+  Grammar {
+    ok: false, err_line: line, err_col: col, err_msg: mb,
+    rules: Buf<RuleRec>::new(), exprs: Buf<Expr>::new(), ekids: Buf<u32>::new(),
+    cranges: Buf<CharRange>::new(), pats: Buf<PatRec>::new(), strings: Buf<u8>::new(),
+    skip_idx: -1, word_off: Buf<usize>::new(), word_len: Buf<usize>::new(),
+  }
+}
+
+// ---- Lexer ----
+
+const TK_NAME:  u8 = 0
+const TK_LIT:   u8 = 1
+const TK_CLASS: u8 = 2
+const TK_RE:    u8 = 3
+const TK_P:     u8 = 4
+
+struct Tok {
+  kind: u8,
+  a: usize,   // Name/Lit/Re(body): off; Class: range_off; P: cp
+  b: usize,   // Name/Lit/Re(body): len; Class: range_len
+  c: usize,   // Re(flags): off
+  d: usize,   // Re(flags): len
+  flag: bool, // Class: not
+  line: u32,
+  col: u32,
+  is_first: bool,
+}
+
+linear struct LexRes {
+  ok: bool,
+  err_line: u32,
+  err_col: u32,
+  err_msg: Buf<u8>,
+  toks: Buf<Tok>,
+  data: Buf<u8>,
+  ranges: Buf<CharRange>,
+}
+
+impl LexRes {
+  fn drop(move self) with { Alloc } {
+    self.err_msg.free()
+    self.toks.free()
+    self.data.free()
+    self.ranges.free()
+  }
+}
+
+fn lex_err(line: u32, col: u32, msg: Slice<u8>) -> LexRes with { Alloc } {
+  let mut mb = Buf<u8>::with_cap(msg.len)
+  mb.extend_slice(msg)
+  LexRes { ok: false, err_line: line, err_col: col, err_msg: mb, toks: Buf<Tok>::new(), data: Buf<u8>::new(), ranges: Buf<CharRange>::new() }
+}
+
+struct LexCur {
+  i: usize,
+  ok: bool,
+  ch: u32,
+}
+
+fn lex_escape(cs: Slice<u32>, inout cur: LexCur, inout err_out: Buf<u8>) with { Alloc } {
+  cur.i = cur.i + 1
+  if cur.i >= cs.len {
+    cur.ok = false
+    rps::push_str(inout err_out, "a `\\` with nothing after it")
+    return
+  }
+  let e = cs[cur.i]
+  cur.i = cur.i + 1
+  if e == 110 { cur.ch = 10; return }
+  if e == 116 { cur.ch = 9; return }
+  if e == 114 { cur.ch = 13; return }
+  if e == 48 { cur.ch = 0; return }
+  if e == 117 {
+    if cur.i >= cs.len || cs[cur.i] != 123 {
+      cur.ok = false
+      rps::push_str(inout err_out, "`\\u` is written `\\u{…}`, with the character's number in sixteens")
+      return
+    }
+    cur.i = cur.i + 1
+    let mut n: u64 = 0
+    while cur.i < cs.len {
+      let d = hex_digit(cs[cur.i])
+      if d < 0 { break }
+      n = (n * 16 + (d as u64)) & 0xffffffff
+      cur.i = cur.i + 1
+    }
+    if cur.i >= cs.len || cs[cur.i] != 125 {
+      cur.ok = false
+      rps::push_str(inout err_out, "`\\u{` is not closed")
+      return
+    }
+    cur.i = cur.i + 1
+    if !is_valid_scalar(n as u32) {
+      cur.ok = false
+      rps::push_str(inout err_out, "no character has that number")
+      return
+    }
+    cur.ch = n as u32
+    return
+  }
+  cur.ch = e
+}
+
+fn lex_grammar(src: Slice<u8>) -> LexRes with { Alloc } {
+  let mut cs = Buf<u32>::with_cap(src.len)
+  defer { cs.free() }
+  let mut bi: usize = 0
+  while bi < src.len {
+    let d = rps::decode_utf8(src, bi)
+    if !d.ok || d.len == 0 { break }
+    cs.push(d.cp)
+    bi = bi + d.len
+  }
+
+  let mut toks = Buf<Tok>::new()
+  let mut data = Buf<u8>::new()
+  let mut ranges = Buf<CharRange>::new()
+  let mut err_msg = Buf<u8>::new()
+  let mut err_line: u32 = 0
+  let mut err_col: u32 = 0
+  let mut failed = false
+  let mut cur = LexCur { i: 0, ok: true, ch: 0 }
+  let mut line: u32 = 1
+  let mut col0: usize = 0
+  let mut fresh = true
+
+  while cur.i < cs.len && !failed {
+    let ch = cs[cur.i]
+    if ch == 10 {
+      cur.i = cur.i + 1
+      line = line + 1
+      col0 = cur.i
+      fresh = true
+      continue
+    }
+    if ch::is_whitespace(ch) {
+      cur.i = cur.i + 1
+      continue
+    }
+    if ch == 35 || (ch == 47 && cur.i + 1 < cs.len && cs[cur.i + 1] == 47) {
+      while cur.i < cs.len && cs[cur.i] != 10 { cur.i = cur.i + 1 }
+      continue
+    }
+    let col = ((cur.i - col0) as u32) + 1
+    if ch::is_alphabetic(ch) || ch == 95 {
+      let off = data.len
+      while cur.i < cs.len && (ch::is_alphanumeric(cs[cur.i]) || cs[cur.i] == 95) {
+        rps::push_utf8(inout data, cs[cur.i])
+        cur.i = cur.i + 1
+      }
+      toks.push(Tok { kind: TK_NAME, a: off, b: data.len - off, c: 0, d: 0, flag: false, line: line, col: col, is_first: fresh })
+      fresh = false
+      continue
+    }
+    if ch == 34 || ch == 39 {
+      cur.i = cur.i + 1
+      let off = data.len
+      while true {
+        if cur.i >= cs.len || cs[cur.i] == 10 {
+          failed = true; err_line = line; err_col = col
+          rps::push_str(inout err_msg, "this text is not closed")
+          break
+        }
+        let x = cs[cur.i]
+        if x == ch { cur.i = cur.i + 1; break }
+        if x == 92 {
+          cur.ok = true
+          lex_escape(cs.as_slice(), inout cur, inout err_msg)
+          if !cur.ok { failed = true; err_line = line; err_col = col; break }
+          rps::push_utf8(inout data, cur.ch)
+        } else {
+          rps::push_utf8(inout data, x)
+          cur.i = cur.i + 1
+        }
+      }
+      if failed { break }
+      let slen = data.len - off
+      if slen == 0 {
+        failed = true; err_line = line; err_col = col
+        rps::push_str(inout err_msg, "an empty text matches nothing: leave it out, or write what is meant")
+        break
+      }
+      toks.push(Tok { kind: TK_LIT, a: off, b: slen, c: 0, d: 0, flag: false, line: line, col: col, is_first: fresh })
+      fresh = false
+      continue
+    }
+    if ch == 91 {
+      cur.i = cur.i + 1
+      let mut neg = false
+      if cur.i < cs.len && cs[cur.i] == 94 { neg = true; cur.i = cur.i + 1 }
+      let roff = ranges.len
+      while true {
+        if cur.i < cs.len && cs[cur.i] == 93 { cur.i = cur.i + 1; break }
+        if cur.i >= cs.len || cs[cur.i] == 10 {
+          failed = true; err_line = line; err_col = col
+          rps::push_str(inout err_msg, "this set of characters is not closed with `]`")
+          break
+        }
+        let mut a: u32 = 0
+        if cs[cur.i] == 92 {
+          cur.ok = true
+          lex_escape(cs.as_slice(), inout cur, inout err_msg)
+          if !cur.ok { failed = true; err_line = line; err_col = col; break }
+          a = cur.ch
+        } else {
+          a = cs[cur.i]
+          cur.i = cur.i + 1
+        }
+        let mut b = a
+        if cur.i < cs.len && cs[cur.i] == 45 && cur.i + 1 < cs.len && cs[cur.i + 1] != 93 {
+          cur.i = cur.i + 1
+          if cur.i >= cs.len || cs[cur.i] == 10 {
+            failed = true; err_line = line; err_col = col
+            rps::push_str(inout err_msg, "this set of characters is not closed with `]`")
+            break
+          }
+          if cs[cur.i] == 92 {
+            cur.ok = true
+            lex_escape(cs.as_slice(), inout cur, inout err_msg)
+            if !cur.ok { failed = true; err_line = line; err_col = col; break }
+            b = cur.ch
+          } else {
+            b = cs[cur.i]
+            cur.i = cur.i + 1
+          }
+        }
+        if b < a {
+          failed = true; err_line = line; err_col = col
+          err_msg.push(96); rps::push_utf8(inout err_msg, a); err_msg.push(45); rps::push_utf8(inout err_msg, b)
+          rps::push_str(inout err_msg, "` runs backwards: write `")
+          rps::push_utf8(inout err_msg, b); err_msg.push(45); rps::push_utf8(inout err_msg, a); err_msg.push(96)
+          break
+        }
+        ranges.push(CharRange { a: a, b: b })
+      }
+      if failed { break }
+      let rlen = ranges.len - roff
+      if rlen == 0 && !neg {
+        failed = true; err_line = line; err_col = col
+        rps::push_str(inout err_msg, "an empty set `[]` matches nothing")
+        break
+      }
+      toks.push(Tok { kind: TK_CLASS, a: roff, b: rlen, c: 0, d: 0, flag: neg, line: line, col: col, is_first: fresh })
+      fresh = false
+      continue
+    }
+    if ch == 47 {
+      cur.i = cur.i + 1
+      let s = cur.i
+      let mut in_set = false
+      while true {
+        if cur.i >= cs.len || cs[cur.i] == 10 {
+          failed = true; err_line = line; err_col = col
+          rps::push_str(inout err_msg, "this pattern is not closed with `/` (a `/` inside one is written `\\/`)")
+          break
+        }
+        let x = cs[cur.i]
+        if x == 92 { cur.i = cur.i + 1 }
+        else if x == 91 { in_set = true }
+        else if x == 93 { in_set = false }
+        else if x == 47 && !in_set { break }
+        cur.i = cur.i + 1
+      }
+      if failed { break }
+      let body_off = data.len
+      let lim = if cur.i <= cs.len { cur.i } else { cs.len }
+      let mut k = s
+      while k < lim && k < cs.len { rps::push_utf8(inout data, cs[k]); k = k + 1 }
+      let body_len = data.len - body_off
+      cur.i = cur.i + 1
+      let fl_off = data.len
+      while cur.i < cs.len && ch::is_alphabetic(cs[cur.i]) {
+        rps::push_utf8(inout data, cs[cur.i])
+        cur.i = cur.i + 1
+      }
+      let fl_len = data.len - fl_off
+      toks.push(Tok { kind: TK_RE, a: body_off, b: body_len, c: fl_off, d: fl_len, flag: false, line: line, col: col, is_first: fresh })
+      fresh = false
+      continue
+    }
+    if is_punct_cp(ch) {
+      cur.i = cur.i + 1
+      toks.push(Tok { kind: TK_P, a: ch as usize, b: 0, c: 0, d: 0, flag: false, line: line, col: col, is_first: fresh })
+      fresh = false
+      continue
+    }
+    failed = true; err_line = line; err_col = col
+    err_msg.push(96); rps::push_utf8(inout err_msg, ch)
+    rps::push_str(inout err_msg, "` means nothing in a grammar (a text goes in quotes)")
+    break
+  }
+  if failed {
+    toks.free(); data.free(); ranges.free()
+    return LexRes { ok: false, err_line: err_line, err_col: err_col, err_msg: err_msg, toks: Buf<Tok>::new(), data: Buf<u8>::new(), ranges: Buf<CharRange>::new() }
+  }
+  LexRes { ok: true, err_line: 0, err_col: 0, err_msg: err_msg, toks: toks, data: data, ranges: ranges }
+}
+
+// ---- Rule expression reader ----
+
+fn tok_slice(lr: LexRes, off: usize, len: usize) -> Slice<u8> {
+  if off <= lr.data.len && off + len <= lr.data.len {
+    return lr.data.as_slice()[off..off + len]
+  }
+  ""
+}
+
+linear struct GBuilder {
+  i: usize,
+  end: usize,
+  failed: bool,
+  err_line: u32,
+  err_col: u32,
+  err_msg: Buf<u8>,
+  rule_noff: Buf<usize>,
+  rule_nlen: Buf<usize>,
+  exprs: Buf<Expr>,
+  ekids: Buf<u32>,
+  cranges: Buf<CharRange>,
+  pats: Buf<PatRec>,
+  strings: Buf<u8>,
+}
+
+impl GBuilder {
+  fn drop(move self) with { Alloc, Ffi } {
+    let mut k: usize = 0
+    while k < self.pats.len { rvm::re_free(self.pats[k].handle); k = k + 1 }
+    self.err_msg.free()
+    self.rule_noff.free()
+    self.rule_nlen.free()
+    self.exprs.free()
+    self.ekids.free()
+    self.cranges.free()
+    self.pats.free()
+    self.strings.free()
+  }
+}
+
+fn gb_fail(inout gb: GBuilder, lr: LexRes, msg: Slice<u8>) with { Alloc } {
+  if gb.failed { return }
+  gb.failed = true
+  let mut line: u32 = 1
+  let mut col: u32 = 1
+  if lr.toks.len > 0 {
+    let idx = if gb.i < lr.toks.len { gb.i } else { lr.toks.len - 1 }
+    if idx < lr.toks.len {
+      line = lr.toks[idx].line
+      col = lr.toks[idx].col
+    }
+  }
+  gb.err_line = line
+  gb.err_col = col
+  gb.err_msg.clear()
+  gb.err_msg.extend_slice(msg)
+}
+
+fn gb_fail_at(inout gb: GBuilder, line: u32, col: u32, msg: Slice<u8>) with { Alloc } {
+  if gb.failed { return }
+  gb.failed = true
+  gb.err_line = line
+  gb.err_col = col
+  gb.err_msg.clear()
+  gb.err_msg.extend_slice(msg)
+}
+
+fn gb_push_e(inout gb: GBuilder, e: Expr) -> u32 with { Alloc } {
+  let id = gb.exprs.len as u32
+  gb.exprs.push(e)
+  id
+}
+
+fn gb_is_p(gb: GBuilder, lr: LexRes, ch: usize) -> bool {
+  gb.i < gb.end && gb.i < lr.toks.len && lr.toks[gb.i].kind == TK_P && lr.toks[gb.i].a == ch
+}
+
+fn utf8_chars_before(s: Slice<u8>, n: usize) -> u32 {
+  let lim = if n <= s.len { n } else { s.len }
+  let mut cnt: u32 = 0
+  let mut i: usize = 0
+  while i < lim {
+    let d = rps::decode_utf8(s, i)
+    if !d.ok || d.len == 0 { break }
+    cnt = cnt + 1
+    i = i + d.len
+  }
+  cnt
+}
+
+/// One part that holds no other: a text, a set, `.`, a pattern or a rule's name.
+@noinline
+fn gb_atom(inout gb: GBuilder, lr: LexRes, t: Tok) -> u32 with { Alloc, Ffi } {
+  let mut eid: u32 = 0
+  if t.kind == TK_LIT {
+    gb.i = gb.i + 1
+    let off = gb.strings.len as u32
+    let s = tok_slice(lr, t.a, t.b)
+    gb.strings.extend_slice(s)
+    eid = gb_push_e(inout gb, Expr { kind: EK_LIT, a: off, b: s.len as u32, c: 0, flag: false })
+  } else if t.kind == TK_CLASS {
+    gb.i = gb.i + 1
+    let roff = gb.cranges.len as u32
+    let mut k: usize = 0
+    while k < t.b {
+      let idx = t.a + k
+      if idx < lr.ranges.len { gb.cranges.push(lr.ranges[idx]) }
+      k = k + 1
+    }
+    eid = gb_push_e(inout gb, Expr { kind: EK_CLASS, a: roff, b: t.b as u32, c: 0, flag: t.flag })
+  } else if t.kind == TK_P && t.a == 46 {
+    gb.i = gb.i + 1
+    eid = gb_push_e(inout gb, Expr { kind: EK_ANY, a: 0, b: 0, c: 0, flag: false })
+  } else if t.kind == TK_RE {
+    let body = tok_slice(lr, t.a, t.b)
+    let flgs = tok_slice(lr, t.c, t.d)
+    let mut fi: usize = 0
+    while fi < flgs.len {
+      let d = rps::decode_utf8(flgs, fi)
+      if !d.ok || d.len == 0 { break }
+      let fc = d.cp
+      if fc != 105 && fc != 109 && fc != 115 && fc != 117 {
+        let mut msg = Buf<u8>::new()
+        if fc == 103 || fc == 121 {
+          rps::push_str(inout msg, "the flag `")
+          rps::push_utf8(inout msg, fc)
+          rps::push_str(inout msg, "` means nothing in a grammar: a pattern is tried where it stands, once")
+        } else {
+          msg.push(96)
+          rps::push_utf8(inout msg, fc)
+          rps::push_str(inout msg, "` is not a flag of a pattern in a grammar: they are i (any case), m (`^` and `$` at each line), s (`.` takes a line end) and u (whole Unicode); a rule's name after a pattern is set off with a space")
+        }
+        let by = 1 + utf8_chars_before(body, body.len) + 1
+        gb_fail_at(inout gb, t.line, t.col + by, msg.as_slice())
+        msg.free()
+        return 0
+      }
+      fi = fi + d.len
+    }
+    let cre = rvm::re_compile(body, flgs)
+    if !cre.ok {
+      let by = if cre.err_in_flags {
+        1 + utf8_chars_before(body, body.len) + 1 + (cre.err_at as u32)
+      } else {
+        1 + utf8_chars_before(body, cre.err_at)
+      }
+      let mut msg = Buf<u8>::new()
+      rps::push_str(inout msg, "in the pattern: ")
+      msg.extend_slice(cre.err_what.as_slice())
+      gb_fail_at(inout gb, t.line, t.col + by, msg.as_slice())
+      msg.free()
+      cre.drop()
+      return 0
+    }
+    let handle = cre.handle
+    cre.drop()
+    let said_off = gb.strings.len
+    gb.strings.push(47)
+    gb.strings.extend_slice(body)
+    gb.strings.push(47)
+    gb.strings.extend_slice(flgs)
+    let said_len = gb.strings.len - said_off
+    let pid = gb.pats.len as u32
+    gb.pats.push(PatRec { said_off: said_off, said_len: said_len, handle: handle })
+    gb.i = gb.i + 1
+    eid = gb_push_e(inout gb, Expr { kind: EK_RE, a: pid, b: 0, c: 0, flag: false })
+  } else if t.kind == TK_NAME {
+    let nm = tok_slice(lr, t.a, t.b)
+    let mut found: i32 = -1
+    let mut k: usize = 0
+    while k < gb.rule_noff.len && k < gb.rule_nlen.len {
+      let ro = gb.rule_noff[k]
+      let rl = gb.rule_nlen[k]
+      if ro <= gb.strings.len && ro + rl <= gb.strings.len {
+        if slice_eq(gb.strings.as_slice()[ro..ro + rl], nm) { found = k as i32; break }
+      }
+      k = k + 1
+    }
+    if found >= 0 {
+      gb.i = gb.i + 1
+      eid = gb_push_e(inout gb, Expr { kind: EK_RULE, a: found as u32, b: 0, c: 0, flag: false })
+    } else {
+      let mut near: i32 = -1
+      k = 0
+      while k < gb.rule_noff.len && k < gb.rule_nlen.len {
+        let ro = gb.rule_noff[k]
+        let rl = gb.rule_nlen[k]
+        if ro <= gb.strings.len && ro + rl <= gb.strings.len {
+          let x = gb.strings.as_slice()[ro..ro + rl]
+          if same_lower(x, nm) || (x.len > 2 && (slice_starts_with(x, nm) || slice_starts_with(nm, x))) {
+            near = k as i32
+            break
+          }
+        }
+        k = k + 1
+      }
+      let mut msg = Buf<u8>::new()
+      rps::push_str(inout msg, "there is no rule `")
+      msg.extend_slice(nm)
+      msg.push(96)
+      if near >= 0 {
+        let nu = near as usize
+        if nu < gb.rule_noff.len && nu < gb.rule_nlen.len {
+          let ro = gb.rule_noff[nu]
+          let rl = gb.rule_nlen[nu]
+          if ro <= gb.strings.len && ro + rl <= gb.strings.len {
+            rps::push_str(inout msg, " (did you mean `")
+            msg.extend_slice(gb.strings.as_slice()[ro..ro + rl])
+            rps::push_str(inout msg, "`?)")
+          }
+        }
+      }
+      rps::push_str(inout msg, ": a text is written in quotes, and a rule is declared `")
+      msg.extend_slice(nm)
+      rps::push_str(inout msg, " = …` on a line of its own")
+      gb_fail(inout gb, lr, msg.as_slice())
+      msg.free()
+      return 0
+    }
+  } else {
+    gb_fail(inout gb, lr, "something is wanted here: a text in quotes, a set `[a-z]`, a pattern `/…/`, a rule's name, or a group in brackets")
+    return 0
+  }
+  eid
+}
+
+/// `label:` before a part.
+@noinline
+fn gb_label(inout gb: GBuilder, lr: LexRes, t: Tok) -> u32 with { Alloc, Ffi } {
+  gb.i = gb.i + 2
+  let noff = gb.strings.len as u32
+  let nm = tok_slice(lr, t.a, t.b)
+  gb.strings.extend_slice(nm)
+  let len = nm.len as u32
+  let inner = gb_part(inout gb, lr)
+  if gb.failed { return 0 }
+  gb_push_e(inout gb, Expr { kind: EK_LABEL, a: noff, b: len, c: inner, flag: false })
+}
+
+fn gb_is_label(gb: GBuilder, lr: LexRes) -> bool {
+  let j = gb.i + 1
+  if gb.i < lr.toks.len && j < gb.end && j < lr.toks.len {
+    return lr.toks[gb.i].kind == TK_NAME && lr.toks[j].kind == TK_P && lr.toks[j].a == 58
+  }
+  false
+}
+
+@noinline
+fn gb_part(inout gb: GBuilder, lr: LexRes) -> u32 with { Alloc, Ffi } {
+  if gb.failed { return 0 }
+  if gb.i >= gb.end || gb.i >= lr.toks.len {
+    gb_fail(inout gb, lr, "something is wanted here: a text in quotes, a set `[a-z]`, a pattern `/…/`, a rule's name, or a group in brackets")
+    return 0
+  }
+  let t = lr.toks[gb.i]
+  if gb_is_label(gb, lr) { return gb_label(inout gb, lr, t) }
+  if t.kind == TK_P && (t.a == 38 || t.a == 33) {
+    gb.i = gb.i + 1
+    let inner = gb_part(inout gb, lr)
+    if gb.failed { return 0 }
+    let ek = if t.a == 38 { EK_AND } else { EK_NOT }
+    return gb_push_e(inout gb, Expr { kind: ek, a: inner, b: 0, c: 0, flag: false })
+  }
+
+  let mut eid: u32 = 0
+  if t.kind == TK_P && t.a == 40 {
+    gb.i = gb.i + 1
+    eid = gb_alt(inout gb, lr)
+    if gb.failed { return 0 }
+    if !gb_is_p(gb, lr, 41) {
+      gb_fail(inout gb, lr, "a `(` is not closed with `)`")
+      return 0
+    }
+    gb.i = gb.i + 1
+  } else {
+    eid = gb_atom(inout gb, lr, t)
+    if gb.failed { return 0 }
+  }
+
+  while gb.i < gb.end && gb.i < lr.toks.len && lr.toks[gb.i].kind == TK_P {
+    let pc = lr.toks[gb.i].a
+    if pc == 42 {
+      gb.i = gb.i + 1
+      eid = gb_push_e(inout gb, Expr { kind: EK_STAR, a: eid, b: 0, c: 0, flag: false })
+    } else if pc == 43 {
+      gb.i = gb.i + 1
+      eid = gb_push_e(inout gb, Expr { kind: EK_PLUS, a: eid, b: 0, c: 0, flag: false })
+    } else if pc == 63 {
+      gb.i = gb.i + 1
+      eid = gb_push_e(inout gb, Expr { kind: EK_OPT, a: eid, b: 0, c: 0, flag: false })
+    } else {
+      break
+    }
+  }
+  eid
+}
+
+fn gb_seq(inout gb: GBuilder, lr: LexRes) -> u32 with { Alloc, Ffi } {
+  let mut all = Buf<u32>::new()
+  defer { all.free() }
+  while gb.i < gb.end && gb.i < lr.toks.len {
+    if lr.toks[gb.i].kind == TK_P && (lr.toks[gb.i].a == 124 || lr.toks[gb.i].a == 41) { break }
+    let p = gb_part(inout gb, lr)
+    if gb.failed { return 0 }
+    all.push(p)
+  }
+  if all.len == 0 {
+    gb_fail(inout gb, lr, "something is wanted here: a text in quotes, a set `[a-z]`, a pattern `/…/`, a rule's name, or a group in brackets")
+    return 0
+  }
+  if all.len == 1 { return all[0] }
+  let off = gb.ekids.len as u32
+  let mut k: usize = 0
+  while k < all.len { gb.ekids.push(all[k]); k = k + 1 }
+  gb_push_e(inout gb, Expr { kind: EK_SEQ, a: off, b: all.len as u32, c: 0, flag: false })
+}
+
+fn gb_alt(inout gb: GBuilder, lr: LexRes) -> u32 with { Alloc, Ffi } {
+  let mut all = Buf<u32>::new()
+  defer { all.free() }
+  let first = gb_seq(inout gb, lr)
+  if gb.failed { return 0 }
+  all.push(first)
+  while gb_is_p(gb, lr, 124) {
+    gb.i = gb.i + 1
+    let nxt = gb_seq(inout gb, lr)
+    if gb.failed { return 0 }
+    all.push(nxt)
+  }
+  if all.len == 1 { return all[0] }
+  let off = gb.ekids.len as u32
+  let mut k: usize = 0
+  while k < all.len { gb.ekids.push(all[k]); k = k + 1 }
+  gb_push_e(inout gb, Expr { kind: EK_ALT, a: off, b: all.len as u32, c: 0, flag: false })
+}
+
+// ---- Grammar static analysis ----
+
+fn buf_has_u32(b: Buf<u32>, v: u32) -> bool {
+  let mut i: usize = 0
+  while i < b.len { if b[i] == v { return true }; i = i + 1 }
+  false
+}
+
+fn expr_empty(g: Grammar, eid: u32, inout seen: Buf<u32>) -> bool with { Alloc, Ffi } {
+  let eu = eid as usize
+  if eu >= g.exprs.len { return false }
+  let e = g.exprs[eu]
+  if e.kind == EK_LIT || e.kind == EK_CLASS || e.kind == EK_ANY { return false }
+  if e.kind == EK_RE {
+    let pi = e.a as usize
+    if pi < g.pats.len { return rvm::re_match_at(g.pats[pi].handle, 0, 0, 0) >= 0 }
+    return false
+  }
+  if e.kind == EK_RULE {
+    if buf_has_u32(seen, e.a) { return false }
+    seen.push(e.a)
+    let ru = e.a as usize
+    let y = if ru < g.rules.len { expr_empty(g, g.rules[ru].expr, inout seen) } else { false }
+    if seen.len > 0 { let _ = seen.pop() }
+    return y
+  }
+  if e.kind == EK_SEQ {
+    let mut k: usize = 0
+    while k < (e.b as usize) {
+      let ki = (e.a as usize) + k
+      if ki < g.ekids.len && !expr_empty(g, g.ekids[ki], inout seen) { return false }
+      k = k + 1
+    }
+    return true
+  }
+  if e.kind == EK_ALT {
+    let mut k: usize = 0
+    while k < (e.b as usize) {
+      let ki = (e.a as usize) + k
+      if ki < g.ekids.len && expr_empty(g, g.ekids[ki], inout seen) { return true }
+      k = k + 1
+    }
+    return false
+  }
+  if e.kind == EK_STAR || e.kind == EK_OPT || e.kind == EK_AND || e.kind == EK_NOT { return true }
+  if e.kind == EK_PLUS { return expr_empty(g, e.a, inout seen) }
+  if e.kind == EK_LABEL { return expr_empty(g, e.c, inout seen) }
+  false
+}
+
+fn expr_firsts(g: Grammar, eid: u32, inout out: Buf<u32>, direct: bool) with { Alloc, Ffi } {
+  let eu = eid as usize
+  if eu >= g.exprs.len { return }
+  let e = g.exprs[eu]
+  if e.kind == EK_RULE {
+    if direct {
+      out.push(e.a)
+    } else if !buf_has_u32(out, e.a) {
+      out.push(e.a)
+      let ru = e.a as usize
+      if ru < g.rules.len { expr_firsts(g, g.rules[ru].expr, inout out, false) }
+    }
+  } else if e.kind == EK_SEQ {
+    let mut k: usize = 0
+    while k < (e.b as usize) {
+      let ki = (e.a as usize) + k
+      if ki < g.ekids.len {
+        let ch = g.ekids[ki]
+        expr_firsts(g, ch, inout out, direct)
+        let mut seen = Buf<u32>::new()
+        let emp = expr_empty(g, ch, inout seen)
+        seen.free()
+        if !emp { break }
+      }
+      k = k + 1
+    }
+  } else if e.kind == EK_ALT {
+    let mut k: usize = 0
+    while k < (e.b as usize) {
+      let ki = (e.a as usize) + k
+      if ki < g.ekids.len { expr_firsts(g, g.ekids[ki], inout out, direct) }
+      k = k + 1
+    }
+  } else if e.kind == EK_STAR || e.kind == EK_PLUS || e.kind == EK_OPT {
+    expr_firsts(g, e.a, inout out, direct)
+  } else if e.kind == EK_LABEL {
+    expr_firsts(g, e.c, inout out, direct)
+  }
+}
+
+fn all_word_chars(s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < s.len {
+    let d = rps::decode_utf8(s, i)
+    if !d.ok || d.len == 0 { break }
+    if !is_word_cp(d.cp) { return false }
+    i = i + d.len
+  }
+  true
+}
+
+fn collect_words(g: Grammar, eid: u32, inout woff: Buf<usize>, inout wlen: Buf<usize>) with { Alloc } {
+  let eu = eid as usize
+  if eu >= g.exprs.len { return }
+  let e = g.exprs[eu]
+  if e.kind == EK_LIT {
+    let s = g_str(g, e.a as usize, e.b as usize)
+    if all_word_chars(s) {
+      let mut dup = false
+      let mut k: usize = 0
+      while k < woff.len && k < wlen.len {
+        if slice_eq(g_str(g, woff[k], wlen[k]), s) { dup = true; break }
+        k = k + 1
+      }
+      if !dup {
+        woff.push(e.a as usize)
+        wlen.push(e.b as usize)
+      }
+    }
+  } else if e.kind == EK_SEQ || e.kind == EK_ALT {
+    let mut k: usize = 0
+    while k < (e.b as usize) {
+      let ki = (e.a as usize) + k
+      if ki < g.ekids.len { collect_words(g, g.ekids[ki], inout woff, inout wlen) }
+      k = k + 1
+    }
+  } else if e.kind == EK_STAR || e.kind == EK_PLUS || e.kind == EK_OPT || e.kind == EK_AND || e.kind == EK_NOT {
+    collect_words(g, e.a, inout woff, inout wlen)
+  } else if e.kind == EK_LABEL {
+    collect_words(g, e.c, inout woff, inout wlen)
+  }
+}
+
+struct HeadRec {
+  tok_at: usize,
+  body_at: usize,
+  token: bool,
+  name_tok: usize,
+  has_col: bool,
+  col_tok: usize,
+}
+
+pub fn compile(src: Slice<u8>) -> Grammar with { Alloc, Ffi } {
+  let lr = lex_grammar(src)
+  if !lr.ok {
+    let res = grammar_err(lr.err_line, lr.err_col, lr.err_msg.as_slice())
+    lr.drop()
+    return res
+  }
+  defer { lr.drop() }
+
+  let mut heads = Buf<HeadRec>::new()
+  defer { heads.free() }
+  let mut i: usize = 0
+  while i < lr.toks.len {
+    if lr.toks[i].is_first {
+      let mut j = i
+      let t = lr.toks[i]
+      let is_tok = t.kind == TK_NAME && slice_eq(tok_slice(lr, t.a, t.b), "token")
+        && i + 1 < lr.toks.len && lr.toks[i + 1].kind == TK_NAME
+      if is_tok { j = j + 1 }
+      if j < lr.toks.len && lr.toks[j].kind == TK_NAME {
+        let mut k = j + 1
+        let mut has_col = false
+        let mut col_tok: usize = 0
+        if k + 1 < lr.toks.len && lr.toks[k].kind == TK_P && lr.toks[k].a == 64 && lr.toks[k + 1].kind == TK_NAME {
+          has_col = true
+          col_tok = k + 1
+          k = k + 2
+        }
+        if k < lr.toks.len && lr.toks[k].kind == TK_P && lr.toks[k].a == 61 {
+          heads.push(HeadRec { tok_at: i, body_at: k + 1, token: is_tok, name_tok: j, has_col: has_col, col_tok: col_tok })
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  if heads.len == 0 {
+    return grammar_err(1, 1, "a grammar is rules, each `name = …` on a line of its own: this has none")
+  }
+  if heads[0].tok_at != 0 {
+    if lr.toks.len > 0 {
+      let t0 = lr.toks[0]
+      return grammar_err(t0.line, t0.col, "a grammar begins with a rule: `name = …`")
+    }
+    return grammar_err(1, 1, "a grammar begins with a rule: `name = …`")
+  }
+
+  // Check duplicate names & populate builder rule name list
+  let mut gb = GBuilder {
+    i: 0, end: 0, failed: false, err_line: 0, err_col: 0, err_msg: Buf<u8>::new(),
+    rule_noff: Buf<usize>::new(), rule_nlen: Buf<usize>::new(),
+    exprs: Buf<Expr>::new(), ekids: Buf<u32>::new(), cranges: Buf<CharRange>::new(),
+    pats: Buf<PatRec>::new(), strings: Buf<u8>::new(),
+  }
+  let mut hi: usize = 0
+  while hi < heads.len {
+    let h = heads[hi]
+    if h.name_tok >= lr.toks.len { hi = hi + 1; continue }
+    let nt = lr.toks[h.name_tok]
+    let nm = tok_slice(lr, nt.a, nt.b)
+    let mut prev: usize = 0
+    while prev < gb.rule_noff.len && prev < gb.rule_nlen.len {
+      let ro = gb.rule_noff[prev]
+      let rl = gb.rule_nlen[prev]
+      if ro <= gb.strings.len && ro + rl <= gb.strings.len {
+        if slice_eq(gb.strings.as_slice()[ro..ro + rl], nm) {
+          let at_line = if h.tok_at < lr.toks.len { lr.toks[h.tok_at].line } else { 1 }
+          let at_col = if h.tok_at < lr.toks.len { lr.toks[h.tok_at].col } else { 1 }
+          let mut msg = Buf<u8>::new()
+          msg.push(96); msg.extend_slice(nm)
+          rps::push_str(inout msg, "` is declared twice: join the two with `|`")
+          let res = grammar_err(at_line, at_col, msg.as_slice())
+          msg.free()
+          gb.drop()
+          return res
+        }
+      }
+      prev = prev + 1
+    }
+    let noff = gb.strings.len
+    gb.strings.extend_slice(nm)
+    gb.rule_noff.push(noff)
+    gb.rule_nlen.push(nm.len)
+    hi = hi + 1
+  }
+
+  let mut rules = Buf<RuleRec>::with_cap(heads.len)
+  hi = 0
+  while hi < heads.len {
+    let h = heads[hi]
+    let end = if hi + 1 < heads.len { heads[hi + 1].tok_at } else { lr.toks.len }
+    gb.i = h.body_at
+    gb.end = end
+    let expr = gb_alt(inout gb, lr)
+    if !gb.failed && gb.i < end {
+      gb_fail(inout gb, lr, "this does not belong here (a `)` with no `(`?)")
+    }
+    if gb.failed {
+      let res = grammar_err(gb.err_line, gb.err_col, gb.err_msg.as_slice())
+      rules.free()
+      gb.drop()
+      return res
+    }
+    let coff = gb.strings.len
+    let mut clen: usize = 0
+    if h.has_col && h.col_tok < lr.toks.len {
+      let ct = lr.toks[h.col_tok]
+      let cs = tok_slice(lr, ct.a, ct.b)
+      gb.strings.extend_slice(cs)
+      clen = cs.len
+    }
+    let line = if h.tok_at < lr.toks.len { lr.toks[h.tok_at].line } else { 1 }
+    let noff = if hi < gb.rule_noff.len { gb.rule_noff[hi] } else { 0 }
+    let nlen = if hi < gb.rule_nlen.len { gb.rule_nlen[hi] } else { 0 }
+    rules.push(RuleRec { name_off: noff, name_len: nlen, expr: expr, token: h.token, col_off: coff, col_len: clen, line: line, left: false })
+    hi = hi + 1
+  }
+
+  // Move built tables into Grammar (copying out plain buffers before dropping gb)
+  let mut g_exprs = Buf<Expr>::with_cap(gb.exprs.len)
+  let mut g_ekids = Buf<u32>::with_cap(gb.ekids.len)
+  let mut g_cranges = Buf<CharRange>::with_cap(gb.cranges.len)
+  let mut g_pats = Buf<PatRec>::with_cap(gb.pats.len)
+  let mut g_strings = Buf<u8>::with_cap(gb.strings.len)
+
+  let mut k: usize = 0
+  while k < gb.exprs.len { g_exprs.push(gb.exprs[k]); k = k + 1 }
+  k = 0
+  while k < gb.ekids.len { g_ekids.push(gb.ekids[k]); k = k + 1 }
+  k = 0
+  while k < gb.cranges.len { g_cranges.push(gb.cranges[k]); k = k + 1 }
+  k = 0
+  while k < gb.pats.len { g_pats.push(gb.pats[k]); k = k + 1 }
+  // Transfer ownership of regex handles out of gb so gb.drop() doesn't free them
+  gb.pats.clear()
+  g_strings.extend_slice(gb.strings.as_slice())
+  gb.drop()
+
+  let mut g = Grammar {
+    ok: true, err_line: 0, err_col: 0, err_msg: Buf<u8>::new(),
+    rules: rules, exprs: g_exprs, ekids: g_ekids, cranges: g_cranges, pats: g_pats, strings: g_strings,
+    skip_idx: -1, word_off: Buf<usize>::new(), word_len: Buf<usize>::new(),
+  }
+
+  // Left-recursion check
+  let mut ri: usize = 0
+  while ri < g.rules.len {
+    let mut f = Buf<u32>::new()
+    expr_firsts(g, g.rules[ri].expr, inout f, false)
+    if buf_has_u32(f, ri as u32) {
+      g.rules[ri].left = true
+      let mut direct = Buf<u32>::new()
+      expr_firsts(g, g.rules[ri].expr, inout direct, true)
+      let is_direct = buf_has_u32(direct, ri as u32)
+      direct.free()
+      if !is_direct {
+        let mut thru_i: usize = ri
+        let mut fk: usize = 0
+        while fk < f.len { if (f[fk] as usize) != ri { thru_i = f[fk] as usize; break }; fk = fk + 1 }
+        f.free()
+        let rnm = g_str(g, g.rules[ri].name_off, g.rules[ri].name_len)
+        let tnm = if thru_i < g.rules.len { g_str(g, g.rules[thru_i].name_off, g.rules[thru_i].name_len) } else { "" }
+        let line = g.rules[ri].line
+        let mut msg = Buf<u8>::new()
+        msg.push(96); msg.extend_slice(rnm); rps::push_str(inout msg, "` begins with `")
+        msg.extend_slice(tnm); rps::push_str(inout msg, "`, which begins with `")
+        msg.extend_slice(rnm); rps::push_str(inout msg, "` again: write the repeat in one rule (`")
+        msg.extend_slice(rnm); rps::push_str(inout msg, " = "); msg.extend_slice(rnm)
+        rps::push_str(inout msg, " … | …`)")
+        let res = grammar_err(line, 1, msg.as_slice())
+        msg.free()
+        g.drop()
+        return res
+      }
+      if g.rules[ri].token {
+        f.free()
+        let rnm = g_str(g, g.rules[ri].name_off, g.rules[ri].name_len)
+        let line = g.rules[ri].line
+        let mut msg = Buf<u8>::new()
+        rps::push_str(inout msg, "the token `"); msg.extend_slice(rnm)
+        rps::push_str(inout msg, "` begins with itself: a token is characters; repeat with `*` or `+`")
+        let res = grammar_err(line, 1, msg.as_slice())
+        msg.free()
+        g.drop()
+        return res
+      }
+    }
+    f.free()
+    ri = ri + 1
+  }
+
+  // Locate `skip` rule
+  ri = 0
+  while ri < g.rules.len {
+    if slice_eq(g_str(g, g.rules[ri].name_off, g.rules[ri].name_len), "skip") {
+      g.skip_idx = ri as i32
+      break
+    }
+    ri = ri + 1
+  }
+  if g.skip_idx >= 0 {
+    let su = g.skip_idx as usize
+    if su < g.rules.len {
+      let mut seen = Buf<u32>::new()
+      let emp = expr_empty(g, g.rules[su].expr, inout seen)
+      seen.free()
+      if emp {
+        let line = g.rules[su].line
+        g.drop()
+        return grammar_err(line, 1, "`skip` can match nothing at all, so it would never end: make it take at least one character (`[ \\t\\n]+`)")
+      }
+    }
+  }
+
+  // Collect language keywords
+  let mut woff = Buf<usize>::new()
+  let mut wlen = Buf<usize>::new()
+  ri = 0
+  while ri < g.rules.len {
+    let r = g.rules[ri]
+    if !r.token && !slice_eq(g_str(g, r.name_off, r.name_len), "skip") {
+      collect_words(g, r.expr, inout woff, inout wlen)
+    }
+    ri = ri + 1
+  }
+  k = 0
+  while k < woff.len && k < wlen.len {
+    g.word_off.push(woff[k])
+    g.word_len.push(wlen[k])
+    k = k + 1
+  }
+  woff.free()
+  wlen.free()
+  g
+}
+
+// ---- Packrat parser ----
+
+struct TreeNode {
+  rule: usize,
+  lit: bool,
+  from: usize,
+  to: usize,
+  label_off: usize,
+  label_len: usize,
+  kids_off: usize,
+  kids_len: usize,
+}
+
+struct MemoEntry {
+  rule: u32,
+  at: u32,
+  ok: bool,
+  end: usize,
+  nodes_off: usize,
+  nodes_len: usize,
+}
+
+struct MissRec {
+  at: usize,
+  w_off: usize,
+  w_len: usize,
+}
+
+/// What is being matched and is not finished: an expression of several parts, or a rule.
+struct Frame {
+  op: u8, // the expression's kind, or FR_ONCE or FR_AGAIN for a rule
+  token: bool,
+  e: Expr,
+  rule: usize,
+  at: usize, // where it began
+  had: usize, // how much was in the output then
+  p: usize, // how far it is (in a list), or where a rule's best nodes end in the output
+  k: usize, // parts done
+  before: usize, // the output's length before the part now tried
+  end: i64, // how far a rule that begins with itself has reached
+}
+
+const FR_ONCE:  u8 = 100
+const FR_AGAIN: u8 = 101
+
+/// For `ps_match`: not an expression of the grammar but its first rule.
+const FIRST_RULE: u32 = 0xfffffffe
+
+linear struct PState {
+  t_ptr: u64,
+  nodes: Buf<TreeNode>,
+  kids: Buf<u32>,
+  memo_nodes: Buf<u32>,
+  memo_entries: Buf<MemoEntry>,
+  memo_buckets: Buf<u32>, // 0 = empty, else index + 1
+  far: usize,
+  wanted_off: Buf<usize>,
+  wanted_len: Buf<usize>,
+  wanted_buf: Buf<u8>,
+  quiet: u32,
+  open: Buf<Frame>, // what is being matched, outermost first
+}
+
+impl PState {
+  fn new(t_ptr: u64) -> PState with { Alloc } {
+    let mut b = Buf<u32>::with_cap(128)
+    let mut i: usize = 0
+    while i < 128 { b.push(0); i = i + 1 }
+    PState {
+      t_ptr: t_ptr,
+      nodes: Buf<TreeNode>::new(),
+      kids: Buf<u32>::new(),
+      memo_nodes: Buf<u32>::new(),
+      memo_entries: Buf<MemoEntry>::new(),
+      memo_buckets: b,
+      far: 0,
+      wanted_off: Buf<usize>::new(),
+      wanted_len: Buf<usize>::new(),
+      wanted_buf: Buf<u8>::new(),
+      quiet: 0,
+      open: Buf<Frame>::new(),
+    }
+  }
+  fn drop(move self) with { Alloc } {
+    self.open.free()
+    self.nodes.free()
+    self.kids.free()
+    self.memo_nodes.free()
+    self.memo_entries.free()
+    self.memo_buckets.free()
+    self.wanted_off.free()
+    self.wanted_len.free()
+    self.wanted_buf.free()
+  }
+}
+
+fn memo_hash(r: u32, at: u32) -> usize {
+  let mut h: u32 = 2166136261
+  h = (h ^ r) * 16777619
+  h = (h ^ at) * 16777619
+  h as usize
+}
+
+fn memo_clear(inout ps: PState) {
+  ps.memo_entries.clear()
+  let mut i: usize = 0
+  while i < ps.memo_buckets.len { ps.memo_buckets[i] = 0; i = i + 1 }
+}
+
+fn memo_rehash(inout ps: PState) with { Alloc } {
+  let ncap = if ps.memo_buckets.len == 0 { 128 } else { ps.memo_buckets.len * 2 }
+  let mask = ncap - 1
+  let mut nb = Buf<u32>::with_cap(ncap)
+  let mut i: usize = 0
+  while i < ncap { nb.push(0); i = i + 1 }
+  i = 0
+  while i < ps.memo_entries.len {
+    let e = ps.memo_entries[i]
+    let mut pos = memo_hash(e.rule, e.at) & mask
+    while pos < nb.len && nb[pos] != 0 { pos = (pos + 1) & mask }
+    if pos < nb.len { nb[pos] = (i + 1) as u32 }
+    i = i + 1
+  }
+  ps.memo_buckets.clear()
+  ps.memo_buckets.extend_slice(nb.as_slice())
+  nb.free()
+}
+
+@noinline
+fn memo_find(ps: PState, r: u32, at: u32) -> i32 {
+  if ps.memo_buckets.len == 0 { return -1 }
+  let mask = ps.memo_buckets.len - 1
+  let mut pos = memo_hash(r, at) & mask
+  while pos < ps.memo_buckets.len {
+    let slot = ps.memo_buckets[pos]
+    if slot == 0 { return -1 }
+    let idx = (slot - 1) as usize
+    if idx < ps.memo_entries.len {
+      let e = ps.memo_entries[idx]
+      if e.rule == r && e.at == at { return idx as i32 }
+    }
+    pos = (pos + 1) & mask
+  }
+  -1
+}
+
+@noinline
+fn memo_put(inout ps: PState, r: u32, at: u32, ok: bool, end: usize, nodes_slice: Slice<u32>) with { Alloc } {
+  let noff = ps.memo_nodes.len
+  if ok { ps.memo_nodes.extend_slice(nodes_slice) }
+  let nlen = ps.memo_nodes.len - noff
+  let hit = memo_find(ps, r, at)
+  if hit >= 0 {
+    let hu = hit as usize
+    if hu < ps.memo_entries.len {
+      ps.memo_entries[hu].ok = ok
+      ps.memo_entries[hu].end = end
+      ps.memo_entries[hu].nodes_off = noff
+      ps.memo_entries[hu].nodes_len = nlen
+      return
+    }
+  }
+  if (ps.memo_entries.len + 1) * 2 >= ps.memo_buckets.len {
+    memo_rehash(inout ps)
+  }
+  let mask = ps.memo_buckets.len - 1
+  let mut pos = memo_hash(r, at) & mask
+  while pos < ps.memo_buckets.len && ps.memo_buckets[pos] != 0 {
+    pos = (pos + 1) & mask
+  }
+  let id = ps.memo_entries.len
+  ps.memo_entries.push(MemoEntry { rule: r, at: at, ok: ok, end: end, nodes_off: noff, nodes_len: nlen })
+  if pos < ps.memo_buckets.len { ps.memo_buckets[pos] = (id + 1) as u32 }
+}
+
+fn ps_miss(inout ps: PState, at: usize, what: Slice<u8>) with { Alloc } {
+  if ps.quiet > 0 || at < ps.far { return }
+  if at > ps.far {
+    ps.far = at
+    ps.wanted_off.clear()
+    ps.wanted_len.clear()
+  }
+  if ps.wanted_off.len >= 12 { return }
+  let mut i: usize = 0
+  while i < ps.wanted_off.len && i < ps.wanted_len.len {
+    let wo = ps.wanted_off[i]
+    let wl = ps.wanted_len[i]
+    if wo <= ps.wanted_buf.len && wo + wl <= ps.wanted_buf.len {
+      if slice_eq(ps.wanted_buf.as_slice()[wo..wo + wl], what) { return }
+    }
+    i = i + 1
+  }
+  let off = ps.wanted_buf.len
+  ps.wanted_buf.extend_slice(what)
+  ps.wanted_off.push(off)
+  ps.wanted_len.push(what.len)
+}
+
+fn ps_skip(g: Grammar, t: Slice<u8>, inout ps: PState, at_in: usize) -> usize with { Alloc, Ffi } {
+  if g.skip_idx < 0 { return at_in }
+  let su = g.skip_idx as usize
+  if su >= g.rules.len { return at_in }
+  let eid = g.rules[su].expr
+  let mut at = at_in
+  let mut dummy = Buf<u32>::new()
+  ps.quiet = ps.quiet + 1
+  while true {
+    dummy.clear()
+    let end = ps_match(g, t, inout ps, eid, at, inout dummy, true)
+    if end < 0 || (end as usize) == at { break }
+    at = end as usize
+  }
+  ps.quiet = ps.quiet - 1
+  dummy.free()
+  at
+}
+
+fn last_char_is_word(s: Slice<u8>) -> bool {
+  if s.len == 0 { return false }
+  let mut k = s.len - 1
+  while k > 0 && k < s.len && (s[k] & 0xc0) == 0x80 { k = k - 1 }
+  let d = rps::decode_utf8(s, k)
+  d.ok && is_word_cp(d.cp)
+}
+
+fn next_char_is_word(t: Slice<u8>, at: usize) -> bool {
+  let d = rps::decode_utf8(t, at)
+  d.ok && is_word_cp(d.cp)
+}
+
+@noinline
+fn ps_truncate_u32(inout b: Buf<u32>, n: usize) {
+  while b.len > n { let _ = b.pop() }
+}
+
+// Matching goes as deep as the text is nested, so what is being matched is kept in a list
+// (`PState.open`) and not in calls: an engine's stack has no room for many of those. `ps_match` is
+// the loop over it; it calls itself once at most, for what is skipped (in which nothing is).
+
+/// A text, a set, any character, or a pattern.
+@noinline
+fn match_leaf(g: Grammar, t: Slice<u8>, inout ps: PState, e: Expr, at_in: usize, inout out: Buf<u32>, token: bool) -> i64 with { Alloc, Ffi } {
+  if e.kind == EK_LIT {
+    let at = if token { at_in } else { ps_skip(g, t, inout ps, at_in) }
+    let s = g_str(g, e.a as usize, e.b as usize)
+    let rest = if at <= t.len { t[at..t.len] } else { "" }
+    let after_at = at + s.len
+    let whole = !last_char_is_word(s) || !next_char_is_word(t, after_at)
+    if slice_starts_with(rest, s) && (token || whole) {
+      if !token {
+        let nid = ps.nodes.len as u32
+        ps.nodes.push(TreeNode { rule: 0xffffffff, lit: true, from: at, to: at + s.len, label_off: 0, label_len: 0, kids_off: 0, kids_len: 0 })
+        out.push(nid)
+      }
+      return (at + s.len) as i64
+    }
+    if !token {
+      let mut msg = Buf<u8>::with_cap(s.len + 2)
+      msg.push(96); msg.extend_slice(s); msg.push(96)
+      ps_miss(inout ps, at, msg.as_slice())
+      msg.free()
+    }
+    return -1
+  }
+  if e.kind == EK_CLASS {
+    let at = if token { at_in } else { ps_skip(g, t, inout ps, at_in) }
+    let d = rps::decode_utf8(t, at)
+    if d.ok {
+      let mut hit = false
+      let mut k: usize = 0
+      while k < (e.b as usize) {
+        let ri = (e.a as usize) + k
+        if ri < g.cranges.len && g.cranges[ri].a <= d.cp && d.cp <= g.cranges[ri].b {
+          hit = true
+          break
+        }
+        k = k + 1
+      }
+      if hit != e.flag {
+        return (at + d.len) as i64
+      }
+    }
+    if !token { ps_miss(inout ps, at, "a character of a set") }
+    return -1
+  }
+  if e.kind == EK_ANY {
+    let at = if token { at_in } else { ps_skip(g, t, inout ps, at_in) }
+    let d = rps::decode_utf8(t, at)
+    if d.ok { return (at + d.len) as i64 }
+    if !token { ps_miss(inout ps, at, "a character") }
+    return -1
+  }
+  if e.kind == EK_RE {
+    let at = if token { at_in } else { ps_skip(g, t, inout ps, at_in) }
+    let pi = e.a as usize
+    if pi >= g.pats.len { return -1 }
+    let pat = g.pats[pi]
+    let end = rvm::re_match_at(pat.handle, ps.t_ptr, t.len, at)
+    if end < 0 && !token {
+      let said = g_str(g, pat.said_off, pat.said_len)
+      let mut msg = Buf<u8>::with_cap(said.len + 12)
+      rps::push_str(inout msg, "text like `")
+      msg.extend_slice(said)
+      msg.push(96)
+      ps_miss(inout ps, at, msg.as_slice())
+      msg.free()
+    }
+    return end
+  }
+  -1
+}
+
+/// Gives a label to the nodes of `out` from `had` on that have none.
+@noinline
+fn put_label(inout ps: PState, e: Expr, had: usize, inout out: Buf<u32>) with { Alloc } {
+  let mut k = had
+  while k < out.len {
+    let nid = out[k] as usize
+    if nid < ps.nodes.len && ps.nodes[nid].label_len == 0 {
+      let mut cp = ps.nodes[nid]
+      cp.label_off = e.a as usize
+      cp.label_len = e.b as usize
+      let new_id = ps.nodes.len as u32
+      ps.nodes.push(cp)
+      out[k] = new_id
+    }
+    k = k + 1
+  }
+}
+
+/// Begins an expression of several parts: puts it on the list, and gives what its first turn is
+/// told (as if a part before the first had ended there).
+@noinline
+fn open_expr(inout ps: PState, e: Expr, at: usize, had: usize, token: bool) -> i64 with { Alloc } {
+  ps.open.push(Frame { op: e.kind, token: token, e: e, rule: 0, at: at, had: had, p: at, k: 0, before: had, end: -1 })
+  if e.kind == EK_ALT { return -1 }
+  at as i64
+}
+
+/// Matches an expression at a place: where it ends, or -1. The nodes it leaves are added to `out`.
+fn ps_match(g: Grammar, t: Slice<u8>, inout ps: PState, eid_in: u32, at_in: usize, inout out: Buf<u32>, token_in: bool) -> i64 with { Alloc, Ffi } {
+  let base = ps.open.len
+  let mut eid = eid_in
+  let mut at = at_in
+  let mut token = token_in
+  let mut calling = true
+  let mut val: i64 = -1
+  while true {
+    if calling {
+      // Something new to match: `eid` at `at`.
+      calling = false
+      let eu = eid as usize
+      let mut e = Expr { kind: EK_RULE, a: 0, b: 0, c: 0, flag: false }
+      if eid != FIRST_RULE {
+        if eu >= g.exprs.len { val = -1; continue }
+        e = g.exprs[eu]
+      }
+      if e.kind <= EK_ANY {
+        val = match_leaf(g, t, inout ps, e, at, inout out, token)
+      } else if e.kind == EK_RULE {
+        let r = e.a as usize
+        if r >= g.rules.len { val = -1; continue }
+        at = rule_start(g, t, inout ps, r, at, token)
+        val = rule_known(ps, r, at, inout out, token)
+        if val == -2 {
+          let had = out.len
+          let op = if g.rules[r].left { FR_AGAIN } else { FR_ONCE }
+          // (A rule that begins with itself: first as if that failed, then again and again with
+          // what was found last time in its place, for as long as it reaches further.)
+          if op == FR_AGAIN { memo_put(inout ps, r as u32, at as u32, false, 0, out.as_slice()[0..0]) }
+          ps.open.push(Frame { op: op, token: token, e: e, rule: r, at: at, had: had, p: had, k: 0, before: had, end: -1 })
+          eid = g.rules[r].expr
+          token = token || g.rules[r].token
+          calling = true
+        }
+      } else if e.kind == EK_SEQ || e.kind == EK_ALT {
+        val = open_expr(inout ps, e, at, out.len, token)
+      } else {
+        let _ = open_expr(inout ps, e, at, out.len, token)
+        if e.kind == EK_AND || e.kind == EK_NOT { ps.quiet = ps.quiet + 1 }
+        eid = if e.kind == EK_LABEL { e.c } else { e.a }
+        calling = true
+      }
+      continue
+    }
+
+    // `val` is what the last part gave: on with what it is a part of.
+    if ps.open.len <= base { return val }
+    let top = ps.open.len - 1
+    if top >= ps.open.len { return val }
+    let f = ps.open[top]
+    token = f.token
+    if f.op == EK_SEQ {
+      if val < 0 {
+        ps_truncate_u32(inout out, f.had)
+      } else if f.k < (f.e.b as usize) {
+        let ki = (f.e.a as usize) + f.k
+        ps.open[top].k = f.k + 1
+        if ki < g.ekids.len { eid = g.ekids[ki]; at = val as usize; calling = true }
+        continue
+      }
+    } else if f.op == EK_ALT {
+      if val < 0 {
+        ps_truncate_u32(inout out, f.had)
+        if f.k < (f.e.b as usize) {
+          let ki = (f.e.a as usize) + f.k
+          ps.open[top].k = f.k + 1
+          if ki < g.ekids.len { eid = g.ekids[ki]; at = f.at; calling = true }
+          continue
+        }
+      }
+    } else if f.op == EK_STAR || f.op == EK_PLUS {
+      if val >= 0 && (val as usize) > f.p {
+        ps.open[top].p = val as usize
+        ps.open[top].k = f.k + 1
+        ps.open[top].before = out.len
+        eid = f.e.a
+        at = val as usize
+        calling = true
+        continue
+      }
+      if val < 0 { ps_truncate_u32(inout out, f.before) }
+      if f.op == EK_PLUS && f.k == 0 && val < 0 {
+        ps_truncate_u32(inout out, f.had)
+        val = -1
+      } else {
+        val = f.p as i64
+      }
+    } else if f.op == EK_OPT {
+      if val < 0 {
+        ps_truncate_u32(inout out, f.had)
+        val = f.at as i64
+      }
+    } else if f.op == EK_AND || f.op == EK_NOT {
+      ps.quiet = ps.quiet - 1
+      ps_truncate_u32(inout out, f.had)
+      val = if (val >= 0) == (f.op == EK_AND) { f.at as i64 } else { -1 }
+    } else if f.op == EK_LABEL {
+      if val >= 0 { put_label(inout ps, f.e, f.had, inout out) }
+    } else if f.op == FR_ONCE {
+      val = rule_close(g, t, inout ps, f.rule, f.at, val, token, f.had, inout out)
+      rule_done(g, inout ps, f.rule, f.at, val, f.had, inout out, token)
+    } else if f.op == FR_AGAIN {
+      // (Its best nodes stand in `out` from `had` to `p`, and this turn's after them.)
+      let to = rule_close(g, t, inout ps, f.rule, f.at, val, token, f.p, inout out)
+      if to >= 0 && to > f.end && f.rule < g.rules.len {
+        let mut n = f.had
+        let mut k = f.p
+        while k < out.len && n < out.len { out[n] = out[k]; n = n + 1; k = k + 1 }
+        ps_truncate_u32(inout out, n)
+        if top < ps.open.len {
+          ps.open[top].end = to
+          ps.open[top].p = n
+        }
+        if f.had <= out.len { memo_put(inout ps, f.rule as u32, f.at as u32, true, to as usize, out.as_slice()[f.had..out.len]) }
+        eid = g.rules[f.rule].expr
+        token = token || g.rules[f.rule].token
+        at = f.at
+        calling = true
+        continue
+      }
+      ps_truncate_u32(inout out, f.p)
+      val = f.end
+      rule_done(g, inout ps, f.rule, f.at, val, f.had, inout out, token)
+    }
+    let _ = ps.open.pop()
+  }
+  -1
+}
+
+/// What a rule leaves in the tree when it matched from `at` to `end` with `kids`: its node, or -2
+/// where that is what it holds. -1 where a token is one of the grammar's own words: then it is that
+/// word, not the token.
+@noinline
+fn rule_nodes(g: Grammar, t: Slice<u8>, inout ps: PState, r: usize, at: usize, end: usize, token: bool, kids: Slice<u32>) -> i64 with { Alloc, Ffi } {
+  if r >= g.rules.len { return -1 }
+  let rule = g.rules[r]
+  if rule.token && !token && at <= end && end <= t.len {
+    let found = t[at..end]
+    let mut i: usize = 0
+    while i < g.word_off.len && i < g.word_len.len {
+      if slice_eq(g_str(g, g.word_off[i], g.word_len[i]), found) { return -1 }
+      i = i + 1
+    }
+  }
+  // A rule whose name begins with `_` leaves what it holds in its place.
+  let name = g_str(g, rule.name_off, rule.name_len)
+  if name.len > 0 && name[0] == 95 {
+    return -2
+  }
+  // (A node begins at its first part, past what was skipped before that.)
+  let mut from = at
+  if !token && !rule.token {
+    let past = ps_skip(g, t, inout ps, at)
+    if end > past {
+      from = past
+    } else {
+      from = end
+      if kids.len > 0 {
+        let first = kids[0] as usize
+        if first < ps.nodes.len { from = ps.nodes[first].from }
+      }
+    }
+  }
+  let off = ps.kids.len
+  ps.kids.extend_slice(kids)
+  let nid = ps.nodes.len as i64
+  ps.nodes.push(TreeNode { rule: r, lit: false, from: from, to: end, label_off: 0, label_len: 0, kids_off: off, kids_len: kids.len })
+  nid
+}
+
+/// A rule's expression ended at `end` (or nowhere, -1) and left what `out` has from `had` on: puts
+/// what the rule leaves in its place, and gives where the rule ends.
+@noinline
+fn rule_close(g: Grammar, t: Slice<u8>, inout ps: PState, r: usize, at: usize, end: i64, token: bool, had: usize, inout out: Buf<u32>) -> i64 with { Alloc, Ffi } {
+  let mut nid: i64 = -1
+  if end >= 0 && had <= out.len { nid = rule_nodes(g, t, inout ps, r, at, end as usize, token, out.as_slice()[had..out.len]) }
+  if nid == -2 { return end }
+  ps_truncate_u32(inout out, had)
+  if nid < 0 { return -1 }
+  out.push(nid as u32)
+  end
+}
+
+/// Where a rule is tried from. (A token inside a token is its characters; outside, what is skipped
+/// goes first.)
+@noinline
+fn rule_start(g: Grammar, t: Slice<u8>, inout ps: PState, r: usize, at: usize, token: bool) -> usize with { Alloc, Ffi } {
+  if !token && r < g.rules.len && g.rules[r].token { return ps_skip(g, t, inout ps, at) }
+  at
+}
+
+/// What a rule is known to give at `at`: where it ends (its nodes are added to `out`), -1 where it
+/// fails, -2 where it was not tried there yet.
+@noinline
+fn rule_known(ps: PState, r: usize, at: usize, inout out: Buf<u32>, token: bool) -> i64 with { Alloc } {
+  let hit = memo_find(ps, r as u32, at as u32)
+  if hit < 0 { return -2 }
+  let i = hit as usize
+  if i >= ps.memo_entries.len { return -2 }
+  let e = ps.memo_entries[i]
+  if !e.ok { return -1 }
+  if !token && e.nodes_off <= ps.memo_nodes.len && e.nodes_off + e.nodes_len <= ps.memo_nodes.len {
+    out.extend_slice(ps.memo_nodes.as_slice()[e.nodes_off..e.nodes_off + e.nodes_len])
+  }
+  e.end as i64
+}
+
+/// Notes what a rule gave: where it ended, and what `out` has from `had` on.
+@noinline
+fn rule_done(g: Grammar, inout ps: PState, r: usize, at: usize, end: i64, had: usize, inout out: Buf<u32>, token: bool) with { Alloc } {
+  if r >= g.rules.len || had > out.len { return }
+  if end < 0 {
+    let rule = g.rules[r]
+    if rule.token || rule.col_len > 0 { ps_miss(inout ps, at, g_str(g, rule.name_off, rule.name_len)) }
+    memo_put(inout ps, r as u32, at as u32, false, 0, out.as_slice()[had..out.len])
+    return
+  }
+  memo_put(inout ps, r as u32, at as u32, true, end as usize, out.as_slice()[had..out.len])
+  if token { ps_truncate_u32(inout out, had) }
+}
+
+// ---- JSON emitters ----
+
+fn hex_lo(n: u32) -> u8 {
+  let d = n & 15
+  if d < 10 { return (48 + d) as u8 }
+  (87 + d) as u8
+}
+
+pub fn write_quoted(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  out.push(34)
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 34 { rps::push_str(inout out, "\\\"") }
+    else if b == 92 { rps::push_str(inout out, "\\\\") }
+    else if b == 10 { rps::push_str(inout out, "\\n") }
+    else if b == 13 { rps::push_str(inout out, "\\r") }
+    else if b == 9 { rps::push_str(inout out, "\\t") }
+    else if b < 0x20 {
+      rps::push_str(inout out, "\\u00")
+      out.push(hex_lo((b as u32) >> 4))
+      out.push(hex_lo(b as u32))
+    } else {
+      out.push(b)
+    }
+    i = i + 1
+  }
+  out.push(34)
+}
+
+pub fn write_rules_json(g: Grammar, inout out: Buf<u8>) with { Alloc } {
+  out.push(91)
+  let mut i: usize = 0
+  while i < g.rules.len {
+    if i > 0 { out.push(44) }
+    let r = g.rules[i]
+    rps::push_str(inout out, "{\"name\":")
+    write_quoted(g_str(g, r.name_off, r.name_len), inout out)
+    rps::push_str(inout out, ",\"token\":")
+    if r.token { rps::push_str(inout out, "true") } else { rps::push_str(inout out, "false") }
+    rps::push_str(inout out, ",\"colour\":")
+    write_quoted(g_str(g, r.col_off, r.col_len), inout out)
+    out.push(125)
+    i = i + 1
+  }
+  out.push(93)
+}
+
+/// A node's JSON up to its children.
+@noinline
+fn open_node_json(g: Grammar, text: Slice<u8>, units: Slice<u32>, ps: PState, nid: u32, inout out: Buf<u8>) with { Alloc } {
+  let nu = nid as usize
+  if nu >= ps.nodes.len { return }
+  let n = ps.nodes[nu]
+  let slice = if n.from <= n.to && n.to <= text.len { text[n.from..n.to] } else { "" }
+  rps::push_str(inout out, "{\"kind\":")
+  if n.lit {
+    write_quoted(slice, inout out)
+  } else if n.rule < g.rules.len {
+    let r = g.rules[n.rule]
+    write_quoted(g_str(g, r.name_off, r.name_len), inout out)
+  } else {
+    rps::push_str(inout out, "\"\"")
+  }
+  let u_from = if n.from < units.len { units[n.from] } else { 0 }
+  let u_to = if n.to < units.len { units[n.to] } else { 0 }
+  rps::push_str(inout out, ",\"from\":")
+  rps::push_u64(inout out, u_from as u64)
+  rps::push_str(inout out, ",\"to\":")
+  rps::push_u64(inout out, u_to as u64)
+  if n.label_len > 0 {
+    rps::push_str(inout out, ",\"label\":")
+    write_quoted(g_str(g, n.label_off, n.label_len), inout out)
+  }
+  if !n.lit && n.rule < g.rules.len && g.rules[n.rule].col_len > 0 {
+    let r = g.rules[n.rule]
+    rps::push_str(inout out, ",\"colour\":")
+    write_quoted(g_str(g, r.col_off, r.col_len), inout out)
+  }
+  if n.kids_len == 0 {
+    rps::push_str(inout out, ",\"text\":")
+    write_quoted(slice, inout out)
+  }
+  rps::push_str(inout out, ",\"children\":[")
+}
+
+/// The children of a node part way through: where the next one stands, and where they end.
+struct Kids {
+  from: usize,
+  at: usize,
+  end: usize,
+}
+
+fn write_node_json(g: Grammar, text: Slice<u8>, units: Slice<u32>, ps: PState, root: u32, inout out: Buf<u8>) with { Alloc } {
+  let mut open = Buf<Kids>::new()
+  defer { open.free() }
+  let mut nid = root
+  while true {
+    let nu = nid as usize
+    if nu < ps.nodes.len {
+      open_node_json(g, text, units, ps, nid, inout out)
+      let n = ps.nodes[nu]
+      open.push(Kids { from: n.kids_off, at: n.kids_off, end: n.kids_off + n.kids_len })
+    }
+    let mut next = false
+    while !next && open.len > 0 {
+      let top = open.len - 1
+      if top >= open.len { break }
+      let k = open[top]
+      if k.at < k.end {
+        open[top].at = k.at + 1
+        if k.at > k.from { out.push(44) }
+        if k.at < ps.kids.len { nid = ps.kids[k.at]; next = true }
+      } else {
+        rps::push_str(inout out, "]}")
+        let _ = open.pop()
+      }
+    }
+    if !next { return }
+  }
+}
+
+pub fn parse_and_json(g: Grammar, text: Slice<u8>, recover: bool, inout out: Buf<u8>) with { Alloc, Ffi } {
+  let t_ptr = raw::raw_alloc_bytes(text.len)
+  let mut ti: usize = 0
+  while ti < text.len { Ffi.write_u8(t_ptr + (ti as u64), text[ti]); ti = ti + 1 }
+
+  let mut ps = PState::new(t_ptr)
+  let mut root_nodes = Buf<u32>::new()
+  let mut misses = Buf<MissRec>::new()
+  let mut miss_w_off = Buf<usize>::new()
+  let mut miss_w_len = Buf<usize>::new()
+  let mut miss_w_buf = Buf<u8>::new()
+  defer {
+    ps.drop(); root_nodes.free(); misses.free()
+    miss_w_off.free(); miss_w_len.free(); miss_w_buf.free()
+    if t_ptr != 0 { __mem_free(t_ptr as usize) }
+  }
+
+  let mut at: usize = 0
+  while true {
+    let mut found = Buf<u32>::new()
+    let end0 = ps_match(g, text, inout ps, FIRST_RULE, at, inout found, false)
+    let mut end: i64 = -1
+    if end0 >= 0 {
+      end = ps_skip(g, text, inout ps, end0 as usize) as i64
+    }
+    if end >= 0 && (end as usize) == text.len {
+      let mut k: usize = 0
+      while k < found.len { root_nodes.push(found[k]); k = k + 1 }
+      found.free()
+      break
+    }
+    if end >= 0 && ps.far < (end as usize) {
+      ps.far = end as usize
+      ps.wanted_off.clear()
+      ps.wanted_len.clear()
+      let wo = ps.wanted_buf.len
+      rps::push_str(inout ps.wanted_buf, "the end of the text")
+      ps.wanted_off.push(wo)
+      ps.wanted_len.push(19)
+    }
+    let mw_start = miss_w_off.len
+    let mut wi: usize = 0
+    while wi < ps.wanted_off.len && wi < ps.wanted_len.len {
+      let wo = ps.wanted_off[wi]
+      let wl = ps.wanted_len[wi]
+      let dst_o = miss_w_buf.len
+      if wo <= ps.wanted_buf.len && wo + wl <= ps.wanted_buf.len {
+        miss_w_buf.extend_slice(ps.wanted_buf.as_slice()[wo..wo + wl])
+      }
+      miss_w_off.push(dst_o)
+      miss_w_len.push(wl)
+      wi = wi + 1
+    }
+    let m_at = if ps.far < text.len { ps.far } else { text.len }
+    misses.push(MissRec { at: m_at, w_off: mw_start, w_len: miss_w_off.len - mw_start })
+    ps.wanted_off.clear()
+    ps.wanted_len.clear()
+    if !recover {
+      found.free()
+      break
+    }
+    if end >= 0 && (end as usize) > at {
+      let mut k: usize = 0
+      while k < found.len { root_nodes.push(found[k]); k = k + 1 }
+      at = end as usize
+    }
+    found.free()
+    let from = if ps.far > at { ps.far } else { at }
+    let mut nl: i64 = -1
+    let mut k = if from < text.len { from } else { text.len }
+    while k < text.len {
+      if text[k] == 10 { nl = k as i64; break }
+      k = k + 1
+    }
+    if nl < 0 { break }
+    at = (nl as usize) + 1
+    if at >= text.len { break }
+    ps.far = at
+    memo_clear(inout ps)
+  }
+
+  // Build byte -> UTF-16 unit map
+  let mut units = Buf<u32>::with_cap(text.len + 1)
+  defer { units.free() }
+  let mut seen: u32 = 0
+  let mut bi: usize = 0
+  while bi < text.len {
+    let d = rps::decode_utf8(text, bi)
+    if !d.ok || d.len == 0 { break }
+    let mut k: usize = 0
+    while k < d.len { units.push(seen); k = k + 1 }
+    seen = seen + (if d.cp > 0xffff { 2 } else { 1 })
+    bi = bi + d.len
+  }
+  units.push(seen)
+
+  rps::push_str(inout out, "{\"kind\":\"root\",\"from\":0,\"to\":")
+  rps::push_u64(inout out, seen as u64)
+  rps::push_str(inout out, ",\"children\":[")
+  let mut i: usize = 0
+  while i < root_nodes.len {
+    if i > 0 { out.push(44) }
+    write_node_json(g, text, units.as_slice(), ps, root_nodes[i], inout out)
+    i = i + 1
+  }
+  rps::push_str(inout out, "],\"errors\":[")
+  i = 0
+  while i < misses.len {
+    if i > 0 { out.push(44) }
+    let m = misses[i]
+    let lim = if m.at <= text.len { m.at } else { text.len }
+    let mut line: u64 = 1
+    let mut line_start: usize = 0
+    let mut k: usize = 0
+    while k < lim && k < text.len {
+      if text[k] == 10 { line = line + 1; line_start = k + 1 }
+      k = k + 1
+    }
+    let mut col: u64 = 1
+    k = line_start
+    while k < lim {
+      let d = rps::decode_utf8(text, k)
+      if !d.ok || d.len == 0 { break }
+      col = col + 1
+      k = k + d.len
+    }
+
+    let mut found_s = Buf<u8>::new()
+    let d_at = rps::decode_utf8(text, m.at)
+    if !d_at.ok {
+      rps::push_str(inout found_s, "the end of the text")
+    } else if d_at.cp == 10 {
+      rps::push_str(inout found_s, "the end of the line")
+    } else {
+      found_s.push(96)
+      let mut cnt: usize = 0
+      let mut fk = m.at
+      while fk < text.len && cnt < 24 {
+        let fd = rps::decode_utf8(text, fk)
+        if !fd.ok || fd.len == 0 || ch::is_whitespace(fd.cp) { break }
+        rps::push_utf8(inout found_s, fd.cp)
+        cnt = cnt + 1
+        fk = fk + fd.len
+      }
+      found_s.push(96)
+    }
+
+    let mut wanted_s = Buf<u8>::new()
+    if m.w_len == 0 {
+      rps::push_str(inout wanted_s, "something else")
+    } else if m.w_len == 1 {
+      let idx = m.w_off
+      if idx < miss_w_off.len && idx < miss_w_len.len {
+        let o = miss_w_off[idx]
+        let l = miss_w_len[idx]
+        if o <= miss_w_buf.len && o + l <= miss_w_buf.len {
+          wanted_s.extend_slice(miss_w_buf.as_slice()[o..o + l])
+        }
+      }
+    } else {
+      let mut j: usize = 0
+      while j < m.w_len {
+        if j > 0 {
+          if j + 1 == m.w_len { rps::push_str(inout wanted_s, " or ") }
+          else { rps::push_str(inout wanted_s, ", ") }
+        }
+        let idx = m.w_off + j
+        if idx < miss_w_off.len && idx < miss_w_len.len {
+          let o = miss_w_off[idx]
+          let l = miss_w_len[idx]
+          if o <= miss_w_buf.len && o + l <= miss_w_buf.len {
+            wanted_s.extend_slice(miss_w_buf.as_slice()[o..o + l])
+          }
+        }
+        j = j + 1
+      }
+    }
+
+    let mut full_msg = Buf<u8>::new()
+    rps::push_str(inout full_msg, "line ")
+    rps::push_u64(inout full_msg, line)
+    rps::push_str(inout full_msg, ", column ")
+    rps::push_u64(inout full_msg, col)
+    rps::push_str(inout full_msg, ": ")
+    full_msg.extend_slice(wanted_s.as_slice())
+    rps::push_str(inout full_msg, " was wanted here, and there is ")
+    full_msg.extend_slice(found_s.as_slice())
+    found_s.free()
+    wanted_s.free()
+
+    let u_at = if m.at < units.len { units[m.at] } else { seen }
+    rps::push_str(inout out, "{\"at\":")
+    rps::push_u64(inout out, u_at as u64)
+    rps::push_str(inout out, ",\"line\":")
+    rps::push_u64(inout out, line)
+    rps::push_str(inout out, ",\"col\":")
+    rps::push_u64(inout out, col)
+    rps::push_str(inout out, ",\"message\":")
+    write_quoted(full_msg.as_slice(), inout out)
+    full_msg.free()
+    rps::push_str(inout out, ",\"wanted\":[")
+    let mut j: usize = 0
+    while j < m.w_len {
+      if j > 0 { out.push(44) }
+      let idx = m.w_off + j
+      if idx < miss_w_off.len && idx < miss_w_len.len {
+        let o = miss_w_off[idx]
+        let l = miss_w_len[idx]
+        if o <= miss_w_buf.len && o + l <= miss_w_buf.len {
+          write_quoted(miss_w_buf.as_slice()[o..o + l], inout out)
+        } else {
+          rps::push_str(inout out, "\"\"")
+        }
+      }
+      j = j + 1
+    }
+    rps::push_str(inout out, "]}")
+    i = i + 1
+  }
+  rps::push_str(inout out, "]}")
+}

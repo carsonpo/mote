@@ -27,7 +27,7 @@ column gap=24 padding=16
   its props; `Chart` is one whose marks you write.
 - **Every number is worked out off the page.** The scales, the ticks, the
   stacks, the bins, a line reduced to what its pixels can show, what is under
-  the pointer: all of it is the *plot* battery's (`batteries/plot`, Rust run as
+  the pointer: all of it is the *plot* battery's (`batteries/plot`, run as
   WebAssembly), in a worker the charts share. The page sends its data there
   once, as columns, and from then on asks only for pictures: "this view, this
   size". What comes back is a draw list (rectangles, paths, arcs, labels as
@@ -347,14 +347,14 @@ are measured, so as many fit as can; a pie's tooltip also gives the share.
 |---|---|
 | The components and the marks | `kit/charts.mote` |
 | The `chart` element: data into columns, the worker, painting, the axes' words, the pointer, the keyboard, groups | `runtime/page/chart.mote`, part `CH` |
-| Scales, ticks (time in a zone), nice domains | `batteries/plot/scale.rs` |
-| A chart's data kept: columns, a rolling window, the pyramid, the scatter's grid, the heat map's levels | `batteries/plot/data.rs` |
-| Reduction: M4, LTTB, density, the heat map's level | `batteries/plot/reduce.rs` |
-| Stacks, bins, quartiles, densities, fits, running sums, ranks | `batteries/plot/stats.rs` |
-| Pie, radial, radar, funnel, lanes, calendar | `batteries/plot/layout.rs` |
-| Treemap, sunburst, Sankey (the layouts battery) | `batteries/plot/hier.rs`, `treescene.rs`, `batteries/layouts/lib.rs` |
-| The picture of each kind, and the draw list | `batteries/plot/scene.rs`, `out.rs` |
-| What is under the pointer | `batteries/plot/hit.rs` |
-| The wasm calls | `batteries/plot/wasm.rs`, `wire.rs` |
-| Built, and sent with a page | `compiler/build.rs` (`plot`, `layouts`); `compiler/src/build.rs` (`CHI`); `compiler/src/tables.rs` (`chart`) |
-| Recorded behaviour | `compiler/src/tests_plot.rs`, `tests/charts`, `tests/charts_big`, `tests/kit_base.real.mjs` (Chart), `bench/charts` |
+| Scales, ticks (time in a zone), nice domains | `batteries/plot/scale.fl` |
+| A chart's data kept: columns, a rolling window, the pyramid, the scatter's grid, the heat map's levels | `batteries/plot/data.fl` |
+| Reduction: M4, LTTB, density, the heat map's level | `batteries/plot/reduce.fl` |
+| Stacks, bins, quartiles, densities, fits, running sums, ranks | `batteries/plot/stats.fl` |
+| Pie, radial, radar, funnel, lanes, calendar | `batteries/plot/layout.fl` |
+| Treemap, sunburst, Sankey (the layouts battery) | `batteries/plot/hier.fl`, `treescene.fl`, `batteries/layouts/lib.fl` |
+| The picture of each kind, and the draw list | `batteries/plot/scene.fl`, `out.fl` |
+| What is under the pointer | `batteries/plot/hit.fl` |
+| The wasm calls | `batteries/plot/lib.fl`, `store.fl`, `data.fl` |
+| Built, and sent with a page | `build.sh` (`plot`, `layouts`); `compiler-fl/build_page.fl` (`CHI`); `compiler-fl/tables.fl` (`chart`) |
+| Recorded behaviour | `tests/battery_cases/pages.mjs`, `tests/charts`, `tests/charts_big`, `tests/kit_base.real.mjs` (Chart), `bench/charts` |

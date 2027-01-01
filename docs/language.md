@@ -43,16 +43,16 @@ first, so a name may be used above the line that declares it.
 
 The compiler turns the file into one HTML page:
 
-1. `lex.rs` cuts the text into tokens. Indentation is the block structure: a
+1. `lex.fl` cuts the text into tokens. Indentation is the block structure: a
    deeper line opens a block, a shallower one closes it. Spaces only; a tab
    in indentation is refused. A line end inside `( )`, `[ ]` or `{ }` is
    just a space.
-2. `parse.rs` (`Parser::body`) reads each top-level line. A line that starts
+2. `parse.fl` (`parse_body`) reads each top-level line. A line that starts
    with a declaration word and a name (`state n`, `fn f`, `shape T`, …) is a
    declaration. Anything else is markup.
-3. `types.rs` (`check`) checks every expression. Types are inferred, so most
+3. `types.fl` (`check_body`) checks every expression. Types are inferred, so most
    programs write few of them.
-4. `emit.rs` writes the logic as JavaScript; `view.rs` writes the markup.
+4. `emit_expr.fl` writes the logic as JavaScript; `view.fl` writes the markup.
    State becomes a signal; what reads it re-runs when it changes
    ([reactivity.md](reactivity.md)).
 
@@ -640,7 +640,7 @@ State is written by assigning it, or by changing it in place: `push`, `pop`,
 task or a timer.
 
 The compiler traces each write back to the state the value came from and
-tells that state's readers (`emit.rs`, `Gen::write` and `Gen::srcs`). So this
+tells that state's readers (`emit_gen.fl`, `g_write` and `g_srcs`). So this
 works, though `t` is a local:
 
 ```mote
@@ -1058,7 +1058,7 @@ text said
   nothing. Where it is given: on the back end it is inside `server/main.js`
   (about 90 KB deflated), made when such a text is first read; on a page of
   `mote build` it is a file of the build (`assets/charsets.<hash>.wasm`,
-  178 KB, 88 KB gzipped), brought before the code that can read one runs, as
+  175 KB, 88 KB gzipped), brought before the code that can read one runs, as
   `re`'s engine is ([internals.md](internals.md#batteries)): the page waits
   for it at its start where its own lines can read one (its head asks for the
   file as the page arrives), else a component that can is drawn once it is
@@ -1208,12 +1208,12 @@ Markup's refusals (`className`, `onClick`, `text Hello`, …) are in
 
 | What | Where |
 |---|---|
-| Tokens, strings, indentation | `compiler/src/lex.rs`, `lex` |
-| Declarations, statements, expressions | `compiler/src/parse.rs`: `Parser::body`, `stmt`, `expr`, `ty` |
-| The tree | `compiler/src/ast.rs` |
-| Types, narrowing, the standard library's signatures | `compiler/src/types.rs`: `check`, `Checker::call`, `narrow`, `fit` |
-| Logic to JavaScript, tracing writes | `compiler/src/emit.rs`: `Gen::expr`, `Gen::call`, `Gen::write`, `Gen::items` |
-| `wasm fn` and typed numeric lists | `compiler/src/wasm.rs` |
-| Reading files, `use`, packages | `compiler/src/build.rs`: `load`, `package` |
-| Diagnostics | `compiler/src/diag.rs` |
-| Recorded behaviour | `compiler/src/tests.rs`; `tests/pages/*/app.mote` |
+| Tokens, strings, indentation | `compiler-fl/lex.fl`, `lex` |
+| Declarations, statements, expressions | `compiler-fl/parse.fl`, `parse_expr.fl`: `parse_body`, `parse_stmt`, `parse_expr`; `parse_base.fl`: `parse_ty` |
+| The tree | `compiler-fl/ast.fl` |
+| Types, narrowing, the standard library's signatures | `compiler-fl/types.fl`, `ty_expr.fl`, `ty_helpers.fl`: `check_body`, `check_call`, `narrow_d`, `fit_expr` |
+| Logic to JavaScript, tracing writes | `compiler-fl/emit_expr.fl`, `emit_gen.fl`, `view.fl`: `g_expr`, `g_call`, `g_write`, `emit_items` |
+| `wasm fn` and typed numeric lists | `compiler-fl/wasm.fl` |
+| Reading files, `use`, packages | `compiler-fl/build_load.fl`: `load_program`, `placing_package_of` |
+| Diagnostics | `compiler-fl/diag.fl` |
+| Recorded behaviour | `tests/programs.mjs` (`lang-…`); `tests/pages/*/app.mote` |

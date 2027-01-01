@@ -1,0 +1,568 @@
+// compiler-fl/lsp_extra.fl — LSP UTF-16 position helpers, card lookup, dot-completion,
+// semantic tokens (`semanticTokens/full`), and inlay hints (`inlayHint`).
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "toks.fl" as tk
+use "ty_core.fl" as tc
+use "editor_embed.fl" as ee
+use "index.fl" as ix
+
+// ---------------------------------------------------------------------------
+// UTF-16 column conversion & range JSON
+// ---------------------------------------------------------------------------
+
+pub fn nth_line_text(text: Slice<u8>, line1: u32) -> Slice<u8> {
+  if line1 == 0 { return "" }
+  let target = (line1 - 1) as usize
+  let mut cur: usize = 0
+  let mut st: usize = 0
+  let mut i: usize = 0
+  while i <= text.len {
+    if i >= text.len || text[i] == 10 {
+      if cur == target {
+        let mut end = i
+        if end > st { let pm1 = end - 1; if pm1 < text.len && text[pm1] == 13 { end = pm1 } }
+        return if st <= end && end <= text.len { text[st..end] } else { "" }
+      }
+      cur = cur + 1; st = i + 1
+    }
+    i = i + 1
+  }
+  ""
+}
+
+pub fn utf8_char_count(s: Slice<u8>) -> u32 {
+  let mut n: u32 = 0
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    let step: usize = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    i = i + step
+    n = n + 1
+  }
+  n
+}
+
+pub fn out_col(text: Slice<u8>, line1: u32, col1: u32) -> u32 {
+  let ln = nth_line_text(text, line1)
+  let want = if col1 > 0 { (col1 - 1) as usize } else { 0 }
+  let mut chars: usize = 0
+  let mut units: u32 = 0
+  let mut i: usize = 0
+  while i < ln.len && chars < want {
+    let b = ln[i]
+    let step: usize = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    units = units + (if step == 4 { 2 } else { 1 })
+    i = i + step; chars = chars + 1
+  }
+  units
+}
+
+pub fn in_col(text: Slice<u8>, line0: u32, character: u32) -> u32 {
+  let ln = nth_line_text(text, line0 + 1)
+  let mut units: u32 = 0
+  let mut col: u32 = 1
+  let mut i: usize = 0
+  while i < ln.len && units < character {
+    let b = ln[i]
+    let step: usize = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    units = units + (if step == 4 { 2 } else { 1 })
+    i = i + step; col = col + 1
+  }
+  col
+}
+
+pub fn push_range(inout o: StrBuf, text: Slice<u8>, line: u32, col: u32, len: u32) with { Alloc } {
+  let l1 = if line > 0 { line } else { 1 }
+  let c1 = if col > 0 { col } else { 1 }
+  let a = out_col(text, l1, c1)
+  let b = out_col(text, l1, c1 + len)
+  o.push_str("{\"start\":{\"line\":"); o.push_u64((l1 - 1) as u64)
+  o.push_str(",\"character\":"); o.push_u64(a as u64)
+  o.push_str("},\"end\":{\"line\":"); o.push_u64((l1 - 1) as u64)
+  o.push_str(",\"character\":"); o.push_u64(b as u64); o.push_str("}}")
+}
+
+// ---------------------------------------------------------------------------
+// Card lookup & Seen type lookups
+// ---------------------------------------------------------------------------
+
+pub fn card_lookup(word: Slice<u8>) -> StrBuf with { Alloc } {
+  let card = ee::card_md()
+  let mut out = StrBuf::new()
+  let mut taking = false
+  let mut st: usize = 0
+  let mut i: usize = 0
+  while i <= card.len {
+    if i >= card.len || card[i] == 10 {
+      let mut end = i
+      if end > st { let pm1 = end - 1; if pm1 < card.len && card[pm1] == 13 { end = pm1 } }
+      let ln = if st <= end && end <= card.len { card[st..end] } else { "" }
+      let first_ws = {
+        let mut k: usize = 0
+        while k < ln.len && ln[k] != 32 && ln[k] != 9 { k = k + 1 }
+        if k <= ln.len { ln[0..k] } else { "" }
+      }
+      if ln.len > 0 && ln[0] != 32 && dg::slice_eq(first_ws, word) {
+        taking = true
+        if out.len() > 0 { out.push_byte(10) }
+        out.push_str(ln)
+      } else if taking && str_starts_with(ln, "   ") {
+        if out.len() > 0 { out.push_byte(10) }
+        out.push_str(ln)
+      } else {
+        taking = false
+      }
+      st = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn seen_type_at(seen_read: Slice<tc::PosStr>, file: usize, line: u32, col: u32) -> Slice<u8> {
+  let gl = (file as u32) * ast::FILE_LINES + line
+  let mut i: usize = 0
+  while i < seen_read.len {
+    if seen_read[i].line == gl && seen_read[i].col == col { return seen_read[i].val.as_slice() }
+    i = i + 1
+  }
+  ""
+}
+
+pub fn seen_decl_type(seen_decl: Slice<tc::SeenDecl>, file: usize, line: u32, name: Slice<u8>) -> Slice<u8> {
+  let gl = (file as u32) * ast::FILE_LINES + line
+  let mut i: usize = 0
+  while i < seen_decl.len {
+    if seen_decl[i].line == gl && dg::slice_eq(seen_decl[i].name.as_slice(), name) {
+      return seen_decl[i].ty.as_slice()
+    }
+    i = i + 1
+  }
+  ""
+}
+
+fn trim_ty_end(s: Slice<u8>) -> Slice<u8> {
+  let mut end = s.len
+  while end > 0 {
+    let em1 = end - 1
+    if em1 >= s.len { break }
+    let b = s[em1]
+    if b == 63 || b == 93 || b == 91 || b == 33 { end = em1 } else { break }
+  }
+  if end <= s.len { s[0..end] } else { s }
+}
+
+fn detail_ty_after_colon(detail: Slice<u8>) -> Slice<u8> {
+  let c = str_find(detail, ":")
+  if c >= detail.len || c + 1 > detail.len { return "" }
+  let rest = detail[(c + 1)..detail.len]
+  let mut end = rest.len
+  let mut i: usize = 0
+  while i < rest.len {
+    let b = rest[i]
+    if b == 61 || b == 41 || b == 44 { end = i; break }
+    i = i + 1
+  }
+  let sub = if end <= rest.len { rest[0..end] } else { rest }
+  str_trim(sub)
+}
+
+// ---------------------------------------------------------------------------
+// Completion (dot-field completion + scope names + keywords)
+// ---------------------------------------------------------------------------
+
+fn push_comp_item(inout o: StrBuf, first: bool, label: Slice<u8>, kind: u32, detail: Slice<u8>, doc: Slice<u8>) with { Alloc } {
+  if !first { o.push_byte(44) }
+  o.push_str("{\"label\":"); dg::push_json_strict(inout o, label)
+  o.push_str(",\"kind\":"); o.push_u64(kind as u64)
+  o.push_str(",\"detail\":"); dg::push_json_strict(inout o, detail)
+  o.push_str(",\"documentation\":{\"kind\":\"markdown\",\"value\":"); dg::push_json_strict(inout o, doc)
+  o.push_str("}}")
+}
+
+fn answer_completion_in_file(
+  index: ix::Index, f: ix::IxFile, fu: usize,
+  seen_read: Slice<tc::PosStr>, seen_decl: Slice<tc::SeenDecl>, line: u32, col: u32,
+) -> StrBuf with { Alloc } {
+  // Collect token indices on `line` before `col`
+  let mut before = Buf<usize>::new()
+  let mut ti: usize = 0
+  while ti < f.scan.toks.len {
+    let t = f.scan.toks[ti]
+    if t.line == line && t.col < col { before.push(ti) }
+    ti = ti + 1
+  }
+
+  // Check if completing after `.` or `?.`
+  let mut dot_pos: i64 = -1
+  let mut bi = before.len
+  while bi > 0 {
+    bi = bi - 1
+    if bi >= before.len { break }
+    let idx = before[bi]
+    if idx < f.scan.toks.len {
+      let w = tk::scan_text(f.scan, f.scan.toks[idx])
+      if dg::slice_eq(w, ".") || dg::slice_eq(w, "?.") {
+        let rem = before.len - bi
+        let mut all_id = rem <= 2
+        let mut k = bi + 1
+        while k < before.len && all_id {
+          let ki = before[k]
+          if ki >= f.scan.toks.len || f.scan.toks[ki].k != tk::K_ID { all_id = false }
+          k = k + 1
+        }
+        if all_id { dot_pos = bi as i64 }
+        break
+      }
+    }
+  }
+
+  if dot_pos >= 0 {
+    let mut o = StrBuf::new(); o.push_byte(91)
+    let mut first = true
+    let mut b_i: i64 = dot_pos - 1
+    while b_i >= 0 {
+      let bu_i = b_i as usize
+      if bu_i >= before.len { b_i = -1; break }
+      let bu = before[bu_i]
+      if bu >= f.scan.toks.len { b_i = -1; break }
+      let bw = tk::scan_text(f.scan, f.scan.toks[bu])
+      if !dg::slice_eq(bw, "]") { break }
+      let target_depth = f.scan.toks[bu].depth
+      let mut j = b_i - 1
+      let mut found_open: i64 = -1
+      while j >= 0 {
+        let ju_i = j as usize
+        if ju_i < before.len {
+          let ju = before[ju_i]
+          if ju < f.scan.toks.len && f.scan.toks[ju].depth == target_depth && dg::slice_eq(tk::scan_text(f.scan, f.scan.toks[ju]), "[") {
+            found_open = j; break
+          }
+        }
+        j = j - 1
+      }
+      if found_open >= 0 { b_i = found_open - 1 } else { b_i = -1; break }
+    }
+    if b_i >= 0 {
+      let bu_idx = b_i as usize
+      if bu_idx < before.len {
+      let base_ti = before[bu_idx]
+      if base_ti < f.scan.toks.len && f.scan.toks[base_ti].k == tk::K_ID {
+        let base_tok = f.scan.toks[base_ti]
+        let mut ty = mc::sb_of(seen_type_at(seen_read, fu, base_tok.line, base_tok.col))
+        if ty.len() == 0 {
+          let di = ix::index_resolve_seen(index, fu, base_ti, seen_read)
+          if di >= 0 {
+            let du = di as usize
+            if du < index.decls.len {
+              let dt = seen_decl_type(seen_decl, index.decls[du].file, index.decls[du].line, index.decls[du].name.as_slice())
+              if dt.len > 0 { ty.push_str(dt) }
+              else { ty.push_str(detail_ty_after_colon(index.decls[du].detail.as_slice())) }
+            }
+          }
+        }
+        if ty.len() > 0 {
+          let name = trim_ty_end(ty.as_slice())
+          let mut di: usize = 0
+          while di < index.decls.len {
+            if index.decls[di].kind == ix::KIND_FIELD && dg::slice_eq(index.decls[di].of.as_slice(), name) {
+              push_comp_item(inout o, first, index.decls[di].name.as_slice(), 5, index.decls[di].detail.as_slice(), index.decls[di].doc.as_slice())
+              first = false
+            }
+            di = di + 1
+          }
+          // Inline record `{x: number, y: number}`
+          if name.len >= 2 {
+            let nm1 = name.len - 1
+            if nm1 < name.len && name[0] == 123 && name[nm1] == 125 && 1 <= nm1 {
+              let inner = name[1..nm1]
+              let mut st: usize = 0
+              let mut k: usize = 0
+              while k <= inner.len {
+                let at_sep = (k == inner.len) || (k + 1 < inner.len && inner[k] == 44 && inner[k + 1] == 32)
+                if at_sep {
+                  if st <= k && k <= inner.len {
+                    let part = inner[st..k]
+                    let col_i = str_find(part, ": ")
+                    if col_i < part.len && col_i + 2 <= part.len {
+                      push_comp_item(inout o, first, part[0..col_i], 5, part[(col_i + 2)..part.len], "")
+                      first = false
+                    }
+                  }
+                  st = k + 2
+                  k = k + 2
+                  continue
+                }
+                k = k + 1
+              }
+            }
+          }
+        }
+        ty.free()
+      }
+      }
+    }
+    before.free()
+    o.push_byte(93)
+    return o
+  }
+  before.free()
+
+  let known = ix::index_known(index, fu, line)
+  let mut o = StrBuf::new(); o.push_byte(91)
+  let mut first = true
+  let mut i: usize = 0
+  while i < known.len {
+    let di = known[i]
+    if di < index.decls.len {
+      let k = index.decls[di].kind
+      let ck: u32 = if k == ix::KIND_FN || k == ix::KIND_ACTION || k == ix::KIND_RULE { 3 }
+        else if k == ix::KIND_COMPONENT { 7 }
+        else if k == ix::KIND_SHAPE || k == ix::KIND_MODEL { 22 }
+        else { 6 }
+      push_comp_item(inout o, first, index.decls[di].name.as_slice(), ck, index.decls[di].detail.as_slice(), index.decls[di].doc.as_slice())
+      first = false
+    }
+    i = i + 1
+  }
+  known.free()
+  i = 0
+  while i < ix::WORD_COUNT {
+    push_comp_item(inout o, first, ix::word_at(i), 14, "", "")
+    first = false
+    i = i + 1
+  }
+  o.push_byte(93)
+  o
+}
+
+pub fn answer_completion(
+  index: ix::Index, seen_read: Slice<tc::PosStr>, seen_decl: Slice<tc::SeenDecl>,
+  path: Slice<u8>, line: u32, col: u32,
+) -> StrBuf with { Alloc } {
+  let fi = ix::index_find_file(index, path)
+  if fi < 0 { return mc::sb_of("[]") }
+  let fu = fi as usize
+  if fu >= index.files.len { return mc::sb_of("[]") }
+  answer_completion_in_file(index, index.files[fu], fu, seen_read, seen_decl, line, col)
+}
+
+// ---------------------------------------------------------------------------
+// Semantic tokens (`textDocument/semanticTokens/full`)
+// ---------------------------------------------------------------------------
+
+fn is_word(w: Slice<u8>) -> bool {
+  ix::is_word(w)
+}
+
+fn is_always_kw(w: Slice<u8>) -> bool {
+  dg::slice_eq(w, "if") || dg::slice_eq(w, "else") || dg::slice_eq(w, "for") || dg::slice_eq(w, "in")
+    || dg::slice_eq(w, "while") || dg::slice_eq(w, "return") || dg::slice_eq(w, "break") || dg::slice_eq(w, "continue")
+    || dg::slice_eq(w, "true") || dg::slice_eq(w, "false") || dg::slice_eq(w, "none") || dg::slice_eq(w, "fn")
+    || dg::slice_eq(w, "let") || dg::slice_eq(w, "wait") || dg::slice_eq(w, "new") || dg::slice_eq(w, "typeof")
+    || dg::slice_eq(w, "try") || dg::slice_eq(w, "catch") || dg::slice_eq(w, "requires") || dg::slice_eq(w, "persist")
+    || dg::slice_eq(w, "newest") || dg::slice_eq(w, "match") || dg::slice_eq(w, "atomic") || dg::slice_eq(w, "use")
+    || dg::slice_eq(w, "as")
+}
+
+fn is_built_type(w: Slice<u8>) -> bool {
+  dg::slice_eq(w, "string") || dg::slice_eq(w, "number") || dg::slice_eq(w, "bool") || dg::slice_eq(w, "json")
+    || dg::slice_eq(w, "bytes") || dg::slice_eq(w, "id") || dg::slice_eq(w, "time") || dg::slice_eq(w, "int")
+    || dg::slice_eq(w, "file") || dg::slice_eq(w, "picked") || dg::slice_eq(w, "user")
+}
+
+fn is_assign_or_access_punct(w: Slice<u8>) -> bool {
+  dg::slice_eq(w, "=") || dg::slice_eq(w, "+=") || dg::slice_eq(w, "-=") || dg::slice_eq(w, "*=")
+    || dg::slice_eq(w, "/=") || dg::slice_eq(w, ".") || dg::slice_eq(w, "[") || dg::slice_eq(w, "?.")
+    || dg::slice_eq(w, ":")
+}
+
+fn answer_tokens_in_file(index: ix::Index, f: ix::IxFile, fu: usize, seen_read: Slice<tc::PosStr>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("{\"data\":[")
+  let mut first = true
+  let mut last_line: u32 = 0
+  let mut last_start: u32 = 0
+  let mut has_head = false
+  let mut head_idx: usize = 0
+
+  let mut i: usize = 0
+  while i < f.scan.toks.len {
+    let t = f.scan.toks[i]
+    if t.first { has_head = true; head_idx = i }
+    let ni = i + 1
+    let has_next = ni < f.scan.toks.len && f.scan.toks[ni].line == t.line
+    let has_prev = i > 0 && i - 1 < f.scan.toks.len && f.scan.toks[i - 1].line == t.line
+    let mut emit = true
+    let mut ty: u32 = 0
+    let mut mods: u32 = 0
+
+    if t.k == tk::K_COMMENT { ty = 9; mods = 0 }
+    else if t.k == tk::K_STR { ty = 7; mods = 0 }
+    else if t.k == tk::K_NUM || t.k == tk::K_COLOR { ty = 8; mods = 0 }
+    else if t.k == tk::K_PUNCT { emit = false }
+    else if t.k == tk::K_ID {
+      let word = tk::scan_text(f.scan, t)
+      let prev_w = if has_prev && i - 1 < f.scan.toks.len { tk::scan_text(f.scan, f.scan.toks[i - 1]) } else { "" }
+      let next_w = if has_next && ni < f.scan.toks.len { tk::scan_text(f.scan, f.scan.toks[ni]) } else { "" }
+      let next_glued = has_next && ni < f.scan.toks.len && f.scan.toks[ni].col == t.col + t.char_len
+      let dotted = has_prev && (dg::slice_eq(prev_w, ".") || dg::slice_eq(prev_w, "?."))
+      let called = next_glued && dg::slice_eq(next_w, "(")
+      let di = ix::index_resolve_seen(index, fu, i, seen_read)
+
+      if di >= 0 {
+        let du = di as usize
+        if du < index.decls.len {
+          let here: u32 = if index.decls[du].file == fu && index.decls[du].line == t.line && index.decls[du].col == t.col { 1 } else { 0 }
+          let srv: u32 = if str_contains(index.decls[du].said.as_slice(), "server") { 8 } else { 0 }
+          let dk = index.decls[du].kind
+          if dk == ix::KIND_FN || dk == ix::KIND_ACTION || dk == ix::KIND_RULE { ty = 1; mods = here | srv }
+          else if dk == ix::KIND_COMPONENT { ty = 6; mods = here }
+          else if dk == ix::KIND_SHAPE || dk == ix::KIND_MODEL { ty = 5; mods = here }
+          else if dk == ix::KIND_STATE { ty = 2; mods = here | 16 }
+          else if dk == ix::KIND_DERIVE || dk == ix::KIND_RESOURCE { ty = 2; mods = here | 2 }
+          else if dk == ix::KIND_LET { ty = 2; mods = here }
+          else if dk == ix::KIND_PARAM { ty = 3; mods = here }
+          else if dk == ix::KIND_FIELD { ty = 4; mods = here }
+          else if dk == ix::KIND_TEST { ty = 7; mods = 0 }
+          else if dk == ix::KIND_PART { ty = 13; mods = here }
+          else { emit = false }
+        } else { emit = false }
+      } else if dotted {
+        ty = if called { 11 } else { 4 }; mods = 0
+      } else if t.first && word.len > 0 && word[0] >= 65 && word[0] <= 90 {
+        ty = 6; mods = 0
+      } else if !t.first && t.depth == 0 && next_glued && dg::slice_eq(next_w, "=")
+        && has_head && head_idx < f.scan.toks.len
+        && {
+          let hw = tk::scan_text(f.scan, f.scan.toks[head_idx])
+          !is_word(hw) || dg::slice_eq(hw, "app") || dg::slice_eq(hw, "route")
+        }
+      {
+        ty = 4; mods = 0
+      } else if is_always_kw(word) || (is_word(word) && (t.first || (has_prev && i - 1 < f.scan.toks.len && f.scan.toks[i - 1].k == tk::K_ID && f.scan.toks[i - 1].first && is_word(prev_w)))) {
+        ty = 0; mods = 0
+      } else if is_built_type(word) && has_prev && dg::slice_eq(prev_w, ":") {
+        ty = 5; mods = 4
+      } else if next_glued && dg::slice_eq(next_w, ".") && { let cl = card_lookup(word); let ok = cl.len() > 0; cl.free(); ok } {
+        ty = 10; mods = 4
+      } else if called {
+        ty = 1; mods = 4
+      } else if t.first && !(has_next && is_assign_or_access_punct(next_w)) {
+        ty = 5; mods = 4
+      } else if word.len > 0 && word[0] >= 65 && word[0] <= 90 {
+        ty = 5; mods = 0
+      } else {
+        emit = false
+      }
+    } else {
+      emit = false
+    }
+
+    if emit {
+      let start = out_col(f.text.as_slice(), t.line, t.col)
+      let end_c = out_col(f.text.as_slice(), t.line, t.col + t.char_len)
+      let tlen = if end_c >= start { end_c - start } else { 0 }
+      let line0 = if t.line > 0 { t.line - 1 } else { 0 }
+      let dline = if line0 >= last_line { line0 - last_line } else { 0 }
+      let dcol = if line0 == last_line { if start >= last_start { start - last_start } else { 0 } } else { start }
+      if !first { o.push_byte(44) }
+      first = false
+      o.push_u64(dline as u64); o.push_byte(44)
+      o.push_u64(dcol as u64); o.push_byte(44)
+      o.push_u64(tlen as u64); o.push_byte(44)
+      o.push_u64(ty as u64); o.push_byte(44)
+      o.push_u64(mods as u64)
+      last_line = line0; last_start = start
+    }
+    i = i + 1
+  }
+  o.push_str("]}")
+  o
+}
+
+pub fn answer_tokens(index: ix::Index, seen_read: Slice<tc::PosStr>, path: Slice<u8>) -> StrBuf with { Alloc } {
+  let fi = ix::index_find_file(index, path)
+  if fi < 0 { return mc::sb_of("{\"data\":[]}") }
+  let fu = fi as usize
+  if fu >= index.files.len { return mc::sb_of("{\"data\":[]}") }
+  answer_tokens_in_file(index, index.files[fu], fu, seen_read)
+}
+
+// ---------------------------------------------------------------------------
+// Inlay hints (`textDocument/inlayHint`)
+// ---------------------------------------------------------------------------
+
+fn answer_hints_in_file(
+  index: ix::Index, f: ix::IxFile, fu: usize, seen_decl: Slice<tc::SeenDecl>, from_line: u32, to_line: u32,
+) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new(); o.push_byte(91)
+  let mut first = true
+  let mut di: usize = 0
+  while di < index.decls.len {
+    let d_file = index.decls[di].file
+    let d_line = index.decls[di].line
+    let d_col = index.decls[di].col
+    let d_kind = index.decls[di].kind
+    if d_file == fu && d_line >= from_line && d_line <= to_line {
+      if d_kind == ix::KIND_LET || d_kind == ix::KIND_STATE || d_kind == ix::KIND_DERIVE || d_kind == ix::KIND_RESOURCE {
+        let ty = seen_decl_type(seen_decl, d_file, d_line, index.decls[di].name.as_slice())
+        if ty.len > 0 && !dg::slice_eq(ty, "json") && !dg::slice_eq(ty, "none") {
+          // Skip if declaration already wrote `: Type`
+          let mut has_colon = false
+          let ti = ix::file_tok_at(f, d_line, d_col)
+          if ti >= 0 {
+            let nxt = (ti as usize) + 1
+            if nxt < f.scan.toks.len && dg::slice_eq(tk::scan_text(f.scan, f.scan.toks[nxt]), ":") {
+              has_colon = true
+            }
+          }
+          if !has_colon {
+            let mut label = StrBuf::new()
+            label.push_str(": ")
+            let nchars = utf8_char_count(ty)
+            if nchars > 48 {
+              let mut bi: usize = 0
+              let mut ch: u32 = 0
+              while bi < ty.len && ch < 47 {
+                let b = ty[bi]
+                let step: usize = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                bi = bi + step; ch = ch + 1
+              }
+              if bi <= ty.len { label.push_str(ty[0..bi]) }
+              label.push_str("…")
+            } else {
+              label.push_str(ty)
+            }
+            let nlen = utf8_char_count(index.decls[di].name.as_slice())
+            let ch_pos = out_col(f.text.as_slice(), d_line, d_col + nlen)
+            if !first { o.push_byte(44) }
+            first = false
+            o.push_str("{\"position\":{\"line\":"); o.push_u64((if d_line > 0 { d_line - 1 } else { 0 }) as u64)
+            o.push_str(",\"character\":"); o.push_u64(ch_pos as u64)
+            o.push_str("},\"label\":"); dg::push_json_strict(inout o, label.as_slice())
+            o.push_str(",\"kind\":1,\"paddingLeft\":false}")
+            label.free()
+          }
+        }
+      }
+    }
+    di = di + 1
+  }
+  o.push_byte(93)
+  o
+}
+
+pub fn answer_hints(
+  index: ix::Index, seen_decl: Slice<tc::SeenDecl>, path: Slice<u8>, from_line: u32, to_line: u32,
+) -> StrBuf with { Alloc } {
+  let fi = ix::index_find_file(index, path)
+  if fi < 0 { return mc::sb_of("[]") }
+  let fu = fi as usize
+  if fu >= index.files.len { return mc::sb_of("[]") }
+  answer_hints_in_file(index, index.files[fu], fu, seen_decl, from_line, to_line)
+}

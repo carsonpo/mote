@@ -1,0 +1,881 @@
+// compiler-fl/wasm_expr.fl — WebAssembly expression, arithmetic, indexing, and call codegen.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "wasm_types.fl" as wt
+use "num.fl" as num
+
+pub fn fn_refuse(inout g: wt::WGroup, f: wt::WFn, what: Slice<u8>, fix: Slice<u8>) with { Alloc } {
+  let mut msg = StrBuf::new()
+  msg.push_byte(96); msg.push_str(f.name.as_slice())
+  msg.push_str("` is compiled to WebAssembly (it says `wasm`, or a `wasm fn` calls it), and ")
+  msg.push_str(what); msg.push_str(" cannot go there")
+  dg::err_at(inout g.errs, f.pos, "H220", msg.as_slice(), fix)
+  msg.free()
+}
+
+pub fn fn_local(inout f: wt::WFn, t: u8) -> u32 with { Alloc } {
+  f.locals.push(t)
+  f.params + (f.locals.len as u32) - 1
+}
+
+fn scope_bind_var(
+  inout sc: wt::WScope, name: Slice<u8>, l: u32, t: u32,
+  handed: bool, has_decl: bool, decl: dg::Pos, pinned: bool,
+) with { Alloc } {
+  let mut i: usize = 0
+  while i < sc.vars.len {
+    if dg::slice_eq(sc.vars[i].name.as_slice(), name) {
+      sc.vars[i].l = l
+      sc.vars[i].t = t
+      sc.vars[i].handed = handed
+      sc.vars[i].has_decl = has_decl
+      sc.vars[i].decl = decl
+      sc.vars[i].pinned = pinned
+      sc.vars[i].has_param = false
+      sc.vars[i].has_ta_cache = false
+      return
+    }
+    i = i + 1
+  }
+  sc.vars.push(wt::WVar {
+    name: mc::sb_of(name), l: l, t: t, handed: handed,
+    has_decl: has_decl, decl: decl, pinned: pinned,
+    has_param: false, param_idx: 0, has_ta_cache: false, ta_data_l: 0, ta_len_l: 0,
+  })
+}
+
+pub fn fn_bind(
+  inout f: wt::WFn, ta: wt::WTypeArena, name: Slice<u8>, t: u32,
+  handed: bool, has_decl: bool, decl: dg::Pos, pinned: bool,
+) -> u32 with { Alloc } {
+  let l = fn_local(inout f, wt::wt_val(ta, t))
+  let sc_len = f.scopes.len
+  if sc_len > 0 {
+    let top = sc_len - 1
+    if top < f.scopes.len {
+      scope_bind_var(inout f.scopes[top], name, l, t, handed, has_decl, decl, pinned)
+    }
+  }
+  l
+}
+
+fn scope_lookup_var(sc: wt::WScope, name: Slice<u8>) -> wt::WVarCopy {
+  let mut vi: usize = 0
+  while vi < sc.vars.len {
+    if dg::slice_eq(sc.vars[vi].name.as_slice(), name) {
+      return wt::WVarCopy {
+        found: true, l: sc.vars[vi].l, t: sc.vars[vi].t, handed: sc.vars[vi].handed,
+        has_decl: sc.vars[vi].has_decl, decl: sc.vars[vi].decl, pinned: sc.vars[vi].pinned,
+        has_param: sc.vars[vi].has_param, param_idx: sc.vars[vi].param_idx,
+        has_ta_cache: sc.vars[vi].has_ta_cache, ta_data_l: sc.vars[vi].ta_data_l, ta_len_l: sc.vars[vi].ta_len_l,
+      }
+    }
+    vi = vi + 1
+  }
+  wt::WVarCopy {
+    found: false, l: 0, t: wt::WT_VOID, handed: false,
+    has_decl: false, decl: dg::pos_zero(), pinned: false,
+    has_param: false, param_idx: 0, has_ta_cache: false, ta_data_l: 0, ta_len_l: 0,
+  }
+}
+
+pub fn fn_lookup(f: wt::WFn, name: Slice<u8>) -> wt::WVarCopy {
+  let mut si = f.scopes.len
+  while si > 0 {
+    si = si - 1
+    if si < f.scopes.len {
+      let hit = scope_lookup_var(f.scopes[si], name)
+      if hit.found { return hit }
+    }
+  }
+  wt::WVarCopy {
+    found: false, l: 0, t: wt::WT_VOID, handed: false,
+    has_decl: false, decl: dg::pos_zero(), pinned: false,
+    has_param: false, param_idx: 0, has_ta_cache: false, ta_data_l: 0, ta_len_l: 0,
+  }
+}
+
+pub fn fn_handed(f: wt::WFn, a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let v = fn_lookup(f, ast::ast_slice(a, e.text))
+    return v.found && v.handed
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_INDEX || e.kind == ast::EX_TYPED {
+    return fn_handed(f, a, e.a, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return fn_handed(f, a, e.b, depth + 1) || fn_handed(f, a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_CALL {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      if fn_handed(f, a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }
+      i = i + 1
+    }
+  }
+  false
+}
+
+pub fn fn_wish(inout g: wt::WGroup, f: wt::WFn, a: ast::AstArena, eid: u32) with { Alloc } {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len { return }
+  if a.exprs[u].kind == ast::EX_ID {
+    let v = fn_lookup(f, ast::ast_slice(a, a.exprs[u].text))
+    if v.found && v.has_param && wt::wt_kind(g.ta, v.t) == wt::WK_NUM {
+      if !wt::has_whole(g.whole.as_slice(), f.name.as_slice(), v.param_idx) {
+        g.whole.push(wt::WholeParam { fn_name: mc::sb_of(f.name.as_slice()), idx: v.param_idx })
+        g.again = true
+      }
+    }
+  }
+}
+
+pub fn fn_fit(inout g: wt::WGroup, inout f: wt::WFn, got: u32, want: u32, what: Slice<u8>) -> u32 with { Alloc } {
+  if wt::wt_eq(g.ta, got, want, 0) { return want }
+  let gk = wt::wt_kind(g.ta, got)
+  let wk = wt::wt_kind(g.ta, want)
+  if gk == wt::WK_INT && wk == wt::WK_NUM { wt::c_op(inout f.code, 0xb9); return want }
+  if gk == wt::WK_NUM && wk == wt::WK_INT { wt::c_call(inout f.code, wt::TO_INT); return want }
+  if gk == wt::WK_I32 && wk == wt::WK_NUM { wt::c_op(inout f.code, 0xb7); return want }
+  if gk == wt::WK_U32 && wk == wt::WK_NUM { wt::c_op(inout f.code, 0xb8); return want }
+  if gk == wt::WK_F32 && wk == wt::WK_NUM { wt::c_op(inout f.code, 0xbb); return want }
+  if gk == wt::WK_NUM && wk == wt::WK_F32 { wt::c_op(inout f.code, 0xb6); return want }
+  if gk == wt::WK_INT && wk == wt::WK_F32 { wt::c_op(inout f.code, 0xb4); return want }
+  if gk == wt::WK_I32 && wk == wt::WK_F32 { wt::c_op(inout f.code, 0xb2); return want }
+  if gk == wt::WK_U32 && wk == wt::WK_F32 { wt::c_op(inout f.code, 0xb3); return want }
+  if gk == wt::WK_F32 && wk == wt::WK_INT { wt::c_op(inout f.code, 0xbb); wt::c_call(inout f.code, wt::TO_INT); return want }
+  if gk == wt::WK_I32 && wk == wt::WK_INT { wt::c_op(inout f.code, 0xac); return want }
+  if gk == wt::WK_U32 && wk == wt::WK_INT { wt::c_op(inout f.code, 0xad); return want }
+  if gk == wt::WK_INT && (wk == wt::WK_I32 || wk == wt::WK_U32) { wt::c_op(inout f.code, 0xa7); return want }
+  if gk == wt::WK_NUM && wk == wt::WK_I32 { wt::c_idx(inout f.code, 0xfc, 2); return want }
+  if gk == wt::WK_NUM && wk == wt::WK_U32 { wt::c_idx(inout f.code, 0xfc, 3); return want }
+  if gk == wt::WK_F32 && wk == wt::WK_I32 { wt::c_idx(inout f.code, 0xfc, 0); return want }
+  if gk == wt::WK_F32 && wk == wt::WK_U32 { wt::c_idx(inout f.code, 0xfc, 1); return want }
+  if (gk == wt::WK_I32 && wk == wt::WK_U32) || (gk == wt::WK_U32 && wk == wt::WK_I32) { return want }
+  if gk == wt::WK_VOID { return want }
+  let mut msg = StrBuf::new()
+  msg.push_str(what); msg.push_str(" of another type than is wanted there")
+  fn_refuse(inout g, f, msg.as_slice(), "give it that type")
+  msg.free()
+  want
+}
+
+pub fn fn_within(inout f: wt::WFn) with { Alloc } {
+  let s = f.s2
+  wt::c_tee(inout f.code, s)
+  wt::c_l(inout f.code, wt::EXACT); wt::c_op(inout f.code, 0x7c)
+  wt::c_l(inout f.code, wt::EXACT * 2); wt::c_op(inout f.code, 0x56)
+  wt::c_trap_if(inout f.code)
+  wt::c_get(inout f.code, s)
+}
+
+pub fn fn_num(inout g: wt::WGroup, inout f: wt::WFn, a: ast::AstArena, eid: u32) with { Alloc, Ffi } {
+  let t = fn_expr(inout g, inout f, a, eid, wt::WT_NUM)
+  let _ = fn_fit(inout g, inout f, t, wt::WT_NUM, "a value")
+}
+
+pub fn fn_cond(inout g: wt::WGroup, inout f: wt::WFn, a: ast::AstArena, eid: u32) with { Alloc, Ffi } {
+  let t = fn_expr(inout g, inout f, a, eid, wt::WT_BOOL)
+  let k = wt::wt_kind(g.ta, t)
+  if k == wt::WK_BOOL { return }
+  if k == wt::WK_NUM {
+    let l = f.s3
+    wt::c_tee(inout f.code, l); wt::c_f(inout f.code, 0.0); wt::c_op(inout f.code, 0x62)
+    wt::c_get(inout f.code, l); wt::c_get(inout f.code, l); wt::c_op(inout f.code, 0x61); wt::c_op(inout f.code, 0x71)
+    return
+  }
+  if k == wt::WK_INT { wt::c_l(inout f.code, 0); wt::c_op(inout f.code, 0x52); return }
+  if k == wt::WK_I32 || k == wt::WK_U32 { wt::c_i(inout f.code, 0); wt::c_op(inout f.code, 0x47); return }
+  if k == wt::WK_F32 {
+    wt::c_op(inout f.code, 0xbb)
+    let l = f.s3
+    wt::c_tee(inout f.code, l); wt::c_f(inout f.code, 0.0); wt::c_op(inout f.code, 0x62)
+    wt::c_get(inout f.code, l); wt::c_get(inout f.code, l); wt::c_op(inout f.code, 0x61); wt::c_op(inout f.code, 0x71)
+    return
+  }
+  fn_refuse(inout g, f, "a test of a list or a shape", "test its length, or a field of it")
+}
+
+pub fn fn_slot_shift(inout f: wt::WFn, sh: i32) with { Alloc } {
+  let l = fn_local(inout f, wt::I32)
+  let i = f.s2
+  wt::c_set(inout f.code, i); wt::c_set(inout f.code, l)
+  wt::c_get(inout f.code, i); wt::c_get(inout f.code, l); wt::c_load_i(inout f.code, 4)
+  wt::c_op(inout f.code, 0xad); wt::c_op(inout f.code, 0x5a); wt::c_trap_if(inout f.code)
+  wt::c_get(inout f.code, l); wt::c_load_i(inout f.code, 0)
+  wt::c_get(inout f.code, i); wt::c_op(inout f.code, 0xa7); wt::c_i(inout f.code, sh)
+  wt::c_op(inout f.code, 0x74); wt::c_op(inout f.code, 0x6a)
+}
+
+pub fn fn_slot_i32(inout f: wt::WFn, sh: i32) with { Alloc } {
+  let l = fn_local(inout f, wt::I32)
+  let i = fn_local(inout f, wt::I32)
+  wt::c_set(inout f.code, i); wt::c_set(inout f.code, l)
+  wt::c_get(inout f.code, i); wt::c_get(inout f.code, l); wt::c_load_i(inout f.code, 4)
+  wt::c_op(inout f.code, 0x4f); wt::c_trap_if(inout f.code)
+  wt::c_get(inout f.code, l); wt::c_load_i(inout f.code, 0)
+  wt::c_get(inout f.code, i); wt::c_i(inout f.code, sh)
+  wt::c_op(inout f.code, 0x74); wt::c_op(inout f.code, 0x6a)
+}
+
+pub fn fn_index_shift(inout g: wt::WGroup, inout f: wt::WFn, a: ast::AstArena, idx_e: u32, sh: i32) with { Alloc, Ffi } {
+  let t = fn_expr(inout g, inout f, a, idx_e, wt::WT_I32)
+  let k = wt::wt_kind(g.ta, t)
+  if k == wt::WK_I32 || k == wt::WK_U32 {
+    fn_slot_i32(inout f, sh)
+    return
+  }
+  if k == wt::WK_NUM { fn_wish(inout g, f, a, idx_e) }
+  let _ = fn_fit(inout g, inout f, t, wt::WT_INT, "an index")
+  fn_slot_shift(inout f, sh)
+}
+
+pub fn fn_index_cached(
+  inout g: wt::WGroup, inout f: wt::WFn, a: ast::AstArena,
+  idx_e: u32, data_l: u32, len_l: u32, sh: i32,
+) with { Alloc, Ffi } {
+  let t = fn_expr(inout g, inout f, a, idx_e, wt::WT_I32)
+  let k = wt::wt_kind(g.ta, t)
+  if k == wt::WK_I32 || k == wt::WK_U32 {
+    let idx = fn_local(inout f, wt::I32)
+    wt::c_tee(inout f.code, idx); wt::c_get(inout f.code, len_l); wt::c_op(inout f.code, 0x4f); wt::c_trap_if(inout f.code)
+    wt::c_get(inout f.code, data_l); wt::c_get(inout f.code, idx); wt::c_i(inout f.code, sh)
+    wt::c_op(inout f.code, 0x74); wt::c_op(inout f.code, 0x6a)
+    return
+  }
+  if k == wt::WK_NUM { fn_wish(inout g, f, a, idx_e) }
+  let _ = fn_fit(inout g, inout f, t, wt::WT_INT, "an index")
+  let idx = f.s2
+  wt::c_tee(inout f.code, idx); wt::c_get(inout f.code, len_l); wt::c_op(inout f.code, 0xad)
+  wt::c_op(inout f.code, 0x5a); wt::c_trap_if(inout f.code)
+  wt::c_get(inout f.code, data_l); wt::c_get(inout f.code, idx); wt::c_op(inout f.code, 0xa7)
+  wt::c_i(inout f.code, sh); wt::c_op(inout f.code, 0x74); wt::c_op(inout f.code, 0x6a)
+}
+
+pub struct FieldHit {
+  pub ok: bool,
+  pub off: u32,
+  pub ty: u32,
+}
+
+fn shape_find_field(sd: wt::WShapeDef, name: Slice<u8>) -> FieldHit {
+  let mut i: usize = 0
+  while i < sd.fields.len {
+    if dg::slice_eq(sd.fields[i].name.as_slice(), name) {
+      return FieldHit { ok: true, off: (i as u32) * 8, ty: sd.fields[i].ty }
+    }
+    i = i + 1
+  }
+  FieldHit { ok: false, off: 0, ty: wt::WT_VOID }
+}
+
+pub fn fn_field(g: wt::WGroup, of_t: u32, name: Slice<u8>) -> FieldHit {
+  if wt::wt_kind(g.ta, of_t) != wt::WK_SHAPE { return FieldHit { ok: false, off: 0, ty: wt::WT_VOID } }
+  let sn = wt::wt_shape_name(g.ta, of_t)
+  let si = wt::find_shape(g.shapes.as_slice(), sn)
+  if si < 0 { return FieldHit { ok: false, off: 0, ty: wt::WT_VOID } }
+  let su = si as usize
+  if su >= g.shapes.len { return FieldHit { ok: false, off: 0, ty: wt::WT_VOID } }
+  shape_find_field(g.shapes[su], name)
+}
+
+fn is_whole_f64(v: f64) -> bool {
+  if v != v { return false } // NaN
+  if v > 4503599627370496.0 || v < -4503599627370496.0 { return false }
+  let iv = v as i64
+  (iv as f64) == v
+}
+
+pub fn fn_arith(inout g: wt::WGroup, inout f: wt::WFn, op: Slice<u8>, t: u32, u: u32) -> u32 with { Alloc } {
+  let sa = f.s0; let sb = f.s1; let sr = f.s2; let sf = f.s3
+  // Bitwise ops: 32-bit
+  if dg::slice_eq(op, "&") || dg::slice_eq(op, "|") || dg::slice_eq(op, "^")
+    || dg::slice_eq(op, "<<") || dg::slice_eq(op, ">>") || dg::slice_eq(op, ">>>")
+  {
+    let lb = fn_local(inout f, wt::I32)
+    let la = fn_local(inout f, wt::I32)
+    let _ = fn_fit(inout g, inout f, u, wt::WT_I32, "a bitwise operand")
+    wt::c_set(inout f.code, lb)
+    let _ = fn_fit(inout g, inout f, t, wt::WT_I32, "a bitwise operand")
+    wt::c_set(inout f.code, la)
+    wt::c_get(inout f.code, la); wt::c_get(inout f.code, lb)
+    if dg::slice_eq(op, "&") { wt::c_op(inout f.code, 0x71); return wt::WT_I32 }
+    if dg::slice_eq(op, "|") { wt::c_op(inout f.code, 0x72); return wt::WT_I32 }
+    if dg::slice_eq(op, "^") { wt::c_op(inout f.code, 0x73); return wt::WT_I32 }
+    if dg::slice_eq(op, "<<") { wt::c_op(inout f.code, 0x74); return wt::WT_I32 }
+    if dg::slice_eq(op, ">>") { wt::c_op(inout f.code, 0x75); return wt::WT_I32 }
+    wt::c_op(inout f.code, 0x76); return wt::WT_U32
+  }
+  let tk = wt::wt_kind(g.ta, t)
+  let uk = wt::wt_kind(g.ta, u)
+  let is_div = dg::slice_eq(op, "/")
+
+  // Native i32
+  if tk == wt::WK_I32 && uk == wt::WK_I32 && !is_div {
+    if dg::slice_eq(op, "==") { wt::c_op(inout f.code, 0x46); return wt::WT_BOOL }
+    if dg::slice_eq(op, "!=") { wt::c_op(inout f.code, 0x47); return wt::WT_BOOL }
+    if dg::slice_eq(op, "<") { wt::c_op(inout f.code, 0x48); return wt::WT_BOOL }
+    if dg::slice_eq(op, ">") { wt::c_op(inout f.code, 0x4a); return wt::WT_BOOL }
+    if dg::slice_eq(op, "<=") { wt::c_op(inout f.code, 0x4c); return wt::WT_BOOL }
+    if dg::slice_eq(op, ">=") { wt::c_op(inout f.code, 0x4e); return wt::WT_BOOL }
+    if dg::slice_eq(op, "+") { wt::c_op(inout f.code, 0x6a); return wt::WT_I32 }
+    if dg::slice_eq(op, "-") { wt::c_op(inout f.code, 0x6b); return wt::WT_I32 }
+    if dg::slice_eq(op, "*") { wt::c_op(inout f.code, 0x6c); return wt::WT_I32 }
+    if dg::slice_eq(op, "%") {
+      let la = fn_local(inout f, wt::I32); let lb = fn_local(inout f, wt::I32)
+      wt::c_set(inout f.code, lb); wt::c_set(inout f.code, la)
+      wt::c_get(inout f.code, lb); wt::c_op(inout f.code, 0x45); wt::c_trap_if(inout f.code)
+      wt::c_get(inout f.code, la); wt::c_get(inout f.code, lb); wt::c_op(inout f.code, 0x6f)
+      return wt::WT_I32
+    }
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(op); msg.push_str("` here")
+    fn_refuse(inout g, f, msg.as_slice(), "write it with `+ - * / %`, bitwise ops and comparisons"); msg.free()
+    return wt::WT_I32
+  }
+
+  // Native u32
+  if tk == wt::WK_U32 && uk == wt::WK_U32 && !is_div {
+    if dg::slice_eq(op, "==") { wt::c_op(inout f.code, 0x46); return wt::WT_BOOL }
+    if dg::slice_eq(op, "!=") { wt::c_op(inout f.code, 0x47); return wt::WT_BOOL }
+    if dg::slice_eq(op, "<") { wt::c_op(inout f.code, 0x49); return wt::WT_BOOL }
+    if dg::slice_eq(op, ">") { wt::c_op(inout f.code, 0x4b); return wt::WT_BOOL }
+    if dg::slice_eq(op, "<=") { wt::c_op(inout f.code, 0x4d); return wt::WT_BOOL }
+    if dg::slice_eq(op, ">=") { wt::c_op(inout f.code, 0x4f); return wt::WT_BOOL }
+    if dg::slice_eq(op, "+") { wt::c_op(inout f.code, 0x6a); return wt::WT_U32 }
+    if dg::slice_eq(op, "-") { wt::c_op(inout f.code, 0x6b); return wt::WT_U32 }
+    if dg::slice_eq(op, "*") { wt::c_op(inout f.code, 0x6c); return wt::WT_U32 }
+    if dg::slice_eq(op, "%") {
+      let la = fn_local(inout f, wt::I32); let lb = fn_local(inout f, wt::I32)
+      wt::c_set(inout f.code, lb); wt::c_set(inout f.code, la)
+      wt::c_get(inout f.code, lb); wt::c_op(inout f.code, 0x45); wt::c_trap_if(inout f.code)
+      wt::c_get(inout f.code, la); wt::c_get(inout f.code, lb); wt::c_op(inout f.code, 0x70)
+      return wt::WT_U32
+    }
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(op); msg.push_str("` here")
+    fn_refuse(inout g, f, msg.as_slice(), "write it with `+ - * / %`, bitwise ops and comparisons"); msg.free()
+    return wt::WT_U32
+  }
+
+  // Mixed integer ops -> widen both to Int (i64)
+  let t_int = tk == wt::WK_INT || tk == wt::WK_I32 || tk == wt::WK_U32
+  let u_int = uk == wt::WK_INT || uk == wt::WK_I32 || uk == wt::WK_U32
+  if t_int && u_int && !is_div && (tk != wt::WK_INT || uk != wt::WK_INT) {
+    if uk != wt::WK_INT { let _ = fn_fit(inout g, inout f, u, wt::WT_INT, "an integer") }
+    wt::c_set(inout f.code, sb)
+    if tk != wt::WK_INT { let _ = fn_fit(inout g, inout f, t, wt::WT_INT, "an integer") }
+    wt::c_get(inout f.code, sb)
+    return fn_arith(inout g, inout f, op, wt::WT_INT, wt::WT_INT)
+  }
+
+  // Two i64 Ints
+  if tk == wt::WK_INT && uk == wt::WK_INT && !is_div {
+    if dg::slice_eq(op, "==") { wt::c_op(inout f.code, 0x51); return wt::WT_BOOL }
+    if dg::slice_eq(op, "!=") { wt::c_op(inout f.code, 0x52); return wt::WT_BOOL }
+    if dg::slice_eq(op, "<") { wt::c_op(inout f.code, 0x53); return wt::WT_BOOL }
+    if dg::slice_eq(op, ">") { wt::c_op(inout f.code, 0x55); return wt::WT_BOOL }
+    if dg::slice_eq(op, "<=") { wt::c_op(inout f.code, 0x57); return wt::WT_BOOL }
+    if dg::slice_eq(op, ">=") { wt::c_op(inout f.code, 0x59); return wt::WT_BOOL }
+    if dg::slice_eq(op, "+") { wt::c_op(inout f.code, 0x7c); fn_within(inout f); return wt::WT_INT }
+    if dg::slice_eq(op, "-") { wt::c_op(inout f.code, 0x7d); fn_within(inout f); return wt::WT_INT }
+    if dg::slice_eq(op, "*") {
+      wt::c_set(inout f.code, sb); wt::c_set(inout f.code, sa)
+      wt::c_get(inout f.code, sa); wt::c_get(inout f.code, sb); wt::c_op(inout f.code, 0x84)
+      wt::c_l(inout f.code, 67108864); wt::c_op(inout f.code, 0x54); wt::c_op(inout f.code, 0x04); wt::c_op(inout f.code, wt::I64)
+      wt::c_get(inout f.code, sa); wt::c_get(inout f.code, sb); wt::c_op(inout f.code, 0x7e); wt::c_op(inout f.code, 0x05)
+      wt::c_get(inout f.code, sa); wt::c_l(inout f.code, 67108864); wt::c_op(inout f.code, 0x7c)
+      wt::c_l(inout f.code, 134217728); wt::c_op(inout f.code, 0x56); wt::c_trap_if(inout f.code)
+      wt::c_get(inout f.code, sb); wt::c_l(inout f.code, 67108864); wt::c_op(inout f.code, 0x7c)
+      wt::c_l(inout f.code, 134217728); wt::c_op(inout f.code, 0x56); wt::c_trap_if(inout f.code)
+      wt::c_get(inout f.code, sa); wt::c_get(inout f.code, sb); wt::c_op(inout f.code, 0x7e)
+      wt::c_tee(inout f.code, sr); wt::c_op(inout f.code, 0x50)
+      wt::c_get(inout f.code, sa); wt::c_get(inout f.code, sb); wt::c_op(inout f.code, 0x84)
+      wt::c_l(inout f.code, 0); wt::c_op(inout f.code, 0x53); wt::c_op(inout f.code, 0x71); wt::c_trap_if(inout f.code)
+      wt::c_get(inout f.code, sr); wt::c_op(inout f.code, 0x0b)
+      return wt::WT_INT
+    }
+    if dg::slice_eq(op, "%") {
+      wt::c_set(inout f.code, sb); wt::c_set(inout f.code, sa)
+      wt::c_get(inout f.code, sb); wt::c_op(inout f.code, 0x50); wt::c_trap_if(inout f.code)
+      wt::c_get(inout f.code, sa); wt::c_get(inout f.code, sb); wt::c_op(inout f.code, 0x81)
+      wt::c_tee(inout f.code, sr); wt::c_op(inout f.code, 0x50)
+      wt::c_get(inout f.code, sa); wt::c_l(inout f.code, 0); wt::c_op(inout f.code, 0x53)
+      wt::c_op(inout f.code, 0x71); wt::c_trap_if(inout f.code); wt::c_get(inout f.code, sr)
+      return wt::WT_INT
+    }
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(op); msg.push_str("` here")
+    fn_refuse(inout g, f, msg.as_slice(), "write it with `+ - * / %` and comparisons"); msg.free()
+    return wt::WT_INT
+  }
+
+  if tk == wt::WK_BOOL && uk == wt::WK_BOOL && (dg::slice_eq(op, "==") || dg::slice_eq(op, "!=")) {
+    wt::c_op(inout f.code, if dg::slice_eq(op, "==") { 0x46 } else { 0x47 })
+    return wt::WT_BOOL
+  }
+
+  let t_num = tk == wt::WK_NUM || tk == wt::WK_F32 || t_int
+  let u_num = uk == wt::WK_NUM || uk == wt::WK_F32 || u_int
+  if t_num && u_num {
+    if uk != wt::WK_NUM { let _ = fn_fit(inout g, inout f, u, wt::WT_NUM, "a number") }
+    if tk != wt::WK_NUM {
+      wt::c_set(inout f.code, sf)
+      let _ = fn_fit(inout g, inout f, t, wt::WT_NUM, "a number")
+      wt::c_get(inout f.code, sf)
+    }
+  } else {
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(op); msg.push_str("` between these two types")
+    fn_refuse(inout g, f, msg.as_slice(), "make both sides numbers (or both bools)"); msg.free()
+    return wt::WT_NUM
+  }
+  if dg::slice_eq(op, "+") { wt::c_op(inout f.code, 0xa0); return wt::WT_NUM }
+  if dg::slice_eq(op, "-") { wt::c_op(inout f.code, 0xa1); return wt::WT_NUM }
+  if dg::slice_eq(op, "*") { wt::c_op(inout f.code, 0xa2); return wt::WT_NUM }
+  if dg::slice_eq(op, "/") { wt::c_op(inout f.code, 0xa3); return wt::WT_NUM }
+  if dg::slice_eq(op, "%") { wt::c_call(inout f.code, wt::REM); return wt::WT_NUM }
+  if dg::slice_eq(op, "==") { wt::c_op(inout f.code, 0x61); return wt::WT_BOOL }
+  if dg::slice_eq(op, "!=") { wt::c_op(inout f.code, 0x62); return wt::WT_BOOL }
+  if dg::slice_eq(op, "<") { wt::c_op(inout f.code, 0x63); return wt::WT_BOOL }
+  if dg::slice_eq(op, ">") { wt::c_op(inout f.code, 0x64); return wt::WT_BOOL }
+  if dg::slice_eq(op, "<=") { wt::c_op(inout f.code, 0x65); return wt::WT_BOOL }
+  if dg::slice_eq(op, ">=") { wt::c_op(inout f.code, 0x66); return wt::WT_BOOL }
+  let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(op); msg.push_str("` here")
+  fn_refuse(inout g, f, msg.as_slice(), "write it with `+ - * / %` and comparisons of numbers"); msg.free()
+  wt::WT_NUM
+}
+
+fn sig_copy_params_muts(sig: wt::WSig, inout pt: Buf<u32>, inout pm: Buf<bool>) with { Alloc } {
+  let mut k: usize = 0
+  while k < sig.params.len { pt.push(sig.params[k]); k = k + 1 }
+  k = 0
+  while k < sig.muts.len { pm.push(sig.muts[k]); k = k + 1 }
+}
+
+pub fn fn_call(inout g: wt::WGroup, inout f: wt::WFn, a: ast::AstArena, callee: u32, args: ast::ListRef) -> u32 with { Alloc, Ffi } {
+  let cu = callee as usize
+  let argc = args.len as usize
+  if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_ID {
+    let ce = a.exprs[cu]
+    f.pos = dg::pos_new(ce.pos_line, ce.pos_col)
+    let name = ast::ast_slice(a, ce.text)
+    let lkv = fn_lookup(f, name)
+    if argc == 1 && !lkv.found {
+      let a0 = ast::ast_id_at(a, args, 0)
+      if dg::slice_eq(name, "int") {
+        let t = fn_expr(inout g, inout f, a, a0, wt::WT_INT)
+        if wt::wt_kind(g.ta, t) == wt::WK_NUM {
+          wt::c_op(inout f.code, 0x9d); wt::c_call(inout f.code, wt::TO_INT)
+          return wt::WT_INT
+        }
+        return fn_fit(inout g, inout f, t, wt::WT_INT, "what `int` takes")
+      }
+      if dg::slice_eq(name, "i32") {
+        let t = fn_expr(inout g, inout f, a, a0, wt::WT_I32)
+        return fn_fit(inout g, inout f, t, wt::WT_I32, "what `i32` takes")
+      }
+      if dg::slice_eq(name, "u32") {
+        let t = fn_expr(inout g, inout f, a, a0, wt::WT_U32)
+        return fn_fit(inout g, inout f, t, wt::WT_U32, "what `u32` takes")
+      }
+      if dg::slice_eq(name, "f64") {
+        let t = fn_expr(inout g, inout f, a, a0, wt::WT_NUM)
+        return fn_fit(inout g, inout f, t, wt::WT_NUM, "what `f64` takes")
+      }
+      if dg::slice_eq(name, "f32") {
+        let t = fn_expr(inout g, inout f, a, a0, wt::WT_F32)
+        return fn_fit(inout g, inout f, t, wt::WT_F32, "what `f32` takes")
+      }
+    }
+    let si = wt::find_sig(g.sigs.as_slice(), name)
+    if si < 0 {
+      let mut msg = StrBuf::new()
+      msg.push_str("a call of `"); msg.push_str(name); msg.push_str("`, which is not a plain fn of the program,")
+      fn_refuse(inout g, f, msg.as_slice(), "call only fns that can go too"); msg.free()
+      wt::c_f(inout f.code, 0.0)
+      return wt::WT_NUM
+    }
+    let su = si as usize
+    let mut pt = Buf<u32>::new()
+    let mut pm = Buf<bool>::new()
+    let mut ret_t = wt::WT_NUM
+    let mut fn_idx: u32 = 0
+    if su < g.sigs.len {
+      ret_t = g.sigs[su].ret
+      fn_idx = g.sigs[su].index
+      sig_copy_params_muts(g.sigs[su], inout pt, inout pm)
+    }
+    if pt.len != argc {
+      let mut msg = StrBuf::new()
+      msg.push_str("a call of `"); msg.push_str(name); msg.push_str("` that leaves an argument out")
+      fn_refuse(inout g, f, msg.as_slice(), "give every argument"); msg.free()
+    }
+    let mut i: usize = 0
+    while i < argc && i < pt.len {
+      let arg_e = ast::ast_id_at(a, args, i)
+      if i < pm.len && pm[i] && fn_handed(f, a, arg_e, 0) {
+        fn_refuse(inout g, f, "passing what was handed in to a `mut` parameter",
+          "mark this fn's parameter `mut` too, or pass a local copy")
+      }
+      let got = fn_expr(inout g, inout f, a, arg_e, pt[i])
+      let mut what = StrBuf::new(); what.push_str("an argument of `"); what.push_str(name); what.push_byte(96)
+      let _ = fn_fit(inout g, inout f, got, pt[i], what.as_slice()); what.free()
+      i = i + 1
+    }
+    pt.free(); pm.free()
+    wt::c_call(inout f.code, fn_idx)
+    return ret_t
+  }
+  if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+    let ce = a.exprs[cu]
+    let m = ast::ast_slice(a, ce.text)
+    let ou = ce.a as usize
+    if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID {
+      let on = ast::ast_slice(a, a.exprs[ou].text)
+      let lkv = fn_lookup(f, on)
+      if !lkv.found {
+        let tk = wt::typed_kind_from_name(on)
+        if tk >= 0 && dg::slice_eq(m, "new") && argc == 1 {
+          let t = fn_expr(inout g, inout f, a, ast::ast_id_at(a, args, 0), wt::WT_I32)
+          let _ = fn_fit(inout g, inout f, t, wt::WT_I32, "the length")
+          wt::c_i(inout f.code, wt::typed_elem_shift(tk as u8))
+          wt::c_call(inout f.code, wt::TYPED_NEW)
+          return wt::wt_typed(tk as u8)
+        }
+        if dg::slice_eq(on, "Math") {
+          let mut i: usize = 0
+          while i < argc {
+            fn_num(inout g, inout f, a, ast::ast_id_at(a, args, i))
+            i = i + 1
+          }
+          if argc == 1 && dg::slice_eq(m, "sqrt") { wt::c_op(inout f.code, 0x9f); return wt::WT_NUM }
+          if argc == 1 && dg::slice_eq(m, "abs") { wt::c_op(inout f.code, 0x99); return wt::WT_NUM }
+          if argc == 1 && dg::slice_eq(m, "floor") { wt::c_op(inout f.code, 0x9c); wt::c_call(inout f.code, wt::TO_INT); return wt::WT_INT }
+          if argc == 1 && dg::slice_eq(m, "ceil") { wt::c_op(inout f.code, 0x9b); wt::c_call(inout f.code, wt::TO_INT); return wt::WT_INT }
+          if argc == 1 && dg::slice_eq(m, "trunc") { wt::c_op(inout f.code, 0x9d); wt::c_call(inout f.code, wt::TO_INT); return wt::WT_INT }
+          if argc == 2 && dg::slice_eq(m, "min") { wt::c_op(inout f.code, 0xa4); return wt::WT_NUM }
+          if argc == 2 && dg::slice_eq(m, "max") { wt::c_op(inout f.code, 0xa5); return wt::WT_NUM }
+          let imp = wt::find_import(m, argc)
+          if imp >= 0 {
+            wt::c_call(inout f.code, imp as u32)
+            if argc == 1 && dg::slice_eq(m, "round") { wt::c_call(inout f.code, wt::TO_INT); return wt::WT_INT }
+            return wt::WT_NUM
+          }
+          let mut msg = StrBuf::new()
+          msg.push_str("`Math."); msg.push_str(m); msg.push_str("` with "); msg.push_u64(argc as u64); msg.push_str(" argument(s)")
+          fn_refuse(inout g, f, msg.as_slice(),
+            "use sqrt, abs, floor, ceil, trunc, round, min or max of two, pow, sin, cos, tan, atan2, hypot of two, exp, log")
+          msg.free()
+          wt::c_f(inout f.code, 0.0)
+          return wt::WT_NUM
+        }
+      }
+    }
+  }
+  fn_refuse(inout g, f, "this call (a method, or a fn held in a name)",
+    "a wasm fn calls plain fns by their names, `Math.*`, and `push` as a line of its own")
+  wt::c_f(inout f.code, 0.0)
+  wt::WT_NUM
+}
+
+fn shape_copy_fields_lists(sd: wt::WShapeDef, inout d_names: Buf<StrBuf>, inout d_tys: Buf<u32>) with { Alloc } {
+  let mut k: usize = 0
+  while k < sd.fields.len {
+    d_names.push(mc::sb_of(sd.fields[k].name.as_slice()))
+    d_tys.push(sd.fields[k].ty)
+    k = k + 1
+  }
+}
+
+pub fn fn_expr(inout g: wt::WGroup, inout f: wt::WFn, a: ast::AstArena, eid: u32, want: u32) -> u32 with { Alloc, Ffi } {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len {
+    wt::c_f(inout f.code, 0.0)
+    return wt::WT_NUM
+  }
+  let e = a.exprs[u]
+  let has_want = want != wt::WT_NONE
+  let wk = if has_want { wt::wt_kind(g.ta, want) } else { 255 }
+
+  if e.kind == ast::EX_NUM {
+    let v = num::f64_or(ast::ast_slice(a, e.text), 0.0)
+    if has_want && wk == wt::WK_I32 && is_whole_f64(v) && v >= -2147483648.0 && v <= 2147483647.0 {
+      wt::c_i(inout f.code, v as i32)
+      return wt::WT_I32
+    }
+    if has_want && wk == wt::WK_U32 && is_whole_f64(v) && v >= 0.0 && v <= 4294967295.0 {
+      wt::c_i(inout f.code, (v as u32) as i32)
+      return wt::WT_U32
+    }
+    if has_want && wk == wt::WK_F32 {
+      wt::c_f32(inout f.code, v as f32)
+      return wt::WT_F32
+    }
+    let av = if v < 0.0 { -v } else { v }
+    if (!has_want || wk != wt::WK_NUM) && is_whole_f64(v) && av < 2147483648.0 {
+      wt::c_l(inout f.code, v as i64)
+      return wt::WT_INT
+    }
+    wt::c_f(inout f.code, v)
+    return wt::WT_NUM
+  }
+  if e.kind == ast::EX_BOOL {
+    wt::c_i(inout f.code, if e.bval { 1 } else { 0 })
+    return wt::WT_BOOL
+  }
+  if e.kind == ast::EX_TYPED {
+    let tw = wt::w_ty_from_ast(inout g.ta, a, e.b, g.shapes.as_slice(), "", 0)
+    if tw != wt::WT_NONE {
+      let got = fn_expr(inout g, inout f, a, e.a, tw)
+      return fn_fit(inout g, inout f, got, tw, "a value")
+    }
+    let wr = wt::ty_written(a, e.b, 0)
+    let mut msg = StrBuf::new(); msg.push_str("a `"); msg.push_str(wr.as_slice()); msg.push_byte(96)
+    fn_refuse(inout g, f, msg.as_slice(), "a wasm fn keeps numbers, bools, shapes of those and lists of those")
+    msg.free(); wr.free()
+    return wt::WT_VOID
+  }
+  if e.kind == ast::EX_ID {
+    f.pos = dg::pos_new(e.pos_line, e.pos_col)
+    let nm = ast::ast_slice(a, e.text)
+    let v = fn_lookup(f, nm)
+    if v.found {
+      wt::c_get(inout f.code, v.l)
+      return v.t
+    }
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm); msg.push_str("`, which is declared outside it,")
+    fn_refuse(inout g, f, msg.as_slice(), "hand it in as a parameter: a wasm fn reads only what it is given")
+    msg.free()
+    wt::c_f(inout f.code, 0.0)
+    return wt::WT_NUM
+  }
+  if e.kind == ast::EX_UNARY {
+    let op = ast::ast_slice(a, e.text)
+    if dg::slice_eq(op, "-") {
+      let t = fn_expr(inout g, inout f, a, e.a, wt::WT_NONE)
+      let tk = wt::wt_kind(g.ta, t)
+      if tk == wt::WK_INT {
+        let s = f.s0
+        wt::c_tee(inout f.code, s); wt::c_op(inout f.code, 0x50); wt::c_trap_if(inout f.code)
+        wt::c_l(inout f.code, 0); wt::c_get(inout f.code, s); wt::c_op(inout f.code, 0x7d)
+        return wt::WT_INT
+      }
+      if tk == wt::WK_I32 {
+        let s = fn_local(inout f, wt::I32)
+        wt::c_set(inout f.code, s); wt::c_i(inout f.code, 0); wt::c_get(inout f.code, s); wt::c_op(inout f.code, 0x6b)
+        return wt::WT_I32
+      }
+      if tk == wt::WK_F32 { wt::c_op(inout f.code, 0x8c); return wt::WT_F32 }
+      let _ = fn_fit(inout g, inout f, t, wt::WT_NUM, "what `-` is put before")
+      wt::c_op(inout f.code, 0x9a)
+      return wt::WT_NUM
+    }
+    if dg::slice_eq(op, "~") {
+      let t = fn_expr(inout g, inout f, a, e.a, wt::WT_I32)
+      let _ = fn_fit(inout g, inout f, t, wt::WT_I32, "what `~` is put before")
+      wt::c_i(inout f.code, -1); wt::c_op(inout f.code, 0x73)
+      return wt::WT_I32
+    }
+    if dg::slice_eq(op, "+") { fn_num(inout g, inout f, a, e.a); return wt::WT_NUM }
+    if dg::slice_eq(op, "!") { fn_cond(inout g, inout f, a, e.a); wt::c_op(inout f.code, 0x45); return wt::WT_BOOL }
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(op); msg.push_byte(96)
+    fn_refuse(inout g, f, msg.as_slice(), "write it with arithmetic"); msg.free()
+    return wt::WT_VOID
+  }
+  if e.kind == ast::EX_BIN {
+    let op = ast::ast_slice(a, e.text)
+    if dg::slice_eq(op, "&&") || dg::slice_eq(op, "||") {
+      let is_or = dg::slice_eq(op, "||")
+      fn_cond(inout g, inout f, a, e.a)
+      if is_or { wt::c_op(inout f.code, 0x45) }
+      wt::c_op(inout f.code, 0x04); wt::c_op(inout f.code, wt::I32)
+      f.open.push(0)
+      fn_cond(inout g, inout f, a, e.b)
+      wt::c_op(inout f.code, 0x05); wt::c_i(inout f.code, if is_or { 1 } else { 0 })
+      if f.open.len > 0 { let _ = f.open.pop() }
+      wt::c_op(inout f.code, 0x0b)
+      return wt::WT_BOOL
+    }
+    let t = fn_expr(inout g, inout f, a, e.a, wt::WT_NONE)
+    let tk = wt::wt_kind(g.ta, t)
+    let hint = if tk == wt::WK_NUM { wt::WT_NUM }
+      else if tk == wt::WK_I32 { wt::WT_I32 }
+      else if tk == wt::WK_U32 { wt::WT_U32 }
+      else if tk == wt::WK_F32 { wt::WT_F32 }
+      else { wt::WT_NONE }
+    let u2 = fn_expr(inout g, inout f, a, e.b, hint)
+    let uk = wt::wt_kind(g.ta, u2)
+    let t_int = tk == wt::WK_INT || tk == wt::WK_I32 || tk == wt::WK_U32
+    let u_int = uk == wt::WK_INT || uk == wt::WK_I32 || uk == wt::WK_U32
+    if t_int && uk == wt::WK_NUM { fn_wish(inout g, f, a, e.b) }
+    else if tk == wt::WK_NUM && u_int { fn_wish(inout g, f, a, e.a) }
+    return fn_arith(inout g, inout f, op, t, u2)
+  }
+  if e.kind == ast::EX_COND {
+    fn_cond(inout g, inout f, a, e.a)
+    let at = f.code.len
+    wt::c_op(inout f.code, 0x04); wt::c_op(inout f.code, 0x40)
+    f.open.push(0)
+    let t = fn_expr(inout g, inout f, a, e.b, if has_want { want } else { wt::WT_NUM })
+    wt::c_op(inout f.code, 0x05)
+    let u2 = fn_expr(inout g, inout f, a, e.c, t)
+    let _ = fn_fit(inout g, inout f, u2, t, "the other side of a choice")
+    if f.open.len > 0 { let _ = f.open.pop() }
+    wt::c_op(inout f.code, 0x0b)
+    if at + 1 < f.code.len { f.code[at + 1] = wt::wt_val(g.ta, t) }
+    return t
+  }
+  if e.kind == ast::EX_MEMBER {
+    let name = ast::ast_slice(a, e.text)
+    if dg::slice_eq(name, "length") {
+      let ou = e.a as usize
+      if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID {
+        let v = fn_lookup(f, ast::ast_slice(a, a.exprs[ou].text))
+        if v.found && v.has_ta_cache {
+          if has_want && wk == wt::WK_I32 { wt::c_get(inout f.code, v.ta_len_l); return wt::WT_I32 }
+          wt::c_get(inout f.code, v.ta_len_l); wt::c_op(inout f.code, 0xad)
+          return wt::WT_INT
+        }
+      }
+    }
+    let t = fn_expr(inout g, inout f, a, e.a, wt::WT_NONE)
+    let tk = wt::wt_kind(g.ta, t)
+    if (tk == wt::WK_LIST || tk == wt::WK_TYPED) && dg::slice_eq(name, "length") {
+      if has_want && wk == wt::WK_I32 { wt::c_load_i(inout f.code, 4); return wt::WT_I32 }
+      wt::c_load_i(inout f.code, 4); wt::c_op(inout f.code, 0xad)
+      return wt::WT_INT
+    }
+    let fh = fn_field(g, t, name)
+    if fh.ok {
+      wt::c_load(inout f.code, g.ta, fh.ty, fh.off)
+      return fh.ty
+    }
+    let mut msg = StrBuf::new(); msg.push_str("`."); msg.push_str(name); msg.push_str("` of this")
+    fn_refuse(inout g, f, msg.as_slice(), "a wasm fn reads a shape's fields and a list's `.length`"); msg.free()
+    wt::c_op(inout f.code, 0x1a); wt::c_f(inout f.code, 0.0)
+    return wt::WT_NUM
+  }
+  if e.kind == ast::EX_INDEX {
+    let ou = e.a as usize
+    if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID {
+      let v = fn_lookup(f, ast::ast_slice(a, a.exprs[ou].text))
+      if v.found && v.has_ta_cache && wt::wt_kind(g.ta, v.t) == wt::WK_TYPED {
+        let sub = wt::wt_sub(g.ta, v.t)
+        fn_index_cached(inout g, inout f, a, e.b, v.ta_data_l, v.ta_len_l, wt::typed_elem_shift(sub))
+        let el = wt::wt_typed_elem(sub)
+        wt::c_load(inout f.code, g.ta, el, 0)
+        return el
+      }
+    }
+    let t = fn_expr(inout g, inout f, a, e.a, wt::WT_NONE)
+    let tk = wt::wt_kind(g.ta, t)
+    if tk == wt::WK_LIST {
+      let el = wt::wt_inner(g.ta, t)
+      fn_index_shift(inout g, inout f, a, e.b, 3)
+      wt::c_load(inout f.code, g.ta, el, 0)
+      return el
+    }
+    if tk == wt::WK_TYPED {
+      let sub = wt::wt_sub(g.ta, t)
+      fn_index_shift(inout g, inout f, a, e.b, wt::typed_elem_shift(sub))
+      let el = wt::wt_typed_elem(sub)
+      wt::c_load(inout f.code, g.ta, el, 0)
+      return el
+    }
+    fn_refuse(inout g, f, "an index into what is not a list", "index a list")
+    wt::c_op(inout f.code, 0x1a); wt::c_f(inout f.code, 0.0)
+    return wt::WT_NUM
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut of = if has_want && wk == wt::WK_LIST { wt::wt_inner(g.ta, want) } else { wt::WT_NONE }
+    let l = fn_local(inout f, wt::I32)
+    let n = e.list.len as usize
+    let cap: i32 = if n > 4 { n as i32 } else { 4 }
+    wt::c_i(inout f.code, cap); wt::c_call(inout f.code, wt::LIST_NEW); wt::c_set(inout f.code, l)
+    let mut i: usize = 0
+    while i < n {
+      wt::c_get(inout f.code, l); wt::c_load_i(inout f.code, 0)
+      let t = fn_expr(inout g, inout f, a, ast::ast_id_at(a, e.list, i), if of != wt::WT_NONE { of } else { wt::WT_NUM })
+      let t2 = if of != wt::WT_NONE { fn_fit(inout g, inout f, t, of, "an element") } else { t }
+      wt::c_store(inout f.code, g.ta, t2, (i as u32) * 8)
+      of = t2
+      i = i + 1
+    }
+    wt::c_get(inout f.code, l); wt::c_i(inout f.code, n as i32); wt::c_store_i(inout f.code, 4)
+    wt::c_get(inout f.code, l)
+    if of != wt::WT_NONE { return wt::wt_list(inout g.ta, of) }
+    fn_refuse(inout g, f, "an empty list of no known type", "say its type: `let xs: number[] = []`")
+    return wt::wt_list(inout g.ta, wt::WT_NUM)
+  }
+  if e.kind == ast::EX_OBJECT {
+    if !has_want || wk != wt::WK_SHAPE {
+      fn_refuse(inout g, f, "a record of no named shape",
+        "say its shape: `let p: Point = {x: 1, y: 2}` (and declare `shape Point`)")
+      wt::c_i(inout f.code, 0)
+      return wt::WT_VOID
+    }
+    let sn = mc::sb_of(wt::wt_shape_name(g.ta, want))
+    let si = wt::find_shape(g.shapes.as_slice(), sn.as_slice())
+    let mut d_names = Buf<StrBuf>::new()
+    let mut d_tys = Buf<u32>::new()
+    if si >= 0 {
+      let su = si as usize
+      if su < g.shapes.len {
+        shape_copy_fields_lists(g.shapes[su], inout d_names, inout d_tys)
+      }
+    }
+    let l = fn_local(inout f, wt::I32)
+    let sz: i32 = if d_names.len > 1 { (d_names.len as i32) * 8 } else { 8 }
+    wt::c_i(inout f.code, sz); wt::c_call(inout f.code, wt::ALLOC); wt::c_set(inout f.code, l)
+    let mut given = Buf<StrBuf>::new()
+    let mut fi: usize = 0
+    while fi < (e.list.len as usize) {
+      let ofi = (e.list.off as usize) + fi
+      if ofi < a.obj_fields.len {
+        let of = a.obj_fields[ofi]
+        let fname = ast::ast_slice(a, of.key)
+        given.push(mc::sb_of(fname))
+        let idx = mc::strbuf_idx(d_names.as_slice(), fname)
+        if idx < 0 {
+          let mut msg = StrBuf::new()
+          msg.push_byte(96); msg.push_str(fname); msg.push_str("`, which `"); msg.push_str(sn.as_slice()); msg.push_str("` has no field called,")
+          fn_refuse(inout g, f, msg.as_slice(), "write only the shape's fields"); msg.free()
+        } else {
+          let iu = idx as usize
+          if iu < d_tys.len {
+            wt::c_get(inout f.code, l)
+            let got = fn_expr(inout g, inout f, a, of.val, d_tys[iu])
+            let mut what = StrBuf::new(); what.push_byte(96); what.push_str(fname); what.push_byte(96)
+            let _ = fn_fit(inout g, inout f, got, d_tys[iu], what.as_slice()); what.free()
+            wt::c_store(inout f.code, g.ta, d_tys[iu], (iu as u32) * 8)
+          }
+        }
+      }
+      fi = fi + 1
+    }
+    let mut mi: usize = 0
+    while mi < d_names.len {
+      if !mc::strbuf_has(given.as_slice(), d_names[mi].as_slice()) {
+        let mut msg = StrBuf::new()
+        msg.push_str("a `"); msg.push_str(sn.as_slice()); msg.push_str("` without its `"); msg.push_str(d_names[mi].as_slice()); msg.push_byte(96)
+        fn_refuse(inout g, f, msg.as_slice(), "give every field"); msg.free()
+        break
+      }
+      mi = mi + 1
+    }
+    given.free(); d_names.free(); d_tys.free(); sn.free()
+    wt::c_get(inout f.code, l)
+    return want
+  }
+  if e.kind == ast::EX_CALL {
+    return fn_call(inout g, inout f, a, e.a, e.list)
+  }
+  fn_refuse(inout g, f, "this (text, `json`, a fn handed in, `else`, `?`)",
+    "keep to numbers, bools, shapes and lists in a wasm fn; do the rest in the fn that calls it")
+  wt::c_f(inout f.code, 0.0)
+  wt::WT_NUM
+}

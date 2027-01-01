@@ -1,0 +1,618 @@
+// compiler-fl/pwa.fl — PNG icon encoder, manifest, FNV-1a build hash, service worker,
+// and base64.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "flate.fl" as fz
+
+pub const SW_PUSH_FILE: Slice<u8> = "push.js"
+pub const DEFAULT_BODY: Slice<u8> = "Something new"
+
+// ---- CRC32 & PNG ----
+
+fn push_be32(inout out: Buf<u8>, v: u32) with { Alloc } {
+  out.push(((v >> 24) & 0xFF) as u8)
+  out.push(((v >> 16) & 0xFF) as u8)
+  out.push(((v >> 8) & 0xFF) as u8)
+  out.push((v & 0xFF) as u8)
+}
+
+fn png_chunk(inout out: Buf<u8>, kind: Slice<u8>, data: Slice<u8>) with { Alloc } {
+  push_be32(inout out, data.len as u32)
+  let start = out.len
+  out.extend_slice(kind)
+  out.extend_slice(data)
+  let s = out.as_slice()
+  let crc = if start <= s.len { fz::crc32(s[start..s.len]) } else { 0 }
+  push_be32(inout out, crc)
+}
+
+pub struct Size2 {
+  pub ok: bool,
+  pub w: u32,
+  pub h: u32,
+}
+
+fn read_be32(b: Slice<u8>, i: usize) -> u32 {
+  if i < b.len && i + 4 <= b.len {
+    return ((b[i] as u32) << 24) | ((b[i + 1] as u32) << 16) | ((b[i + 2] as u32) << 8) | (b[i + 3] as u32)
+  }
+  0
+}
+
+fn read_be16(b: Slice<u8>, i: usize) -> u32 {
+  if i < b.len && i + 2 <= b.len {
+    return ((b[i] as u32) << 8) | (b[i + 1] as u32)
+  }
+  0
+}
+
+pub fn png_size(b: Slice<u8>) -> Size2 {
+  if b.len < 24 || b[12] != 73 || b[13] != 72 || b[14] != 68 || b[15] != 82 {
+    return Size2 { ok: false, w: 0, h: 0 }
+  }
+  Size2 { ok: true, w: read_be32(b, 16), h: read_be32(b, 20) }
+}
+
+pub fn jpeg_size(b: Slice<u8>) -> Size2 {
+  if b.len < 4 || b[0] != 0xFF || b[1] != 0xD8 { return Size2 { ok: false, w: 0, h: 0 } }
+  let mut i: usize = 2
+  while i + 4 <= b.len {
+    if i >= b.len || i + 1 >= b.len { break }
+    if b[i] != 0xFF { return Size2 { ok: false, w: 0, h: 0 } }
+    let marker = b[i + 1]
+    if marker == 0xFF { i = i + 1; continue }
+    if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) { i = i + 2; continue }
+    let seg_len = read_be16(b, i + 2) as usize
+    if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+      if i + 9 > b.len { return Size2 { ok: false, w: 0, h: 0 } }
+      return Size2 { ok: true, w: read_be16(b, i + 7), h: read_be16(b, i + 5) }
+    }
+    if seg_len < 2 { return Size2 { ok: false, w: 0, h: 0 } }
+    i = i + 2 + seg_len
+  }
+  Size2 { ok: false, w: 0, h: 0 }
+}
+
+pub fn picture_size(b: Slice<u8>) -> Size2 {
+  let p = png_size(b)
+  if p.ok { return p }
+  jpeg_size(b)
+}
+
+fn hex_val(b: u8) -> i32 {
+  if b >= 48 && b <= 57 { return (b - 48) as i32 }
+  if b >= 65 && b <= 70 { return (b - 55) as i32 }
+  if b >= 97 && b <= 102 { return (b - 87) as i32 }
+  -1
+}
+
+pub fn rgb(hex: Slice<u8>, inout out: [3]u8) {
+  let mut ds: [8]u8 = [0; 8]
+  let mut n: usize = 0
+  let mut i: usize = 0
+  if i < hex.len && hex[i] == 35 { i = i + 1 }
+  while i < hex.len && n < 8 {
+    let v = hex_val(hex[i])
+    if v >= 0 { ds[n] = v as u8; n = n + 1 }
+    i = i + 1
+  }
+  if n == 3 || n == 4 {
+    out[0] = ds[0] * 17; out[1] = ds[1] * 17; out[2] = ds[2] * 17
+  } else if n == 6 || n == 8 {
+    out[0] = ds[0] * 16 + ds[1]; out[1] = ds[2] * 16 + ds[3]; out[2] = ds[4] * 16 + ds[5]
+  } else {
+    out[0] = 10; out[1] = 108; out[2] = 255
+  }
+}
+
+fn glyph_row(g_idx: usize, row: usize) -> u8 {
+  // 5x7 bitmap for A-Z (0..26) and 0-9 (26..36)
+  let face: [252]u8 = [
+    0x0e,0x11,0x11,0x1f,0x11,0x11,0x11,
+    0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e,
+    0x0e,0x11,0x10,0x10,0x10,0x11,0x0e,
+    0x1e,0x11,0x11,0x11,0x11,0x11,0x1e,
+    0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f,
+    0x1f,0x10,0x10,0x1e,0x10,0x10,0x10,
+    0x0e,0x11,0x10,0x17,0x11,0x11,0x0f,
+    0x11,0x11,0x11,0x1f,0x11,0x11,0x11,
+    0x0e,0x04,0x04,0x04,0x04,0x04,0x0e,
+    0x07,0x02,0x02,0x02,0x02,0x12,0x0c,
+    0x11,0x12,0x14,0x18,0x14,0x12,0x11,
+    0x10,0x10,0x10,0x10,0x10,0x10,0x1f,
+    0x11,0x1b,0x15,0x15,0x11,0x11,0x11,
+    0x11,0x19,0x15,0x13,0x11,0x11,0x11,
+    0x0e,0x11,0x11,0x11,0x11,0x11,0x0e,
+    0x1e,0x11,0x11,0x1e,0x10,0x10,0x10,
+    0x0e,0x11,0x11,0x11,0x15,0x12,0x0d,
+    0x1e,0x11,0x11,0x1e,0x14,0x12,0x11,
+    0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e,
+    0x1f,0x04,0x04,0x04,0x04,0x04,0x04,
+    0x11,0x11,0x11,0x11,0x11,0x11,0x0e,
+    0x11,0x11,0x11,0x11,0x11,0x0a,0x04,
+    0x11,0x11,0x11,0x15,0x15,0x1b,0x11,
+    0x11,0x11,0x0a,0x04,0x0a,0x11,0x11,
+    0x11,0x11,0x0a,0x04,0x04,0x04,0x04,
+    0x1f,0x01,0x02,0x04,0x08,0x10,0x1f,
+    0x0e,0x11,0x13,0x15,0x19,0x11,0x0e,
+    0x04,0x0c,0x04,0x04,0x04,0x04,0x0e,
+    0x0e,0x11,0x01,0x02,0x04,0x08,0x1f,
+    0x1e,0x01,0x01,0x0e,0x01,0x01,0x1e,
+    0x02,0x06,0x0a,0x12,0x1f,0x02,0x02,
+    0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e,
+    0x06,0x08,0x10,0x1e,0x11,0x11,0x0e,
+    0x1f,0x01,0x02,0x04,0x08,0x08,0x08,
+    0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e,
+    0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c,
+  ]
+  let idx = g_idx * 7 + row
+  if idx < 252 { face[idx] } else { 0 }
+}
+
+pub fn icon(size: u32, title: Slice<u8>, accent: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut has_glyph = false
+  let mut g_idx: usize = 0
+  let mut ti: usize = 0
+  while ti < title.len {
+    let c = title[ti]
+    if c >= 48 && c <= 57 { has_glyph = true; g_idx = 26 + ((c - 48) as usize); break }
+    if c >= 65 && c <= 90 { has_glyph = true; g_idx = (c - 65) as usize; break }
+    if c >= 97 && c <= 122 { has_glyph = true; g_idx = (c - 97) as usize; break }
+    ti = ti + 1
+  }
+  let cell = if size >= 12 { size / 12 } else { 1 }
+  let x0 = (size - cell * 5) / 2
+  let y0 = (size - cell * 7) / 2
+  let row_bytes = ((size as usize) + 7) / 8
+  let mut raw = Buf<u8>::with_cap((row_bytes + 1) * (size as usize))
+  let mut prev = Buf<u8>::with_cap(row_bytes)
+  let mut z: usize = 0
+  while z < row_bytes { prev.push(0); z = z + 1 }
+  let mut y: u32 = 0
+  while y < size {
+    let mut cur = Buf<u8>::with_cap(row_bytes)
+    let mut k: usize = 0
+    while k < row_bytes { cur.push(0); k = k + 1 }
+    let mut x: u32 = 0
+    while x < size {
+      let mut on = false
+      if x >= x0 && y >= y0 && cell > 0 {
+        let cx = (x - x0) / cell
+        let cy = (y - y0) / cell
+        if has_glyph {
+          if cx < 5 && cy < 7 {
+            let bits = glyph_row(g_idx, cy as usize)
+            on = (bits & (((16 as u32) >> cx) as u8)) != 0
+          }
+        } else {
+          on = cx < 5 && cy >= 1 && cy < 6
+        }
+      }
+      if on {
+        let bi = (x as usize) / 8
+        if bi < cur.len { cur[bi] = cur[bi] | (((128 as u32) >> (x % 8)) as u8) }
+      }
+      x = x + 1
+    }
+    raw.push(2)
+    let mut r: usize = 0
+    while r < row_bytes && r < cur.len && r < prev.len {
+      raw.push(cur[r].wrapping_sub(prev[r]))
+      prev[r] = cur[r]
+      r = r + 1
+    }
+    cur.free()
+    y = y + 1
+  }
+  prev.free()
+
+  let mut out = Buf<u8>::with_cap(256)
+  out.push(0x89); out.push(80); out.push(78); out.push(71)
+  out.push(0x0d); out.push(0x0a); out.push(0x1a); out.push(0x0a)
+  let mut ihdr = Buf<u8>::with_cap(13)
+  push_be32(inout ihdr, size)
+  push_be32(inout ihdr, size)
+  ihdr.push(1); ihdr.push(3); ihdr.push(0); ihdr.push(0); ihdr.push(0)
+  png_chunk(inout out, "IHDR", ihdr.as_slice())
+  ihdr.free()
+
+  let mut bg: [3]u8 = [0; 3]
+  rgb(accent, inout bg)
+  let mut plte = Buf<u8>::with_cap(6)
+  plte.push(bg[0]); plte.push(bg[1]); plte.push(bg[2])
+  plte.push(255); plte.push(255); plte.push(255)
+  png_chunk(inout out, "PLTE", plte.as_slice())
+  plte.free()
+
+  let zdata = fz::zlib(raw.as_slice(), 9)
+  png_chunk(inout out, "IDAT", zdata.as_slice())
+  zdata.free()
+  raw.free()
+  png_chunk(inout out, "IEND", "")
+  out
+}
+
+// ---- FNV-1a 64-bit hex hash ----
+
+pub fn hash_bytes(data: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut h: u64 = 0xcbf2_9ce4_8422_2325
+  let mut i: usize = 0
+  while i < data.len {
+    h = (h ^ (data[i] as u64)).wrapping_mul(0x0000_0100_0000_01b3)
+    i = i + 1
+  }
+  hash_finish(h)
+}
+
+pub fn hash_update(h_in: u64, data: Slice<u8>) -> u64 {
+  let mut h = h_in
+  let mut i: usize = 0
+  while i < data.len {
+    h = (h ^ (data[i] as u64)).wrapping_mul(0x0000_0100_0000_01b3)
+    i = i + 1
+  }
+  h
+}
+
+fn hex_digit(n: u32) -> u8 {
+  let d = (n & 15) as u8
+  if d < 10 { 48 + d } else { 87 + d }
+}
+
+pub fn hash_finish(h: u64) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(16)
+  let mut shift: i32 = 60
+  while shift >= 0 {
+    out.push_byte(hex_digit((h >> (shift as u64)) as u32))
+    shift = shift - 4
+  }
+  out
+}
+
+// ---- Base64 ----
+
+fn b64_char(v: u32) -> u8 {
+  let d = (v & 63) as u8
+  if d < 26 { return 65 + d }
+  if d < 52 { return 97 + (d - 26) }
+  if d < 62 { return 48 + (d - 52) }
+  if d == 62 { return 43 }
+  47
+}
+
+pub fn base64(data: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(((data.len + 2) / 3) * 4)
+  let mut i: usize = 0
+  while i < data.len {
+    let b0 = data[i] as u32
+    let b1 = if i + 1 < data.len { data[i + 1] as u32 } else { 0 }
+    let b2 = if i + 2 < data.len { data[i + 2] as u32 } else { 0 }
+    let n = (b0 << 16) | (b1 << 8) | b2
+    out.push_byte(b64_char(n >> 18))
+    out.push_byte(b64_char(n >> 12))
+    out.push_byte(if i + 1 < data.len { b64_char(n >> 6) } else { 61 })
+    out.push_byte(if i + 2 < data.len { b64_char(n) } else { 61 })
+    i = i + 3
+  }
+  out
+}
+
+// ---- Manifest & Service Worker ----
+
+pub linear struct IconRec {
+  pub src: StrBuf,
+  pub sizes: StrBuf,
+  pub mime: StrBuf,
+}
+
+impl IconRec {
+  pub fn drop(move self) with { Alloc } {
+    self.src.free(); self.sizes.free(); self.mime.free()
+  }
+}
+
+pub linear struct ShortcutRec {
+  pub name: StrBuf,
+  pub url: StrBuf,
+}
+
+impl ShortcutRec {
+  pub fn drop(move self) with { Alloc } {
+    self.name.free(); self.url.free()
+  }
+}
+
+pub linear struct Installed {
+  pub has_id: bool,
+  pub id: StrBuf,
+  pub has_scope: bool,
+  pub app_scope: StrBuf,
+  pub has_share: bool,
+  pub share_kinds: Buf<StrBuf>,
+  pub handles: Buf<StrBuf>,
+  pub opens: Buf<StrBuf>,
+  pub shortcuts: Buf<ShortcutRec>,
+}
+
+impl Installed {
+  pub fn drop(move self) with { Alloc } {
+    self.id.free(); self.app_scope.free()
+    self.share_kinds.free(); self.handles.free()
+    self.opens.free(); self.shortcuts.free()
+  }
+}
+
+pub fn installed_default() -> Installed with { Alloc } {
+  Installed {
+    has_id: false, id: StrBuf::new(),
+    has_scope: false, app_scope: StrBuf::new(),
+    has_share: false, share_kinds: Buf<StrBuf>::new(),
+    handles: Buf<StrBuf>::new(), opens: Buf<StrBuf>::new(),
+    shortcuts: Buf<ShortcutRec>::new(),
+  }
+}
+
+fn kind_of(ending: Slice<u8>) -> Slice<u8> {
+  let e = if ending.len > 0 && ending[0] == 46 { ending[1..ending.len] } else { ending }
+  if dg::slice_eq(e, "eml") { return "message/rfc822" }
+  if dg::slice_eq(e, "mbox") { return "application/mbox" }
+  if dg::slice_eq(e, "ics") { return "text/calendar" }
+  if dg::slice_eq(e, "vcf") { return "text/vcard" }
+  if dg::slice_eq(e, "txt") { return "text/plain" }
+  if dg::slice_eq(e, "md") { return "text/markdown" }
+  if dg::slice_eq(e, "csv") { return "text/csv" }
+  if dg::slice_eq(e, "html") || dg::slice_eq(e, "htm") { return "text/html" }
+  if dg::slice_eq(e, "json") { return "application/json" }
+  if dg::slice_eq(e, "pdf") { return "application/pdf" }
+  if dg::slice_eq(e, "zip") { return "application/zip" }
+  if dg::slice_eq(e, "png") { return "image/png" }
+  if dg::slice_eq(e, "jpg") || dg::slice_eq(e, "jpeg") { return "image/jpeg" }
+  if dg::slice_eq(e, "gif") { return "image/gif" }
+  if dg::slice_eq(e, "webp") { return "image/webp" }
+  if dg::slice_eq(e, "svg") { return "image/svg+xml" }
+  "application/octet-stream"
+}
+
+fn push_json_str_list(inout o: StrBuf, xs: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < xs.len {
+    if i > 0 { o.push_byte(44) }
+    dg::push_json_strict(inout o, xs[i].as_slice())
+    i = i + 1
+  }
+}
+
+pub fn manifest_with(title: Slice<u8>, theme: Slice<u8>, icons: Buf<IconRec>, said: Installed) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(512)
+  o.push_str("{\"name\":"); dg::push_json_strict(inout o, title)
+  o.push_str(",\"short_name\":"); dg::push_json_strict(inout o, title)
+  o.push_str(",\"id\":"); dg::push_json_strict(inout o, if said.has_id { said.id.as_slice() } else { "./" })
+  o.push_str(",\"start_url\":\"./\",\"scope\":")
+  dg::push_json_strict(inout o, if said.has_scope { said.app_scope.as_slice() } else { "./" })
+  o.push_str(",\"display\":\"standalone\",\"background_color\":\"#ffffff\",\"theme_color\":")
+  dg::push_json_strict(inout o, theme)
+  o.push_str(",\"icons\":[")
+  let mut i: usize = 0
+  while i < icons.len {
+    if i > 0 { o.push_byte(44) }
+    o.push_str("{\"src\":"); dg::push_json_strict(inout o, icons[i].src.as_slice())
+    o.push_str(",\"sizes\":"); dg::push_json_strict(inout o, icons[i].sizes.as_slice())
+    o.push_str(",\"type\":"); dg::push_json_strict(inout o, icons[i].mime.as_slice())
+    o.push_str(",\"purpose\":\"any maskable\"}")
+    i = i + 1
+  }
+  o.push_byte(93)
+
+  if said.has_share {
+    o.push_str(",\"share_target\":{\"action\":\"./mote-share\",\"method\":\"POST\",\"enctype\":\"multipart/form-data\",\"params\":{\"title\":\"title\",\"text\":\"text\",\"url\":\"url\"")
+    if said.share_kinds.len > 0 {
+      o.push_str(",\"files\":[{\"name\":\"files\",\"accept\":[")
+      push_json_str_list(inout o, said.share_kinds)
+      o.push_str("]}]")
+    }
+    o.push_str("}}")
+  }
+  if said.handles.len > 0 {
+    o.push_str(",\"protocol_handlers\":[")
+    let mut hi: usize = 0
+    while hi < said.handles.len {
+      if hi > 0 { o.push_byte(44) }
+      o.push_str("{\"protocol\":"); dg::push_json_strict(inout o, said.handles[hi].as_slice())
+      o.push_str(",\"url\":\"./?mote-link=%s\"}")
+      hi = hi + 1
+    }
+    o.push_byte(93)
+  }
+  if said.opens.len > 0 {
+    o.push_str(",\"file_handlers\":[{\"action\":\"./\",\"accept\":{")
+    let mut done_kinds = Buf<StrBuf>::new()
+    let mut oi: usize = 0
+    while oi < said.opens.len {
+      let k = kind_of(said.opens[oi].as_slice())
+      let mut seen = false
+      let mut di: usize = 0
+      while di < done_kinds.len {
+        if dg::slice_eq(done_kinds[di].as_slice(), k) { seen = true; break }
+        di = di + 1
+      }
+      if !seen {
+        if done_kinds.len > 0 { o.push_byte(44) }
+        let mut ks = StrBuf::new(); ks.push_str(k); done_kinds.push(move ks)
+        dg::push_json_strict(inout o, k)
+        o.push_str(":[")
+        let mut first = true
+        let mut oj: usize = oi
+        while oj < said.opens.len {
+          if dg::slice_eq(kind_of(said.opens[oj].as_slice()), k) {
+            if !first { o.push_byte(44) }
+            first = false
+            dg::push_json_strict(inout o, said.opens[oj].as_slice())
+          }
+          oj = oj + 1
+        }
+        o.push_byte(93)
+      }
+      oi = oi + 1
+    }
+    done_kinds.free()
+    o.push_str("}}]")
+  }
+  if said.shortcuts.len > 0 {
+    o.push_str(",\"shortcuts\":[")
+    let mut si: usize = 0
+    while si < said.shortcuts.len {
+      if si > 0 { o.push_byte(44) }
+      o.push_str("{\"name\":"); dg::push_json_strict(inout o, said.shortcuts[si].name.as_slice())
+      o.push_str(",\"url\":"); dg::push_json_strict(inout o, said.shortcuts[si].url.as_slice())
+      o.push_byte(125)
+      si = si + 1
+    }
+    o.push_byte(93)
+  }
+  o.push_byte(125)
+  o
+}
+
+pub struct SwMore {
+  pub handler: bool,
+  pub actions: bool,
+  pub share: bool,
+  pub rings: bool,
+}
+
+pub fn sw_more_default() -> SwMore {
+  SwMore { handler: false, actions: false, share: false, rings: false }
+}
+
+fn push_slug_prefix(inout out: StrBuf, title: Slice<u8>) with { Alloc } {
+  let mut pref = StrBuf::with_cap(title.len + 6)
+  pref.push_str("mote:")
+  let mut i: usize = 0
+  while i < title.len {
+    let b = title[i]
+    if b >= 65 && b <= 90 { pref.push_byte(b + 32) }
+    else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { pref.push_byte(b) }
+    else { pref.push_byte(45) }
+    i = i + 1
+  }
+  pref.push_byte(58)
+  dg::push_json_str(inout out, pref.as_slice())
+  pref.free()
+}
+
+fn push_sw_more(inout o: StrBuf, more: SwMore, push: bool, title: Slice<u8>, ask: bool) with { Alloc } {
+  if push || more.handler {
+    if more.rings {
+      o.push_str("addEventListener(\"push\",e=>{let d=null;try{d=e.data&&e.data.json()}catch{}const r=d&&typeof d==\"object\"?d.ring:null;if(!r||typeof r!=\"object\")return;e.stopImmediatePropagation();const t=\"mote-ring:\"+r.id;e.waitUntil((async()=>{const o=await registration.getNotifications({tag:t});if(r.s==\"ringing\"){if(o.length)return;const n=String(r.name||\"\")||\"Someone\";return registration.showNotification(n+\" is calling\",{body:\"Answer to join the call.\",tag:t,requireInteraction:true,actions:[{action:\"answer\",title:\"Answer\"},{action:\"decline\",title:\"Decline\"}],data:{ring:{id:String(r.id),room:String(r.room||\"\"),from:String(r.from||\"\"),name:String(r.name||\"\")},url:String(r.url||\"./\")}})}for(const n of o)n.close();const w=await clients.matchAll({type:\"window\",includeUncontrolled:true});if(w.some(c=>c.focused||c.visibilityState==\"visible\"))return;const s={missed:\"Missed call\",declined:\"Call declined\",answered:\"Call answered\"}[r.s]||\"Call ended\";return registration.showNotification(s,{body:String(r.name||\"\"),tag:t+\":over\",silent:true,data:{ringOver:String(r.id)}})})())});addEventListener(\"notificationclick\",e=>{const n=e.notification,k=n.data;if(!k||typeof k!=\"object\"||!(k.ring||k.ringOver))return;e.stopImmediatePropagation();n.close();if(k.ring&&e.action==\"decline\")return e.waitUntil(fetch(\"/rpc/rtc.decline\",{method:\"POST\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify([k.ring.id])}).catch(()=>{}));const m=k.ring?{mote:\"answer\",ring:k.ring}:null;e.waitUntil(clients.matchAll({type:\"window\",includeUncontrolled:true}).then(async w=>{let c=w.find(c=>c.focused)||w.find(c=>c.visibilityState==\"visible\")||w[0];if(!c){c=await clients.openWindow(k.url||\"./\");if(c&&m)c.postMessage(m);return}if(m)c.postMessage(m);return c.focus().catch(()=>{})}))});")
+    }
+    if !more.handler && !more.actions {
+      o.push_str("addEventListener(\"push\",e=>{let d={};try{d=e.data.json()}catch{d={title:e.data?e.data.text():\"\"}}if(!d||typeof d!=\"object\")d={title:String(d??\"\")};const o={body:d.body,data:{id:d.id||0,title:String(d.title||\"\"),body:String(d.body||\"\"),url:String(d.url||\"\"),data:d.data??null}};if(d.tag){o.tag=String(d.tag);if(d.renotify)o.renotify=true}if(d.silent)o.silent=true;e.waitUntil(registration.showNotification(d.title||\"\",o))});addEventListener(\"notificationclick\",e=>{const n=e.notification,k=n.data,d=k&&typeof k==\"object\"?k:{id:0,title:n.title,body:n.body||\"\",url:typeof k==\"string\"?k:\"\",data:null};n.close();e.waitUntil(clients.matchAll({type:\"window\",includeUncontrolled:true}).then(w=>{const c=w.find(c=>c.focused)||w.find(c=>c.visibilityState==\"visible\")||w[0];if(!c)return clients.openWindow(d.url||\"./\");c.postMessage({mote:\"opened\",note:d});return c.focus().catch(()=>{})}))});")
+    } else {
+      if more.handler {
+        o.push_str("let H$,R$;try{importScripts(\"push.js\");H$=self.MPF}catch{}")
+        if ask {
+          o.push_str("let V$=async()=>{if(!H$)return false;const n=await G(\"now\"),c=n&&await caches.open(P+n),m=c&&await c.match(\"push.js\");return!!m&&await m.text()==\"self.MPF=\"+H$+\";\"};")
+        } else {
+          o.push_str("let V$=async()=>!!H$;")
+        }
+        o.push_str("addEventListener(\"push\",e=>e.waitUntil((async()=>{let d=null;if(e.data){try{d=e.data.json()}catch{d=e.data.text()}}const n=self.__motenotes||0;try{if(await V$())await(R$||=H$())(d)}catch(x){console.warn(\"mote: on push.received failed: \"+(x&&x.message||x))}if((self.__motenotes||0)==n)await registration.showNotification(")
+        dg::push_json_str(inout o, title)
+        o.push_str(",{body:")
+        dg::push_json_str(inout o, DEFAULT_BODY)
+        o.push_str(",data:{id:0,title:")
+        dg::push_json_str(inout o, title)
+        o.push_str(",body:")
+        dg::push_json_str(inout o, DEFAULT_BODY)
+        o.push_str(",url:\"\",data:null}})})()));")
+      } else {
+        o.push_str("addEventListener(\"push\",e=>{let d={};try{d=e.data.json()}catch{d={title:e.data?e.data.text():\"\"}}if(!d||typeof d!=\"object\")d={title:String(d??\"\")};const o={body:d.body,data:{id:d.id||0,title:String(d.title||\"\"),body:String(d.body||\"\"),url:String(d.url||\"\"),data:d.data??null}};if(d.tag){o.tag=String(d.tag);if(d.renotify)o.renotify=true}if(d.silent)o.silent=true;e.waitUntil(registration.showNotification(d.title||\"\",o))});")
+      }
+      o.push_str("addEventListener(\"notificationclick\",e=>{const n=e.notification,k=n.data,d=k&&typeof k==\"object\"?{...k}:{id:0,title:n.title,body:n.body||\"\",url:typeof k==\"string\"?k:\"\",data:null};d.action=e.action||\"\";n.close();e.waitUntil(clients.matchAll({type:\"window\",includeUncontrolled:true}).then(async w=>{let c=w.find(c=>c.focused)||w.find(c=>c.visibilityState==\"visible\")||w[0];if(!c){c=await clients.openWindow(d.url||\"./\");if(c)c.postMessage({mote:\"opened\",note:d});return}c.postMessage({mote:\"opened\",note:d});return c.focus().catch(()=>{})}))});")
+    }
+  }
+  if more.share {
+    o.push_str("addEventListener(\"fetch\",e=>{const r=e.request,u=new URL(r.url),s=new URL(registration.scope).pathname;if(r.method!=\"POST\"||u.origin!=location.origin||u.pathname!=s+\"mote-share\")return;e.respondWith((async()=>{const f=await r.formData(),i=crypto.randomUUID(),v={title:String(f.get(\"title\")||\"\"),text:String(f.get(\"text\")||\"\"),url:String(f.get(\"url\")||\"\"),files:f.getAll(\"files\").filter(x=>typeof x!=\"string\")};await new Promise((ok,no)=>{const q=indexedDB.open(\"mote:handed\",1);q.onupgradeneeded=()=>q.result.createObjectStore(\"given\");q.onerror=()=>no(q.error);q.onsuccess=()=>{const d=q.result,t=d.transaction(\"given\",\"readwrite\");t.objectStore(\"given\").put(v,i);t.oncomplete=()=>{d.close();ok()};t.onerror=()=>no(t.error)}});return Response.redirect(s+\"?mote-handed=\"+i,303)})())});")
+  }
+}
+
+pub fn service_worker(title: Slice<u8>, build: Slice<u8>, files: Buf<StrBuf>, push: bool, ahead: bool, more: SwMore) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(1024)
+  o.push_str("const P="); push_slug_prefix(inout o, title)
+  o.push_str(",C=P+"); dg::push_json_str(inout o, build)
+  o.push_str(",A=[\"./\"")
+  let mut seen = Buf<StrBuf>::new()
+  let mut root = StrBuf::new(); root.push_str("./"); seen.push(move root)
+  let mut i: usize = 0
+  while i < files.len {
+    let mut cand = StrBuf::with_cap(files[i].len() + 2)
+    cand.push_str("./"); cand.push_str(files[i].as_slice())
+    let mut dup = false
+    let mut j: usize = 0
+    while j < seen.len {
+      if dg::slice_eq(seen[j].as_slice(), cand.as_slice()) { dup = true; break }
+      j = j + 1
+    }
+    if !dup {
+      o.push_byte(44); dg::push_json_str(inout o, cand.as_slice())
+      seen.push(move cand)
+    } else {
+      cand.free()
+    }
+    i = i + 1
+  }
+  seen.free()
+  o.push_str("];addEventListener(\"install\",e=>e.waitUntil(caches.open(C).then(c=>c.addAll(A)).then(()=>skipWaiting())));addEventListener(\"activate\",e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(n=>n.startsWith(P)&&n!=C).map(n=>caches.delete(n)))).then(()=>clients.claim())));addEventListener(\"fetch\",e=>{const r=e.request;if(r.method!=\"GET\"||new URL(r.url).origin!=location.origin)return;")
+  if ahead {
+    o.push_str("if(r.mode==\"navigate\"){e.respondWith(fetch(r).catch(()=>caches.open(C).then(c=>c.match(r,{ignoreSearch:true})).then(m=>m||caches.match(\"./\"))));return}")
+  }
+  o.push_str("e.respondWith(caches.open(C).then(c=>c.match(r,{ignoreSearch:true})).then(m=>m||fetch(r).catch(()=>r.mode==\"navigate\"?caches.match(\"./\"):Response.error())))});")
+  push_sw_more(inout o, more, push, title, false)
+  o
+}
+
+pub fn service_worker_off(title: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(256)
+  o.push_str("const P="); push_slug_prefix(inout o, title)
+  o.push_str(";addEventListener(\"install\",()=>skipWaiting());addEventListener(\"activate\",e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(n=>n.startsWith(P)).map(n=>caches.delete(n)))).then(()=>registration.unregister())));")
+  o
+}
+
+pub fn service_worker_ask(title: Slice<u8>, push: bool, back: Buf<StrBuf>, more: SwMore) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(4096)
+  o.push_str("const P="); push_slug_prefix(inout o, title)
+  o.push_str(",M=P+\"@\",B=[")
+  let mut i: usize = 0
+  while i < back.len {
+    if i > 0 { o.push_byte(44) }
+    dg::push_json_str(inout o, back[i].as_slice())
+    i = i + 1
+  }
+  o.push_str("];const X=async b=>[...new Uint8Array(await crypto.subtle.digest(\"SHA-256\",b))].map(x=>x.toString(16).padStart(2,\"0\")).join(\"\");const G=async k=>(await(await caches.open(M)).match(k))?.text()||\"\";const K=async(k,v)=>{const c=await caches.open(M);return v?c.put(k,new Response(v)):c.delete(k)};const T=async m=>{for(const c of await clients.matchAll({type:\"window\",includeUncontrolled:true}))c.postMessage(m)};const F=async t=>{const h=await X(new TextEncoder().encode(t)),c=await caches.open(P+h);try{await Promise.all(t.split(\"\\n\").filter(Boolean).map(async l=>{const n=l.slice(66),r=await fetch(n,{cache:\"no-store\",headers:{\"x-mote-built\":\"1\"}});if(!r.ok)throw Error(\"mote: \"+n+\" could not be fetched (\"+r.status+\")\");const b=await r.arrayBuffer();if(await X(b)!=l.slice(0,64))throw Error(\"mote: \"+n+\" is not the file build.txt names (its SHA-256 differs): something between the server and the browser changed it, such as a CDN that adds a script to a page or rewrites the addresses in it. Turn that off for this site: see Mote's docs/delivery.md, A host that rewrites pages\");const d=new Headers(r.headers);d.delete(\"content-encoding\");d.delete(\"content-length\");await c.put(n,new Response(b,{headers:d}))}));await c.put(\"build.txt\",new Response(t,{headers:{\"content-type\":\"text/plain; charset=utf-8\"}}))}catch(e){await caches.delete(P+h);throw e}return h};const L=async()=>(await fetch(\"build.txt\",{cache:\"no-store\"}).then(r=>r.ok?r.text():\"\")).replace(/^(?![0-9a-f]{64}  \\S)[^]*$/,\"\");let W;const U=()=>W||=(async()=>{const t=await L();if(!t)return G(\"next\");const h=await X(new TextEncoder().encode(t)),n=await G(\"now\"),w=await G(\"next\");if(h==n){if(w){await K(\"next\");await caches.delete(P+w)}return\"\"}if(h!=w){await F(t);await K(\"next\",h);if(w)await caches.delete(P+w)}await T({mote:\"update\",build:h});return h})().finally(()=>W=0);const D=20000,Q=new Map,R=new Map;const O=async i=>{const n=await G(\"now\"),b=Q.get(i)||n;Q.delete(i);if(n&&b==n){if(await G(\"ok\")!=n){await K(\"ok\",n);await K(\"tries\")}for(const k of R.values())k();R.clear()}};const Z=async n=>{const v=async()=>await G(\"now\")==n&&await G(\"ok\")!=n;if(!await v())return;let w=await G(\"next\");if(!w){await U().catch(()=>0);w=await G(\"next\")}if(!w||!await v())return;await K(\"now\",w);await K(\"next\");await K(\"tries\");await K(\"forced\",w);await caches.delete(P+n);for(const c of await clients.matchAll({type:\"window\"}))c.navigate(c.url).catch(()=>0)};const Y=async(n,i)=>{const t=(await G(\"tries\")).split(\" \"),s=t[0]==n,c=s?+t[1]+1:1,f=s?+t[2]:Date.now();await K(\"tries\",n+\" \"+c+\" \"+f);if(c>=3&&Date.now()-f>=D)return Z(n);if(!i)return;await new Promise(k=>{R.set(i,k);setTimeout(k,D)});R.delete(i);Q.delete(i);if(await G(\"ok\")!=n&&await clients.get(i))await Z(n)};addEventListener(\"install\",e=>e.waitUntil((async()=>{if(!await G(\"now\")){const t=await L();if(!t)throw Error(\"mote: no build.txt\");await K(\"now\",await F(t))}")
+  if more.handler {
+    o.push_str("if(!await V$())throw Error(\"mote: push.js is not the one of the build this app keeps\");")
+  }
+  o.push_str("await skipWaiting()})()));addEventListener(\"activate\",e=>e.waitUntil((async()=>{const n=await G(\"now\"),w=await G(\"next\");await Promise.all((await caches.keys()).filter(k=>k.startsWith(P)&&k!=M&&k!=P+n&&k!=P+w).map(k=>caches.delete(k)));await clients.claim()})()));const S=new URL(registration.scope).pathname;const A=u=>{const p=u.pathname.slice(S.length-1),s=p.split(\"/\");if(s.pop().includes(\".\")||/^\\/(rpc|file)\\/|^\\/(live|healthz|readyz)$/.test(p))return 0;const g=p.split(\"/\");return!B.some(b=>{const q=b.split(\"/\");return q.length==g.length&&q.every((x,i)=>x[0]==\":\"?g[i]!=\"\":x==g[i])})};addEventListener(\"fetch\",e=>{const r=e.request,u=new URL(r.url);if(r.method!=\"GET\"||u.origin!=location.origin||!u.pathname.startsWith(S))return;e.respondWith((async()=>{const n=await G(\"now\"),c=n&&await caches.open(P+n);let f=u.pathname.slice(S.length);if(!f||f.endsWith(\"/\"))f+=\"index.html\";let m=c&&await c.match(f);if(!m&&c&&r.mode==\"navigate\"&&A(u))m=await c.match(\"index.html\");if(m){if(r.mode==\"navigate\"){e.waitUntil(U().catch(()=>0));if(n&&await G(\"ok\")!=n){const i=e.resultingClientId;if(i)Q.set(i,n);e.waitUntil(Y(n,i).catch(()=>0))}}return m}return fetch(r).catch(()=>r.mode==\"navigate\"&&c?c.match(\"index.html\"):Response.error())})())});addEventListener(\"message\",e=>{const d=e.data,p=e.ports[0];if(!d)return;if(d.mote==\"waiting\")e.waitUntil(O(e.source&&e.source.id));if(!p)return;e.waitUntil((async()=>{if(d.mote==\"check\")p.postMessage(await U().catch(()=>\"\"));else if(d.mote==\"waiting\")p.postMessage(await G(\"next\"));else if(d.mote==\"forced\"){const f=await G(\"forced\");if(f)await K(\"forced\");p.postMessage(f)}else if(d.mote==\"build\")p.postMessage(await G(\"now\"));else if(d.mote==\"update\"){const w=await G(\"next\"),n=await G(\"now\");if(!w)return p.postMessage(false);await K(\"now\",w);await K(\"next\");await caches.delete(P+n);p.postMessage(true);await T({mote:\"switched\",build:w})")
+  if more.handler { o.push_str(";registration.update().catch(()=>0)") }
+  o.push_str("}})())});")
+  push_sw_more(inout o, more, push, title, true)
+  o
+}
+
+test "pwa_icon_png_base64_and_hash" {
+  provide { Alloc, Ffi } {
+    let png_bytes = icon(64, "Mote", "#0a6cff")
+    let sz = png_size(png_bytes.as_slice())
+    check sz.ok && sz.w == 64 && sz.h == 64
+    png_bytes.free()
+
+    let b64 = base64("hello")
+    check dg::slice_eq(b64.as_slice(), "aGVsbG8=")
+    b64.free()
+
+    let h = hash_bytes("abc")
+    check h.len() == 16
+    check dg::slice_eq(h.as_slice(), "e71fa2190541574b")
+    h.free()
+  }
+}

@@ -1,0 +1,1175 @@
+// Zero-copy persistent column store, min-max pyramid, scatter grid, heatmap pyramid,
+// and binary wire decoder for chart frames.
+
+use "pkg:rt/num.fl"
+use "pkg:rt/chars.fl" as ch
+use "./m.fl" as m
+
+// -----------------------------------------------------------------------------
+// Raw memory helpers (all offsets aligned for u32/u64/f64)
+
+@inline
+fn r_u32(addr: usize) -> u32 with { Unsafe } { __mem_load_u32(addr, 0) }
+@inline
+fn w_u32(addr: usize, v: u32) with { Unsafe } { __mem_store_u32(addr, 0, v) }
+@inline
+fn r_u64(addr: usize) -> u64 with { Unsafe } { __mem_load_u64(addr, 0) }
+@inline
+fn w_u64(addr: usize, v: u64) with { Unsafe } { __mem_store_u64(addr, 0, v) }
+@inline
+fn r_f64(addr: usize) -> f64 with { Unsafe } { f64_from_bits(__mem_load_u64(addr, 0)) }
+@inline
+fn w_f64(addr: usize, v: f64) with { Unsafe } { __mem_store_u64(addr, 0, f64_to_bits(v)) }
+@inline
+fn r_f32(addr: usize) -> f32 with { Unsafe } { f32_from_bits(__mem_load_u32(addr, 0)) }
+@inline
+fn w_f32(addr: usize, v: f32) with { Unsafe } { __mem_store_u32(addr, 0, f32_to_bits(v)) }
+
+fn alloc_zero(bytes: usize) -> usize with { Alloc, Unsafe } {
+  let n = if bytes == 0 { 8 } else { bytes }
+  let p = __mem_alloc(room(n))
+  let mut i: usize = 0
+  while i + 8 <= n {
+    w_u64(p + i, 0)
+    i = i + 8
+  }
+  while i < n {
+    __mem_store_u8(p + i, 0, 0)
+    i = i + 1
+  }
+  p
+}
+
+fn free_if(p: usize) with { Alloc } {
+  if p != 0 { __mem_free(p) }
+}
+
+// -----------------------------------------------------------------------------
+// Layouts in linear memory
+//
+// Frame (48 bytes):
+//   +0  ncols: u32
+//   +4  cols_cap: u32
+//   +8  cols_ptr: u32   (Col[cols_cap], 32 bytes each)
+//   +12 start: u32
+//   +16 len: u32
+//   +20 cap: u32
+//   +24 version: u32
+//   +28 base: u32
+//   +32 grid_ptr: u32
+//   +36 heat_ptr: u32
+//
+// Col (32 bytes):
+//   +0  name_ptr: u32
+//   +4  name_len: u32
+//   +8  v_ptr: u32      (f64[v_cap])
+//   +12 v_len: u32
+//   +16 v_cap: u32
+//   +20 cats: u32
+//   +24 pyr_ptr: u32
+//
+// Pyramid (16 bytes):
+//   +0  nlevels: u32
+//   +4  levels_cap: u32
+//   +8  levels_ptr: u32 (PyrLevel[levels_cap], 12 bytes each: ptr, len, cap)
+//
+// PyrNode (32 bytes):
+//   +0  lo: f64
+//   +8  hi: f64
+//   +16 li: u32
+//   +20 hj: u32
+//   +24 nan: u32
+//
+// Grid (64 bytes):
+//   +0  x: u32, +4 y: u32, +8 side: u32
+//   +12 starts_ptr: u32, +16 starts_len: u32
+//   +20 rows_ptr: u32, +24 rows_len: u32
+//   +32 x0: f64, +40 x1: f64, +48 y0: f64, +56 y1: f64
+//
+// Heat (40 bytes):
+//   +0  nx: u32, +4 ny: u32, +8 nlevels: u32, +12 levels_ptr: u32
+//   +16 lo: f64, +24 hi: f64
+// HeatLevel (20 bytes):
+//   +0  cx: u32, +4 cy: u32, +8 v_ptr: u32, +12 w_ptr: u32, +16 len: u32
+
+pub struct FrameRef {
+  pub ptr: usize,
+}
+
+const BLOCK: usize = 16
+
+pub struct MinMaxRes {
+  pub lo: f64,
+  pub li: usize,
+  pub hi: f64,
+  pub hj: usize,
+  pub nan: bool,
+}
+
+struct Acc {
+  lo: f64,
+  li: usize,
+  hi: f64,
+  hj: usize,
+  nan: bool,
+}
+
+fn acc_new() -> Acc {
+  Acc { lo: m::nan(), li: 0, hi: m::nan(), hj: 0, nan: false }
+}
+
+fn acc_take(inout a: Acc, v: f64, i: usize) {
+  if m::is_nan(v) {
+    a.nan = true
+    return
+  }
+  if !(v >= a.lo) { a.lo = v; a.li = i }
+  if !(v <= a.hi) { a.hi = v; a.hj = i }
+}
+
+fn acc_node(inout a: Acc, node_ptr: usize) with { Unsafe } {
+  let lo = r_f64(node_ptr)
+  let hi = r_f64(node_ptr + 8)
+  let li = r_u32(node_ptr + 16) as usize
+  let hj = r_u32(node_ptr + 20) as usize
+  let nan = r_u32(node_ptr + 24) != 0
+  if nan { a.nan = true }
+  if m::is_nan(lo) { return }
+  if !(lo >= a.lo) { a.lo = lo; a.li = li }
+  if !(hi <= a.hi) { a.hi = hi; a.hj = hj }
+}
+
+fn write_node(node_ptr: usize, a: Acc) with { Unsafe } {
+  w_f64(node_ptr, a.lo)
+  w_f64(node_ptr + 8, a.hi)
+  w_u32(node_ptr + 16, a.li as u32)
+  w_u32(node_ptr + 20, a.hj as u32)
+  w_u32(node_ptr + 24, if a.nan { 1 } else { 0 })
+}
+
+fn pyr_block(v_ptr: usize, v_len: usize, b: usize) -> Acc with { Unsafe } {
+  let mut a = acc_new()
+  let mut i = b * BLOCK
+  let end = m::min_usize((b + 1) * BLOCK, v_len)
+  while i < end {
+    acc_take(inout a, r_f64(v_ptr + i * 8), i)
+    i = i + 1
+  }
+  a
+}
+
+fn pyr_join(a_ptr: usize, b_ptr: usize) -> Acc with { Unsafe } {
+  let mut a = acc_new()
+  acc_node(inout a, a_ptr)
+  if b_ptr != 0 { acc_node(inout a, b_ptr) }
+  a
+}
+
+fn pyr_free(p: usize) with { Alloc, Unsafe } {
+  if p == 0 { return }
+  let nlevels = r_u32(p) as usize
+  let lptr = r_u32(p + 8) as usize
+  if lptr != 0 {
+    let mut l: usize = 0
+    while l < nlevels {
+      free_if(r_u32(lptr + l * 12) as usize)
+      l = l + 1
+    }
+    __mem_free(lptr)
+  }
+  __mem_free(p)
+}
+
+fn pyr_push_level(p: usize, ptr: usize, len: usize, cap: usize) with { Alloc, Unsafe } {
+  let n = r_u32(p) as usize
+  let mut lcap = r_u32(p + 4) as usize
+  let mut lptr = r_u32(p + 8) as usize
+  if n >= lcap {
+    let ncap = if lcap == 0 { 8 } else { lcap * 2 }
+    let np = alloc_zero(ncap * 12)
+    let mut i: usize = 0
+    while i < n * 3 {
+      w_u32(np + i * 4, r_u32(lptr + i * 4))
+      i = i + 1
+    }
+    free_if(lptr)
+    lptr = np
+    lcap = ncap
+    w_u32(p + 4, lcap as u32)
+    w_u32(p + 8, lptr as u32)
+  }
+  let off = lptr + n * 12
+  w_u32(off, ptr as u32)
+  w_u32(off + 4, len as u32)
+  w_u32(off + 8, cap as u32)
+  w_u32(p, (n + 1) as u32)
+}
+
+fn pyr_level_set(l_entry: usize, idx: usize, a: Acc) with { Alloc, Unsafe } {
+  let mut ptr = r_u32(l_entry) as usize
+  let len = r_u32(l_entry + 4) as usize
+  let mut cap = r_u32(l_entry + 8) as usize
+  if idx >= cap {
+    let ncap = m::max_usize(if cap == 0 { 8 } else { cap * 2 }, idx + 1)
+    let np = alloc_zero(ncap * 32)
+    let mut i: usize = 0
+    while i < len * 4 {
+      w_u64(np + i * 8, r_u64(ptr + i * 8))
+      i = i + 1
+    }
+    free_if(ptr)
+    ptr = np
+    cap = ncap
+    w_u32(l_entry, ptr as u32)
+    w_u32(l_entry + 8, cap as u32)
+  }
+  write_node(ptr + idx * 32, a)
+  if idx >= len { w_u32(l_entry + 4, (idx + 1) as u32) }
+}
+
+fn pyr_new(v_ptr: usize, v_len: usize) -> usize with { Alloc, Unsafe } {
+  let p = alloc_zero(16)
+  let nb = m::div_ceil_usize(v_len, BLOCK)
+  let bcap = m::max_usize(nb, 1)
+  let l0 = alloc_zero(bcap * 32)
+  let mut b: usize = 0
+  while b < nb {
+    write_node(l0 + b * 32, pyr_block(v_ptr, v_len, b))
+    b = b + 1
+  }
+  pyr_push_level(p, l0, nb, bcap)
+  while true {
+    let nl = r_u32(p) as usize
+    let lptr = r_u32(p + 8) as usize
+    let below_entry = lptr + (nl - 1) * 12
+    let blen = r_u32(below_entry + 4) as usize
+    if blen <= 1 { break }
+    let bptr = r_u32(below_entry) as usize
+    let ulen = m::div_ceil_usize(blen, 2)
+    let uptr = alloc_zero(ulen * 32)
+    let mut j: usize = 0
+    while j < ulen {
+      let left_p = bptr + (2 * j) * 32
+      let right_p = if 2 * j + 1 < blen { bptr + (2 * j + 1) * 32 } else { 0 }
+      write_node(uptr + j * 32, pyr_join(left_p, right_p))
+      j = j + 1
+    }
+    pyr_push_level(p, uptr, ulen, ulen)
+  }
+  p
+}
+
+fn pyr_set(p: usize, v_ptr: usize, v_len: usize, pos: usize) with { Alloc, Unsafe } {
+  let b = pos / BLOCK
+  let lptr0 = r_u32(p + 8) as usize
+  pyr_level_set(lptr0, b, pyr_block(v_ptr, v_len, b))
+  let mut j = b
+  let mut l: usize = 0
+  while true {
+    let nl = r_u32(p) as usize
+    let lptr = r_u32(p + 8) as usize
+    let le = lptr + l * 12
+    let llen = r_u32(le + 4) as usize
+    if llen <= 1 && l + 1 >= nl { break }
+    let parent = j / 2
+    let bptr = r_u32(le) as usize
+    let lp = bptr + (2 * parent) * 32
+    let rp = if 2 * parent + 1 < llen { bptr + (2 * parent + 1) * 32 } else { 0 }
+    let joined = pyr_join(lp, rp)
+    if l + 1 == nl {
+      let np = alloc_zero(32 * 4)
+      pyr_push_level(p, np, 0, 4)
+    }
+    let lptr2 = r_u32(p + 8) as usize
+    pyr_level_set(lptr2 + (l + 1) * 12, parent, joined)
+    j = parent
+    l = l + 1
+  }
+}
+
+fn pyr_query(p: usize, v_ptr: usize, v_len: usize, a: usize, b: usize, inout acc: Acc) with { Unsafe } {
+  let mut ba = m::div_ceil_usize(a, BLOCK)
+  let mut bb = b / BLOCK
+  if ba >= bb {
+    let mut i = a
+    while i < b && i < v_len {
+      acc_take(inout acc, r_f64(v_ptr + i * 8), i)
+      i = i + 1
+    }
+    return
+  }
+  let mut i = a
+  let e1 = m::min_usize(ba * BLOCK, v_len)
+  while i < e1 {
+    acc_take(inout acc, r_f64(v_ptr + i * 8), i)
+    i = i + 1
+  }
+  i = bb * BLOCK
+  let e2 = m::min_usize(b, v_len)
+  while i < e2 {
+    acc_take(inout acc, r_f64(v_ptr + i * 8), i)
+    i = i + 1
+  }
+  let nl = r_u32(p) as usize
+  let lptr = r_u32(p + 8) as usize
+  let mut l: usize = 0
+  while ba < bb && l < nl {
+    let le = lptr + l * 12
+    let nptr = r_u32(le) as usize
+    let nlen = r_u32(le + 4) as usize
+    if (ba & 1) == 1 {
+      if ba < nlen { acc_node(inout acc, nptr + ba * 32) }
+      ba = ba + 1
+    }
+    if (bb & 1) == 1 {
+      bb = bb - 1
+      if bb < nlen { acc_node(inout acc, nptr + bb * 32) }
+    }
+    ba = ba / 2
+    bb = bb / 2
+    l = l + 1
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Grid & Heat memory management
+
+fn grid_free(g: usize) with { Alloc, Unsafe } {
+  if g == 0 { return }
+  free_if(r_u32(g + 12) as usize)
+  free_if(r_u32(g + 20) as usize)
+  __mem_free(g)
+}
+
+fn heat_free(h: usize) with { Alloc, Unsafe } {
+  if h == 0 { return }
+  let nl = r_u32(h + 8) as usize
+  let lptr = r_u32(h + 12) as usize
+  if lptr != 0 {
+    let mut i: usize = 0
+    while i < nl {
+      free_if(r_u32(lptr + i * 20 + 8) as usize)
+      free_if(r_u32(lptr + i * 20 + 12) as usize)
+      i = i + 1
+    }
+    __mem_free(lptr)
+  }
+  __mem_free(h)
+}
+
+// -----------------------------------------------------------------------------
+// Frame API
+
+pub fn frame_null() -> FrameRef { FrameRef { ptr: 0 } }
+pub fn frame_ncols(f: FrameRef) -> usize with { Unsafe } { if f.ptr == 0 { 0 } else { r_u32(f.ptr) as usize } }
+pub fn frame_len(f: FrameRef) -> usize with { Unsafe } { if f.ptr == 0 { 0 } else { r_u32(f.ptr + 16) as usize } }
+pub fn frame_cap(f: FrameRef) -> usize with { Unsafe } { if f.ptr == 0 { 0 } else { r_u32(f.ptr + 20) as usize } }
+pub fn frame_start(f: FrameRef) -> usize with { Unsafe } { if f.ptr == 0 { 0 } else { r_u32(f.ptr + 12) as usize } }
+pub fn frame_base(f: FrameRef) -> usize with { Unsafe } { if f.ptr == 0 { 0 } else { r_u32(f.ptr + 28) as usize } }
+
+fn col_hdr(f: FrameRef, c: usize) -> usize with { Unsafe } {
+  (r_u32(f.ptr + 8) as usize) + c * 32
+}
+
+pub fn frame_col_cats(f: FrameRef, c: usize) -> u32 with { Unsafe } {
+  if c >= frame_ncols(f) { return 0 }
+  r_u32(col_hdr(f, c) + 20)
+}
+
+fn col_free_contents(ch: usize) with { Alloc, Unsafe } {
+  free_if(r_u32(ch) as usize)
+  free_if(r_u32(ch + 8) as usize)
+  pyr_free(r_u32(ch + 24) as usize)
+}
+
+pub fn frame_free(f: FrameRef) with { Alloc, Unsafe } {
+  if f.ptr == 0 { return }
+  let nc = r_u32(f.ptr) as usize
+  let cptr = r_u32(f.ptr + 8) as usize
+  if cptr != 0 {
+    let mut c: usize = 0
+    while c < nc {
+      col_free_contents(cptr + c * 32)
+      c = c + 1
+    }
+    __mem_free(cptr)
+  }
+  grid_free(r_u32(f.ptr + 32) as usize)
+  heat_free(r_u32(f.ptr + 36) as usize)
+  __mem_free(f.ptr)
+}
+
+pub fn frame_col(f: FrameRef, name: Slice<u8>) -> Option<usize> with { Unsafe } {
+  if f.ptr == 0 { return Option::None }
+  let nc = r_u32(f.ptr) as usize
+  let cptr = r_u32(f.ptr + 8) as usize
+  let mut c: usize = 0
+  while c < nc {
+    let ch = cptr + c * 32
+    let np = r_u32(ch) as usize
+    let nl = r_u32(ch + 4) as usize
+    if nl == name.len {
+      let mut eq = true
+      let mut i: usize = 0
+      while i < nl && i < name.len {
+        if __mem_load_u8(np + i, 0) != name[i] { eq = false; break }
+        i = i + 1
+      }
+      if eq { return Option::Some(c) }
+    }
+    c = c + 1
+  }
+  Option::None
+}
+
+fn frame_is_full_ring(f: FrameRef) -> bool with { Unsafe } {
+  let cap = r_u32(f.ptr + 20) as usize
+  if cap == 0 { return false }
+  let nc = r_u32(f.ptr) as usize
+  if nc == 0 { return false }
+  let vlen = r_u32(col_hdr(f, 0) + 12) as usize
+  vlen == cap
+}
+
+pub fn frame_phys(f: FrameRef, i: usize) -> usize with { Unsafe } {
+  if frame_is_full_ring(f) {
+    let cap = r_u32(f.ptr + 20) as usize
+    let st = r_u32(f.ptr + 12) as usize
+    if cap > 0 { return (st + i) % cap }
+  }
+  i
+}
+
+pub fn frame_row_of(f: FrameRef, p: usize) -> usize with { Unsafe } {
+  if frame_is_full_ring(f) {
+    let cap = r_u32(f.ptr + 20) as usize
+    let st = r_u32(f.ptr + 12) as usize
+    if cap > 0 { return (p + cap - st) % cap }
+  }
+  p
+}
+
+pub fn frame_at(f: FrameRef, c: usize, i: usize) -> f64 with { Unsafe } {
+  let h = f.ptr
+  if h == 0 || c >= (r_u32(h) as usize) { return m::nan() }
+  let cols = r_u32(h + 8) as usize
+  let ch = cols + c * 32
+  let cap = r_u32(h + 20)
+  let mut p = i
+  if cap != 0 && r_u32(cols + 12) == cap { p = ((r_u32(h + 12) as usize) + i) % (cap as usize) }
+  if p < (r_u32(ch + 12) as usize) { r_f64((r_u32(ch + 8) as usize) + p * 8) } else { m::nan() }
+}
+
+/// A column to be read many times over: row `i` is `col_at(v, i)`, as `frame_at` gives it.
+pub struct ColRef {
+  at: usize,
+  len: usize,
+  turn: usize,   // the ring's size, or more rows than there can be
+  start: usize,
+}
+
+pub fn col_ref(f: FrameRef, c: usize) -> ColRef with { Unsafe } {
+  if f.ptr == 0 || c >= frame_ncols(f) { return ColRef { at: 0, len: 0, turn: 0xffffffff, start: 0 } }
+  let ch = col_hdr(f, c)
+  let full = frame_is_full_ring(f)
+  ColRef {
+    at: r_u32(ch + 8) as usize, len: r_u32(ch + 12) as usize,
+    turn: if full { frame_cap(f) } else { 0xffffffff }, start: if full { frame_start(f) } else { 0 },
+  }
+}
+
+@inline
+pub fn col_at(c: ColRef, i: usize) -> f64 with { Unsafe } {
+  let q = c.start + i
+  let p = if q >= c.turn { q - c.turn } else { q }
+  if p < c.len { r_f64(c.at + p * 8) } else { m::nan() }
+}
+
+pub fn frame_forget(f: FrameRef) with { Alloc, Unsafe } {
+  let nc = r_u32(f.ptr) as usize
+  let base = r_u32(f.ptr + 28) as usize
+  if nc <= base { return }
+  let cptr = r_u32(f.ptr + 8) as usize
+  let mut c = base
+  while c < nc {
+    col_free_contents(cptr + c * 32)
+    c = c + 1
+  }
+  w_u32(f.ptr, base as u32)
+}
+
+/// Adds a derived column with `name` and values `vals` (in logical row order).
+pub fn frame_push_derived(f: FrameRef, name: Slice<u8>, vals: Slice<f64>) -> usize with { Alloc, Unsafe } {
+  if let Option::Some(k) = frame_col(f, name) { return k }
+  let flen = frame_len(f)
+  let full = frame_is_full_ring(f)
+  let cap = frame_cap(f)
+  let st = frame_start(f)
+  let store_len = if full { cap } else { flen }
+  let vptr = alloc_zero(m::max_usize(store_len, 1) * 8)
+  if full && cap > 0 {
+    let mut k: usize = 0
+    while k < cap { w_f64(vptr + k * 8, m::nan()); k = k + 1 }
+    let mut i: usize = 0
+    while i < flen {
+      let v = if i < vals.len { vals[i] } else { m::nan() }
+      w_f64(vptr + ((st + i) % cap) * 8, v)
+      i = i + 1
+    }
+  } else {
+    let mut i: usize = 0
+    while i < flen {
+      let v = if i < vals.len { vals[i] } else { m::nan() }
+      w_f64(vptr + i * 8, v)
+      i = i + 1
+    }
+  }
+  let nptr = alloc_zero(m::max_usize(name.len, 1))
+  let mut ni: usize = 0
+  while ni < name.len { __mem_store_u8(nptr + ni, 0, name[ni]); ni = ni + 1 }
+
+  let nc = r_u32(f.ptr) as usize
+  let mut ccap = r_u32(f.ptr + 4) as usize
+  let mut cptr = r_u32(f.ptr + 8) as usize
+  if nc >= ccap {
+    let ncap = m::max_usize(ccap * 2, 4)
+    let np = alloc_zero(ncap * 32)
+    let mut i: usize = 0
+    while i < nc * 4 {
+      w_u64(np + i * 8, r_u64(cptr + i * 8))
+      i = i + 1
+    }
+    free_if(cptr)
+    cptr = np
+    ccap = ncap
+    w_u32(f.ptr + 4, ccap as u32)
+    w_u32(f.ptr + 8, cptr as u32)
+  }
+  let ch = cptr + nc * 32
+  w_u32(ch, nptr as u32)
+  w_u32(ch + 4, name.len as u32)
+  w_u32(ch + 8, vptr as u32)
+  w_u32(ch + 12, store_len as u32)
+  w_u32(ch + 16, m::max_usize(store_len, 1) as u32)
+  w_u32(ch + 20, 0)
+  w_u32(ch + 24, 0)
+  w_u32(f.ptr, (nc + 1) as u32)
+  nc
+}
+
+pub fn frame_lower(f: FrameRef, c: usize, v: f64) -> usize with { Unsafe } {
+  let col = col_ref(f, c)
+  let mut lo: usize = 0
+  let mut hi = frame_len(f)
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if col_at(col, mid) < v { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+pub fn frame_rising(f: FrameRef, c: usize) -> bool with { Unsafe } {
+  let col = col_ref(f, c)
+  let n = frame_len(f)
+  let mut last = m::neg_inf()
+  let mut i: usize = 0
+  while i < n {
+    let v = col_at(col, i)
+    if v < last { return false }
+    if v == v { last = v }
+    i = i + 1
+  }
+  true
+}
+
+/// The least and the most of a whole column (NaN passed over).
+pub fn frame_extent(f: FrameRef, c: usize) -> m::Extent2 with { Unsafe } {
+  let col = col_ref(f, c)
+  let n = frame_len(f)
+  let mut lo = m::nan()
+  let mut hi = m::nan()
+  let mut i: usize = 0
+  while i < n {
+    let v = col_at(col, i)
+    if v == v {
+      if !(v >= lo) { lo = v }
+      if !(v <= hi) { hi = v }
+    }
+    i = i + 1
+  }
+  m::Extent2 { lo: lo, hi: hi }
+}
+
+pub fn frame_minmax(f: FrameRef, c: usize, a: usize, b: usize) -> MinMaxRes with { Alloc, Unsafe } {
+  if c >= frame_ncols(f) || b <= a {
+    return MinMaxRes { lo: m::nan(), li: 0, hi: m::nan(), hj: 0, nan: false }
+  }
+  let ch = col_hdr(f, c)
+  let vptr = r_u32(ch + 8) as usize
+  let vlen = r_u32(ch + 12) as usize
+  let mut pptr = r_u32(ch + 24) as usize
+  if pptr == 0 {
+    pptr = pyr_new(vptr, vlen)
+    w_u32(ch + 24, pptr as u32)
+  }
+  let mut acc = acc_new()
+  let full = frame_is_full_ring(f)
+  let p0 = frame_phys(f, a)
+  let cnt = b - a
+  if !full || p0 + cnt <= vlen {
+    pyr_query(pptr, vptr, vlen, p0, p0 + cnt, inout acc)
+  } else {
+    let first = vlen - p0
+    pyr_query(pptr, vptr, vlen, p0, vlen, inout acc)
+    pyr_query(pptr, vptr, vlen, 0, cnt - first, inout acc)
+  }
+  MinMaxRes {
+    lo: acc.lo,
+    li: frame_row_of(f, acc.li),
+    hi: acc.hi,
+    hj: frame_row_of(f, acc.hj),
+    nan: acc.nan,
+  }
+}
+
+pub fn frame_drop_front(f: FrameRef, n_in: usize) with { Alloc, Unsafe } {
+  frame_forget(f)
+  let flen = frame_len(f)
+  let n = m::min_usize(n_in, flen)
+  if n == 0 { return }
+  let cap = frame_cap(f)
+  let nc = frame_ncols(f)
+  let new_len = flen - n
+  if cap > 0 && frame_is_full_ring(f) {
+    let st = (frame_start(f) + n) % cap
+    let mut c: usize = 0
+    while c < nc {
+      let ch = col_hdr(f, c)
+      let old_p = r_u32(ch + 8) as usize
+      let new_p = alloc_zero(cap * 8)
+      let mut i: usize = 0
+      while i < new_len {
+        w_f64(new_p + i * 8, r_f64(old_p + ((st + i) % cap) * 8))
+        i = i + 1
+      }
+      free_if(old_p)
+      pyr_free(r_u32(ch + 24) as usize)
+      w_u32(ch + 8, new_p as u32)
+      w_u32(ch + 12, new_len as u32)
+      w_u32(ch + 16, cap as u32)
+      w_u32(ch + 24, 0)
+      c = c + 1
+    }
+    w_u32(f.ptr + 12, 0)
+    w_u32(f.ptr + 16, new_len as u32)
+  } else {
+    let mut c: usize = 0
+    while c < nc {
+      let ch = col_hdr(f, c)
+      let vptr = r_u32(ch + 8) as usize
+      let mut i: usize = 0
+      while i < new_len {
+        w_f64(vptr + i * 8, r_f64(vptr + (i + n) * 8))
+        i = i + 1
+      }
+      pyr_free(r_u32(ch + 24) as usize)
+      w_u32(ch + 12, new_len as u32)
+      w_u32(ch + 24, 0)
+      c = c + 1
+    }
+    w_u32(f.ptr + 16, new_len as u32)
+  }
+  grid_free(r_u32(f.ptr + 32) as usize); w_u32(f.ptr + 32, 0)
+  heat_free(r_u32(f.ptr + 36) as usize); w_u32(f.ptr + 36, 0)
+  w_u32(f.ptr + 24, r_u32(f.ptr + 24) + 1)
+}
+
+fn col_push_f64(ch: usize, v: f64) with { Alloc, Unsafe } {
+  let mut ptr = r_u32(ch + 8) as usize
+  let len = r_u32(ch + 12) as usize
+  let mut cap = r_u32(ch + 16) as usize
+  if len >= cap {
+    let ncap = m::max_usize(cap * 2, 16)
+    let np = alloc_zero(ncap * 8)
+    let mut i: usize = 0
+    while i < len {
+      w_u64(np + i * 8, r_u64(ptr + i * 8))
+      i = i + 1
+    }
+    free_if(ptr)
+    ptr = np
+    cap = ncap
+    w_u32(ch + 8, ptr as u32)
+    w_u32(ch + 16, cap as u32)
+  }
+  w_f64(ptr + len * 8, v)
+  w_u32(ch + 12, (len + 1) as u32)
+}
+
+// -----------------------------------------------------------------------------
+// Scatter Grid (on FrameRef)
+
+pub fn frame_has_grid(f: FrameRef) -> bool with { Unsafe } {
+  f.ptr != 0 && r_u32(f.ptr + 32) != 0
+}
+
+pub fn frame_grid_matches(f: FrameRef, xc: usize, yc: usize) -> bool with { Unsafe } {
+  let g = r_u32(f.ptr + 32) as usize
+  if g == 0 { return false }
+  (r_u32(g) as usize) == xc && (r_u32(g + 4) as usize) == yc
+}
+
+pub fn grid_col_of(g: usize, x: f64) -> usize with { Unsafe } {
+  let x0 = r_f64(g + 32)
+  let x1 = r_f64(g + 40)
+  let side = r_u32(g + 8) as usize
+  let w = x1 - x0
+  if !(w > 0.0) || side == 0 { return 0 }
+  m::clamp_i64(sat_i64((x - x0) / w * (side as f64)), 0, (side as i64) - 1) as usize
+}
+
+pub fn grid_row_of(g: usize, y: f64) -> usize with { Unsafe } {
+  let y0 = r_f64(g + 48)
+  let y1 = r_f64(g + 56)
+  let side = r_u32(g + 8) as usize
+  let h = y1 - y0
+  if !(h > 0.0) || side == 0 { return 0 }
+  m::clamp_i64(sat_i64((y - y0) / h * (side as f64)), 0, (side as i64) - 1) as usize
+}
+
+pub fn frame_grid_ptr(f: FrameRef) -> usize with { Unsafe } {
+  r_u32(f.ptr + 32) as usize
+}
+
+pub fn grid_side(g: usize) -> usize with { Unsafe } { r_u32(g + 8) as usize }
+pub fn grid_cell_start(g: usize, c: usize, r: usize) -> usize with { Unsafe } {
+  let side = r_u32(g + 8) as usize
+  let k = r * side + c
+  let sptr = r_u32(g + 12) as usize
+  let slen = r_u32(g + 16) as usize
+  if k < slen { r_u32(sptr + k * 4) as usize } else { 0 }
+}
+pub fn grid_cell_end(g: usize, c: usize, r: usize) -> usize with { Unsafe } {
+  let side = r_u32(g + 8) as usize
+  let k = r * side + c + 1
+  let sptr = r_u32(g + 12) as usize
+  let slen = r_u32(g + 16) as usize
+  if k < slen { r_u32(sptr + k * 4) as usize } else { 0 }
+}
+pub fn grid_row_at(g: usize, idx: usize) -> usize with { Unsafe } {
+  let rptr = r_u32(g + 20) as usize
+  let rlen = r_u32(g + 24) as usize
+  if idx < rlen { r_u32(rptr + idx * 4) as usize } else { 0 }
+}
+
+pub fn frame_ensure_grid(f: FrameRef, xc: usize, yc: usize) -> usize with { Alloc, Unsafe } {
+  if frame_grid_matches(f, xc, yc) { return r_u32(f.ptr + 32) as usize }
+  grid_free(r_u32(f.ptr + 32) as usize)
+  let n = frame_len(f)
+  let ex = frame_extent(f, xc)
+  let ey = frame_extent(f, yc)
+  let xs = col_ref(f, xc)
+  let ys = col_ref(f, yc)
+  let mut i: usize = 0
+  let side = m::clamp_usize(sat_usize(m::fsqrt((n as f64) / 8.0)), 1, 1024)
+  let cells = side * side
+  let sptr = alloc_zero((cells + 1) * 4)
+  let rptr = alloc_zero(m::max_usize(n, 1) * 4)
+  let g = alloc_zero(64)
+  w_u32(g, xc as u32)
+  w_u32(g + 4, yc as u32)
+  w_u32(g + 8, side as u32)
+  w_u32(g + 12, sptr as u32)
+  w_u32(g + 16, (cells + 1) as u32)
+  w_u32(g + 20, rptr as u32)
+  w_u32(g + 24, n as u32)
+  w_f64(g + 32, ex.lo)
+  w_f64(g + 40, ex.hi)
+  w_f64(g + 48, ey.lo)
+  w_f64(g + 56, ey.hi)
+
+  let mut cell = Buf<u32>::with_cap(n)
+  defer { cell.free() }
+  i = 0
+  while i < n {
+    let x = col_at(xs, i)
+    let y = col_at(ys, i)
+    if m::is_nan(x) || m::is_nan(y) {
+      cell.push(0xffffffff)
+    } else {
+      let k = grid_row_of(g, y) * side + grid_col_of(g, x)
+      cell.push(k as u32)
+      let p = sptr + (k + 1) * 4
+      w_u32(p, r_u32(p) + 1)
+    }
+    i = i + 1
+  }
+  let mut k: usize = 0
+  while k < cells {
+    let prev = r_u32(sptr + k * 4)
+    let p = sptr + (k + 1) * 4
+    w_u32(p, r_u32(p) + prev)
+    k = k + 1
+  }
+  let mut fill = Buf<u32>::with_cap(cells + 1)
+  defer { fill.free() }
+  k = 0
+  while k <= cells {
+    fill.push(r_u32(sptr + k * 4))
+    k = k + 1
+  }
+  i = 0
+  while i < n && i < cell.len {
+    let c = cell[i]
+    if c != 0xffffffff {
+      let ci = c as usize
+      if ci < fill.len {
+        let pos = fill[ci] as usize
+        w_u32(rptr + pos * 4, i as u32)
+        fill[ci] = (pos + 1) as u32
+      }
+    }
+    i = i + 1
+  }
+  let total_rows = r_u32(sptr + cells * 4)
+  w_u32(g + 24, total_rows)
+  w_u32(f.ptr + 32, g as u32)
+  g
+}
+
+// -----------------------------------------------------------------------------
+// Heatmap Pyramid (on FrameRef)
+
+pub fn frame_heat_ptr(f: FrameRef) -> usize with { Unsafe } {
+  if f.ptr == 0 { 0 } else { r_u32(f.ptr + 36) as usize }
+}
+
+pub fn heat_nx(h: usize) -> usize with { Unsafe } { r_u32(h) as usize }
+pub fn heat_ny(h: usize) -> usize with { Unsafe } { r_u32(h + 4) as usize }
+pub fn heat_nlevels(h: usize) -> usize with { Unsafe } { r_u32(h + 8) as usize }
+pub fn heat_lo(h: usize) -> f64 with { Unsafe } { r_f64(h + 16) }
+pub fn heat_hi(h: usize) -> f64 with { Unsafe } { r_f64(h + 24) }
+pub fn heat_level_cx(h: usize, lvl: usize) -> usize with { Unsafe } {
+  let lptr = r_u32(h + 12) as usize
+  r_u32(lptr + lvl * 20) as usize
+}
+pub fn heat_level_cy(h: usize, lvl: usize) -> usize with { Unsafe } {
+  let lptr = r_u32(h + 12) as usize
+  r_u32(lptr + lvl * 20 + 4) as usize
+}
+pub fn heat_level_val(h: usize, lvl: usize, idx: usize) -> f64 with { Unsafe } {
+  let lptr = r_u32(h + 12) as usize
+  let vptr = r_u32(lptr + lvl * 20 + 8) as usize
+  let len = r_u32(lptr + lvl * 20 + 16) as usize
+  if idx < len { r_f64(vptr + idx * 8) } else { m::nan() }
+}
+
+pub fn frame_ensure_heat(f: FrameRef, xc: usize, yc: usize, vc: usize) -> usize with { Alloc, Unsafe } {
+  let cur = r_u32(f.ptr + 36) as usize
+  if cur != 0 { return cur }
+  let n = frame_len(f)
+  let mut max_x = frame_col_cats(f, xc) as f64
+  let mut max_y = frame_col_cats(f, yc) as f64
+  let xs = col_ref(f, xc)
+  let ys = col_ref(f, yc)
+  let vs = col_ref(f, vc)
+  let mut i: usize = 0
+  while i < n {
+    let x = col_at(xs, i)
+    let y = col_at(ys, i)
+    if x + 1.0 > max_x { max_x = x + 1.0 }
+    if y + 1.0 > max_y { max_y = y + 1.0 }
+    i = i + 1
+  }
+  let nx = sat_usize(max_x)
+  let ny = sat_usize(max_y)
+  let len0 = nx * ny
+  let v0 = alloc_zero(m::max_usize(len0, 1) * 8)
+  let w0 = alloc_zero(m::max_usize(len0, 1) * 4)
+  let mut k: usize = 0
+  while k < len0 {
+    w_f64(v0 + k * 8, m::nan())
+    w_f32(w0 + k * 4, 0.0)
+    k = k + 1
+  }
+  i = 0
+  while i < n {
+    let x = col_at(xs, i)
+    let y = col_at(ys, i)
+    let val = col_at(vs, i)
+    if !m::is_nan(x) && !m::is_nan(y) && !m::is_nan(val) && x >= 0.0 && y >= 0.0 {
+      let idx = (sat_usize(y)) * nx + (sat_usize(x))
+      if idx < len0 {
+        let cw = r_f32(w0 + idx * 4)
+        if cw == 0.0 {
+          w_f64(v0 + idx * 8, val)
+        } else {
+          w_f64(v0 + idx * 8, r_f64(v0 + idx * 8) + val)
+        }
+        w_f32(w0 + idx * 4, cw + 1.0)
+      }
+    }
+    i = i + 1
+  }
+  let mut ext = m::extent_empty()
+  k = 0
+  while k < len0 {
+    let cw = r_f32(w0 + k * 4)
+    if cw > 1.0 {
+      let mean = r_f64(v0 + k * 8) / (cw as f64)
+      w_f64(v0 + k * 8, mean)
+      w_f32(w0 + k * 4, 1.0)
+    }
+    m::extent_grow(inout ext, r_f64(v0 + k * 8))
+    k = k + 1
+  }
+  // Build coarse pyramid levels (at most 24 levels for 2^24)
+  let lptr = alloc_zero(24 * 20)
+  w_u32(lptr, nx as u32)
+  w_u32(lptr + 4, ny as u32)
+  w_u32(lptr + 8, v0 as u32)
+  w_u32(lptr + 12, w0 as u32)
+  w_u32(lptr + 16, len0 as u32)
+  let mut nl: usize = 1
+  while nl < 24 {
+    let prev = lptr + (nl - 1) * 20
+    let cx = r_u32(prev) as usize
+    let cy = r_u32(prev + 4) as usize
+    if cx <= 1 && cy <= 1 { break }
+    let cv = r_u32(prev + 8) as usize
+    let cw = r_u32(prev + 12) as usize
+    let ux = m::div_ceil_usize(cx, 2)
+    let uy = m::div_ceil_usize(cy, 2)
+    let ulen = ux * uy
+    let uv = alloc_zero(m::max_usize(ulen, 1) * 8)
+    let uw = alloc_zero(m::max_usize(ulen, 1) * 4)
+    k = 0
+    while k < ulen {
+      w_f64(uv + k * 8, m::nan())
+      w_f32(uw + k * 4, 0.0)
+      k = k + 1
+    }
+    let mut r: usize = 0
+    while r < cy {
+      let mut c: usize = 0
+      while c < cx {
+        let idx = r * cx + c
+        let wk = r_f32(cw + idx * 4)
+        if wk != 0.0 {
+          let u = (r / 2) * ux + (c / 2)
+          let old_w = r_f32(uw + u * 4)
+          let sum = if old_w == 0.0 { 0.0 } else { r_f64(uv + u * 8) * (old_w as f64) }
+          let new_w = old_w + wk
+          w_f32(uw + u * 4, new_w)
+          w_f64(uv + u * 8, (sum + r_f64(cv + idx * 8) * (wk as f64)) / (new_w as f64))
+        }
+        c = c + 1
+      }
+      r = r + 1
+    }
+    let dst = lptr + nl * 20
+    w_u32(dst, ux as u32)
+    w_u32(dst + 4, uy as u32)
+    w_u32(dst + 8, uv as u32)
+    w_u32(dst + 12, uw as u32)
+    w_u32(dst + 16, ulen as u32)
+    nl = nl + 1
+  }
+  let h = alloc_zero(40)
+  w_u32(h, nx as u32)
+  w_u32(h + 4, ny as u32)
+  w_u32(h + 8, nl as u32)
+  w_u32(h + 12, lptr as u32)
+  w_f64(h + 16, ext.lo)
+  w_f64(h + 24, ext.hi)
+  w_u32(f.ptr + 36, h as u32)
+  h
+}
+
+// -----------------------------------------------------------------------------
+// Binary wire reader
+
+struct Rd {
+  i: usize,
+  ok: bool,
+}
+
+fn rd_u32(b: Slice<u8>, inout r: Rd) -> u32 {
+  let i = r.i
+  if i >= b.len || i + 4 > b.len { r.ok = false; return 0 }
+  r.i = i + 4
+  (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+
+fn rd_f64(b: Slice<u8>, at: usize) -> f64 {
+  if at <= b.len && at + 8 <= b.len { return f64_from_bits(b.load_u64_le(at)) }
+  m::nan()
+}
+
+// Whether a frame can be read to its end (before anything is made of it: a window may ask for
+// room there is not).
+fn wire_whole(b: Slice<u8>) -> bool {
+  let mut r = Rd { i: 0, ok: true }
+  let _ = rd_u32(b, inout r)
+  let n = rd_u32(b, inout r) as usize
+  let mut len: usize = 0
+  let mut c: usize = 0
+  while c < n && r.ok {
+    let k = rd_u32(b, inout r) as usize
+    let at = r.i
+    let to = at + k
+    if !r.ok || at > to || to > b.len || !ch::valid_utf8(b[at..to]) { return false }
+    r.i = to
+    let _ = rd_u32(b, inout r)
+    let rows = rd_u32(b, inout r) as usize
+    if !r.ok || r.i > b.len || rows > (b.len - r.i) / 8 || (c > 0 && rows != len) { return false }
+    len = rows
+    r.i = r.i + rows * 8
+    c = c + 1
+  }
+  r.ok
+}
+
+pub fn wire_frame(b: Slice<u8>) -> FrameRef with { Alloc, Unsafe } {
+  if !wire_whole(b) { return frame_null() }
+  let mut r = Rd { i: 0, ok: true }
+  let cap = rd_u32(b, inout r) as usize
+  let n = rd_u32(b, inout r) as usize
+  // (A column takes twelve bytes at least: a count of more than there is room for is not believed.)
+  if !r.ok || n > b.len / 12 { return frame_null() }
+
+  let ccap = m::max_usize(n, 4)
+  let cptr = alloc_zero(ccap * 32)
+  let fptr = alloc_zero(48)
+  w_u32(fptr, 0)
+  w_u32(fptr + 4, ccap as u32)
+  w_u32(fptr + 8, cptr as u32)
+  w_u32(fptr + 12, 0)
+  w_u32(fptr + 16, 0)
+  w_u32(fptr + 20, cap as u32)
+  w_u32(fptr + 24, 0)
+  w_u32(fptr + 28, n as u32)
+  let f = FrameRef { ptr: fptr }
+
+  let mut has_len = false
+  let mut expected_rows: usize = 0
+  let mut c: usize = 0
+  while c < n {
+    let k = rd_u32(b, inout r) as usize
+    if !r.ok || r.i > b.len || k > b.len - r.i {
+      frame_free(f); return frame_null()
+    }
+    let nptr = alloc_zero(m::max_usize(k, 1))
+    let mut ni: usize = 0
+    while ni < k && r.i + ni < b.len {
+      __mem_store_u8(nptr + ni, 0, b[r.i + ni])
+      ni = ni + 1
+    }
+    r.i = r.i + k
+    let cats = rd_u32(b, inout r)
+    let rows = rd_u32(b, inout r) as usize
+    if !r.ok {
+      free_if(nptr); frame_free(f); return frame_null()
+    }
+    if has_len && rows != expected_rows {
+      free_if(nptr); frame_free(f); return frame_null()
+    }
+    has_len = true
+    expected_rows = rows
+    if rows > (b.len - r.i) / 8 {
+      free_if(nptr); frame_free(f); return frame_null()
+    }
+    let keep = if cap > 0 && rows > cap { cap } else { rows }
+    let skip = rows - keep
+    let alloc_elems = if cap > 0 { cap } else { m::max_usize(keep, 1) }
+    // (Not cleared: a window may have room for far more rows than it is given.)
+    let vptr = __mem_alloc(room(alloc_elems * 8))
+    let base_off = r.i + skip * 8
+    let mut ri: usize = 0
+    while ri < keep {
+      w_f64(vptr + ri * 8, rd_f64(b, base_off + ri * 8))
+      ri = ri + 1
+    }
+    r.i = r.i + rows * 8
+    let ch = cptr + c * 32
+    w_u32(ch, nptr as u32)
+    w_u32(ch + 4, k as u32)
+    w_u32(ch + 8, vptr as u32)
+    w_u32(ch + 12, keep as u32)
+    w_u32(ch + 16, alloc_elems as u32)
+    w_u32(ch + 20, cats)
+    w_u32(ch + 24, 0)
+    w_u32(fptr, (c + 1) as u32)
+    c = c + 1
+  }
+  let final_len = if cap > 0 && expected_rows > cap { cap } else { expected_rows }
+  w_u32(fptr + 16, final_len as u32)
+  f
+}
+
+pub fn wire_append(f: FrameRef, b: Slice<u8>) -> bool with { Alloc, Unsafe } {
+  if f.ptr == 0 { return false }
+  let mut r = Rd { i: 0, ok: true }
+  let drop_n = rd_u32(b, inout r) as usize
+  let n = rd_u32(b, inout r) as usize
+  if !r.ok { return false }
+  // (As in the Rust: with a column worked out from the others about, rows are not taken and the page sends the frame again.)
+  if n != frame_ncols(f) { return false }
+
+  let mut col_offs = Buf<usize>::with_cap(n)
+  defer { col_offs.free() }
+  let mut add_rows: usize = 0
+  let mut has_rows = false
+  let mut c: usize = 0
+  while c < n {
+    let rows = rd_u32(b, inout r) as usize
+    if !r.ok { return false }
+    if has_rows && rows != add_rows { return false }
+    has_rows = true
+    add_rows = rows
+    if r.i > b.len || rows > (b.len - r.i) / 8 { return false }
+    col_offs.push(r.i)
+    r.i = r.i + rows * 8
+    c = c + 1
+  }
+
+  frame_drop_front(f, drop_n)
+  frame_forget(f)
+  let cap = frame_cap(f)
+  let mut k: usize = 0
+  while k < add_rows {
+    let cur_len = frame_len(f)
+    let cur_start = frame_start(f)
+    c = 0
+    while c < n && c < col_offs.len {
+      let v = rd_f64(b, col_offs[c] + k * 8)
+      let ch = col_hdr(f, c)
+      let vlen = r_u32(ch + 12) as usize
+      let full = cap > 0 && vlen == cap
+      let pos = if full && cap > 0 { (cur_start + cur_len) % cap } else { vlen }
+      if full {
+        let vptr = r_u32(ch + 8) as usize
+        w_f64(vptr + pos * 8, v)
+      } else {
+        col_push_f64(ch, v)
+      }
+      let pptr = r_u32(ch + 24) as usize
+      if pptr != 0 {
+        let vptr2 = r_u32(ch + 8) as usize
+        let vlen2 = r_u32(ch + 12) as usize
+        pyr_set(pptr, vptr2, vlen2, pos)
+      }
+      c = c + 1
+    }
+    if cap > 0 && cur_len == cap {
+      w_u32(f.ptr + 12, ((cur_start + 1) % cap) as u32)
+    } else {
+      w_u32(f.ptr + 16, (cur_len + 1) as u32)
+    }
+    k = k + 1
+  }
+  grid_free(r_u32(f.ptr + 32) as usize); w_u32(f.ptr + 32, 0)
+  heat_free(r_u32(f.ptr + 36) as usize); w_u32(f.ptr + 36, 0)
+  w_u32(f.ptr + 24, r_u32(f.ptr + 24) + 1)
+  true
+}

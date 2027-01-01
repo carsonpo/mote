@@ -1,0 +1,360 @@
+// Mote img battery — PNG, JPEG, TIFF, GIF, BMP, lossless WebP, camera RAW preview,
+// pixel ops, ICC colour management, EXIF info, and 2D vector/text drawing (`img.draw`)
+//
+// Exports (via pkg:rt/rt.fl + this module):
+//   reset(), alloc(n), out_ptr(), out_len()
+//   out_w(), out_h(), side_ptr(), side_len(), fresh(), aux(slot, ptr, len)
+//   run(op, ptr, len, w, h, a, b, c, d) -> u32
+
+use "pkg:rt/num.fl"
+use "pkg:rt/rt.fl"
+use "pkg:rt/chars.fl" as ch
+use "./base.fl" as base
+use "./ops.fl" as ops
+use "./color.fl" as color
+use "./png.fl" as png
+use "./jpeg.fl" as jpeg
+use "./gif.fl" as gif
+use "./bmp.fl" as bmp
+use "./tiff.fl" as tiff
+use "./codec.fl" as codec
+use "./info.fl" as info
+use "./draw.fl" as draw
+
+// Low scratch slots in WASM linear memory (below DATA_BASE = 1024; rt.fl uses 64..71).
+const SLOT_OUT_W: u64 = 72
+const SLOT_OUT_H: u64 = 76
+const SLOT_SIDE_PTR: u64 = 80
+const SLOT_SIDE_LEN: u64 = 84
+const SLOT_AUX_BASE: u64 = 88 // 3 slots × 8 bytes (ptr: u32, len: u32) = 88..111
+
+@export
+pub fn out_w() -> usize with { Ffi } {
+  Ffi.read_u32(SLOT_OUT_W) as usize
+}
+
+@export
+pub fn out_h() -> usize with { Ffi } {
+  Ffi.read_u32(SLOT_OUT_H) as usize
+}
+
+@export
+pub fn side_ptr() -> usize with { Ffi } {
+  Ffi.read_u32(SLOT_SIDE_PTR) as usize
+}
+
+@export
+pub fn side_len() -> usize with { Ffi } {
+  Ffi.read_u32(SLOT_SIDE_LEN) as usize
+}
+
+fn clear_aux() with { Ffi } {
+  let mut i: u64 = 0
+  while i < 6 {
+    Ffi.write_u32(SLOT_AUX_BASE + i * 4, 0)
+    i = i + 1
+  }
+}
+
+@export
+pub fn fresh() with { Alloc, Ffi } {
+  // (Not `reset`: what the host has of the last call is freed, one by one.)
+  rt_back_to(0)
+  let _ = rt_top()
+  clear_aux()
+  Ffi.write_u32(SLOT_SIDE_PTR, 0)
+  Ffi.write_u32(SLOT_SIDE_LEN, 0)
+}
+
+@export
+pub fn aux(slot: usize, ptr: usize, len: usize) with { Ffi } {
+  let s = (slot % 3) as u64
+  Ffi.write_u32(SLOT_AUX_BASE + s * 8, ptr as u32)
+  Ffi.write_u32(SLOT_AUX_BASE + s * 8 + 4, len as u32)
+}
+
+// What is at `ptr`, where it is.
+fn given(ptr: usize, len: usize) -> Slice<u8> with { Unsafe } {
+  __slice_from_raw(ptr, len)
+}
+
+fn given_aux(slot: u64) -> Slice<u8> with { Unsafe, Ffi } {
+  given(Ffi.read_u32(SLOT_AUX_BASE + slot * 8) as usize, Ffi.read_u32(SLOT_AUX_BASE + slot * 8 + 4) as usize)
+}
+
+// Text beside the picture: nothing, if it is none.
+fn as_text(s: Slice<u8>) -> Slice<u8> { if ch::valid_utf8(s) { s } else { "" } }
+
+fn publish_side(move side: Buf<u8>) with { Alloc, Ffi } {
+  if side.len == 0 {
+    side.free()
+    return
+  }
+  Ffi.write_u32(SLOT_SIDE_PTR, Ffi.slice_ptr(side.as_slice()) as u32)
+  Ffi.write_u32(SLOT_SIDE_LEN, side.len as u32)
+  rt_hold(Ffi.slice_ptr(side.as_slice()) as usize)
+  consume(move side)
+}
+
+fn publish_picture(move im: base::Image) -> u32 with { Alloc, Ffi } {
+  let err = im.err
+  if err != base::ERR_OK {
+    im.drop()
+    return err
+  }
+  Ffi.write_u32(SLOT_OUT_W, im.w as u32)
+  Ffi.write_u32(SLOT_OUT_H, im.h as u32)
+  rt_leave(im.data.as_slice())
+  rt_hold(Ffi.slice_ptr(im.data.as_slice()) as usize)
+  consume(move im)
+  base::ERR_OK
+}
+
+fn publish_file(err: u32, move out: Buf<u8>) -> u32 with { Alloc, Ffi } {
+  if err != base::ERR_OK {
+    out.free()
+    return err
+  }
+  rt_give(move out)
+  base::ERR_OK
+}
+
+struct WholeRes {
+  ok: bool,
+  val: usize,
+}
+
+fn whole_arg(v: f64) -> WholeRes {
+  if v >= 0.0 && v < 1e9 {
+    return WholeRes { ok: true, val: sat_usize(v + 0.5) }
+  }
+  WholeRes { ok: false, val: 0 }
+}
+
+@export
+pub fn run(
+  op: u32,
+  ptr: usize,
+  len: usize,
+  w: usize,
+  h: usize,
+  a: f64,
+  b: f64,
+  c: f64,
+  d: f64,
+) -> u32 with { Alloc, Unsafe, Ffi } {
+  Ffi.write_u32(SLOT_SIDE_PTR, 0)
+  Ffi.write_u32(SLOT_SIDE_LEN, 0)
+  let aux0 = given_aux(0)
+  let aux1 = as_text(given_aux(1))
+  let aux2 = as_text(given_aux(2))
+  clear_aux()
+
+  if op == 0 || op == 16 || op == 17 || op == 20 {
+    let file = given(ptr, len)
+    if op == 0 {
+      let flags = sat_u32(a)
+      if !(b >= 0.0 && b < 4294967296.0) { return base::ERR_ARGUMENT }
+      let how = base::How { deep: (flags & 1) != 0, orient: (flags & 2) == 0, fit: sat_usize(b) }
+      let mut meta = base::meta_new()
+      let im = codec::decode_as(file, how, inout meta)
+      if im.err != base::ERR_OK { return im.err }
+      let mut side = Buf<u8>::new()
+      color::write_carried_side(meta.has_icc, meta.icc.as_slice(), meta.space_id, inout side)
+      publish_side(move side)
+      return publish_picture(move im)
+    }
+    if op == 16 {
+      let mut out = Buf<u8>::new()
+      let err = info::info(file, inout out)
+      return publish_file(err, move out)
+    }
+    if op == 20 {
+      let im = draw::render(w, h, file)
+      return publish_picture(move im)
+    }
+    // op == 17: frames
+    let fmt = codec::format(file)
+    if fmt == base::FMT_GIF {
+      let gf = gif::frames(file)
+      if gf.err != base::ERR_OK { return gf.err }
+      let mut side = Buf<u8>::with_cap(gf.delays.len * 4)
+      let mut i: usize = 0
+      while i < gf.delays.len {
+        base::push_u32_le(inout side, gf.delays[i])
+        i = i + 1
+      }
+      publish_side(move side)
+      Ffi.write_u32(SLOT_OUT_W, gf.w as u32)
+      Ffi.write_u32(SLOT_OUT_H, gf.h as u32)
+      rt_leave(gf.data.as_slice())
+      rt_hold(Ffi.slice_ptr(gf.data.as_slice()) as usize)
+      gf.delays.free()
+      consume(move gf)
+      return base::ERR_OK
+    }
+    let im = codec::decode(file)
+    if im.err != base::ERR_OK { return im.err }
+    let mut side = Buf<u8>::with_cap(4)
+    base::push_u32_le(inout side, 0)
+    publish_side(move side)
+    return publish_picture(move im)
+  }
+
+  // Pixel operations on w × h RGBA (4 or 8 bytes per pixel)
+  if w == 0 || h == 0 || w * h > 0x3fffffff { return base::ERR_ARGUMENT }
+  let px4 = w * h * 4
+  if len != px4 && len != px4 * 2 { return base::ERR_ARGUMENT }
+  // (These two need no copy of their own to work on.)
+  if op == 4 {
+    let ra = whole_arg(a); let rb = whole_arg(b); let rc = whole_arg(c); let rd = whole_arg(d)
+    if !ra.ok || !rb.ok || !rc.ok || !rd.ok { return base::ERR_ARGUMENT }
+    let out_im = ops::crop_of(given(ptr, len), w, h, if len == px4 { 4 } else { 8 }, ra.val, rb.val, rc.val, rd.val)
+    return publish_picture(move out_im)
+  }
+  if op == 7 {
+    let out_im = ops::flip_of(given(ptr, len), w, h, if len == px4 { 4 } else { 8 })
+    return publish_picture(move out_im)
+  }
+  let mut pix_buf = Buf<u8>::with_cap(len)
+  pix_buf.extend_slice(given(ptr, len))
+  let mut im = base::Image { err: base::ERR_OK, w: w, h: h, data: pix_buf }
+
+  // Determine ICC profile to embed when encoding
+  let mut named_icc = Buf<u8>::new()
+  defer { named_icc.free() }
+  let mut has_icc = aux0.len > 0
+  if !has_icc && aux1.len > 0 && !base::slice_eq(aux1, "srgb") {
+    if color::profile(aux1, inout named_icc) {
+      has_icc = true
+    }
+  }
+  let icc_sl = if aux0.len > 0 { aux0 } else { named_icc.as_slice() }
+
+  if op == 1 {
+    let mut out = Buf<u8>::new()
+    let err = png::encode_with(im, has_icc, icc_sl, aux1, inout out)
+    return publish_file(err, move out)
+  }
+  if op == 2 {
+    let quality: u32 = if a > 0.0 { sat_u32(a) } else { 85 }
+    let im8 = base::img_to_depth(move im, false)
+    if im8.err != base::ERR_OK { return im8.err }
+    let mut out = Buf<u8>::new()
+    let err = jpeg::encode_with(im8, quality, has_icc, icc_sl, inout out)
+    return publish_file(err, move out)
+  }
+  if op == 14 {
+    let mut out = Buf<u8>::new()
+    let err = tiff::encode(im, has_icc, icc_sl, a != 1.0, inout out)
+    return publish_file(err, move out)
+  }
+  if op == 15 {
+    let im8 = base::img_to_depth(move im, false)
+    if im8.err != base::ERR_OK { return im8.err }
+    let mut out = Buf<u8>::new()
+    let err = bmp::encode(im8, inout out)
+    return publish_file(err, move out)
+  }
+  if op == 3 {
+    let ra = whole_arg(a)
+    let rb = whole_arg(b)
+    if !ra.ok || !rb.ok { return base::ERR_ARGUMENT }
+    let mut nw = ra.val
+    let mut nh = rb.val
+    if nw == 0 { nw = sat_usize(((nh * w) as f64) / (h as f64) + 0.5) }
+    if nh == 0 { nh = sat_usize(((nw * h) as f64) / (w as f64) + 0.5) }
+    let out_im = ops::resize(im, base::max_usize(nw, 1), base::max_usize(nh, 1))
+    return publish_picture(move out_im)
+  }
+  if op == 5 {
+    let turns = a / 90.0
+    let ti = sat_i64(turns)
+    if turns != (ti as f64) { return base::ERR_ARGUMENT }
+    let mut q = ti % 4
+    if q < 0 { q = q + 4 }
+    let out_im = ops::rotate(move im, q as u32)
+    return publish_picture(move out_im)
+  }
+  if op == 6 {
+    ops::mirror_in_place(inout im)
+    return publish_picture(move im)
+  }
+  if op == 8 {
+    let err = ops::blur(inout im, a as f32)
+    if err != base::ERR_OK { return err }
+    return publish_picture(move im)
+  }
+  if op == 9 {
+    ops::adjust_in_place(inout im, 0.0, 0.0, -1.0)
+    return publish_picture(move im)
+  }
+  if op == 10 {
+    ops::invert_in_place(inout im)
+    return publish_picture(move im)
+  }
+  if op == 12 {
+    let ra = whole_arg(a); let rb = whole_arg(b)
+    if !ra.ok || !rb.ok { return base::ERR_ARGUMENT }
+    let bw = base::max_usize(ra.val, 1)
+    let bh = if rb.val == 0 { bw } else { rb.val }
+    let to = ops::fitted(w, h, bw, bh)
+    if to.w == w && to.h == h { return publish_picture(move im) }
+    let out_im = ops::resize(im, to.w, to.h)
+    return publish_picture(move out_im)
+  }
+  if op == 13 {
+    let ra = whole_arg(a); let rb = whole_arg(b)
+    if !ra.ok || !rb.ok { return base::ERR_ARGUMENT }
+    let col = (sat_u64(c)) as u32
+    let tol = sat_u8(base::clamp_f64(d, 0.0, 255.0))
+    let err = ops::fill_in_place(
+      inout im, ra.val, rb.val,
+      ((col >> 24) & 0xff) as u8, ((col >> 16) & 0xff) as u8, ((col >> 8) & 0xff) as u8, (col & 0xff) as u8,
+      tol,
+    )
+    if err != base::ERR_OK { return err }
+    return publish_picture(move im)
+  }
+  if op == 18 {
+    let from = if aux0.len > 0 {
+      color::space_parse(aux0)
+    } else if aux1.len == 0 {
+      color::space_named("srgb")
+    } else {
+      color::space_named(aux1)
+    }
+    if !from.ok { return base::ERR_PROFILE }
+    let to = color::space_named(aux2)
+    if !to.ok { return base::ERR_PROFILE }
+    let mut to_icc = Buf<u8>::new()
+    let _ = color::profile(aux2, inout to_icc)
+    let mut side = Buf<u8>::new()
+    base::push_u32_le(inout side, aux2.len as u32)
+    side.extend_slice(aux2)
+    side.extend_slice(to_icc.as_slice())
+    publish_side(move side)
+    to_icc.free()
+    let fnm = color::space_name_id(from)
+    let tnm = color::space_name_id(to)
+    if !(fnm != base::SPACE_NONE && fnm == tnm) {
+      color::convert_in_place(inout im, from, to)
+    }
+    return publish_picture(move im)
+  }
+  if op == 19 {
+    let out_im = base::img_to_depth(move im, a == 16.0)
+    return publish_picture(move out_im)
+  }
+  // op == 11 (or default): adjust
+  ops::adjust_in_place(inout im, a as f32, b as f32, c as f32)
+  publish_picture(move im)
+}
+
+// Flint's stack is 64 KiB, and nothing stops a program that goes past its end: what is there is the
+// module's data. This array of zeros is the last of the data (the last function names it), so the
+// stack has a MiB, as Rust's has.
+const STACK: [983040]u8 = [0; 983040]
+
+@export
+pub fn stack_room() -> usize with { Ffi } { Ffi.slice_ptr(STACK) as usize }

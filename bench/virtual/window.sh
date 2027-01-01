@@ -7,7 +7,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../.."
-mote="${MOTE_BIN:-$root/compiler/target/debug/mote}"
+mote="${MOTE_BIN:-$root/build/mote}"
 out="$here/out/window"
 port=${PORT:-6430}
 mkdir -p "$out"

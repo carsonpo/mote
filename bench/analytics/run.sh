@@ -1,11 +1,11 @@
 #!/bin/bash
 # The log, the consumer, the store and the capture door of app.mote, timed (bench/README.md).
-# Uses the compiler of this tree (compiler/target/debug/mote unless MOTE_BIN says another) and a
+# Uses the compiler of this tree (build/mote unless MOTE_BIN says another) and a
 # data folder of its own, gone after. MOTE_LOG_SYNC=normal or full times those instead.
 # PG=1: the log and the store in Postgres instead, a cluster of the run's own (tests/pg_cluster.sh,
 # on 8446, `fsync` on: a commit waits for the disk, as the SQLite log's writes do), gone after.
 here="$(cd "$(dirname "$0")" && pwd)"
-mote="${MOTE_BIN:-$here/../../compiler/target/debug/mote}"
+mote="${MOTE_BIN:-$here/../../build/mote}"
 out="$(mktemp -d)"
 "$mote" build "$here/app.mote" --out "$out/dist" >/dev/null || exit 1
 sql=""

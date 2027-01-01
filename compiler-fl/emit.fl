@@ -1,0 +1,635 @@
+// compiler-fl/emit.fl — Interprocedural state-flow taint analysis (`compute_param_taint`),
+// top-level emit entry helpers, and end-to-end emitter test suite.
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "parse_base.fl" as pb
+use "parse.fl" as ps
+use "srcmap.fl" as sm
+use "ty_core.fl" as tc
+use "emit_scan.fl" as es
+use "emit_off.fl" as eo
+use "emit_css.fl" as ec
+use "emit_gen.fl" as eg
+use "emit_expr.fl" as ex
+use "view_prep.fl" as vp
+use "view.fl" as vw
+
+// ---------------------------------------------------------------------------
+// Interprocedural H030 parameter taint analysis (`compute_param_taint`)
+// ---------------------------------------------------------------------------
+
+linear struct TopFnRec {
+  name: StrBuf,
+  func_idx: usize,
+  is_pure: bool,
+}
+
+impl TopFnRec {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+fn find_top_fn(fns: Slice<TopFnRec>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < fns.len { if dg::slice_eq(fns[i].name.as_slice(), name) { return i as i64 }; i = i + 1 }
+  -1
+}
+
+fn taint_add(inout xs: Buf<eg::TaintedParam>, name: Slice<u8>, idx: usize) with { Alloc } {
+  let mut i: usize = 0
+  while i < xs.len {
+    if xs[i].idx == idx && dg::slice_eq(xs[i].name.as_slice(), name) { return }
+    i = i + 1
+  }
+  xs.push(eg::TaintedParam { name: mc::sb_of(name), idx: idx })
+}
+
+fn taint_has(xs: Slice<eg::TaintedParam>, name: Slice<u8>, idx: usize) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i].idx == idx && dg::slice_eq(xs[i].name.as_slice(), name) { return true }; i = i + 1 }
+  false
+}
+
+fn tv_clone(xs: Slice<StrBuf>) -> Buf<StrBuf> with { Alloc } {
+  let mut o = Buf<StrBuf>::with_cap(xs.len)
+  let mut i: usize = 0
+  while i < xs.len { o.push(mc::sb_of(xs[i].as_slice())); i = i + 1 }
+  o
+}
+
+fn tv_remove(inout xs: Buf<StrBuf>, name: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < xs.len {
+    if dg::slice_eq(xs[i].as_slice(), name) {
+      let last = xs.len - 1
+      if i != last && last < xs.len {
+        let tmp = mc::sb_of(xs[last].as_slice())
+        xs[i].clear(); xs[i].push_str(tmp.as_slice()); tmp.free()
+      }
+      match xs.pop() { Some(v) => v.free(), None => {} }
+      return
+    }
+    i = i + 1
+  }
+}
+
+fn expr_tainted(a: ast::AstArena, eid: u32, tv: Slice<StrBuf>, in_fn: bool, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID { return mc::strbuf_has(tv, ast::ast_slice(a, e.text)) }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_INDEX || e.kind == ast::EX_UNARY
+    || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    return expr_tainted(a, e.a, tv, in_fn, depth + 1)
+  }
+  if e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return expr_tainted(a, e.a, tv, in_fn, depth + 1) || expr_tainted(a, e.b, tv, in_fn, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return expr_tainted(a, e.b, tv, in_fn, depth + 1) || expr_tainted(a, e.c, tv, in_fn, depth + 1)
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize { if expr_tainted(a, ast::ast_id_at(a, e.list, i), tv, in_fn, depth + 1) { return true }; i = i + 1 }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && expr_tainted(a, a.obj_fields[fi].val, tv, in_fn, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_CALL {
+    if !in_fn {
+      if expr_tainted(a, e.a, tv, in_fn, depth + 1) { return true }
+      let mut i: usize = 0
+      while i < e.list.len as usize { if expr_tainted(a, ast::ast_id_at(a, e.list, i), tv, in_fn, depth + 1) { return true }; i = i + 1 }
+      return false
+    }
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+      let m = ast::ast_slice(a, a.exprs[cu].text)
+      if dg::slice_eq(m, "find") || dg::slice_eq(m, "filter") || dg::slice_eq(m, "at")
+        || dg::slice_eq(m, "slice") || dg::slice_eq(m, "concat") || dg::slice_eq(m, "values") || dg::slice_eq(m, "entries")
+      {
+        return expr_tainted(a, a.exprs[cu].a, tv, in_fn, depth + 1)
+      }
+    }
+  }
+  false
+}
+
+fn scan_taint_expr(
+  a: ast::AstArena, eid: u32, tv: Slice<StrBuf>, in_fn: bool,
+  top_fns: Slice<TopFnRec>, inout tainted: Buf<eg::TaintedParam>, depth: usize,
+) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_ID {
+      let fnm = ast::ast_slice(a, a.exprs[cu].text)
+      let tfi = find_top_fn(top_fns, fnm)
+      if tfi >= 0 {
+        let tfu = tfi as usize
+        if tfu < top_fns.len {
+          let fu = top_fns[tfu].func_idx
+          if fu < a.funcs.len {
+            let ps = a.funcs[fu].params
+            let mut i: usize = 0
+            while i < e.list.len as usize {
+              let pu = (ps.off as usize) + i
+              let is_mut = i < (ps.len as usize) && pu < a.params.len && a.params[pu].is_mut
+              if !is_mut && expr_tainted(a, ast::ast_id_at(a, e.list, i), tv, in_fn, 0) {
+                taint_add(inout tainted, fnm, i)
+              }
+              i = i + 1
+            }
+          }
+        }
+        let mut i: usize = 0
+        while i < e.list.len as usize { scan_taint_expr(a, ast::ast_id_at(a, e.list, i), tv, in_fn, top_fns, inout tainted, depth + 1); i = i + 1 }
+        return
+      }
+    }
+    scan_taint_expr(a, e.a, tv, in_fn, top_fns, inout tainted, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize { scan_taint_expr(a, ast::ast_id_at(a, e.list, i), tv, in_fn, top_fns, inout tainted, depth + 1); i = i + 1 }
+    return
+  }
+  if e.kind == ast::EX_ID {
+    let nm = ast::ast_slice(a, e.text)
+    let tfi = find_top_fn(top_fns, nm)
+    if tfi >= 0 {
+      let tfu = tfi as usize
+      if tfu < top_fns.len && top_fns[tfu].is_pure {
+        let fu = top_fns[tfu].func_idx
+        if fu < a.funcs.len {
+          let ps = a.funcs[fu].params
+          let mut i: usize = 0
+          while i < ps.len as usize {
+            let pu = (ps.off as usize) + i
+            if pu < a.params.len && !a.params[pu].is_mut { taint_add(inout tainted, nm, i) }
+            i = i + 1
+          }
+        }
+      }
+    }
+    return
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY {
+    scan_taint_expr(a, e.a, tv, in_fn, top_fns, inout tainted, depth + 1); return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    scan_taint_expr(a, e.a, tv, in_fn, top_fns, inout tainted, depth + 1)
+    scan_taint_expr(a, e.b, tv, in_fn, top_fns, inout tainted, depth + 1); return
+  }
+  if e.kind == ast::EX_COND {
+    scan_taint_expr(a, e.a, tv, in_fn, top_fns, inout tainted, depth + 1)
+    scan_taint_expr(a, e.b, tv, in_fn, top_fns, inout tainted, depth + 1)
+    scan_taint_expr(a, e.c, tv, in_fn, top_fns, inout tainted, depth + 1); return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize { scan_taint_expr(a, ast::ast_id_at(a, e.list, i), tv, in_fn, top_fns, inout tainted, depth + 1); i = i + 1 }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { scan_taint_expr(a, a.obj_fields[fi].val, tv, in_fn, top_fns, inout tainted, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code { scan_taint_expr(a, a.tpl_elems[ti].expr, tv, in_fn, top_fns, inout tainted, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_LAMBDA {
+    let mut inner = tv_clone(tv)
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let pu = (e.list.off as usize) + i
+      if pu < a.params.len { tv_remove(inout inner, ast::ast_slice(a, a.params[pu].name)) }
+      i = i + 1
+    }
+    scan_taint_expr(a, e.a, inner.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+    inner.free(); return
+  }
+  if e.kind == ast::EX_BLOCK {
+    let mut inner = tv_clone(tv)
+    scan_taint_stmts(a, e.list, inout inner, in_fn, top_fns, inout tainted, depth + 1)
+    inner.free()
+  }
+}
+
+fn scan_taint_stmts(
+  a: ast::AstArena, ss: ast::ListRef, inout tv: Buf<StrBuf>, in_fn: bool,
+  top_fns: Slice<TopFnRec>, inout tainted: Buf<eg::TaintedParam>, depth: usize,
+) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET {
+        scan_taint_expr(a, s.expr1, tv.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+        let nm = ast::ast_slice(a, s.name)
+        if expr_tainted(a, s.expr1, tv.as_slice(), in_fn, 0) { let _ = es::strset_add(inout tv, nm) }
+        else { tv_remove(inout tv, nm) }
+      } else if s.kind == ast::ST_ASSIGN {
+        scan_taint_expr(a, s.expr1, tv.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+        scan_taint_expr(a, s.expr2, tv.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+        let au = s.expr1 as usize
+        if au < a.exprs.len && a.exprs[au].kind == ast::EX_ID && expr_tainted(a, s.expr2, tv.as_slice(), in_fn, 0) {
+          let _ = es::strset_add(inout tv, ast::ast_slice(a, a.exprs[au].text))
+        }
+      } else if s.kind == ast::ST_EXPR || (s.kind == ast::ST_RETURN && s.expr1 != ast::NO_ID) {
+        scan_taint_expr(a, s.expr1, tv.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+      } else if s.kind == ast::ST_IF {
+        scan_taint_expr(a, s.expr1, tv.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+        let mut tv_t = tv_clone(tv.as_slice())
+        scan_taint_stmts(a, s.body1, inout tv_t, in_fn, top_fns, inout tainted, depth + 1); tv_t.free()
+        if s.has_else {
+          let mut tv_e = tv_clone(tv.as_slice())
+          scan_taint_stmts(a, s.body2, inout tv_e, in_fn, top_fns, inout tainted, depth + 1); tv_e.free()
+        }
+      } else if s.kind == ast::ST_FOR {
+        scan_taint_expr(a, s.expr1, tv.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+        let mut tv_b = tv_clone(tv.as_slice())
+        let v = ast::ast_slice(a, s.name)
+        if expr_tainted(a, s.expr1, tv.as_slice(), in_fn, 0) { let _ = es::strset_add(inout tv_b, v) }
+        else { tv_remove(inout tv_b, v) }
+        scan_taint_stmts(a, s.body1, inout tv_b, in_fn, top_fns, inout tainted, depth + 1); tv_b.free()
+      } else if s.kind == ast::ST_WHILE {
+        scan_taint_expr(a, s.expr1, tv.as_slice(), in_fn, top_fns, inout tainted, depth + 1)
+        let mut tv_b = tv_clone(tv.as_slice())
+        scan_taint_stmts(a, s.body1, inout tv_b, in_fn, top_fns, inout tainted, depth + 1); tv_b.free()
+      } else if s.kind == ast::ST_ATOMIC {
+        scan_taint_stmts(a, s.body1, inout tv, in_fn, top_fns, inout tainted, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn scan_taint_nodes(
+  a: ast::AstArena, ns: ast::ListRef, tv: Slice<StrBuf>,
+  top_fns: Slice<TopFnRec>, inout tainted: Buf<eg::TaintedParam>, depth: usize,
+) with { Alloc } {
+  if depth > 64 { return }
+  let mut cur = tv_clone(tv)
+  defer { cur.free() }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          if el.text_expr != ast::NO_ID { scan_taint_expr(a, el.text_expr, cur.as_slice(), false, top_fns, inout tainted, depth + 1) }
+          let mut ai: usize = 0
+          while ai < el.attrs.len as usize {
+            let au = (el.attrs.off as usize) + ai
+            if au < a.attrs.len { scan_taint_expr(a, a.attrs[au].val, cur.as_slice(), false, top_fns, inout tainted, depth + 1) }
+            ai = ai + 1
+          }
+          let mut pi: usize = 0
+          while pi < el.pseudo.len as usize {
+            let pu = (el.pseudo.off as usize) + pi
+            if pu < a.pseudos.len {
+              let pa = a.pseudos[pu].attrs
+              let mut pai: usize = 0
+              while pai < pa.len as usize {
+                let pau = (pa.off as usize) + pai
+                if pau < a.attrs.len { scan_taint_expr(a, a.attrs[pau].val, cur.as_slice(), false, top_fns, inout tainted, depth + 1) }
+                pai = pai + 1
+              }
+            }
+            pi = pi + 1
+          }
+          scan_taint_nodes(a, el.children, cur.as_slice(), top_fns, inout tainted, depth + 1)
+        }
+      } else if n.kind == ast::ND_TASK {
+        let mut inner = tv_clone(cur.as_slice())
+        scan_taint_stmts(a, n.list1, inout inner, false, top_fns, inout tainted, depth + 1); inner.free()
+      } else if n.kind == ast::ND_TIMER || n.kind == ast::ND_WATCH {
+        scan_taint_expr(a, n.expr1, cur.as_slice(), false, top_fns, inout tainted, depth + 1)
+        let mut inner = tv_clone(cur.as_slice())
+        scan_taint_stmts(a, n.list1, inout inner, false, top_fns, inout tainted, depth + 1); inner.free()
+      } else if n.kind == ast::ND_SHORTCUT {
+        scan_taint_expr(a, n.expr1, cur.as_slice(), false, top_fns, inout tainted, depth + 1)
+      } else if n.kind == ast::ND_LET {
+        scan_taint_expr(a, n.expr1, cur.as_slice(), false, top_fns, inout tainted, depth + 1)
+        let nm = ast::ast_slice(a, n.name)
+        if expr_tainted(a, n.expr1, cur.as_slice(), false, 0) { let _ = es::strset_add(inout cur, nm) }
+        else { tv_remove(inout cur, nm) }
+      } else if n.kind == ast::ND_ROUTE {
+        scan_taint_nodes(a, n.list1, cur.as_slice(), top_fns, inout tainted, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        scan_taint_expr(a, n.expr1, cur.as_slice(), false, top_fns, inout tainted, depth + 1)
+        scan_taint_nodes(a, n.list1, cur.as_slice(), top_fns, inout tainted, depth + 1)
+        scan_taint_nodes(a, n.list2, cur.as_slice(), top_fns, inout tainted, depth + 1)
+      } else if n.kind == ast::ND_FOR {
+        scan_taint_expr(a, n.expr1, cur.as_slice(), false, top_fns, inout tainted, depth + 1)
+        let mut inner = tv_clone(cur.as_slice())
+        let var = ast::ast_slice(a, n.name)
+        if expr_tainted(a, n.expr1, cur.as_slice(), false, 0) { let _ = es::strset_add(inout inner, var) }
+        else { tv_remove(inout inner, var) }
+        if n.expr2 != ast::NO_ID { scan_taint_expr(a, n.expr2, inner.as_slice(), false, top_fns, inout tainted, depth + 1) }
+        if n.virt_id != ast::NO_ID {
+          let vu = n.virt_id as usize
+          if vu < a.virtuals.len {
+            if a.virtuals[vu].size_expr != ast::NO_ID { scan_taint_expr(a, a.virtuals[vu].size_expr, inner.as_slice(), false, top_fns, inout tainted, depth + 1) }
+            if a.virtuals[vu].sticky_expr != ast::NO_ID { scan_taint_expr(a, a.virtuals[vu].sticky_expr, inner.as_slice(), false, top_fns, inout tainted, depth + 1) }
+          }
+        }
+        scan_taint_nodes(a, n.list1, inner.as_slice(), top_fns, inout tainted, depth + 1)
+        inner.free()
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn compute_param_taint(inout g: eg::Gen, a: ast::AstArena, body_id: u32) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let view = a.bodies[bi].view
+
+  let mut non_plain = Buf<StrBuf>::new()
+  defer { non_plain.free() }
+  let mut has_any_state = false
+  let mut top_fns = Buf<TopFnRec>::new()
+  defer { top_fns.free() }
+
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_STATE {
+        if !eg::g_pos_in(g.plain.as_slice(), dg::pos_new(it.pos_line, it.pos_col)) {
+          let _ = es::strset_add(inout non_plain, ast::ast_slice(a, it.name))
+          has_any_state = true
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        let cbi = it.ref1 as usize
+        if cbi < a.bodies.len {
+          let citems = a.bodies[cbi].items
+          let mut ci: usize = 0
+          while ci < citems.len as usize {
+            let ciu = ast::ast_id_at(a, citems, ci) as usize
+            if ciu < a.items.len && a.items[ciu].kind == ast::IT_STATE {
+              if !eg::g_pos_in(g.plain.as_slice(), dg::pos_new(a.items[ciu].pos_line, a.items[ciu].pos_col)) {
+                has_any_state = true; break
+              }
+            }
+            ci = ci + 1
+          }
+        }
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len {
+          top_fns.push(TopFnRec { name: mc::sb_of(ast::ast_slice(a, a.funcs[fu].name)), func_idx: fu, is_pure: a.funcs[fu].is_pure })
+        }
+      }
+    }
+    i = i + 1
+  }
+  if !has_any_state { return }
+
+  let mut root_tv = tv_clone(non_plain.as_slice())
+  defer { root_tv.free() }
+  let mut guard: usize = 0
+  while guard < 128 {
+    let before = root_tv.len
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_DERIVE {
+        if expr_tainted(a, a.items[iu].ref1, root_tv.as_slice(), false, 0) {
+          let _ = es::strset_add(inout root_tv, ast::ast_slice(a, a.items[iu].name))
+        }
+      }
+      i = i + 1
+    }
+    if root_tv.len == before { break }
+    guard = guard + 1
+  }
+
+  let mut tainted = Buf<eg::TaintedParam>::new()
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_STATE || it.kind == ast::IT_RESOURCE {
+        scan_taint_expr(a, it.ref2, root_tv.as_slice(), false, top_fns.as_slice(), inout tainted, 0)
+      } else if it.kind == ast::IT_DERIVE {
+        scan_taint_expr(a, it.ref1, root_tv.as_slice(), false, top_fns.as_slice(), inout tainted, 0)
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && !a.funcs[fu].is_pure {
+          let mut tv = tv_clone(root_tv.as_slice())
+          let ps = a.funcs[fu].params
+          let mut pi: usize = 0
+          while pi < ps.len as usize {
+            let pu = (ps.off as usize) + pi
+            if pu < a.params.len { tv_remove(inout tv, ast::ast_slice(a, a.params[pu].name)) }
+            pi = pi + 1
+          }
+          scan_taint_stmts(a, a.funcs[fu].body, inout tv, false, top_fns.as_slice(), inout tainted, 0)
+          tv.free()
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        let cbi = it.ref1 as usize
+        if cbi < a.bodies.len {
+          let mut ctv = tv_clone(root_tv.as_slice())
+          let mut pi: usize = 0
+          while pi < it.list.len as usize {
+            let pu = (it.list.off as usize) + pi
+            if pu < a.params.len { let _ = es::strset_add(inout ctv, ast::ast_slice(a, a.params[pu].name)) }
+            pi = pi + 1
+          }
+          let citems = a.bodies[cbi].items
+          let mut ci: usize = 0
+          while ci < citems.len as usize {
+            let ciu = ast::ast_id_at(a, citems, ci) as usize
+            if ciu < a.items.len && a.items[ciu].kind == ast::IT_STATE {
+              let snm = ast::ast_slice(a, a.items[ciu].name)
+              if !eg::g_pos_in(g.plain.as_slice(), dg::pos_new(a.items[ciu].pos_line, a.items[ciu].pos_col)) {
+                let _ = es::strset_add(inout ctv, snm)
+              } else { tv_remove(inout ctv, snm) }
+            }
+            ci = ci + 1
+          }
+          let mut cguard: usize = 0
+          while cguard < 64 {
+            let before = ctv.len
+            ci = 0
+            while ci < citems.len as usize {
+              let ciu = ast::ast_id_at(a, citems, ci) as usize
+              if ciu < a.items.len && a.items[ciu].kind == ast::IT_DERIVE {
+                if expr_tainted(a, a.items[ciu].ref1, ctv.as_slice(), false, 0) {
+                  let _ = es::strset_add(inout ctv, ast::ast_slice(a, a.items[ciu].name))
+                }
+              }
+              ci = ci + 1
+            }
+            if ctv.len == before { break }
+            cguard = cguard + 1
+          }
+          ci = 0
+          while ci < citems.len as usize {
+            let ciu = ast::ast_id_at(a, citems, ci) as usize
+            if ciu < a.items.len {
+              let cit = a.items[ciu]
+              if cit.kind == ast::IT_STATE || cit.kind == ast::IT_RESOURCE {
+                scan_taint_expr(a, cit.ref2, ctv.as_slice(), false, top_fns.as_slice(), inout tainted, 0)
+              } else if cit.kind == ast::IT_DERIVE {
+                scan_taint_expr(a, cit.ref1, ctv.as_slice(), false, top_fns.as_slice(), inout tainted, 0)
+              } else if cit.kind == ast::IT_FUNC {
+                let cfu = cit.ref1 as usize
+                if cfu < a.funcs.len {
+                  let mut tv = tv_clone(ctv.as_slice())
+                  scan_taint_stmts(a, a.funcs[cfu].body, inout tv, a.funcs[cfu].is_pure, top_fns.as_slice(), inout tainted, 0)
+                  tv.free()
+                }
+              }
+            }
+            ci = ci + 1
+          }
+          scan_taint_nodes(a, a.bodies[cbi].view, ctv.as_slice(), top_fns.as_slice(), inout tainted, 0)
+          ctv.free()
+        }
+      }
+    }
+    i = i + 1
+  }
+  scan_taint_nodes(a, view, root_tv.as_slice(), top_fns.as_slice(), inout tainted, 0)
+
+  guard = 0
+  while guard < 128 {
+    let before = tainted.len
+    i = 0
+    while i < top_fns.len {
+      if top_fns[i].is_pure {
+        let fu = top_fns[i].func_idx
+        if fu < a.funcs.len {
+          let fname = top_fns[i].name.as_slice()
+          let mut tv = tv_clone(root_tv.as_slice())
+          let ps = a.funcs[fu].params
+          let mut pi: usize = 0
+          while pi < ps.len as usize {
+            let pu = (ps.off as usize) + pi
+            if pu < a.params.len {
+              let pnm = ast::ast_slice(a, a.params[pu].name)
+              if !a.params[pu].is_mut && taint_has(tainted.as_slice(), fname, pi) {
+                let _ = es::strset_add(inout tv, pnm)
+              } else { tv_remove(inout tv, pnm) }
+            }
+            pi = pi + 1
+          }
+          scan_taint_stmts(a, a.funcs[fu].body, inout tv, true, top_fns.as_slice(), inout tainted, 0)
+          tv.free()
+        }
+      }
+      i = i + 1
+    }
+    if tainted.len == before { break }
+    guard = guard + 1
+  }
+
+  g.tainted_params.clear()
+  i = 0
+  while i < tainted.len { g.tainted_params.push(eg::TaintedParam { name: mc::sb_of(tainted[i].name.as_slice()), idx: tainted[i].idx }); i = i + 1 }
+  tainted.free()
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end emitter test
+// ---------------------------------------------------------------------------
+
+test "emit_full_page_view_css_and_settle" {
+  provide { Alloc, Fs, Ffi } {
+    let src = "state count = 0\nstate items = [\"a\", \"b\"]\nderive doubled = count * 2\n\naction inc\n  count += 1\n  items.push(\"c\")\n\ncomponent Badge(label)\n  text label padding=4 color=accent\n    hover opacity=0.8\n\ncolumn gap=8\n  Badge label=doubled\n  button \"Add\" press=inc\n  for x in items\n    text x\n  if count > 0\n    text \"positive\"\n"
+    let mut p = pb::parser_in_file(src, 0)
+    defer { p.drop() }
+    let bid = ps::parse_body(inout p)
+    check p.errs.items.len == 0
+
+    let mut g = eg::gen_new()
+    defer { g.drop() }
+    let locs = es::local_names(p.ast, bid)
+    let mut li: usize = 0
+    while li < locs.len { g.locals.push(mc::sb_of(locs[li].as_slice())); li = li + 1 }
+    locs.free()
+    es::find_actions(p.ast, bid, inout g.actions)
+    compute_param_taint(inout g, p.ast, bid)
+
+    let mut js = StrBuf::new()
+    defer { js.free() }
+    let bi = bid as usize
+    check bi < p.ast.bodies.len
+    vw::emit_items(inout g, p.ast, p.ast.bodies[bi].items, inout js)
+    vw::v_nodes(inout g, p.ast, p.ast.bodies[bi].view, "r", inout js)
+    eg::g_settle(inout g)
+
+    let stripped = sm::strip(js.as_slice())
+    defer { stripped.drop() }
+    let out = stripped.text.as_slice()
+    check g.errs.items.len == 0
+    check str_contains(out, "const $count=S(0);")
+    check str_contains(out, "const $doubled=D(()=>($count.v*2));")
+    check str_contains(out, "function $inc(){$count.v+=1;$items.v.push(\"c\");$items.n();}")
+    check str_contains(out, "function $Badge(p){")
+    check str_contains(out, "L(")
+    check str_contains(out, "I(")
+
+    let css = ec::css_render(g.css)
+    defer { css.free() }
+    check str_contains(css.as_slice(), "--accent:")
+    check str_contains(css.as_slice(), ":hover{opacity:0.8}")
+    check str_contains(css.as_slice(), "gap:8px")
+
+    // Watch cycle detection test (H100)
+    let cyc_src = "state a = 0\nwatch a\n  a += 1\ntext a\n"
+    let mut p2 = pb::parser_in_file(cyc_src, 0)
+    defer { p2.drop() }
+    let bid2 = ps::parse_body(inout p2)
+    check p2.errs.items.len == 0
+    let mut g2 = eg::gen_new()
+    defer { g2.drop() }
+    let mut js2 = StrBuf::new()
+    defer { js2.free() }
+    let bi2 = bid2 as usize
+    check bi2 < p2.ast.bodies.len
+    vw::emit_items(inout g2, p2.ast, p2.ast.bodies[bi2].items, inout js2)
+    vw::v_nodes(inout g2, p2.ast, p2.ast.bodies[bi2].view, "r", inout js2)
+    eg::g_settle(inout g2)
+    check g2.errs.items.len == 1
+    check dg::slice_eq(dg::diags_slice(g2.errs, g2.errs.items[0].id), "H100")
+  }
+}

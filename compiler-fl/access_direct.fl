@@ -1,0 +1,421 @@
+// compiler-fl/access_direct.fl — Direct AST walker for server/action/hook data and network effects.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rules.fl" as mr
+use "routes.fl" as rt
+use "c3.fl" as c3
+use "listen.fl" as ls
+use "access_who.fl" as aw
+use "access_dnf.fl" as ad
+use "access_shape.fl" as ash
+use "access_types.fl" as at
+
+pub fn expr_uses_any(a: ast::AstArena, eid: u32, names: Slice<StrBuf>) -> bool with { Alloc } {
+  let mut hit = false
+  let all = ast::walk_ids(a, eid)
+  let mut k: usize = 0
+  while k < all.len {
+    let u = all[k] as usize
+    k = k + 1
+    if u < a.exprs.len {
+      let e = a.exprs[u]
+      if e.kind == ast::EX_ID && mc::strbuf_has(names, ast::ast_slice(a, e.text)) { hit = true }
+    }
+  }
+  all.free()
+  hit
+}
+
+
+pub fn collect_given_lets(a: ast::AstArena, lr: ast::ListRef, given: Slice<StrBuf>, inout more: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < lr.len as usize {
+    let sid = ast::ast_id_at(a, lr, i)
+    let su = sid as usize
+    if su < a.stmts.len {
+      let st = a.stmts[su]
+      if st.kind == ast::ST_LET {
+        let n = ast::ast_slice(a, st.name)
+        if !mc::strbuf_has(given, n) && expr_uses_any(a, st.expr1, given) {
+          more.push(mc::sb_of(n))
+        }
+      } else if st.kind == ast::ST_IF {
+        collect_given_lets(a, st.body1, given, inout more, depth + 1)
+        if st.has_else { collect_given_lets(a, st.body2, given, inout more, depth + 1) }
+      } else if st.kind == ast::ST_FOR || st.kind == ast::ST_WHILE || st.kind == ast::ST_ATOMIC {
+        collect_given_lets(a, st.body1, given, inout more, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn program_of_expr(a: ast::AstArena, eid: u32) -> StrBuf with { Alloc } {
+  if eid != ast::NO_ID {
+    let u = eid as usize
+    if u < a.exprs.len && a.exprs[u].kind == ast::EX_ARRAY && a.exprs[u].list.len > 0 {
+      let p0 = ast::ast_id_at(a, a.exprs[u].list, 0)
+      let p0u = p0 as usize
+      if p0u < a.exprs.len && a.exprs[p0u].kind == ast::EX_STR {
+        let mut s = StrBuf::new()
+        s.push_byte(34); s.push_str(ast::ast_slice(a, a.exprs[p0u].text)); s.push_byte(34)
+        return s
+      }
+    }
+  }
+  mc::sb_of("(a program chosen as it runs)")
+}
+
+pub fn target_of_args(a: ast::AstArena, args: ast::ListRef, is_tcp: bool) -> StrBuf with { Alloc } {
+  let what = if is_tcp { "a host" } else { "an address" }
+  let noun = if is_tcp { "host" } else { "address" }
+  let mut place = StrBuf::new()
+  if args.len > 0 {
+    let a0 = ast::ast_id_at(a, args, 0)
+    let a0u = a0 as usize
+    if a0u < a.exprs.len {
+      let e0 = a.exprs[a0u]
+      if e0.kind == ast::EX_STR {
+        place.push_str(ast::ast_slice(a, e0.text))
+      } else if e0.kind == ast::EX_CALL {
+        let fu = e0.a as usize
+        let is_env = fu < a.exprs.len && a.exprs[fu].kind == ast::EX_ID
+          && (dg::slice_eq(ast::ast_slice(a, a.exprs[fu].text), "env")
+            || dg::slice_eq(ast::ast_slice(a, a.exprs[fu].text), "secret"))
+        if is_env && e0.list.len > 0 {
+          let k0 = ast::ast_id_at(a, e0.list, 0)
+          let k0u = k0 as usize
+          if k0u < a.exprs.len && a.exprs[k0u].kind == ast::EX_STR {
+            place.push_str("(the "); place.push_str(noun); place.push_str(" in ")
+            place.push_str(ast::ast_slice(a, a.exprs[k0u].text)); place.push_byte(41)
+          }
+        }
+      }
+    }
+  }
+  if place.len() == 0 {
+    place.push_byte(40); place.push_str(what); place.push_str(" chosen as it runs)")
+  }
+  if !is_tcp { return place }
+  let mut port = StrBuf::new()
+  if args.len > 1 {
+    let a1 = ast::ast_id_at(a, args, 1)
+    let a1u = a1 as usize
+    if a1u < a.exprs.len && a.exprs[a1u].kind == ast::EX_NUM {
+      port.push_str(ast::ast_slice(a, a.exprs[a1u].text))
+    }
+  }
+  if port.len() == 0 { port.push_str("(a port chosen as it runs)") }
+  let mut tls = false
+  if args.len > 2 {
+    let a2 = ast::ast_id_at(a, args, 2)
+    let a2u = a2 as usize
+    if a2u < a.exprs.len && a.exprs[a2u].kind == ast::EX_OBJECT {
+      let fl = a.exprs[a2u].list
+      let mut fi: usize = 0
+      while fi < fl.len as usize {
+        let ofi = (fl.off as usize) + fi
+        if ofi < a.obj_fields.len && dg::slice_eq(ast::ast_slice(a, a.obj_fields[ofi].key), "tls") {
+          let vu = a.obj_fields[ofi].val as usize
+          if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_BOOL && a.exprs[vu].bval { tls = true }
+        }
+        fi = fi + 1
+      }
+    }
+  }
+  let mut out = StrBuf::new()
+  out.push_str(place.as_slice()); out.push_byte(58); out.push_str(port.as_slice())
+  if tls { out.push_str(" (TLS)") }
+  place.free(); port.free()
+  out
+}
+
+pub fn is_models_of_call(a: ast::AstArena, eid: u32) -> bool {
+  let u = eid as usize
+  if u >= a.exprs.len || a.exprs[u].kind != ast::EX_MEMBER { return false }
+  if !dg::slice_eq(ast::ast_slice(a, a.exprs[u].text), "of") { return false }
+  let ou = a.exprs[u].a as usize
+  ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[ou].text), "models")
+}
+
+pub fn is_auth_effect(op: Slice<u8>) -> bool {
+  dg::slice_eq(op, "setPassword") || dg::slice_eq(op, "signInAs") || dg::slice_eq(op, "signOutAll")
+    || dg::slice_eq(op, "signUp") || dg::slice_eq(op, "signIn") || dg::slice_eq(op, "signOut")
+    || dg::slice_eq(op, "as") || dg::slice_eq(op, "create") || dg::slice_eq(op, "setEmail")
+    || dg::slice_eq(op, "setVerified") || dg::slice_eq(op, "secondFactor") || dg::slice_eq(op, "secondPassed")
+    || dg::slice_eq(op, "keyMake") || dg::slice_eq(op, "keyRevoke") || dg::slice_eq(op, "token")
+    || dg::slice_eq(op, "rotateKeys") || dg::slice_eq(op, "importUsers")
+}
+
+pub fn is_fs_disk_op(op: Slice<u8>) -> bool {
+  dg::slice_eq(op, "write") || dg::slice_eq(op, "append") || dg::slice_eq(op, "writer")
+    || dg::slice_eq(op, "move") || dg::slice_eq(op, "mkdir") || dg::slice_eq(op, "folder")
+    || dg::slice_eq(op, "text") || dg::slice_eq(op, "bytes") || dg::slice_eq(op, "open")
+    || dg::slice_eq(op, "list") || dg::slice_eq(op, "entries") || dg::slice_eq(op, "exists")
+    || dg::slice_eq(op, "info") || dg::slice_eq(op, "del")
+}
+
+pub fn is_fs_write_op(op: Slice<u8>) -> bool {
+  dg::slice_eq(op, "write") || dg::slice_eq(op, "append") || dg::slice_eq(op, "del")
+    || dg::slice_eq(op, "move") || dg::slice_eq(op, "mkdir")
+}
+
+pub linear struct DirectCtx {
+  pub fns: Buf<StrBuf>,
+  pub externs: Buf<StrBuf>,
+  pub given: Buf<StrBuf>,
+}
+
+impl DirectCtx {
+  fn drop(move self) with { Alloc } {
+    self.fns.free()
+    self.externs.free()
+    self.given.free()
+  }
+}
+
+/// What one expression does by itself; `direct_walk_stmts` asks it of every one there is.
+fn direct_expr(a: ast::AstArena, schema: mc::Schema, dctx: DirectCtx, eid: u32, inout does: at::Does) with { Alloc } {
+  if eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if mc::strbuf_has(dctx.fns.as_slice(), n) { aw::add_unique_sorted(inout does.calls, n) }
+    else if mc::strbuf_has(dctx.externs.as_slice(), n) {
+      let mut s = StrBuf::new(); s.push_str("calls `"); s.push_str(n); s.push_str("` on another back end")
+      aw::add_unique_sorted(inout does.effects, s.as_slice()); s.free()
+    }
+    return
+  }
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len {
+      let ce = a.exprs[cu]
+      if ce.kind == ast::EX_ID {
+        let f = ast::ast_slice(a, ce.text)
+        if dg::slice_eq(f, "fail") { does.fails = does.fails + 1 }
+        else if dg::slice_eq(f, "emit") || dg::slice_eq(f, "emitTo") {
+          let arg_i: usize = if dg::slice_eq(f, "emit") { 0 } else { 1 }
+          if arg_i < e.list.len as usize {
+            let aid = ast::ast_id_at(a, e.list, arg_i)
+            let au = aid as usize
+            if au < a.exprs.len && a.exprs[au].kind == ast::EX_STR {
+              let mut em = StrBuf::new()
+              em.push_str(f); em.push_str(" \""); em.push_str(ast::ast_slice(a, a.exprs[au].text)); em.push_byte(34)
+              aw::add_unique_sorted(inout does.emits, em.as_slice()); em.free()
+            }
+          }
+          aw::add_unique_sorted(inout does.effects, f)
+        }
+      } else if ce.kind == ast::EX_MEMBER {
+        let op = ast::ast_slice(a, ce.text)
+        let ou = ce.a as usize
+        if ou < a.exprs.len {
+          let oe = a.exprs[ou]
+          if oe.kind == ast::EX_ID {
+            let ns = ast::ast_slice(a, oe.text)
+            if at::is_kept_model(schema, ns) && (at::is_read_op(op) || at::is_write_op(op)) {
+              at::does_add_op(inout does, ns, op, false)
+              if dg::slice_eq(op, "one") && e.list.len > 0 {
+                let a0u = ast::ast_id_at(a, e.list, 0) as usize
+                if a0u < a.exprs.len && a.exprs[a0u].kind == ast::EX_OBJECT && a.exprs[a0u].list.len == 1 {
+                  let ofi = a.exprs[a0u].list.off as usize
+                  if ofi < a.obj_fields.len {
+                    let k = ast::ast_slice(a, a.obj_fields[ofi].key)
+                    if k.len > 0 && expr_uses_any(a, a.obj_fields[ofi].val, dctx.given.as_slice()) {
+                      at::does_add_lookup(inout does, ns, k)
+                    }
+                  }
+                }
+              }
+            } else if dg::slice_eq(ns, "auth") {
+              if dg::slice_eq(op, "me") { does.asks = true }
+              else if is_auth_effect(op) || dg::slice_eq(op, "list") || dg::slice_eq(op, "sessions") {
+                let mut ef = StrBuf::new(); ef.push_str("auth."); ef.push_str(op)
+                aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free()
+              }
+            } else if (dg::slice_eq(ns, "app") && (dg::slice_eq(op, "info") || dg::slice_eq(op, "access")))
+              || (dg::slice_eq(ns, "models") && dg::slice_eq(op, "list"))
+            {
+              let mut ef = StrBuf::new(); ef.push_str(ns); ef.push_byte(46); ef.push_str(op)
+              aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free()
+            } else if dg::slice_eq(ns, "proc") {
+              if dg::slice_eq(op, "run") || dg::slice_eq(op, "start") {
+                let a0 = if e.list.len > 0 { ast::ast_id_at(a, e.list, 0) } else { ast::NO_ID }
+                let prog = program_of_expr(a, a0)
+                let mut ef = StrBuf::new(); ef.push_str("proc."); ef.push_str(op); ef.push_byte(32); ef.push_str(prog.as_slice())
+                aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free(); prog.free()
+              } else {
+                let mut ef = StrBuf::new(); ef.push_str("proc."); ef.push_str(op)
+                aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free()
+              }
+            } else if dg::slice_eq(ns, "tcp") && dg::slice_eq(op, "open") {
+              let tgt = target_of_args(a, e.list, true)
+              let mut ef = StrBuf::new(); ef.push_str("tcp.open "); ef.push_str(tgt.as_slice())
+              aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free(); tgt.free()
+            } else if dg::slice_eq(ns, "ws") && dg::slice_eq(op, "open") {
+              let tgt = target_of_args(a, e.list, false)
+              let mut ef = StrBuf::new(); ef.push_str("ws.open "); ef.push_str(tgt.as_slice())
+              aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free(); tgt.free()
+            } else if dg::slice_eq(ns, "net") {
+              let mut ef = StrBuf::new(); ef.push_str("net."); ef.push_str(op)
+              aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free()
+            } else if (dg::slice_eq(ns, "notify") && dg::slice_eq(op, "send"))
+              || (dg::slice_eq(ns, "sql") && (dg::slice_eq(op, "run") || dg::slice_eq(op, "batch")))
+              || (dg::slice_eq(ns, "files") && (dg::slice_eq(op, "keep") || dg::slice_eq(op, "derive")))
+              || (dg::slice_eq(ns, "fs") && is_fs_write_op(op))
+            {
+              let mut ef = StrBuf::new(); ef.push_str(ns); ef.push_byte(46); ef.push_str(op)
+              aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free()
+            }
+            // Disk checks
+            if dg::slice_eq(ns, "fs") && is_fs_disk_op(op) {
+              aw::add_unique_sorted(inout does.disk, "fs")
+            } else if dg::slice_eq(ns, "sql") && dg::slice_eq(op, "open") {
+              aw::add_unique_sorted(inout does.disk, "sql")
+            } else if dg::slice_eq(ns, "files") && dg::slice_eq(op, "path") {
+              aw::add_unique_sorted(inout does.disk, "files-path")
+            } else if dg::slice_eq(ns, "net") {
+              let mut has_to = false
+              let mut ai: usize = 0
+              while ai < e.list.len as usize {
+                let au = ast::ast_id_at(a, e.list, ai) as usize
+                if au < a.exprs.len && a.exprs[au].kind == ast::EX_OBJECT {
+                  let fl = a.exprs[au].list
+                  let mut fi: usize = 0
+                  while fi < fl.len as usize {
+                    let ofi = (fl.off as usize) + fi
+                    if ofi < a.obj_fields.len && dg::slice_eq(ast::ast_slice(a, a.obj_fields[ofi].key), "to") {
+                      has_to = true
+                    }
+                    fi = fi + 1
+                  }
+                }
+                ai = ai + 1
+              }
+              if has_to { aw::add_unique_sorted(inout does.disk, "net-to") }
+            }
+          } else if oe.kind == ast::EX_CALL {
+            let c2u = oe.a as usize
+            if c2u < a.exprs.len && a.exprs[c2u].kind == ast::EX_MEMBER {
+              let word = ast::ast_slice(a, a.exprs[c2u].text)
+              let tu = a.exprs[c2u].a as usize
+              if tu < a.exprs.len && a.exprs[tu].kind == ast::EX_ID && dg::slice_eq(word, "as") {
+                let t = ast::ast_slice(a, a.exprs[tu].text)
+                if at::is_kept_model(schema, t) {
+                  at::does_add_op(inout does, t, op, true)
+                  does.asks = true
+                }
+              }
+              let as_me = dg::slice_eq(word, "as") && tu < a.exprs.len && a.exprs[tu].kind == ast::EX_CALL
+                && is_models_of_call(a, a.exprs[tu].a)
+              if !dg::slice_eq(op, "as") && (as_me || is_models_of_call(a, oe.a)) {
+                let mut ef = StrBuf::new()
+                if at::is_write_op(op) { ef.push_str("writes") } else { ef.push_str("reads") }
+                ef.push_str(" any model, chosen as it runs (`models.of`), ")
+                if as_me { ef.push_str("under its rules, as me") } else { ef.push_str("with no rule asked") }
+                aw::add_unique_sorted(inout does.effects, ef.as_slice()); ef.free()
+                if as_me { does.asks = true }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn direct_walk_stmts(a: ast::AstArena, schema: mc::Schema, dctx: DirectCtx, lr: ast::ListRef, inout does: at::Does) with { Alloc } {
+  let all = ast::walk_stmts_ids(a, lr)
+  let mut i: usize = 0
+  while i < all.len { direct_expr(a, schema, dctx, all[i], inout does); i = i + 1 }
+  all.free()
+}
+
+pub fn answers_file_stmts(a: ast::AstArena, lr: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < lr.len as usize {
+    let su = ast::ast_id_at(a, lr, i) as usize
+    if su < a.stmts.len {
+      let st = a.stmts[su]
+      if st.kind == ast::ST_RETURN && st.expr1 != ast::NO_ID {
+        let eu = st.expr1 as usize
+        if eu < a.exprs.len && a.exprs[eu].kind == ast::EX_OBJECT {
+          let fl = a.exprs[eu].list
+          let mut has_file = false
+          let mut has_folder = false
+          let mut fi: usize = 0
+          while fi < fl.len as usize {
+            let ofi = (fl.off as usize) + fi
+            if ofi < a.obj_fields.len {
+              let k = ast::ast_slice(a, a.obj_fields[ofi].key)
+              if dg::slice_eq(k, "file") { has_file = true }
+              if dg::slice_eq(k, "folder") { has_folder = true }
+            }
+            fi = fi + 1
+          }
+          if has_file && !has_folder { return true }
+        }
+      } else if st.kind == ast::ST_IF {
+        if answers_file_stmts(a, st.body1, depth + 1) { return true }
+        if st.has_else && answers_file_stmts(a, st.body2, depth + 1) { return true }
+      } else if st.kind == ast::ST_FOR || st.kind == ast::ST_WHILE || st.kind == ast::ST_ATOMIC {
+        if answers_file_stmts(a, st.body1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn direct_of(
+  a: ast::AstArena,
+  params: ast::ListRef,
+  body: ast::ListRef,
+  schema: mc::Schema,
+  fns: Slice<StrBuf>,
+  externs: Slice<StrBuf>,
+) -> at::Does with { Alloc } {
+  let mut given = Buf<StrBuf>::new()
+  let mut pi: usize = 0
+  while pi < params.len as usize {
+    let p_idx = (params.off as usize) + pi
+    if p_idx < a.params.len { given.push(mc::sb_of(ast::ast_slice(a, a.params[p_idx].name))) }
+    pi = pi + 1
+  }
+  let mut pass: usize = 0
+  while pass < 4 {
+    let mut more = Buf<StrBuf>::new()
+    collect_given_lets(a, body, given.as_slice(), inout more, 0)
+    if more.len == 0 { more.free(); break }
+    let mut mi: usize = 0
+    while mi < more.len { given.push(mc::sb_of(more[mi].as_slice())); mi = mi + 1 }
+    more.free()
+    pass = pass + 1
+  }
+  let mut fn_cl = Buf<StrBuf>::with_cap(fns.len)
+  let mut i: usize = 0
+  while i < fns.len { fn_cl.push(mc::sb_of(fns[i].as_slice())); i = i + 1 }
+  let mut ex_cl = Buf<StrBuf>::with_cap(externs.len)
+  i = 0
+  while i < externs.len { ex_cl.push(mc::sb_of(externs[i].as_slice())); i = i + 1 }
+  let dctx = DirectCtx { fns: fn_cl, externs: ex_cl, given: given }
+  let mut does = at::does_new()
+  direct_walk_stmts(a, schema, dctx, body, inout does)
+  if answers_file_stmts(a, body, 0) { aw::add_unique_sorted(inout does.disk, "route-file") }
+  dctx.drop()
+  does
+}
+
+// ---------------------------------------------------------------------------
+// Whole-body page scan (asked models + page_fields counts)
+// ---------------------------------------------------------------------------

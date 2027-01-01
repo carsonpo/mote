@@ -1,7 +1,7 @@
 # Mote: the docs
 
 Mote is a language for apps that run in a browser: one file is the whole
-app, its pages, back end, data and sign-in, and one Rust binary with no
+app, its pages, back end, data and sign-in, and one binary with no
 dependencies compiles it. This page is the map of its docs. Start with
 [card.md](card.md) (the language in brief: most programs can be written from
 it), then come here to find the page with the whole story. Every component
@@ -11,14 +11,20 @@ and battery is live, with its source beside it, in the playground at
 ## Getting started
 
 ```sh
-rustup target add wasm32-unknown-unknown  # once
-cargo install --path compiler   # in a checkout of the repository
+# in a checkout of the repository
+git clone https://github.com/carsonpo/flint ../flint        # the language the compiler is written in
+(cd ../flint && cargo build --release)                      # (building Flint itself needs Rust)
+export FLINT_BIN=$PWD/../flint/target/release/flint
+./build.sh && ./build.sh compiler                           # the batteries, then build/mote
+export PATH="$PWD/build:$PATH"                              # `mote` on your PATH
+
 mote editor vscode              # or cursor, neovim, helix, …
 mote dev app.mote               # serve it, reload on save
 ```
 
-The compiler is Rust; it builds its batteries to wasm, hence the target.
-[Bun](https://bun.sh) runs the back end of a program that has one (`server
+The compiler and its batteries are written in
+[Flint](https://github.com/carsonpo/flint), so building them needs that and
+[Bun](https://bun.sh). Bun also runs the back end of a program that has one (`server
 fn`, `model`); `mote dev` starts it for you. Nothing else is installed:
 there is no package to fetch. [cli.md](cli.md) has every command,
 [editor-plugin.md](editor-plugin.md) what the editor then does.
@@ -49,7 +55,7 @@ mote dev app.mote                serves it and reloads on save
   app.mote  (+ files it uses, assets/, public/, agents.mote)
       │
       ▼
-  the compiler  (compiler/, Rust, one binary: `mote`)
+  the compiler  (compiler-fl/, Flint, one binary: `mote`)
       │   lex → parse → check types → emit JavaScript and HTML
       │   picks the runtime parts, kit components, batteries and icons the program uses
       ▼
@@ -58,14 +64,14 @@ mote dev app.mote                serves it and reloads on save
   dist/…                     manifest, service worker, icons, assets (an installable, offline app)
 ```
 
-- **The compiler** (`compiler/src/*.rs`) checks the whole program before it
+- **The compiler** (`compiler-fl/*.fl`) checks the whole program before it
   writes anything, and its messages say what to write instead.
 - **The runtime** (`runtime/`) is what a page runs on: a small reactive
   core (signals and effects), the DOM helpers, events, storage, widgets. It
   is written in Mote's own runtime dialect and compiled by the compiler. It
   is divided into *parts*; a page carries only the parts its program needs.
 - **Batteries** (`batteries/`) are the heavy pieces of the standard
-  library, written in Rust and compiled to wasm: picture codecs, zip, workbooks,
+  library, written in Flint and compiled to wasm: picture codecs, zip, workbooks,
   argon2, MP4, code scanning, full-text search, syntax trees, fonts. They run in
   workers, never on the page's own thread. A build writes each one a program
   can use as a file beside the page (`assets/zip.<hash>.wasm`), which the

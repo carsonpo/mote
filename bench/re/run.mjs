@@ -3,7 +3,7 @@
 //
 //   node bench/re/run.mjs
 //
-// The engine is built here with rustc as compiler/build.rs builds it; the
+// The engine is build/wasm/re.wasm (./build.sh re); the
 // runtime's parts come from the compiler (`mote runtime`). Each workload gives
 // a checksum, and both engines must give the same one. Times are the median of
 // 5 runs after one to warm up.
@@ -17,14 +17,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
 const out = join(root, "tests/out/bench-re");
 mkdirSync(out, { recursive: true });
-const wasm = join(out, "re.wasm");
-execFileSync("rustc", [
-  "--target", "wasm32-unknown-unknown", "--crate-type", "cdylib", "--edition", "2021",
-  "-C", "opt-level=s", "-C", "lto=fat", "-C", "panic=abort", "-C", "strip=symbols", "-C", "debuginfo=0",
-  "-A", "dead_code", "--crate-name", "re", "-o", wasm, join(root, "batteries/re/lib.rs"),
-]);
+const wasm = join(root, "build/wasm/re.wasm");
 const REW = deflateRawSync(readFileSync(wasm), { level: 9 }).toString("base64");
-const mote = process.env.MOTE_BIN || join(root, "compiler/target/debug/mote");
+const mote = process.env.MOTE_BIN || join(root, "build/mote");
 const env = { ...process.env, MOTE_RUNTIME: join(root, "runtime") };
 const part = (name) => execFileSync(mote, ["runtime", name], { env }).toString();
 
@@ -33,6 +28,7 @@ const bench = `
 const REW = ${JSON.stringify(REW)};
 ${part("INF")}
 ${part("RE")}
+${part("REI")}
 const NEW = RE;
 const OLD = (() => {
   const made = new Map();

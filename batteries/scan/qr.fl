@@ -1,0 +1,1915 @@
+// QR codes (ISO/IEC 18004).
+//
+// Pipeline: finder patterns -> alignment pattern -> homography -> grid sample
+// -> format/version BCH -> unmask -> de-interleave -> Reed-Solomon GF(256)
+// -> segment decoding (numeric, alnum, byte UTF-8/Latin-1, ECI).
+use "pkg:rt/num.fl"
+
+struct Pt {
+  x: f64,
+  y: f64,
+}
+
+struct Finder {
+  x: f64,
+  y: f64,
+  size: f64,
+  count: f64,
+}
+
+// TODO(flint): flatten nested Pt fields inside Triple/AlignHit until SSA lowering supports nested struct field reads.
+struct Triple {
+  score: f64,
+  tl_x: f64,
+  tl_y: f64,
+  tr_x: f64,
+  tr_y: f64,
+  bl_x: f64,
+  bl_y: f64,
+}
+
+struct AlignHit {
+  dist2: f64,
+  x: f64,
+  y: f64,
+}
+
+struct RingRes {
+  ok: bool,
+  offset: f64,
+  m: f64,
+}
+
+struct CrossRes {
+  ok: bool,
+  offset: f64,
+}
+
+struct Homog {
+  ok: bool,
+  m0: f64,
+  m1: f64,
+  m2: f64,
+  m3: f64,
+  m4: f64,
+  m5: f64,
+  m6: f64,
+  m7: f64,
+}
+
+// Outcome of decode_grid: Ok(text), Dim(alt_dim), or Bad.
+enum DecodeOut {
+  Ok(Buf<u8>),
+  Dim(usize),
+  Bad,
+}
+
+fn abs_f(v: f64) -> f64 {
+  if v < 0.0 {
+    return 0.0 - v
+  }
+  v
+}
+
+fn abs_i64(v: i64) -> i64 {
+  if v < 0 {
+    return 0 - v
+  }
+  v
+}
+
+fn abs_diff_u(a: usize, b: usize) -> usize {
+  if a >= b { a - b } else { b - a }
+}
+
+fn fl(x: f64) -> f64 {
+  let i = (sat_i64(x)) as f64
+  if i > x {
+    return i - 1.0
+  }
+  i
+}
+
+fn sqrt_f(x: f64) -> f64 {
+  if x <= 0.0 || x != x {
+    return 0.0
+  }
+  let mut r = if x > 1.0 { x / 2.0 } else { 1.0 }
+  let mut iter: usize = 0
+  while iter < 40 {
+    let next = (r + x / r) / 2.0
+    if next == r {
+      break
+    }
+    r = next
+    iter = iter + 1
+  }
+  r
+}
+
+fn dist2(a: Pt, b: Pt) -> f64 {
+  let dx = a.x - b.x
+  let dy = a.y - b.y
+  dx * dx + dy * dy
+}
+
+fn img_at(bits: Slice<u8>, w: usize, h: usize, x: i64, y: i64) -> i32 {
+  if x < 0 || y < 0 {
+    return -1
+  }
+  let ux = x as usize
+  let uy = y as usize
+  if ux >= w || uy >= h {
+    return -1
+  }
+  let idx = uy * w + ux
+  if idx < bits.len {
+    return bits[idx] as i32
+  }
+  -1
+}
+
+fn finder_ratio(s0: usize, s1: usize, s2: usize, s3: usize, s4: usize, tol: f64) -> bool {
+  let total = s0 + s1 + s2 + s3 + s4
+  if total < 7 {
+    return false
+  }
+  let m = (total as f64) / 7.0
+  let v = m * tol
+  abs_f(m - (s0 as f64)) < v
+    && abs_f(m - (s1 as f64)) < v
+    && abs_f(3.0 * m - (s2 as f64)) < 3.0 * v
+    && abs_f(m - (s3 as f64)) < v
+    && abs_f(m - (s4 as f64)) < v
+}
+
+fn cross(bits: Slice<u8>, w: usize, h: usize, x0: i64, y0: i64, dx: i64, dy: i64, max_run: usize, total: usize, tol: f64) -> CrossRes {
+  let mut s0: usize = 0
+  let mut s1: usize = 0
+  let mut s2: usize = 0
+  let mut s3: usize = 0
+  let mut s4: usize = 0
+  let mut k: i64 = 0
+  while img_at(bits, w, h, x0 + dx * k, y0 + dy * k) == 1 {
+    s2 = s2 + 1
+    k = k - 1
+  }
+  if img_at(bits, w, h, x0 + dx * k, y0 + dy * k) < 0 {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  while img_at(bits, w, h, x0 + dx * k, y0 + dy * k) == 0 && s1 <= max_run {
+    s1 = s1 + 1
+    k = k - 1
+  }
+  if img_at(bits, w, h, x0 + dx * k, y0 + dy * k) < 0 || s1 > max_run {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  while img_at(bits, w, h, x0 + dx * k, y0 + dy * k) == 1 && s0 <= max_run {
+    s0 = s0 + 1
+    k = k - 1
+  }
+  if s0 > max_run {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  k = 1
+  while img_at(bits, w, h, x0 + dx * k, y0 + dy * k) == 1 {
+    s2 = s2 + 1
+    k = k + 1
+  }
+  if img_at(bits, w, h, x0 + dx * k, y0 + dy * k) < 0 {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  while img_at(bits, w, h, x0 + dx * k, y0 + dy * k) == 0 && s3 <= max_run {
+    s3 = s3 + 1
+    k = k + 1
+  }
+  if img_at(bits, w, h, x0 + dx * k, y0 + dy * k) < 0 || s3 > max_run {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  while img_at(bits, w, h, x0 + dx * k, y0 + dy * k) == 1 && s4 <= max_run {
+    s4 = s4 + 1
+    k = k + 1
+  }
+  if s4 > max_run {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  let t = s0 + s1 + s2 + s3 + s4
+  if total != 0 && 5 * abs_diff_u(t, total) >= 2 * total {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  if !finder_ratio(s0, s1, s2, s3, s4, tol) {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  CrossRes { ok: true, offset: (k as f64) - (s4 as f64) - (s3 as f64) - (s2 as f64) / 2.0 }
+}
+
+fn confirm_finder(bits: Slice<u8>, w: usize, h: usize, inout found: Buf<Finder>, s0: usize, s1: usize, s2: usize, s3: usize, s4: usize, end_x: usize, y: usize) -> bool with { Alloc } {
+  let total = s0 + s1 + s2 + s3 + s4
+  let mut cx = (end_x as f64) - (s4 as f64) - (s3 as f64) - (s2 as f64) / 2.0
+  let cy_res = cross(bits, w, h, sat_i64(fl(cx)), y as i64, 0, 1, s2, total, 0.5)
+  if !cy_res.ok {
+    return false
+  }
+  let cy = (y as f64) + cy_res.offset
+  let cx_res = cross(bits, w, h, sat_i64(fl(cx)), sat_i64(fl(cy)), 1, 0, s2, total, 0.5)
+  if !cx_res.ok {
+    return false
+  }
+  cx = fl(cx) + cx_res.offset
+  let diag = cross(bits, w, h, sat_i64(fl(cx)), sat_i64(fl(cy)), 1, 1, 100000000, 0, 0.75)
+  if !diag.ok {
+    return false
+  }
+  let size = (total as f64) / 7.0
+  let mut i: usize = 0
+  while i < found.len {
+    let c = found[i]
+    if abs_f(cy - c.y) <= size
+      && abs_f(cx - c.x) <= size
+      && (abs_f(size - c.size) <= 1.0 || abs_f(size - c.size) <= c.size)
+    {
+      let n = c.count + 1.0
+      found[i] = Finder {
+        x: (c.count * c.x + cx) / n,
+        y: (c.count * c.y + cy) / n,
+        size: (c.count * c.size + size) / n,
+        count: n,
+      }
+      return true
+    }
+    i = i + 1
+  }
+  found.push(Finder { x: cx, y: cy, size: size, count: 1.0 })
+  true
+}
+
+fn find_finders(bits: Slice<u8>, w: usize, h: usize) -> Buf<Finder> with { Alloc } {
+  let mut found = Buf<Finder>::new()
+  let skip: usize = if h < 400 { 1 } else { 2 }
+  let mut y: usize = skip - 1
+  while y < h {
+    let mut s0: usize = 0
+    let mut s1: usize = 0
+    let mut s2: usize = 0
+    let mut s3: usize = 0
+    let mut s4: usize = 0
+    let mut state: usize = 0
+    let mut x: usize = 0
+    while x < w {
+      let idx = y * w + x
+      let is_dark = if idx < bits.len { bits[idx] != 0 } else { false }
+      if is_dark {
+        if (state & 1) == 1 {
+          state = state + 1
+        }
+        if state == 0 { s0 = s0 + 1 }
+        else if state == 1 { s1 = s1 + 1 }
+        else if state == 2 { s2 = s2 + 1 }
+        else if state == 3 { s3 = s3 + 1 }
+        else { s4 = s4 + 1 }
+      } else if (state & 1) == 1 {
+        if state == 1 { s1 = s1 + 1 }
+        else { s3 = s3 + 1 }
+      } else if state == 4 {
+        if finder_ratio(s0, s1, s2, s3, s4, 0.5) && confirm_finder(bits, w, h, inout found, s0, s1, s2, s3, s4, x, y) {
+          s0 = 0
+          s1 = 0
+          s2 = 0
+          s3 = 0
+          s4 = 0
+          state = 0
+          x = x + 1
+          continue
+        }
+        s0 = s2
+        s1 = s3
+        s2 = s4
+        s3 = 1
+        s4 = 0
+        state = 3
+      } else {
+        state = state + 1
+        if state == 1 { s1 = s1 + 1 }
+        else if state == 2 { s2 = s2 + 1 }
+        else if state == 3 { s3 = s3 + 1 }
+        else { s4 = s4 + 1 }
+      }
+      x = x + 1
+    }
+    if state == 4 && finder_ratio(s0, s1, s2, s3, s4, 0.5) {
+      let _ = confirm_finder(bits, w, h, inout found, s0, s1, s2, s3, s4, w, y)
+    }
+    y = y + skip
+  }
+  found
+}
+
+fn triples(found: Slice<Finder>) -> Buf<Triple> with { Alloc } {
+  let mut c = Buf<Finder>::new()
+  defer { c.free() }
+  let mut i: usize = 0
+  while i < found.len {
+    if found[i].count >= 2.0 {
+      c.push(found[i])
+    }
+    i = i + 1
+  }
+  if c.len < 3 {
+    c.clear()
+    i = 0
+    while i < found.len {
+      c.push(found[i])
+      i = i + 1
+    }
+  }
+  // Sort descending by count (insertion sort — tiny array)
+  i = 1
+  while i < c.len {
+    let key = c[i]
+    let mut j = i
+    while j > 0 {
+      let jm = j - 1
+      if jm < c.len && j < c.len && c[jm].count < key.count {
+        c[j] = c[jm]
+        j = jm
+      } else {
+        break
+      }
+    }
+    if j < c.len {
+      c[j] = key
+    }
+    i = i + 1
+  }
+  let n = if c.len > 12 { 12 } else { c.len }
+  let mut out = Buf<Triple>::new()
+  i = 0
+  while i < n && i < c.len {
+    let mut j = i + 1
+    while j < n && j < c.len {
+      let mut k = j + 1
+      while k < n && k < c.len {
+        let p0 = c[i]
+        let p1 = c[j]
+        let p2 = c[k]
+        let mut big = p0.size
+        if p1.size > big { big = p1.size }
+        if p2.size > big { big = p2.size }
+        let mut small = p0.size
+        if p1.size < small { small = p1.size }
+        if p2.size < small { small = p2.size }
+        if small > 0.0 {
+          let size_ratio = big / small
+          if size_ratio <= 2.5 {
+            let pt0 = Pt { x: p0.x, y: p0.y }
+            let pt1 = Pt { x: p1.x, y: p1.y }
+            let pt2 = Pt { x: p2.x, y: p2.y }
+            let d0 = dist2(pt1, pt2)
+            let d1 = dist2(pt0, pt2)
+            let d2 = dist2(pt0, pt1)
+            let mut tl = pt0
+            let mut a = pt1
+            let mut b = pt2
+            if d1 > d0 && d1 >= d2 {
+              tl = pt1
+              a = pt0
+              b = pt2
+            } else if d2 > d0 && d2 > d1 {
+              tl = pt2
+              a = pt0
+              b = pt1
+            }
+            let l1 = sqrt_f(dist2(tl, a))
+            let l2 = sqrt_f(dist2(tl, b))
+            let ms = (p0.size + p1.size + p2.size) / 3.0
+            let lmin = if l1 < l2 { l1 } else { l2 }
+            let lmax = if l1 > l2 { l1 } else { l2 }
+            if lmin >= 8.0 * ms && lmin > 0.0 {
+              let cos = ((a.x - tl.x) * (b.x - tl.x) + (a.y - tl.y) * (b.y - tl.y)) / (l1 * l2)
+              let leg_ratio = lmax / lmin
+              if abs_f(cos) <= 0.5 && leg_ratio <= 2.0 {
+                if (b.x - tl.x) * (a.y - tl.y) - (b.y - tl.y) * (a.x - tl.x) < 0.0 {
+                  let tmp = a
+                  a = b
+                  b = tmp
+                }
+                let score = abs_f(cos) + (leg_ratio - 1.0) + (size_ratio - 1.0)
+                out.push(Triple { score: score, tl_x: tl.x, tl_y: tl.y, tr_x: b.x, tr_y: b.y, bl_x: a.x, bl_y: a.y })
+              }
+            }
+          }
+        }
+        k = k + 1
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  // Sort ascending by score
+  i = 1
+  while i < out.len {
+    let key = out[i]
+    let mut j = i
+    while j > 0 {
+      let jm = j - 1
+      if jm < out.len && j < out.len && out[jm].score > key.score {
+        out[j] = out[jm]
+        j = jm
+      } else {
+        break
+      }
+    }
+    if j < out.len {
+      out[j] = key
+    }
+    i = i + 1
+  }
+  while out.len > 10 {
+    let _ = out.pop()
+  }
+  out
+}
+
+fn bwb_run(bits: Slice<u8>, w: usize, h: usize, fx_in: i64, fy_in: i64, tx_in: i64, ty_in: i64) -> CrossRes {
+  let steep = abs_i64(ty_in - fy_in) > abs_i64(tx_in - fx_in)
+  let fx = if steep { fy_in } else { fx_in }
+  let fy = if steep { fx_in } else { fy_in }
+  let tx = if steep { ty_in } else { tx_in }
+  let ty = if steep { tx_in } else { ty_in }
+  let dx = abs_i64(tx - fx)
+  let dy = abs_i64(ty - fy)
+  let mut err: i64 = (0 - dx) / 2
+  let xs: i64 = if fx < tx { 1 } else { -1 }
+  let ys: i64 = if fy < ty { 1 } else { -1 }
+  let mut state: i32 = 0
+  let mut x = fx
+  let mut y = fy
+  while x != tx + xs {
+    let rx = if steep { y } else { x }
+    let ry = if steep { x } else { y }
+    let is_dark = img_at(bits, w, h, rx, ry) == 1
+    if (state == 1) == is_dark {
+      if state == 2 {
+        let a = x - fx
+        let b = y - fy
+        return CrossRes { ok: true, offset: sqrt_f((a * a + b * b) as f64) }
+      }
+      state = state + 1
+    }
+    err = err + dy
+    if err > 0 {
+      if y == ty {
+        break
+      }
+      y = y + ys
+      err = err - dx
+    }
+    x = x + xs
+  }
+  if state == 2 {
+    let a = tx + xs - fx
+    let b = ty - fy
+    return CrossRes { ok: true, offset: sqrt_f((a * a + b * b) as f64) }
+  }
+  CrossRes { ok: false, offset: 0.0 }
+}
+
+fn bwb_both_ways(bits: Slice<u8>, w: usize, h: usize, fx: i64, fy: i64, tx: i64, ty: i64) -> CrossRes {
+  let wf = w as f64
+  let hf = h as f64
+  let fxf = fx as f64
+  let fyf = fy as f64
+  let r = bwb_run(bits, w, h, fx, fy, tx, ty)
+  if !r.ok {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  let mut scale: f64 = 1.0
+  let mut ox = fxf - ((tx - fx) as f64)
+  if ox < 0.0 {
+    scale = fxf / (fxf - ox)
+    ox = 0.0
+  } else if ox >= wf {
+    scale = (wf - 1.0 - fxf) / (ox - fxf)
+    ox = wf - 1.0
+  }
+  let mut oy = fl(fyf - ((ty - fy) as f64) * scale)
+  scale = 1.0
+  if oy < 0.0 {
+    scale = fyf / (fyf - oy)
+    oy = 0.0
+  } else if oy >= hf {
+    scale = (hf - 1.0 - fyf) / (oy - fyf)
+    oy = hf - 1.0
+  }
+  ox = fl(fxf + (ox - fxf) * scale)
+  let r2 = bwb_run(bits, w, h, fx, fy, sat_i64(ox), sat_i64(oy))
+  if !r2.ok {
+    return CrossRes { ok: false, offset: 0.0 }
+  }
+  CrossRes { ok: true, offset: r.offset + r2.offset - 1.0 }
+}
+
+fn module_size_along(bits: Slice<u8>, w: usize, h: usize, a: Pt, b: Pt) -> CrossRes {
+  let ax = sat_i64(fl(a.x))
+  let ay = sat_i64(fl(a.y))
+  let bx = sat_i64(fl(b.x))
+  let by = sat_i64(fl(b.y))
+  let r1 = bwb_both_ways(bits, w, h, ax, ay, bx, by)
+  let r2 = bwb_both_ways(bits, w, h, bx, by, ax, ay)
+  if r1.ok && r2.ok {
+    return CrossRes { ok: true, offset: (r1.offset + r2.offset) / 14.0 }
+  }
+  if r1.ok {
+    return CrossRes { ok: true, offset: r1.offset / 7.0 }
+  }
+  if r2.ok {
+    return CrossRes { ok: true, offset: r2.offset / 7.0 }
+  }
+  CrossRes { ok: false, offset: 0.0 }
+}
+
+fn dimensions(tl: Pt, tr: Pt, bl: Pt, ms: f64) -> Buf<usize> with { Alloc } {
+  let r1 = sat_i64(fl(sqrt_f(dist2(tl, tr)) / ms + 0.5))
+  let r2 = sat_i64(fl(sqrt_f(dist2(tl, bl)) / ms + 0.5))
+  let dim = ((r1 + r2) >> 1) + 7
+  let mut out = Buf<usize>::new()
+  let rem = dim & 3
+  if rem == 1 {
+    if dim >= 21 && dim <= 177 { out.push(dim as usize) }
+  } else if rem == 0 {
+    let a = dim + 1
+    let b = dim - 3
+    if a >= 21 && a <= 177 { out.push(a as usize) }
+    if b >= 21 && b <= 177 { out.push(b as usize) }
+  } else if rem == 2 {
+    let a = dim - 1
+    let b = dim + 3
+    if a >= 21 && a <= 177 { out.push(a as usize) }
+    if b >= 21 && b <= 177 { out.push(b as usize) }
+  } else {
+    let a = dim + 2
+    let b = dim - 2
+    if a >= 21 && a <= 177 { out.push(a as usize) }
+    if b >= 21 && b <= 177 { out.push(b as usize) }
+  }
+  out
+}
+
+fn ring(bits: Slice<u8>, w: usize, h: usize, x: i64, y: i64, dx: i64, dy: i64, m_min: f64, m_max: f64) -> RingRes {
+  if img_at(bits, w, h, x, y) != 1 {
+    return RingRes { ok: false, offset: 0.0, m: 0.0 }
+  }
+  let mut lo: i64 = 0
+  let mut hi: i64 = 0
+  while img_at(bits, w, h, x + dx * (lo - 1), y + dy * (lo - 1)) == 1 && ((hi - lo) as f64) < 2.0 * m_max {
+    lo = lo - 1
+  }
+  while img_at(bits, w, h, x + dx * (hi + 1), y + dy * (hi + 1)) == 1 && ((hi - lo) as f64) < 2.0 * m_max {
+    hi = hi + 1
+  }
+  let c = ((hi - lo + 1) as f64)
+  let mut a: f64 = 0.0
+  let mut k: i64 = lo - 1
+  while img_at(bits, w, h, x + dx * k, y + dy * k) == 0 && a <= 2.0 * m_max {
+    a = a + 1.0
+    k = k - 1
+  }
+  if img_at(bits, w, h, x + dx * k, y + dy * k) != 1 {
+    return RingRes { ok: false, offset: 0.0, m: 0.0 }
+  }
+  let mut b: f64 = 0.0
+  k = hi + 1
+  while img_at(bits, w, h, x + dx * k, y + dy * k) == 0 && b <= 2.0 * m_max {
+    b = b + 1.0
+    k = k + 1
+  }
+  if img_at(bits, w, h, x + dx * k, y + dy * k) != 1 {
+    return RingRes { ok: false, offset: 0.0, m: 0.0 }
+  }
+  let m = (a + b + c) / 3.0
+  if m < m_min || m > m_max || abs_f(a - m) >= m / 2.0 || abs_f(b - m) >= m / 2.0 || abs_f(c - m) >= m / 2.0 {
+    return RingRes { ok: false, offset: 0.0, m: 0.0 }
+  }
+  RingRes { ok: true, offset: ((lo + hi) as f64) / 2.0, m: m }
+}
+
+fn find_alignment(bits: Slice<u8>, w: usize, h: usize, tl: Pt, tr: Pt, bl: Pt, dim: usize) -> Buf<Pt> with { Alloc } {
+  let n = (dim as f64) - 7.0
+  let ex_x = (tr.x - tl.x) / n
+  let ex_y = (tr.y - tl.y) / n
+  let ey_x = (bl.x - tl.x) / n
+  let ey_y = (bl.y - tl.y) / n
+  let far = (dim as f64) - 10.0
+  let px = tl.x + far * (ex_x + ey_x)
+  let py = tl.y + far * (ex_y + ey_y)
+  let ms = sqrt_f((ex_x * ex_x + ex_y * ex_y + ey_x * ey_x + ey_y * ey_y) / 2.0)
+  let m_min = if ms * 0.3 > 0.6 { ms * 0.3 } else { 0.6 }
+  let m_max = ms * 2.0
+  let r = 16.0 * ms
+  let wi = w as i64
+  let hi = h as i64
+  let mut x0 = sat_i64(fl(px - r))
+  if x0 < 0 { x0 = 0 }
+  let mut x1 = (sat_i64(fl(px + r))) + 1
+  if x1 > wi { x1 = wi }
+  let mut y0 = sat_i64(fl(py - r))
+  if y0 < 0 { y0 = 0 }
+  let mut y1 = (sat_i64(fl(py + r))) + 1
+  if y1 > hi { y1 = hi }
+  let mut hits = Buf<AlignHit>::new()
+  defer { hits.free() }
+  let mut y = y0
+  while y < y1 {
+    let mut x = x0
+    while x < x1 {
+      if img_at(bits, w, h, x, y) != 1 || (x > x0 && img_at(bits, w, h, x - 1, y) == 1) {
+        x = x + 1
+        continue
+      }
+      let hz = ring(bits, w, h, x, y, 1, 0, m_min, m_max)
+      if !hz.ok {
+        x = x + 1
+        continue
+      }
+      let cx = sat_i64(fl((x as f64) + hz.offset))
+      let vt = ring(bits, w, h, cx, y, 0, 1, m_min, m_max)
+      if !vt.ok || abs_f(vt.m - hz.m) > hz.m / 2.0 {
+        x = x + 1
+        continue
+      }
+      let cy = sat_i64(fl((y as f64) + vt.offset))
+      let h2 = ring(bits, w, h, cx, cy, 1, 0, m_min, m_max)
+      if !h2.ok {
+        x = x + 1
+        continue
+      }
+      let mid = sat_i64(fl((cx as f64) + h2.offset))
+      let d1 = ring(bits, w, h, mid, cy, 1, 1, m_min * 0.7, m_max)
+      if !d1.ok {
+        let d2 = ring(bits, w, h, mid, cy, 1, -1, m_min * 0.7, m_max)
+        if !d2.ok {
+          x = x + 1
+          continue
+        }
+      }
+      let ax = (cx as f64) + h2.offset + 0.5
+      let ay = (cy as f64) + 0.5
+      let mut dup = false
+      let mut hi_i: usize = 0
+      while hi_i < hits.len {
+        if abs_f(hits[hi_i].x - ax) < ms && abs_f(hits[hi_i].y - ay) < ms {
+          dup = true
+          break
+        }
+        hi_i = hi_i + 1
+      }
+      if !dup {
+        let dxp = ax - px
+        let dyp = ay - py
+        hits.push(AlignHit { dist2: dxp * dxp + dyp * dyp, x: ax, y: ay })
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  let mut i: usize = 1
+  while i < hits.len {
+    let key = hits[i]
+    let mut j = i
+    while j > 0 {
+      let jm = j - 1
+      if jm < hits.len && j < hits.len && hits[jm].dist2 > key.dist2 {
+        hits[j] = hits[jm]
+        j = jm
+      } else {
+        break
+      }
+    }
+    if j < hits.len {
+      hits[j] = key
+    }
+    i = i + 1
+  }
+  let lim = if hits.len > 6 { 6 } else { hits.len }
+  let mut out = Buf<Pt>::new()
+  i = 0
+  while i < lim && i < hits.len {
+    out.push(Pt { x: hits[i].x, y: hits[i].y })
+    i = i + 1
+  }
+  out
+}
+
+fn homography(sx0: f64, sy0: f64, sx1: f64, sy1: f64, sx2: f64, sy2: f64, sx3: f64, sy3: f64, d0: Pt, d1: Pt, d2: Pt, d3: Pt) -> Homog with { Alloc } {
+  let mut m = Buf<f64>::zeros(72)
+  defer { m.free() }
+  let mut sx = [0.0; 4]
+  let mut sy = [0.0; 4]
+  let mut du = [0.0; 4]
+  let mut dv = [0.0; 4]
+  sx[0] = sx0
+  sx[1] = sx1
+  sx[2] = sx2
+  sx[3] = sx3
+  sy[0] = sy0
+  sy[1] = sy1
+  sy[2] = sy2
+  sy[3] = sy3
+  du[0] = d0.x
+  du[1] = d1.x
+  du[2] = d2.x
+  du[3] = d3.x
+  dv[0] = d0.y
+  dv[1] = d1.y
+  dv[2] = d2.y
+  dv[3] = d3.y
+  let mut i: usize = 0
+  while i < 4 {
+    let x = sx[i]
+    let y = sy[i]
+    let u = du[i]
+    let v = dv[i]
+    let r0 = (2 * i) * 9
+    let r1 = (2 * i + 1) * 9
+    if r0 + 8 < m.len {
+      m[r0] = x
+      m[r0 + 1] = y
+      m[r0 + 2] = 1.0
+      m[r0 + 6] = 0.0 - x * u
+      m[r0 + 7] = 0.0 - y * u
+      m[r0 + 8] = u
+    }
+    if r1 + 8 < m.len {
+      m[r1 + 3] = x
+      m[r1 + 4] = y
+      m[r1 + 5] = 1.0
+      m[r1 + 6] = 0.0 - x * v
+      m[r1 + 7] = 0.0 - y * v
+      m[r1 + 8] = v
+    }
+    i = i + 1
+  }
+  let mut c: usize = 0
+  while c < 8 {
+    let mut p = c
+    let mut r = c + 1
+    while r < 8 {
+      let rc = r * 9 + c
+      let pc = p * 9 + c
+      if rc < m.len && pc < m.len && abs_f(m[rc]) > abs_f(m[pc]) {
+        p = r
+      }
+      r = r + 1
+    }
+    let piv_idx = p * 9 + c
+    if piv_idx >= m.len || abs_f(m[piv_idx]) < 0.000000000001 {
+      return Homog { ok: false, m0: 0.0, m1: 0.0, m2: 0.0, m3: 0.0, m4: 0.0, m5: 0.0, m6: 0.0, m7: 0.0 }
+    }
+    if p != c {
+      let mut k: usize = 0
+      while k < 9 {
+        let a_idx = c * 9 + k
+        let b_idx = p * 9 + k
+        if a_idx < m.len && b_idx < m.len {
+          let tmp = m[a_idx]
+          m[a_idx] = m[b_idx]
+          m[b_idx] = tmp
+        }
+        k = k + 1
+      }
+    }
+    let cc_idx = c * 9 + c
+    let pivot = if cc_idx < m.len { m[cc_idx] } else { 1.0 }
+    r = 0
+    while r < 8 {
+      if r != c {
+        let rc_idx = r * 9 + c
+        let f = if rc_idx < m.len { m[rc_idx] / pivot } else { 0.0 }
+        let mut k = c
+        while k < 9 {
+          let rk = r * 9 + k
+          let ck = c * 9 + k
+          if rk < m.len && ck < m.len {
+            m[rk] = m[rk] - f * m[ck]
+          }
+          k = k + 1
+        }
+      }
+      r = r + 1
+    }
+    c = c + 1
+  }
+  let mut o = [0.0; 8]
+  i = 0
+  while i < 8 {
+    let i8 = i * 9 + 8
+    let ii = i * 9 + i
+    if i8 < m.len && ii < m.len {
+      o[i] = m[i8] / m[ii]
+    }
+    i = i + 1
+  }
+  Homog { ok: true, m0: o[0], m1: o[1], m2: o[2], m3: o[3], m4: o[4], m5: o[5], m6: o[6], m7: o[7] }
+}
+
+fn sample_grid(bits: Slice<u8>, w: usize, h: usize, map: Homog, dim: usize) -> Option<Buf<u8>> with { Alloc } {
+  let mut grid = Buf<u8>::zeros(dim * dim)
+  let mut outside: usize = 0
+  let mut y: usize = 0
+  while y < dim {
+    let fy = (y as f64) + 0.5
+    let mut x: usize = 0
+    while x < dim {
+      let fx = (x as f64) + 0.5
+      let z = map.m6 * fx + map.m7 * fy + 1.0
+      let px = (map.m0 * fx + map.m1 * fy + map.m2) / z
+      let py = (map.m3 * fx + map.m4 * fy + map.m5) / z
+      let v = img_at(bits, w, h, sat_i64(fl(px)), sat_i64(fl(py)))
+      if v < 0 {
+        outside = outside + 1
+      } else {
+        let idx = y * dim + x
+        if idx < grid.len {
+          grid[idx] = v as u8
+        }
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  if outside <= dim {
+    return Option::Some(grid)
+  }
+  grid.free()
+  Option::None
+}
+
+// ------------------------------------------------------------------ QR structure tables
+
+// TODO(flint): replace ecc_per_block/num_blocks lookup fns with const [[u8; 40]; 4] once landed.
+fn ecc_per_block(level: usize, ver: usize) -> usize {
+  let v = ver - 1
+  if level == 0 {
+    return match v {
+      0 => 7, 1 => 10, 2 => 15, 3 => 20, 4 => 26, 5 => 18, 6 => 20, 7 => 24, 8 => 30, 9 => 18,
+      10 => 20, 11 => 24, 12 => 26, 13 => 30, 14 => 22, 15 => 24, 16 => 28, 17 => 30, 18 => 28, 19 => 28,
+      20 => 28, 21 => 28, 22 => 30, 23 => 30, 24 => 26, 25 => 28, _ => 30,
+    }
+  }
+  if level == 1 {
+    return match v {
+      0 => 10, 1 => 16, 2 => 26, 3 => 18, 4 => 24, 5 => 16, 6 => 18, 7 => 22, 8 => 22, 9 => 26,
+      10 => 30, 11 => 22, 12 => 22, 13 => 24, 14 => 24, 15 => 28, 16 => 28, 17 => 26, 18 => 26, 19 => 26,
+      20 => 26, _ => 28,
+    }
+  }
+  if level == 2 {
+    return match v {
+      0 => 13, 1 => 22, 2 => 18, 3 => 26, 4 => 18, 5 => 24, 6 => 18, 7 => 22, 8 => 20, 9 => 24,
+      10 => 28, 11 => 26, 12 => 24, 13 => 20, 14 => 30, 15 => 24, 16 => 28, 17 => 28, 18 => 26, 19 => 30,
+      20 => 28, 25 => 28, _ => 30,
+    }
+  }
+  match v {
+    0 => 17, 1 => 28, 2 => 22, 3 => 16, 4 => 22, 5 => 28, 6 => 26, 7 => 26, 8 => 24, 9 => 28,
+    10 => 24, 11 => 28, 12 => 22, 13 => 24, 14 => 24, 15 => 30, 16 => 28, 17 => 28, 18 => 26, 19 => 28,
+    20 => 30, 21 => 24, _ => 30,
+  }
+}
+
+fn num_blocks(level: usize, ver: usize) -> usize {
+  let v = ver - 1
+  if level == 0 {
+    return match v {
+      0 => 1, 1 => 1, 2 => 1, 3 => 1, 4 => 1, 5 => 2, 6 => 2, 7 => 2, 8 => 2, 9 => 4,
+      10 => 4, 11 => 4, 12 => 4, 13 => 4, 14 => 6, 15 => 6, 16 => 6, 17 => 6, 18 => 7, 19 => 8,
+      20 => 8, 21 => 9, 22 => 9, 23 => 10, 24 => 12, 25 => 12, 26 => 12, 27 => 13, 28 => 14, 29 => 15,
+      30 => 16, 31 => 17, 32 => 18, 33 => 19, 34 => 19, 35 => 20, 36 => 21, 37 => 22, 38 => 24, _ => 25,
+    }
+  }
+  if level == 1 {
+    return match v {
+      0 => 1, 1 => 1, 2 => 1, 3 => 2, 4 => 2, 5 => 4, 6 => 4, 7 => 4, 8 => 5, 9 => 5,
+      10 => 5, 11 => 8, 12 => 9, 13 => 9, 14 => 10, 15 => 10, 16 => 11, 17 => 13, 18 => 14, 19 => 16,
+      20 => 17, 21 => 17, 22 => 18, 23 => 20, 24 => 21, 25 => 23, 26 => 25, 27 => 26, 28 => 28, 29 => 29,
+      30 => 31, 31 => 33, 32 => 35, 33 => 37, 34 => 38, 35 => 40, 36 => 43, 37 => 45, 38 => 47, _ => 49,
+    }
+  }
+  if level == 2 {
+    return match v {
+      0 => 1, 1 => 1, 2 => 2, 3 => 2, 4 => 4, 5 => 4, 6 => 6, 7 => 6, 8 => 8, 9 => 8,
+      10 => 8, 11 => 10, 12 => 12, 13 => 16, 14 => 12, 15 => 17, 16 => 16, 17 => 18, 18 => 21, 19 => 20,
+      20 => 23, 21 => 23, 22 => 25, 23 => 27, 24 => 29, 25 => 34, 26 => 34, 27 => 35, 28 => 38, 29 => 40,
+      30 => 43, 31 => 45, 32 => 48, 33 => 51, 34 => 53, 35 => 56, 36 => 59, 37 => 62, 38 => 65, _ => 68,
+    }
+  }
+  match v {
+    0 => 1, 1 => 1, 2 => 2, 3 => 4, 4 => 4, 5 => 4, 6 => 5, 7 => 6, 8 => 8, 9 => 8,
+    10 => 11, 11 => 11, 12 => 16, 13 => 16, 14 => 18, 15 => 16, 16 => 19, 17 => 21, 18 => 25, 19 => 25,
+    20 => 25, 21 => 34, 22 => 30, 23 => 32, 24 => 35, 25 => 37, 26 => 40, 27 => 42, 28 => 45, 29 => 48,
+    30 => 51, 31 => 54, 32 => 57, 33 => 60, 34 => 63, 35 => 66, 36 => 70, 37 => 74, 38 => 77, _ => 81,
+  }
+}
+
+fn level_from_format(bits2: usize) -> usize {
+  match bits2 {
+    0 => 1,
+    1 => 0,
+    2 => 3,
+    _ => 2,
+  }
+}
+
+fn raw_data_modules(ver: usize) -> usize {
+  let mut n = (16 * ver + 128) * ver + 64
+  if ver >= 2 {
+    let a = ver / 7 + 2
+    n = n - ((25 * a - 10) * a - 55)
+    if ver >= 7 {
+      n = n - 36
+    }
+  }
+  n
+}
+
+fn alignment_positions(ver: usize) -> Buf<usize> with { Alloc } {
+  let mut out = Buf<usize>::new()
+  if ver == 1 {
+    return out
+  }
+  let n = ver / 7 + 2
+  let step = ((ver * 8 + n * 3 + 5) / (n * 4 - 4)) * 2
+  out.push(6)
+  let mut pos = ver * 4 + 17 - 7
+  while out.len < n {
+    // Insert at index 1
+    out.push(0)
+    let mut j = out.len - 1
+    while j > 1 {
+      let jm = j - 1
+      if j < out.len && jm < out.len {
+        out[j] = out[jm]
+      }
+      j = jm
+    }
+    if out.len > 1 {
+      out[1] = pos
+    }
+    if pos >= step {
+      pos = pos - step
+    } else {
+      pos = 0
+    }
+  }
+  out
+}
+
+fn format_word(data: u32) -> u32 {
+  let mut rem = data
+  let mut i: usize = 0
+  while i < 10 {
+    rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    i = i + 1
+  }
+  ((data << 10) | rem) ^ 0x5412
+}
+
+fn version_word(v: u32) -> u32 {
+  let mut rem = v
+  let mut i: usize = 0
+  while i < 12 {
+    rem = (rem << 1) ^ ((rem >> 11) * 0x1f25)
+    i = i + 1
+  }
+  (v << 12) | rem
+}
+
+fn mask_bit(n: usize, x: usize, y: usize) -> bool {
+  match n {
+    0 => ((x + y) % 2) == 0,
+    1 => (y % 2) == 0,
+    2 => (x % 3) == 0,
+    3 => ((x + y) % 3) == 0,
+    4 => ((x / 3 + y / 2) % 2) == 0,
+    5 => ((x * y) % 2 + (x * y) % 3) == 0,
+    6 => (((x * y) % 2 + (x * y) % 3) % 2) == 0,
+    _ => (((x + y) % 2 + (x * y) % 3) % 2) == 0,
+  }
+}
+
+fn fmt_pos_a_x(i: usize) -> usize {
+  if i <= 7 { return 8 }
+  if i == 8 { return 7 }
+  14 - i
+}
+
+fn fmt_pos_a_y(i: usize) -> usize {
+  if i <= 5 { return i }
+  if i == 6 { return 7 }
+  8
+}
+
+fn fmt_pos_b_x(size: usize, i: usize) -> usize {
+  if i < 8 { return size - 1 - i }
+  8
+}
+
+fn fmt_pos_b_y(size: usize, i: usize) -> usize {
+  if i < 8 { return 8 }
+  size - 15 + i
+}
+
+fn ver_pos_a_x(size: usize, i: usize) -> usize {
+  size - 11 + (i % 3)
+}
+
+fn ver_pos_a_y(i: usize) -> usize {
+  i / 3
+}
+
+fn mark_fn_mod(inout f: Buf<u8>, size: usize, x: i64, y: i64) {
+  if x >= 0 && y >= 0 {
+    let ux = x as usize
+    let uy = y as usize
+    if ux < size && uy < size {
+      let idx = uy * size + ux
+      if idx < f.len {
+        f[idx] = 1
+      }
+    }
+  }
+}
+
+fn function_modules(ver: usize) -> Buf<u8> with { Alloc } {
+  let size = ver * 4 + 17
+  let mut f = Buf<u8>::zeros(size * size)
+  let s = size as i64
+  let mut i: i64 = 0
+  while i < s {
+    mark_fn_mod(inout f, size, 6, i)
+    mark_fn_mod(inout f, size, i, 6)
+    i = i + 1
+  }
+  let mut c_idx: usize = 0
+  while c_idx < 3 {
+    let cx = if c_idx == 1 { s - 4 } else { 3 }
+    let cy = if c_idx == 2 { s - 4 } else { 3 }
+    let mut dy: i64 = -4
+    while dy <= 4 {
+      let mut dx: i64 = -4
+      while dx <= 4 {
+        mark_fn_mod(inout f, size, cx + dx, cy + dy)
+        dx = dx + 1
+      }
+      dy = dy + 1
+    }
+    c_idx = c_idx + 1
+  }
+  let al = alignment_positions(ver)
+  defer { al.free() }
+  let n = al.len
+  let mut ai: usize = 0
+  while ai < n {
+    let mut aj: usize = 0
+    while aj < n {
+      if !((ai == 0 && aj == 0) || (ai == 0 && aj == n - 1) || (ai == n - 1 && aj == 0)) {
+        let ax = al[ai] as i64
+        let ay = al[aj] as i64
+        let mut dy: i64 = -2
+        while dy <= 2 {
+          let mut dx: i64 = -2
+          while dx <= 2 {
+            mark_fn_mod(inout f, size, ax + dx, ay + dy)
+            dx = dx + 1
+          }
+          dy = dy + 1
+        }
+      }
+      aj = aj + 1
+    }
+    ai = ai + 1
+  }
+  let mut fi: usize = 0
+  while fi < 15 {
+    mark_fn_mod(inout f, size, fmt_pos_a_x(fi) as i64, fmt_pos_a_y(fi) as i64)
+    mark_fn_mod(inout f, size, fmt_pos_b_x(size, fi) as i64, fmt_pos_b_y(size, fi) as i64)
+    fi = fi + 1
+  }
+  mark_fn_mod(inout f, size, 8, s - 8)
+  if ver >= 7 {
+    let mut vi: usize = 0
+    while vi < 18 {
+      let vx = ver_pos_a_x(size, vi) as i64
+      let vy = ver_pos_a_y(vi) as i64
+      mark_fn_mod(inout f, size, vx, vy)
+      mark_fn_mod(inout f, size, vy, vx)
+      vi = vi + 1
+    }
+  }
+  f
+}
+
+fn popcount32(v_in: u32) -> u32 {
+  let mut v = v_in & 0xffffffff
+  let mut c: u32 = 0
+  while v != 0 {
+    v = v & (v - 1)
+    c = c + 1
+  }
+  c
+}
+
+fn nearest_word(words: Slice<u32>, r0: u32, r1: u32) -> i32 {
+  let mut best: i32 = -1
+  let mut best_d: u32 = 4
+  let mut ri: usize = 0
+  while ri < 2 {
+    let r = if ri == 0 { r0 } else { r1 }
+    let mut i: usize = 0
+    while i < words.len {
+      let d = popcount32(words[i] ^ r)
+      if d < best_d {
+        best_d = d
+        best = i as i32
+      }
+      i = i + 1
+    }
+    ri = ri + 1
+  }
+  best
+}
+
+// ------------------------------------------------------------------ Reed-Solomon GF(256)
+
+fn gf_init(inout exp: [512]u8, inout log: [256]u8) {
+  let mut x: u32 = 1
+  let mut i: usize = 0
+  while i < 255 {
+    exp[i] = x as u8
+    let xu = x as usize
+    if xu < 256 {
+      log[xu] = i as u8
+    }
+    x = x << 1
+    if (x & 0x100) != 0 {
+      x = x ^ 0x11d
+    }
+    i = i + 1
+  }
+  i = 255
+  while i < 512 {
+    let from = i - 255
+    if from < 512 {
+      exp[i] = exp[from]
+    }
+    i = i + 1
+  }
+}
+
+fn gf_mul(exp: [512]u8, log: [256]u8, a: u8, b: u8) -> u8 {
+  if a == 0 || b == 0 {
+    return 0
+  }
+  let idx = (log[a as usize] as usize) + (log[b as usize] as usize)
+  if idx < 512 {
+    return exp[idx]
+  }
+  0
+}
+
+fn gf_div(exp: [512]u8, log: [256]u8, a: u8, b: u8) -> u8 {
+  if a == 0 {
+    return 0
+  }
+  let idx = (log[a as usize] as usize) + 255 - (log[b as usize] as usize)
+  if idx < 512 {
+    return exp[idx]
+  }
+  0
+}
+
+fn poly_eval(exp: [512]u8, log: [256]u8, poly: Slice<u8>, x: u8) -> u8 {
+  let mut v: u8 = 0
+  let mut i = poly.len
+  while i > 0 {
+    i = i - 1
+    if i < poly.len {
+      v = gf_mul(exp, log, v, x) ^ poly[i]
+    }
+  }
+  v
+}
+
+fn compute_syndromes(exp: [512]u8, log: [256]u8, block: Slice<u8>, ecc: usize) -> Buf<u8> with { Alloc } {
+  let mut s = Buf<u8>::zeros(ecc)
+  let mut i: usize = 0
+  while i < ecc {
+    let mut acc: u8 = 0
+    let e = if i < 512 { exp[i] } else { 0 }
+    let mut j: usize = 0
+    while j < block.len {
+      acc = gf_mul(exp, log, acc, e) ^ block[j]
+      j = j + 1
+    }
+    if i < s.len {
+      s[i] = acc
+    }
+    i = i + 1
+  }
+  s
+}
+
+pub fn rs_correct(inout block: Buf<u8>, ecc: usize) -> bool with { Alloc } {
+  let mut exp = [0 as u8; 512]
+  let mut log = [0 as u8; 256]
+  gf_init(inout exp, inout log)
+  let n = block.len
+  let s = compute_syndromes(exp, log, block.as_slice(), ecc)
+  defer { s.free() }
+  let mut all_zero = true
+  let mut i: usize = 0
+  while i < s.len {
+    if s[i] != 0 {
+      all_zero = false
+      break
+    }
+    i = i + 1
+  }
+  if all_zero {
+    return true
+  }
+  let mut c = Buf<u8>::new()
+  let mut b = Buf<u8>::new()
+  defer {
+    c.free()
+    b.free()
+  }
+  c.push(1)
+  b.push(1)
+  let mut l: usize = 0
+  let mut m: usize = 1
+  let mut bb: u8 = 1
+  let mut k: usize = 0
+  while k < ecc {
+    let mut d = if k < s.len { s[k] } else { 0 }
+    let mut j: usize = 1
+    while j <= l {
+      let cj = if j < c.len { c[j] } else { 0 }
+      let mut sj: u8 = 0
+      if k >= j {
+        let kj = k - j
+        if kj < s.len {
+          sj = s[kj]
+        }
+      }
+      d = d ^ gf_mul(exp, log, cj, sj)
+      j = j + 1
+    }
+    if d == 0 {
+      m = m + 1
+      k = k + 1
+      continue
+    }
+    let mut t = Buf<u8>::with_cap(c.len)
+    let mut ti: usize = 0
+    while ti < c.len {
+      t.push(c[ti])
+      ti = ti + 1
+    }
+    let coef = gf_div(exp, log, d, bb)
+    let need = b.len + m
+    while c.len < need {
+      c.push(0)
+    }
+    let mut bi: usize = 0
+    while bi < b.len {
+      let ci = bi + m
+      if ci < c.len {
+        c[ci] = c[ci] ^ gf_mul(exp, log, coef, b[bi])
+      }
+      bi = bi + 1
+    }
+    if 2 * l <= k {
+      l = k + 1 - l
+      b.clear()
+      ti = 0
+      while ti < t.len {
+        b.push(t[ti])
+        ti = ti + 1
+      }
+      bb = d
+      m = 1
+    } else {
+      m = m + 1
+    }
+    t.free()
+    k = k + 1
+  }
+  if 2 * l > ecc {
+    return false
+  }
+  let mut errs = Buf<usize>::new()
+  defer { errs.free() }
+  let mut p: usize = 0
+  while p < n {
+    let eidx = (255 - (p % 255)) % 255
+    if poly_eval(exp, log, c.as_slice(), exp[eidx]) == 0 {
+      errs.push(p)
+    }
+    p = p + 1
+  }
+  if errs.len != l {
+    return false
+  }
+  let mut o = Buf<u8>::zeros(ecc)
+  defer { o.free() }
+  i = 0
+  while i < ecc {
+    let si = if i < s.len { s[i] } else { 0 }
+    let mut j: usize = 0
+    while j < c.len {
+      let ij = i + j
+      if ij < ecc && ij < o.len {
+        o[ij] = o[ij] ^ gf_mul(exp, log, si, c[j])
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let mut ei: usize = 0
+  while ei < errs.len {
+    let ep = errs[ei]
+    let x = exp[ep % 255]
+    let xinv = exp[(255 - (ep % 255)) % 255]
+    let om = poly_eval(exp, log, o.as_slice(), xinv)
+    let mut dl: u8 = 0
+    let mut xp: u8 = 1
+    let mut j: usize = 1
+    while j < c.len {
+      if (j & 1) == 1 {
+        dl = dl ^ gf_mul(exp, log, c[j], xp)
+      }
+      xp = gf_mul(exp, log, xp, xinv)
+      j = j + 1
+    }
+    if dl == 0 {
+      return false
+    }
+    let pos = n - 1 - ep
+    if pos < block.len {
+      block[pos] = block[pos] ^ gf_mul(exp, log, x, gf_div(exp, log, om, dl))
+    }
+    ei = ei + 1
+  }
+  let s2 = compute_syndromes(exp, log, block.as_slice(), ecc)
+  defer { s2.free() }
+  i = 0
+  while i < s2.len {
+    if s2[i] != 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+// ------------------------------------------------------------------ Segments & UTF-8
+
+fn b_at(b: Slice<u8>, idx: usize) -> u8 {
+  if idx < b.len {
+    return b[idx]
+  }
+  0
+}
+
+fn is_valid_utf8(b: Slice<u8>) -> bool {
+  let n = b.len
+  let mut i: usize = 0
+  while i < n {
+    let c0 = b[i]
+    if c0 < 0x80 {
+      i = i + 1
+    } else if c0 >= 0xc2 && c0 <= 0xdf {
+      if i + 1 >= n { return false }
+      let c1 = b_at(b, i + 1)
+      if (c1 & 0xc0) != 0x80 { return false }
+      i = i + 2
+    } else if c0 >= 0xe0 && c0 <= 0xef {
+      if i + 2 >= n { return false }
+      let c1 = b_at(b, i + 1)
+      let c2 = b_at(b, i + 2)
+      if (c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80 { return false }
+      if c0 == 0xe0 && c1 < 0xa0 { return false }
+      if c0 == 0xed && c1 >= 0xa0 { return false }
+      i = i + 3
+    } else if c0 >= 0xf0 && c0 <= 0xf4 {
+      if i + 3 >= n { return false }
+      let c1 = b_at(b, i + 1)
+      let c2 = b_at(b, i + 2)
+      let c3 = b_at(b, i + 3)
+      if (c1 & 0xc0) != 0x80 || (c2 & 0xc0) != 0x80 || (c3 & 0xc0) != 0x80 { return false }
+      if c0 == 0xf0 && c1 < 0x90 { return false }
+      if c0 == 0xf4 && c1 >= 0x90 { return false }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn push_text_bytes(inout out: Buf<u8>, bytes: Slice<u8>, latin: bool) with { Alloc } {
+  if !latin && is_valid_utf8(bytes) {
+    let mut i: usize = 0
+    while i < bytes.len {
+      out.push(bytes[i])
+      i = i + 1
+    }
+    return
+  }
+  let mut i: usize = 0
+  while i < bytes.len {
+    let b = bytes[i]
+    if b < 0x80 {
+      out.push(b)
+    } else {
+      out.push(0xc0 | (b >> 6))
+      out.push(0x80 | (b & 0x3f))
+    }
+    i = i + 1
+  }
+}
+
+struct BitRead {
+  ok: bool,
+  val: usize,
+  pos: usize,
+}
+
+fn read_bits(data: Slice<u8>, total: usize, pos_in: usize, n: usize) -> BitRead {
+  if n > total - pos_in {
+    return BitRead { ok: false, val: 0, pos: pos_in }
+  }
+  let mut pos = pos_in
+  let mut v: usize = 0
+  let mut i: usize = 0
+  while i < n {
+    let bi = pos >> 3
+    let shift = 7 - (pos & 7)
+    let bit = if bi < data.len { ((data[bi] >> (shift as u8)) & 1) as usize } else { 0 }
+    v = (v << 1) | bit
+    pos = pos + 1
+    i = i + 1
+  }
+  BitRead { ok: true, val: v, pos: pos }
+}
+
+fn alnum_byte(idx: usize) -> u8 {
+  let s: Slice<u8> = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+  if idx < s.len {
+    return s[idx]
+  }
+  32
+}
+
+fn push_digits(inout out: Buf<u8>, v: usize, count: usize) with { Alloc } {
+  if count == 3 {
+    out.push((48 + (v / 100) % 10) as u8)
+    out.push((48 + (v / 10) % 10) as u8)
+    out.push((48 + v % 10) as u8)
+  } else if count == 2 {
+    out.push((48 + (v / 10) % 10) as u8)
+    out.push((48 + v % 10) as u8)
+  } else if count == 1 {
+    out.push((48 + v % 10) as u8)
+  }
+}
+
+fn decode_segments(data: Slice<u8>, ver: usize) -> Option<Buf<u8>> with { Alloc } {
+  let total = data.len * 8
+  let mut pos: usize = 0
+  let size_cat: usize = if ver < 10 { 0 } else if ver < 27 { 1 } else { 2 }
+  let mut out = Buf<u8>::new()
+  let mut eci: usize = 0
+  while total - pos >= 4 {
+    let mr = read_bits(data, total, pos, 4)
+    if !mr.ok {
+      out.free()
+      return Option::None
+    }
+    pos = mr.pos
+    let mode = mr.val
+    if mode == 0 {
+      break
+    } else if mode == 1 {
+      let nbits: usize = if size_cat == 0 { 10 } else if size_cat == 1 { 12 } else { 14 }
+      let nr = read_bits(data, total, pos, nbits)
+      if !nr.ok { out.free(); return Option::None }
+      pos = nr.pos
+      let mut n = nr.val
+      while n >= 3 {
+        let vr = read_bits(data, total, pos, 10)
+        if !vr.ok || vr.val > 999 { out.free(); return Option::None }
+        pos = vr.pos
+        push_digits(inout out, vr.val, 3)
+        n = n - 3
+      }
+      if n == 2 {
+        let vr = read_bits(data, total, pos, 7)
+        if !vr.ok || vr.val > 99 { out.free(); return Option::None }
+        pos = vr.pos
+        push_digits(inout out, vr.val, 2)
+      } else if n == 1 {
+        let vr = read_bits(data, total, pos, 4)
+        if !vr.ok || vr.val > 9 { out.free(); return Option::None }
+        pos = vr.pos
+        push_digits(inout out, vr.val, 1)
+      }
+    } else if mode == 2 {
+      let nbits: usize = if size_cat == 0 { 9 } else if size_cat == 1 { 11 } else { 13 }
+      let nr = read_bits(data, total, pos, nbits)
+      if !nr.ok { out.free(); return Option::None }
+      pos = nr.pos
+      let mut n = nr.val
+      while n >= 2 {
+        let vr = read_bits(data, total, pos, 11)
+        if !vr.ok || vr.val >= 2025 { out.free(); return Option::None }
+        pos = vr.pos
+        out.push(alnum_byte(vr.val / 45))
+        out.push(alnum_byte(vr.val % 45))
+        n = n - 2
+      }
+      if n == 1 {
+        let vr = read_bits(data, total, pos, 6)
+        if !vr.ok || vr.val >= 45 { out.free(); return Option::None }
+        pos = vr.pos
+        out.push(alnum_byte(vr.val))
+      }
+    } else if mode == 4 {
+      let nbits: usize = if size_cat == 0 { 8 } else { 16 }
+      let nr = read_bits(data, total, pos, nbits)
+      if !nr.ok { out.free(); return Option::None }
+      pos = nr.pos
+      let n = nr.val
+      let mut b = Buf<u8>::with_cap(n)
+      let mut i: usize = 0
+      while i < n {
+        let br = read_bits(data, total, pos, 8)
+        if !br.ok {
+          b.free()
+          out.free()
+          return Option::None
+        }
+        pos = br.pos
+        b.push(br.val as u8)
+        i = i + 1
+      }
+      push_text_bytes(inout out, b.as_slice(), eci == 1 || eci == 3)
+      b.free()
+    } else if mode == 7 {
+      let fr = read_bits(data, total, pos, 8)
+      if !fr.ok { out.free(); return Option::None }
+      pos = fr.pos
+      let first = fr.val
+      if (first & 0x80) == 0 {
+        eci = first
+      } else if (first & 0xc0) == 0x80 {
+        let sr = read_bits(data, total, pos, 8)
+        if !sr.ok { out.free(); return Option::None }
+        pos = sr.pos
+        eci = ((first & 0x3f) << 8) | sr.val
+      } else {
+        let sr = read_bits(data, total, pos, 16)
+        if !sr.ok { out.free(); return Option::None }
+        pos = sr.pos
+        eci = ((first & 0x1f) << 16) | sr.val
+      }
+    } else if mode == 3 {
+      let sr = read_bits(data, total, pos, 16)
+      if !sr.ok { out.free(); return Option::None }
+      pos = sr.pos
+    } else if mode == 5 {
+      // FNC1 first position
+    } else if mode == 9 {
+      let sr = read_bits(data, total, pos, 8)
+      if !sr.ok { out.free(); return Option::None }
+      pos = sr.pos
+    } else {
+      out.free()
+      return Option::None
+    }
+  }
+  Option::Some(out)
+}
+
+fn grid_at(grid: Slice<u8>, size: usize, x: usize, y: usize) -> u32 {
+  let idx = y * size + x
+  if idx < grid.len {
+    return grid[idx] as u32
+  }
+  0
+}
+
+fn decode_oriented(grid: Slice<u8>, size: usize) -> DecodeOut with { Alloc } {
+  let ver = (size - 17) / 4
+  if ver >= 7 {
+    let mut ra: u32 = 0
+    let mut rb: u32 = 0
+    let mut i: usize = 0
+    while i < 18 {
+      let vx = ver_pos_a_x(size, i)
+      let vy = ver_pos_a_y(i)
+      ra = ra | (grid_at(grid, size, vx, vy) << (i as u32))
+      rb = rb | (grid_at(grid, size, vy, vx) << (i as u32))
+      i = i + 1
+    }
+    let mut vwords = Buf<u32>::with_cap(34)
+    let mut vv: u32 = 7
+    while vv <= 40 {
+      vwords.push(version_word(vv))
+      vv = vv + 1
+    }
+    let best_v = nearest_word(vwords.as_slice(), ra, rb)
+    vwords.free()
+    if best_v >= 0 {
+      let found_ver = (best_v as usize) + 7
+      if found_ver != ver {
+        return DecodeOut::Dim(found_ver * 4 + 17)
+      }
+    }
+  }
+  let mut fa: u32 = 0
+  let mut fb: u32 = 0
+  let mut fi: usize = 0
+  while fi < 15 {
+    fa = fa | (grid_at(grid, size, fmt_pos_a_x(fi), fmt_pos_a_y(fi)) << (fi as u32))
+    fb = fb | (grid_at(grid, size, fmt_pos_b_x(size, fi), fmt_pos_b_y(size, fi)) << (fi as u32))
+    fi = fi + 1
+  }
+  let mut fwords = Buf<u32>::with_cap(32)
+  let mut fw: u32 = 0
+  while fw < 32 {
+    fwords.push(format_word(fw))
+    fw = fw + 1
+  }
+  let fmt_i = nearest_word(fwords.as_slice(), fa, fb)
+  fwords.free()
+  if fmt_i < 0 {
+    return DecodeOut::Bad
+  }
+  let fmt = fmt_i as usize
+  let level = level_from_format(fmt >> 3)
+  let mask_n = fmt & 7
+  let total = raw_data_modules(ver) / 8
+  let blocks = num_blocks(level, ver)
+  let ecc = ecc_per_block(level, ver)
+  if blocks == 0 || total < blocks {
+    return DecodeOut::Bad
+  }
+  let mut short_cnt: usize = 0
+  let mut short_len: usize = 0
+  if blocks > 0 {
+    short_cnt = blocks - (total % blocks)
+    short_len = total / blocks
+  }
+  if short_len < ecc {
+    return DecodeOut::Bad
+  }
+
+  let f = function_modules(ver)
+  let mut raw = Buf<u8>::zeros(total)
+  defer {
+    f.free()
+    raw.free()
+  }
+  let mut bit_i: usize = 0
+  let mut right: i64 = (size as i64) - 1
+  while right >= 1 {
+    if right == 6 {
+      right = 5
+    }
+    let upward = ((right + 1) & 2) == 0
+    let mut v: usize = 0
+    while v < size {
+      let y = if upward { size - 1 - v } else { v }
+      let mut j: i64 = 0
+      while j < 2 {
+        let x = (right - j) as usize
+        let fidx = y * size + x
+        if fidx < f.len && f[fidx] == 0 && bit_i < total * 8 {
+          let dark = grid_at(grid, size, x, y) == 1
+          if dark != mask_bit(mask_n, x, y) {
+            let ri = bit_i >> 3
+            if ri < raw.len {
+              raw[ri] = raw[ri] | ((0x80 as u8) >> ((bit_i & 7) as u8))
+            }
+          }
+          bit_i = bit_i + 1
+        }
+        j = j + 1
+      }
+      v = v + 1
+    }
+    right = right - 2
+  }
+
+  // De-interleave into flat block storage
+  let mut b_off = Buf<usize>::with_cap(blocks)
+  let mut b_len = Buf<usize>::with_cap(blocks)
+  let mut sum_len: usize = 0
+  let mut j: usize = 0
+  while j < blocks {
+    b_off.push(sum_len)
+    let blen = short_len + (if j >= short_cnt { 1 } else { 0 })
+    b_len.push(blen)
+    sum_len = sum_len + blen
+    j = j + 1
+  }
+  let mut parts = Buf<u8>::zeros(sum_len)
+  defer {
+    b_off.free()
+    b_len.free()
+    parts.free()
+  }
+  let short_data = short_len - ecc
+  let mut k: usize = 0
+  let mut n: usize = 0
+  while n <= short_len {
+    j = 0
+    while j < blocks && j < b_off.len && j < b_len.len {
+      if !(n == short_data && j < short_cnt) {
+        let idx = if n > short_data && j < short_cnt { n - 1 } else { n }
+        if idx < b_len[j] && k < raw.len {
+          let pidx = b_off[j] + idx
+          if pidx < parts.len {
+            parts[pidx] = raw[k]
+          }
+          k = k + 1
+        }
+      }
+      j = j + 1
+    }
+    n = n + 1
+  }
+
+  let mut data = Buf<u8>::new()
+  defer { data.free() }
+  j = 0
+  while j < blocks && j < b_off.len && j < b_len.len {
+    let off = b_off[j]
+    let blen = b_len[j]
+    let mut blk = Buf<u8>::with_cap(blen)
+    let mut bi: usize = 0
+    while bi < blen {
+      let pidx = off + bi
+      if pidx < parts.len {
+        blk.push(parts[pidx])
+      }
+      bi = bi + 1
+    }
+    if !rs_correct(inout blk, ecc) {
+      blk.free()
+      return DecodeOut::Bad
+    }
+    let data_len = blen - ecc
+    bi = 0
+    while bi < data_len && bi < blk.len {
+      data.push(blk[bi])
+      bi = bi + 1
+    }
+    blk.free()
+    j = j + 1
+  }
+  if let Option::Some(text) = decode_segments(data.as_slice(), ver) {
+    return DecodeOut::Ok(text)
+  }
+  DecodeOut::Bad
+}
+
+pub fn decode_grid(grid: Slice<u8>, size: usize) -> DecodeOut with { Alloc } {
+  if size < 21 || size > 177 || ((size - 17) % 4) != 0 || grid.len != size * size {
+    return DecodeOut::Bad
+  }
+  let mut wrong: usize = 0
+  let mut i: usize = 8
+  while i < size - 8 {
+    let want: u8 = if (i & 1) == 0 { 1 } else { 0 }
+    let idx1 = 6 * size + i
+    let idx2 = i * size + 6
+    if idx1 < grid.len { wrong = wrong + ((grid[idx1] ^ want) as usize) }
+    if idx2 < grid.len { wrong = wrong + ((grid[idx2] ^ want) as usize) }
+    i = i + 1
+  }
+  if wrong > (size - 16) / 2 {
+    return DecodeOut::Bad
+  }
+  let mut saved_alt: usize = 0
+  match decode_oriented(grid, size) {
+    DecodeOut::Ok(text) => { return DecodeOut::Ok(text) },
+    DecodeOut::Dim(d) => { saved_alt = d },
+    DecodeOut::Bad => {},
+  }
+  // Try transposed (mirrored) grid
+  let mut t = Buf<u8>::zeros(grid.len)
+  let mut y: usize = 0
+  while y < size {
+    let mut x: usize = 0
+    while x < size {
+      let src = y * size + x
+      let dst = x * size + y
+      if src < grid.len && dst < t.len {
+        t[dst] = grid[src]
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+  let r2 = decode_oriented(t.as_slice(), size)
+  t.free()
+  match r2 {
+    DecodeOut::Ok(text) => { return DecodeOut::Ok(text) },
+    DecodeOut::Dim(_) => {},
+    DecodeOut::Bad => {},
+  }
+  if saved_alt != 0 {
+    return DecodeOut::Dim(saved_alt)
+  }
+  DecodeOut::Bad
+}
+
+fn sample_and_decode(bits: Slice<u8>, w: usize, h: usize, tl: Pt, tr: Pt, bl: Pt, dim: usize, retry: bool) -> Option<Buf<u8>> with { Alloc } {
+  let far = (dim as f64) - 3.5
+  let mut maps = Buf<Homog>::new()
+  defer { maps.free() }
+  if dim > 21 {
+    let aligns = find_alignment(bits, w, h, tl, tr, bl, dim)
+    let mut ai: usize = 0
+    while ai < aligns.len {
+      let hm = homography(3.5, 3.5, far, 3.5, far - 3.0, far - 3.0, 3.5, far, tl, tr, aligns[ai], bl)
+      if hm.ok {
+        maps.push(hm)
+      }
+      ai = ai + 1
+    }
+    aligns.free()
+  }
+  let corner = Pt { x: tr.x + bl.x - tl.x, y: tr.y + bl.y - tl.y }
+  let hm0 = homography(3.5, 3.5, far, 3.5, far, far, 3.5, far, tl, tr, corner, bl)
+  if hm0.ok {
+    maps.push(hm0)
+  }
+  let mut other: usize = 0
+  let mut mi: usize = 0
+  while mi < maps.len {
+    if let Option::Some(grid) = sample_grid(bits, w, h, maps[mi], dim) {
+      let res = decode_grid(grid.as_slice(), dim)
+      grid.free()
+      match res {
+        DecodeOut::Ok(text) => { return Option::Some(text) },
+        DecodeOut::Dim(d) => { other = d },
+        DecodeOut::Bad => {},
+      }
+    }
+    mi = mi + 1
+  }
+  if retry && other != 0 && other != dim {
+    return sample_and_decode(bits, w, h, tl, tr, bl, other, false)
+  }
+  Option::None
+}
+
+pub fn locate_qr(bits: Slice<u8>, w: usize, h: usize) -> Option<Buf<u8>> with { Alloc } {
+  let found = find_finders(bits, w, h)
+  defer { found.free() }
+  if found.len < 3 {
+    return Option::None
+  }
+  let ts = triples(found.as_slice())
+  defer { ts.free() }
+  let mut ti: usize = 0
+  while ti < ts.len {
+    let t = ts[ti]
+    let tl = Pt { x: t.tl_x, y: t.tl_y }
+    let tr = Pt { x: t.tr_x, y: t.tr_y }
+    let bl = Pt { x: t.bl_x, y: t.bl_y }
+    let ma = module_size_along(bits, w, h, tl, tr)
+    let mb = module_size_along(bits, w, h, tl, bl)
+    if ma.ok && mb.ok {
+      let ms = (ma.offset + mb.offset) / 2.0
+      if ms > 0.0 && ms == ms {
+        let dims = dimensions(tl, tr, bl, ms)
+        let mut di: usize = 0
+        while di < dims.len {
+          if let Option::Some(text) = sample_and_decode(bits, w, h, tl, tr, bl, dims[di], true) {
+            dims.free()
+            return Option::Some(text)
+          }
+          di = di + 1
+        }
+        dims.free()
+      }
+    }
+    ti = ti + 1
+  }
+  Option::None
+}

@@ -1,0 +1,1333 @@
+// PDF objects (ISO 32000-1, 7.3): flat arena representation, lenient lexer/parser,
+// strict writer, text string encoding/decoding, and math utilities.
+
+use "pkg:rt/num.fl"
+use "pkg:rt/chars.fl" as ch
+use "./enc.fl" as enc
+use "./json.fl" as js
+
+pub const OBJ_NULL: u8 = 0
+pub const OBJ_BOOL: u8 = 1
+pub const OBJ_INT: u8 = 2
+pub const OBJ_REAL: u8 = 3
+pub const OBJ_STR: u8 = 4
+pub const OBJ_NAME: u8 = 5
+pub const OBJ_ARR: u8 = 6
+pub const OBJ_DICT: u8 = 7
+pub const OBJ_STREAM: u8 = 8
+pub const OBJ_REF: u8 = 9
+
+pub const OBJ_NONE: usize = 0 // Node 0 is always OBJ_NULL
+pub const CHAIN_END: usize = 0xffffffff
+
+pub struct ObjNode {
+  pub kind: u8,
+  pub bval: bool,
+  pub ival: i64,
+  pub rval: f64,
+  pub off: usize,
+  pub len: usize,
+  pub extra: usize,
+}
+
+pub struct DictEntry {
+  pub k_off: usize,
+  pub k_len: usize,
+  pub val: usize,
+  pub next: usize,
+  pub deleted: bool,
+}
+
+pub struct StreamInfo {
+  pub dict_id: usize,
+  pub is_file: bool,
+  pub off: usize,
+  pub len: usize,
+}
+
+pub linear struct ObjArena {
+  pub nodes: Buf<ObjNode>,
+  pub bytes: Buf<u8>,
+  pub items: Buf<usize>,
+  pub entries: Buf<DictEntry>,
+  pub streams: Buf<StreamInfo>,
+}
+
+impl ObjArena {
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.bytes.free()
+    self.items.free()
+    self.entries.free()
+    self.streams.free()
+  }
+}
+
+pub fn arena_new() -> ObjArena with { Alloc } {
+  let mut nodes = Buf<ObjNode>::with_cap(128)
+  nodes.push(ObjNode { kind: OBJ_NULL, bval: false, ival: 0, rval: 0.0, off: 0, len: 0, extra: 0 })
+  ObjArena {
+    nodes: nodes,
+    bytes: Buf<u8>::with_cap(512),
+    items: Buf<usize>::with_cap(128),
+    entries: Buf<DictEntry>::with_cap(128),
+    streams: Buf<StreamInfo>::with_cap(16),
+  }
+}
+
+// ---- Math helpers (no std) ----
+
+pub const M_PI: f64 = 3.14159265358979323846
+pub const M_HALF_PI: f64 = 1.57079632679489661923
+pub const M_TAU: f64 = 6.28318530717958647692
+@inline
+pub fn m_inf() -> f64 { f64_from_bits(0x7ff0000000000000) }
+@inline
+pub fn m_neg_inf() -> f64 { f64_from_bits(0xfff0000000000000) }
+
+pub fn m_abs(x: f64) -> f64 {
+  if x <= 0.0 { return 0.0 - x }
+  x
+}
+
+pub fn m_min(a: f64, b: f64) -> f64 {
+  if a < b || b != b { return a }
+  b
+}
+
+pub fn m_max(a: f64, b: f64) -> f64 {
+  if a > b || b != b { return a }
+  b
+}
+
+pub fn m_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+  if x < lo { return lo }
+  if x > hi { return hi }
+  x
+}
+
+pub fn m_is_finite(x: f64) -> bool {
+  let d = x - x
+  d == 0.0
+}
+
+pub fn m_floor(x: f64) -> f64 {
+  let i = (sat_i64(x)) as f64
+  if i > x { return i - 1.0 }
+  i
+}
+
+pub fn m_ceil(x: f64) -> f64 {
+  0.0 - m_floor(0.0 - x)
+}
+
+pub fn m_round(x: f64) -> f64 {
+  m_floor(x + 0.5)
+}
+
+pub fn m_sqrt(x: f64) -> f64 {
+  if x <= 0.0 { return 0.0 }
+  let mut r = if x > 1.0 { x / 2.0 } else { 1.0 }
+  let mut k: usize = 0
+  while k < 60 {
+    let next = 0.5 * (r + x / r)
+    if m_abs(next - r) <= 1.0e-15 * r { return next }
+    r = next
+    k = k + 1
+  }
+  r
+}
+
+/// What is left of a whole number of turns, exactly (as `%` gives it).
+fn m_rem_tau(x: f64) -> f64 {
+  if !m_is_finite(x) { return x - x }
+  let mut r = m_abs(x)
+  while r >= M_TAU {
+    let mut t = M_TAU
+    while t * 2.0 <= r { t = t * 2.0 }
+    r = r - t
+  }
+  if x < 0.0 { 0.0 - r } else { r }
+}
+
+pub fn m_sin(x_in: f64) -> f64 {
+  let mut x = m_rem_tau(x_in)
+  if x > M_PI { x = x - M_TAU } else if x < 0.0 - M_PI { x = x + M_TAU }
+  if x > M_HALF_PI {
+    x = M_PI - x
+  } else if x < 0.0 - M_HALF_PI {
+    x = (0.0 - M_PI) - x
+  }
+  let x2 = x * x
+  let mut term = x
+  let mut sum = x
+  let mut k: usize = 1
+  while k < 12 {
+    let d = ((2 * k) as f64) * ((2 * k + 1) as f64)
+    term = term * ((0.0 - x2) / d)
+    sum = sum + term
+    k = k + 1
+  }
+  sum
+}
+
+pub fn m_cos(x: f64) -> f64 {
+  m_sin(x + M_HALF_PI)
+}
+
+pub fn m_tan(x: f64) -> f64 {
+  m_sin(x) / m_cos(x)
+}
+
+fn m_atan(x_in: f64) -> f64 {
+  let mut x = x_in
+  let mut scale: f64 = 1.0
+  while m_abs(x) > 0.1 {
+    x = x / (1.0 + m_sqrt(1.0 + x * x))
+    scale = scale * 2.0
+  }
+  let x2 = x * x
+  let mut term = x
+  let mut sum = x
+  let mut k: usize = 1
+  while k < 12 {
+    term = term * (0.0 - x2)
+    sum = sum + term / ((2 * k + 1) as f64)
+    k = k + 1
+  }
+  sum * scale
+}
+
+pub fn m_atan2(y: f64, x: f64) -> f64 {
+  if x > 0.0 { return m_atan(y / x) }
+  if x < 0.0 {
+    let a = m_atan(y / x)
+    if y >= 0.0 { return a + M_PI }
+    return a - M_PI
+  }
+  if y > 0.0 { return M_HALF_PI }
+  if y < 0.0 { return 0.0 - M_HALF_PI }
+  0.0
+}
+
+pub fn to_radians(deg: f64) -> f64 {
+  let k = M_PI / 180.0
+  deg * k
+}
+
+// ---- ObjArena constructors ----
+
+pub fn obj_bool(inout a: ObjArena, b: bool) -> usize with { Alloc } {
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_BOOL, bval: b, ival: 0, rval: 0.0, off: 0, len: 0, extra: 0 })
+  id
+}
+
+pub fn obj_int(inout a: ObjArena, v: i64) -> usize with { Alloc } {
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_INT, bval: false, ival: v, rval: 0.0, off: 0, len: 0, extra: 0 })
+  id
+}
+
+pub fn obj_real(inout a: ObjArena, v: f64) -> usize with { Alloc } {
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_REAL, bval: false, ival: 0, rval: v, off: 0, len: 0, extra: 0 })
+  id
+}
+
+pub fn obj_num(inout a: ObjArena, v: f64) -> usize with { Alloc } {
+  let iv = sat_i64(v)
+  if (iv as f64) == v && m_abs(v) < 1.0e15 {
+    return obj_int(inout a, iv)
+  }
+  obj_real(inout a, v)
+}
+
+pub fn obj_str(inout a: ObjArena, s: Slice<u8>) -> usize with { Alloc } {
+  let off = a.bytes.len
+  a.bytes.extend_slice(s)
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_STR, bval: false, ival: 0, rval: 0.0, off: off, len: s.len, extra: 0 })
+  id
+}
+
+pub fn obj_name(inout a: ObjArena, s: Slice<u8>) -> usize with { Alloc } {
+  let off = a.bytes.len
+  a.bytes.extend_slice(s)
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_NAME, bval: false, ival: 0, rval: 0.0, off: off, len: s.len, extra: 0 })
+  id
+}
+
+pub fn obj_ref(inout a: ObjArena, num: u32, gen: u16) -> usize with { Alloc } {
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_REF, bval: false, ival: 0, rval: 0.0, off: num as usize, len: gen as usize, extra: 0 })
+  id
+}
+
+pub fn obj_arr(inout a: ObjArena, xs: Slice<usize>) -> usize with { Alloc } {
+  let off = a.items.len
+  let mut i: usize = 0
+  while i < xs.len {
+    a.items.push(xs[i])
+    i = i + 1
+  }
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_ARR, bval: false, ival: 0, rval: 0.0, off: off, len: xs.len, extra: 0 })
+  id
+}
+
+pub fn obj_dict(inout a: ObjArena) -> usize with { Alloc } {
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_DICT, bval: false, ival: 0, rval: 0.0, off: CHAIN_END, len: CHAIN_END, extra: 0 })
+  id
+}
+
+pub fn obj_stream_file(inout a: ObjArena, dict_id: usize, file_off: usize, file_len: usize) -> usize with { Alloc } {
+  let sid = a.streams.len
+  a.streams.push(StreamInfo { dict_id: dict_id, is_file: true, off: file_off, len: file_len })
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_STREAM, bval: false, ival: 0, rval: 0.0, off: sid, len: 0, extra: 0 })
+  id
+}
+
+pub fn obj_stream_own(inout a: ObjArena, dict_id: usize, data: Slice<u8>) -> usize with { Alloc } {
+  let boff = a.bytes.len
+  a.bytes.extend_slice(data)
+  let sid = a.streams.len
+  a.streams.push(StreamInfo { dict_id: dict_id, is_file: false, off: boff, len: data.len })
+  let id = a.nodes.len
+  a.nodes.push(ObjNode { kind: OBJ_STREAM, bval: false, ival: 0, rval: 0.0, off: sid, len: 0, extra: 0 })
+  id
+}
+
+/// Replace a stream's payload with owned bytes (used during decryption).
+pub fn stream_set_own(inout a: ObjArena, obj_id: usize, data: Slice<u8>) with { Alloc } {
+  if obj_id >= a.nodes.len || a.nodes[obj_id].kind != OBJ_STREAM { return }
+  let sid = a.nodes[obj_id].off
+  if sid >= a.streams.len { return }
+  let boff = a.bytes.len
+  a.bytes.extend_slice(data)
+  let mut st = a.streams[sid]
+  st.is_file = false
+  st.off = boff
+  st.len = data.len
+  a.streams[sid] = st
+}
+
+/// Replace an OBJ_STR node's bytes in place (used during decryption).
+pub fn str_set_bytes(inout a: ObjArena, obj_id: usize, data: Slice<u8>) with { Alloc } {
+  if obj_id >= a.nodes.len || a.nodes[obj_id].kind != OBJ_STR { return }
+  let boff = a.bytes.len
+  a.bytes.extend_slice(data)
+  let mut n = a.nodes[obj_id]
+  n.off = boff
+  n.len = data.len
+  a.nodes[obj_id] = n
+}
+
+// ---- ObjArena accessors ----
+
+pub fn obj_kind(a: ObjArena, id: usize) -> u8 {
+  if id < a.nodes.len { return a.nodes[id].kind }
+  OBJ_NULL
+}
+
+pub fn obj_as_dict(a: ObjArena, id: usize) -> Option<usize> {
+  if id >= a.nodes.len { return Option::None }
+  let n = a.nodes[id]
+  if n.kind == OBJ_DICT { return Option::Some(id) }
+  if n.kind == OBJ_STREAM && n.off < a.streams.len {
+    return Option::Some(a.streams[n.off].dict_id)
+  }
+  Option::None
+}
+
+pub fn obj_as_num(a: ObjArena, id: usize) -> Option<f64> {
+  if id >= a.nodes.len { return Option::None }
+  let n = a.nodes[id]
+  if n.kind == OBJ_INT { return Option::Some(n.ival as f64) }
+  if n.kind == OBJ_REAL { return Option::Some(n.rval) }
+  Option::None
+}
+
+pub fn obj_as_int(a: ObjArena, id: usize) -> Option<i64> {
+  if id >= a.nodes.len { return Option::None }
+  let n = a.nodes[id]
+  if n.kind == OBJ_INT { return Option::Some(n.ival) }
+  if n.kind == OBJ_REAL { return Option::Some(sat_i64(n.rval)) }
+  Option::None
+}
+
+pub fn obj_is_bool(a: ObjArena, id: usize, want: bool) -> bool {
+  id < a.nodes.len && a.nodes[id].kind == OBJ_BOOL && a.nodes[id].bval == want
+}
+
+pub fn obj_is_name(a: ObjArena, id: usize, name: Slice<u8>) -> bool {
+  if id >= a.nodes.len { return false }
+  let n = a.nodes[id]
+  if n.kind != OBJ_NAME { return false }
+  let bs = a.bytes.as_slice()
+  let end = n.off + n.len
+  if n.off <= bs.len && end >= n.off && end <= bs.len {
+    return js::slice_eq(bs[n.off..end], name)
+  }
+  false
+}
+
+pub fn obj_push_name(a: ObjArena, id: usize, inout dst: Buf<u8>) -> bool with { Alloc } {
+  if id >= a.nodes.len || a.nodes[id].kind != OBJ_NAME { return false }
+  let n = a.nodes[id]
+  let bs = a.bytes.as_slice()
+  let end = n.off + n.len
+  if n.off <= bs.len && end >= n.off && end <= bs.len {
+    dst.extend_slice(bs[n.off..end])
+  }
+  true
+}
+
+pub fn obj_push_str(a: ObjArena, id: usize, inout dst: Buf<u8>) -> bool with { Alloc } {
+  if id >= a.nodes.len || a.nodes[id].kind != OBJ_STR { return false }
+  let n = a.nodes[id]
+  let bs = a.bytes.as_slice()
+  let end = n.off + n.len
+  if n.off <= bs.len && end >= n.off && end <= bs.len {
+    dst.extend_slice(bs[n.off..end])
+  }
+  true
+}
+
+pub fn obj_arr_len(a: ObjArena, id: usize) -> usize {
+  if id < a.nodes.len && a.nodes[id].kind == OBJ_ARR { return a.nodes[id].len }
+  0
+}
+
+pub fn obj_arr_get(a: ObjArena, id: usize, idx: usize) -> usize {
+  if id < a.nodes.len && a.nodes[id].kind == OBJ_ARR && idx < a.nodes[id].len {
+    let pos = a.nodes[id].off + idx
+    if pos < a.items.len { return a.items[pos] }
+  }
+  OBJ_NONE
+}
+
+pub struct RefVal {
+  pub ok: bool,
+  pub num: u32,
+  pub gen: u16,
+}
+
+pub fn obj_as_ref(a: ObjArena, id: usize) -> RefVal {
+  if id < a.nodes.len && a.nodes[id].kind == OBJ_REF {
+    return RefVal { ok: true, num: a.nodes[id].off as u32, gen: a.nodes[id].len as u16 }
+  }
+  RefVal { ok: false, num: 0, gen: 0 }
+}
+
+// ---- Dict operations ----
+
+fn dict_resolve_id(a: ObjArena, id: usize) -> usize {
+  if id >= a.nodes.len { return OBJ_NONE }
+  if a.nodes[id].kind == OBJ_DICT { return id }
+  if a.nodes[id].kind == OBJ_STREAM {
+    let sid = a.nodes[id].off
+    if sid < a.streams.len {
+      return a.streams[sid].dict_id
+    }
+  }
+  OBJ_NONE
+}
+
+/// Returns the last non-deleted value for key `k`, or OBJ_NONE.
+pub fn dict_get(a: ObjArena, id: usize, k: Slice<u8>) -> usize {
+  let did = dict_resolve_id(a, id)
+  if did == OBJ_NONE || did >= a.nodes.len { return OBJ_NONE }
+  let bs = a.bytes.as_slice()
+  let mut cur = a.nodes[did].off
+  let mut res: usize = OBJ_NONE
+  while cur != CHAIN_END && cur < a.entries.len {
+    let e = a.entries[cur]
+    if !e.deleted {
+      let end = e.k_off + e.k_len
+      if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+        if js::slice_eq(bs[e.k_off..end], k) { res = e.val }
+      }
+    }
+    cur = e.next
+  }
+  res
+}
+
+pub fn dict_has(a: ObjArena, id: usize, k: Slice<u8>) -> bool {
+  obj_kind(a, dict_get(a, id, k)) != OBJ_NULL
+}
+
+/// Is the entry at `at` named `k`?
+pub fn entry_is(a: ObjArena, at: usize, k: Slice<u8>) -> bool {
+  if at >= a.entries.len { return false }
+  let e = a.entries[at]
+  let bs = a.bytes.as_slice()
+  let end = e.k_off + e.k_len
+  e.k_off <= bs.len && end >= e.k_off && end <= bs.len && js::slice_eq(bs[e.k_off..end], k)
+}
+
+/// Append a raw entry (used by parser where duplicate keys may appear; dict_get returns last).
+pub fn dict_push_raw(inout a: ObjArena, dict_id: usize, k: Slice<u8>, val: usize) with { Alloc } {
+  let did = dict_resolve_id(a, dict_id)
+  if did == OBJ_NONE || did >= a.nodes.len { return }
+  let k_off = a.bytes.len
+  a.bytes.extend_slice(k)
+  let eid = a.entries.len
+  a.entries.push(DictEntry { k_off: k_off, k_len: k.len, val: val, next: CHAIN_END, deleted: false })
+  let mut dn = a.nodes[did]
+  if dn.off == CHAIN_END {
+    dn.off = eid
+    dn.len = eid
+  } else {
+    let tail = dn.len
+    if tail < a.entries.len {
+      let mut te = a.entries[tail]
+      te.next = eid
+      a.entries[tail] = te
+    }
+    dn.len = eid
+  }
+  dn.extra = dn.extra + 1
+  a.nodes[did] = dn
+}
+
+/// Set key `k` in dict: updates first non-deleted matching entry or appends.
+pub fn dict_set(inout a: ObjArena, dict_id: usize, k: Slice<u8>, val: usize) with { Alloc } {
+  let did = dict_resolve_id(a, dict_id)
+  if did == OBJ_NONE || did >= a.nodes.len { return }
+  let mut cur = a.nodes[did].off
+  let mut found_eid: usize = CHAIN_END
+  while cur != CHAIN_END && cur < a.entries.len {
+    let e = a.entries[cur]
+    if !e.deleted {
+      let bs = a.bytes.as_slice()
+      let end = e.k_off + e.k_len
+      if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+        if js::slice_eq(bs[e.k_off..end], k) {
+          found_eid = cur
+          break
+        }
+      }
+    }
+    cur = e.next
+  }
+  if found_eid != CHAIN_END && found_eid < a.entries.len {
+    let mut e = a.entries[found_eid]
+    e.val = val
+    a.entries[found_eid] = e
+    // (A later entry of the same name stays, and is what `dict_get` still finds, as in Rust.)
+    return
+  }
+  dict_push_raw(inout a, did, k, val)
+}
+
+pub fn dict_remove(inout a: ObjArena, dict_id: usize, k: Slice<u8>) {
+  let did = dict_resolve_id(a, dict_id)
+  if did == OBJ_NONE || did >= a.nodes.len { return }
+  let mut cur = a.nodes[did].off
+  while cur != CHAIN_END && cur < a.entries.len {
+    let e = a.entries[cur]
+    if !e.deleted {
+      let bs = a.bytes.as_slice()
+      let end = e.k_off + e.k_len
+      if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+        if js::slice_eq(bs[e.k_off..end], k) {
+          let mut m = e
+          m.deleted = true
+          a.entries[cur] = m
+        }
+      }
+    }
+    cur = e.next
+  }
+}
+
+pub fn dict_is_empty(a: ObjArena, dict_id: usize) -> bool {
+  let did = dict_resolve_id(a, dict_id)
+  if did == OBJ_NONE || did >= a.nodes.len { return true }
+  let mut cur = a.nodes[did].off
+  while cur != CHAIN_END && cur < a.entries.len {
+    if !a.entries[cur].deleted { return false }
+    cur = a.entries[cur].next
+  }
+  true
+}
+
+/// Shallow-clone a dict (copies non-deleted key/val pointers so mutations don't affect original).
+pub fn dict_clone(inout a: ObjArena, src_id: usize) -> usize with { Alloc } {
+  let dst = obj_dict(inout a)
+  let did = dict_resolve_id(a, src_id)
+  if did == OBJ_NONE || did >= a.nodes.len { return dst }
+  let mut cur = a.nodes[did].off
+  while cur != CHAIN_END && cur < a.entries.len {
+    let e = a.entries[cur]
+    if !e.deleted {
+      let eid = a.entries.len
+      a.entries.push(DictEntry { k_off: e.k_off, k_len: e.k_len, val: e.val, next: CHAIN_END, deleted: false })
+      if dst < a.nodes.len {
+        let mut dn = a.nodes[dst]
+        if dn.off == CHAIN_END {
+          dn.off = eid
+          dn.len = eid
+        } else {
+          let tail = dn.len
+          if tail < a.entries.len {
+            let mut te = a.entries[tail]
+            te.next = eid
+            a.entries[tail] = te
+          }
+          dn.len = eid
+        }
+        dn.extra = dn.extra + 1
+        a.nodes[dst] = dn
+      }
+    }
+    cur = e.next
+  }
+  dst
+}
+
+/// Deep-clone an object from `src` arena into `dst` arena (or same arena when copying).
+/// For intra-arena shallow clone of a stream with a fresh dict, see `dict_clone`.
+pub fn deep_clone_in(inout a: ObjArena, id: usize, depth: usize) -> usize with { Alloc } {
+  if depth > 200 || id >= a.nodes.len { return OBJ_NONE }
+  let n = a.nodes[id]
+  if n.kind == OBJ_NULL { return OBJ_NONE }
+  if n.kind == OBJ_BOOL { return obj_bool(inout a, n.bval) }
+  if n.kind == OBJ_INT { return obj_int(inout a, n.ival) }
+  if n.kind == OBJ_REAL { return obj_real(inout a, n.rval) }
+  if n.kind == OBJ_REF { return obj_ref(inout a, n.off as u32, n.len as u16) }
+  if n.kind == OBJ_STR {
+    let mut tmp = Buf<u8>::new()
+    defer { tmp.free() }
+    let _ = obj_push_str(a, id, inout tmp)
+    return obj_str(inout a, tmp.as_slice())
+  }
+  if n.kind == OBJ_NAME {
+    let mut tmp = Buf<u8>::new()
+    defer { tmp.free() }
+    let _ = obj_push_name(a, id, inout tmp)
+    return obj_name(inout a, tmp.as_slice())
+  }
+  if n.kind == OBJ_ARR {
+    let mut xs = Buf<usize>::with_cap(n.len)
+    defer { xs.free() }
+    let mut i: usize = 0
+    while i < n.len {
+      let ch = obj_arr_get(a, id, i)
+      xs.push(deep_clone_in(inout a, ch, depth + 1))
+      i = i + 1
+    }
+    return obj_arr(inout a, xs.as_slice())
+  }
+  if n.kind == OBJ_DICT {
+    let dst = obj_dict(inout a)
+    let mut cur = n.off
+    let mut kbuf = Buf<u8>::new()
+    defer { kbuf.free() }
+    while cur != CHAIN_END && cur < a.entries.len {
+      let e = a.entries[cur]
+      if !e.deleted {
+        kbuf.clear()
+        let bs = a.bytes.as_slice()
+        let end = e.k_off + e.k_len
+        if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+          kbuf.extend_slice(bs[e.k_off..end])
+        }
+        let nv = deep_clone_in(inout a, e.val, depth + 1)
+        dict_push_raw(inout a, dst, kbuf.as_slice(), nv)
+      }
+      cur = e.next
+    }
+    return dst
+  }
+  if n.kind == OBJ_STREAM && n.off < a.streams.len {
+    let st = a.streams[n.off]
+    let nd = deep_clone_in(inout a, st.dict_id, depth + 1)
+    let sid = a.streams.len
+    a.streams.push(StreamInfo { dict_id: nd, is_file: st.is_file, off: st.off, len: st.len })
+    let nid = a.nodes.len
+    a.nodes.push(ObjNode { kind: OBJ_STREAM, bval: false, ival: 0, rval: 0.0, off: sid, len: 0, extra: 0 })
+    return nid
+  }
+  OBJ_NONE
+}
+
+// ---- Lexing & Parsing ----
+
+pub fn is_white(c: u8) -> bool {
+  c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32
+}
+
+pub fn is_delim(c: u8) -> bool {
+  c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37
+}
+
+pub const TOK_END: u8 = 0
+pub const TOK_INT: u8 = 1
+pub const TOK_REAL: u8 = 2
+pub const TOK_STR: u8 = 3
+pub const TOK_NAME: u8 = 4
+pub const TOK_WORD: u8 = 5
+pub const TOK_OPEN: u8 = 6
+pub const TOK_CLOSE: u8 = 7
+pub const TOK_DICT_OPEN: u8 = 8
+pub const TOK_DICT_CLOSE: u8 = 9
+
+pub struct Lex {
+  pub at: usize,
+}
+
+pub fn lex_new(at: usize) -> Lex {
+  Lex { at: at }
+}
+
+pub struct Tok {
+  pub kind: u8,
+  pub ival: i64,
+  pub rval: f64,
+  pub off: usize, // for TOK_WORD: slice in `d`; for TOK_STR/TOK_NAME: stored in `tok_buf`
+  pub len: usize,
+}
+
+fn hexval(c: u8) -> i32 {
+  if c >= 48 && c <= 57 { return (c - 48) as i32 }
+  if c >= 97 && c <= 102 { return (c - 97 + 10) as i32 }
+  if c >= 65 && c <= 70 { return (c - 65 + 10) as i32 }
+  -1
+}
+
+pub fn lex_space(d: Slice<u8>, inout lex: Lex) {
+  while lex.at < d.len {
+    let c = d[lex.at]
+    if is_white(c) {
+      lex.at = lex.at + 1
+    } else if c == 37 { // '%'
+      while lex.at < d.len {
+        let ch = d[lex.at]
+        if ch == 10 || ch == 13 { break }
+        lex.at = lex.at + 1
+      }
+    } else {
+      break
+    }
+  }
+}
+
+fn lex_literal(d: Slice<u8>, inout lex: Lex, inout out: Buf<u8>) with { Alloc } {
+  let mut depth: i32 = 1
+  while lex.at < d.len {
+    let c = d[lex.at]
+    lex.at = lex.at + 1
+    if c == 40 { // '('
+      depth = depth + 1
+      out.push(c)
+    } else if c == 41 { // ')'
+      depth = depth - 1
+      if depth == 0 { break }
+      out.push(c)
+    } else if c == 92 { // '\\'
+      if lex.at >= d.len { break }
+      let e = d[lex.at]
+      lex.at = lex.at + 1
+      if e == 110 { out.push(10) }
+      else if e == 114 { out.push(13) }
+      else if e == 116 { out.push(9) }
+      else if e == 98 { out.push(8) }
+      else if e == 102 { out.push(12) }
+      else if e >= 48 && e <= 55 {
+        let mut v: u32 = (e - 48) as u32
+        let mut k: usize = 0
+        while k < 2 {
+          if lex.at < d.len && d[lex.at] >= 48 && d[lex.at] <= 55 {
+            v = v * 8 + ((d[lex.at] - 48) as u32)
+            lex.at = lex.at + 1
+          } else {
+            break
+          }
+          k = k + 1
+        }
+        out.push((v & 255) as u8)
+      } else if e == 13 {
+        if lex.at < d.len && d[lex.at] == 10 { lex.at = lex.at + 1 }
+      } else if e == 10 {
+        // line continuation
+      } else {
+        out.push(e)
+      }
+    } else if c == 13 {
+      if lex.at < d.len && d[lex.at] == 10 { lex.at = lex.at + 1 }
+      out.push(10)
+    } else {
+      out.push(c)
+    }
+  }
+}
+
+fn parse_pdf_number(w: Slice<u8>, off: usize, len: usize) -> Tok {
+  if len == 0 || off >= w.len {
+    return Tok { kind: TOK_WORD, ival: 0, rval: 0.0, off: off, len: len }
+  }
+  let first = w[off]
+  if !((first >= 48 && first <= 57) || first == 45 || first == 43 || first == 46) {
+    return Tok { kind: TOK_WORD, ival: 0, rval: 0.0, off: off, len: len }
+  }
+  let mut i: usize = 0
+  let mut neg = false
+  while i < len {
+    let idx = off + i
+    if idx >= w.len { break }
+    let c = w[idx]
+    if c == 45 { neg = !neg; i = i + 1 }
+    else if c == 43 { i = i + 1 }
+    else { break }
+  }
+  let mut int_v: i64 = 0
+  let mut real = false
+  let mut frac: f64 = 0.0
+  let mut scale: f64 = 1.0
+  let mut digits: usize = 0
+  let max_div10: i64 = 922337203685477580
+  while i < len {
+    let idx = off + i
+    if idx >= w.len { break }
+    let c = w[idx]
+    if c >= 48 && c <= 57 && !real {
+      let dv = (c - 48) as i64
+      if int_v > max_div10 || (int_v == max_div10 && dv > 7) {
+        int_v = 9223372036854775807
+      } else {
+        int_v = int_v * 10 + dv
+      }
+      digits = digits + 1
+    } else if c >= 48 && c <= 57 {
+      scale = scale / 10.0
+      frac = frac + ((c - 48) as f64) * scale
+      digits = digits + 1
+    } else if c == 46 && !real {
+      real = true
+    } else {
+      break
+    }
+    i = i + 1
+  }
+  if digits == 0 {
+    if i == len { return Tok { kind: TOK_INT, ival: 0, rval: 0.0, off: off, len: len } }
+    return Tok { kind: TOK_WORD, ival: 0, rval: 0.0, off: off, len: len }
+  }
+  if i != len {
+    return Tok { kind: TOK_WORD, ival: 0, rval: 0.0, off: off, len: len }
+  }
+  if real {
+    let v = (int_v as f64) + frac
+    return Tok { kind: TOK_REAL, ival: 0, rval: if neg { -v } else { v }, off: off, len: len }
+  }
+  Tok { kind: TOK_INT, ival: if neg { 0 - int_v } else { int_v }, rval: 0.0, off: off, len: len }
+}
+
+pub fn lex_tok(d: Slice<u8>, inout lex: Lex, inout tok_buf: Buf<u8>) -> Tok with { Alloc } {
+  lex_space(d, inout lex)
+  if lex.at >= d.len {
+    return Tok { kind: TOK_END, ival: 0, rval: 0.0, off: lex.at, len: 0 }
+  }
+  let c = d[lex.at]
+  if c == 91 { // '['
+    lex.at = lex.at + 1
+    return Tok { kind: TOK_OPEN, ival: 0, rval: 0.0, off: 0, len: 0 }
+  }
+  if c == 93 { // ']'
+    lex.at = lex.at + 1
+    return Tok { kind: TOK_CLOSE, ival: 0, rval: 0.0, off: 0, len: 0 }
+  }
+  if c == 60 && lex.at + 1 < d.len && d[lex.at + 1] == 60 { // '<<'
+    lex.at = lex.at + 2
+    return Tok { kind: TOK_DICT_OPEN, ival: 0, rval: 0.0, off: 0, len: 0 }
+  }
+  if c == 62 && lex.at + 1 < d.len && d[lex.at + 1] == 62 { // '>>'
+    lex.at = lex.at + 2
+    return Tok { kind: TOK_DICT_CLOSE, ival: 0, rval: 0.0, off: 0, len: 0 }
+  }
+  if c == 60 { // '<' hex string
+    lex.at = lex.at + 1
+    tok_buf.clear()
+    let mut has_half = false
+    let mut half: u8 = 0
+    while lex.at < d.len {
+      let ch = d[lex.at]
+      lex.at = lex.at + 1
+      if ch == 62 { break }
+      let v = hexval(ch)
+      if v >= 0 {
+        if has_half {
+          tok_buf.push((half << 4) | (v as u8))
+          has_half = false
+        } else {
+          half = v as u8
+          has_half = true
+        }
+      }
+    }
+    if has_half { tok_buf.push(half << 4) }
+    return Tok { kind: TOK_STR, ival: 0, rval: 0.0, off: 0, len: tok_buf.len }
+  }
+  if c == 40 { // '(' literal string
+    lex.at = lex.at + 1
+    tok_buf.clear()
+    lex_literal(d, inout lex, inout tok_buf)
+    return Tok { kind: TOK_STR, ival: 0, rval: 0.0, off: 0, len: tok_buf.len }
+  }
+  if c == 47 { // '/' name
+    lex.at = lex.at + 1
+    tok_buf.clear()
+    while lex.at < d.len {
+      let ch = d[lex.at]
+      if is_white(ch) || is_delim(ch) { break }
+      lex.at = lex.at + 1
+      if ch == 35 && lex.at < d.len && lex.at + 1 < d.len { // '#'
+        let a = hexval(d[lex.at])
+        let b = hexval(d[lex.at + 1])
+        if a >= 0 && b >= 0 {
+          tok_buf.push(((a as u8) << 4) | (b as u8))
+          lex.at = lex.at + 2
+          continue
+        }
+      }
+      tok_buf.push(ch)
+    }
+    return Tok { kind: TOK_NAME, ival: 0, rval: 0.0, off: 0, len: tok_buf.len }
+  }
+  if c == 123 || c == 125 || c == 41 || c == 62 {
+    let start = lex.at
+    lex.at = lex.at + 1
+    return Tok { kind: TOK_WORD, ival: 0, rval: 0.0, off: start, len: 1 }
+  }
+  let start = lex.at
+  while lex.at < d.len {
+    let ch = d[lex.at]
+    if is_white(ch) || is_delim(ch) { break }
+    lex.at = lex.at + 1
+  }
+  parse_pdf_number(d, start, lex.at - start)
+}
+
+pub fn tok_word_eq(d: Slice<u8>, t: Tok, w: Slice<u8>) -> bool {
+  if t.kind != TOK_WORD || t.len != w.len { return false }
+  let end = t.off + t.len
+  if t.off <= d.len && end >= t.off && end <= d.len {
+    return js::slice_eq(d[t.off..end], w)
+  }
+  false
+}
+
+pub struct ObjRes {
+  pub ok: bool,
+  pub id: usize,
+}
+
+fn lex_obj_in(d: Slice<u8>, inout lex: Lex, inout arena: ObjArena, depth: usize) -> ObjRes with { Alloc } {
+  if depth > 100 { return ObjRes { ok: false, id: OBJ_NONE } }
+  let start = lex.at
+  let mut tbuf = Buf<u8>::new()
+  defer { tbuf.free() }
+  let t = lex_tok(d, inout lex, inout tbuf)
+  if t.kind == TOK_INT {
+    let back = lex.at
+    let t2 = lex_tok(d, inout lex, inout tbuf)
+    if t2.kind == TOK_INT {
+      let t3 = lex_tok(d, inout lex, inout tbuf)
+      if tok_word_eq(d, t3, "R") && t.ival >= 0 && t.ival < 4294967295 && t2.ival >= 0 && t2.ival <= 65535 {
+        return ObjRes { ok: true, id: obj_ref(inout arena, t.ival as u32, t2.ival as u16) }
+      }
+    }
+    lex.at = back
+    return ObjRes { ok: true, id: obj_int(inout arena, t.ival) }
+  }
+  if t.kind == TOK_REAL { return ObjRes { ok: true, id: obj_real(inout arena, t.rval) } }
+  if t.kind == TOK_STR { return ObjRes { ok: true, id: obj_str(inout arena, tbuf.as_slice()) } }
+  if t.kind == TOK_NAME { return ObjRes { ok: true, id: obj_name(inout arena, tbuf.as_slice()) } }
+  if t.kind == TOK_WORD {
+    if tok_word_eq(d, t, "true") { return ObjRes { ok: true, id: obj_bool(inout arena, true) } }
+    if tok_word_eq(d, t, "false") { return ObjRes { ok: true, id: obj_bool(inout arena, false) } }
+    if tok_word_eq(d, t, "null") { return ObjRes { ok: true, id: OBJ_NONE } }
+    lex.at = start
+    return ObjRes { ok: false, id: OBJ_NONE }
+  }
+  if t.kind == TOK_OPEN {
+    let mut xs = Buf<usize>::new()
+    defer { xs.free() }
+    while true {
+      let here = lex.at
+      let nt = lex_tok(d, inout lex, inout tbuf)
+      if nt.kind == TOK_CLOSE || nt.kind == TOK_END { break }
+      lex.at = here
+      let child = lex_obj_in(d, inout lex, inout arena, depth + 1)
+      if child.ok {
+        xs.push(child.id)
+      } else {
+        if lex.at == here {
+          let _ = lex_tok(d, inout lex, inout tbuf)
+        }
+      }
+    }
+    return ObjRes { ok: true, id: obj_arr(inout arena, xs.as_slice()) }
+  }
+  if t.kind == TOK_DICT_OPEN {
+    let did = obj_dict(inout arena)
+    let mut kbuf = Buf<u8>::new()
+    defer { kbuf.free() }
+    while true {
+      let kt = lex_tok(d, inout lex, inout tbuf)
+      if kt.kind == TOK_DICT_CLOSE || kt.kind == TOK_END { break }
+      if kt.kind == TOK_NAME {
+        kbuf.clear()
+        kbuf.extend_slice(tbuf.as_slice())
+        let here = lex.at
+        let peek = lex_tok(d, inout lex, inout tbuf)
+        if peek.kind == TOK_DICT_CLOSE {
+          dict_push_raw(inout arena, did, kbuf.as_slice(), OBJ_NONE)
+          break
+        }
+        lex.at = here
+        let vr = lex_obj_in(d, inout lex, inout arena, depth + 1)
+        let vid = if vr.ok { vr.id } else { OBJ_NONE }
+        if obj_kind(arena, vid) != OBJ_NULL {
+          dict_push_raw(inout arena, did, kbuf.as_slice(), vid)
+        }
+      }
+    }
+    return ObjRes { ok: true, id: did }
+  }
+  lex.at = start
+  ObjRes { ok: false, id: OBJ_NONE }
+}
+
+pub fn lex_obj(d: Slice<u8>, inout lex: Lex, inout arena: ObjArena) -> ObjRes with { Alloc } {
+  lex_obj_in(d, inout lex, inout arena, 0)
+}
+
+// ---- Strict PDF Writer ----
+
+pub fn w_b(inout w: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  w.extend_slice(s)
+}
+
+pub fn w_n(inout w: Buf<u8>, v: f64) with { Alloc } {
+  js::fmt_num_into(inout w, v, 3)
+  w.push(32)
+}
+
+pub fn w_i(inout w: Buf<u8>, v: i64) with { Alloc } {
+  js::push_int_dec(inout w, v)
+  w.push(32)
+}
+
+pub fn w_color(inout w: Buf<u8>, v: Slice<f64>, stroke: bool) with { Alloc } {
+  let mut i: usize = 0
+  while i < v.len {
+    w_n(inout w, v[i])
+    i = i + 1
+  }
+  if v.len == 1 {
+    if stroke { w.push(71) } else { w.push(103) } // G / g
+  } else if v.len == 4 {
+    if stroke { w.push(75) } else { w.push(107) } // K / k
+  } else {
+    if stroke { w.extend_slice("RG") } else { w.extend_slice("rg") }
+  }
+}
+
+pub fn w_name(inout w: Buf<u8>, n: Slice<u8>) with { Alloc } {
+  let hex: Slice<u8> = "0123456789ABCDEF"
+  w.push(47) // '/'
+  let mut i: usize = 0
+  while i < n.len {
+    let c = n[i]
+    if c <= 32 || c >= 127 || is_delim(c) || c == 35 {
+      w.push(35)
+      let hi = (c >> 4) as usize
+      let lo = (c & 15) as usize
+      if hi < hex.len { w.push(hex[hi]) }
+      if lo < hex.len { w.push(hex[lo]) }
+    } else {
+      w.push(c)
+    }
+    i = i + 1
+  }
+}
+
+pub fn w_string(inout w: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  let mut odd: usize = 0
+  let mut i: usize = 0
+  while i < s.len {
+    if s[i] < 32 || s[i] > 126 { odd = odd + 1 }
+    i = i + 1
+  }
+  if odd * 3 > s.len {
+    let hex: Slice<u8> = "0123456789ABCDEF"
+    w.push(60) // '<'
+    i = 0
+    while i < s.len {
+      let c = s[i]
+      let hi = (c >> 4) as usize
+      let lo = (c & 15) as usize
+      if hi < hex.len { w.push(hex[hi]) }
+      if lo < hex.len { w.push(hex[lo]) }
+      i = i + 1
+    }
+    w.push(62) // '>'
+    return
+  }
+  w.push(40) // '('
+  i = 0
+  while i < s.len {
+    let c = s[i]
+    if c == 40 || c == 41 || c == 92 {
+      w.push(92)
+      w.push(c)
+    } else if c == 13 {
+      w.extend_slice("\\r")
+    } else if c == 10 {
+      w.extend_slice("\\n")
+    } else if c < 32 || c > 126 {
+      w.push(92)
+      w.push(48 + (c >> 6))
+      w.push(48 + ((c >> 3) & 7))
+      w.push(48 + (c & 7))
+    } else {
+      w.push(c)
+    }
+    i = i + 1
+  }
+  w.push(41) // ')'
+}
+
+pub fn w_dict(inout w: Buf<u8>, a: ObjArena, dict_id: usize, file: Slice<u8>) with { Alloc } {
+  w.extend_slice("<<")
+  let did = dict_resolve_id(a, dict_id)
+  if did != OBJ_NONE && did < a.nodes.len {
+    let bs = a.bytes.as_slice()
+    let mut cur = a.nodes[did].off
+    while cur != CHAIN_END && cur < a.entries.len {
+      let e = a.entries[cur]
+      if !e.deleted {
+        let end = e.k_off + e.k_len
+        if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+          w_name(inout w, bs[e.k_off..end])
+        } else {
+          w.push(47)
+        }
+        w.push(32)
+        w_obj(inout w, a, e.val, file)
+        w.push(32)
+      }
+      cur = e.next
+    }
+  }
+  w.extend_slice(">>")
+}
+
+fn w_dict_with_len(inout w: Buf<u8>, a: ObjArena, dict_id: usize, stream_len: usize, file: Slice<u8>) with { Alloc } {
+  w.extend_slice("<<")
+  let did = dict_resolve_id(a, dict_id)
+  let mut wrote_len = false
+  if did != OBJ_NONE && did < a.nodes.len {
+    let bs = a.bytes.as_slice()
+    let mut cur = a.nodes[did].off
+    while cur != CHAIN_END && cur < a.entries.len {
+      let e = a.entries[cur]
+      if !e.deleted {
+        let end = e.k_off + e.k_len
+        let is_len = e.k_off <= bs.len && end >= e.k_off && end <= bs.len && js::slice_eq(bs[e.k_off..end], "Length")
+        if is_len && !wrote_len {
+          w.extend_slice("/Length ")
+          js::push_int_dec(inout w, stream_len as i64)
+          w.push(32)
+          wrote_len = true
+        } else {
+          if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+            w_name(inout w, bs[e.k_off..end])
+          } else {
+            w.push(47)
+          }
+          w.push(32)
+          w_obj(inout w, a, e.val, file)
+          w.push(32)
+        }
+      }
+      cur = e.next
+    }
+  }
+  if !wrote_len {
+    w.extend_slice("/Length ")
+    js::push_int_dec(inout w, stream_len as i64)
+    w.push(32)
+  }
+  w.extend_slice(">>")
+}
+
+pub fn w_obj(inout w: Buf<u8>, a: ObjArena, id: usize, file: Slice<u8>) with { Alloc } {
+  if id >= a.nodes.len { w.extend_slice("null"); return }
+  let n = a.nodes[id]
+  if n.kind == OBJ_NULL { w.extend_slice("null"); return }
+  if n.kind == OBJ_BOOL {
+    if n.bval { w.extend_slice("true") } else { w.extend_slice("false") }
+    return
+  }
+  if n.kind == OBJ_INT {
+    js::push_int_dec(inout w, n.ival)
+    return
+  }
+  if n.kind == OBJ_REAL {
+    js::fmt_num_into(inout w, n.rval, 5)
+    return
+  }
+  if n.kind == OBJ_STR {
+    let bs = a.bytes.as_slice()
+    let end = n.off + n.len
+    if n.off <= bs.len && end >= n.off && end <= bs.len {
+      w_string(inout w, bs[n.off..end])
+    } else {
+      w.extend_slice("()")
+    }
+    return
+  }
+  if n.kind == OBJ_NAME {
+    let bs = a.bytes.as_slice()
+    let end = n.off + n.len
+    if n.off <= bs.len && end >= n.off && end <= bs.len {
+      w_name(inout w, bs[n.off..end])
+    } else {
+      w.push(47)
+    }
+    return
+  }
+  if n.kind == OBJ_ARR {
+    w.push(91) // '['
+    let mut i: usize = 0
+    while i < n.len {
+      if i > 0 { w.push(32) }
+      w_obj(inout w, a, obj_arr_get(a, id, i), file)
+      i = i + 1
+    }
+    w.push(93) // ']'
+    return
+  }
+  if n.kind == OBJ_DICT {
+    w_dict(inout w, a, id, file)
+    return
+  }
+  if n.kind == OBJ_STREAM && n.off < a.streams.len {
+    let st = a.streams[n.off]
+    let src = if st.is_file { file } else { a.bytes.as_slice() }
+    let end = st.off + st.len
+    let slen: usize = if st.off <= src.len && end >= st.off && end <= src.len { st.len } else { 0 }
+    w_dict_with_len(inout w, a, st.dict_id, slen, file)
+    w.extend_slice("\nstream\n")
+    if slen > 0 && st.off <= src.len && end >= st.off && end <= src.len {
+      w.extend_slice(src[st.off..end])
+    }
+    w.extend_slice("\nendstream")
+    return
+  }
+  if n.kind == OBJ_REF {
+    w_i(inout w, n.off as i64)
+    w_i(inout w, n.len as i64)
+    w.push(82) // 'R'
+    return
+  }
+  w.extend_slice("null")
+}
+
+// ---- PDF text strings ----
+
+/// Encode UTF-8 string as PDF text string: ASCII when printable ASCII/newline/tab, else UTF-16BE + BOM.
+pub fn text_string_into(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut ascii = true
+  let mut i: usize = 0
+  while i < s.len {
+    let c = s[i]
+    if !((c >= 32 && c < 127) || c == 10 || c == 9) {
+      ascii = false
+      break
+    }
+    i = i + 1
+  }
+  if ascii {
+    out.extend_slice(s)
+    return
+  }
+  out.push(0xfe)
+  out.push(0xff)
+  let mut units = Buf<u16>::new()
+  defer { units.free() }
+  enc::utf8_to_utf16(s, inout units)
+  i = 0
+  while i < units.len {
+    let u = units[i]
+    out.push(((u >> 8) & 255) as u8)
+    out.push((u & 255) as u8)
+    i = i + 1
+  }
+}
+
+pub fn obj_text_string(inout a: ObjArena, s: Slice<u8>) -> usize with { Alloc } {
+  let mut buf = Buf<u8>::new()
+  defer { buf.free() }
+  text_string_into(s, inout buf)
+  obj_str(inout a, buf.as_slice())
+}
+
+/// Decode PDF text string (UTF-16BE/LE with BOM, UTF-8 with BOM, or PDFDocEncoding) into UTF-8.
+pub fn text_of_into(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  if s.len >= 2 && ((s[0] == 0xfe && s[1] == 0xff) || (s[0] == 0xff && s[1] == 0xfe)) {
+    let le = s[0] == 0xff
+    let count = (s.len - 2) / 2
+    let mut units = Buf<u16>::with_cap(count)
+    defer { units.free() }
+    let mut i: usize = 0
+    while i < count {
+      let at = 2 + i * 2
+      if at < s.len && at + 1 < s.len {
+        let b0 = s[at] as u16
+        let b1 = s[at + 1] as u16
+        let u = if le { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+        units.push(u)
+      }
+      i = i + 1
+    }
+    enc::utf16_units_to_utf8(units.as_slice(), true, inout out)
+    return
+  }
+  if s.len >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf {
+    ch::push_lossy(inout out, s[3..s.len])
+    return
+  }
+  let mut i: usize = 0
+  while i < s.len {
+    enc::push_utf8(inout out, enc::pdfdoc(s[i]))
+    i = i + 1
+  }
+}
+
+/// Zero-padded decimal integer (width 2, 4, 5, or 10) for xref/date formatting.
+pub fn push_zero_pad(inout out: Buf<u8>, v: u64, width: usize) with { Alloc } {
+  let mut tmp: [20]u8 = [48; 20]
+  let mut n = v
+  let mut i: usize = width
+  if i > 20 { i = 20 }
+  let w = i
+  while i > 0 {
+    i = i - 1
+    tmp[i] = (48 + (n % 10)) as u8
+    n = n / 10
+  }
+  i = 0
+  while i < w && i < 20 {
+    out.push(tmp[i])
+    i = i + 1
+  }
+}

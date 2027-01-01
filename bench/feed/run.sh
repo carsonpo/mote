@@ -10,8 +10,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../.."
-mote="$root/compiler/target/release/mote"
-(cd "$root/compiler" && cargo build --release --quiet) || exit 1
+mote="$root/build/mote"
+"$root/build.sh" compiler >/dev/null || exit 1
 chrome=${CHROME:-/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary}
 "$mote" build "$root/tests/pages/shelf/app.mote" --out "$here/out/shelf" >/dev/null || exit 1
 "$mote" serve "$here/out/shelf" --port 4890 >/dev/null 2>&1 &

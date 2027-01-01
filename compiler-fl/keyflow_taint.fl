@@ -1,0 +1,709 @@
+// compiler-fl/keyflow_taint.fl — Keyflow taint lattice, unit/fact tables, and crypto origin rules.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+
+pub const DEPTH: usize = 4
+
+pub const KEYFLOW_FIX: Slice<u8> = "seal it first (crypto.aes.seal(key, nonce, it)?) and keep or send what that gives; keep a key as a handle the host keeps (crypto.aes.key(raw)?, crypto.hkdf(…, {as: \"aes\"})?), which db.set keeps whole; or, where it is meant to be seen or kept as it is (a recovery key shown once), say so: crypto.reveal(it)"
+
+// ---- Flat-path taint representation (isomorphic to recursive T { all, fields }) ----
+
+pub linear struct TEntry {
+  pub path: StrBuf,   // "" for `all`, or dot-separated field path e.g. "private", "[].key"
+  pub label: StrBuf,  // "k:<pos>|...", "r:<pos>|<id>@...", "p:<i>[.f][*]"
+}
+
+impl TEntry {
+  pub fn drop(move self) with { Alloc } { self.path.free(); self.label.free() }
+}
+
+pub linear struct TVal {
+  pub entries: Buf<TEntry>,  // kept sorted & deduped by (path, label)
+}
+
+impl TVal {
+  pub fn drop(move self) with { Alloc } { self.entries.free() }
+}
+
+pub fn t_empty() -> TVal with { Alloc } { TVal { entries: Buf<TEntry>::new() } }
+
+pub fn t_is_empty(t: TVal) -> bool { t.entries.len == 0 }
+
+pub fn slice_cmp(a: Slice<u8>, b: Slice<u8>) -> i32 {
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] < b[i] { return -1 }
+    if a[i] > b[i] { return 1 }
+    i = i + 1
+  }
+  if a.len < b.len { return -1 }
+  if a.len > b.len { return 1 }
+  0
+}
+
+pub fn starts_with(s: Slice<u8>, p: Slice<u8>) -> bool {
+  if p.len > s.len { return false }
+  let mut i: usize = 0
+  while i < p.len && i < s.len { if s[i] != p[i] { return false }; i = i + 1 }
+  true
+}
+
+pub fn ends_with(s: Slice<u8>, p: Slice<u8>) -> bool {
+  if p.len > s.len { return false }
+  let off = s.len - p.len
+  let mut i: usize = 0
+  while i < p.len {
+    let idx = off + i
+    if idx >= s.len || s[idx] != p[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn entry_cmp(pa: Slice<u8>, la: Slice<u8>, pb: Slice<u8>, lb: Slice<u8>) -> i32 {
+  let c = slice_cmp(pa, pb)
+  if c != 0 { return c }
+  slice_cmp(la, lb)
+}
+
+pub fn t_insert(inout t: TVal, path: Slice<u8>, label: Slice<u8>) with { Alloc } {
+  // Check if already present
+  let mut i: usize = 0
+  while i < t.entries.len {
+    let c = entry_cmp(t.entries[i].path.as_slice(), t.entries[i].label.as_slice(), path, label)
+    if c == 0 { return }
+    i = i + 1
+  }
+  let te = TEntry { path: mc::sb_of(path), label: mc::sb_of(label) }
+  t.entries.push(move te)
+  // Insertion-sort last element into order
+  let mut pos = t.entries.len - 1
+  while pos > 0 {
+    let prev = pos - 1
+    if prev < t.entries.len && pos < t.entries.len {
+      let c = entry_cmp(
+        t.entries[pos].path.as_slice(), t.entries[pos].label.as_slice(),
+        t.entries[prev].path.as_slice(), t.entries[prev].label.as_slice(),
+      )
+      if c < 0 {
+        let ap = mc::sb_of(t.entries[prev].path.as_slice())
+        let al = mc::sb_of(t.entries[prev].label.as_slice())
+        let bp = mc::sb_of(t.entries[pos].path.as_slice())
+        let bl = mc::sb_of(t.entries[pos].label.as_slice())
+        t.entries[prev].path.clear(); t.entries[prev].path.push_str(bp.as_slice())
+        t.entries[prev].label.clear(); t.entries[prev].label.push_str(bl.as_slice())
+        t.entries[pos].path.clear(); t.entries[pos].path.push_str(ap.as_slice())
+        t.entries[pos].label.clear(); t.entries[pos].label.push_str(al.as_slice())
+        ap.free(); al.free(); bp.free(); bl.free()
+        pos = prev
+      } else { break }
+    } else { break }
+  }
+}
+
+pub fn t_of(label: Slice<u8>) -> TVal with { Alloc } {
+  let mut t = t_empty()
+  t_insert(inout t, "", label)
+  t
+}
+
+pub fn t_field(name: Slice<u8>, label: Slice<u8>) -> TVal with { Alloc } {
+  let mut t = t_empty()
+  t_insert(inout t, name, label)
+  t
+}
+
+pub fn t_clone(t: TVal) -> TVal with { Alloc } {
+  let mut out = Buf<TEntry>::with_cap(t.entries.len)
+  let mut i: usize = 0
+  while i < t.entries.len {
+    let te = TEntry { path: mc::sb_of(t.entries[i].path.as_slice()), label: mc::sb_of(t.entries[i].label.as_slice()) }
+    out.push(move te)
+    i = i + 1
+  }
+  TVal { entries: out }
+}
+
+pub fn t_eq(a: TVal, b: TVal) -> bool {
+  if a.entries.len != b.entries.len { return false }
+  let mut i: usize = 0
+  while i < a.entries.len && i < b.entries.len {
+    if !dg::slice_eq(a.entries[i].path.as_slice(), b.entries[i].path.as_slice()) { return false }
+    if !dg::slice_eq(a.entries[i].label.as_slice(), b.entries[i].label.as_slice()) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn t_join(inout dst: TVal, src: TVal) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.entries.len {
+    t_insert(inout dst, src.entries[i].path.as_slice(), src.entries[i].label.as_slice())
+    i = i + 1
+  }
+}
+
+// ---- `p:<i>[.f...][*]` parsing ----
+
+pub struct ParamInfo {
+  pub ok: bool,
+  pub idx: usize,
+  pub path_off: usize,   // offset into label where ".f..." starts (after index digits)
+  pub path_end: usize,   // end before optional '*'
+  pub dot_count: usize,
+  pub mashed: bool,
+}
+
+pub fn parse_param_label(l: Slice<u8>) -> ParamInfo {
+  let none = ParamInfo { ok: false, idx: 0, path_off: 0, path_end: 0, dot_count: 0, mashed: false }
+  if !starts_with(l, "p:") || l.len < 3 { return none }
+  let mut end = l.len
+  let mut mashed = false
+  let lm1 = l.len - 1
+  if lm1 < l.len && l[lm1] == 42 { mashed = true; end = lm1 }
+  let mut i: usize = 2
+  if i >= end || l[i] < 48 || l[i] > 57 { return none }
+  let mut idx: usize = 0
+  while i < end && l[i] >= 48 && l[i] <= 57 {
+    idx = idx * 10 + ((l[i] - 48) as usize)
+    i = i + 1
+  }
+  let path_off = i
+  let mut dots: usize = 0
+  if i < end {
+    if l[i] != 46 { return none }
+    while i < end {
+      if l[i] == 46 { dots = dots + 1 }
+      i = i + 1
+    }
+  }
+  ParamInfo { ok: true, idx: idx, path_off: path_off, path_end: end, dot_count: dots, mashed: mashed }
+}
+
+pub fn mash_label(l: Slice<u8>) -> StrBuf with { Alloc } {
+  let p = parse_param_label(l)
+  if p.ok && !p.mashed {
+    let mut o = mc::sb_of(l)
+    o.push_byte(42)
+    return o
+  }
+  mc::sb_of(l)
+}
+
+pub fn t_mashed(t: TVal) -> TVal with { Alloc } {
+  let mut out = t_empty()
+  let mut i: usize = 0
+  while i < t.entries.len {
+    let ml = mash_label(t.entries[i].label.as_slice())
+    t_insert(inout out, "", ml.as_slice())
+    ml.free()
+    i = i + 1
+  }
+  out
+}
+
+pub fn path_depth(p: Slice<u8>) -> usize {
+  if p.len == 0 { return 0 }
+  let mut n: usize = 1
+  let mut i: usize = 0
+  while i < p.len { if p[i] == 46 { n = n + 1 }; i = i + 1 }
+  n
+}
+
+pub fn path_join(a: Slice<u8>, b: Slice<u8>) -> StrBuf with { Alloc } {
+  if a.len == 0 { return mc::sb_of(b) }
+  if b.len == 0 { return mc::sb_of(a) }
+  let mut o = StrBuf::with_cap(a.len + 1 + b.len)
+  o.push_str(a); o.push_byte(46); o.push_str(b)
+  o
+}
+
+pub fn t_capped(t: TVal) -> TVal with { Alloc } {
+  let mut out = t_empty()
+  let mut i: usize = 0
+  while i < t.entries.len {
+    let p = t.entries[i].path.as_slice()
+    let l = t.entries[i].label.as_slice()
+    if path_depth(p) >= DEPTH {
+      // Truncate path to DEPTH segments and mash label
+      let mut segs: usize = 0
+      let mut cut: usize = p.len
+      let mut k: usize = 0
+      while k < p.len {
+        if p[k] == 46 {
+          segs = segs + 1
+          if segs == DEPTH { cut = k; break }
+        }
+        k = k + 1
+      }
+      let ml = mash_label(l)
+      if cut <= p.len { t_insert(inout out, p[0..cut], ml.as_slice()) }
+      ml.free()
+    } else {
+      t_insert(inout out, p, l)
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn t_member(t: TVal, f: Slice<u8>) -> TVal with { Alloc } {
+  let mut out = t_empty()
+  let is_elem = dg::slice_eq(f, "[]")
+  let mut i: usize = 0
+  while i < t.entries.len {
+    let p = t.entries[i].path.as_slice()
+    let l = t.entries[i].label.as_slice()
+    if p.len == 0 {
+      let pi = parse_param_label(l)
+      if pi.ok && !pi.mashed {
+        if pi.dot_count < DEPTH {
+          let mut nl = mc::sb_of(l); nl.push_byte(46); nl.push_str(f)
+          t_insert(inout out, "", nl.as_slice())
+          nl.free()
+        } else {
+          let mut nl = mc::sb_of(l); nl.push_byte(42)
+          t_insert(inout out, "", nl.as_slice())
+          nl.free()
+        }
+      } else {
+        t_insert(inout out, "", l)
+      }
+    } else if dg::slice_eq(p, f) {
+      t_insert(inout out, "", l)
+    } else if starts_with(p, f) && p.len > f.len && p[f.len] == 46 {
+      let off = f.len + 1
+      if off <= p.len { t_insert(inout out, p[off..p.len], l) }
+    } else if is_elem {
+      // Non-list field read via `[]`: mash into element
+      let ml = mash_label(l)
+      t_insert(inout out, "", ml.as_slice())
+      ml.free()
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn t_wrap_field(name: Slice<u8>, inner: TVal) -> TVal with { Alloc } {
+  let mut out = t_empty()
+  let mut i: usize = 0
+  while i < inner.entries.len {
+    let np = path_join(name, inner.entries[i].path.as_slice())
+    t_insert(inout out, np.as_slice(), inner.entries[i].label.as_slice())
+    np.free()
+    i = i + 1
+  }
+  out
+}
+
+pub fn t_list(of: TVal) -> TVal with { Alloc } {
+  if t_is_empty(of) { return t_empty() }
+  t_wrap_field("[]", of)
+}
+
+pub fn t_replace(inout dst: TVal, src: TVal) with { Alloc } {
+  dst.entries.clear()
+  t_join(inout dst, src)
+}
+
+pub fn part_of(handed: TVal, l: Slice<u8>, pi: ParamInfo) -> TVal with { Alloc } {
+  let mut cur = t_clone(handed)
+  if pi.path_off < pi.path_end && pi.path_end <= l.len {
+    let mut pos = pi.path_off
+    while pos < pi.path_end && pos < l.len {
+      if l[pos] == 46 { pos = pos + 1 }
+      let start = pos
+      while pos < pi.path_end && pos < l.len && l[pos] != 46 { pos = pos + 1 }
+      if start <= pos && pos <= l.len {
+        let seg = l[start..pos]
+        let next = t_member(cur, seg)
+        t_replace(inout cur, next)
+        next.drop()
+      }
+    }
+  }
+  if pi.mashed {
+    let m = t_mashed(cur)
+    cur.drop()
+    return m
+  }
+  cur
+}
+
+// ---- Unit, Facts, Scope, Run ----
+
+pub linear struct UnitRec {
+  pub name: StrBuf,
+  pub params: Buf<StrBuf>,
+  pub has_body: bool,
+  pub body: ast::ListRef,
+  pub has_view: bool,
+  pub view: ast::ListRef,
+  pub is_back: bool,
+  pub is_door: bool,
+  pub is_test: bool,
+  pub pos: dg::Pos,
+}
+
+impl UnitRec {
+  fn drop(move self) with { Alloc } { self.name.free(); self.params.free() }
+}
+
+pub linear struct KV_T {
+  pub key: StrBuf,
+  pub val: TVal,
+}
+
+impl KV_T {
+  fn drop(move self) with { Alloc } { self.key.free(); self.val.drop() }
+}
+
+pub linear struct KV_Str {
+  pub key: StrBuf,
+  pub val: StrBuf,
+}
+
+impl KV_Str {
+  fn drop(move self) with { Alloc } { self.key.free(); self.val.free() }
+}
+
+pub linear struct KV_StrSet {
+  pub key: StrBuf,
+  pub items: Buf<StrBuf>,
+}
+
+impl KV_StrSet {
+  fn drop(move self) with { Alloc } { self.key.free(); self.items.free() }
+}
+
+pub linear struct HandedArg {
+  pub idx: usize,
+  pub val: TVal,
+}
+
+impl HandedArg {
+  fn drop(move self) with { Alloc } { self.val.drop() }
+}
+
+pub linear struct HandedUnit {
+  pub unit: StrBuf,
+  pub args: Buf<HandedArg>,
+}
+
+impl HandedUnit {
+  fn drop(move self) with { Alloc } { self.unit.free(); self.args.free() }
+}
+
+pub linear struct HandedAtRec {
+  pub unit: StrBuf,
+  pub idx: usize,
+  pub pos: dg::Pos,
+  pub what: StrBuf,
+}
+
+impl HandedAtRec {
+  fn drop(move self) with { Alloc } { self.unit.free(); self.what.free() }
+}
+
+pub linear struct Facts {
+  pub gives: Buf<KV_T>,
+  pub keys: Buf<StrBuf>,
+  pub key_params: Buf<KV_StrSet>,
+  pub handed: Buf<HandedUnit>,
+  pub handed_at: Buf<HandedAtRec>,
+  pub owners: Buf<KV_Str>,
+  pub globals: Buf<KV_T>,
+}
+
+impl Facts {
+  fn drop(move self) with { Alloc } {
+    self.gives.free()
+    self.keys.free()
+    self.key_params.free()
+    self.handed.free()
+    self.handed_at.free()
+    self.owners.free()
+    self.globals.free()
+  }
+}
+
+pub fn facts_new() -> Facts with { Alloc } {
+  Facts {
+    gives: Buf<KV_T>::new(),
+    keys: Buf<StrBuf>::new(),
+    key_params: Buf<KV_StrSet>::new(),
+    handed: Buf<HandedUnit>::new(),
+    handed_at: Buf<HandedAtRec>::new(),
+    owners: Buf<KV_Str>::new(),
+    globals: Buf<KV_T>::new(),
+  }
+}
+
+pub fn kv_t_find(xs: Slice<KV_T>, key: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].key.as_slice(), key) { return i as i64 }; i = i + 1 }
+  -1 as i64
+}
+
+pub fn kv_t_join(inout xs: Buf<KV_T>, key: Slice<u8>, val: TVal) -> bool with { Alloc } {
+  let idx = kv_t_find(xs.as_slice(), key)
+  if idx >= 0 {
+    let u = idx as usize
+    if u < xs.len {
+      let before = xs[u].val.entries.len
+      t_join(inout xs[u].val, val)
+      return xs[u].val.entries.len != before
+    }
+  }
+  if t_is_empty(val) { return false }
+  let r = KV_T { key: mc::sb_of(key), val: t_clone(val) }
+  xs.push(move r)
+  true
+}
+
+pub fn kv_t_ensure(inout xs: Buf<KV_T>, key: Slice<u8>) with { Alloc } {
+  if kv_t_find(xs.as_slice(), key) >= 0 { return }
+  let r = KV_T { key: mc::sb_of(key), val: t_empty() }
+  xs.push(move r)
+}
+
+pub fn kv_str_find(xs: Slice<KV_Str>, key: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].key.as_slice(), key) { return i as i64 }; i = i + 1 }
+  -1 as i64
+}
+
+pub fn kv_str_insert_if_absent(inout xs: Buf<KV_Str>, key: Slice<u8>, val: Slice<u8>) -> bool with { Alloc } {
+  if kv_str_find(xs.as_slice(), key) >= 0 { return false }
+  let r = KV_Str { key: mc::sb_of(key), val: mc::sb_of(val) }
+  xs.push(move r)
+  true
+}
+
+pub fn kv_strset_add(inout xs: Buf<KV_StrSet>, key: Slice<u8>, item: Slice<u8>) -> bool with { Alloc } {
+  let mut i: usize = 0
+  while i < xs.len {
+    if dg::slice_eq(xs[i].key.as_slice(), key) {
+      if mc::strbuf_has(xs[i].items.as_slice(), item) { return false }
+      xs[i].items.push(mc::sb_of(item))
+      return true
+    }
+    i = i + 1
+  }
+  let mut items = Buf<StrBuf>::new()
+  items.push(mc::sb_of(item))
+  let r = KV_StrSet { key: mc::sb_of(key), items: items }
+  xs.push(move r)
+  true
+}
+
+pub fn handed_unit_find(xs: Slice<HandedUnit>, unit: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].unit.as_slice(), unit) { return i as i64 }; i = i + 1 }
+  -1 as i64
+}
+
+pub fn handed_arg_get(hu: HandedUnit, idx: usize) -> TVal with { Alloc } {
+  let mut i: usize = 0
+  while i < hu.args.len {
+    if hu.args[i].idx == idx { return t_clone(hu.args[i].val) }
+    i = i + 1
+  }
+  t_empty()
+}
+
+pub fn handed_arg_join_in(inout hu: HandedUnit, idx: usize, val: TVal) -> bool with { Alloc } {
+  let mut i: usize = 0
+  while i < hu.args.len {
+    if hu.args[i].idx == idx {
+      let before = hu.args[i].val.entries.len
+      t_join(inout hu.args[i].val, val)
+      return hu.args[i].val.entries.len != before
+    }
+    i = i + 1
+  }
+  let a = HandedArg { idx: idx, val: t_clone(val) }
+  hu.args.push(move a)
+  true
+}
+
+pub fn handed_join(inout xs: Buf<HandedUnit>, unit: Slice<u8>, idx: usize, val: TVal) -> bool with { Alloc } {
+  if t_is_empty(val) { return false }
+  let hi = handed_unit_find(xs.as_slice(), unit)
+  if hi >= 0 {
+    let hu = hi as usize
+    if hu < xs.len { return handed_arg_join_in(inout xs[hu], idx, val) }
+  }
+  let mut args = Buf<HandedArg>::new()
+  let a = HandedArg { idx: idx, val: t_clone(val) }
+  args.push(move a)
+  let r = HandedUnit { unit: mc::sb_of(unit), args: args }
+  xs.push(move r)
+  true
+}
+
+pub fn handed_at_find(xs: Slice<HandedAtRec>, unit: Slice<u8>, idx: usize) -> i64 {
+  let mut i: usize = 0
+  while i < xs.len {
+    if xs[i].idx == idx && dg::slice_eq(xs[i].unit.as_slice(), unit) { return i as i64 }
+    i = i + 1
+  }
+  -1 as i64
+}
+
+pub fn unit_find(units: Slice<UnitRec>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < units.len { if dg::slice_eq(units[i].name.as_slice(), name) { return i as i64 }; i = i + 1 }
+  -1 as i64
+}
+
+// ---- Crypto & namespace tables ----
+
+pub fn is_key_arg0(has_group: bool, group: Slice<u8>, m: Slice<u8>) -> bool {
+  if !has_group {
+    return dg::slice_eq(m, "hkdf") || dg::slice_eq(m, "hmac") || dg::slice_eq(m, "seal")
+      || dg::slice_eq(m, "open") || dg::slice_eq(m, "sign") || dg::slice_eq(m, "decrypt")
+  }
+  if dg::slice_eq(group, "aes") { return dg::slice_eq(m, "seal") || dg::slice_eq(m, "open") || dg::slice_eq(m, "key") }
+  if dg::slice_eq(group, "x25519") { return dg::slice_eq(m, "keyPair") || dg::slice_eq(m, "shared") }
+  if dg::slice_eq(group, "ed25519") { return dg::slice_eq(m, "keyPair") || dg::slice_eq(m, "sign") }
+  if dg::slice_eq(group, "mlkem768") { return dg::slice_eq(m, "keyPair") || dg::slice_eq(m, "decaps") }
+  if dg::slice_eq(group, "hkdf") { return dg::slice_eq(m, "key") }
+  false
+}
+
+pub fn is_makes_of(ns: Slice<u8>) -> bool {
+  dg::slice_eq(ns, "bytes") || dg::slice_eq(ns, "JSON") || dg::slice_eq(ns, "json")
+    || dg::slice_eq(ns, "text") || dg::slice_eq(ns, "Array") || dg::slice_eq(ns, "Object")
+    || dg::slice_eq(ns, "String") || dg::slice_eq(ns, "base64") || dg::slice_eq(ns, "hex")
+}
+
+pub fn options_say(a: ast::AstArena, args: ast::ListRef, idx: usize, word: Slice<u8>) -> u32 {
+  let aid = ast::ast_id_at(a, args, idx)
+  if aid == ast::NO_ID { return ast::NO_ID }
+  let ai = aid as usize
+  if ai >= a.exprs.len || a.exprs[ai].kind != ast::EX_OBJECT { return ast::NO_ID }
+  let lr = a.exprs[ai].list
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let fi = (lr.off as usize) + i
+    if fi < a.obj_fields.len && dg::slice_eq(ast::ast_slice(a, a.obj_fields[fi].key), word) {
+      return a.obj_fields[fi].val
+    }
+    i = i + 1
+  }
+  ast::NO_ID
+}
+
+pub fn make_k_label(pos_line: u32, what: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("k:"); o.push_u64(pos_line as u64); o.push_byte(124); o.push_str(what)
+  o
+}
+
+pub fn crypto_gives(
+  a: ast::AstArena,
+  has_group: bool,
+  group: Slice<u8>,
+  m: Slice<u8>,
+  args: ast::ListRef,
+  pos_line: u32,
+  random_label: Slice<u8>,
+) -> TVal with { Alloc } {
+  if !has_group {
+    if dg::slice_eq(m, "hkdf") && options_say(a, args, 1, "as") == ast::NO_ID {
+      let l = make_k_label(pos_line, "what `crypto.hkdf` gave")
+      let t = t_of(l.as_slice()); l.free(); return t
+    }
+    if dg::slice_eq(m, "pbkdf2") {
+      let l = make_k_label(pos_line, "what `crypto.pbkdf2` gave")
+      let t = t_of(l.as_slice()); l.free(); return t
+    }
+    if dg::slice_eq(m, "argon2id") {
+      let opt_b = options_say(a, args, 2, "bytes")
+      let bi = opt_b as usize
+      if opt_b != ast::NO_ID && bi < a.exprs.len && a.exprs[bi].kind == ast::EX_BOOL && a.exprs[bi].bval {
+        let l = make_k_label(pos_line, "what `crypto.argon2id(…, {bytes: true})` gave")
+        let t = t_of(l.as_slice()); l.free(); return t
+      }
+    }
+    if dg::slice_eq(m, "randomBytes") || dg::slice_eq(m, "random") {
+      return t_of(random_label)
+    }
+    return t_empty()
+  }
+  if dg::slice_eq(group, "x25519") && dg::slice_eq(m, "shared") {
+    let l = make_k_label(pos_line, "what `crypto.x25519.shared` gave")
+    let t = t_of(l.as_slice()); l.free(); return t
+  }
+  if dg::slice_eq(group, "mlkem768") && dg::slice_eq(m, "decaps") {
+    let l = make_k_label(pos_line, "what `crypto.mlkem768.decaps` gave")
+    let t = t_of(l.as_slice()); l.free(); return t
+  }
+  if dg::slice_eq(group, "mlkem768") && dg::slice_eq(m, "encaps") {
+    let l = make_k_label(pos_line, "the `shared` of `crypto.mlkem768.encaps`")
+    let t = t_field("shared", l.as_slice()); l.free(); return t
+  }
+  if (dg::slice_eq(group, "x25519") || dg::slice_eq(group, "ed25519")) && dg::slice_eq(m, "keyPair") {
+    let mut what = StrBuf::new()
+    what.push_str("the `private` key of `crypto."); what.push_str(group); what.push_str(".keyPair`")
+    let l = make_k_label(pos_line, what.as_slice())
+    let t = t_field("private", l.as_slice())
+    what.free(); l.free(); return t
+  }
+  if dg::slice_eq(group, "mlkem768") && dg::slice_eq(m, "keyPair") {
+    let mut t = t_empty()
+    let l1 = make_k_label(pos_line, "the `decaps` key of `crypto.mlkem768.keyPair`")
+    let l2 = make_k_label(pos_line, "the `seed` of `crypto.mlkem768.keyPair`")
+    t_insert(inout t, "decaps", l1.as_slice())
+    t_insert(inout t, "seed", l2.as_slice())
+    l1.free(); l2.free()
+    return t
+  }
+  t_empty()
+}
+
+pub fn last_mark(l: Slice<u8>) -> Slice<u8> {
+  let mut i = l.len
+  while i > 0 {
+    let im1 = i - 1
+    if im1 < l.len && l[im1] == 64 {
+      if i <= l.len { return l[i..l.len] }
+    }
+    i = im1
+  }
+  let mut k: usize = 0
+  while k < l.len {
+    if l[k] == 124 {
+      let off = k + 1
+      if off <= l.len { return l[off..l.len] }
+    }
+    k = k + 1
+  }
+  l
+}
+
+pub fn count_at_signs(l: Slice<u8>) -> usize {
+  let mut n: usize = 0
+  let mut i: usize = 0
+  while i < l.len { if l[i] == 64 { n = n + 1 }; i = i + 1 }
+  n
+}
+
+pub fn parse_u32_slice(s: Slice<u8>) -> i64 {
+  if s.len == 0 { return -1 as i64 }
+  let mut v: u64 = 0
+  let mut i: usize = 0
+  while i < s.len {
+    if s[i] < 48 || s[i] > 57 { return -1 as i64 }
+    v = v * 10 + ((s[i] - 48) as u64)
+    i = i + 1
+  }
+  v as i64
+}
+
+// ---- Lexical environment & Step trace ----

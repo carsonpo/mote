@@ -45,7 +45,7 @@ until it is dropped or closed.
 
 Where the work happens:
 
-- `img` and `scan` are Mote's own codecs, in Rust, compiled to wasm, run
+- `img` and `scan` are Mote's own codecs, compiled to wasm, run
   **in a worker**. Every call waits and can fail. Pixels are moved to the
   worker, not copied, when the page is done with them
   ([reactivity.md](reactivity.md#what-is-copied-and-what-is-moved)).
@@ -944,8 +944,8 @@ column gap=8 padding=16
 - `video of=peer` is someone in a call ([calls.md](calls.md)) and takes
   none of these.
 
-Source: `runtime/page/media.mote` (part `MEL`), `compiler/src/view.rs`
-(`Gen::media`). Recorded in `tests/expect/real_media_page.txt`.
+Source: `runtime/page/media.mote` (part `MEL`), `compiler-fl/view_widgets.fl`
+(`v_media`). Recorded in `tests/expect/real_media_page.txt`.
 
 ## Sound
 
@@ -1054,13 +1054,13 @@ media namespace gets its own `##` heading and a line in the
 
 | What | Where |
 |---|---|
-| Signatures: `image`, `sheet`, `video`, `sound`, clips, layers | `compiler/src/types.rs`: `image`, `sheet`, `ply`, `video`, `clip`, `layer`, `track`, and `Checker::call` |
-| `img` | `runtime/page/batteries.mote`: part `IM` (its messages; the browser's fallback, `byBrowser`); `batteries/img/`: `core.rs`, one file per format, `color.rs`, `info.rs` |
+| Signatures: `image`, `sheet`, `video`, `sound`, clips, layers | `compiler-fl/ty_builtins.fl`, `ty_builtins2.fl`, `ty_expr.fl`: `t_image`, `t_sheet`, `t_ply`, `t_video`, `t_clip`, `t_layer`, `t_track`, and `check_call` |
+| `img` | `runtime/page/batteries.mote`: part `IM` (its messages; the browser's fallback, `byBrowser`); `batteries/img/`: `lib.fl`, `codec.fl`, one file per format, `color.fl`, `info.fl` |
 | `paint`, `canvas layers=` | `runtime/page/paint.mote`: `stroke` and `dab` (brushes), `drawOn` (`paint.draw`), `drawLayers` (masks, clips, filters) |
 | `scan` | `runtime/page/speech.mote`: parts `SN`, `SR`; `batteries/scan/` |
 | `camera`, `cam` | `runtime/page/camera.mote` |
 | `vid`, `aud` | `runtime/page/video.mote` (its header lists its sections: clips and layers, colour, one frame of a film, the voices of a film, exporting); `batteries/mp4/`, `batteries/aud/` |
-| Clips, keys, grades as types | `compiler/src/types.rs`: `clip`, `placing`, `moving`, `grade`, `layer`, `track`, `levels` |
-| `reel` | `runtime/page/reel.mote`; `compiler/src/view.rs`: `Gen::reel` |
-| `mic.record`, `mic.meter`, `audio` and `video` led from the page, `sound` | `runtime/page/media.mote`: parts `REC`, `MEL`, `SND`; `compiler/src/view.rs`: `Gen::media`; `compiler/src/types.rs`: `recording`, `meter`, `SOUNDS` |
+| Clips, keys, grades as types | `compiler-fl/ty_builtins.fl`, `ty_builtins2.fl`: `t_clip`, `push_placing_fields`, `push_moving_fields`, `t_grade`, `t_layer`, `t_track`, `t_levels` |
+| `reel` | `runtime/page/reel.mote`; `compiler-fl/view_widgets.fl`: `v_reel` |
+| `mic.record`, `mic.meter`, `audio` and `video` led from the page, `sound` | `runtime/page/media.mote`: parts `REC`, `MEL`, `SND`; `compiler-fl/view_widgets.fl`: `v_media`; `compiler-fl/ty_builtins.fl`: `t_recording`, `t_meter` |
 | Recorded behaviour | `tests/pages/darkroom`, `tests/pages/studio`, `tests/paint2`, `tests/formats`, `tests/scan`, `tests/vid`, `tests/film`, `tests/pages/cut`, `tests/media_page` |

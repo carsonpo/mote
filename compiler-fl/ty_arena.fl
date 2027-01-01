@@ -1,0 +1,426 @@
+// compiler-fl/ty_arena.fl — Type arena, type constants, structural equality, handles, and display.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+
+pub const TK_UNKNOWN: u8     = 0
+pub const TK_NUM: u8         = 1
+pub const TK_STR: u8         = 2
+pub const TK_BOOL: u8        = 3
+pub const TK_NONE: u8        = 4
+pub const TK_BYTES: u8       = 5
+pub const TK_TYPED_ARRAY: u8 = 6
+pub const TK_ARRAY: u8       = 7
+pub const TK_REC: u8         = 8
+pub const TK_SHAPE: u8       = 9
+pub const TK_OPT: u8         = 10
+pub const TK_FN: u8          = 11
+pub const TK_FAIL: u8        = 12
+
+// Pre-allocated Type handles (indices 0..=9 in TyArena.nodes)
+pub const TY_UNKNOWN: u32 = 0
+pub const TY_NUM: u32     = 1
+pub const TY_STR: u32     = 2
+pub const TY_BOOL: u32    = 3
+pub const TY_NONE: u32    = 4
+pub const TY_BYTES: u32   = 5
+pub const TY_F64A: u32    = 6
+pub const TY_I32A: u32    = 7
+pub const TY_F32A: u32    = 8
+pub const TY_U32A: u32    = 9
+
+// TypedKind sub-codes (matching ast::TA_*)
+pub const TA_F64: u8 = 0
+pub const TA_I32: u8 = 1
+pub const TA_F32: u8 = 2
+pub const TA_U32: u8 = 3
+
+pub struct TyRecField {
+  pub name_off: u32,
+  pub name_len: u32,
+  pub ty: u32,
+}
+
+pub struct TypeNode {
+  pub kind: u8,
+  pub sub: u8,        // TA_* for TK_TYPED_ARRAY
+  pub inner: u32,     // inner type for ARRAY/OPT/FAIL, return type for FN
+  pub off: u32,       // bytes off (SHAPE) | rec_fields off (REC) | fn_params off (FN)
+  pub len: u32,       // bytes len (SHAPE) | rec_fields len (REC) | fn_params len (FN)
+}
+
+pub linear struct TyArena {
+  pub nodes: Buf<TypeNode>,
+  pub bytes: Buf<u8>,
+  pub rec_fields: Buf<TyRecField>,
+  pub fn_params: Buf<u32>,
+}
+
+pub fn ty_arena_new() -> TyArena with { Alloc } {
+  let mut ta = TyArena {
+    nodes: Buf<TypeNode>::with_cap(128),
+    bytes: Buf<u8>::with_cap(512),
+    rec_fields: Buf<TyRecField>::with_cap(256),
+    fn_params: Buf<u32>::with_cap(64),
+  }
+  ta.nodes.push(TypeNode { kind: TK_UNKNOWN, sub: 0, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_NUM, sub: 0, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_STR, sub: 0, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_BOOL, sub: 0, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_NONE, sub: 0, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_BYTES, sub: 0, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_TYPED_ARRAY, sub: TA_F64, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_TYPED_ARRAY, sub: TA_I32, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_TYPED_ARRAY, sub: TA_F32, inner: 0, off: 0, len: 0 })
+  ta.nodes.push(TypeNode { kind: TK_TYPED_ARRAY, sub: TA_U32, inner: 0, off: 0, len: 0 })
+  ta
+}
+
+impl TyArena {
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.bytes.free()
+    self.rec_fields.free()
+    self.fn_params.free()
+  }
+}
+
+pub fn ta_intern(inout ta: TyArena, s: Slice<u8>) -> ast::StrRef with { Alloc } {
+  let off = ta.bytes.len as u32
+  let mut i: usize = 0
+  while i < s.len { ta.bytes.push(s[i]); i = i + 1 }
+  ast::StrRef { off: off, len: s.len as u32 }
+}
+
+pub fn ta_str(ta: TyArena, off: u32, len: u32) -> Slice<u8> {
+  let s = off as usize
+  let e = s + (len as usize)
+  if s <= e && e <= ta.bytes.len { ta.bytes.as_slice()[s..e] } else { "" }
+}
+
+pub fn ty_kind(ta: TyArena, t: u32) -> u8 {
+  let u = t as usize
+  if u < ta.nodes.len { ta.nodes[u].kind } else { TK_UNKNOWN }
+}
+
+pub fn ty_inner(ta: TyArena, t: u32) -> u32 {
+  let u = t as usize
+  if u < ta.nodes.len { ta.nodes[u].inner } else { TY_UNKNOWN }
+}
+
+pub fn ty_typed_array(sub: u8) -> u32 {
+  if sub == TA_F64 { TY_F64A }
+  else if sub == TA_I32 { TY_I32A }
+  else if sub == TA_F32 { TY_F32A }
+  else { TY_U32A }
+}
+
+pub fn typed_kind_name(sub: u8) -> Slice<u8> {
+  if sub == TA_F64 { "f64" }
+  else if sub == TA_I32 { "i32" }
+  else if sub == TA_F32 { "f32" }
+  else { "u32" }
+}
+
+pub fn typed_kind_from_name(n: Slice<u8>) -> i32 {
+  if dg::slice_eq(n, "f64") { TA_F64 as i32 }
+  else if dg::slice_eq(n, "i32") { TA_I32 as i32 }
+  else if dg::slice_eq(n, "f32") { TA_F32 as i32 }
+  else if dg::slice_eq(n, "u32") { TA_U32 as i32 }
+  else { -1 }
+}
+
+pub fn ty_array(inout ta: TyArena, inner: u32) -> u32 with { Alloc } {
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_ARRAY, sub: 0, inner: inner, off: 0, len: 0 })
+  id
+}
+
+pub fn ty_opt(inout ta: TyArena, t: u32) -> u32 with { Alloc } {
+  let k = ty_kind(ta, t)
+  if k == TK_OPT || k == TK_UNKNOWN || k == TK_NONE { return t }
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_OPT, sub: 0, inner: t, off: 0, len: 0 })
+  id
+}
+
+pub fn ty_opt_raw(inout ta: TyArena, t: u32) -> u32 with { Alloc } {
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_OPT, sub: 0, inner: t, off: 0, len: 0 })
+  id
+}
+
+pub fn ty_strip(ta: TyArena, t: u32) -> u32 {
+  if ty_kind(ta, t) == TK_OPT { ty_inner(ta, t) } else { t }
+}
+
+pub fn ty_fail(inout ta: TyArena, t: u32) -> u32 with { Alloc } {
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_FAIL, sub: 0, inner: t, off: 0, len: 0 })
+  id
+}
+
+pub fn ty_shape(inout ta: TyArena, name: Slice<u8>) -> u32 with { Alloc } {
+  let sr = ta_intern(inout ta, name)
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_SHAPE, sub: 0, inner: 0, off: sr.off, len: sr.len })
+  id
+}
+
+pub fn ty_fn(inout ta: TyArena, params: Slice<u32>, ret: u32) -> u32 with { Alloc } {
+  let off = ta.fn_params.len as u32
+  let mut i: usize = 0
+  while i < params.len { ta.fn_params.push(params[i]); i = i + 1 }
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_FN, sub: 0, inner: ret, off: off, len: params.len as u32 })
+  id
+}
+
+pub linear struct RecBuilder {
+  pub fs: Buf<TyRecField>,
+}
+
+pub fn rb_new() -> RecBuilder with { Alloc } {
+  RecBuilder { fs: Buf<TyRecField>::new() }
+}
+
+impl RecBuilder {
+  pub fn drop(move self) with { Alloc } { self.fs.free() }
+}
+
+pub fn rb_push(inout ta: TyArena, inout rb: RecBuilder, name: Slice<u8>, ty: u32) with { Alloc } {
+  let sr = ta_intern(inout ta, name)
+  rb.fs.push(TyRecField { name_off: sr.off, name_len: sr.len, ty: ty })
+}
+
+pub fn rb_finish(inout ta: TyArena, move rb: RecBuilder) -> u32 with { Alloc } {
+  let off = ta.rec_fields.len as u32
+  let len = rb.fs.len as u32
+  let mut i: usize = 0
+  while i < rb.fs.len { ta.rec_fields.push(rb.fs[i]); i = i + 1 }
+  rb.drop()
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_REC, sub: 0, inner: 0, off: off, len: len })
+  id
+}
+
+pub fn ty_rec_from(inout ta: TyArena, fs: Slice<TyRecField>) -> u32 with { Alloc } {
+  let off = ta.rec_fields.len as u32
+  let mut i: usize = 0
+  while i < fs.len { ta.rec_fields.push(fs[i]); i = i + 1 }
+  let id = ta.nodes.len as u32
+  ta.nodes.push(TypeNode { kind: TK_REC, sub: 0, inner: 0, off: off, len: fs.len as u32 })
+  id
+}
+
+pub fn ty_eq(ta: TyArena, a: u32, b: u32, depth: usize) -> bool {
+  if a == b { return true }
+  if depth > 64 { return false }
+  let au = a as usize
+  let bu = b as usize
+  if au >= ta.nodes.len || bu >= ta.nodes.len { return false }
+  let na = ta.nodes[au]
+  let nb = ta.nodes[bu]
+  if na.kind != nb.kind { return false }
+  if na.kind <= TK_BYTES { return true }
+  if na.kind == TK_TYPED_ARRAY { return na.sub == nb.sub }
+  if na.kind == TK_ARRAY || na.kind == TK_OPT || na.kind == TK_FAIL {
+    return ty_eq(ta, na.inner, nb.inner, depth + 1)
+  }
+  if na.kind == TK_SHAPE {
+    return dg::slice_eq(ta_str(ta, na.off, na.len), ta_str(ta, nb.off, nb.len))
+  }
+  if na.kind == TK_REC {
+    if na.len != nb.len { return false }
+    let mut i: usize = 0
+    while i < na.len as usize {
+      let fa = (na.off as usize) + i
+      let fb = (nb.off as usize) + i
+      if fa >= ta.rec_fields.len || fb >= ta.rec_fields.len { return false }
+      let ra = ta.rec_fields[fa]
+      let rb = ta.rec_fields[fb]
+      if !dg::slice_eq(ta_str(ta, ra.name_off, ra.name_len), ta_str(ta, rb.name_off, rb.name_len)) { return false }
+      if !ty_eq(ta, ra.ty, rb.ty, depth + 1) { return false }
+      i = i + 1
+    }
+    return true
+  }
+  if na.kind == TK_FN {
+    if na.len != nb.len { return false }
+    if !ty_eq(ta, na.inner, nb.inner, depth + 1) { return false }
+    let mut i: usize = 0
+    while i < na.len as usize {
+      let pa = (na.off as usize) + i
+      let pb = (nb.off as usize) + i
+      if pa >= ta.fn_params.len || pb >= ta.fn_params.len { return false }
+      if !ty_eq(ta, ta.fn_params[pa], ta.fn_params[pb], depth + 1) { return false }
+      i = i + 1
+    }
+    return true
+  }
+  false
+}
+
+pub fn handle_of(ta: TyArena, t: u32) -> Slice<u8> {
+  let u = t as usize
+  if u >= ta.nodes.len || ta.nodes[u].kind != TK_REC { return "" }
+  let n = ta.nodes[u]
+  let mut i: usize = 0
+  while i < n.len as usize {
+    let fi = (n.off as usize) + i
+    if fi < ta.rec_fields.len {
+      let k = ta_str(ta, ta.rec_fields[fi].name_off, ta.rec_fields[fi].name_len)
+      if k.len > 1 && k[0] == 36 {
+        if dg::slice_eq(k, "$folder") { return "folder" }
+        if dg::slice_eq(k, "$child") { return "child" }
+        if dg::slice_eq(k, "$socket") { return "socket" }
+        if dg::slice_eq(k, "$websocket") { return "websocket" }
+        if dg::slice_eq(k, "$buffer") { return "buffer" }
+        if dg::slice_eq(k, "$stream") { return "stream" }
+        if dg::slice_eq(k, "$request") { return "request" }
+        if dg::slice_eq(k, "$call") { return "call" }
+        if dg::slice_eq(k, "$peer") { return "peer" }
+        if dg::slice_eq(k, "$recording") { return "recording" }
+        if dg::slice_eq(k, "$meter") { return "meter" }
+        if dg::slice_eq(k, "$sending") { return "sending" }
+        if dg::slice_eq(k, "$picked") { return "picked" }
+        if dg::slice_eq(k, "$reader") { return "reader" }
+        if dg::slice_eq(k, "$opened") { return "opened" }
+        if dg::slice_eq(k, "$writer") { return "writer" }
+        if dg::slice_eq(k, "$tar") { return "tar" }
+      }
+    }
+    i = i + 1
+  }
+  ""
+}
+
+pub fn is_picked(ta: TyArena, t: u32) -> bool { dg::slice_eq(handle_of(ta, t), "picked") }
+pub fn is_opened_reader(ta: TyArena, t: u32) -> bool { dg::slice_eq(handle_of(ta, t), "opened") }
+
+pub fn ty_show_d(ta: TyArena, t: u32, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 64 { return mc::sb_of("json") }
+  let h = handle_of(ta, t)
+  if h.len > 0 { return mc::sb_of(h) }
+  let u = t as usize
+  if u >= ta.nodes.len { return mc::sb_of("json") }
+  let n = ta.nodes[u]
+  if n.kind == TK_UNKNOWN { return mc::sb_of("json") }
+  if n.kind == TK_NUM { return mc::sb_of("number") }
+  if n.kind == TK_STR { return mc::sb_of("string") }
+  if n.kind == TK_BOOL { return mc::sb_of("bool") }
+  if n.kind == TK_NONE { return mc::sb_of("none") }
+  if n.kind == TK_BYTES { return mc::sb_of("bytes") }
+  if n.kind == TK_TYPED_ARRAY {
+    let mut s = StrBuf::new(); s.push_str(typed_kind_name(n.sub)); s.push_str("[]"); return s
+  }
+  if n.kind == TK_ARRAY {
+    let inn = ty_show_d(ta, n.inner, depth + 1)
+    let mut s = StrBuf::new(); s.push_str(inn.as_slice()); s.push_str("[]"); inn.free(); return s
+  }
+  if n.kind == TK_OPT {
+    let inn = ty_show_d(ta, n.inner, depth + 1)
+    let mut s = StrBuf::new(); s.push_str(inn.as_slice()); s.push_byte(63); inn.free(); return s
+  }
+  if n.kind == TK_FAIL {
+    let inn = ty_show_d(ta, n.inner, depth + 1)
+    let mut s = StrBuf::new(); s.push_str(inn.as_slice()); s.push_byte(33); inn.free(); return s
+  }
+  if n.kind == TK_SHAPE { return mc::sb_of(ta_str(ta, n.off, n.len)) }
+  if n.kind == TK_REC {
+    let mut s = StrBuf::new()
+    s.push_byte(123)
+    let mut i: usize = 0
+    while i < n.len as usize {
+      if i > 0 { s.push_str(", ") }
+      let fi = (n.off as usize) + i
+      if fi < ta.rec_fields.len {
+        let rf = ta.rec_fields[fi]
+        s.push_str(ta_str(ta, rf.name_off, rf.name_len))
+        s.push_str(": ")
+        let ft = ty_show_d(ta, rf.ty, depth + 1)
+        s.push_str(ft.as_slice()); ft.free()
+      }
+      i = i + 1
+    }
+    s.push_byte(125)
+    return s
+  }
+  if n.kind == TK_FN {
+    let mut s = StrBuf::new()
+    s.push_byte(40)
+    let mut i: usize = 0
+    while i < n.len as usize {
+      if i > 0 { s.push_str(", ") }
+      let pi = (n.off as usize) + i
+      if pi < ta.fn_params.len {
+        let pt = ty_show_d(ta, ta.fn_params[pi], depth + 1)
+        s.push_str(pt.as_slice()); pt.free()
+      }
+      i = i + 1
+    }
+    s.push_str(") => ")
+    let rt = ty_show_d(ta, n.inner, depth + 1)
+    s.push_str(rt.as_slice()); rt.free()
+    return s
+  }
+  mc::sb_of("json")
+}
+
+pub fn ty_show(ta: TyArena, t: u32) -> StrBuf with { Alloc } { ty_show_d(ta, t, 0) }
+
+/// `api.json` type representation (`types::api_type`).
+pub fn api_type_d(ta: TyArena, t: u32, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 64 { return mc::sb_of("\"json\"") }
+  let u = t as usize
+  if u >= ta.nodes.len { return mc::sb_of("\"json\"") }
+  let n = ta.nodes[u]
+  if n.kind == TK_NUM { return mc::sb_of("\"number\"") }
+  if n.kind == TK_STR { return mc::sb_of("\"string\"") }
+  if n.kind == TK_BOOL { return mc::sb_of("\"bool\"") }
+  if n.kind == TK_NONE { return mc::sb_of("\"none\"") }
+  if n.kind == TK_BYTES { return mc::sb_of("\"bytes\"") }
+  if n.kind == TK_TYPED_ARRAY { return mc::sb_of("{\"list\":\"number\"}") }
+  if n.kind == TK_UNKNOWN || n.kind == TK_FN { return mc::sb_of("\"json\"") }
+  if n.kind == TK_ARRAY {
+    let inn = api_type_d(ta, n.inner, depth + 1)
+    let mut s = StrBuf::new(); s.push_str("{\"list\":"); s.push_str(inn.as_slice()); s.push_byte(125); inn.free(); return s
+  }
+  if n.kind == TK_OPT {
+    let inn = api_type_d(ta, n.inner, depth + 1)
+    let mut s = StrBuf::new(); s.push_str("{\"optional\":"); s.push_str(inn.as_slice()); s.push_byte(125); inn.free(); return s
+  }
+  if n.kind == TK_FAIL { return api_type_d(ta, n.inner, depth + 1) }
+  if n.kind == TK_SHAPE {
+    let jn = dg::json_str(ta_str(ta, n.off, n.len))
+    let mut s = StrBuf::new(); s.push_str("{\"shape\":"); s.push_str(jn.as_slice()); s.push_byte(125); jn.free(); return s
+  }
+  if n.kind == TK_REC {
+    let mut s = StrBuf::new()
+    s.push_str("{\"record\":{")
+    let mut i: usize = 0
+    while i < n.len as usize {
+      if i > 0 { s.push_byte(44) }
+      let fi = (n.off as usize) + i
+      if fi < ta.rec_fields.len {
+        let rf = ta.rec_fields[fi]
+        let jk = dg::json_str(ta_str(ta, rf.name_off, rf.name_len))
+        let jt = api_type_d(ta, rf.ty, depth + 1)
+        s.push_str(jk.as_slice()); s.push_byte(58); s.push_str(jt.as_slice())
+        jk.free(); jt.free()
+      }
+      i = i + 1
+    }
+    s.push_str("}}")
+    return s
+  }
+  mc::sb_of("\"json\"")
+}
+
+pub fn api_type(ta: TyArena, t: u32) -> StrBuf with { Alloc } { api_type_d(ta, t, 0) }
+
+// ---------------------------------------------------------------------------
+// Built-in record and handle type constructors
+// ---------------------------------------------------------------------------

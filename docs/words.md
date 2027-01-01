@@ -135,9 +135,9 @@ follow `words.lang` where it is unsaid.
 
 | File | What |
 |---|---|
-| `compiler/src/parse/words.rs` | `words "…"`, its lines, `from`, a `.words` file. |
-| `compiler/src/words.rs` | Each language checked against the first; the table the page is given (`WDI`). |
-| `compiler/src/types/words.rs` | `t(…)` checked against the keys; `fmt.…` and its options. |
+| `compiler-fl/parse_items.fl` | `words "…"`, its lines, `from`, a `.words` file. |
+| `compiler-fl/words.fl` | Each language checked against the first; the table the page is given (`WDI`). |
+| `compiler-fl/ty_io.fl` | `t(…)` checked against the keys; `fmt.…` and its options. |
 | `runtime/page/words.mote` | Part `WD`: the language chosen, kept and followed, `<html lang>`, `t`; part `SCL`: `screen.lang`. |
 | `runtime/shared/fmt.mote` | Parts `LNG` (the language the words are shown in, for `fmt` and `time`) and `FM` (`fmt.…`). |
 | `tests/words/`, `tests/words.real.mjs` | The browser run: English, German from a file, a French that says only some, a reader who asks for `de-AT`. |

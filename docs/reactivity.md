@@ -60,7 +60,7 @@ What follows from that:
   with `!=`).
 - **A change in place always tells.** `todos.push(x)`, `t.done = true`:
   the compiler follows the written value back to its state and tells that
-  state's readers (`emit.rs`, `Gen::write`). Readers of `todos` run again
+  state's readers (`emit_gen.fl`, `g_write`). Readers of `todos` run again
   even if they only read another item. A `for` with a `key` keeps the rows
   whose keys stayed, so this is cheap.
 - **A write into what was handed in tells who may hold it.** In
@@ -223,8 +223,8 @@ column gap=8 padding=16
 Use a `derive` for a value worked out from state; use `watch` for something
 to *do* when state changes: save it, load what belongs to it, log it.
 
-Source: `runtime/page/events.mote`, part `WA`; `compiler/src/emit.rs`,
-`Gen::watch` and the check that refuses rounds.
+Source: `runtime/page/events.mote`, part `WA`; `compiler-fl/emit_expr.fl`,
+`g_watch` and the check that refuses rounds.
 
 ## Tasks and timers inside markup
 
@@ -412,7 +412,7 @@ Heavy work leaves the main thread without the program saying so.
 `font`, `vid`'s file work) always run in a worker ([internals.md](internals.md#batteries)).
 
 **A fn of your own** runs in a worker when all of these hold
-(`emit.rs`, `find_off`):
+(`emit_off.fl`, `find_off`):
 
 1. it uses only its parameters, its own variables, and other fns that do the
    same (no state, no derives);
@@ -560,7 +560,7 @@ queued, sent to a free worker, and awaited.
 
 Arguments are copied to the worker. Bytes and pictures can be large, so they
 are **moved** (handed over without a copy) when the page cannot use them
-again (`compiler/src/moves.rs`):
+again (`compiler-fl/moves.fl`):
 
 - a value made right where it is passed: `img.png(img.decode(b)?)`;
 - a `let` at its last use that only ever held what a battery, a worker fn,
@@ -611,13 +611,13 @@ keeps it on the page, and `fns main` every fn of its file
 |---|---|
 | Signals, effects, owners, `if`, `for` | `runtime/page/core.mote`: parts `core`, `D`, `U`, `R`, `I`, `L` |
 | Actions that wait, resources | `runtime/page/actions.mote`: parts `AC`, `PD`, `RC` |
-| `newest` | `runtime/page/actions.mote`: part `NW`; `runtime/page/workers.mote`: part `NWS`; `compiler/src/emit.rs`: `Gen::stops` |
+| `newest` | `runtime/page/actions.mote`: part `NW`; `runtime/page/workers.mote`: part `NWS`; `compiler-fl/emit_gen.fl`: `g_stops` |
 | Timers | `runtime/page/events.mote`: part `EV` |
-| `watch` | `runtime/page/events.mote`: part `WA`; `compiler/src/emit.rs`: `Gen::watch` |
+| `watch` | `runtime/page/events.mote`: part `WA`; `compiler-fl/emit_expr.fl`: `g_watch` |
 | The worker pool, wasm loading | `runtime/page/workers.mote`: parts `WK`, `WX` |
-| Which fns wait | `compiler/src/emit.rs`: `find_async` |
-| Which fns go to workers | `compiler/src/emit.rs`: `find_off` |
-| What is moved | `compiler/src/moves.rs` |
-| Tracing writes to state | `compiler/src/emit.rs`: `Gen::write`, `Gen::srcs` |
-| `--perf` | `compiler/src/perf.rs` |
+| Which fns wait | `compiler-fl/emit_scan.fl`: `find_async` |
+| Which fns go to workers | `compiler-fl/emit_off.fl`: `find_off` |
+| What is moved | `compiler-fl/moves.fl` |
+| Tracing writes to state | `compiler-fl/emit_gen.fl`: `g_write`, `g_srcs` |
+| `--perf` | `compiler-fl/perf.fl` |
 | Recorded behaviour | `tests/pages/feed`, `tests/pages/crunch`, `tests/perf`, `tests/pages/rewind`, `tests/events2` (`watch`), `tests/newest` |

@@ -1,0 +1,516 @@
+// desktop/fl/proc.fl — child processes and threads, with what Rust's `std::process` does and the
+// standard library's `Command` does not: a program that cannot be started is an error with its
+// cause (not exit code 127), an argument with a zero byte is an error (not a shorter argument),
+// each standard stream is inherited, `/dev/null` or a pipe, and pipes do not go to other children.
+
+use "std/string.fl"
+
+@cfg(linux)
+@link(lib = "pthread")
+
+@cfg(macos)
+@link_name("__error")
+extern "C" fn errno_ptr() -> u64 with { Ffi }
+
+@cfg(linux)
+@link_name("__errno_location")
+extern "C" fn errno_ptr() -> u64 with { Ffi }
+
+@link_name("strerror")
+extern "C" fn c_strerror(e: i32) -> u64 with { Ffi }
+@link_name("pipe")
+extern "C" fn c_pipe(fds: u64) -> i32 with { Ffi }
+@link_name("open")
+extern "C" fn c_open(path: u64, flags: i32) -> i32 with { Ffi }
+@link_name("close")
+extern "C" fn c_close(fd: i32) -> i32 with { Ffi }
+@link_name("read")
+extern "C" fn c_read(fd: i32, buf: u64, count: usize) -> i64 with { Ffi }
+@link_name("write")
+extern "C" fn c_write(fd: i32, buf: u64, count: usize) -> i64 with { Ffi }
+@link_name("dup2")
+extern "C" fn c_dup2(from: i32, to: i32) -> i32 with { Ffi }
+@link_name("ioctl")
+extern "C" fn c_ioctl(fd: i32, request: u64) -> i32 with { Ffi }
+@link_name("poll")
+extern "C" fn c_poll(fds: u64, count: u32, timeout_ms: i32) -> i32 with { Ffi }
+@link_name("fork")
+extern "C" fn c_fork() -> i32 with { Ffi }
+@link_name("execvp")
+extern "C" fn c_execvp(file: u64, argv: u64) -> i32 with { Ffi }
+@link_name("setenv")
+extern "C" fn c_setenv(name: u64, value: u64, overwrite: i32) -> i32 with { Ffi }
+@link_name("signal")
+extern "C" fn c_signal(sig: i32, handler: u64) -> u64 with { Ffi }
+@link_name("waitpid")
+extern "C" fn c_waitpid(pid: i32, status: u64, options: i32) -> i32 with { Ffi }
+@link_name("kill")
+extern "C" fn c_kill(pid: i32, sig: i32) -> i32 with { Ffi }
+@link_name("getpid")
+extern "C" fn c_getpid() -> i32 with { Ffi }
+@link_name("_exit")
+extern "C" fn c_quit(code: i32) with { Ffi }
+@link_name("pthread_create")
+extern "C" fn c_pthread_create(tid: u64, attr: u64, start: FnPtr, arg: u64) -> i32 with { Ffi }
+@link_name("pthread_detach")
+extern "C" fn c_pthread_detach(tid: u64) -> i32 with { Ffi }
+
+@cfg(linux)
+@link_name("prctl")
+extern "C" fn c_prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 with { Ffi }
+
+pub const INHERIT: i32 = 0
+pub const NULL: i32 = 1
+pub const PIPE: i32 = 2
+
+const SIGPIPE: i32 = 13
+const EINTR: i32 = 4
+/// Not an `errno`: an argument holds a zero byte.
+const E_NUL: i32 = -1
+
+// ---- Descriptors ----
+
+pub fn errno() -> i32 with { Ffi } { Ffi.read_i32(errno_ptr()) }
+
+@cfg(macos)
+fn close_on_exec(fd: i32) with { Ffi } { let _ = c_ioctl(fd, 0x20006601) }
+@cfg(linux)
+fn close_on_exec(fd: i32) with { Ffi } { let _ = c_ioctl(fd, 0x5451) }
+
+@cfg(macos)
+fn die_with_parent() with { Ffi } {}
+/// PR_SET_PDEATHSIG = 1, SIGTERM = 15: the kernel stops the host when the shell crashes.
+@cfg(linux)
+fn die_with_parent() with { Ffi } { let _ = c_prctl(1 as i32, 15, 0, 0, 0) }
+
+/// The text of `std::io::Error`.
+pub fn push_error(inout out: StrBuf, e: i32) with { Ffi, Alloc } {
+  if e == E_NUL { out.push_str("nul byte found in provided data"); return }
+  let p = c_strerror(e)
+  let mut i: u64 = 0
+  while p != 0 && i < 1024 {
+    let b = Ffi.read_u8(p + i)
+    if b == 0 { break }
+    out.push_byte(b)
+    i = i + 1
+  }
+  out.push_str(" (os error ")
+  out.push_i32(e)
+  out.push_byte(41)
+}
+
+pub fn error_text(before: Slice<u8>, e: i32) -> StrBuf with { Ffi, Alloc } {
+  let mut out = StrBuf::from_slice(before)
+  push_error(inout out, e)
+  out
+}
+
+pub fn write_all(fd: i32, s: Slice<u8>) -> bool with { Ffi } {
+  let mut off: usize = 0
+  while off < s.len {
+    let n = c_write(fd, Ffi.slice_ptr(s) + (off as u64), s.len - off)
+    if n < 0 && errno() == EINTR { continue }
+    if n <= 0 { return false }
+    off = off + (n as usize)
+  }
+  true
+}
+
+/// Appends what one `read` gives. 0 at the end, -errno on failure.
+pub fn read_some(fd: i32, inout out: Buf<u8>) -> i64 with { Ffi, Alloc } {
+  let mut chunk = Buf<u8>::zeros(65536)
+  let mut n: i64 = -1
+  while true {
+    n = c_read(fd, Ffi.buf_ptr(chunk), chunk.len)
+    if n >= 0 { break }
+    let e = errno()
+    if e != EINTR { chunk.free(); return 0 - (e as i64) }
+  }
+  let got = n as usize
+  if got <= chunk.len { out.extend_slice(chunk.slice(0, got)) }
+  chunk.free()
+  n
+}
+
+pub fn close(fd: i32) with { Ffi } { if fd >= 0 { let _ = c_close(fd) } }
+
+/// Waits until `fd` has data or is at its end. `false` after `ms`.
+pub fn readable(fd: i32, ms: i32) -> bool with { Ffi, Alloc } {
+  let mut p = Buf<u8>::zeros(8)
+  Ffi.write_i32(Ffi.buf_ptr(p), fd)
+  Ffi.write_i32(Ffi.buf_ptr(p) + 4, 1 as i32) // POLLIN
+  let n = c_poll(Ffi.buf_ptr(p), 1, ms)
+  p.free()
+  n > 0
+}
+
+/// What the Rust runtime does before `main`: descriptors 0, 1 and 2 are open, and a write to a
+/// closed pipe is an error and not the end of the process.
+pub fn start_runtime() with { Ffi, Alloc } {
+  let path = zero_ended("/dev/null")
+  while true {
+    let fd = c_open(Ffi.buf_ptr(path), 2 as i32)
+    if fd < 0 { break }
+    if fd > 2 { let _ = c_close(fd); break }
+  }
+  path.free()
+  let _ = c_signal(SIGPIPE, 1)
+}
+
+fn zero_ended(s: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut b = Buf<u8>::with_cap(s.len + 1)
+  b.extend_slice(s)
+  b.push(0)
+  b
+}
+
+// ---- Threads ----
+
+/// Starts a detached thread that runs `start(arg)`.
+pub fn thread(start: FnPtr, arg: u64) -> bool with { Ffi, Alloc } {
+  let mut tid = Buf<u64>::zeros(1)
+  let rc = c_pthread_create(Ffi.buf_ptr(tid), 0, start, arg)
+  if rc == 0 { let _ = c_pthread_detach(tid[0]) }
+  tid.free()
+  rc == 0
+}
+
+// ---- Commands ----
+
+pub linear struct Cmd {
+  text: Buf<u8>,       // the program and its arguments, each with a zero byte at its end
+  offs: Buf<usize>,
+  vars: Buf<u8>,       // name, value, name, value, ...
+  var_offs: Buf<usize>,
+  has_nul: bool,
+  dies_with_parent: bool,
+}
+
+/// A child that runs. A descriptor is -1 if it is not a pipe.
+pub struct Proc {
+  pub pid: i32,
+  pub stdin: i32,
+  pub stdout: i32,
+  pub stderr: i32,
+}
+
+pub linear struct Output {
+  pub code: i32,
+  pub stdout: Buf<u8>,
+  pub stderr: Buf<u8>,
+}
+
+impl Output {
+  pub fn free(move self) with { Alloc } {
+    self.stdout.free()
+    self.stderr.free()
+    consume(move self)
+  }
+}
+
+pub fn holds_nul(s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < s.len {
+    if s[i] == 0 { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn cmd(program: Slice<u8>) -> Cmd with { Alloc } {
+  let mut c = Cmd {
+    text: Buf<u8>::new(), offs: Buf<usize>::new(), vars: Buf<u8>::new(), var_offs: Buf<usize>::new(),
+    has_nul: false, dies_with_parent: false,
+  }
+  c.arg(program)
+  c
+}
+
+/// Opens a pair of descriptors that children do not get: the end to read in the low half.
+fn pipe_pair() -> Result<u64, i32> with { Ffi, Alloc } {
+  let mut p = Buf<u8>::zeros(8)
+  let rc = c_pipe(Ffi.buf_ptr(p))
+  let r = Ffi.read_u32(Ffi.buf_ptr(p))
+  let w = Ffi.read_u32(Ffi.buf_ptr(p) + 4)
+  p.free()
+  if rc < 0 { return Err(errno()) }
+  close_on_exec(r as i32)
+  close_on_exec(w as i32)
+  Ok((r as u64) | ((w as u64) << 32))
+}
+
+struct Stream { child: i32, ours: i32, err: i32 }
+
+fn stream(mode: i32, child_reads: bool) -> Stream with { Ffi, Alloc } {
+  if mode == NULL {
+    let path = zero_ended("/dev/null")
+    let fd = c_open(Ffi.buf_ptr(path), if child_reads { 0 as i32 } else { 1 as i32 })
+    let e = errno()
+    path.free()
+    if fd < 0 { return Stream { child: -1 as i32, ours: -1 as i32, err: e } }
+    close_on_exec(fd)
+    return Stream { child: fd, ours: -1 as i32, err: 0 as i32 }
+  }
+  if mode == PIPE {
+    match pipe_pair() {
+      Ok(p) => {
+        let r = (p & 0xFFFF_FFFF) as i32
+        let w = (p >> 32) as i32
+        return if child_reads { Stream { child: r, ours: w, err: 0 as i32 } } else { Stream { child: w, ours: r, err: 0 as i32 } }
+      }
+      Err(e) => { return Stream { child: -1 as i32, ours: -1 as i32, err: e } }
+    }
+  }
+  Stream { child: -1 as i32, ours: -1 as i32, err: 0 as i32 }
+}
+
+impl Cmd {
+  pub fn arg(inout self, a: Slice<u8>) with { Alloc } {
+    if holds_nul(a) { self.has_nul = true }
+    self.offs.push(self.text.len)
+    self.text.extend_slice(a)
+    self.text.push(0)
+  }
+
+  pub fn env(inout self, name: Slice<u8>, v: Slice<u8>) with { Alloc } {
+    if holds_nul(v) { self.has_nul = true }
+    self.var_offs.push(self.vars.len)
+    self.vars.extend_slice(name)
+    self.vars.push(0)
+    self.var_offs.push(self.vars.len)
+    self.vars.extend_slice(v)
+    self.vars.push(0)
+  }
+
+  /// On Linux the kernel sends SIGTERM to the child when this process ends.
+  pub fn die_with_us(inout self) { self.dies_with_parent = true }
+
+  pub fn free(move self) with { Alloc } {
+    self.text.free()
+    self.offs.free()
+    self.vars.free()
+    self.var_offs.free()
+    consume(move self)
+  }
+
+  /// Starts the program. `Err` is the `errno` of the step that failed, `exec` included.
+  pub fn spawn(self, stdin: i32, stdout: i32, stderr: i32) -> Result<Proc, i32> with { Ffi, Alloc } {
+    if self.has_nul { return Err(E_NUL) }
+    let i = stream(stdin, true)
+    let o = stream(stdout, false)
+    let e = stream(stderr, false)
+    let mut bad: i32 = if i.err != 0 { i.err } else if o.err != 0 { o.err } else { e.err }
+    // The child writes its `errno` here if `exec` fails; if `exec` is successful, this closes.
+    let mut told: i32 = -1
+    let mut tell: i32 = -1
+    if bad == 0 {
+      match pipe_pair() {
+        Ok(p) => { told = (p & 0xFFFF_FFFF) as i32; tell = (p >> 32) as i32 }
+        Err(x) => { bad = x }
+      }
+    }
+    // All memory is ready before `fork`: the child calls no allocator, except for `setenv`.
+    let mut argv = Buf<u64>::with_cap(self.offs.len + 1)
+    let mut k: usize = 0
+    while k < self.offs.len {
+      argv.push(Ffi.buf_ptr(self.text) + (self.offs[k] as u64))
+      k = k + 1
+    }
+    argv.push(0)
+    let mut cell = Buf<u8>::zeros(4)
+    let mut pid: i32 = -1
+    if bad == 0 {
+      pid = c_fork()
+      if pid < 0 { bad = errno() }
+      if pid == 0 {
+        if i.child >= 0 { let _ = c_dup2(i.child, 0 as i32) }
+        if o.child >= 0 { let _ = c_dup2(o.child, 1 as i32) }
+        if e.child >= 0 { let _ = c_dup2(e.child, 2 as i32) }
+        if self.dies_with_parent { die_with_parent() }
+        let _ = c_signal(SIGPIPE, 0)
+        let mut v: usize = 0
+        while v + 1 < self.var_offs.len {
+          let _ = c_setenv(Ffi.buf_ptr(self.vars) + (self.var_offs[v] as u64), Ffi.buf_ptr(self.vars) + (self.var_offs[v + 1] as u64), 1 as i32)
+          v = v + 2
+        }
+        let _ = c_execvp(Ffi.buf_ptr(self.text), Ffi.buf_ptr(argv))
+        Ffi.write_i32(Ffi.buf_ptr(cell), errno())
+        let _ = c_write(tell, Ffi.buf_ptr(cell), 4)
+        c_quit(127 as i32)
+      }
+    }
+    argv.free()
+    close(i.child); close(o.child); close(e.child); close(tell)
+    if bad == 0 {
+      let mut n: i64 = -1
+      while true {
+        n = c_read(told, Ffi.buf_ptr(cell), 4)
+        if n >= 0 || errno() != EINTR { break }
+      }
+      if n == 4 {
+        bad = Ffi.read_i32(Ffi.buf_ptr(cell))
+        let _ = wait(pid)
+      }
+    }
+    cell.free()
+    close(told)
+    if bad != 0 {
+      close(i.ours); close(o.ours); close(e.ours)
+      return Err(bad)
+    }
+    Ok(Proc { pid: pid, stdin: i.ours, stdout: o.ours, stderr: e.ours })
+  }
+
+  /// Runs the program with our own standard streams. The exit code; more than 128 after a signal.
+  pub fn status(self) -> Result<i32, i32> with { Ffi, Alloc } {
+    match self.spawn(INHERIT, INHERIT, INHERIT) {
+      Ok(p) => Ok(wait(p.pid)),
+      Err(e) => Err(e),
+    }
+  }
+
+  /// Runs the program with `text` as its standard input.
+  pub fn status_with_input(self, text: Slice<u8>) -> Result<i32, i32> with { Ffi, Alloc } {
+    match self.spawn(PIPE, INHERIT, INHERIT) {
+      Ok(p) => {
+        let _ = write_all(p.stdin, text)
+        close(p.stdin)
+        Ok(wait(p.pid))
+      }
+      Err(e) => Err(e),
+    }
+  }
+
+  /// Starts the program and does not wait for it.
+  pub fn launch(self) with { Ffi, Alloc } {
+    match self.spawn(INHERIT, INHERIT, INHERIT) { Ok(_) => {}, Err(_) => {} }
+  }
+
+  /// Runs the program and keeps all that it writes.
+  pub fn output(self) -> Result<Output, i32> with { Ffi, Alloc } {
+    let p = match self.spawn(NULL, PIPE, PIPE) {
+      Ok(x) => x,
+      Err(e) => { return Err(e) }
+    }
+    let mut out = Buf<u8>::new()
+    let mut err = Buf<u8>::new()
+    let mut set = Buf<u8>::zeros(16)
+    let base = Ffi.buf_ptr(set)
+    let mut open_out = true
+    let mut open_err = true
+    while open_out || open_err {
+      Ffi.write_i32(base, if open_out { p.stdout } else { -1 as i32 })
+      Ffi.write_i32(base + 4, 1 as i32)
+      Ffi.write_i32(base + 8, if open_err { p.stderr } else { -1 as i32 })
+      Ffi.write_i32(base + 12, 1 as i32)
+      if c_poll(base, 2, -1 as i32) < 0 {
+        if errno() == EINTR { continue }
+        break
+      }
+      // (`revents` is the high half of the second word.)
+      if open_out && (Ffi.read_u32(base + 4) >> 16) != 0 {
+        if read_some(p.stdout, inout out) <= 0 { open_out = false }
+      }
+      if open_err && (Ffi.read_u32(base + 12) >> 16) != 0 {
+        if read_some(p.stderr, inout err) <= 0 { open_err = false }
+      }
+    }
+    set.free()
+    close(p.stdout); close(p.stderr)
+    Ok(Output { code: wait(p.pid), stdout: out, stderr: err })
+  }
+}
+
+/// Waits for the end of a child. Its exit code, or 128 and the number of the signal.
+pub fn wait(pid: i32) -> i32 with { Ffi, Alloc } {
+  let mut cell = Buf<u8>::zeros(4)
+  while true {
+    let rc = c_waitpid(pid, Ffi.buf_ptr(cell), 0 as i32)
+    if rc >= 0 { break }
+    if errno() != EINTR { cell.free(); return 255 as i32 }
+  }
+  let raw = Ffi.read_i32(Ffi.buf_ptr(cell))
+  cell.free()
+  let sig = raw & 127
+  if sig == 0 { (raw >> 8) & 255 } else { 128 + sig }
+}
+
+/// `true` when the child has ended (or is not ours).
+pub fn ended(pid: i32) -> bool with { Ffi, Alloc } {
+  let mut cell = Buf<u8>::zeros(4)
+  let rc = c_waitpid(pid, Ffi.buf_ptr(cell), 1 as i32) // WNOHANG
+  cell.free()
+  rc != 0
+}
+
+pub fn own_pid() -> i32 with { Ffi } { c_getpid() }
+
+pub fn send_signal(pid: i32, sig: i32) with { Ffi } { if pid > 0 { let _ = c_kill(pid, sig) } }
+
+test "output, exit codes, input" {
+  provide { Alloc, Ffi } {
+    let mut c = cmd("/bin/sh")
+    c.arg("-c"); c.arg("printf 'a b'; printf oops >&2; test \"$V\" = '1 2' && exit 3")
+    c.env("V", "1 2")
+    match c.output() {
+      Ok(o) => {
+        check o.code == 3
+        check str_eq(o.stdout.as_slice(), "a b")
+        check str_eq(o.stderr.as_slice(), "oops")
+        o.free()
+      }
+      Err(_) => { check false }
+    }
+    c.free()
+    let mut g = cmd("grep")
+    g.arg("-q"); g.arg("needle")
+    check match g.status_with_input("hay needle hay") { Ok(x) => x == 0, Err(_) => false }
+    check match g.status_with_input("hay") { Ok(x) => x == 1, Err(_) => false }
+    g.free()
+    let mut k = cmd("/bin/sh")
+    k.arg("-c"); k.arg("kill -9 $$")
+    check match k.status() { Ok(x) => x == 137, Err(_) => false }
+    k.free()
+  }
+}
+
+test "more output than a pipe holds, on both streams" {
+  provide { Alloc, Ffi } {
+    let mut c = cmd("/bin/sh")
+    c.arg("-c"); c.arg("head -c 300000 /dev/zero >&2; head -c 400000 /dev/zero")
+    match c.output() {
+      Ok(o) => { check o.code == 0 && o.stdout.len == 400000 && o.stderr.len == 300000; o.free() }
+      Err(_) => { check false }
+    }
+    c.free()
+  }
+}
+
+test "a program that cannot start is an error" {
+  provide { Alloc, Ffi } {
+    let c = cmd("/no/such/program")
+    match c.status() {
+      Ok(_) => { check false }
+      Err(e) => {
+        let t = error_text("failed: ", e)
+        check str_eq(t.as_slice(), "failed: No such file or directory (os error 2)")
+        t.free()
+      }
+    }
+    c.free()
+    let mut n = cmd("/bin/echo")
+    let mut z = Buf<u8>::new()
+    z.push(97); z.push(0); z.push(98)
+    n.arg(z.as_slice())
+    z.free()
+    match n.output() {
+      Ok(o) => { o.free(); check false }
+      Err(e) => {
+        let t = error_text("", e)
+        check str_eq(t.as_slice(), "nul byte found in provided data")
+        t.free()
+      }
+    }
+    n.free()
+  }
+}

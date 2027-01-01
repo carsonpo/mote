@@ -43,7 +43,7 @@ mote --version                   which version this is ("mote 0.1.0")
 
 `mote` is one binary with nothing to install beside it: the compiler, the
 runtime's source, the kit, the batteries' wasm, the icons and the card are
-all inside it (`compiler/build.rs` embeds them when the compiler is built).
+all inside it (`compiler-fl/runtime_embed.fl` embeds them when the compiler is built).
 It needs no Node and no network. Only a program with a back end needs
 something else at run time: [Bun](https://bun.sh).
 
@@ -647,7 +647,7 @@ is at rest ([agents.md](agents.md#driving-a-mote-page)).
 ## mote card
 
 Prints [card.md](card.md): the language in brief. The card is inside the
-binary (`include_str!` in `compiler/src/main.rs`), so it matches the
+binary (`@embed_bytes` in `compiler-fl/main.fl`), so it matches the
 compiler that prints it. It names these pages for the whole story.
 
 ## mote runtime
@@ -730,13 +730,16 @@ that is not one of the three, or a package `[packages]` does not have, is
 ## Building the compiler
 
 ```sh
-cd compiler && cargo build
+./build.sh             # the batteries, into build/wasm
+./build.sh compiler    # build/mote
 ```
 
-It needs Rust with the wasm target (`rustup target add
-wasm32-unknown-unknown`): the build script compiles the batteries to wasm
-with `rustc` alone. No crate is downloaded. The binary is
-`compiler/target/debug/mote`.
+It needs [Flint](https://github.com/carsonpo/flint), which the compiler and
+the batteries are written in (the `flint` that `FLINT_BIN` names, else one in
+`~/flint`, else the one on your PATH), and [Bun](https://bun.sh), which
+writes the list of what is embedded. Nothing is downloaded. The binary is
+`build/mote`; on a Mac the ones for Linux and Windows are made beside it, as
+far as your `flint` has those targets.
 
 ## Pitfalls
 
@@ -754,11 +757,11 @@ with `rustc` alone. No crate is downloaded. The binary is
 
 | What | Where |
 |---|---|
-| The commands and flags | `compiler/src/main.rs` |
-| Compiling an entry | `compiler/src/build.rs`: `compile`, `finish`, `Mode`; `compiler/src/split.rs` (route code splitting) |
-| `dev` and `serve` | `compiler/src/dev.rs` |
-| The manifest, the service worker, the made icon | `compiler/src/pwa.rs` |
-| Assets | `compiler/src/assets.rs` |
-| `--perf` | `compiler/src/perf.rs`, `compiler/src/moves.rs` |
-| Embedding the runtime, icons, batteries | `compiler/build.rs` |
+| The commands and flags | `compiler-fl/main.fl` |
+| Compiling an entry | `compiler-fl/build.fl`: `compile`, `finish`; `compiler-fl/split_plan.fl` (route code splitting) |
+| `dev` and `serve` | `compiler-fl/dev.fl` |
+| The manifest, the service worker, the made icon | `compiler-fl/pwa.fl` |
+| Assets | `compiler-fl/assets.fl` |
+| `--perf` | `compiler-fl/perf.fl`, `compiler-fl/moves.fl` |
+| Embedding the runtime, icons, batteries | `build.sh`, `compiler-fl/gen_embed.mjs` |
 | Recorded behaviour | `tests/all.sh` (`real_dev_swap`: `mote dev` taking changes while it is asked, `tests/dev_swap.mjs`; `real_pwa`, `real_perf`, `real_batteries`: what a build's page holds and fetches, and when), `tests/expect/real_pwa.txt`, `tests/expect/real_batteries.txt` |

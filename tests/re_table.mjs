@@ -1,7 +1,6 @@
-// The table of the `re` engine's cases (compiler/src/tests_re_table.rs): a
-// pattern, its flags and a text, with what JavaScript's RegExp gives for it,
-// worked out here by the RegExp of the Node that runs this, so the table
-// says what JavaScript says. `cargo test re_` holds the engine to it.
+// The `re` engine's cases: a pattern, its flags and a text. The engine
+// (build/wasm/re.wasm) must give what JavaScript's RegExp gives, worked out
+// here by the RegExp of the Node that runs this.
 //
 //   node tests/re_table.mjs
 //
@@ -11,7 +10,7 @@
 // part, in UTF-8 byte offsets; "none" for no match, "error" for a pattern
 // JavaScript refuses. A case marked `refused` is one JavaScript runs and this
 // engine refuses on purpose (backreferences, lookaround).
-import { writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -446,28 +445,35 @@ function answer(pattern, flags, text) {
   return out.length ? out.join(", ") : "none";
 }
 
-// A Rust string: what is not printable ASCII as `\u{…}`.
-const rs = (s) =>
-  '"' +
-  [...s]
-    .map((c) => {
-      const n = c.codePointAt(0);
-      if (c == '"' || c == "\\") return "\\" + c;
-      return n >= 32 && n < 127 ? c : `\\u{${n.toString(16)}}`;
-    })
-    .join("") +
-  '"';
-const lines = [];
-lines.push("// Written by tests/re_table.mjs: each answer is what JavaScript's RegExp gives. Do not edit: run it again.");
-lines.push("// (pattern, flags, text, every match as `start-end` and each group's, in UTF-8 bytes; or none, error, refused)");
-lines.push("pub static CASES: &[(&str, &str, &str, &str)] = &[");
-let n = 0;
-for (const [p, f, t, given] of cases) {
-  const a = given ?? answer(p, f, t);
-  lines.push(`    (${rs(p)}, ${rs(f)}, ${rs(t)}, ${rs(a)}),`);
-  n++;
+// The engine, asked the same: `compile`, then `all` from the start; each match's spans as above.
+const re = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(here, "../build/wasm/re.wasm")))).exports;
+const put = (at, b) => new Uint8Array(re.memory.buffer).set(b, at >>> 0);
+function engine(p, f, t) {
+  const [P, F, X] = [p, f, t].map((s) => enc.encode(s));
+  const at = re.buf(P.length + F.length);
+  put(at, P);
+  put((at >>> 0) + P.length, F);
+  const h = re.compile(P.length, F.length);
+  if (!h) return "refused";
+  const g = 2 * re.groups(h) + 2;
+  put(re.text(X.length), X);
+  re.set_text(X.length);
+  const n = re.all(h, 0, 100000), all = new Int32Array(re.memory.buffer, re.slots() >>> 0, n * g), out = [];
+  for (let i = 0; i < n; i++) {
+    const spans = [];
+    for (let k = 0; k < g; k += 2) spans.push(all[i * g + k] < 0 ? "_" : `${all[i * g + k]}-${all[i * g + k + 1]}`);
+    out.push(spans.join(" "));
+  }
+  re.release(h);
+  return out.length ? out.join(", ") : "none";
 }
-lines.push("];");
-lines.push("");
-writeFileSync(join(here, "../compiler/src/tests_re_table.rs"), lines.join("\n"));
-console.log(`compiler/src/tests_re_table.rs: ${n} cases`);
+
+let bad = 0;
+for (const [p, f, t, given] of cases) {
+  const want = given ?? answer(p, f, t), got = engine(p, f, t);
+  // (A pattern JavaScript refuses, the engine refuses; why is in its message, not asked here.)
+  if (got === (want === "error" ? "refused" : want)) continue;
+  if (bad++ < 10) console.log(`FAILED /${p}/${f} on ${JSON.stringify(t)}\n  < ${want}\n  > ${got}`);
+}
+console.log(`${cases.length} cases, ${bad} failed`);
+process.exit(bad ? 1 : 0);

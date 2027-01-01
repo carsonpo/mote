@@ -1,0 +1,463 @@
+// compiler-fl/guard.fl — `rule`, `requires`, `limit`, `secret` leak checking,
+// `auth.as` checking, constant-rule warnings, and build warning summaries.
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "routes.fl" as rts
+use "listen.fl" as lst
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rules.fl" as mr
+use "parse_expr.fl" as pe
+use "parse.fl" as prs
+use "model.fl" as md
+use "model_sql.fl" as msql
+use "model_lock.fl" as mlk
+use "model_diff.fl" as mdf
+use "stream.fl" as stm
+
+use "guard_ir.fl" as gir
+use "guard_checks.fl" as gck
+use "num.fl" as num
+
+pub linear struct GuardEntry {
+  pub name: StrBuf,
+  pub json: StrBuf,
+}
+
+impl GuardEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.json.free() }
+}
+
+pub linear struct Plan {
+  pub rules: StrBuf,
+  pub guards: Buf<GuardEntry>,
+  pub signed: Buf<StrBuf>,
+}
+
+impl Plan {
+  pub fn drop(move self) with { Alloc } {
+    self.rules.free()
+    self.guards.free()
+    self.signed.free()
+  }
+}
+
+pub fn plan_guard_get(p: Plan, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < p.guards.len {
+    if dg::slice_eq(p.guards[i].name.as_slice(), name) { return i as i64 }
+    i = i + 1
+  }
+  -1 as i64
+}
+
+fn check_rule_params_and_ctx(
+  a: ast::AstArena,
+  r: mr::RuleDecl,
+  shapes: Slice<gir::ShapeRec>,
+  schema: mc::Schema,
+  rules: mr::Rules,
+  inout errs: dg::DiagList,
+  inout out_rules: StrBuf,
+) with { Alloc, Ffi } {
+  let rname = r.name.as_slice()
+  let rpos = r.pos
+  let mut pi: usize = 0
+  while pi < r.params.len {
+    let pname = r.params[pi].as_slice()
+    let tid = if pi < r.types.len { r.types[pi] } else { ast::NO_ID }
+    if gir::ty_kind(a, tid) == 0 {
+      let mut msg = StrBuf::new()
+      if tid != ast::NO_ID {
+        let ts = me::ty_text_guard(a, tid)
+        msg.push_str("the rule `"); msg.push_str(rname); msg.push_str("` takes `"); msg.push_str(pname)
+        msg.push_str(": "); msg.push_str(ts.as_slice()); msg.push_str("`: a rule's parameter is an id, a text, a number or a bool")
+        ts.free()
+      } else {
+        msg.push_str("the rule `"); msg.push_str(rname); msg.push_str("`: its parameter `"); msg.push_str(pname); msg.push_str("` has no type")
+      }
+      let mut fix = StrBuf::new()
+      fix.push_str("`rule "); fix.push_str(rname); fix.push_byte(40); fix.push_str(pname); fix.push_str(": id) = …`: hand a rule the id, not the row")
+      dg::err_at(inout errs, rpos, "H130", msg.as_slice(), fix.as_slice())
+      msg.free(); fix.free()
+    }
+    pi = pi + 1
+  }
+  if mr::rules_loops(a, rules, rname) {
+    let mut msg = StrBuf::new()
+    msg.push_str("the rule `"); msg.push_str(rname); msg.push_str("` names itself, directly or through another rule: it has no test to write out")
+    dg::err_at(inout errs, rpos, "H130", msg.as_slice(), "a rule may name other rules, never one that leads back to it")
+    msg.free()
+    return
+  }
+  let mut what = StrBuf::new(); what.push_str("the rule `"); what.push_str(rname); what.push_byte(96)
+  let mut ps_c = Buf<StrBuf>::with_cap(r.params.len)
+  let mut ts_c = Buf<u32>::with_cap(r.types.len)
+  pi = 0
+  while pi < r.params.len { ps_c.push(mc::sb_of(r.params[pi].as_slice())); pi = pi + 1 }
+  pi = 0
+  while pi < r.types.len { ts_c.push(r.types[pi]); pi = pi + 1 }
+  let ctx = gir::GuardCtx {
+    what: what, params: ps_c, types: ts_c, path: Buf<StrBuf>::new(),
+    has_req: false, req_name: StrBuf::new(), is_req: false, pos: rpos,
+  }
+  let compiled = gir::ctx_compile(a, ctx, shapes, schema, rules, r.body, inout errs, 0)
+  if out_rules.len() > 0 { out_rules.push_byte(44) }
+  dg::push_json_str(inout out_rules, rname)
+  out_rules.push_str(":["); out_rules.push_u64(r.params.len as u64); out_rules.push_byte(44)
+  out_rules.push_str(compiled.as_slice()); out_rules.push_byte(93)
+  compiled.free(); ctx.drop()
+}
+
+pub fn plan(a: ast::AstArena, body_id: u32, schema: mc::Schema, inout errs: dg::DiagList) -> Plan with { Alloc, Ffi } {
+  let rules = mr::rules_of(a, body_id)
+  let shapes = gir::shapes_of(a, body_id)
+  let mut out = Plan { rules: StrBuf::new(), guards: Buf<GuardEntry>::new(), signed: Buf<StrBuf>::new() }
+
+  let mut r_i: usize = 0
+  while r_i < rules.items.len {
+    let rname = rules.items[r_i].name.as_slice()
+    let rpos = rules.items[r_i].pos
+    let mut dup = false
+    let mut prev: usize = 0
+    while prev < r_i {
+      if dg::slice_eq(rules.items[prev].name.as_slice(), rname) { dup = true; break }
+      prev = prev + 1
+    }
+    if mc::is_guard_taken(rname) {
+      let mut msg = StrBuf::new()
+      msg.push_str("a rule cannot be called `"); msg.push_str(rname); msg.push_str("`: that word is already one a test has")
+      dg::err_at(inout errs, rpos, "H130", msg.as_slice(), "give it a name of its own: `rule staff = …`")
+      msg.free()
+    } else if dup {
+      let mut msg = StrBuf::new()
+      msg.push_str("there are two rules called `"); msg.push_str(rname); msg.push_byte(96)
+      dg::err_at(inout errs, rpos, "H130", msg.as_slice(), "one rule a name: join the tests with `||`, or name the second")
+      msg.free()
+    } else if mc::schema_model_idx(schema, rname) >= 0 {
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(rname); msg.push_str("` is a model, and cannot be a rule's name too")
+      dg::err_at(inout errs, rpos, "H130", msg.as_slice(), "give the rule a name of its own")
+      msg.free()
+    }
+    check_rule_params_and_ctx(a, rules.items[r_i], shapes.as_slice(), schema, rules, inout errs, inout out.rules)
+    r_i = r_i + 1
+  }
+
+  let bi = body_id as usize
+  if bi < a.bodies.len {
+    let ilist = a.bodies[bi].items
+    let mut i: usize = 0
+    while i < (ilist.len as usize) {
+      let iid = ast::ast_id_at(a, ilist, i) as usize
+      if iid >= a.items.len || a.items[iid].kind != ast::IT_FUNC { i = i + 1; continue }
+      let fi = a.items[iid].ref1 as usize
+      if fi >= a.funcs.len || a.funcs[fi].guard_id == ast::NO_ID { i = i + 1; continue }
+      let f = a.funcs[fi]
+      let gi = f.guard_id as usize
+      if gi >= a.guards.len || f.thread == lst::LISTEN { i = i + 1; continue }
+      let g = a.guards[gi]
+      let fpos = dg::pos_new(f.pos_line, f.pos_col)
+      if f.thread != 3 && f.thread != 4 && f.thread != 8 && f.thread != ast::SERVER_OFF {
+        if g.has_limit {
+          dg::diags_push(inout errs, f.pos_line, f.pos_col, "H133", "`limit` is for a `server fn` or a `server route`: it says how often it may be called")
+        }
+        i = i + 1; continue
+      }
+      let fname = ast::ast_slice(a, f.name)
+      let mut shown = StrBuf::new()
+      if f.thread == 8 {
+        let ro = rts::route_of(a, fname, f.every_expr)
+        shown.push_str(ro.method); shown.push_byte(32); shown.push_str(ro.pattern)
+      } else {
+        shown.push_str(fname)
+      }
+      let path = if f.thread == 8 {
+        let ro = rts::route_of(a, fname, f.every_expr)
+        rts::route_params(ro.pattern)
+      } else {
+        Buf<StrBuf>::new()
+      }
+      let mut ps = Buf<StrBuf>::with_cap(f.params.len as usize)
+      let mut ts = Buf<u32>::with_cap(f.params.len as usize)
+      let mut pk: usize = 0
+      while pk < (f.params.len as usize) {
+        let pi = (f.params.off as usize) + pk
+        if pi < a.params.len {
+          ps.push(mc::sb_of(ast::ast_slice(a, a.params[pi].name)))
+          ts.push(a.params[pi].ty)
+        }
+        pk = pk + 1
+      }
+      let mut has_req = false
+      let mut req_name = StrBuf::new()
+      if f.thread == 8 && ps.len > 0 {
+        has_req = true
+        req_name.push_str(ps[0].as_slice())
+      }
+      let mut what = StrBuf::new()
+      what.push_str("`requires` of `"); what.push_str(shown.as_slice()); what.push_byte(96)
+      let ctx = gir::GuardCtx {
+        what: what, params: ps, types: ts, path: path,
+        has_req: has_req, req_name: req_name, is_req: true, pos: fpos,
+      }
+      let mut parts = StrBuf::new()
+      if g.test_expr != ast::NO_ID {
+        let compiled = gir::ctx_compile(a, ctx, shapes.as_slice(), schema, rules, g.test_expr, inout errs, 0)
+        parts.push_str("t:"); parts.push_str(compiled.as_slice())
+        compiled.free()
+        if mr::rules_asks_me(a, rules, g.test_expr) {
+          out.signed.push(mc::sb_of(fname))
+        }
+        if mr::guard_takes_bearer(a, g.test_expr) {
+          parts.push_str(",b:1")
+        }
+      }
+      if g.has_limit {
+        let l = g.limit
+        let lpos = dg::pos_new(l.pos_line, l.pos_col)
+        let per = gir::seconds_of(ast::ast_slice(a, l.per))
+        let lfix = "`limit 5 per minute`, also `per second`, `per hour`, `per day`; then, if it is not by who is signed in (else by address): `by me`, `by ip`, or `by` a parameter"
+        let ci = l.count as i64
+        let is_whole = (ci as f64) == l.count
+        if per == 0 || l.count < 1.0 || !is_whole || l.count > 1000000000.0 {
+          let mut msg = StrBuf::new()
+          msg.push_str("`limit` of `"); msg.push_str(shown.as_slice()); msg.push_str("` is a whole number of calls per second, minute, hour or day")
+          dg::err_at(inout errs, lpos, "H133", msg.as_slice(), lfix)
+          msg.free()
+        }
+        let mut by_s = StrBuf::new()
+        if !l.has_by {
+          by_s.push_byte(48)
+        } else {
+          let byn = ast::ast_slice(a, l.by)
+          if dg::slice_eq(byn, "me") { by_s.push_str("\"me\"") }
+          else if dg::slice_eq(byn, "ip") { by_s.push_str("\"ip\"") }
+          else {
+            let pidx = mc::strbuf_idx(ctx.params.as_slice(), byn)
+            let mut p_ok = false
+            if pidx >= 0 {
+              let pu = pidx as usize
+              if pu < ctx.types.len && gir::ty_kind(a, ctx.types[pu]) != 0 { p_ok = true }
+            }
+            if p_ok && f.thread != 8 {
+              by_s.push_str("[\"a\","); by_s.push_u64(pidx as u64); by_s.push_byte(93)
+            } else if mc::strbuf_has(ctx.path.as_slice(), byn) {
+              by_s.push_str("[\"p\","); dg::push_json_str(inout by_s, byn); by_s.push_byte(93)
+            } else {
+              let mut msg = StrBuf::new()
+              msg.push_str("`limit … by "); msg.push_str(byn); msg.push_str("` of `"); msg.push_str(shown.as_slice())
+              msg.push_str("`: `"); msg.push_str(byn); msg.push_str("` is not `me`, `ip`, or a parameter of it that is an id, a text, a number or a bool")
+              dg::err_at(inout errs, lpos, "H133", msg.as_slice(), lfix)
+              msg.free()
+              by_s.push_byte(48)
+            }
+          }
+        }
+        if parts.len() > 0 { parts.push_byte(44) }
+        parts.push_str("l:[")
+        if is_whole && ci >= 0 { parts.push_u64(ci as u64) } else { num::push_f64(inout parts, l.count) }
+        parts.push_byte(44); parts.push_u64((if per > 0 { per } else { 60 }) as u64)
+        parts.push_byte(44); parts.push_str(by_s.as_slice()); parts.push_byte(93)
+        by_s.free()
+      }
+      if parts.len() > 0 {
+        let mut obj = StrBuf::with_cap(parts.len() + 2)
+        obj.push_byte(123); obj.push_str(parts.as_slice()); obj.push_byte(125)
+        let ge = GuardEntry { name: mc::sb_of(fname), json: obj }
+        out.guards.push(move ge)
+      }
+      parts.free(); shown.free(); ctx.drop()
+      i = i + 1
+    }
+  }
+
+  rules.drop()
+  shapes.free()
+  out
+}
+
+pub fn unguarded(a: ast::AstArena, body_id: u32, kit: u32, inout out: dg::DiagList) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let ilist = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid < a.items.len && a.items[iid].kind == ast::IT_FUNC {
+      let fi = a.items[iid].ref1 as usize
+      if fi < a.funcs.len {
+        let f = a.funcs[fi]
+        if (f.thread == 3 || f.thread == 4 || f.thread == ast::SERVER_OFF) && !f.has_req {
+          if kit == 0 || (f.pos_line / ast::FILE_LINES) != kit {
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(ast::ast_slice(a, f.name))
+            msg.push_str("` has no `requires`: anyone who reaches the back end may call it, signed in or not")
+            dg::err_at(inout out, dg::pos_new(f.pos_line, f.pos_col), "H134", msg.as_slice(),
+              "say who may: `requires signedIn` (or a rule: `requires admin`), `requires anyone` if it is meant to be open, or `requires peer` for a fn only other back ends call. This will be an error")
+            msg.free()
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn unguarded_said(warnings: dg::DiagList) -> StrBuf with { Alloc } {
+  let mut names = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < warnings.items.len {
+    if dg::slice_eq(dg::diags_slice(warnings, warnings.items[i].id), "H134") {
+      let msg = dg::diags_slice(warnings, warnings.items[i].msg)
+      // Extract text between first and second backtick
+      let mut p1: usize = 0
+      while p1 < msg.len && msg[p1] != 96 { p1 = p1 + 1 }
+      if p1 < msg.len {
+        let start = p1 + 1
+        let mut p2 = start
+        while p2 < msg.len && msg[p2] != 96 { p2 = p2 + 1 }
+        if start <= p2 && p2 < msg.len {
+          names.push(mc::sb_of(msg[start..p2]))
+        }
+      }
+    }
+    i = i + 1
+  }
+  if names.len == 0 { names.free(); return StrBuf::new() }
+  let n = names.len
+  let mut o = StrBuf::new()
+  o.push_str("mote: warning[H134]: "); o.push_u64(n as u64); o.push_str(" `server fn`"); o.push_str(mc::plural_s(n))
+  o.push_str(" with no `requires`, in a program where people sign in: ")
+  let lim = if n <= 8 { n } else { 8 }
+  i = 0
+  while i < lim && i < names.len {
+    if i > 0 { o.push_str(", ") }
+    o.push_str(names[i].as_slice())
+    i = i + 1
+  }
+  if n > 8 { o.push_str(", and "); o.push_u64((n - 8) as u64); o.push_str(" more") }
+  o.push_str(". Anyone who reaches the back end may call ")
+  o.push_str(if n == 1 { "it" } else { "them" })
+  o.push_str(". `mote check` says each and the fix; this will be an error")
+  names.free()
+  o
+}
+
+// ---- Secret leak checking (`secrets_leaving`) ----
+
+const SECRET_FIX: Slice<u8> = "use the secret where it was read (sign with it, send it to the service it is for) and give back what a page may know. A value a page may read is a setting: `env`. (This check follows a value inside one fn.)"
+
+
+pub fn warned(warnings: dg::DiagList) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  let ug = unguarded_said(warnings)
+  if ug.len() > 0 { out.push(move ug) } else { ug.free() }
+  let mut waits: usize = 0
+  let mut fixed_n: usize = 0
+  let mut i: usize = 0
+  while i < warnings.items.len {
+    let id = dg::diags_slice(warnings, warnings.items[i].id)
+    if dg::slice_eq(id, "H144") { waits = waits + 1 }
+    if dg::slice_eq(id, "H162") { fixed_n = fixed_n + 1 }
+    i = i + 1
+  }
+  if waits > 0 {
+    let mut s = StrBuf::new()
+    s.push_str("mote: warning[H144]: "); s.push_u64(waits as u64); s.push_str(" place"); s.push_str(mc::plural_s(waits))
+    s.push_str(" inside `atomic` where something waits that is not the data. `mote check` says each and the fix")
+    out.push(move s)
+  }
+  if fixed_n > 0 {
+    let mut s = StrBuf::new()
+    s.push_str("mote: warning[H162]: "); s.push_u64(fixed_n as u64); s.push_str(" rule"); s.push_str(mc::plural_s(fixed_n))
+    s.push_str(" whose answer is the same for everyone (never, or always). `mote check` says each and the fix")
+    out.push(move s)
+  }
+  out
+}
+
+test "model_stream_guard_rules_and_lock_roundtrip" {
+  provide { Alloc, Ffi } {
+    let src = "model Room\n  name: string\n  owner: id = me\n  read anyone\n  change name if owner == me\n  index name fulltext\n\nrule isOwner(r: id) = exists(Room, {id: r, owner: me})\n\nlog Events\n  amount: number = 0\n  keep 14 days\n  capture\n\nfact Metrics\n  amount: number = 0\n  partition day\n  rollup daily by day, name count, sum(amount) as total\n\nserver fn rename(room: id, title: string): bool requires isOwner(room) limit 10 per minute by me\n  let k = secret(\"API_KEY\")\n  return k == \"x\"\n\nserver fn leak(): string requires signedIn\n  let k = secret(\"API_KEY\")\n  return k\n"
+    let mut p = pe::parser_in_file(src, 0)
+    let bid = prs::parse_body(inout p)
+    check p.errs.items.len == 0
+
+    let mut errs = dg::diags_new()
+    let sc = stm::read_schema(inout p.ast, bid, inout errs)
+    check errs.items.len == 0
+    check sc.models.len == 1
+    check sc.streams.len == 2
+    check sc.models[0].fulltext.len == 1
+    check mc::model_open(sc.models[0], "read")
+    check mc::model_open(sc.models[0], "set")
+    check !mc::model_open(sc.models[0], "del")
+
+    let mjs = msql::model_data(sc.models[0], "")
+    check mjs.len() > 40
+    mjs.free()
+    let sjs = stm::stream_data(p.ast, sc.streams.as_slice())
+    check sjs.len() > 40
+    sjs.free()
+
+    let empty_lock = mlk::lock_new()
+    let drops = Buf<StrBuf>::new()
+    let p1 = mdf::plan_migration(false, empty_lock, sc, drops.as_slice(), inout errs)
+    check p1.lock.version == 1
+    let txt = mlk::lock_text(p1.lock)
+    let parsed_lock = mlk::lock_parse(txt.as_slice())
+    check parsed_lock.version == 1
+    check parsed_lock.models.len == 1
+    check dg::slice_eq(parsed_lock.models[0].name.as_slice(), "Room")
+    let txt2 = mlk::lock_text(parsed_lock)
+    check dg::slice_eq(txt.as_slice(), txt2.as_slice())
+    txt.free(); txt2.free(); parsed_lock.drop(); p1.drop(); empty_lock.drop(); drops.free()
+
+    let gp = plan(p.ast, bid, sc, inout errs)
+    check errs.items.len == 0
+    check gp.rules.len() > 10
+    check gp.guards.len == 1
+    check gp.signed.len == 1
+    gp.drop()
+
+    let mut sec_errs = dg::diags_new()
+    gck::secrets_leaving(p.ast, bid, sc, inout sec_errs)
+    check sec_errs.items.len == 1
+    check dg::slice_eq(dg::diags_slice(sec_errs, sec_errs.items[0].id), "H136")
+    sec_errs.drop()
+
+    let tbl_lines = mdf::model_table(sc)
+    check tbl_lines.len == 1
+    tbl_lines.free()
+
+    sc.drop()
+    errs.drop()
+    p.drop()
+  }
+}
+
+test "slick_models_real_schema_zero_errors" {
+  provide { Alloc, Fs, Ffi } {
+    let rd = read_file("examples/slick/models.mote")
+    match rd {
+      Ok(bytes) => {
+        let mut p = pe::parser_in_file(bytes.as_slice(), 0)
+        let bid = prs::parse_body(inout p)
+        check p.errs.items.len == 0
+        let mut errs = dg::diags_new()
+        let sc = stm::read_schema(inout p.ast, bid, inout errs)
+        check errs.items.len == 0
+        check sc.models.len >= 35
+        let tbl_lines = mdf::model_table(sc)
+        check tbl_lines.len == sc.models.len
+        tbl_lines.free()
+        sc.drop(); errs.drop(); p.drop(); bytes.free()
+      }
+      Err(_) => { check false }
+    }
+  }
+}

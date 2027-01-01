@@ -7,7 +7,7 @@
 #   SOFTBENCH=/tmp/softbench bench/conduit/prepare.sh
 #
 # Needs: SOFTBENCH as bench/store/prepare.sh leaves it (exact/ at the commit measured, bun-1.4.2/); Node 22
-# and npm; the Mote compiler (MOTE_BIN, else compiler/target/release/mote); for Exact's web build, rustup with
+# and npm; the Mote compiler (MOTE_BIN, else build/mote); for Exact's web build, rustup with
 # the toolchain its checkout pins and the nightly it builds its wasm with:
 #   rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src --component llvm-tools --target wasm32-unknown-unknown
 # API_PORT (6100) is where run.sh will run the API: Exact's app and the React app have it built in.
@@ -18,7 +18,7 @@ work=${CONDUIT_WORK:-$here/out/work}
 soft=$(cd "${SOFTBENCH:?SOFTBENCH: the folder bench/store/prepare.sh prepared (Exact, Bun 1.4.2)}" && pwd)
 api_port=${API_PORT:-6100}
 api="http://127.0.0.1:$api_port/api"
-mote="${MOTE_BIN:-$root/compiler/target/release/mote}"
+mote="${MOTE_BIN:-$root/build/mote}"
 mkdir -p "$work/logs" "$work/build"
 work=$(cd "$work" && pwd)
 bun=${BUN:-$(ls "$soft"/bun-1.4.2/bun-*/bun 2>/dev/null | head -1)}

@@ -1,0 +1,1725 @@
+// Regular expression parser, Unicode character classes, and flat AST.
+
+use "pkg:rt/chars.fl" as ch
+use "./tables.fl" as tbl
+
+pub const MAX_CP: u32 = 0x10ffff
+pub const LIMIT: usize = 200000
+
+// ---- Look assertions ----
+pub const LOOK_START:      u32 = 0
+pub const LOOK_END:        u32 = 1
+pub const LOOK_LINE_START: u32 = 2
+pub const LOOK_LINE_END:   u32 = 3
+pub const LOOK_WORD:       u32 = 4
+pub const LOOK_NOT_WORD:   u32 = 5
+
+// ---- AST node kinds ----
+pub const NK_EMPTY: u8 = 0
+pub const NK_CHAR:  u8 = 1
+pub const NK_CLASS: u8 = 2
+pub const NK_LOOK:  u8 = 3
+pub const NK_CAP:   u8 = 4
+pub const NK_CAT:   u8 = 5
+pub const NK_ALT:   u8 = 6
+pub const NK_REP:   u8 = 7
+
+pub struct Range {
+  pub a: u32,
+  pub b: u32,
+}
+
+pub struct Flags {
+  pub i: bool,
+  pub m: bool,
+  pub s: bool,
+  pub u: bool,
+  pub g: bool,
+  pub y: bool,
+}
+
+pub fn flags_default() -> Flags {
+  Flags { i: false, m: false, s: false, u: false, g: false, y: false }
+}
+
+pub struct AstNode {
+  pub kind: u8,
+  pub a: u32,      // Char: cp; Look: kind; Cap: group#; Class/Cat/Alt: start idx; Rep: child idx
+  pub b: u32,      // Class/Cat/Alt: len; Cap: child idx; Rep: min
+  pub c: u32,      // Rep: max
+  pub d: u32,      // Rep: at (byte offset)
+  pub flag: bool,  // Rep: greedy
+}
+
+pub linear struct ParseRes {
+  pub ok: bool,
+  pub err_at: usize,
+  pub err_end: usize,
+  pub err_in_flags: bool,
+  pub err_refused: bool,
+  pub err_what: Buf<u8>,
+  pub flags: Flags,
+  pub root: u32,
+  pub caps: u32,
+  pub nodes: Buf<AstNode>,
+  pub children: Buf<u32>,
+  pub ranges: Buf<Range>,
+  pub name_bytes: Buf<u8>,
+  pub name_off: Buf<usize>,
+  pub name_len: Buf<usize>,
+  pub name_cap: Buf<u32>,
+}
+
+impl ParseRes {
+  pub fn drop(move self) with { Alloc } {
+    self.err_what.free()
+    self.nodes.free()
+    self.children.free()
+    self.ranges.free()
+    self.name_bytes.free()
+    self.name_off.free()
+    self.name_len.free()
+    self.name_cap.free()
+  }
+}
+
+// ---- Small byte/UTF-8 helpers ----
+
+fn slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn push_str(inout o: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  o.extend_slice(s)
+}
+
+pub fn push_u64(inout o: Buf<u8>, v_in: u64) with { Alloc } {
+  if v_in == 0 { o.push(48); return }
+  let mut tmp = [0 as u8; 24]
+  let mut n: usize = 0
+  let mut v = v_in
+  while v > 0 && n < 24 {
+    tmp[n] = (48 + (v % 10)) as u8
+    v = v / 10
+    n = n + 1
+  }
+  while n > 0 {
+    n = n - 1
+    if n < 24 { o.push(tmp[n]) }
+  }
+}
+
+pub fn push_utf8(inout o: Buf<u8>, cp: u32) with { Alloc } {
+  if cp < 0x80 {
+    o.push(cp as u8)
+  } else if cp < 0x800 {
+    o.push((0xc0 | (cp >> 6)) as u8)
+    o.push((0x80 | (cp & 0x3f)) as u8)
+  } else if cp < 0x10000 {
+    o.push((0xe0 | (cp >> 12)) as u8)
+    o.push((0x80 | ((cp >> 6) & 0x3f)) as u8)
+    o.push((0x80 | (cp & 0x3f)) as u8)
+  } else if cp <= 0x10ffff {
+    o.push((0xf0 | (cp >> 18)) as u8)
+    o.push((0x80 | ((cp >> 12) & 0x3f)) as u8)
+    o.push((0x80 | ((cp >> 6) & 0x3f)) as u8)
+    o.push((0x80 | (cp & 0x3f)) as u8)
+  }
+}
+
+pub struct DecodedCh {
+  pub ok: bool,
+  pub cp: u32,
+  pub len: usize,
+}
+
+pub fn decode_utf8(t: Slice<u8>, i: usize) -> DecodedCh {
+  if i >= t.len { return DecodedCh { ok: false, cp: 0, len: 0 } }
+  let b = t[i] as u32
+  if b < 0x80 { return DecodedCh { ok: true, cp: b, len: 1 } }
+  if b < 0xe0 {
+    let i1 = i + 1
+    if i1 < t.len {
+      let c1 = (t[i1] & 0x3f) as u32
+      return DecodedCh { ok: true, cp: ((b & 0x1f) << 6) | c1, len: 2 }
+    }
+    return DecodedCh { ok: true, cp: b, len: 1 }
+  }
+  if b < 0xf0 {
+    let i1 = i + 1
+    let i2 = i + 2
+    if i1 < t.len && i2 < t.len {
+      let c1 = (t[i1] & 0x3f) as u32
+      let c2 = (t[i2] & 0x3f) as u32
+      return DecodedCh { ok: true, cp: ((b & 0x0f) << 12) | (c1 << 6) | c2, len: 3 }
+    }
+    return DecodedCh { ok: true, cp: b, len: 1 }
+  }
+  let i1 = i + 1
+  let i2 = i + 2
+  let i3 = i + 3
+  if i1 < t.len && i2 < t.len && i3 < t.len {
+    let c1 = (t[i1] & 0x3f) as u32
+    let c2 = (t[i2] & 0x3f) as u32
+    let c3 = (t[i3] & 0x3f) as u32
+    return DecodedCh { ok: true, cp: ((b & 0x07) << 18) | (c1 << 12) | (c2 << 6) | c3, len: 4 }
+  }
+  DecodedCh { ok: true, cp: b, len: 1 }
+}
+
+pub fn format_err_msg(pattern: Slice<u8>, at: usize, in_flags: bool, what: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  if in_flags {
+    push_str(inout out, "in the flags: ")
+    out.extend_slice(what)
+    return
+  }
+  let mut col: u64 = 1
+  let mut i: usize = 0
+  let lim = if at <= pattern.len { at } else { pattern.len }
+  while i < lim {
+    let d = decode_utf8(pattern, i)
+    if !d.ok || d.len == 0 { break }
+    col = col + 1
+    i = i + d.len
+  }
+  push_str(inout out, "at character ")
+  push_u64(inout out, col)
+  push_str(inout out, " of the pattern: ")
+  out.extend_slice(what)
+}
+
+pub fn utf16_units_before(pattern: Slice<u8>, byte_off: usize) -> u32 {
+  let lim = if byte_off <= pattern.len { byte_off } else { pattern.len }
+  let mut u: u32 = 0
+  let mut i: usize = 0
+  while i < lim {
+    let d = decode_utf8(pattern, i)
+    if !d.ok || d.len == 0 { break }
+    u = u + (if d.cp > 0xffff { 2 } else { 1 })
+    i = i + d.len
+  }
+  u
+}
+
+fn contains_sub(s: Slice<u8>, pat: Slice<u8>) -> bool {
+  if pat.len == 0 || s.len < pat.len { return false }
+  let mut i: usize = 0
+  while i + pat.len <= s.len {
+    let mut ok = true
+    let mut k: usize = 0
+    while k < pat.len {
+      let idx = i + k
+      if idx >= s.len || s[idx] != pat[k] { ok = false; break }
+      k = k + 1
+    }
+    if ok { return true }
+    i = i + 1
+  }
+  false
+}
+
+// ---- Ranges & Unicode tables ----
+
+fn range_lt(x: Range, y: Range) -> bool {
+  x.a < y.a || (x.a == y.a && x.b < y.b)
+}
+
+/// Merges the runs `v[a..m]` and `v[m..b]`, each in order, into `out`.
+fn merge_runs(v: Slice<Range>, a: usize, m: usize, b: usize, inout out: Buf<Range>) with { Alloc } {
+  let mut i = a
+  let mut j = m
+  while i < m && j < b && i < v.len && j < v.len {
+    if range_lt(v[j], v[i]) { out.push(v[j]); j = j + 1 } else { out.push(v[i]); i = i + 1 }
+  }
+  if i <= m && m <= v.len { out.extend_slice(v[i..m]) }
+  if j <= b && b <= v.len { out.extend_slice(v[j..b]) }
+}
+
+/// Where the run in order that begins at `a` ends.
+fn run_end(v: Slice<Range>, a: usize) -> usize {
+  let mut i = a + 1
+  let mut last = if a < v.len { v[a] } else { return v.len }
+  while i < v.len && !range_lt(v[i], last) {
+    last = v[i]
+    i = i + 1
+  }
+  if i < v.len { i } else { v.len }
+}
+
+/// Puts the ranges in order, by merging the runs that are (what comes here is a few tables, each in order).
+fn sort_ranges(inout v: Buf<Range>) with { Alloc } {
+  while run_end(v.as_slice(), 0) < v.len {
+    let mut out = Buf<Range>::with_cap(v.len)
+    let mut a: usize = 0
+    while a < v.len {
+      let m = run_end(v.as_slice(), a)
+      let b = if m < v.len { run_end(v.as_slice(), m) } else { m }
+      merge_runs(v.as_slice(), a, m, b, inout out)
+      a = b
+    }
+    v.clear()
+    v.extend_slice(out.as_slice())
+    out.free()
+  }
+}
+
+pub fn norm_ranges(inout v: Buf<Range>) with { Alloc } {
+  sort_ranges(inout v)
+  let mut out = Buf<Range>::with_cap(v.len)
+  let mut i: usize = 0
+  while i < v.len {
+    let r = v[i]
+    if out.len > 0 {
+      let li = out.len - 1
+      if li < out.len {
+        let prev = out[li]
+        let lim = if prev.b == 0xffffffff { 0xffffffff } else { prev.b + 1 }
+        if r.a <= lim {
+          if r.b > prev.b { out[li].b = r.b }
+          i = i + 1
+          continue
+        }
+      }
+    }
+    out.push(r)
+    i = i + 1
+  }
+  v.clear()
+  v.extend_slice(out.as_slice())
+  out.free()
+}
+
+pub fn negate_ranges(v: Slice<Range>) -> Buf<Range> with { Alloc } {
+  let mut out = Buf<Range>::with_cap(v.len + 1)
+  let mut next: u32 = 0
+  let mut i: usize = 0
+  while i < v.len {
+    let r = v[i]
+    if r.a > next {
+      out.push(Range { a: next, b: r.a - 1 })
+    }
+    next = r.b + 1
+    i = i + 1
+  }
+  if next <= MAX_CP {
+    out.push(Range { a: next, b: MAX_CP })
+  }
+  out
+}
+
+pub fn ranges_contains(v: Slice<Range>, c: u32) -> bool {
+  let mut lo: usize = 0
+  let mut hi = v.len
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if mid >= v.len { break }
+    let r = v[mid]
+    if c < r.a { hi = mid }
+    else if c > r.b { lo = mid + 1 }
+    else { return true }
+  }
+  false
+}
+
+struct LebCur {
+  i: usize,
+}
+
+fn read_leb(t: Slice<u8>, inout cur: LebCur) -> u32 {
+  let mut n: u32 = 0
+  let mut shift: u32 = 0
+  while cur.i < t.len {
+    let b = t[cur.i]
+    cur.i = cur.i + 1
+    n = n | (((b & 127) as u32) << shift)
+    if b < 128 { return n }
+    shift = shift + 7
+  }
+  n
+}
+
+fn unpack_into(t: Slice<u8>, inout out: Buf<Range>) with { Alloc } {
+  let mut cur = LebCur { i: 0 }
+  let mut end: u32 = 0
+  while cur.i < t.len {
+    let a = end + read_leb(t, inout cur)
+    let b = a + read_leb(t, inout cur)
+    out.push(Range { a: a, b: b })
+    end = b + 1
+  }
+}
+
+struct FoldEntry {
+  from: u32,
+  to: u32,
+}
+
+fn load_fold_table(u_flag: bool) -> Buf<FoldEntry> with { Alloc } {
+  let t = if u_flag { tbl::fold_u_data() } else { tbl::fold_legacy_data() }
+  let cap = if u_flag { tbl::fold_u_len() } else { tbl::fold_legacy_len() }
+  let mut out = Buf<FoldEntry>::with_cap(cap)
+  let mut cur = LebCur { i: 0 }
+  let mut prev: u32 = 0
+  while cur.i < t.len {
+    let c = prev + read_leb(t, inout cur)
+    let z = read_leb(t, inout cur)
+    let d: i64 = if (z & 1) == 1 { 0 - (((z + 1) / 2) as i64) } else { (z / 2) as i64 }
+    let to = ((c as i64) + d) as u32
+    out.push(FoldEntry { from: c, to: to })
+    prev = c
+  }
+  out
+}
+
+fn fold_lower_bound(fold: Slice<FoldEntry>, target: u32) -> usize {
+  let mut lo: usize = 0
+  let mut hi = fold.len
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if mid < fold.len && fold[mid].from < target { lo = mid + 1 }
+    else { hi = mid }
+  }
+  lo
+}
+
+fn close_case(inout v: Buf<Range>, fold: Slice<FoldEntry>) with { Alloc } {
+  let mut add = Buf<Range>::new()
+  let mut i: usize = 0
+  while i < v.len {
+    let r = v[i]
+    let mut k = fold_lower_bound(fold, r.a)
+    while k < fold.len && fold[k].from <= r.b {
+      let start = fold[k].from
+      let mut c = fold[k].to
+      while c != start {
+        add.push(Range { a: c, b: c })
+        let j = fold_lower_bound(fold, c)
+        if j >= fold.len || fold[j].from != c { break }
+        c = fold[j].to
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  if add.len == 0 {
+    add.free()
+    return
+  }
+  v.extend_slice(add.as_slice())
+  add.free()
+  norm_ranges(inout v)
+}
+
+pub fn digits_ranges() -> Buf<Range> with { Alloc } {
+  let mut v = Buf<Range>::with_cap(1)
+  v.push(Range { a: 48, b: 57 })
+  v
+}
+
+pub fn words_ranges(ext: bool) -> Buf<Range> with { Alloc } {
+  let mut v = Buf<Range>::with_cap(6)
+  v.push(Range { a: 48, b: 57 })
+  v.push(Range { a: 65, b: 90 })
+  v.push(Range { a: 95, b: 95 })
+  v.push(Range { a: 97, b: 122 })
+  if ext {
+    v.push(Range { a: 0x17f, b: 0x17f })
+    v.push(Range { a: 0x212a, b: 0x212a })
+    norm_ranges(inout v)
+  }
+  v
+}
+
+pub fn spaces_ranges() -> Buf<Range> with { Alloc } {
+  let mut v = Buf<Range>::with_cap(10)
+  v.push(Range { a: 9, b: 13 })
+  v.push(Range { a: 32, b: 32 })
+  v.push(Range { a: 0xa0, b: 0xa0 })
+  v.push(Range { a: 0x1680, b: 0x1680 })
+  v.push(Range { a: 0x2000, b: 0x200a })
+  v.push(Range { a: 0x2028, b: 0x2029 })
+  v.push(Range { a: 0x202f, b: 0x202f })
+  v.push(Range { a: 0x205f, b: 0x205f })
+  v.push(Range { a: 0x3000, b: 0x3000 })
+  v.push(Range { a: 0xfeff, b: 0xfeff })
+  v
+}
+
+pub fn line_ends_ranges() -> Buf<Range> with { Alloc } {
+  let mut v = Buf<Range>::with_cap(3)
+  v.push(Range { a: 10, b: 10 })
+  v.push(Range { a: 13, b: 13 })
+  v.push(Range { a: 0x2028, b: 0x2029 })
+  v
+}
+
+pub fn is_line_end(c: u32) -> bool {
+  c == 10 || c == 13 || c == 0x2028 || c == 0x2029
+}
+
+fn gc_one_into(short: Slice<u8>, inout out: Buf<Range>) -> bool with { Alloc } {
+  let h = tbl::gc_find(short)
+  if !h.ok { return false }
+  unpack_into(tbl::hit_slice(h), inout out)
+  true
+}
+
+fn gc_all_union() -> Buf<Range> with { Alloc } {
+  let mut out = Buf<Range>::new()
+  let cnt = tbl::gc_count()
+  let mut i: usize = 0
+  while i < cnt {
+    unpack_into(tbl::gc_data_at(i), inout out)
+    i = i + 1
+  }
+  norm_ranges(inout out)
+  out
+}
+
+fn lookup_gc(short: Slice<u8>, inout out: Buf<Range>) -> bool with { Alloc } {
+  if slice_eq(short, "L") {
+    let _ = gc_one_into("Lu", inout out)
+    let _ = gc_one_into("Ll", inout out)
+    let _ = gc_one_into("Lt", inout out)
+    let _ = gc_one_into("Lm", inout out)
+    let _ = gc_one_into("Lo", inout out)
+    norm_ranges(inout out)
+    return true
+  }
+  if slice_eq(short, "LC") {
+    let _ = gc_one_into("Lu", inout out)
+    let _ = gc_one_into("Ll", inout out)
+    let _ = gc_one_into("Lt", inout out)
+    norm_ranges(inout out)
+    return true
+  }
+  if slice_eq(short, "M") {
+    let _ = gc_one_into("Mn", inout out)
+    let _ = gc_one_into("Mc", inout out)
+    let _ = gc_one_into("Me", inout out)
+    norm_ranges(inout out)
+    return true
+  }
+  if slice_eq(short, "N") {
+    let _ = gc_one_into("Nd", inout out)
+    let _ = gc_one_into("Nl", inout out)
+    let _ = gc_one_into("No", inout out)
+    norm_ranges(inout out)
+    return true
+  }
+  if slice_eq(short, "P") {
+    let _ = gc_one_into("Pc", inout out)
+    let _ = gc_one_into("Pd", inout out)
+    let _ = gc_one_into("Ps", inout out)
+    let _ = gc_one_into("Pe", inout out)
+    let _ = gc_one_into("Pi", inout out)
+    let _ = gc_one_into("Pf", inout out)
+    let _ = gc_one_into("Po", inout out)
+    norm_ranges(inout out)
+    return true
+  }
+  if slice_eq(short, "S") {
+    let _ = gc_one_into("Sm", inout out)
+    let _ = gc_one_into("Sc", inout out)
+    let _ = gc_one_into("Sk", inout out)
+    let _ = gc_one_into("So", inout out)
+    norm_ranges(inout out)
+    return true
+  }
+  if slice_eq(short, "Z") {
+    let _ = gc_one_into("Zs", inout out)
+    let _ = gc_one_into("Zl", inout out)
+    let _ = gc_one_into("Zp", inout out)
+    norm_ranges(inout out)
+    return true
+  }
+  if slice_eq(short, "Cn") {
+    let all = gc_all_union()
+    let neg = negate_ranges(all.as_slice())
+    all.free()
+    out.extend_slice(neg.as_slice())
+    neg.free()
+    return true
+  }
+  if slice_eq(short, "C") {
+    let _ = gc_one_into("Cc", inout out)
+    let _ = gc_one_into("Cf", inout out)
+    let _ = gc_one_into("Cs", inout out)
+    let _ = gc_one_into("Co", inout out)
+    let all = gc_all_union()
+    let neg = negate_ranges(all.as_slice())
+    all.free()
+    out.extend_slice(neg.as_slice())
+    neg.free()
+    norm_ranges(inout out)
+    return true
+  }
+  gc_one_into(short, inout out)
+}
+
+fn lookup_property(name: Slice<u8>, inout out: Buf<Range>) -> bool with { Alloc } {
+  let mut eq_pos: usize = name.len
+  let mut i: usize = 0
+  while i < name.len {
+    if name[i] == 61 { eq_pos = i; break }
+    i = i + 1
+  }
+  if eq_pos < name.len {
+    let key = name[0..eq_pos]
+    let val = if eq_pos + 1 <= name.len { name[eq_pos + 1..name.len] } else { "" }
+    if slice_eq(key, "General_Category") || slice_eq(key, "gc") {
+      let sh = tbl::gc_name_short(val)
+      if !sh.ok { return false }
+      return lookup_gc(tbl::hit_slice(sh), inout out)
+    }
+    if slice_eq(key, "Script") || slice_eq(key, "sc") || slice_eq(key, "Script_Extensions") || slice_eq(key, "scx") {
+      let sh = tbl::script_name_short(val)
+      if !sh.ok { return false }
+      let is_scx = key.len > 6 || slice_eq(key, "scx")
+      let dh = if is_scx { tbl::scx_find(tbl::hit_slice(sh)) } else { tbl::sc_find(tbl::hit_slice(sh)) }
+      if !dh.ok { return false }
+      unpack_into(tbl::hit_slice(dh), inout out)
+      return true
+    }
+    return false
+  }
+  let gsh = tbl::gc_name_short(name)
+  if gsh.ok {
+    return lookup_gc(tbl::hit_slice(gsh), inout out)
+  }
+  if slice_eq(name, "Any") {
+    out.push(Range { a: 0, b: MAX_CP })
+    return true
+  }
+  if slice_eq(name, "ASCII") {
+    out.push(Range { a: 0, b: 127 })
+    return true
+  }
+  if slice_eq(name, "Assigned") {
+    let mut cn = Buf<Range>::new()
+    if !lookup_gc("Cn", inout cn) { cn.free(); return false }
+    let neg = negate_ranges(cn.as_slice())
+    cn.free()
+    out.extend_slice(neg.as_slice())
+    neg.free()
+    return true
+  }
+  let bh = tbl::binary_find(name)
+  if bh.ok {
+    unpack_into(tbl::hit_slice(bh), inout out)
+    return true
+  }
+  false
+}
+
+// ---- Parser state ----
+
+struct CharPos {
+  byte_off: usize,
+  cp: u32,
+}
+
+linear struct Parser {
+  cs: Buf<CharPos>,
+  i: usize,
+  f: Flags,
+  total: u32,
+  has_names: bool,
+  caps: u32,
+  has_fold: bool,
+  fold: Buf<FoldEntry>,
+  // AST storage
+  nodes: Buf<AstNode>,
+  children: Buf<u32>,
+  kept: Buf<u32>, // the parts of the sequences and choices being read
+  ranges: Buf<Range>,
+  name_bytes: Buf<u8>,
+  name_off: Buf<usize>,
+  name_len: Buf<usize>,
+  name_cap: Buf<u32>,
+  // Error state
+  failed: bool,
+  err_at: usize,
+  err_end: usize,
+  err_in_flags: bool,
+  err_refused: bool,
+  err_what: Buf<u8>,
+}
+
+impl Parser {
+  fn drop(move self) with { Alloc } {
+    self.cs.free()
+    self.fold.free()
+    self.nodes.free()
+    self.children.free()
+    self.kept.free()
+    self.ranges.free()
+    self.name_bytes.free()
+    self.name_off.free()
+    self.name_len.free()
+    self.name_cap.free()
+    self.err_what.free()
+  }
+}
+
+fn p_peek(p: Parser) -> i32 {
+  if p.i < p.cs.len { return p.cs[p.i].cp as i32 }
+  -1
+}
+
+fn p_peek_at(p: Parser, k: usize) -> i32 {
+  let idx = p.i + k
+  if idx < p.cs.len { return p.cs[idx].cp as i32 }
+  -1
+}
+
+fn p_pos(p: Parser, src_len: usize, k: usize) -> usize {
+  if k < p.cs.len { return p.cs[k].byte_off }
+  src_len
+}
+
+fn p_eat(inout p: Parser, ch: u32) -> bool {
+  if p.i < p.cs.len && p.cs[p.i].cp == ch {
+    p.i = p.i + 1
+    return true
+  }
+  false
+}
+
+fn p_fail(inout p: Parser, src_len: usize, from: usize, refused: bool, what: Slice<u8>) with { Alloc } {
+  if p.failed { return }
+  p.failed = true
+  p.err_at = p_pos(p, src_len, from)
+  let end_k = if p.i > from + 1 { p.i } else { from + 1 }
+  p.err_end = p_pos(p, src_len, end_k)
+  p.err_in_flags = false
+  p.err_refused = refused
+  p.err_what.clear()
+  p.err_what.extend_slice(what)
+}
+
+fn p_text(p: Parser, src: Slice<u8>, from: usize) -> Slice<u8> {
+  let a = p_pos(p, src.len, from)
+  let b = p_pos(p, src.len, p.i)
+  if a <= b && b <= src.len { return src[a..b] }
+  ""
+}
+
+fn p_push_node(inout p: Parser, n: AstNode) -> u32 with { Alloc } {
+  let id = p.nodes.len as u32
+  p.nodes.push(n)
+  id
+}
+
+fn p_char_node(inout p: Parser, cp: u32) -> u32 with { Alloc } {
+  if p.has_fold {
+    let mut v = Buf<Range>::with_cap(4)
+    v.push(Range { a: cp, b: cp })
+    close_case(inout v, p.fold.as_slice())
+    if v.len > 1 || (v.len == 1 && v[0].a != v[0].b) {
+      let off = p.ranges.len as u32
+      p.ranges.extend_slice(v.as_slice())
+      let len = v.len as u32
+      v.free()
+      return p_push_node(inout p, AstNode { kind: NK_CLASS, a: off, b: len, c: 0, d: 0, flag: false })
+    }
+    v.free()
+  }
+  p_push_node(inout p, AstNode { kind: NK_CHAR, a: cp, b: 0, c: 0, d: 0, flag: false })
+}
+
+fn p_class_node(inout p: Parser, inout v: Buf<Range>, negated: bool) -> u32 with { Alloc } {
+  if p.has_fold {
+    close_case(inout v, p.fold.as_slice())
+  }
+  let off = p.ranges.len as u32
+  let mut cnt: u32 = 0
+  if negated {
+    let neg = negate_ranges(v.as_slice())
+    p.ranges.extend_slice(neg.as_slice())
+    cnt = neg.len as u32
+    neg.free()
+  } else {
+    p.ranges.extend_slice(v.as_slice())
+    cnt = v.len as u32
+  }
+  p_push_node(inout p, AstNode { kind: NK_CLASS, a: off, b: cnt, c: 0, d: 0, flag: false })
+}
+
+fn digit_val(cp: i32, radix: u32) -> i32 {
+  if cp >= 48 && cp <= 57 {
+    let d = (cp - 48) as u32
+    if d < radix { return d as i32 }
+  } else if radix == 16 && cp >= 65 && cp <= 70 {
+    return (cp - 55) as i32
+  } else if radix == 16 && cp >= 97 && cp <= 102 {
+    return (cp - 87) as i32
+  }
+  -1
+}
+
+struct BraceRes {
+  ok: bool,
+  min: u32,
+  max: u32,
+  len: usize,
+}
+
+fn p_braces(p: Parser) -> BraceRes {
+  let bad = BraceRes { ok: false, min: 0, max: 0, len: 0 }
+  let mut k = p.i + 1
+  let start1 = k
+  let mut min64: u64 = 0
+  while k < p.cs.len {
+    let d = digit_val(p.cs[k].cp as i32, 10)
+    if d < 0 { break }
+    min64 = min64 * 10 + (d as u64)
+    if min64 > 0xfffffffe { min64 = 0xfffffffe }
+    k = k + 1
+  }
+  if k == start1 { return bad }
+  let min = min64 as u32
+  let mut max = min
+  if k < p.cs.len && p.cs[k].cp == 44 {
+    k = k + 1
+    if k < p.cs.len && p.cs[k].cp == 125 {
+      max = 0xffffffff
+    } else {
+      let start2 = k
+      let mut max64: u64 = 0
+      while k < p.cs.len {
+        let d = digit_val(p.cs[k].cp as i32, 10)
+        if d < 0 { break }
+        max64 = max64 * 10 + (d as u64)
+        if max64 > 0xfffffffe { max64 = 0xfffffffe }
+        k = k + 1
+      }
+      if k == start2 { return bad }
+      max = max64 as u32
+    }
+  }
+  if k >= p.cs.len || p.cs[k].cp != 125 { return bad }
+  BraceRes { ok: true, min: min, max: max, len: k + 1 - p.i }
+}
+
+struct QuantRes {
+  ok: bool,
+  min: u32,
+  max: u32,
+  greedy: bool,
+}
+
+fn p_quantifier(inout p: Parser, src: Slice<u8>) -> QuantRes with { Alloc } {
+  let none = QuantRes { ok: false, min: 0, max: 0, greedy: true }
+  let at = p.i
+  let c = p_peek(p)
+  let mut min: u32 = 0
+  let mut max: u32 = 0
+  if c == 42 { min = 0; max = 0xffffffff }
+  else if c == 43 { min = 1; max = 0xffffffff }
+  else if c == 63 { min = 0; max = 1 }
+  else if c == 123 {
+    let br = p_braces(p)
+    if !br.ok { return none }
+    p.i = p.i + br.len - 1
+    if br.min > br.max {
+      p.i = p.i + 1
+      let mut msg = Buf<u8>::new()
+      push_str(inout msg, "the repetition `")
+      msg.extend_slice(p_text(p, src, at))
+      push_str(inout msg, "` asks for more at least than at most: write the smaller number first")
+      p_fail(inout p, src.len, at, false, msg.as_slice())
+      msg.free()
+      return none
+    }
+    min = br.min
+    max = br.max
+  } else {
+    return none
+  }
+  p.i = p.i + 1
+  let greedy = !p_eat(inout p, 63)
+  QuantRes { ok: true, min: min, max: max, greedy: greedy }
+}
+
+fn p_hex(inout p: Parser, n: usize) -> Option<u32> {
+  let mut v: u32 = 0
+  let mut k: usize = 0
+  while k < n {
+    let d = digit_val(p_peek_at(p, k), 16)
+    if d < 0 { return Option::None }
+    v = v * 16 + (d as u32)
+    k = k + 1
+  }
+  p.i = p.i + n
+  Option::Some(v)
+}
+
+fn p_unicode_escape(inout p: Parser, src: Slice<u8>) -> Option<u32> with { Alloc } {
+  if p.f.u && p_peek(p) == 123 {
+    let start = if p.i >= 2 { p.i - 2 } else { 0 }
+    p.i = p.i + 1
+    let mut v: u64 = 0
+    let mut n: usize = 0
+    while true {
+      let d = digit_val(p_peek(p), 16)
+      if d < 0 { break }
+      v = v * 16 + (d as u64)
+      if v > 0xffffffff { v = 0xffffffff }
+      p.i = p.i + 1
+      n = n + 1
+    }
+    if n == 0 || !p_eat(inout p, 125) || v > (MAX_CP as u64) {
+      p_fail(inout p, src.len, start, false, "`\\u{…}` is a character's number in hex, at most 10FFFF: `\\u{1F600}`")
+      return Option::None
+    }
+    return Option::Some(v as u32)
+  }
+  let mut hi: u32 = 0
+  if let Option::Some(v) = p_hex(inout p, 4) { hi = v } else { return Option::None }
+  if hi >= 0xd800 && hi < 0xdc00 && p_peek(p) == 92 && p_peek_at(p, 1) == 117 {
+    let back = p.i
+    p.i = p.i + 2
+    if let Option::Some(lo) = p_hex(inout p, 4) {
+      if lo >= 0xdc00 && lo < 0xe000 {
+        return Option::Some(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+      }
+    }
+    p.i = back
+  }
+  Option::Some(hi)
+}
+
+fn p_octal(inout p: Parser) -> u32 {
+  let first = digit_val(p_peek(p), 8)
+  if first < 0 { return 0 }
+  p.i = p.i + 1
+  let mut v = first as u32
+  let lim: usize = if first <= 3 { 2 } else { 1 }
+  let mut k: usize = 0
+  while k < lim {
+    let d = digit_val(p_peek(p), 8)
+    if d < 0 { break }
+    v = v * 8 + (d as u32)
+    p.i = p.i + 1
+    k = k + 1
+  }
+  v
+}
+
+fn is_syntax_char(c: i32) -> bool {
+  c == 94 || c == 36 || c == 92 || c == 46 || c == 42 || c == 43 || c == 63
+    || c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 124 || c == 47
+}
+
+fn p_char_escape(inout p: Parser, src: Slice<u8>, at: usize, in_class: bool) -> Option<u32> with { Alloc } {
+  let c = p_peek(p)
+  if c < 0 {
+    p_fail(inout p, src.len, at, false, "the pattern ends with a `\\`: write `\\\\` for a backslash")
+    return Option::None
+  }
+  p.i = p.i + 1
+  if c == 116 { return Option::Some(9) }
+  if c == 110 { return Option::Some(10) }
+  if c == 118 { return Option::Some(11) }
+  if c == 102 { return Option::Some(12) }
+  if c == 114 { return Option::Some(13) }
+  if c == 98 && in_class { return Option::Some(8) }
+  if c == 48 {
+    let nxt = p_peek(p)
+    if nxt < 48 || nxt > 57 { return Option::Some(0) }
+    if p.f.u {
+      p_fail(inout p, src.len, at, false, "`\\0` is the character 0 only with no digit after it: write `\\x00` and then the digit")
+      return Option::None
+    }
+    p.i = p.i - 1
+    return Option::Some(p_octal(inout p))
+  }
+  if c >= 49 && c <= 55 && !p.f.u && in_class {
+    p.i = p.i - 1
+    return Option::Some(p_octal(inout p))
+  }
+  if c == 99 {
+    let nxt = p_peek(p)
+    if (nxt >= 65 && nxt <= 90) || (nxt >= 97 && nxt <= 122) {
+      p.i = p.i + 1
+      return Option::Some((nxt as u32) % 32)
+    }
+    if in_class && !p.f.u && ((nxt >= 48 && nxt <= 57) || nxt == 95) {
+      p.i = p.i + 1
+      return Option::Some((nxt as u32) % 32)
+    }
+    if p.f.u {
+      p_fail(inout p, src.len, at, false, "`\\c` is a control character with a letter after it, as `\\cJ`: write `\\\\c` for the characters")
+      return Option::None
+    }
+    p.i = p.i - 1
+    return Option::Some(92)
+  }
+  if c == 120 {
+    if let Option::Some(v) = p_hex(inout p, 2) { return Option::Some(v) }
+    if p.f.u {
+      p_fail(inout p, src.len, at, false, "`\\x` is a character's number in two hex digits, as `\\x41`")
+      return Option::None
+    }
+    return Option::Some(120)
+  }
+  if c == 117 {
+    let uo = p_unicode_escape(inout p, src)
+    if p.failed { return Option::None }
+    if let Option::Some(v) = uo { return Option::Some(v) }
+    if p.f.u {
+      p_fail(inout p, src.len, at, false, "`\\u` is a character's number in four hex digits, as `\\u00e9`, or `\\u{1F600}`")
+      return Option::None
+    }
+    return Option::Some(117)
+  }
+  if is_syntax_char(c) { return Option::Some(c as u32) }
+  if c == 45 && (in_class || !p.f.u) { return Option::Some(45) }
+  if c == 100 || c == 68 || c == 115 || c == 83 || c == 119 || c == 87 {
+    p.i = p.i - 1
+    return Option::None
+  }
+  if (c == 112 || c == 80) && p.f.u {
+    p.i = p.i - 1
+    return Option::None
+  }
+  if c == 107 && (p.f.u || p.has_names) {
+    p.i = p.i - 1
+    return Option::None
+  }
+  if c >= 49 && c <= 57 {
+    p.i = p.i - 1
+    return Option::None
+  }
+  if p.f.u {
+    let mut msg = Buf<u8>::new()
+    if c == 45 {
+      push_str(inout msg, "`\\-` is an escape only inside `[…]` with \"u\" (or with `\\p{…}`, which implies it): write `-`")
+    } else {
+      push_str(inout msg, "`\\")
+      push_utf8(inout msg, c as u32)
+      push_str(inout msg, "` is not an escape with \"u\" (or with `\\p{…}`, which implies it): write `")
+      push_utf8(inout msg, c as u32)
+      msg.push(96)
+    }
+    p_fail(inout p, src.len, at, false, msg.as_slice())
+    msg.free()
+    return Option::None
+  }
+  Option::Some(c as u32)
+}
+
+fn p_class_escape(inout p: Parser, src: Slice<u8>, at: usize, inout out: Buf<Range>) -> bool with { Alloc } {
+  let c = p_peek(p)
+  let ext = p.f.u && p.f.i
+  if c == 100 {
+    p.i = p.i + 1
+    let v = digits_ranges()
+    out.extend_slice(v.as_slice())
+    v.free()
+    return true
+  }
+  if c == 68 {
+    p.i = p.i + 1
+    let d = digits_ranges()
+    let v = negate_ranges(d.as_slice())
+    d.free()
+    out.extend_slice(v.as_slice())
+    v.free()
+    return true
+  }
+  if c == 115 {
+    p.i = p.i + 1
+    let v = spaces_ranges()
+    out.extend_slice(v.as_slice())
+    v.free()
+    return true
+  }
+  if c == 83 {
+    p.i = p.i + 1
+    let s = spaces_ranges()
+    let v = negate_ranges(s.as_slice())
+    s.free()
+    out.extend_slice(v.as_slice())
+    v.free()
+    return true
+  }
+  if c == 119 {
+    p.i = p.i + 1
+    let v = words_ranges(ext)
+    out.extend_slice(v.as_slice())
+    v.free()
+    return true
+  }
+  if c == 87 {
+    p.i = p.i + 1
+    let w = words_ranges(ext)
+    let v = negate_ranges(w.as_slice())
+    w.free()
+    out.extend_slice(v.as_slice())
+    v.free()
+    return true
+  }
+  if (c == 112 || c == 80) && p.f.u {
+    p.i = p.i + 1
+    if !p_eat(inout p, 123) {
+      p_fail(inout p, src.len, at, false, "`\\p` is a property in braces, as `\\p{L}` for a letter")
+      return false
+    }
+    let start = p.i
+    while p_peek(p) >= 0 && p_peek(p) != 125 { p.i = p.i + 1 }
+    let name_sl = p_text(p, src, start)
+    if !p_eat(inout p, 125) {
+      p_fail(inout p, src.len, at, false, "`\\p{` is never closed: add `}`")
+      return false
+    }
+    let mut v = Buf<Range>::new()
+    if !lookup_property(name_sl, inout v) {
+      v.free()
+      let mut msg = Buf<u8>::new()
+      push_str(inout msg, "`\\")
+      msg.push(c as u8)
+      msg.push(123)
+      msg.extend_slice(name_sl)
+      push_str(inout msg, "}` is not a property this engine knows: write a general category (`L`, `Lu`, `N`, `P`, …), `sc=` or `scx=` and a script (`sc=Greek`), or a binary property (`Alphabetic`, `White_Space`, `Emoji`, …)")
+      p_fail(inout p, src.len, at, false, msg.as_slice())
+      msg.free()
+      return false
+    }
+    if c == 80 {
+      let neg = negate_ranges(v.as_slice())
+      v.free()
+      out.extend_slice(neg.as_slice())
+      neg.free()
+    } else {
+      out.extend_slice(v.as_slice())
+      v.free()
+    }
+    return true
+  }
+  false
+}
+
+struct ClassAtomRes {
+  is_char: bool,
+  ch: u32,
+}
+
+fn p_class_atom(inout p: Parser, src: Slice<u8>, inout cls_out: Buf<Range>) -> ClassAtomRes with { Alloc } {
+  let at = p.i
+  let c = p_peek(p)
+  p.i = p.i + 1
+  if c != 92 {
+    return ClassAtomRes { is_char: true, ch: c as u32 }
+  }
+  if p_class_escape(inout p, src, at, inout cls_out) {
+    return ClassAtomRes { is_char: false, ch: 0 }
+  }
+  if p.failed { return ClassAtomRes { is_char: true, ch: 0 } }
+  if let Option::Some(ch) = p_char_escape(inout p, src, at, true) {
+    return ClassAtomRes { is_char: true, ch: ch }
+  }
+  if p.failed { return ClassAtomRes { is_char: true, ch: 0 } }
+  let nxt = p_peek(p)
+  if p.f.u {
+    let mut msg = Buf<u8>::new()
+    push_str(inout msg, "`\\")
+    if nxt >= 0 { push_utf8(inout msg, nxt as u32) }
+    push_str(inout msg, "` is not an escape inside `[…]`: write `")
+    if nxt >= 0 { push_utf8(inout msg, nxt as u32) }
+    msg.push(96)
+    p.i = p.i + 1
+    p_fail(inout p, src.len, at, false, msg.as_slice())
+    msg.free()
+    return ClassAtomRes { is_char: true, ch: 0 }
+  }
+  p.i = p.i + 1
+  ClassAtomRes { is_char: true, ch: nxt as u32 }
+}
+
+fn p_class(inout p: Parser, src: Slice<u8>, at: usize) -> u32 with { Alloc } {
+  let negated = p_eat(inout p, 94)
+  let mut v = Buf<Range>::new()
+  defer { v.free() }
+  while true {
+    let c = p_peek(p)
+    if c < 0 {
+      p.i = at + 1
+      p_fail(inout p, src.len, at, false, "a `[` that is never closed: add `]`, or write `\\[` for the character")
+      return 0
+    }
+    if c == 93 {
+      p.i = p.i + 1
+      break
+    }
+    let a_at = p.i
+    let mut a_cls = Buf<Range>::new()
+    let a = p_class_atom(inout p, src, inout a_cls)
+    if p.failed { a_cls.free(); return 0 }
+    if p_peek(p) == 45 && p_peek_at(p, 1) >= 0 && p_peek_at(p, 1) != 93 {
+      p.i = p.i + 1
+      let mut b_cls = Buf<Range>::new()
+      let b = p_class_atom(inout p, src, inout b_cls)
+      if p.failed { a_cls.free(); b_cls.free(); return 0 }
+      if a.is_char && b.is_char {
+        if a.ch > b.ch {
+          let mut msg = Buf<u8>::new()
+          push_str(inout msg, "the range `")
+          msg.extend_slice(p_text(p, src, a_at))
+          push_str(inout msg, "` goes backwards: write the smaller character first")
+          p_fail(inout p, src.len, a_at, false, msg.as_slice())
+          msg.free(); a_cls.free(); b_cls.free()
+          return 0
+        }
+        v.push(Range { a: a.ch, b: b.ch })
+      } else {
+        if p.f.u {
+          let mut msg = Buf<u8>::new()
+          push_str(inout msg, "`")
+          msg.extend_slice(p_text(p, src, a_at))
+          push_str(inout msg, "` is a range between a class and something else: a range is between two characters; write `\\-` for the dash")
+          p_fail(inout p, src.len, a_at, false, msg.as_slice())
+          msg.free(); a_cls.free(); b_cls.free()
+          return 0
+        }
+        if a.is_char { v.push(Range { a: a.ch, b: a.ch }) }
+        else { let mut k: usize = 0; while k < a_cls.len { v.push(a_cls[k]); k = k + 1 } }
+        v.push(Range { a: 45, b: 45 })
+        if b.is_char { v.push(Range { a: b.ch, b: b.ch }) }
+        else { let mut k: usize = 0; while k < b_cls.len { v.push(b_cls[k]); k = k + 1 } }
+      }
+      b_cls.free()
+    } else {
+      if a.is_char { v.push(Range { a: a.ch, b: a.ch }) }
+      else { let mut k: usize = 0; while k < a_cls.len { v.push(a_cls[k]); k = k + 1 } }
+    }
+    a_cls.free()
+  }
+  norm_ranges(inout v)
+  p_class_node(inout p, inout v, negated)
+}
+
+struct AtomRes {
+  node: u32,
+  can_repeat: bool,
+}
+
+fn p_escape(inout p: Parser, src: Slice<u8>, at: usize) -> AtomRes with { Alloc } {
+  let c = p_peek(p)
+  if c == 98 {
+    p.i = p.i + 1
+    return AtomRes { node: p_push_node(inout p, AstNode { kind: NK_LOOK, a: LOOK_WORD, b: 0, c: 0, d: 0, flag: false }), can_repeat: false }
+  }
+  if c == 66 {
+    p.i = p.i + 1
+    return AtomRes { node: p_push_node(inout p, AstNode { kind: NK_LOOK, a: LOOK_NOT_WORD, b: 0, c: 0, d: 0, flag: false }), can_repeat: false }
+  }
+  let mut cls = Buf<Range>::new()
+  if p_class_escape(inout p, src, at, inout cls) {
+    let n = p_class_node(inout p, inout cls, false)
+    cls.free()
+    return AtomRes { node: n, can_repeat: true }
+  }
+  cls.free()
+  if p.failed { return AtomRes { node: 0, can_repeat: true } }
+  if let Option::Some(ch) = p_char_escape(inout p, src, at, false) {
+    return AtomRes { node: p_char_node(inout p, ch), can_repeat: true }
+  }
+  if p.failed { return AtomRes { node: 0, can_repeat: true } }
+
+  let rem = p_peek(p)
+  if rem == 107 {
+    p.i = p.i + 1
+    if p_eat(inout p, 60) {
+      while p_peek(p) >= 0 && p_peek(p) != 62 { p.i = p.i + 1 }
+      let _ = p_eat(inout p, 62)
+      p_fail(inout p, src.len, at, true, "a backreference `\\k<name>` is not supported (it can make matching take very long): repeat the group's pattern instead, or compare the groups after the match")
+      return AtomRes { node: 0, can_repeat: true }
+    }
+    p_fail(inout p, src.len, at, true, "`\\k` is a backreference to a named group, as `\\k<name>`, which is not supported: write `k` for the letter")
+    return AtomRes { node: 0, can_repeat: true }
+  }
+  let start = p.i
+  let mut n: u64 = 0
+  while true {
+    let d = digit_val(p_peek(p), 10)
+    if d < 0 { break }
+    n = n * 10 + (d as u64)
+    if n > 1099511627776 { n = 1099511627776 }
+    p.i = p.i + 1
+  }
+  if n <= (p.total as u64) {
+    let mut msg = Buf<u8>::new()
+    push_str(inout msg, "`\\")
+    push_u64(inout msg, n)
+    push_str(inout msg, "` is a backreference, which is not supported (it can make matching take very long): repeat the group's pattern instead, or compare the groups after the match")
+    p_fail(inout p, src.len, at, true, msg.as_slice())
+    msg.free()
+    return AtomRes { node: 0, can_repeat: true }
+  }
+  if p.f.u {
+    let mut msg = Buf<u8>::new()
+    push_str(inout msg, "`\\")
+    push_u64(inout msg, n)
+    push_str(inout msg, "` is not an escape with \"u\" (there is no group ")
+    push_u64(inout msg, n)
+    push_str(inout msg, ", and a backreference is not supported): for a character by its number write `\\x…` or `\\u{…}`")
+    p_fail(inout p, src.len, at, false, msg.as_slice())
+    msg.free()
+    return AtomRes { node: 0, can_repeat: true }
+  }
+  p.i = start
+  let ch = if p_peek(p) == 56 || p_peek(p) == 57 {
+    let x = p_peek(p) as u32
+    p.i = p.i + 1
+    x
+  } else {
+    p_octal(inout p)
+  }
+  AtomRes { node: p_char_node(inout p, ch), can_repeat: true }
+}
+
+fn p_group_name(inout p: Parser, src: Slice<u8>, inout out: Buf<u8>) -> bool with { Alloc } {
+  let start = p.i
+  while true {
+    let c = p_peek(p)
+    if c == 62 {
+      p.i = p.i + 1
+      break
+    }
+    if c >= 0 {
+      let cu = c as u32
+      let ok = cu == 36 || cu == 95 || ch::is_alphabetic(cu) || (out.len > 0 && ch::is_alphanumeric(cu))
+      if ok {
+        push_utf8(inout out, cu)
+        p.i = p.i + 1
+        continue
+      }
+    }
+    p_fail(inout p, src.len, start, false, "a group's name is a letter, then letters, digits and `_`, then `>`: `(?<year>\\d+)`")
+    return false
+  }
+  if out.len == 0 {
+    p_fail(inout p, src.len, start, false, "a group's name is a letter, then letters, digits and `_`, then `>`: `(?<year>\\d+)`")
+    return false
+  }
+  true
+}
+
+fn p_has_name(p: Parser, nm: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < p.name_off.len && i < p.name_len.len {
+    let off = p.name_off[i]
+    let len = p.name_len[i]
+    if off <= p.name_bytes.len && off + len <= p.name_bytes.len {
+      if slice_eq(p.name_bytes.as_slice()[off..off + len], nm) { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn p_close(inout p: Parser, src: Slice<u8>, at: usize) with { Alloc } {
+  if !p_eat(inout p, 41) {
+    let end = p.i
+    p.i = at + 1
+    p_fail(inout p, src.len, at, false, "a `(` that is never closed: add `)`, or write `\\(` for the character")
+    p.i = end
+  }
+}
+
+/// What begins a group, past its `(`: gives its number, or 0 for one that does not capture (or a failure).
+@noinline
+fn p_group_open(inout p: Parser, src: Slice<u8>, at: usize) -> u32 with { Alloc } {
+  let mut has_name = false
+  let mut nm = Buf<u8>::new()
+  if p_eat(inout p, 63) {
+    let nxt = p_peek(p)
+    if nxt == 58 {
+      p.i = p.i + 1
+    } else if nxt == 61 {
+      p.i = p.i + 1
+      nm.free()
+      p_fail(inout p, src.len, at, true, "a lookahead `(?=…)` is not supported (it can make matching slow): match what must follow in a group of its own and read the group, or test it with a second pattern")
+      return 0
+    } else if nxt == 33 {
+      p.i = p.i + 1
+      nm.free()
+      p_fail(inout p, src.len, at, true, "a negative lookahead `(?!…)` is not supported (it can make matching slow): test the text with a second pattern, or write what may not follow as a class `[^…]`")
+      return 0
+    } else if nxt == 60 && p_peek_at(p, 1) == 61 {
+      p.i = p.i + 2
+      nm.free()
+      p_fail(inout p, src.len, at, true, "a lookbehind `(?<=…)` is not supported: match what must come before in the pattern and read the part after it from a group")
+      return 0
+    } else if nxt == 60 && p_peek_at(p, 1) == 33 {
+      p.i = p.i + 2
+      nm.free()
+      p_fail(inout p, src.len, at, true, "a negative lookbehind `(?<!…)` is not supported: match `(?:^|[^…])` before it and read the part after it from a group, or use `\\b`")
+      return 0
+    } else if nxt == 60 {
+      p.i = p.i + 1
+      let start = p.i
+      if !p_group_name(inout p, src, inout nm) {
+        nm.free()
+        return 0
+      }
+      if p_has_name(p, nm.as_slice()) {
+        let mut msg = Buf<u8>::new()
+        push_str(inout msg, "the group name `")
+        msg.extend_slice(nm.as_slice())
+        push_str(inout msg, "` is given twice: name each group differently")
+        p_fail(inout p, src.len, start, false, msg.as_slice())
+        msg.free()
+        nm.free()
+        return 0
+      }
+      has_name = true
+    } else {
+      nm.free()
+      if nxt == 105 || nxt == 109 || nxt == 115 || nxt == 45 {
+        p_fail(inout p, src.len, at, true, "flags inside a pattern, `(?i:…)`, are not supported: give the flag for the whole pattern")
+        return 0
+      }
+      p_fail(inout p, src.len, at, false, "`(?` begins no kind of group: write `(?:` for a group that does not capture, `(?<name>` for a named one, or `\\(?` for the characters")
+      return 0
+    }
+  } else {
+    nm.free()
+    p.caps = p.caps + 1
+    return p.caps
+  }
+  let mut cap_num: u32 = 0
+  if has_name {
+    p.caps = p.caps + 1
+    cap_num = p.caps
+    let noff = p.name_bytes.len
+    p.name_bytes.extend_slice(nm.as_slice())
+    p.name_off.push(noff)
+    p.name_len.push(nm.len)
+    p.name_cap.push(cap_num)
+  }
+  nm.free()
+  cap_num
+}
+
+@noinline
+fn p_group_shut(inout p: Parser, src: Slice<u8>, at: usize, cap: u32, inner: u32) -> u32 with { Alloc } {
+  p_close(inout p, src, at)
+  if p.failed || cap == 0 { return inner }
+  p_push_node(inout p, AstNode { kind: NK_CAP, a: cap, b: inner, c: 0, d: 0, flag: false })
+}
+
+// The four that call one another (a group, the choices in it, one after another in each, one of
+// those) are small, and what they do besides is in functions of its own: what the engine lets a
+// pattern nest is what their frames take of its stack.
+@noinline
+fn p_group(inout p: Parser, src: Slice<u8>, at: usize) -> u32 with { Alloc } {
+  let cap = p_group_open(inout p, src, at)
+  if p.failed { return 0 }
+  let inner = p_alt(inout p, src)
+  if p.failed { return 0 }
+  p_group_shut(inout p, src, at, cap, inner)
+}
+
+@noinline
+fn p_atom_plain(inout p: Parser, src: Slice<u8>) -> AtomRes with { Alloc } {
+  let at = p.i
+  let c = p_peek(p)
+  p.i = p.i + 1
+  if c == 94 {
+    let lk = if p.f.m { LOOK_LINE_START } else { LOOK_START }
+    return AtomRes { node: p_push_node(inout p, AstNode { kind: NK_LOOK, a: lk, b: 0, c: 0, d: 0, flag: false }), can_repeat: false }
+  }
+  if c == 36 {
+    let lk = if p.f.m { LOOK_LINE_END } else { LOOK_END }
+    return AtomRes { node: p_push_node(inout p, AstNode { kind: NK_LOOK, a: lk, b: 0, c: 0, d: 0, flag: false }), can_repeat: false }
+  }
+  if c == 46 {
+    let off = p.ranges.len as u32
+    let mut cnt: u32 = 0
+    if p.f.s {
+      p.ranges.push(Range { a: 0, b: MAX_CP })
+      cnt = 1
+    } else {
+      let le = line_ends_ranges()
+      let neg = negate_ranges(le.as_slice())
+      le.free()
+      p.ranges.extend_slice(neg.as_slice())
+      cnt = neg.len as u32
+      neg.free()
+    }
+    return AtomRes { node: p_push_node(inout p, AstNode { kind: NK_CLASS, a: off, b: cnt, c: 0, d: 0, flag: false }), can_repeat: true }
+  }
+  if c == 91 {
+    return AtomRes { node: p_class(inout p, src, at), can_repeat: true }
+  }
+  if c == 92 {
+    return p_escape(inout p, src, at)
+  }
+  if c == 42 || c == 43 || c == 63 {
+    let mut msg = Buf<u8>::new()
+    msg.push(96)
+    msg.push(c as u8)
+    push_str(inout msg, "` has nothing before it to repeat: write `\\")
+    msg.push(c as u8)
+    push_str(inout msg, "` for the character")
+    p_fail(inout p, src.len, at, false, msg.as_slice())
+    msg.free()
+    return AtomRes { node: 0, can_repeat: true }
+  }
+  if c == 123 {
+    p.i = p.i - 1
+    let br = p_braces(p)
+    p.i = p.i + 1
+    if br.ok {
+      p_fail(inout p, src.len, at, false, "a repetition `{…}` has nothing before it to repeat: write `\\{` for the character")
+      return AtomRes { node: 0, can_repeat: true }
+    }
+    if p.f.u {
+      p_fail(inout p, src.len, at, false, "a `{` that is not a repetition such as `{2,5}`: write `\\{` for the character")
+      return AtomRes { node: 0, can_repeat: true }
+    }
+    return AtomRes { node: p_char_node(inout p, 123), can_repeat: true }
+  }
+  if (c == 125 || c == 93) && p.f.u {
+    let mut msg = Buf<u8>::new()
+    push_str(inout msg, "a `")
+    msg.push(c as u8)
+    push_str(inout msg, "` with nothing it closes: write `\\")
+    msg.push(c as u8)
+    push_str(inout msg, "` for the character")
+    p_fail(inout p, src.len, at, false, msg.as_slice())
+    msg.free()
+    return AtomRes { node: 0, can_repeat: true }
+  }
+  AtomRes { node: p_char_node(inout p, c as u32), can_repeat: true }
+}
+
+/// One part and how often it is repeated: its node.
+@noinline
+fn p_repeated(inout p: Parser, src: Slice<u8>, at: usize, node: u32, can_repeat: bool) -> u32 with { Alloc } {
+  let q_idx = p.i
+  let qr = p_quantifier(inout p, src)
+  if p.failed { return 0 }
+  if !qr.ok { return node }
+  if !can_repeat {
+    let raw = p_text(p, src, at)
+    let mut end = raw.len
+    while end > 0 {
+      let em = end - 1
+      if em < raw.len && (raw[em] == 42 || raw[em] == 43 || raw[em] == 63) { end = em }
+      else { break }
+    }
+    let mut msg = Buf<u8>::new()
+    msg.push(96)
+    if end <= raw.len { msg.extend_slice(raw[0..end]) }
+    push_str(inout msg, "` cannot be repeated: it matches a place, not a character")
+    p_fail(inout p, src.len, at, false, msg.as_slice())
+    msg.free()
+    return 0
+  }
+  let q_byte = p_pos(p, src.len, q_idx) as u32
+  p_push_node(inout p, AstNode { kind: NK_REP, a: node, b: qr.min, c: qr.max, d: q_byte, flag: qr.greedy })
+}
+
+/// One node for the parts kept above `from`: none is nothing, one is itself, more are `kind`.
+@noinline
+fn p_gather(inout p: Parser, from: usize, kind: u8) -> u32 with { Alloc } {
+  let n = p.kept.len - from
+  if n == 0 { return p_push_node(inout p, AstNode { kind: NK_EMPTY, a: 0, b: 0, c: 0, d: 0, flag: false }) }
+  if n == 1 { return p.kept.pop() }
+  let off = p.children.len as u32
+  if from <= p.kept.len { p.children.extend_slice(p.kept.as_slice()[from..p.kept.len]) }
+  p.kept.resize(from, 0)
+  p_push_node(inout p, AstNode { kind: kind, a: off, b: n as u32, c: 0, d: 0, flag: false })
+}
+
+@noinline
+fn p_plain_part(inout p: Parser, src: Slice<u8>) with { Alloc } {
+  let at = p.i
+  let ar = p_atom_plain(inout p, src)
+  if p.failed { return }
+  let node = p_repeated(inout p, src, at, ar.node, ar.can_repeat)
+  if !p.failed { p.kept.push(node) }
+}
+
+@noinline
+fn p_seq(inout p: Parser, src: Slice<u8>) -> u32 with { Alloc } {
+  let from = p.kept.len
+  while !p.failed {
+    let c = p_peek(p)
+    if c < 0 || c == 124 || c == 41 { break }
+    if c == 40 {
+      let at = p.i
+      p.i = at + 1
+      let g = p_group(inout p, src, at)
+      if p.failed { return 0 }
+      let node = p_repeated(inout p, src, at, g, true)
+      p.kept.push(node)
+    } else {
+      p_plain_part(inout p, src)
+    }
+  }
+  if p.failed { return 0 }
+  p_gather(inout p, from, NK_CAT)
+}
+
+@noinline
+fn p_alt(inout p: Parser, src: Slice<u8>) -> u32 with { Alloc } {
+  let from = p.kept.len
+  let first = p_seq(inout p, src)
+  p.kept.push(first)
+  while !p.failed && p_eat(inout p, 124) {
+    let nxt = p_seq(inout p, src)
+    p.kept.push(nxt)
+  }
+  if p.failed { return 0 }
+  p_gather(inout p, from, NK_ALT)
+}
+
+fn parse_err_res(at: usize, end: usize, in_flags: bool, refused: bool, what: Slice<u8>) -> ParseRes with { Alloc } {
+  let mut w = Buf<u8>::with_cap(what.len)
+  w.extend_slice(what)
+  ParseRes {
+    ok: false, err_at: at, err_end: end, err_in_flags: in_flags, err_refused: refused, err_what: w,
+    flags: flags_default(), root: 0, caps: 0,
+    nodes: Buf<AstNode>::new(), children: Buf<u32>::new(), ranges: Buf<Range>::new(),
+    name_bytes: Buf<u8>::new(), name_off: Buf<usize>::new(), name_len: Buf<usize>::new(), name_cap: Buf<u32>::new(),
+  }
+}
+
+pub fn parse_pattern(pattern: Slice<u8>, flags_in: Slice<u8>) -> ParseRes with { Alloc } {
+  let mut f = flags_default()
+  let mut fi: usize = 0
+  while fi < flags_in.len {
+    let d = decode_utf8(flags_in, fi)
+    if !d.ok || d.len == 0 { break }
+    let end = fi + d.len
+    let cp = d.cp
+    if cp == 105 {
+      if f.i { return parse_err_res(fi, end, true, false, "the flag `i` is given twice: give it once") }
+      f.i = true
+    } else if cp == 109 {
+      if f.m { return parse_err_res(fi, end, true, false, "the flag `m` is given twice: give it once") }
+      f.m = true
+    } else if cp == 115 {
+      if f.s { return parse_err_res(fi, end, true, false, "the flag `s` is given twice: give it once") }
+      f.s = true
+    } else if cp == 117 {
+      if f.u { return parse_err_res(fi, end, true, false, "the flag `u` is given twice: give it once") }
+      f.u = true
+    } else if cp == 103 {
+      if f.g { return parse_err_res(fi, end, true, false, "the flag `g` is given twice: give it once") }
+      f.g = true
+    } else if cp == 121 {
+      if f.y { return parse_err_res(fi, end, true, false, "the flag `y` is given twice: give it once") }
+      f.y = true
+    } else if cp == 100 {
+      // 'd' ignored
+    } else if cp == 118 {
+      return parse_err_res(fi, end, true, true, "the flag `v` is not supported: write `u`")
+    } else {
+      let mut msg = Buf<u8>::new()
+      msg.push(96)
+      push_utf8(inout msg, cp)
+      push_str(inout msg, "` is not a flag: the flags are i, m, s, u, g and y")
+      let res = parse_err_res(fi, end, true, false, msg.as_slice())
+      msg.free()
+      return res
+    }
+    fi = end
+  }
+
+  if !f.u && (contains_sub(pattern, "\\p{") || contains_sub(pattern, "\\P{") || contains_sub(pattern, "\\u{")) {
+    f.u = true
+  }
+
+  let mut cs = Buf<CharPos>::with_cap(pattern.len)
+  let mut bi: usize = 0
+  while bi < pattern.len {
+    let d = decode_utf8(pattern, bi)
+    if !d.ok || d.len == 0 { break }
+    cs.push(CharPos { byte_off: bi, cp: d.cp })
+    bi = bi + d.len
+  }
+
+  // Pre-count capturing groups
+  let mut total: u32 = 0
+  let mut has_names = false
+  let mut k: usize = 0
+  let mut in_cls = false
+  while k < cs.len {
+    let ch = cs[k].cp
+    if ch == 92 { k = k + 1 }
+    else if ch == 91 { in_cls = true }
+    else if ch == 93 { in_cls = false }
+    else if ch == 40 && !in_cls {
+      let c1: i32 = if k + 1 < cs.len { cs[k + 1].cp as i32 } else { -1 }
+      let c2: i32 = if k + 2 < cs.len { cs[k + 2].cp as i32 } else { -1 }
+      let c3: i32 = if k + 3 < cs.len { cs[k + 3].cp as i32 } else { -1 }
+      if c1 != 63 {
+        total = total + 1
+      } else if c2 == 60 && c3 != 61 && c3 != 33 {
+        total = total + 1
+        has_names = true
+      }
+    }
+    k = k + 1
+  }
+
+  let fold = if f.i { load_fold_table(f.u) } else { Buf<FoldEntry>::new() }
+  let mut p = Parser {
+    cs: cs, i: 0, f: f, total: total, has_names: has_names, caps: 0,
+    has_fold: f.i, fold: fold,
+    nodes: Buf<AstNode>::new(), children: Buf<u32>::new(), kept: Buf<u32>::new(), ranges: Buf<Range>::new(),
+    name_bytes: Buf<u8>::new(), name_off: Buf<usize>::new(), name_len: Buf<usize>::new(), name_cap: Buf<u32>::new(),
+    failed: false, err_at: 0, err_end: 0, err_in_flags: false, err_refused: false, err_what: Buf<u8>::new(),
+  }
+
+  let root = p_alt(inout p, pattern)
+  if !p.failed && p_peek(p) == 41 {
+    let at = p.i
+    p.i = p.i + 1
+    p_fail(inout p, pattern.len, at, false, "a `)` with no `(` before it: remove it, or write `\\)` for the character")
+  }
+
+  if p.failed {
+    let res = parse_err_res(p.err_at, p.err_end, p.err_in_flags, p.err_refused, p.err_what.as_slice())
+    p.drop()
+    return res
+  }
+
+  let mut out_nodes = Buf<AstNode>::with_cap(p.nodes.len)
+  let mut out_children = Buf<u32>::with_cap(p.children.len)
+  let mut out_ranges = Buf<Range>::with_cap(p.ranges.len)
+  let mut out_nb = Buf<u8>::with_cap(p.name_bytes.len)
+  let mut out_no = Buf<usize>::with_cap(p.name_off.len)
+  let mut out_nl = Buf<usize>::with_cap(p.name_len.len)
+  let mut out_nc = Buf<u32>::with_cap(p.name_cap.len)
+
+  out_nodes.extend_slice(p.nodes.as_slice())
+  out_children.extend_slice(p.children.as_slice())
+  out_ranges.extend_slice(p.ranges.as_slice())
+  out_nb.extend_slice(p.name_bytes.as_slice())
+  out_no.extend_slice(p.name_off.as_slice())
+  out_nl.extend_slice(p.name_len.as_slice())
+  out_nc.extend_slice(p.name_cap.as_slice())
+
+  let caps = p.caps
+  let flags = p.f
+  p.drop()
+  ParseRes {
+    ok: true, err_at: 0, err_end: 0, err_in_flags: false, err_refused: false, err_what: Buf<u8>::new(),
+    flags: flags, root: root, caps: caps,
+    nodes: out_nodes, children: out_children, ranges: out_ranges,
+    name_bytes: out_nb, name_off: out_no, name_len: out_nl, name_cap: out_nc,
+  }
+}

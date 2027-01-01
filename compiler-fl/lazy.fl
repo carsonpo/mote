@@ -1,0 +1,588 @@
+// compiler-fl/lazy.fl — Lazy placement analysis for the `re` and `charsets`
+// WASM batteries on the page.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+
+pub fn is_multibyte_label_lc(s: Slice<u8>) -> bool {
+  dg::slice_eq(s, "chinese") || dg::slice_eq(s, "csgb2312") || dg::slice_eq(s, "csiso58gb231280")
+    || dg::slice_eq(s, "gb2312") || dg::slice_eq(s, "gb_2312") || dg::slice_eq(s, "gb_2312-80")
+    || dg::slice_eq(s, "gbk") || dg::slice_eq(s, "iso-ir-58") || dg::slice_eq(s, "x-gbk")
+    || dg::slice_eq(s, "gb18030") || dg::slice_eq(s, "big5") || dg::slice_eq(s, "big5-hkscs")
+    || dg::slice_eq(s, "cn-big5") || dg::slice_eq(s, "csbig5") || dg::slice_eq(s, "x-x-big5")
+    || dg::slice_eq(s, "cseucpkdfmtjapanese") || dg::slice_eq(s, "euc-jp") || dg::slice_eq(s, "x-euc-jp")
+    || dg::slice_eq(s, "csiso2022jp") || dg::slice_eq(s, "iso-2022-jp") || dg::slice_eq(s, "csshiftjis")
+    || dg::slice_eq(s, "ms932") || dg::slice_eq(s, "ms_kanji") || dg::slice_eq(s, "shift-jis")
+    || dg::slice_eq(s, "shift_jis") || dg::slice_eq(s, "sjis") || dg::slice_eq(s, "windows-31j")
+    || dg::slice_eq(s, "x-sjis") || dg::slice_eq(s, "cseuckr") || dg::slice_eq(s, "csksc56011987")
+    || dg::slice_eq(s, "euc-kr") || dg::slice_eq(s, "iso-ir-149") || dg::slice_eq(s, "korean")
+    || dg::slice_eq(s, "ks_c_5601-1987") || dg::slice_eq(s, "ks_c_5601-1989") || dg::slice_eq(s, "ksc5601")
+    || dg::slice_eq(s, "ksc_5601") || dg::slice_eq(s, "windows-949")
+}
+
+pub fn label_may_be_multibyte(a: ast::AstArena, expr_id: u32) -> bool with { Alloc } {
+  let ei = expr_id as usize
+  if ei >= a.exprs.len { return true }
+  if a.exprs[ei].kind != ast::EX_STR { return true }
+  let raw = ast::ast_slice(a, a.exprs[ei].text)
+  let mut l: usize = 0
+  while l < raw.len && (raw[l] == 32 || raw[l] == 9 || raw[l] == 10 || raw[l] == 13) { l = l + 1 }
+  let mut r = raw.len
+  while r > l {
+    let rm1 = r - 1
+    if rm1 >= raw.len { break }
+    let b = raw[rm1]
+    if b == 32 || b == 9 || b == 10 || b == 13 { r = rm1 } else { break }
+  }
+  let mut lc = StrBuf::with_cap(if r > l { r - l } else { 0 })
+  let mut i = l
+  while i < r && i < raw.len {
+    let b = raw[i]
+    lc.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    i = i + 1
+  }
+  let hit = is_multibyte_label_lc(lc.as_slice())
+  lc.free()
+  hit
+}
+
+fn expr_decodes_charset(a: ast::AstArena, expr_id: u32) -> bool with { Alloc } {
+  let ei = expr_id as usize
+  if ei >= a.exprs.len { return false }
+  let e = a.exprs[ei]
+  if e.kind != ast::EX_CALL || e.list.len != 1 { return false }
+  let ci = e.a as usize
+  if ci >= a.exprs.len { return false }
+  let ce = a.exprs[ci]
+  if ce.kind != ast::EX_MEMBER || !dg::slice_eq(ast::ast_slice(a, ce.text), "text") { return false }
+  let ri = ce.a as usize
+  if ri < a.exprs.len && a.exprs[ri].kind == ast::EX_ID {
+    let rn = ast::ast_slice(a, a.exprs[ri].text)
+    if dg::slice_eq(rn, "net") || dg::slice_eq(rn, "fs") || dg::slice_eq(rn, "pdf") || dg::slice_eq(rn, "clipboard") {
+      return false
+    }
+  }
+  let ai = e.list.off as usize
+  if ai >= a.id_pool.len { return true }
+  label_may_be_multibyte(a, a.id_pool[ai])
+}
+
+pub linear struct Lazy {
+  pub start: bool,
+  pub gate: Buf<StrBuf>,
+  pub warm: Buf<StrBuf>,
+}
+
+impl Lazy {
+  pub fn drop(move self) with { Alloc } { self.gate.free(); self.warm.free() }
+}
+
+fn str_buf_has(xs: Buf<StrBuf>, s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].as_slice(), s) { return true }; i = i + 1 }
+  false
+}
+
+fn str_buf_add(inout xs: Buf<StrBuf>, s: Slice<u8>) with { Alloc } {
+  if !str_buf_has(xs, s) {
+    let mut b = StrBuf::with_cap(s.len); b.push_str(s); xs.push(move b)
+  }
+}
+
+linear struct Said {
+  hit: bool,
+  ids: Buf<StrBuf>,
+}
+
+impl Said {
+  fn drop(move self) with { Alloc } { self.ids.free() }
+}
+
+fn said_new() -> Said with { Alloc } { Said { hit: false, ids: Buf<StrBuf>::new() } }
+
+// look_kind: 0 = Re, 1 = Charsets
+fn scan_expr(a: ast::AstArena, eid: u32, look: u8, inout s: Said) with { Alloc } {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return }
+  let e = a.exprs[ei]
+  let k = e.kind
+  if k == ast::EX_ID {
+    str_buf_add(inout s.ids, ast::ast_slice(a, e.text))
+  } else if k == ast::EX_MEMBER {
+    if look == 0 {
+      let oi = e.a as usize
+      if oi < a.exprs.len && a.exprs[oi].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[oi].text), "re") {
+        s.hit = true
+      }
+    }
+    scan_expr(a, e.a, look, inout s)
+  } else if k == ast::EX_CALL {
+    if look == 1 && expr_decodes_charset(a, eid) { s.hit = true }
+    scan_expr(a, e.a, look, inout s)
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len { scan_expr(a, a.id_pool[idx], look, inout s) }
+      i = i + 1
+    }
+  } else if k == ast::EX_INDEX || k == ast::EX_BIN || k == ast::EX_ELSE {
+    scan_expr(a, e.a, look, inout s); scan_expr(a, e.b, look, inout s)
+  } else if k == ast::EX_UNARY || k == ast::EX_SPREAD || k == ast::EX_TYPED || k == ast::EX_TRY || k == ast::EX_LAMBDA {
+    scan_expr(a, e.a, look, inout s)
+  } else if k == ast::EX_COND {
+    scan_expr(a, e.a, look, inout s); scan_expr(a, e.b, look, inout s); scan_expr(a, e.c, look, inout s)
+  } else if k == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len { scan_expr(a, a.id_pool[idx], look, inout s) }
+      i = i + 1
+    }
+  } else if k == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.obj_fields.len { scan_expr(a, a.obj_fields[idx].val, look, inout s) }
+      i = i + 1
+    }
+  } else if k == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.tpl_elems.len && a.tpl_elems[idx].is_code { scan_expr(a, a.tpl_elems[idx].expr, look, inout s) }
+      i = i + 1
+    }
+  } else if k == ast::EX_BLOCK {
+    scan_stmts(a, e.list, look, inout s)
+  }
+}
+
+fn scan_stmts(a: ast::AstArena, lr: ast::ListRef, look: u8, inout s: Said) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        if st.expr1 != ast::NO_ID { scan_expr(a, st.expr1, look, inout s) }
+        if st.expr2 != ast::NO_ID { scan_expr(a, st.expr2, look, inout s) }
+        if st.body1.len > 0 { scan_stmts(a, st.body1, look, inout s) }
+        if st.has_else && st.body2.len > 0 { scan_stmts(a, st.body2, look, inout s) }
+      }
+    }
+    i = i + 1
+  }
+}
+
+linear struct DrawnRec {
+  name: StrBuf,
+  always: bool,
+}
+
+impl DrawnRec { fn drop(move self) with { Alloc } { self.name.free() } }
+
+fn scan_nodes(a: ast::AstArena, lr: ast::ListRef, look: u8, always: bool, inout s: Said, inout drawn: Buf<DrawnRec>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ni = a.id_pool[idx] as usize
+      if ni < a.nodes.len {
+        let nd = a.nodes[ni]
+        if nd.kind == ast::ND_EL {
+          let ei = nd.expr1 as usize
+          if ei < a.els.len {
+            let el = a.els[ei]
+            let tag = ast::ast_slice(a, el.tag)
+            if tag.len > 0 && tag[0] >= 65 && tag[0] <= 90 {
+              let mut tn = StrBuf::with_cap(tag.len); tn.push_str(tag)
+              let dr = DrawnRec { name: tn, always: always }
+              drawn.push(move dr)
+            }
+            if el.text_expr != ast::NO_ID { scan_expr(a, el.text_expr, look, inout s) }
+            let mut ai: usize = 0
+            while ai < (el.attrs.len as usize) {
+              let aidx = (el.attrs.off as usize) + ai
+              if aidx < a.attrs.len { scan_expr(a, a.attrs[aidx].val, look, inout s) }
+              ai = ai + 1
+            }
+            let mut pi: usize = 0
+            while pi < (el.pseudo.len as usize) {
+              let pidx = (el.pseudo.off as usize) + pi
+              if pidx < a.pseudos.len {
+                let pal = a.pseudos[pidx].attrs
+                let mut pj: usize = 0
+                while pj < (pal.len as usize) {
+                  let pa = (pal.off as usize) + pj
+                  if pa < a.attrs.len { scan_expr(a, a.attrs[pa].val, look, inout s) }
+                  pj = pj + 1
+                }
+              }
+              pi = pi + 1
+            }
+            scan_nodes(a, el.children, look, always, inout s, inout drawn)
+          }
+        } else if nd.kind == ast::ND_TASK {
+          scan_stmts(a, nd.list1, look, inout s)
+        } else if nd.kind == ast::ND_TIMER || nd.kind == ast::ND_WATCH {
+          scan_expr(a, nd.expr1, look, inout s); scan_stmts(a, nd.list1, look, inout s)
+        } else if nd.kind == ast::ND_SHORTCUT || nd.kind == ast::ND_LET {
+          scan_expr(a, nd.expr1, look, inout s)
+        } else if nd.kind == ast::ND_START {
+          str_buf_add(inout s.ids, ast::ast_slice(a, nd.name))
+        } else if nd.kind == ast::ND_ROUTE {
+          let mut ai: usize = 0
+          while ai < (nd.attrs.len as usize) {
+            let aidx = (nd.attrs.off as usize) + ai
+            if aidx < a.attrs.len { scan_expr(a, a.attrs[aidx].val, look, inout s) }
+            ai = ai + 1
+          }
+          scan_nodes(a, nd.list1, look, false, inout s, inout drawn)
+        } else if nd.kind == ast::ND_IF {
+          scan_expr(a, nd.expr1, look, inout s)
+          scan_nodes(a, nd.list1, look, false, inout s, inout drawn)
+          scan_nodes(a, nd.list2, look, false, inout s, inout drawn)
+        } else if nd.kind == ast::ND_FOR {
+          scan_expr(a, nd.expr1, look, inout s)
+          if nd.expr2 != ast::NO_ID { scan_expr(a, nd.expr2, look, inout s) }
+          let vi = nd.virt_id as usize
+          if nd.virt_id != ast::NO_ID && vi < a.virtuals.len {
+            if a.virtuals[vi].size_expr != ast::NO_ID { scan_expr(a, a.virtuals[vi].size_expr, look, inout s) }
+            if a.virtuals[vi].sticky_expr != ast::NO_ID { scan_expr(a, a.virtuals[vi].sticky_expr, look, inout s) }
+          }
+          scan_nodes(a, nd.list1, look, false, inout s, inout drawn)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+linear struct FnSaid {
+  name: StrBuf,
+  said: Said,
+}
+impl FnSaid { fn drop(move self) with { Alloc } { self.name.free(); self.said.drop() } }
+
+linear struct CompSaid {
+  name: StrBuf,
+  said: Said,
+  drawn: Buf<DrawnRec>,
+}
+impl CompSaid { fn drop(move self) with { Alloc } { self.name.free(); self.said.drop(); self.drawn.free() } }
+
+fn is_page_fn(name: Slice<u8>, thread: u8, back: Buf<StrBuf>) -> bool {
+  (thread <= 2 || thread == 11 || thread == 12) && !str_buf_has(back, name)
+}
+
+fn find_fn_idx(fns: Buf<FnSaid>, name: Slice<u8>) -> usize {
+  let mut i: usize = 0
+  while i < fns.len { if dg::slice_eq(fns[i].name.as_slice(), name) { return i }; i = i + 1 }
+  0xFFFF_FFFF_FFFF_FFFF
+}
+
+fn find_comp_idx(comps: Buf<CompSaid>, name: Slice<u8>) -> usize {
+  let mut i: usize = 0
+  while i < comps.len { if dg::slice_eq(comps[i].name.as_slice(), name) { return i }; i = i + 1 }
+  0xFFFF_FFFF_FFFF_FFFF
+}
+
+fn scan_component(a: ast::AstArena, name: Slice<u8>, body_id: u32, look: u8, back: Buf<StrBuf>, inout all: Buf<CompSaid>) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let mut s = said_new()
+  let mut drawn = Buf<DrawnRec>::new()
+  let lr = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ii = a.id_pool[idx] as usize
+      if ii < a.items.len {
+        let it = a.items[ii]
+        if it.kind == ast::IT_STATE { scan_expr(a, it.ref2, look, inout s) }
+        else if it.kind == ast::IT_DERIVE { scan_expr(a, it.ref1, look, inout s) }
+        else if it.kind == ast::IT_RESOURCE { scan_expr(a, it.ref2, look, inout s) }
+        else if it.kind == ast::IT_FUNC {
+          let fi = it.ref1 as usize
+          if fi < a.funcs.len && is_page_fn(ast::ast_slice(a, a.funcs[fi].name), a.funcs[fi].thread, back) {
+            scan_stmts(a, a.funcs[fi].body, look, inout s)
+          }
+        } else if it.kind == ast::IT_COMPONENT {
+          let inner = ast::ast_slice(a, it.name)
+          scan_component(a, inner, it.ref1, look, back, inout all)
+          let mut nm = StrBuf::with_cap(inner.len); nm.push_str(inner)
+          let dr = DrawnRec { name: nm, always: true }
+          drawn.push(move dr)
+        }
+      }
+    }
+    i = i + 1
+  }
+  scan_nodes(a, a.bodies[bi].view, look, true, inout s, inout drawn)
+
+  let existing = find_comp_idx(all, name)
+  if existing < all.len {
+    if s.hit { all[existing].said.hit = true }
+    let mut k: usize = 0
+    while k < s.ids.len { str_buf_add(inout all[existing].said.ids, s.ids[k].as_slice()); k = k + 1 }
+    let mut d: usize = 0
+    while d < drawn.len {
+      let mut nm = StrBuf::with_cap(drawn[d].name.len()); nm.push_str(drawn[d].name.as_slice())
+      let dr = DrawnRec { name: nm, always: drawn[d].always }
+      all[existing].drawn.push(move dr)
+      d = d + 1
+    }
+    s.drop(); drawn.free()
+  } else {
+    let mut cn = StrBuf::with_cap(name.len); cn.push_str(name)
+    let cs = CompSaid { name: cn, said: s, drawn: drawn }
+    all.push(move cs)
+  }
+}
+
+fn any_in_buf(ids: Buf<StrBuf>, set: Buf<StrBuf>) -> bool {
+  let mut i: usize = 0
+  while i < ids.len { if str_buf_has(set, ids[i].as_slice()) { return true }; i = i + 1 }
+  false
+}
+
+fn extend_buf_except(inout dst: Buf<StrBuf>, src: Buf<StrBuf>, skip: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.len {
+    let s = src[i].as_slice()
+    if !dg::slice_eq(s, skip) { str_buf_add(inout dst, s) }
+    i = i + 1
+  }
+}
+
+fn extend_buf_all(inout dst: Buf<StrBuf>, src: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.len { str_buf_add(inout dst, src[i].as_slice()); i = i + 1 }
+}
+
+fn propagate_drawn(drawn: Buf<DrawnRec>, cname: Slice<u8>, inout reach: Buf<StrBuf>, inout sure: Buf<StrBuf>) with { Alloc } {
+  let mut d: usize = 0
+  while d < drawn.len {
+    let dn = drawn[d].name.as_slice()
+    if str_buf_has(reach, dn) { str_buf_add(inout reach, cname) }
+    if drawn[d].always && str_buf_has(sure, dn) { str_buf_add(inout sure, cname) }
+    d = d + 1
+  }
+}
+
+fn reaching(fns: Buf<FnSaid>) -> Buf<StrBuf> with { Alloc } {
+  let mut runs = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < fns.len {
+    if fns[i].said.hit { str_buf_add(inout runs, fns[i].name.as_slice()) }
+    i = i + 1
+  }
+  while true {
+    let before = runs.len
+    let mut k: usize = 0
+    while k < fns.len {
+      if !str_buf_has(runs, fns[k].name.as_slice()) && any_in_buf(fns[k].said.ids, runs) {
+        str_buf_add(inout runs, fns[k].name.as_slice())
+      }
+      k = k + 1
+    }
+    if runs.len == before { break }
+  }
+  runs
+}
+
+pub fn fns_reaching(a: ast::AstArena, body_id: u32, look: u8) -> Buf<StrBuf> with { Alloc } {
+  let mut fns = Buf<FnSaid>::new()
+  let bi = body_id as usize
+  if bi < a.bodies.len {
+    let lr = a.bodies[bi].items
+    let mut i: usize = 0
+    while i < (lr.len as usize) {
+      let idx = (lr.off as usize) + i
+      if idx < a.id_pool.len {
+        let ii = a.id_pool[idx] as usize
+        if ii < a.items.len && a.items[ii].kind == ast::IT_FUNC {
+          let fi = a.items[ii].ref1 as usize
+          if fi < a.funcs.len {
+            let fn_name = ast::ast_slice(a, a.funcs[fi].name)
+            let ex = find_fn_idx(fns, fn_name)
+            if ex < fns.len {
+              scan_stmts(a, a.funcs[fi].body, look, inout fns[ex].said)
+            } else {
+              let mut s = said_new()
+              scan_stmts(a, a.funcs[fi].body, look, inout s)
+              let mut nm = StrBuf::with_cap(fn_name.len); nm.push_str(fn_name)
+              let fs = FnSaid { name: nm, said: s }
+              fns.push(move fs)
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  let res = reaching(fns)
+  fns.free()
+  res
+}
+
+fn said_hits(s: Said, runs: Buf<StrBuf>) -> bool {
+  if s.hit { return true }
+  let mut i: usize = 0
+  while i < s.ids.len {
+    if str_buf_has(runs, s.ids[i].as_slice()) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn place_lazy(a: ast::AstArena, body_id: u32, back: Buf<StrBuf>, look: u8) -> Lazy with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return Lazy { start: false, gate: Buf<StrBuf>::new(), warm: Buf<StrBuf>::new() } }
+  let mut fns = Buf<FnSaid>::new()
+  let mut comps = Buf<CompSaid>::new()
+  let mut own = said_new()
+  let mut drawn = Buf<DrawnRec>::new()
+
+  let lr = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ii = a.id_pool[idx] as usize
+      if ii < a.items.len {
+        let it = a.items[ii]
+        if it.kind == ast::IT_FUNC {
+          let fi = it.ref1 as usize
+          if fi < a.funcs.len && is_page_fn(ast::ast_slice(a, a.funcs[fi].name), a.funcs[fi].thread, back) {
+            let fn_name = ast::ast_slice(a, a.funcs[fi].name)
+            let ex = find_fn_idx(fns, fn_name)
+            if ex < fns.len {
+              scan_stmts(a, a.funcs[fi].body, look, inout fns[ex].said)
+            } else {
+              let mut s = said_new()
+              scan_stmts(a, a.funcs[fi].body, look, inout s)
+              let mut nm = StrBuf::with_cap(fn_name.len); nm.push_str(fn_name)
+              let fs = FnSaid { name: nm, said: s }
+              fns.push(move fs)
+            }
+          }
+        } else if it.kind == ast::IT_COMPONENT {
+          scan_component(a, ast::ast_slice(a, it.name), it.ref1, look, back, inout comps)
+        } else if it.kind == ast::IT_STATE || it.kind == ast::IT_RESOURCE {
+          scan_expr(a, it.ref2, look, inout own)
+        } else if it.kind == ast::IT_DERIVE {
+          scan_expr(a, it.ref1, look, inout own)
+        } else if it.kind == ast::IT_MODEL || it.kind == ast::IT_STREAM {
+          let mi = it.ref1 as usize
+          if mi < a.models.len {
+            let m = a.models[mi]
+            let mut ci: usize = 0
+            while ci < (m.checks.len as usize) {
+              let cidx = (m.checks.off as usize) + ci
+              if cidx < a.checks.len { scan_expr(a, a.checks[cidx].expr, look, inout own) }
+              ci = ci + 1
+            }
+            let mut fi: usize = 0
+            while fi < (m.fields.len as usize) {
+              let fidx = (m.fields.off as usize) + fi
+              if fidx < a.model_fields.len && a.model_fields[fidx].default_expr != ast::NO_ID {
+                scan_expr(a, a.model_fields[fidx].default_expr, look, inout own)
+              }
+              fi = fi + 1
+            }
+          }
+        } else if it.kind == ast::IT_APP {
+          let mut ai: usize = 0
+          while ai < (it.list.len as usize) {
+            let aidx = (it.list.off as usize) + ai
+            if aidx < a.attrs.len { scan_expr(a, a.attrs[aidx].val, look, inout own) }
+            ai = ai + 1
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  scan_nodes(a, a.bodies[bi].view, look, true, inout own, inout drawn)
+
+  let runs = reaching(fns)
+  let mut gate = Buf<StrBuf>::new()
+  let mut reach = Buf<StrBuf>::new()
+  let mut sure = Buf<StrBuf>::new()
+  let mut ci: usize = 0
+  while ci < comps.len {
+    if said_hits(comps[ci].said, runs) {
+      str_buf_add(inout gate, comps[ci].name.as_slice())
+      str_buf_add(inout reach, comps[ci].name.as_slice())
+      str_buf_add(inout sure, comps[ci].name.as_slice())
+    }
+    ci = ci + 1
+  }
+  while true {
+    let b_r = reach.len; let b_s = sure.len
+    let mut k: usize = 0
+    while k < comps.len {
+      let cname = comps[k].name.as_slice()
+      propagate_drawn(comps[k].drawn, cname, inout reach, inout sure)
+      if any_in_buf(comps[k].said.ids, reach) { str_buf_add(inout reach, cname) }
+      k = k + 1
+    }
+    if reach.len == b_r && sure.len == b_s { break }
+  }
+
+  let mut named = Buf<StrBuf>::new()
+  extend_buf_all(inout named, own.ids)
+  let mut fi: usize = 0
+  while fi < fns.len {
+    extend_buf_except(inout named, fns[fi].said.ids, fns[fi].name.as_slice())
+    fi = fi + 1
+  }
+  ci = 0
+  while ci < comps.len {
+    extend_buf_all(inout named, comps[ci].said.ids)
+    ci = ci + 1
+  }
+
+  let mut start = said_hits(own, runs)
+  if !start {
+    let mut ri: usize = 0
+    while ri < runs.len {
+      if !str_buf_has(named, runs[ri].as_slice()) { start = true; break }
+      ri = ri + 1
+    }
+  }
+  if !start {
+    let mut oi2: usize = 0
+    while oi2 < own.ids.len {
+      if str_buf_has(reach, own.ids[oi2].as_slice()) { start = true; break }
+      oi2 = oi2 + 1
+    }
+  }
+  if !start {
+    let mut di: usize = 0
+    while di < drawn.len {
+      if drawn[di].always && str_buf_has(sure, drawn[di].name.as_slice()) { start = true; break }
+      di = di + 1
+    }
+  }
+
+  let mut warm = Buf<StrBuf>::new()
+  let mut out_gate = Buf<StrBuf>::new()
+  if !start {
+    extend_buf_all(inout out_gate, gate)
+    let mut ri: usize = 0
+    while ri < reach.len {
+      let rn = reach[ri].as_slice()
+      if !str_buf_has(gate, rn) { str_buf_add(inout warm, rn) }
+      ri = ri + 1
+    }
+  }
+
+  gate.free(); fns.free(); comps.free(); own.drop(); drawn.free()
+  runs.free(); reach.free(); sure.free(); named.free()
+  Lazy { start: start, gate: out_gate, warm: warm }
+}

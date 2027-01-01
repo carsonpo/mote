@@ -1,0 +1,1245 @@
+// compiler-fl/view_prep.fl — Static markup analysis (`markup_lets`, `reads_route`,
+// `says_together`, `says_unsaved`, `has_try`, `has_routes`), HTML escaping, element
+// splitting (`Prep`), and static HTML fast-path (`v_html_nodes`, `v_html_el`).
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "assets.fl" as asst
+use "icons.fl" as ic
+use "model_core.fl" as mc
+use "ty_core.fl" as tc
+use "emit_scan.fl" as es
+use "emit_css.fl" as ec
+use "emit_gen.fl" as eg
+use "emit_expr.fl" as ex
+
+// ---------------------------------------------------------------------------
+// Data types (`SV`, `Dyn`, `Listen`, `Prep`)
+// ---------------------------------------------------------------------------
+
+pub const SV_NONE: u8 = 0
+pub const SV_STR: u8 = 1
+pub const SV_NUM: u8 = 2
+pub const SV_BOOL: u8 = 3
+
+pub linear struct SV {
+  pub kind: u8,
+  pub s: StrBuf,
+  pub b: bool,
+}
+
+impl SV {
+  pub fn drop(move self) with { Alloc } { self.s.free() }
+}
+
+pub fn sv_none() -> SV with { Alloc } { SV { kind: SV_NONE, s: StrBuf::new(), b: false } }
+pub fn sv_str(s: Slice<u8>) -> SV with { Alloc } { SV { kind: SV_STR, s: mc::sb_of(s), b: false } }
+pub fn sv_num(s: Slice<u8>) -> SV with { Alloc } { SV { kind: SV_NUM, s: mc::sb_of(s), b: false } }
+pub fn sv_bool(b: bool) -> SV with { Alloc } { SV { kind: SV_BOOL, s: StrBuf::new(), b: b } }
+
+pub const DYN_STYLE: u8 = 0
+pub const DYN_VAR: u8 = 1
+pub const DYN_ATTR: u8 = 2
+pub const DYN_EVENT: u8 = 3
+pub const DYN_REEL: u8 = 4
+
+pub linear struct Dyn {
+  pub kind: u8,
+  pub name: StrBuf,   // prop / var / attr / event / reel-key
+  pub prop: StrBuf,   // DYN_VAR only: CSS property name
+  pub expr_id: u32,
+  pub pos: dg::Pos,
+}
+
+impl Dyn {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.prop.free() }
+}
+
+pub struct Listen {
+  pub has_tag: bool,
+  pub tag: Slice<u8>,
+  pub widget: bool,
+  pub swipes: u32,   // NO_ID if absent
+  pub wheels: u32,
+  pub margin: u32,
+  pub free: bool,
+  pub chords: u32,
+  pub takes: u32,
+  pub plain: bool,
+}
+
+pub linear struct Prep {
+  pub ok: bool,
+  pub tag: StrBuf,
+  pub class_str: StrBuf,
+  pub attrs: Buf<tc::KVStr>,
+  pub has_text: bool,
+  pub text: StrBuf,
+  pub dyn_text: u32,   // NO_ID if none
+  pub dyns: Buf<Dyn>,
+  pub has_raw: bool,
+  pub raw: StrBuf,
+  pub has_glass: bool,
+  pub glass: StrBuf,
+}
+
+impl Prep {
+  pub fn drop(move self) with { Alloc } {
+    self.tag.free(); self.class_str.free(); self.attrs.free(); self.text.free()
+    self.dyns.free(); self.raw.free(); self.glass.free()
+  }
+}
+
+pub fn prep_fail() -> Prep with { Alloc } {
+  Prep {
+    ok: false, tag: StrBuf::new(), class_str: StrBuf::new(), attrs: Buf<tc::KVStr>::new(),
+    has_text: false, text: StrBuf::new(), dyn_text: ast::NO_ID,
+    dyns: Buf<Dyn>::new(), has_raw: false, raw: StrBuf::new(),
+    has_glass: false, glass: StrBuf::new(),
+  }
+}
+
+pub const NO_SWIPE_MSG: Slice<u8> = "`swipes=` says which way a `swipe=` goes, and there is no `swipe=` here"
+pub const NO_SWIPE_FIX: Slice<u8> = "write both on one element: `view swipe=turn swipes=\"x\"`"
+pub const NO_WHEEL_MSG: Slice<u8> = "`wheels=` says which way of the wheel a `wheel=` takes, and there is no `wheel=` here"
+pub const NO_WHEEL_FIX: Slice<u8> = "write both on one element: `view wheel=turn wheels=\"x\"`"
+pub const NO_SEEN_MSG: Slice<u8> = "`seen-margin=` says how far outside the view a `seen=` already counts as in view, and there is no `seen=` here"
+pub const NO_SEEN_FIX: Slice<u8> = "write both on one element: `image src=p.url seen=shown seen-margin=400`"
+
+pub fn is_held_event(n: Slice<u8>) -> bool {
+  dg::slice_eq(n, "pointerdown") || dg::slice_eq(n, "pointermove")
+    || dg::slice_eq(n, "pointerup") || dg::slice_eq(n, "pointercancel")
+}
+
+// ---------------------------------------------------------------------------
+// Static AST scans over markup
+// ---------------------------------------------------------------------------
+
+pub fn markup_lets(a: ast::AstArena, ns: ast::ListRef, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_LET {
+        let _ = es::strset_add(inout out, ast::ast_slice(a, n.name))
+      } else if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len { markup_lets(a, a.els[eu].children, inout out, depth + 1) }
+      } else if n.kind == ast::ND_ROUTE || n.kind == ast::ND_FOR {
+        markup_lets(a, n.list1, inout out, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        markup_lets(a, n.list1, inout out, depth + 1)
+        markup_lets(a, n.list2, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn expr_reads_route(a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_MEMBER && dg::slice_eq(ast::ast_slice(a, e.text), "path") {
+    let ou = e.a as usize
+    if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[ou].text), "route") { return true }
+  }
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_ID {
+      let n = ast::ast_slice(a, a.exprs[cu].text)
+      if dg::slice_eq(n, "go") || dg::slice_eq(n, "back") { return true }
+    }
+    if expr_reads_route(a, e.a, depth + 1) { return true }
+    let mut i: usize = 0
+    while i < e.list.len as usize { if expr_reads_route(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }; i = i + 1 }
+    return false
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code && expr_reads_route(a, a.tpl_elems[ti].expr, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA {
+    return expr_reads_route(a, e.a, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return expr_reads_route(a, e.a, depth + 1) || expr_reads_route(a, e.b, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return expr_reads_route(a, e.a, depth + 1) || expr_reads_route(a, e.b, depth + 1) || expr_reads_route(a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize { if expr_reads_route(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }; i = i + 1 }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && expr_reads_route(a, a.obj_fields[fi].val, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_BLOCK { return stmts_reads_route(a, e.list, depth + 1) }
+  false
+}
+
+fn stmts_reads_route(a: ast::AstArena, ss: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        if expr_reads_route(a, s.expr1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ASSIGN {
+        if expr_reads_route(a, s.expr1, depth + 1) || expr_reads_route(a, s.expr2, depth + 1) { return true }
+      } else if s.kind == ast::ST_IF {
+        if expr_reads_route(a, s.expr1, depth + 1) || stmts_reads_route(a, s.body1, depth + 1) { return true }
+        if s.has_else && stmts_reads_route(a, s.body2, depth + 1) { return true }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        if expr_reads_route(a, s.expr1, depth + 1) || stmts_reads_route(a, s.body1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if stmts_reads_route(a, s.body1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn nodes_reads_route(a: ast::AstArena, ns: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          if expr_reads_route(a, el.text_expr, depth + 1) { return true }
+          let mut ai: usize = 0
+          while ai < el.attrs.len as usize {
+            let au = (el.attrs.off as usize) + ai
+            if au < a.attrs.len && expr_reads_route(a, a.attrs[au].val, depth + 1) { return true }
+            ai = ai + 1
+          }
+          if nodes_reads_route(a, el.children, depth + 1) { return true }
+        }
+      } else if n.kind == ast::ND_TASK {
+        if stmts_reads_route(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_TIMER || n.kind == ast::ND_WATCH {
+        if expr_reads_route(a, n.expr1, depth + 1) || stmts_reads_route(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_SHORTCUT || n.kind == ast::ND_LET {
+        if expr_reads_route(a, n.expr1, depth + 1) { return true }
+      } else if n.kind == ast::ND_ROUTE {
+        if nodes_reads_route(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_IF {
+        if expr_reads_route(a, n.expr1, depth + 1) || nodes_reads_route(a, n.list1, depth + 1) || nodes_reads_route(a, n.list2, depth + 1) { return true }
+      } else if n.kind == ast::ND_FOR {
+        if expr_reads_route(a, n.expr1, depth + 1) || expr_reads_route(a, n.expr2, depth + 1) || nodes_reads_route(a, n.list1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn reads_route(a: ast::AstArena, body_id: u32, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  if nodes_reads_route(a, a.bodies[bi].view, depth + 1) { return true }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_STATE || it.kind == ast::IT_RESOURCE {
+        if expr_reads_route(a, it.ref2, depth + 1) { return true }
+      } else if it.kind == ast::IT_DERIVE {
+        if expr_reads_route(a, it.ref1, depth + 1) { return true }
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && stmts_reads_route(a, a.funcs[fu].body, depth + 1) { return true }
+      } else if it.kind == ast::IT_COMPONENT {
+        if reads_route(a, it.ref1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn el_has_attr(a: ast::AstArena, el: ast::ElRec, name: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < el.attrs.len as usize {
+    let au = (el.attrs.off as usize) + i
+    if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn stays(a: ast::AstArena, el: ast::ElRec) -> bool {
+  !el_has_attr(a, el, "download") && !el_has_attr(a, el, "target")
+}
+
+fn nodes_flag(a: ast::AstArena, ns: ast::ListRef, mode: u8, depth: usize) -> bool {
+  // mode: 0=says_together, 1=says_unsaved, 2=has_try, 3=has_routes
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          let tag = ast::ast_slice(a, el.tag)
+          if mode == 0 && dg::slice_eq(tag, "richtext") && el_has_attr(a, el, "log") { return true }
+          if mode == 1 && dg::slice_eq(tag, "root") && el_has_attr(a, el, "unsaved") { return true }
+          if nodes_flag(a, el.children, mode, depth + 1) { return true }
+        }
+      } else if n.kind == ast::ND_ROUTE {
+        if mode == 3 { return true }
+        if nodes_flag(a, n.list1, mode, depth + 1) { return true }
+      } else if n.kind == ast::ND_IF {
+        if mode == 2 {
+          let cu = n.expr1 as usize
+          if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_CALL {
+            let fu = a.exprs[cu].a as usize
+            if fu < a.exprs.len && a.exprs[fu].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[fu].text), "try$") { return true }
+          }
+        }
+        if nodes_flag(a, n.list1, mode, depth + 1) || nodes_flag(a, n.list2, mode, depth + 1) { return true }
+      } else if n.kind == ast::ND_FOR {
+        if nodes_flag(a, n.list1, mode, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn body_flag(a: ast::AstArena, body_id: u32, mode: u8, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  if nodes_flag(a, a.bodies[bi].view, mode, depth + 1) { return true }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      if body_flag(a, a.items[iu].ref1, mode, depth + 1) { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn says_together(a: ast::AstArena, body_id: u32) -> bool { body_flag(a, body_id, 0, 0) }
+pub fn says_unsaved(a: ast::AstArena, body_id: u32) -> bool { body_flag(a, body_id, 1, 0) }
+pub fn has_try(a: ast::AstArena, body_id: u32) -> bool { body_flag(a, body_id, 2, 0) }
+pub fn has_routes(a: ast::AstArena, body_id: u32) -> bool { body_flag(a, body_id, 3, 0) }
+
+// ---------------------------------------------------------------------------
+// Escaping, open_tag, own_touch
+// ---------------------------------------------------------------------------
+
+pub fn esc(s: Slice<u8>, attr: bool) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(s.len)
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 38 { o.push_str("&amp;") }
+    else if b == 60 { o.push_str("&lt;") }
+    else if b == 34 && attr { o.push_str("&quot;") }
+    else { o.push_byte(b) }
+    i = i + 1
+  }
+  o
+}
+
+pub fn open_tag(p: Prep) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(64)
+  o.push_byte(60); o.push_str(p.tag.as_slice())
+  if p.class_str.len() > 0 {
+    let e = esc(p.class_str.as_slice(), true)
+    o.push_str(" class=\""); o.push_str(e.as_slice()); o.push_byte(34); e.free()
+  }
+  let mut i: usize = 0
+  while i < p.attrs.len {
+    let k = p.attrs[i].key.as_slice()
+    let v = p.attrs[i].val.as_slice()
+    o.push_byte(32); o.push_str(k)
+    if v.len > 0 {
+      let e = esc(v, true)
+      o.push_str("=\""); o.push_str(e.as_slice()); o.push_byte(34); e.free()
+    }
+    i = i + 1
+  }
+  o.push_byte(62)
+  o
+}
+
+fn attr_written_word(a: ast::AstArena, attrs: ast::ListRef, name: Slice<u8>, inout found: bool) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < attrs.len as usize {
+    let au = (attrs.off as usize) + i
+    if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), name) {
+      found = true
+      let vu = a.attrs[au].val as usize
+      if vu < a.exprs.len && (a.exprs[vu].kind == ast::EX_STR || a.exprs[vu].kind == ast::EX_ID) {
+        return ast::ast_slice(a, a.exprs[vu].text)
+      }
+      return ""
+    }
+    i = i + 1
+  }
+  found = false
+  ""
+}
+
+fn attr_scrolls(a: ast::AstArena, attrs: ast::ListRef, name: Slice<u8>) -> bool {
+  let mut f = false
+  let w = attr_written_word(a, attrs, name, inout f)
+  f && !dg::slice_eq(w, "hidden") && !dg::slice_eq(w, "clip") && !dg::slice_eq(w, "visible")
+}
+
+pub fn own_touch(a: ast::AstArena, attrs: ast::ListRef) -> bool {
+  let mut f_ta = false; let _ = attr_written_word(a, attrs, "touch-action", inout f_ta)
+  let mut f_pn = false; let _ = attr_written_word(a, attrs, "pinch", inout f_pn)
+  let mut f_sw = false; let raw_way = attr_written_word(a, attrs, "swipes", inout f_sw)
+  let way = if f_sw { raw_way } else { "x" }
+  let across = dg::slice_eq(way, "x") || dg::slice_eq(way, "left") || dg::slice_eq(way, "right")
+  let upright = dg::slice_eq(way, "y") || dg::slice_eq(way, "up") || dg::slice_eq(way, "down")
+  f_ta || f_pn || attr_scrolls(a, attrs, "overflow")
+    || (!across && attr_scrolls(a, attrs, "overflow-y"))
+    || (!upright && attr_scrolls(a, attrs, "overflow-x"))
+}
+
+// ---------------------------------------------------------------------------
+// Static value / style helpers (`v_sval`, `v_style_word`, `v_style_val`, `v_read_style`)
+// ---------------------------------------------------------------------------
+
+pub fn v_sval(g: eg::Gen, a: ast::AstArena, eid: u32) -> SV with { Alloc } {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len { return sv_none() }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_STR || e.kind == ast::EX_DIM || e.kind == ast::EX_COLOR || e.kind == ast::EX_BARE {
+    return sv_str(ast::ast_slice(a, e.text))
+  }
+  if e.kind == ast::EX_NUM { return sv_num(ast::ast_slice(a, e.text)) }
+  if e.kind == ast::EX_BOOL { return sv_bool(e.bval) }
+  if e.kind == ast::EX_UNARY && dg::slice_eq(ast::ast_slice(a, e.text), "-") {
+    let au = e.a as usize
+    if au < a.exprs.len && a.exprs[au].kind == ast::EX_NUM {
+      let mut s = StrBuf::new(); s.push_byte(45); s.push_str(ast::ast_slice(a, a.exprs[au].text))
+      return SV { kind: SV_NUM, s: s, b: false }
+    }
+    return sv_none()
+  }
+  if e.kind == ast::EX_TPL {
+    let mut s = StrBuf::new()
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len {
+        if a.tpl_elems[ti].is_code { s.free(); return sv_none() }
+        s.push_str(ast::ast_slice(a, a.tpl_elems[ti].text))
+      }
+      i = i + 1
+    }
+    return SV { kind: SV_STR, s: s, b: false }
+  }
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if eg::g_lookup_kind(g, n) == eg::K_NONE && !tb::is_global(n) { return sv_str(n) }
+  }
+  sv_none()
+}
+
+pub fn v_style_word(g: eg::Gen, a: ast::AstArena, eid: u32) -> SV with { Alloc } {
+  let u = eid as usize
+  if eid != ast::NO_ID && u < a.exprs.len && a.exprs[u].kind == ast::EX_ID {
+    let n = ast::ast_slice(a, a.exprs[u].text)
+    if eg::g_lookup_kind(g, n) == eg::K_FUNC { return sv_str(n) }
+  }
+  v_sval(g, a, eid)
+}
+
+pub fn v_style_val(inout g: eg::Gen, prop: Slice<u8>, move v: SV) -> StrBuf with { Alloc } {
+  if v.kind == SV_NUM {
+    let s = mc::sb_of(v.s.as_slice()); v.drop()
+    if dg::slice_eq(s.as_slice(), "0") || tb::unitless(prop) { return s }
+    let mut o = StrBuf::with_cap(s.len() + 2); o.push_str(s.as_slice()); o.push_str("px"); s.free(); return o
+  }
+  if v.kind == SV_BOOL {
+    let b = v.b; v.drop()
+    return mc::sb_of(if b { "true" } else { "false" })
+  }
+  let s = mc::sb_of(v.s.as_slice()); v.drop()
+  let sl = s.as_slice()
+  if dg::slice_eq(prop, "animation") {
+    let mut i: usize = 0
+    while i < sl.len {
+      while i < sl.len && (sl[i] == 32 || sl[i] == 44) { i = i + 1 }
+      let start = i
+      while i < sl.len && sl[i] != 32 && sl[i] != 44 { i = i + 1 }
+      if start < i && i <= sl.len {
+        let w = sl[start..i]
+        if tb::keyframes(w).len > 0 { ec::css_add_frame(inout g.css, w) }
+      }
+    }
+  }
+  if tb::takes_color(prop) && tb::role(sl).len > 0 {
+    ec::css_add_role(inout g.css, sl)
+    let mut o = StrBuf::with_cap(sl.len + 7); o.push_str("var(--"); o.push_str(sl); o.push_byte(41)
+    s.free(); return o
+  }
+  s
+}
+
+/// Emit `self.read(&self.roleize(e, color))` without mutating AST.
+fn read_style_inner(inout g: eg::Gen, a: ast::AstArena, eid: u32, color: bool, depth: usize) -> StrBuf with { Alloc, Fs, Ffi } {
+  if depth > 48 || eid == ast::NO_ID { return ex::g_expr(inout g, a, eid) }
+  let u = eid as usize
+  if u >= a.exprs.len { return mc::sb_of("null") }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_NONE { return mc::sb_of("\"none\"") }
+  if e.kind == ast::EX_STR && color {
+    let s = ast::ast_slice(a, e.text)
+    if tb::role(s).len > 0 {
+      ec::css_add_role(inout g.css, s)
+      let mut o = StrBuf::with_cap(s.len + 9); o.push_str("\"var(--"); o.push_str(s); o.push_str(")\""); return o
+    }
+  }
+  if e.kind == ast::EX_COND {
+    let cj = ex::g_expr(inout g, a, e.a)
+    let tj = read_style_inner(inout g, a, e.b, color, depth + 1)
+    let ej = read_style_inner(inout g, a, e.c, color, depth + 1)
+    let mut o = StrBuf::new()
+    o.push_byte(40); o.push_str(cj.as_slice()); o.push_byte(63); o.push_str(tj.as_slice()); o.push_byte(58); o.push_str(ej.as_slice()); o.push_byte(41)
+    cj.free(); tj.free(); ej.free(); return o
+  }
+  if e.kind == ast::EX_BIN {
+    let op = ast::ast_slice(a, e.text)
+    if dg::slice_eq(op, "??") || dg::slice_eq(op, "||") || dg::slice_eq(op, "&&") {
+      let aj = read_style_inner(inout g, a, e.a, color, depth + 1)
+      let bj = read_style_inner(inout g, a, e.b, color, depth + 1)
+      let mut o = StrBuf::new()
+      o.push_byte(40); o.push_str(aj.as_slice()); o.push_str(op); o.push_str(bj.as_slice()); o.push_byte(41)
+      aj.free(); bj.free(); return o
+    }
+  }
+  ex::g_expr(inout g, a, eid)
+}
+
+pub fn v_read_style(inout g: eg::Gen, a: ast::AstArena, eid: u32, color: bool) -> StrBuf with { Alloc, Fs, Ffi } {
+  let ow = g.write_ok; let op = g.pure; let oc = g.can_await
+  g.write_ok = false; g.pure = false; g.can_await = false
+  let s = read_style_inner(inout g, a, eid, color, 0)
+  g.write_ok = ow; g.pure = op; g.can_await = oc
+  s
+}
+
+// ---------------------------------------------------------------------------
+// iframe_held, local_picture, v_prep, v_html_nodes, v_html_el
+// ---------------------------------------------------------------------------
+
+fn str_has_both_sandbox_words(s: Slice<u8>) -> bool {
+  let mut has_sc = false
+  let mut has_so = false
+  let mut i: usize = 0
+  while i < s.len {
+    while i < s.len && (s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 13) { i = i + 1 }
+    let start = i
+    while i < s.len && s[i] != 32 && s[i] != 9 && s[i] != 10 && s[i] != 13 { i = i + 1 }
+    if start < i && i <= s.len {
+      let w = s[start..i]
+      if dg::slice_eq(w, "allow-scripts") { has_sc = true }
+      if dg::slice_eq(w, "allow-same-origin") { has_so = true }
+    }
+  }
+  has_sc && has_so
+}
+
+fn v_iframe_held(inout g: eg::Gen, a: ast::AstArena, el: ast::ElRec) with { Alloc } {
+  let mut has_doc = false
+  let mut doc_pos = dg::pos_zero()
+  let mut sb_eid = ast::NO_ID
+  let mut sb_lone = false
+  let mut i: usize = 0
+  while i < el.attrs.len as usize {
+    let au = (el.attrs.off as usize) + i
+    if au < a.attrs.len {
+      let nm = ast::ast_slice(a, a.attrs[au].name)
+      if dg::slice_eq(nm, "srcdoc") && !has_doc {
+        has_doc = true; doc_pos = dg::pos_new(a.attrs[au].pos_line, a.attrs[au].pos_col)
+      }
+      if dg::slice_eq(nm, "sandbox") && sb_eid == ast::NO_ID { sb_eid = a.attrs[au].val }
+    }
+    i = i + 1
+  }
+  if !has_doc { return }
+  if sb_eid == ast::NO_ID && el.text_expr != ast::NO_ID {
+    let tu = el.text_expr as usize
+    if tu < a.exprs.len && a.exprs[tu].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[tu].text), "sandbox")
+      && eg::g_lookup_kind(g, "sandbox") == eg::K_NONE
+    { sb_lone = true }
+  }
+  if !sb_lone && sb_eid == ast::NO_ID {
+    eg::g_err(inout g, doc_pos, "H232",
+      "an `iframe` with `srcdoc` and no `sandbox` runs what it holds as this page itself: its storage, its calls, its signed-in person",
+      "add `sandbox` (nothing allowed), or `sandbox=\"allow-scripts\"` for a page that runs scripts apart from this one")
+    return
+  }
+  if sb_eid != ast::NO_ID {
+    let su = sb_eid as usize
+    if su < a.exprs.len {
+      if a.exprs[su].kind == ast::EX_BOOL && !a.exprs[su].bval {
+        eg::g_err(inout g, doc_pos, "H232",
+          "an `iframe` with `srcdoc` and no `sandbox` runs what it holds as this page itself: its storage, its calls, its signed-in person",
+          "add `sandbox` (nothing allowed), or `sandbox=\"allow-scripts\"` for a page that runs scripts apart from this one")
+      } else if a.exprs[su].kind == ast::EX_STR && str_has_both_sandbox_words(ast::ast_slice(a, a.exprs[su].text)) {
+        eg::g_err(inout g, doc_pos, "H232",
+          "`sandbox=\"allow-scripts allow-same-origin\"` with `srcdoc` lets what it holds take its sandbox off and run as this page",
+          "leave out `allow-same-origin`: `sandbox=\"allow-scripts\"` runs its scripts apart from this page")
+      }
+    }
+  }
+}
+
+fn v_local_picture(g: eg::Gen, name: Slice<u8>) -> bool with { Alloc, Fs, Ffi } {
+  if !g.assets.has_dir || name.len == 0 || name[0] == 47 || name[0] == 35 { return false }
+  let mut i: usize = 0
+  while i < name.len { if name[i] == 58 { return false }; i = i + 1 }
+  !asst::assets_public(g.assets, name)
+}
+
+fn kv_set_style(inout styles: Buf<tc::KVStr>, k: Slice<u8>, v: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < styles.len {
+    if dg::slice_eq(styles[i].key.as_slice(), k) {
+      let last = styles.len - 1
+      let mut j = i
+      while j < last {
+        let j1 = j + 1
+        if j < styles.len && j1 < styles.len {
+          let tk = mc::sb_of(styles[j1].key.as_slice())
+          let tv = mc::sb_of(styles[j1].val.as_slice())
+          styles[j].key.clear(); styles[j].key.push_str(tk.as_slice())
+          styles[j].val.clear(); styles[j].val.push_str(tv.as_slice())
+          tk.free(); tv.free()
+        }
+        j = j1
+      }
+      match styles.pop() { Some(x) => x.drop(), None => {} }
+      break
+    }
+    i = i + 1
+  }
+  styles.push(tc::KVStr { key: mc::sb_of(k), val: mc::sb_of(v) })
+}
+
+fn kv_has_key(xs: Slice<tc::KVStr>, k: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].key.as_slice(), k) { return true }; i = i + 1 }
+  false
+}
+
+fn dyns_has(ds: Slice<Dyn>, kind: u8, name: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < ds.len { if ds[i].kind == kind && dg::slice_eq(ds[i].name.as_slice(), name) { return true }; i = i + 1 }
+  false
+}
+
+fn is_group_name_ok(s: Slice<u8>) -> bool {
+  if s.len == 0 { return false }
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+    if !ok { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn placement_side(s: Slice<u8>) -> Slice<u8> {
+  if dg::slice_eq(s, "top") || dg::slice_eq(s, "bottom") || dg::slice_eq(s, "left") || dg::slice_eq(s, "right") { return s }
+  if dg::slice_eq(s, "top-start") { return "top span-right" }
+  if dg::slice_eq(s, "top-end") { return "top span-left" }
+  if dg::slice_eq(s, "bottom-start") { return "bottom span-right" }
+  if dg::slice_eq(s, "bottom-end") { return "bottom span-left" }
+  if dg::slice_eq(s, "left-start") { return "left span-bottom" }
+  if dg::slice_eq(s, "left-end") { return "left span-top" }
+  if dg::slice_eq(s, "right-start") { return "right span-bottom" }
+  if dg::slice_eq(s, "right-end") { return "right span-top" }
+  ""
+}
+
+fn is_own_tag_prop(a: ast::AstArena, el: ast::ElRec, el_tag: Slice<u8>, name: Slice<u8>) -> bool {
+  if dg::slice_eq(el_tag, "camera") { return dg::slice_eq(name, "on") || dg::slice_eq(name, "facing") || dg::slice_eq(name, "scan") }
+  if dg::slice_eq(el_tag, "video") && el_has_attr(a, el, "of") { return dg::slice_eq(name, "of") || dg::slice_eq(name, "screen") }
+  if dg::slice_eq(el_tag, "audio") || dg::slice_eq(el_tag, "video") {
+    return dg::slice_eq(name, "playing") || dg::slice_eq(name, "at") || dg::slice_eq(name, "rate")
+      || dg::slice_eq(name, "volume") || dg::slice_eq(name, "duration") || dg::slice_eq(name, "ended")
+  }
+  if dg::slice_eq(el_tag, "canvas") {
+    if el_has_attr(a, el, "boxes") || el_has_attr(a, el, "scene") {
+      return dg::slice_eq(name, "boxes") || dg::slice_eq(name, "scene") || dg::slice_eq(name, "camera")
+        || dg::slice_eq(name, "view") || dg::slice_eq(name, "tool") || dg::slice_eq(name, "render")
+        || dg::slice_eq(name, "samples") || dg::slice_eq(name, "sun") || dg::slice_eq(name, "exposure")
+    }
+    return el_has_attr(a, el, "layers") && (dg::slice_eq(name, "layers") || dg::slice_eq(name, "width") || dg::slice_eq(name, "height"))
+  }
+  if dg::slice_eq(el_tag, "reel") {
+    return dg::slice_eq(name, "clips") || dg::slice_eq(name, "layers") || dg::slice_eq(name, "sounds")
+      || dg::slice_eq(name, "at") || dg::slice_eq(name, "playing") || dg::slice_eq(name, "levels") || dg::slice_eq(name, "frame")
+  }
+  if dg::slice_eq(el_tag, "surface") {
+    return dg::slice_eq(name, "draw") || dg::slice_eq(name, "animate") || dg::slice_eq(name, "gl")
+      || dg::slice_eq(name, "typed") || dg::slice_eq(name, "composing") || dg::slice_eq(name, "caret")
+  }
+  tb::widget_prop(el_tag, name) != 0
+}
+
+linear struct PrepAttr {
+  name: StrBuf,
+  pos: dg::Pos,
+  expr_id: u32,
+  has_const: bool,
+  const_sv: SV,
+}
+
+impl PrepAttr {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.const_sv.drop() }
+}
+
+fn pa_expr(name: Slice<u8>, pos: dg::Pos, eid: u32) -> PrepAttr with { Alloc } {
+  PrepAttr { name: mc::sb_of(name), pos: pos, expr_id: eid, has_const: false, const_sv: sv_none() }
+}
+
+fn pa_const(name: Slice<u8>, pos: dg::Pos, move sv: SV) -> PrepAttr with { Alloc } {
+  PrepAttr { name: mc::sb_of(name), pos: pos, expr_id: ast::NO_ID, has_const: true, const_sv: sv }
+}
+
+fn is_non_text_input_type(v: Slice<u8>) -> bool {
+  dg::slice_eq(v, "checkbox") || dg::slice_eq(v, "radio") || dg::slice_eq(v, "range")
+    || dg::slice_eq(v, "file") || dg::slice_eq(v, "hidden") || dg::slice_eq(v, "color")
+    || dg::slice_eq(v, "date") || dg::slice_eq(v, "datetime-local") || dg::slice_eq(v, "month")
+    || dg::slice_eq(v, "time") || dg::slice_eq(v, "week") || dg::slice_eq(v, "number")
+    || dg::slice_eq(v, "submit") || dg::slice_eq(v, "reset") || dg::slice_eq(v, "button")
+    || dg::slice_eq(v, "image")
+}
+
+/// Words given with no quotes (`Pill quiet`), which name nothing: said, and true.
+pub fn v_unquoted(inout g: eg::Gen, a: ast::AstArena, eid: u32) -> bool with { Alloc } {
+  let u = eid as usize
+  if u >= a.exprs.len || a.exprs[u].kind != ast::EX_ID { return false }
+  let nm = ast::ast_slice(a, a.exprs[u].text)
+  if eg::g_lookup_kind(g, nm) != eg::K_NONE || tb::is_global(nm) { return false }
+  let mut msg = StrBuf::from_slice("unknown name `"); msg.push_str(nm); msg.push_byte(96)
+  let mut fix = StrBuf::from_slice("quote it: \""); fix.push_str(nm); fix.push_byte(34)
+  eg::g_err(inout g, dg::pos_new(a.exprs[u].pos_line, a.exprs[u].pos_col), "H020", msg.as_slice(), fix.as_slice())
+  msg.free(); fix.free()
+  true
+}
+
+pub fn v_prep(inout g: eg::Gen, a: ast::AstArena, el: ast::ElRec) -> Prep with { Alloc, Fs, Ffi } {
+  let el_tag = ast::ast_slice(a, el.tag)
+  let el_pos = dg::pos_new(el.pos_line, el.pos_col)
+  let ti = tb::tag(el_tag)
+  if !ti.found {
+    let fix = if dg::slice_eq(el_tag, "View") { "`view`" }
+      else if dg::slice_eq(el_tag, "Text") { "`text`" }
+      else if dg::slice_eq(el_tag, "img") { "`image`" }
+      else { "" }
+    let mut msg = StrBuf::new(); msg.push_str("unknown tag `"); msg.push_str(el_tag); msg.push_byte(96)
+    eg::g_err(inout g, el_pos, "H040", msg.as_slice(), fix); msg.free()
+    return prep_fail()
+  }
+  let tag = ti.html
+  if dg::slice_eq(tag, "iframe") { v_iframe_held(inout g, a, el) }
+  if dg::slice_eq(tag, "button") || dg::slice_eq(tag, "input") || dg::slice_eq(tag, "select") || dg::slice_eq(tag, "textarea") {
+    g.controls = true
+  }
+
+  let mut p = Prep {
+    ok: true, tag: mc::sb_of(tag), class_str: StrBuf::new(), attrs: Buf<tc::KVStr>::new(),
+    has_text: false, text: StrBuf::new(), dyn_text: ast::NO_ID,
+    dyns: Buf<Dyn>::new(), has_raw: false, raw: StrBuf::new(),
+    has_glass: false, glass: StrBuf::new(),
+  }
+
+  if dg::slice_eq(el_tag, "icon") {
+    if el.text_expr != ast::NO_ID {
+      let tu = el.text_expr as usize
+      if tu < a.exprs.len && a.exprs[tu].kind == ast::EX_STR {
+        let nm = ast::ast_slice(a, a.exprs[tu].text)
+        let body = ic::find(nm)
+        if body.len > 0 {
+          p.has_raw = true; p.raw.push_str(body)
+        } else {
+          let near = ic::near(nm)
+          let mut fix = StrBuf::new()
+          if near.len == 0 { fix.push_str("the names are Lucide's: lucide.dev/icons") }
+          else { fix.push_str("there is: "); let jn = mc::strbuf_join(near.as_slice(), ", "); fix.push_str(jn.as_slice()); jn.free() }
+          near.free()
+          let mut msg = StrBuf::new(); msg.push_str("no icon is called `"); msg.push_str(nm); msg.push_byte(96)
+          eg::g_err(inout g, el_pos, "H045", msg.as_slice(), fix.as_slice()); msg.free(); fix.free()
+        }
+      } else {
+        p.has_raw = true
+        p.dyns.push(Dyn { kind: DYN_REEL, name: mc::sb_of("icon"), prop: StrBuf::new(), expr_id: el.text_expr, pos: el_pos })
+      }
+    } else {
+      eg::g_err(inout g, el_pos, "H045", "an icon needs its name",
+        "icon \"camera\"; or a value: `icon glyph`, where the names it may be were written `icon(\"camera\")`")
+    }
+    p.attrs.push(tc::KVStr { key: mc::sb_of("viewBox"), val: mc::sb_of("0 0 24 24") })
+    p.attrs.push(tc::KVStr { key: mc::sb_of("fill"), val: mc::sb_of("none") })
+    p.attrs.push(tc::KVStr { key: mc::sb_of("stroke"), val: mc::sb_of("currentColor") })
+    p.attrs.push(tc::KVStr { key: mc::sb_of("stroke-width"), val: mc::sb_of("2") })
+    p.attrs.push(tc::KVStr { key: mc::sb_of("stroke-linecap"), val: mc::sb_of("round") })
+    p.attrs.push(tc::KVStr { key: mc::sb_of("stroke-linejoin"), val: mc::sb_of("round") })
+    p.attrs.push(tc::KVStr { key: mc::sb_of("aria-hidden"), val: mc::sb_of("true") })
+  }
+
+  // Parse base implied styles ("k:v;k2:v2")
+  let mut styles = Buf<tc::KVStr>::new()
+  defer { styles.free() }
+  let bs = ti.styles
+  let mut bi: usize = 0
+  while bi < bs.len {
+    let start = bi
+    while bi < bs.len && bs[bi] != 59 { bi = bi + 1 }
+    let mut col = start
+    while col < bi && bs[col] != 58 { col = col + 1 }
+    if col < bi && start < col && col + 1 <= bi && bi <= bs.len {
+      styles.push(tc::KVStr { key: mc::sb_of(bs[start..col]), val: mc::sb_of(bs[col + 1..bi]) })
+    }
+    bi = bi + 1
+  }
+
+  let mut attrs = Buf<PrepAttr>::new()
+  defer { attrs.free() }
+
+  // Positional text / lone word / image src
+  if el.text_expr != ast::NO_ID && !dg::slice_eq(el_tag, "icon") {
+    let tu = el.text_expr as usize
+    if tu < a.exprs.len {
+      let te = a.exprs[tu]
+      let lone_word = te.kind == ast::EX_ID && eg::g_lookup_kind(g, ast::ast_slice(a, te.text)) == eg::K_NONE
+        && (dg::slice_eq(ast::ast_slice(a, te.text), "glass") || dg::slice_eq(ast::ast_slice(a, te.text), "group")
+          || (dg::slice_eq(ast::ast_slice(a, te.text), "gl") && dg::slice_eq(el_tag, "surface"))
+          || tb::is_html_attr(el_tag, ast::ast_slice(a, te.text)))
+      if lone_word {
+        // (These two are written out: with no value the browser reads another meaning.)
+        let lw = ast::ast_slice(a, te.text)
+        let lone_sv = if dg::slice_eq(lw, "spellcheck") { sv_str("true") } else if dg::slice_eq(lw, "translate") { sv_str("yes") } else { sv_bool(true) }
+        attrs.push(pa_const(lw, dg::pos_new(te.pos_line, te.pos_col), move lone_sv))
+      } else if dg::slice_eq(tag, "img") && te.kind == ast::EX_STR && v_local_picture(g, ast::ast_slice(a, te.text)) {
+        g.pos = el_pos
+        let found = eg::g_asset(inout g, ast::ast_slice(a, te.text))
+        if found.ok {
+          attrs.push(pa_const("src", el_pos, move sv_str(found.url.as_slice())))
+          if found.has_size {
+            if !el_has_attr(a, el, "width") && !el_has_attr(a, el, "height") {
+              let mut ws = StrBuf::new(); ws.push_u64(found.w as u64)
+              let mut hs = StrBuf::new(); hs.push_u64(found.h as u64)
+              attrs.push(pa_const("width", el_pos, move sv_num(ws.as_slice())))
+              attrs.push(pa_const("height", el_pos, move sv_num(hs.as_slice())))
+              ws.free(); hs.free()
+            } else if !el_has_attr(a, el, "aspect-ratio") {
+              let mut ar = StrBuf::new(); ar.push_u64(found.w as u64); ar.push_str(" / "); ar.push_u64(found.h as u64)
+              attrs.push(pa_const("aspect-ratio", el_pos, move sv_str(ar.as_slice())))
+              ar.free()
+            }
+          }
+        }
+        found.drop()
+      } else if dg::slice_eq(tag, "img") {
+        attrs.push(pa_expr("src", el_pos, el.text_expr))
+      } else if tb::is_void(tag) {
+        let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(el_tag); msg.push_str("` has no text")
+        eg::g_err(inout g, el_pos, "H042", msg.as_slice(), "write `name=value`"); msg.free()
+      } else if v_unquoted(inout g, a, el.text_expr) {
+      } else {
+        let sv = v_sval(g, a, el.text_expr)
+        if sv.kind == SV_STR || sv.kind == SV_NUM {
+          p.has_text = true; p.text.push_str(sv.s.as_slice())
+        } else if sv.kind == SV_BOOL {
+          p.has_text = true; p.text.push_str(if sv.b { "true" } else { "false" })
+        } else {
+          p.dyn_text = el.text_expr
+        }
+        sv.drop()
+      }
+    }
+  }
+
+  // Expand `lines=N` shorthand
+  let mut ai: usize = 0
+  while ai < el.attrs.len as usize {
+    let au = (el.attrs.off as usize) + ai
+    if au < a.attrs.len {
+      let ar = a.attrs[au]
+      let nm = ast::ast_slice(a, ar.name)
+      let ap = dg::pos_new(ar.pos_line, ar.pos_col)
+      let own_lines = tb::widget_prop(el_tag, "lines") != 0
+      if dg::slice_eq(nm, "lines") && !own_lines && !tb::is_html_attr(el_tag, "lines") {
+        attrs.push(pa_const("display", ap, move sv_str("-webkit-box")))
+        attrs.push(pa_const("-webkit-box-orient", ap, move sv_str("vertical")))
+        attrs.push(pa_const("overflow", ap, move sv_str("hidden")))
+        attrs.push(pa_expr("-webkit-line-clamp", ap, ar.val))
+        attrs.push(pa_expr("line-clamp", ap, ar.val))
+      } else {
+        attrs.push(pa_expr(nm, ap, ar.val))
+      }
+    }
+    ai = ai + 1
+  }
+
+  let mut class_attr = StrBuf::new()
+  defer { class_attr.free() }
+  let mut marks = Buf<StrBuf>::new()
+  defer { marks.free() }
+
+  let mut idx: usize = 0
+  while idx < attrs.len {
+    let name_sb = mc::sb_of(attrs[idx].name.as_slice())
+    let name = name_sb.as_slice()
+    let ap = attrs[idx].pos
+    let eid = attrs[idx].expr_id
+    let mut sv = if attrs[idx].has_const {
+      SV { kind: attrs[idx].const_sv.kind, s: mc::sb_of(attrs[idx].const_sv.s.as_slice()), b: attrs[idx].const_sv.b }
+    } else {
+      // Apply keyword/spellcheck/translate/css-func coercion
+      let eu = eid as usize
+      if eid != ast::NO_ID && eu < a.exprs.len {
+        let ae = a.exprs[eu]
+        if ae.kind == ast::EX_ID && tb::keyword(name, ast::ast_slice(a, ae.text)) {
+          sv_str(ast::ast_slice(a, ae.text))
+        } else if ae.kind == ast::EX_NONE && tb::keyword(name, "none") {
+          sv_str("none")
+        } else if ae.kind == ast::EX_BOOL && dg::slice_eq(name, "spellcheck") {
+          sv_str(if ae.bval { "true" } else { "false" })
+        } else if ae.kind == ast::EX_BOOL && dg::slice_eq(name, "translate") {
+          sv_str(if ae.bval { "yes" } else { "no" })
+        } else if ae.kind == ast::EX_ID && tb::is_css(name) && !tb::is_html_attr(el_tag, name)
+          && eg::g_lookup_kind(g, ast::ast_slice(a, ae.text)) == eg::K_FUNC
+        {
+          sv_str(ast::ast_slice(a, ae.text))
+        } else {
+          v_sval(g, a, eid)
+        }
+      } else { sv_none() }
+    }
+
+    if dg::slice_eq(name, "group") {
+      if sv.kind == SV_BOOL && sv.b { marks.push(mc::sb_of("hg")) }
+      else if sv.kind == SV_STR && is_group_name_ok(sv.s.as_slice()) {
+        let mut mk = StrBuf::new(); mk.push_str("hg-"); mk.push_str(sv.s.as_slice()); marks.push(move mk)
+      } else {
+        eg::g_err(inout g, ap, "H043", "`group` is a lone word, or a plain name: `group=\"card\"`", "")
+      }
+      sv.drop(); name_sb.free(); idx = idx + 1; continue
+    }
+    if dg::slice_eq(name, "glass") {
+      if sv.kind == SV_BOOL && !sv.b {}
+      else if sv.kind == SV_BOOL && sv.b { p.has_glass = true; p.glass.clear(); p.glass.push_str("14") }
+      else if sv.kind == SV_NUM { p.has_glass = true; p.glass.clear(); p.glass.push_str(sv.s.as_slice()) }
+      else { eg::g_err(inout g, ap, "H041", "`glass` is written alone, or with how much blur", "glass, or glass=24") }
+      sv.drop(); name_sb.free(); idx = idx + 1; continue
+    }
+    if dg::slice_eq(el_tag, "popover") && dg::slice_eq(name, "on") {
+      if sv.kind == SV_STR && (dg::slice_eq(sv.s.as_slice(), "press") || dg::slice_eq(sv.s.as_slice(), "hover") || dg::slice_eq(sv.s.as_slice(), "context")) {
+        p.attrs.push(tc::KVStr { key: mc::sb_of("data-on"), val: mc::sb_of(sv.s.as_slice()) })
+      } else {
+        eg::g_err(inout g, ap, "H041", "this is not a way to open a popover", "on=\"hover\" or on=\"context\"; a press opens it when nothing is said")
+      }
+      sv.drop(); name_sb.free(); idx = idx + 1; continue
+    }
+    if (dg::slice_eq(el_tag, "popover") || dg::slice_eq(el_tag, "tip")) && dg::slice_eq(name, "placement") {
+      let side = if sv.kind == SV_STR { placement_side(sv.s.as_slice()) } else { "" }
+      if side.len > 0 {
+        if str_starts_with(side, "left") || str_starts_with(side, "right") { kv_set_style(inout styles, "margin", "0 6px") }
+        kv_set_style(inout styles, "position-area", side)
+      } else {
+        eg::g_err(inout g, ap, "H041", "this is not a placement", "placement=\"bottom-start\": top, bottom, left or right, with -start or -end if wanted")
+      }
+      sv.drop(); name_sb.free(); idx = idx + 1; continue
+    }
+    if dg::slice_eq(el_tag, "icon") && dg::slice_eq(name, "size") {
+      if sv.kind == SV_STR || sv.kind == SV_NUM {
+        p.attrs.push(tc::KVStr { key: mc::sb_of("width"), val: mc::sb_of(sv.s.as_slice()) })
+        p.attrs.push(tc::KVStr { key: mc::sb_of("height"), val: mc::sb_of(sv.s.as_slice()) })
+      } else {
+        p.dyns.push(Dyn { kind: DYN_ATTR, name: mc::sb_of("width"), prop: StrBuf::new(), expr_id: eid, pos: ap })
+        p.dyns.push(Dyn { kind: DYN_ATTR, name: mc::sb_of("height"), prop: StrBuf::new(), expr_id: eid, pos: ap })
+      }
+      sv.drop(); name_sb.free(); idx = idx + 1; continue
+    }
+
+    let own = is_own_tag_prop(a, el, el_tag, name)
+    let chords = dg::slice_eq(name, "keys") && (el_has_attr(a, el, "key") || el_has_attr(a, el, "keyup"))
+    let carried = dg::slice_eq(name, "drag")
+      || (dg::slice_eq(name, "kind") && el_has_attr(a, el, "drag"))
+      || (dg::slice_eq(name, "takes") && (el_has_attr(a, el, "dropped") || el_has_attr(a, el, "over")))
+      || (dg::slice_eq(name, "swipes") && el_has_attr(a, el, "swipe"))
+      || (dg::slice_eq(name, "wheels") && el_has_attr(a, el, "wheel"))
+      || (dg::slice_eq(name, "seen-margin") && el_has_attr(a, el, "seen"))
+
+    let is_tr_html = dg::slice_eq(name, "translate") && sv.kind == SV_STR && (dg::slice_eq(sv.s.as_slice(), "yes") || dg::slice_eq(sv.s.as_slice(), "no"))
+    if own || dg::slice_eq(name, "ref") || chords || carried {
+      p.dyns.push(Dyn { kind: DYN_REEL, name: mc::sb_of(name), prop: StrBuf::new(), expr_id: eid, pos: ap })
+    } else if tb::event(name).len > 0 && !(dg::slice_eq(name, "load") && !dg::slice_eq(tag, "img")) {
+      p.dyns.push(Dyn { kind: DYN_EVENT, name: mc::sb_of(name), prop: StrBuf::new(), expr_id: eid, pos: ap })
+    } else if tb::is_html_attr(el_tag, name) || is_tr_html {
+      if sv.kind == SV_BOOL && !sv.b {}
+      else if sv.kind == SV_BOOL && sv.b { p.attrs.push(tc::KVStr { key: mc::sb_of(name), val: StrBuf::new() }) }
+      else if (sv.kind == SV_STR || sv.kind == SV_NUM) && dg::slice_eq(name, "class") {
+        class_attr.clear(); class_attr.push_str(sv.s.as_slice())
+      } else if sv.kind == SV_STR && g.routed && dg::slice_eq(tag, "a") && dg::slice_eq(name, "href")
+        && str_starts_with(sv.s.as_slice(), "/") && !str_starts_with(sv.s.as_slice(), "/file/") && stays(a, el)
+      {
+        let mut to = StrBuf::new()
+        let hs = sv.s.as_slice()
+        if g.paths {
+          let mut k: usize = 0
+          while k < hs.len && hs[k] == 47 { k = k + 1 }
+          let rest = if k <= hs.len { hs[k..hs.len] } else { "" }
+          if rest.len == 0 || rest[0] == 63 || rest[0] == 35 { to.push_str("./"); to.push_str(rest) }
+          else { to.push_str(rest) }
+        } else {
+          to.push_byte(35); to.push_str(hs)
+        }
+        p.attrs.push(tc::KVStr { key: mc::sb_of(name), val: to })
+      } else if sv.kind == SV_STR || sv.kind == SV_NUM {
+        p.attrs.push(tc::KVStr { key: mc::sb_of(name), val: mc::sb_of(sv.s.as_slice()) })
+      } else {
+        p.dyns.push(Dyn { kind: DYN_ATTR, name: mc::sb_of(name), prop: StrBuf::new(), expr_id: eid, pos: ap })
+      }
+    } else if tb::is_css(name) {
+      let mut resolved = SV { kind: sv.kind, s: mc::sb_of(sv.s.as_slice()), b: sv.b }
+      if !attrs[idx].has_const && eid != ast::NO_ID {
+        let eu = eid as usize
+        if eu < a.exprs.len {
+          if a.exprs[eu].kind == ast::EX_NONE {
+            resolved.kind = SV_STR; resolved.s.clear(); resolved.s.push_str("none")
+          } else if a.exprs[eu].kind == ast::EX_ID && tb::takes_color(name) && tb::role(ast::ast_slice(a, a.exprs[eu].text)).len > 0 {
+            resolved.kind = SV_STR; resolved.s.clear(); resolved.s.push_str(ast::ast_slice(a, a.exprs[eu].text))
+          }
+        }
+      }
+      if resolved.kind != SV_NONE {
+        let val = v_style_val(inout g, name, move resolved)
+        kv_set_style(inout styles, name, val.as_slice())
+        val.free()
+      } else {
+        resolved.drop()
+        p.dyns.push(Dyn { kind: DYN_STYLE, name: mc::sb_of(name), prop: StrBuf::new(), expr_id: eid, pos: ap })
+      }
+    } else if dg::slice_eq(name, "swipes") {
+      eg::g_err(inout g, ap, "H181", NO_SWIPE_MSG, NO_SWIPE_FIX)
+    } else if dg::slice_eq(name, "wheels") {
+      eg::g_err(inout g, ap, "H195", NO_WHEEL_MSG, NO_WHEEL_FIX)
+    } else if dg::slice_eq(name, "seen-margin") {
+      eg::g_err(inout g, ap, "H219", NO_SEEN_MSG, NO_SEEN_FIX)
+    } else {
+      let h = tb::habit(name)
+      let mut fix = StrBuf::new()
+      if h.len > 0 { fix.push_str("write `"); fix.push_str(h); fix.push_byte(96) }
+      let mut msg = StrBuf::new(); msg.push_str("unknown attribute `"); msg.push_str(name); msg.push_str("` on `"); msg.push_str(el_tag); msg.push_byte(96)
+      eg::g_err(inout g, ap, "H041", msg.as_slice(), fix.as_slice())
+      msg.free(); fix.free()
+    }
+    sv.drop(); name_sb.free()
+    idx = idx + 1
+  }
+
+  // Glass defaults
+  if p.has_glass {
+    let mut bf = StrBuf::new(); bf.push_str("blur("); bf.push_str(p.glass.as_slice()); bf.push_str("px) saturate(1.7)")
+    if !kv_has_key(styles.as_slice(), "backdrop-filter") && !dyns_has(p.dyns.as_slice(), DYN_STYLE, "backdrop-filter") {
+      styles.push(tc::KVStr { key: mc::sb_of("backdrop-filter"), val: mc::sb_of(bf.as_slice()) })
+    }
+    bf.free()
+    if !kv_has_key(styles.as_slice(), "background") && !dyns_has(p.dyns.as_slice(), DYN_STYLE, "background") {
+      styles.push(tc::KVStr { key: mc::sb_of("background"), val: mc::sb_of("light-dark(#ffffff47,#2a2a3052)") })
+    }
+    if !kv_has_key(styles.as_slice(), "border") && !dyns_has(p.dyns.as_slice(), DYN_STYLE, "border") {
+      styles.push(tc::KVStr { key: mc::sb_of("border"), val: mc::sb_of("1px solid light-dark(#ffffffa6,#ffffff2e)") })
+    }
+    if !kv_has_key(styles.as_slice(), "box-shadow") && !dyns_has(p.dyns.as_slice(), DYN_STYLE, "box-shadow") {
+      styles.push(tc::KVStr { key: mc::sb_of("box-shadow"), val: mc::sb_of("inset 0 1px 0 #ffffff66,inset 0 -1px 1px #0000000f,0 10px 40px #00000029") })
+    }
+  }
+
+  // tabindex=0 for keyboard-enabled drawn widgets
+  let keyed = el_has_attr(a, el, "key") || el_has_attr(a, el, "keyup") || el_has_attr(a, el, "focus") || el_has_attr(a, el, "blur")
+  let tabbed = kv_has_key(p.attrs.as_slice(), "tabindex") || dyns_has(p.dyns.as_slice(), DYN_ATTR, "tabindex")
+  if keyed && !tabbed && (dg::slice_eq(el_tag, "canvas") || dg::slice_eq(el_tag, "surface") || dg::slice_eq(el_tag, "reel")) {
+    p.attrs.push(tc::KVStr { key: mc::sb_of("tabindex"), val: mc::sb_of("0") })
+  }
+
+  let mut classes = Buf<StrBuf>::new()
+  defer { classes.free() }
+  let mut si: usize = 0
+  while si < styles.len {
+    classes.push(ec::css_cls(inout g.css, "", styles[si].key.as_slice(), styles[si].val.as_slice()))
+    si = si + 1
+  }
+
+  // Pseudo/conditional style rules
+  let mut pi: usize = 0
+  while pi < el.pseudo.len as usize {
+    let pu = (el.pseudo.off as usize) + pi
+    if pu < a.pseudos.len {
+      let ps = ast::ast_slice(a, a.pseudos[pu].name)
+      let pa_list = a.pseudos[pu].attrs
+      let mut pai: usize = 0
+      while pai < pa_list.len as usize {
+        let pau = (pa_list.off as usize) + pai
+        if pau < a.attrs.len {
+          let ar = a.attrs[pau]
+          let anm = ast::ast_slice(a, ar.name)
+          let ap = dg::pos_new(ar.pos_line, ar.pos_col)
+          let vu = ar.val as usize
+          let is_blk = vu < a.exprs.len && a.exprs[vu].kind == ast::EX_BLOCK
+          let sv = if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_NONE { sv_str("none") } else { v_style_word(g, a, ar.val) }
+          if tb::is_css(anm) && sv.kind != SV_NONE {
+            let val = v_style_val(inout g, anm, move sv)
+            classes.push(ec::css_cls(inout g.css, ps, anm, val.as_slice()))
+            val.free()
+          } else if tb::is_css(anm) && !is_blk {
+            sv.drop()
+            let mut state_slug = StrBuf::new()
+            let mut k: usize = 0
+            let mut in_w = false
+            while k < ps.len {
+              let b = ps[k]
+              let alnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+              if alnum {
+                if !in_w && state_slug.len() > 0 { state_slug.push_byte(45) }
+                state_slug.push_byte(b); in_w = true
+              } else { in_w = false }
+              k = k + 1
+            }
+            let mut var = StrBuf::new(); var.push_str("--"); var.push_str(state_slug.as_slice()); var.push_byte(45); var.push_str(anm)
+            let mut refv = StrBuf::new(); refv.push_str("var("); refv.push_str(var.as_slice()); refv.push_byte(41)
+            classes.push(ec::css_cls(inout g.css, ps, anm, refv.as_slice()))
+            p.dyns.push(Dyn { kind: DYN_VAR, name: var, prop: mc::sb_of(anm), expr_id: ar.val, pos: ap })
+            state_slug.free(); refv.free()
+          } else {
+            sv.drop()
+            let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(ps); msg.push_str("` takes style properties")
+            let mut fix = StrBuf::new(); fix.push_str("a style and its value: `"); fix.push_str(ps); fix.push_str(" background=card`, `"); fix.push_str(ps); fix.push_str(" opacity=(busy ? 0.5 : 1)`")
+            eg::g_err(inout g, ap, "H043", msg.as_slice(), fix.as_slice()); msg.free(); fix.free()
+          }
+        }
+        pai = pai + 1
+      }
+    }
+    pi = pi + 1
+  }
+
+  if class_attr.len() > 0 { classes.push(mc::sb_of(class_attr.as_slice())) }
+  let mut mi: usize = 0
+  while mi < marks.len { classes.push(mc::sb_of(marks[mi].as_slice())); mi = mi + 1 }
+  let joined_cls = mc::strbuf_join(classes.as_slice(), " ")
+  p.class_str.push_str(joined_cls.as_slice()); joined_cls.free()
+
+  if dg::slice_eq(el_tag, "icon") && !kv_has_key(p.attrs.as_slice(), "width") && !dyns_has(p.dyns.as_slice(), DYN_ATTR, "width") {
+    p.attrs.push(tc::KVStr { key: mc::sb_of("width"), val: mc::sb_of("1em") })
+    p.attrs.push(tc::KVStr { key: mc::sb_of("height"), val: mc::sb_of("1em") })
+  }
+
+  if dg::slice_eq(p.tag.as_slice(), "input") || dg::slice_eq(p.tag.as_slice(), "textarea") {
+    let mut is_text_field = true
+    if dg::slice_eq(p.tag.as_slice(), "input") {
+      let mut k: usize = 0
+      while k < p.attrs.len {
+        if dg::slice_eq(p.attrs[k].key.as_slice(), "type") && is_non_text_input_type(p.attrs[k].val.as_slice()) {
+          is_text_field = false; break
+        }
+        k = k + 1
+      }
+    }
+    let has_autocap = kv_has_key(p.attrs.as_slice(), "autocapitalize") || dyns_has(p.dyns.as_slice(), DYN_ATTR, "autocapitalize")
+    if is_text_field && !has_autocap {
+      p.attrs.push(tc::KVStr { key: mc::sb_of("autocapitalize"), val: mc::sb_of("none") })
+    }
+  }
+  p
+}
+
+pub linear struct HtmlRes {
+  pub ok: bool,
+  pub html: StrBuf,
+}
+
+impl HtmlRes {
+  pub fn drop(move self) with { Alloc } { self.html.free() }
+}
+
+pub fn v_html_nodes(inout g: eg::Gen, a: ast::AstArena, ns: ast::ListRef, depth: usize) -> HtmlRes with { Alloc, Fs, Ffi } {
+  if depth > 64 { return HtmlRes { ok: false, html: StrBuf::new() } }
+  let mut o = StrBuf::new()
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu >= a.nodes.len || a.nodes[nu].kind != ast::ND_EL { o.free(); return HtmlRes { ok: false, html: StrBuf::new() } }
+    let eu = a.nodes[nu].expr1 as usize
+    if eu >= a.els.len { o.free(); return HtmlRes { ok: false, html: StrBuf::new() } }
+    let r = v_html_el(inout g, a, a.els[eu], depth + 1)
+    if !r.ok { r.drop(); o.free(); return HtmlRes { ok: false, html: StrBuf::new() } }
+    o.push_str(r.html.as_slice()); r.drop()
+    i = i + 1
+  }
+  HtmlRes { ok: true, html: o }
+}
+
+pub fn v_html_el(inout g: eg::Gen, a: ast::AstArena, el: ast::ElRec, depth: usize) -> HtmlRes with { Alloc, Fs, Ffi } {
+  let tag = ast::ast_slice(a, el.tag)
+  if tag.len > 0 && tag[0] >= 65 && tag[0] <= 90 { return HtmlRes { ok: false, html: StrBuf::new() } }
+  if dg::slice_eq(tag, "slot") || dg::slice_eq(tag, "popover") || dg::slice_eq(tag, "tip")
+    || dg::slice_eq(tag, "camera") || dg::slice_eq(tag, "surface") || dg::slice_eq(tag, "root")
+  { return HtmlRes { ok: false, html: StrBuf::new() } }
+  let p = v_prep(inout g, a, el)
+  if !p.ok || p.dyns.len > 0 || p.dyn_text != ast::NO_ID || p.has_glass {
+    p.drop(); return HtmlRes { ok: false, html: StrBuf::new() }
+  }
+  let kids = v_html_nodes(inout g, a, el.children, depth + 1)
+  if !kids.ok { kids.drop(); p.drop(); return HtmlRes { ok: false, html: StrBuf::new() } }
+  let mut o = open_tag(p)
+  if tb::is_void(p.tag.as_slice()) { kids.drop(); p.drop(); return HtmlRes { ok: true, html: o } }
+  if p.has_text { let et = esc(p.text.as_slice(), false); o.push_str(et.as_slice()); et.free() }
+  if p.has_raw { o.push_str(p.raw.as_slice()) }
+  o.push_str(kids.html.as_slice())
+  o.push_str("</"); o.push_str(p.tag.as_slice()); o.push_byte(62)
+  kids.drop(); p.drop()
+  HtmlRes { ok: true, html: o }
+}

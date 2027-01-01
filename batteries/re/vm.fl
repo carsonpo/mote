@@ -1,0 +1,1883 @@
+// Regular expression compiler, Pike VM, and lazy DFA over persistent raw memory.
+
+use "./parse.fl" as ps
+use "./raw.fl" as raw
+
+// ---- Instruction opcodes ----
+const OP_CHAR:  u32 = 0
+const OP_CLASS: u32 = 1
+const OP_MATCH: u32 = 2
+const OP_SPLIT: u32 = 3
+const OP_JMP:   u32 = 4
+const OP_SAVE:  u32 = 5
+const OP_CLEAR: u32 = 6
+const OP_MARK:  u32 = 7
+const OP_CHECK: u32 = 8
+const OP_LOOK:  u32 = 9
+
+/// What a pattern too large to run is told.
+pub const TOO_BIG: Slice<u8> = "this pattern is too large to run (a repetition such as `{1000}` over a long part makes it so): repeat fewer times, or repeat with `*` or `+`"
+
+pub const NONE_SLOT: u32 = 0xffffffff
+
+// ---- ReObj header slot indices (each 8 bytes) ----
+const RE_FLAGS:        u64 = 0
+const RE_GROUPS:       u64 = 8
+const RE_CAPS:         u64 = 16
+const RE_PROGRESS:     u64 = 24
+const RE_KEYS:         u64 = 32
+const RE_INSTS_PTR:    u64 = 40
+const RE_INSTS_LEN:    u64 = 48
+const RE_CL_PTR:       u64 = 56
+const RE_CL_LEN:       u64 = 64
+const RE_RANGES_PTR:   u64 = 72
+const RE_RANGES_LEN:   u64 = 80
+const RE_FIRST_PTR:    u64 = 88
+const RE_PREFIX_PTR:   u64 = 96
+const RE_PREFIX_LEN:   u64 = 104
+const RE_BASE_PTR:     u64 = 112
+const RE_INSIDE_PTR:   u64 = 120
+const RE_SLOTSIN_PTR:  u64 = 128
+const RE_NAMES_PTR:    u64 = 136
+const RE_NAMES_LEN:    u64 = 144
+const RE_CACHE_Q:      u64 = 152
+const RE_CACHE_F:      u64 = 160
+const RE_DFA_0:        u64 = 168
+const RE_DFA_1:        u64 = 176
+const RE_OBJ_BYTES:    usize = 184
+
+// Flag bits in RE_FLAGS
+const FL_I:         u64 = 1
+const FL_M:         u64 = 2
+const FL_S:         u64 = 4
+const FL_U:         u64 = 8
+const FL_G:         u64 = 16
+const FL_Y:         u64 = 32
+const FL_ANCHORED:  u64 = 64
+const FL_HAS_FIRST: u64 = 128
+const FL_WORD_EXT:  u64 = 256
+
+// CacheObj header offsets (112 bytes)
+const CA_STRIDE:    u64 = 0
+const CA_CL_SPARSE: u64 = 8
+const CA_CL_DENSE:  u64 = 16
+const CA_CL_PCS:    u64 = 24
+const CA_CL_SLOTS:  u64 = 32
+const CA_NL_SPARSE: u64 = 40
+const CA_NL_DENSE:  u64 = 48
+const CA_NL_PCS:    u64 = 56
+const CA_NL_SLOTS:  u64 = 64
+const CA_STACK:     u64 = 72 // RawBuf (24 bytes: 72, 80, 88)
+const CA_CUR:       u64 = 96
+const CA_BEST:      u64 = 104
+const CA_BYTES:     usize = 112
+
+// DfaObj header offsets (248 bytes)
+const DF_BOUNDS:     u64 = 0   // RawBuf u32 (24)
+const DF_KINDOF:     u64 = 24  // RawBuf u16 (24)
+const DF_ASCII:      u64 = 48  // ptr 128*2
+const DF_KINDS:      u64 = 56
+const DF_WORDS:      u64 = 64
+const DF_RESTART:    u64 = 72
+const DF_RESETS:     u64 = 80
+const DF_TAKES:      u64 = 88  // ptr n_insts * words * 8
+const DF_WORD:       u64 = 96  // ptr kinds
+const DF_LINEEND:    u64 = 104 // ptr kinds
+const DF_SEEN:       u64 = 112 // ptr n_insts
+const DF_STARTS:     u64 = 120 // ptr 16*4
+const DF_IDS_DATA:   u64 = 128 // RawBuf u32 (24)
+const DF_IDS_OFF:    u64 = 152 // RawBuf u32 (24)
+const DF_IDS_LEN:    u64 = 176 // RawBuf u32 (24)
+const DF_IDS_SLOTS:  u64 = 200 // RawBuf u32 (24)
+const DF_TABLE:      u64 = 224 // RawBuf u32 (24)
+const DF_BYTES:      usize = 248
+
+const DFA_DEAD:    u32 = 0x7fffffff
+const DFA_MATCHED: u32 = 0x80000000
+const CTX_AT_START:   u8 = 1
+const CTX_AFTER_WORD: u8 = 2
+const CTX_AFTER_LINE: u8 = 4
+const CTX_SEEN:       u8 = 8
+
+// ---- Compilation helpers ----
+
+struct Inst {
+  op: u32,
+  a: u32,
+  b: u32,
+}
+
+struct ClassMeta {
+  ascii_lo: u64,
+  ascii_hi: u64,
+  r_off: u32,
+  r_len: u32,
+}
+
+fn ast_size(pr: ps::ParseRes, nid: u32) -> u64 {
+  let u = nid as usize
+  if u >= pr.nodes.len { return 0 }
+  let n = pr.nodes[u]
+  if n.kind == ps::NK_EMPTY { return 0 }
+  if n.kind == ps::NK_CHAR || n.kind == ps::NK_CLASS || n.kind == ps::NK_LOOK { return 1 }
+  if n.kind == ps::NK_CAP { return ast_size(pr, n.b) + 2 }
+  if n.kind == ps::NK_CAT {
+    let mut sum: u64 = 0
+    let mut i: usize = 0
+    while i < (n.b as usize) {
+      let ci = (n.a as usize) + i
+      if ci < pr.children.len { sum = sum + ast_size(pr, pr.children[ci]) }
+      if sum > (ps::LIMIT as u64) * 2 { return sum }
+      i = i + 1
+    }
+    return sum
+  }
+  if n.kind == ps::NK_ALT {
+    let mut sum: u64 = 0
+    let mut i: usize = 0
+    while i < (n.b as usize) {
+      let ci = (n.a as usize) + i
+      if ci < pr.children.len { sum = sum + ast_size(pr, pr.children[ci]) + 2 }
+      if sum > (ps::LIMIT as u64) * 2 { return sum }
+      i = i + 1
+    }
+    return sum
+  }
+  if n.kind == ps::NK_REP {
+    let one = ast_size(pr, n.a) + 4
+    let times: u64 = if n.c == 0xffffffff { (n.b as u64) + 1 } else if n.c == 0 { 1 } else { n.c as u64 }
+    if times > 0 && one > ((ps::LIMIT as u64) * 2) / times { return (ps::LIMIT as u64) * 2 }
+    return one * times
+  }
+  0
+}
+
+fn ast_too_large(pr: ps::ParseRes, nid: u32) -> i64 {
+  let u = nid as usize
+  if u >= pr.nodes.len { return -1 }
+  let n = pr.nodes[u]
+  if n.kind == ps::NK_CAP { return ast_too_large(pr, n.b) }
+  if n.kind == ps::NK_CAT || n.kind == ps::NK_ALT {
+    let mut i: usize = 0
+    while i < (n.b as usize) {
+      let ci = (n.a as usize) + i
+      if ci < pr.children.len {
+        let r = ast_too_large(pr, pr.children[ci])
+        if r >= 0 { return r }
+      }
+      i = i + 1
+    }
+    return -1
+  }
+  if n.kind == ps::NK_REP {
+    let r = ast_too_large(pr, n.a)
+    if r >= 0 { return r }
+    if ast_size(pr, nid) > (ps::LIMIT as u64) { return n.d as i64 }
+  }
+  -1
+}
+
+struct CapBounds {
+  lo: u32,
+  hi: u32,
+}
+
+fn ast_has_caps(pr: ps::ParseRes, nid: u32, inout cb: CapBounds) {
+  let u = nid as usize
+  if u >= pr.nodes.len { return }
+  let n = pr.nodes[u]
+  if n.kind == ps::NK_CAP {
+    if n.a < cb.lo { cb.lo = n.a }
+    if n.a > cb.hi { cb.hi = n.a }
+    ast_has_caps(pr, n.b, inout cb)
+  } else if n.kind == ps::NK_CAT || n.kind == ps::NK_ALT {
+    let mut i: usize = 0
+    while i < (n.b as usize) {
+      let ci = (n.a as usize) + i
+      if ci < pr.children.len { ast_has_caps(pr, pr.children[ci], inout cb) }
+      i = i + 1
+    }
+  } else if n.kind == ps::NK_REP {
+    ast_has_caps(pr, n.a, inout cb)
+  }
+}
+
+fn ast_nullable(pr: ps::ParseRes, nid: u32) -> bool {
+  let u = nid as usize
+  if u >= pr.nodes.len { return true }
+  let n = pr.nodes[u]
+  if n.kind == ps::NK_EMPTY || n.kind == ps::NK_LOOK { return true }
+  if n.kind == ps::NK_CHAR || n.kind == ps::NK_CLASS { return false }
+  if n.kind == ps::NK_CAP { return ast_nullable(pr, n.b) }
+  if n.kind == ps::NK_CAT {
+    let mut i: usize = 0
+    while i < (n.b as usize) {
+      let ci = (n.a as usize) + i
+      if ci < pr.children.len && !ast_nullable(pr, pr.children[ci]) { return false }
+      i = i + 1
+    }
+    return true
+  }
+  if n.kind == ps::NK_ALT {
+    let mut i: usize = 0
+    while i < (n.b as usize) {
+      let ci = (n.a as usize) + i
+      if ci < pr.children.len && ast_nullable(pr, pr.children[ci]) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if n.kind == ps::NK_REP {
+    return n.b == 0 || ast_nullable(pr, n.a)
+  }
+  false
+}
+
+linear struct Comp {
+  insts: Buf<Inst>,
+  classes: Buf<ClassMeta>,
+  ranges: Buf<ps::Range>,
+  progress: u32,
+  overflow: bool,
+}
+
+impl Comp {
+  fn drop(move self) with { Alloc } {
+    self.insts.free()
+    self.classes.free()
+    self.ranges.free()
+  }
+}
+
+fn c_push(inout c: Comp, inst: Inst) -> u32 with { Alloc } {
+  if c.overflow || c.insts.len >= ps::LIMIT {
+    c.overflow = true
+    return 0
+  }
+  let id = c.insts.len as u32
+  c.insts.push(inst)
+  id
+}
+
+fn c_patch(inout c: Comp, at: u32, to: u32, second: bool) {
+  let u = at as usize
+  if u >= c.insts.len { return }
+  if c.insts[u].op == OP_SPLIT {
+    if second { c.insts[u].b = to } else { c.insts[u].a = to }
+  } else if c.insts[u].op == OP_JMP {
+    c.insts[u].a = to
+  }
+}
+
+fn pass_open(inout c: Comp, cap_lo: u32, cap_hi: u32, check_empty: bool) -> u32 with { Alloc } {
+  let slot = c.progress
+  if check_empty {
+    c.progress = c.progress + 1
+    let _ = c_push(inout c, Inst { op: OP_MARK, a: slot, b: 0 })
+  }
+  if cap_lo <= cap_hi {
+    let _ = c_push(inout c, Inst { op: OP_CLEAR, a: 2 * cap_lo, b: 2 * cap_hi + 2 })
+  }
+  slot
+}
+
+fn c_pass(inout c: Comp, pr: ps::ParseRes, nid: u32, cap_lo: u32, cap_hi: u32, check_empty: bool) with { Alloc } {
+  let slot = pass_open(inout c, cap_lo, cap_hi, check_empty)
+  c_node(inout c, pr, nid)
+  if check_empty {
+    let _ = c_push(inout c, Inst { op: OP_CHECK, a: slot, b: 0 })
+  }
+}
+
+// What calls itself for the parts of a part is split by kind, each small: what the engine lets a
+// pattern nest is what their frames take of its stack.
+@noinline
+fn c_class(inout c: Comp, pr: ps::ParseRes, n: ps::AstNode) with { Alloc } {
+  let roff = n.a as usize
+  let rlen = n.b as usize
+  if rlen == 1 && roff < pr.ranges.len && pr.ranges[roff].a == pr.ranges[roff].b {
+    let _ = c_push(inout c, Inst { op: OP_CHAR, a: pr.ranges[roff].a, b: 0 })
+    return
+  }
+  let out_off = c.ranges.len as u32
+  let mut alo: u64 = 0
+  let mut ahi: u64 = 0
+  let mut k: usize = 0
+  while k < rlen {
+    let ri = roff + k
+    if ri < pr.ranges.len {
+      let rg = pr.ranges[ri]
+      c.ranges.push(rg)
+      if rg.a < 128 {
+        let lim = if rg.b < 127 { rg.b } else { 127 }
+        let mut ch = rg.a
+        while ch <= lim {
+          if ch < 64 { alo = alo | ((1 as u64) << (ch as u64)) }
+          else { ahi = ahi | ((1 as u64) << ((ch - 64) as u64)) }
+          ch = ch + 1
+        }
+      }
+    }
+    k = k + 1
+  }
+  let cid = c.classes.len as u32
+  c.classes.push(ClassMeta { ascii_lo: alo, ascii_hi: ahi, r_off: out_off, r_len: rlen as u32 })
+  let _ = c_push(inout c, Inst { op: OP_CLASS, a: cid, b: 0 })
+  return
+}
+
+@noinline
+fn c_cat(inout c: Comp, pr: ps::ParseRes, n: ps::AstNode) with { Alloc } {
+  let mut i: usize = 0
+  while i < (n.b as usize) {
+    let ci = (n.a as usize) + i
+    if ci < pr.children.len { c_node(inout c, pr, pr.children[ci]) }
+    if c.overflow { return }
+    i = i + 1
+  }
+  return
+}
+
+@noinline
+fn c_alt(inout c: Comp, pr: ps::ParseRes, n: ps::AstNode) with { Alloc } {
+  let mut ends = Buf<u32>::new()
+  let cnt = n.b as usize
+  let mut i: usize = 0
+  while i < cnt {
+    let ci = (n.a as usize) + i
+    let child = if ci < pr.children.len { pr.children[ci] } else { 0 }
+    if i + 1 < cnt {
+      let sp = c_push(inout c, Inst { op: OP_SPLIT, a: 0, b: 0 })
+      c_patch(inout c, sp, sp + 1, false)
+      c_node(inout c, pr, child)
+      ends.push(c_push(inout c, Inst { op: OP_JMP, a: 0, b: 0 }))
+      let nxt = c.insts.len as u32
+      c_patch(inout c, sp, nxt, true)
+    } else {
+      c_node(inout c, pr, child)
+    }
+    if c.overflow { ends.free(); return }
+    i = i + 1
+  }
+  let end_pc = c.insts.len as u32
+  i = 0
+  while i < ends.len { c_patch(inout c, ends[i], end_pc, false); i = i + 1 }
+  ends.free()
+  return
+}
+
+@noinline
+fn c_rep(inout c: Comp, pr: ps::ParseRes, n: ps::AstNode) with { Alloc } {
+  let mut cb = CapBounds { lo: 0xffffffff, hi: 0 }
+  ast_has_caps(pr, n.a, inout cb)
+  let chk = ast_nullable(pr, n.a)
+  let mut k: u32 = 0
+  while k < n.b {
+    c_pass(inout c, pr, n.a, cb.lo, cb.hi, false)
+    if c.overflow { return }
+    k = k + 1
+  }
+  if n.c == 0xffffffff {
+    let sp = c_push(inout c, Inst { op: OP_SPLIT, a: 0, b: 0 })
+    c_pass(inout c, pr, n.a, cb.lo, cb.hi, chk)
+    let _ = c_push(inout c, Inst { op: OP_JMP, a: sp, b: 0 })
+    let out_pc = c.insts.len as u32
+    let a = if n.flag { sp + 1 } else { out_pc }
+    let b = if n.flag { out_pc } else { sp + 1 }
+    c_patch(inout c, sp, a, false)
+    c_patch(inout c, sp, b, true)
+  } else {
+    let mut splits = Buf<u32>::new()
+    k = n.b
+    while k < n.c {
+      let sp = c_push(inout c, Inst { op: OP_SPLIT, a: 0, b: 0 })
+      splits.push(sp)
+      c_pass(inout c, pr, n.a, cb.lo, cb.hi, chk)
+      if c.overflow { splits.free(); return }
+      k = k + 1
+    }
+    let out_pc = c.insts.len as u32
+    let mut si: usize = 0
+    while si < splits.len {
+      let sp = splits[si]
+      let a = if n.flag { sp + 1 } else { out_pc }
+      let b = if n.flag { out_pc } else { sp + 1 }
+      c_patch(inout c, sp, a, false)
+      c_patch(inout c, sp, b, true)
+      si = si + 1
+    }
+    splits.free()
+  }
+}
+
+@noinline
+fn c_node(inout c: Comp, pr: ps::ParseRes, nid: u32) with { Alloc } {
+  let u = nid as usize
+  if c.overflow || u >= pr.nodes.len { return }
+  let n = pr.nodes[u]
+  if n.kind == ps::NK_CAT { c_cat(inout c, pr, n) }
+  else if n.kind == ps::NK_ALT { c_alt(inout c, pr, n) }
+  else if n.kind == ps::NK_REP { c_rep(inout c, pr, n) }
+  else if n.kind == ps::NK_CAP {
+    let _ = c_push(inout c, Inst { op: OP_SAVE, a: 2 * n.a, b: 0 })
+    c_node(inout c, pr, n.b)
+    let _ = c_push(inout c, Inst { op: OP_SAVE, a: 2 * n.a + 1, b: 0 })
+  }
+  else if n.kind == ps::NK_CLASS { c_class(inout c, pr, n) }
+  else if n.kind == ps::NK_CHAR { let _ = c_push(inout c, Inst { op: OP_CHAR, a: n.a, b: 0 }) }
+  else if n.kind == ps::NK_LOOK { let _ = c_push(inout c, Inst { op: OP_LOOK, a: n.a, b: 0 }) }
+}
+
+fn lead_byte(c: u32) -> u8 {
+  if c <= 0x7f { return c as u8 }
+  if c <= 0x7ff { return (0xc0 | (c >> 6)) as u8 }
+  if c <= 0xffff { return (0xe0 | (c >> 12)) as u8 }
+  (0xf0 | (c >> 18)) as u8
+}
+
+// ---- Compilation entry point ----
+
+pub linear struct CompileOut {
+  pub ok: bool,
+  pub handle: u64,
+  pub err_at: usize,
+  pub err_end: usize,
+  pub err_in_flags: bool,
+  pub err_msg: Buf<u8>,
+  pub err_what: Buf<u8>,
+}
+
+impl CompileOut {
+  pub fn drop(move self) with { Alloc } {
+    self.err_msg.free()
+    self.err_what.free()
+  }
+}
+
+fn compile_err(pattern: Slice<u8>, at: usize, end: usize, in_flags: bool, what: Slice<u8>) -> CompileOut with { Alloc } {
+  let mut msg = Buf<u8>::new()
+  ps::format_err_msg(pattern, at, in_flags, what, inout msg)
+  let mut wb = Buf<u8>::with_cap(what.len)
+  wb.extend_slice(what)
+  CompileOut { ok: false, handle: 0, err_at: at, err_end: end, err_in_flags: in_flags, err_msg: msg, err_what: wb }
+}
+
+/// Where a pattern that reads right is too large to run (its first repetition that makes it so), or -1.
+pub fn too_big_at(pr: ps::ParseRes) -> i64 with { Alloc } {
+  let tl = ast_too_large(pr, pr.root)
+  if tl >= 0 { return tl }
+  let mut c = Comp { insts: Buf<Inst>::new(), classes: Buf<ClassMeta>::new(), ranges: Buf<ps::Range>::new(), progress: 0, overflow: false }
+  let _ = c_push(inout c, Inst { op: OP_SAVE, a: 0, b: 0 })
+  c_node(inout c, pr, pr.root)
+  let _ = c_push(inout c, Inst { op: OP_SAVE, a: 1, b: 0 })
+  let _ = c_push(inout c, Inst { op: OP_MATCH, a: 0, b: 0 })
+  let over = c.overflow
+  c.drop()
+  if over { 0 } else { -1 }
+}
+
+fn compile_big_err(pattern: Slice<u8>, at: usize) -> CompileOut with { Alloc } {
+  let d = ps::decode_utf8(pattern, at)
+  let end = if d.ok { at + d.len } else { at }
+  compile_err(
+    pattern, at, end, false,
+    TOO_BIG,
+  )
+}
+
+pub fn re_compile(pattern: Slice<u8>, flags_in: Slice<u8>) -> CompileOut with { Alloc, Ffi } {
+  let pr = ps::parse_pattern(pattern, flags_in)
+  if !pr.ok {
+    let out = compile_err(pattern, pr.err_at, pr.err_end, pr.err_in_flags, pr.err_what.as_slice())
+    pr.drop()
+    return out
+  }
+  defer { pr.drop() }
+
+  let tl = ast_too_large(pr, pr.root)
+  if tl >= 0 {
+    return compile_big_err(pattern, tl as usize)
+  }
+
+  let mut c = Comp { insts: Buf<Inst>::new(), classes: Buf<ClassMeta>::new(), ranges: Buf<ps::Range>::new(), progress: 0, overflow: false }
+  defer { c.drop() }
+
+  let _ = c_push(inout c, Inst { op: OP_SAVE, a: 0, b: 0 })
+  c_node(inout c, pr, pr.root)
+  let _ = c_push(inout c, Inst { op: OP_SAVE, a: 1, b: 0 })
+  let _ = c_push(inout c, Inst { op: OP_MATCH, a: 0, b: 0 })
+  if c.overflow {
+    return compile_big_err(pattern, 0)
+  }
+
+  let n_insts = c.insts.len
+
+  // Compute states (base, inside, slots_in, keys)
+  let mut base = Buf<u32>::with_cap(n_insts)
+  let mut inside_from = Buf<u32>::with_cap(n_insts)
+  let mut inside_n = Buf<u32>::with_cap(n_insts)
+  let mut slots_in = Buf<u32>::new()
+  let mut open = Buf<u32>::new()
+  defer { base.free(); inside_from.free(); inside_n.free(); slots_in.free(); open.free() }
+
+  let mut keys: usize = 0
+  let mut i: usize = 0
+  while i < n_insts {
+    base.push(keys as u32)
+    let inst = c.insts[i]
+    let mut n: usize = 0
+    if inst.op == OP_MARK {
+      open.push(inst.a)
+    } else if inst.op == OP_CHECK {
+      if open.len > 0 { let _ = open.pop() }
+    } else if (inst.op == OP_SPLIT || inst.op == OP_JMP) && open.len > 0 {
+      if open.len > 12 { return compile_big_err(pattern, 0) }
+      n = open.len
+    }
+    inside_from.push(slots_in.len as u32)
+    inside_n.push(n as u32)
+    if n > 0 && open.len >= n {
+      let start = open.len - n
+      let mut k = start
+      while k < open.len { slots_in.push(open[k]); k = k + 1 }
+    }
+    keys = keys + ((1 as usize) << n)
+    if keys > ps::LIMIT * 8 { return compile_big_err(pattern, 0) }
+    i = i + 1
+  }
+
+  // Compute starts (first byte set, anchored, prefix)
+  let mut seen = Buf<u8>::with_cap(n_insts)
+  let mut st = Buf<u32>::new()
+  let mut first_set = [0 as u8; 256]
+  defer { seen.free(); st.free() }
+
+  i = 0
+  while i < n_insts { seen.push(0); i = i + 1 }
+  st.push(0)
+  let mut ok_first = true
+  while st.len > 0 {
+    let pc = st.pop() as usize
+    if pc >= n_insts || pc >= seen.len || seen[pc] != 0 { continue }
+    seen[pc] = 1
+    let inst = c.insts[pc]
+    if inst.op == OP_CHAR {
+      let lb = lead_byte(inst.a) as usize
+      if lb < 256 { first_set[lb] = 1 }
+    } else if inst.op == OP_CLASS {
+      let ci = inst.a as usize
+      if ci < c.classes.len {
+        let cm = c.classes[ci]
+        let mut rk: usize = 0
+        while rk < (cm.r_len as usize) {
+          let ri = (cm.r_off as usize) + rk
+          if ri < c.ranges.len {
+            let la = lead_byte(c.ranges[ri].a) as u32
+            let lb = lead_byte(c.ranges[ri].b) as u32
+            let mut b = la
+            while b <= lb && b < 256 {
+              first_set[b as usize] = 1
+              b = b + 1
+            }
+          }
+          rk = rk + 1
+        }
+      }
+    } else if inst.op == OP_MATCH {
+      ok_first = false
+    } else if inst.op == OP_SPLIT {
+      st.push(inst.b)
+      st.push(inst.a)
+    } else if inst.op == OP_JMP {
+      st.push(inst.a)
+    } else {
+      st.push((pc + 1) as u32)
+    }
+  }
+  let mut bi: usize = 0x80
+  while bi < 0xc0 { first_set[bi] = 0; bi = bi + 1 }
+  let mut any_false = false
+  bi = 0
+  while bi < 256 { if first_set[bi] == 0 { any_false = true; break }; bi = bi + 1 }
+  let has_first = ok_first && any_false
+
+  // Anchored check
+  i = 0
+  while i < n_insts && i < seen.len { seen[i] = 0; i = i + 1 }
+  st.clear()
+  st.push(0)
+  let mut anchored = true
+  while st.len > 0 {
+    let pc = st.pop() as usize
+    if pc >= n_insts || pc >= seen.len || seen[pc] != 0 { continue }
+    seen[pc] = 1
+    let inst = c.insts[pc]
+    if inst.op == OP_LOOK && inst.a == ps::LOOK_START {
+      let _ = 0
+    } else if inst.op == OP_SPLIT {
+      st.push(inst.a)
+      st.push(inst.b)
+    } else if inst.op == OP_JMP {
+      st.push(inst.a)
+    } else if inst.op == OP_SAVE || inst.op == OP_CLEAR || inst.op == OP_MARK || inst.op == OP_CHECK || inst.op == OP_LOOK {
+      st.push((pc + 1) as u32)
+    } else {
+      anchored = false
+    }
+  }
+
+  // Literal prefix
+  let mut prefix = Buf<u8>::new()
+  defer { prefix.free() }
+  let mut ppc: usize = 0
+  while ppc < n_insts {
+    let inst = c.insts[ppc]
+    if inst.op == OP_SAVE || inst.op == OP_CLEAR {
+      ppc = ppc + 1
+    } else if inst.op == OP_CHAR {
+      ps::push_utf8(inout prefix, inst.a)
+      ppc = ppc + 1
+    } else {
+      break
+    }
+  }
+  if prefix.len <= 1 { prefix.clear() }
+
+  // Pre-encode names wire format: name\0<u32 LE>
+  let mut names_wire = Buf<u8>::new()
+  defer { names_wire.free() }
+  i = 0
+  while i < pr.name_off.len && i < pr.name_len.len && i < pr.name_cap.len {
+    let no = pr.name_off[i]
+    let nl = pr.name_len[i]
+    if no <= pr.name_bytes.len && no + nl <= pr.name_bytes.len {
+      names_wire.extend_slice(pr.name_bytes.as_slice()[no..no + nl])
+    }
+    names_wire.push(0)
+    let cn = pr.name_cap[i]
+    names_wire.push((cn & 0xff) as u8)
+    names_wire.push(((cn >> 8) & 0xff) as u8)
+    names_wire.push(((cn >> 16) & 0xff) as u8)
+    names_wire.push(((cn >> 24) & 0xff) as u8)
+    i = i + 1
+  }
+
+  // Allocate persistent ReObj in raw linear memory
+  let h = raw::raw_alloc_bytes(RE_OBJ_BYTES)
+  raw::raw_zero_bytes(h, RE_OBJ_BYTES)
+
+  let mut fl: u64 = 0
+  if pr.flags.i { fl = fl | FL_I }
+  if pr.flags.m { fl = fl | FL_M }
+  if pr.flags.s { fl = fl | FL_S }
+  if pr.flags.u { fl = fl | FL_U }
+  if pr.flags.g { fl = fl | FL_G }
+  if pr.flags.y { fl = fl | FL_Y }
+  if anchored { fl = fl | FL_ANCHORED }
+  if has_first { fl = fl | FL_HAS_FIRST }
+  if pr.flags.u && pr.flags.i { fl = fl | FL_WORD_EXT }
+
+  let groups = pr.caps as usize
+  let caps = 2 * groups + 2
+
+  let insts_ptr = raw::raw_alloc_bytes(n_insts * 12)
+  i = 0
+  while i < n_insts {
+    let base_a = insts_ptr + ((i * 12) as u64)
+    Ffi.write_u32(base_a, c.insts[i].op)
+    Ffi.write_u32(base_a + 4, c.insts[i].a)
+    Ffi.write_u32(base_a + 8, c.insts[i].b)
+    i = i + 1
+  }
+
+  let cl_ptr = raw::raw_alloc_bytes(c.classes.len * 24)
+  i = 0
+  while i < c.classes.len {
+    let base_a = cl_ptr + ((i * 24) as u64)
+    Ffi.write_u64(base_a, c.classes[i].ascii_lo)
+    Ffi.write_u64(base_a + 8, c.classes[i].ascii_hi)
+    Ffi.write_u32(base_a + 16, c.classes[i].r_off)
+    Ffi.write_u32(base_a + 20, c.classes[i].r_len)
+    i = i + 1
+  }
+
+  let rg_ptr = raw::raw_alloc_bytes(c.ranges.len * 8)
+  i = 0
+  while i < c.ranges.len {
+    let base_a = rg_ptr + ((i * 8) as u64)
+    Ffi.write_u32(base_a, c.ranges[i].a)
+    Ffi.write_u32(base_a + 4, c.ranges[i].b)
+    i = i + 1
+  }
+
+  let first_ptr = if has_first { raw::raw_alloc_bytes(256) } else { 0 }
+  if has_first {
+    i = 0
+    while i < 256 { Ffi.write_u8(first_ptr + (i as u64), first_set[i]); i = i + 1 }
+  }
+
+  let pref_ptr = raw::raw_alloc_bytes(prefix.len)
+  i = 0
+  while i < prefix.len { Ffi.write_u8(pref_ptr + (i as u64), prefix[i]); i = i + 1 }
+
+  let base_ptr = raw::raw_alloc_bytes(n_insts * 4)
+  i = 0
+  while i < n_insts && i < base.len { Ffi.write_u32(base_ptr + ((i * 4) as u64), base[i]); i = i + 1 }
+
+  let inside_ptr = raw::raw_alloc_bytes(n_insts * 8)
+  i = 0
+  while i < n_insts && i < inside_from.len && i < inside_n.len {
+    Ffi.write_u32(inside_ptr + ((i * 8) as u64), inside_from[i])
+    Ffi.write_u32(inside_ptr + ((i * 8 + 4) as u64), inside_n[i])
+    i = i + 1
+  }
+
+  let sin_ptr = raw::raw_alloc_bytes(slots_in.len * 4)
+  i = 0
+  while i < slots_in.len { Ffi.write_u32(sin_ptr + ((i * 4) as u64), slots_in[i]); i = i + 1 }
+
+  let names_ptr = raw::raw_alloc_bytes(names_wire.len)
+  i = 0
+  while i < names_wire.len { Ffi.write_u8(names_ptr + (i as u64), names_wire[i]); i = i + 1 }
+
+  Ffi.write_u64(h + RE_FLAGS, fl)
+  Ffi.write_u64(h + RE_GROUPS, groups as u64)
+  Ffi.write_u64(h + RE_CAPS, caps as u64)
+  Ffi.write_u64(h + RE_PROGRESS, c.progress as u64)
+  Ffi.write_u64(h + RE_KEYS, keys as u64)
+  Ffi.write_u64(h + RE_INSTS_PTR, insts_ptr)
+  Ffi.write_u64(h + RE_INSTS_LEN, n_insts as u64)
+  Ffi.write_u64(h + RE_CL_PTR, cl_ptr)
+  Ffi.write_u64(h + RE_CL_LEN, c.classes.len as u64)
+  Ffi.write_u64(h + RE_RANGES_PTR, rg_ptr)
+  Ffi.write_u64(h + RE_RANGES_LEN, c.ranges.len as u64)
+  Ffi.write_u64(h + RE_FIRST_PTR, first_ptr)
+  Ffi.write_u64(h + RE_PREFIX_PTR, pref_ptr)
+  Ffi.write_u64(h + RE_PREFIX_LEN, prefix.len as u64)
+  Ffi.write_u64(h + RE_BASE_PTR, base_ptr)
+  Ffi.write_u64(h + RE_INSIDE_PTR, inside_ptr)
+  Ffi.write_u64(h + RE_SLOTSIN_PTR, sin_ptr)
+  Ffi.write_u64(h + RE_NAMES_PTR, names_ptr)
+  Ffi.write_u64(h + RE_NAMES_LEN, names_wire.len as u64)
+
+  CompileOut { ok: true, handle: h, err_at: 0, err_end: 0, err_in_flags: false, err_msg: Buf<u8>::new(), err_what: Buf<u8>::new() }
+}
+
+fn free_ptr(p: u64) with { Alloc } {
+  if p != 0 { __mem_free(p as usize) }
+}
+
+fn cache_free(ca: u64) with { Alloc, Ffi } {
+  if ca == 0 { return }
+  free_ptr(Ffi.read_u64(ca + CA_CL_SPARSE))
+  free_ptr(Ffi.read_u64(ca + CA_CL_DENSE))
+  free_ptr(Ffi.read_u64(ca + CA_CL_PCS))
+  free_ptr(Ffi.read_u64(ca + CA_CL_SLOTS))
+  free_ptr(Ffi.read_u64(ca + CA_NL_SPARSE))
+  free_ptr(Ffi.read_u64(ca + CA_NL_DENSE))
+  free_ptr(Ffi.read_u64(ca + CA_NL_PCS))
+  free_ptr(Ffi.read_u64(ca + CA_NL_SLOTS))
+  raw::raw_free(raw::raw_load_hdr(ca + CA_STACK))
+  free_ptr(Ffi.read_u64(ca + CA_CUR))
+  free_ptr(Ffi.read_u64(ca + CA_BEST))
+  free_ptr(ca)
+}
+
+fn dfa_free(df: u64) with { Alloc, Ffi } {
+  if df <= 1 { return }
+  raw::raw_free(raw::raw_load_hdr(df + DF_BOUNDS))
+  raw::raw_free(raw::raw_load_hdr(df + DF_KINDOF))
+  free_ptr(Ffi.read_u64(df + DF_ASCII))
+  free_ptr(Ffi.read_u64(df + DF_TAKES))
+  free_ptr(Ffi.read_u64(df + DF_WORD))
+  free_ptr(Ffi.read_u64(df + DF_LINEEND))
+  free_ptr(Ffi.read_u64(df + DF_SEEN))
+  free_ptr(Ffi.read_u64(df + DF_STARTS))
+  raw::raw_free(raw::raw_load_hdr(df + DF_IDS_DATA))
+  raw::raw_free(raw::raw_load_hdr(df + DF_IDS_OFF))
+  raw::raw_free(raw::raw_load_hdr(df + DF_IDS_LEN))
+  raw::raw_free(raw::raw_load_hdr(df + DF_IDS_SLOTS))
+  raw::raw_free(raw::raw_load_hdr(df + DF_TABLE))
+  free_ptr(df)
+}
+
+pub fn re_free(h: u64) with { Alloc, Ffi } {
+  if h == 0 { return }
+  free_ptr(Ffi.read_u64(h + RE_INSTS_PTR))
+  free_ptr(Ffi.read_u64(h + RE_CL_PTR))
+  free_ptr(Ffi.read_u64(h + RE_RANGES_PTR))
+  free_ptr(Ffi.read_u64(h + RE_FIRST_PTR))
+  free_ptr(Ffi.read_u64(h + RE_PREFIX_PTR))
+  free_ptr(Ffi.read_u64(h + RE_BASE_PTR))
+  free_ptr(Ffi.read_u64(h + RE_INSIDE_PTR))
+  free_ptr(Ffi.read_u64(h + RE_SLOTSIN_PTR))
+  free_ptr(Ffi.read_u64(h + RE_NAMES_PTR))
+  cache_free(Ffi.read_u64(h + RE_CACHE_Q))
+  cache_free(Ffi.read_u64(h + RE_CACHE_F))
+  dfa_free(Ffi.read_u64(h + RE_DFA_0))
+  dfa_free(Ffi.read_u64(h + RE_DFA_1))
+  free_ptr(h)
+}
+
+pub fn re_is_sticky(h: u64) -> bool with { Ffi } {
+  (Ffi.read_u64(h + RE_FLAGS) & FL_Y) != 0
+}
+
+pub fn re_group_count(h: u64) -> usize with { Ffi } {
+  Ffi.read_u64(h + RE_GROUPS) as usize
+}
+
+pub fn re_caps_count(h: u64) -> usize with { Ffi } {
+  Ffi.read_u64(h + RE_CAPS) as usize
+}
+
+pub fn re_names_ptr(h: u64) -> u64 with { Ffi } {
+  Ffi.read_u64(h + RE_NAMES_PTR)
+}
+
+pub fn re_names_len(h: u64) -> usize with { Ffi } {
+  Ffi.read_u64(h + RE_NAMES_LEN) as usize
+}
+
+// ---- Runtime text & class helpers ----
+
+fn txt_decode(t_ptr: u64, t_len: usize, i: usize) -> ps::DecodedCh with { Ffi } {
+  if i >= t_len { return ps::DecodedCh { ok: false, cp: 0, len: 0 } }
+  let b = Ffi.read_u8(t_ptr + (i as u64)) as u32
+  if b < 0x80 { return ps::DecodedCh { ok: true, cp: b, len: 1 } }
+  if b < 0xe0 {
+    if i + 1 < t_len {
+      let c1 = (Ffi.read_u8(t_ptr + ((i + 1) as u64)) & 0x3f) as u32
+      return ps::DecodedCh { ok: true, cp: ((b & 0x1f) << 6) | c1, len: 2 }
+    }
+    return ps::DecodedCh { ok: true, cp: b, len: 1 }
+  }
+  if b < 0xf0 {
+    if i + 2 < t_len {
+      let c1 = (Ffi.read_u8(t_ptr + ((i + 1) as u64)) & 0x3f) as u32
+      let c2 = (Ffi.read_u8(t_ptr + ((i + 2) as u64)) & 0x3f) as u32
+      return ps::DecodedCh { ok: true, cp: ((b & 0x0f) << 12) | (c1 << 6) | c2, len: 3 }
+    }
+    return ps::DecodedCh { ok: true, cp: b, len: 1 }
+  }
+  if i + 3 < t_len {
+    let c1 = (Ffi.read_u8(t_ptr + ((i + 1) as u64)) & 0x3f) as u32
+    let c2 = (Ffi.read_u8(t_ptr + ((i + 2) as u64)) & 0x3f) as u32
+    let c3 = (Ffi.read_u8(t_ptr + ((i + 3) as u64)) & 0x3f) as u32
+    return ps::DecodedCh { ok: true, cp: ((b & 0x07) << 18) | (c1 << 12) | (c2 << 6) | c3, len: 4 }
+  }
+  ps::DecodedCh { ok: true, cp: b, len: 1 }
+}
+
+fn txt_before(t_ptr: u64, t_len: usize, i: usize) -> i32 with { Ffi } {
+  if i == 0 || i > t_len { return -1 }
+  let mut k = i - 1
+  while k > 0 && (Ffi.read_u8(t_ptr + (k as u64)) & 0xc0) == 0x80 {
+    k = k - 1
+  }
+  let d = txt_decode(t_ptr, t_len, k)
+  if d.ok { return d.cp as i32 }
+  -1
+}
+
+fn is_char_boundary(t_ptr: u64, t_len: usize, at: usize) -> bool with { Ffi } {
+  if at == 0 || at == t_len { return true }
+  if at > t_len { return false }
+  (Ffi.read_u8(t_ptr + (at as u64)) & 0xc0) != 0x80
+}
+
+fn next_boundary(t_ptr: u64, t_len: usize, at_in: usize) -> i64 with { Ffi } {
+  if at_in > t_len { return -1 }
+  let mut at = at_in
+  while at < t_len && (Ffi.read_u8(t_ptr + (at as u64)) & 0xc0) == 0x80 {
+    at = at + 1
+  }
+  at as i64
+}
+
+fn is_word_cp(cp: i32, word_ext: bool) -> bool {
+  if cp < 0 { return false }
+  if cp < 128 {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || cp == 95 || (cp >= 97 && cp <= 122)
+  }
+  if word_ext && (cp == 0x17f || cp == 0x212a) { return true }
+  false
+}
+
+fn class_has(cl_ptr: u64, rg_ptr: u64, cid: u32, cp: u32) -> bool with { Ffi } {
+  let base = cl_ptr + ((cid as u64) * 24)
+  if cp < 128 {
+    if cp < 64 {
+      return ((Ffi.read_u64(base) >> (cp as u64)) & 1) == 1
+    }
+    return ((Ffi.read_u64(base + 8) >> ((cp - 64) as u64)) & 1) == 1
+  }
+  let roff = Ffi.read_u32(base + 16) as usize
+  let rlen = Ffi.read_u32(base + 20) as usize
+  let mut lo: usize = 0
+  let mut hi = rlen
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let ra = rg_ptr + (((roff + mid) * 8) as u64)
+    let a = Ffi.read_u32(ra)
+    if cp < a {
+      hi = mid
+    } else {
+      let b = Ffi.read_u32(ra + 4)
+      if cp > b { lo = mid + 1 }
+      else { return true }
+    }
+  }
+  false
+}
+
+fn prog_look(word_ext: bool, lk: u32, t_ptr: u64, t_len: usize, at: usize) -> bool with { Ffi } {
+  if lk == ps::LOOK_START { return at == 0 }
+  if lk == ps::LOOK_END { return at == t_len }
+  if lk == ps::LOOK_LINE_START {
+    if at == 0 { return true }
+    let b = txt_before(t_ptr, t_len, at)
+    return b >= 0 && ps::is_line_end(b as u32)
+  }
+  if lk == ps::LOOK_LINE_END {
+    if at == t_len { return true }
+    let d = txt_decode(t_ptr, t_len, at)
+    return d.ok && ps::is_line_end(d.cp)
+  }
+  let bw = is_word_cp(txt_before(t_ptr, t_len, at), word_ext)
+  let d = txt_decode(t_ptr, t_len, at)
+  let aw = is_word_cp(if d.ok { d.cp as i32 } else { -1 }, word_ext)
+  let is_b = bw != aw
+  if lk == ps::LOOK_WORD { return is_b }
+  !is_b
+}
+
+fn prog_skip(h: u64, t_ptr: u64, t_len: usize, at: usize) -> i64 with { Ffi } {
+  let plen = Ffi.read_u64(h + RE_PREFIX_LEN) as usize
+  if plen > 0 {
+    let pptr = Ffi.read_u64(h + RE_PREFIX_PTR)
+    let p0 = Ffi.read_u8(pptr)
+    let mut i = at
+    while i + plen <= t_len {
+      while i + plen <= t_len && Ffi.read_u8(t_ptr + (i as u64)) != p0 { i = i + 1 }
+      if i + plen > t_len { return -1 }
+      let mut ok = true
+      let mut k: usize = 1
+      while k < plen {
+        if Ffi.read_u8(t_ptr + ((i + k) as u64)) != Ffi.read_u8(pptr + (k as u64)) { ok = false; break }
+        k = k + 1
+      }
+      if ok { return i as i64 }
+      i = i + 1
+    }
+    return -1
+  }
+  let fptr = Ffi.read_u64(h + RE_FIRST_PTR)
+  if fptr != 0 {
+    let mut i = at
+    while i < t_len {
+      let b = Ffi.read_u8(t_ptr + (i as u64)) as u64
+      if Ffi.read_u8(fptr + b) != 0 { return i as i64 }
+      i = i + 1
+    }
+    return -1
+  }
+  at as i64
+}
+
+// ---- Pike VM ----
+
+fn cache_get_or_init(h: u64, full: bool) -> u64 with { Alloc, Ffi } {
+  let slot_off = if full { RE_CACHE_F } else { RE_CACHE_Q }
+  let existing = Ffi.read_u64(h + slot_off)
+  if existing != 0 { return existing }
+
+  let n = Ffi.read_u64(h + RE_INSTS_LEN) as usize
+  let keys = Ffi.read_u64(h + RE_KEYS) as usize
+  let progress = Ffi.read_u64(h + RE_PROGRESS) as usize
+  let caps = if full { Ffi.read_u64(h + RE_CAPS) as usize } else { 2 }
+  let stride = caps + progress
+
+  let ca = raw::raw_alloc_bytes(CA_BYTES)
+  Ffi.write_u64(ca + CA_STRIDE, stride as u64)
+  Ffi.write_u64(ca + CA_CL_SPARSE, raw::raw_alloc_bytes(keys * 4))
+  Ffi.write_u64(ca + CA_CL_DENSE, raw::raw_alloc_bytes(keys * 4))
+  Ffi.write_u64(ca + CA_CL_PCS, raw::raw_alloc_bytes(n * 4))
+  Ffi.write_u64(ca + CA_CL_SLOTS, raw::raw_alloc_bytes(n * stride * 4))
+  Ffi.write_u64(ca + CA_NL_SPARSE, raw::raw_alloc_bytes(keys * 4))
+  Ffi.write_u64(ca + CA_NL_DENSE, raw::raw_alloc_bytes(keys * 4))
+  Ffi.write_u64(ca + CA_NL_PCS, raw::raw_alloc_bytes(n * 4))
+  Ffi.write_u64(ca + CA_NL_SLOTS, raw::raw_alloc_bytes(n * stride * 4))
+  let mut stk = raw::raw_empty()
+  raw::raw_reserve(inout stk, 16, 8)
+  raw::raw_store_hdr(ca + CA_STACK, stk)
+  Ffi.write_u64(ca + CA_CUR, raw::raw_alloc_bytes(stride * 4))
+  Ffi.write_u64(ca + CA_BEST, raw::raw_alloc_bytes(stride * 4))
+  Ffi.write_u64(h + slot_off, ca)
+  ca
+}
+
+struct ThreadList {
+  sparse: u64,
+  dense: u64,
+  seen: usize,
+  pcs: u64,
+  len: usize,
+  slots: u64,
+}
+
+fn tl_reached(inout tl: ThreadList, key: u32) -> bool with { Ffi } {
+  let k = Ffi.read_u32(tl.sparse + ((key as u64) * 4)) as usize
+  if k < tl.seen && Ffi.read_u32(tl.dense + ((k * 4) as u64)) == key {
+    return true
+  }
+  Ffi.write_u32(tl.sparse + ((key as u64) * 4), tl.seen as u32)
+  Ffi.write_u32(tl.dense + ((tl.seen * 4) as u64), key)
+  tl.seen = tl.seen + 1
+  false
+}
+
+fn stk_push(inout stk: raw::RawBuf, tag_a: u32, b: u32) with { Alloc, Ffi } {
+  raw::raw_reserve(inout stk, stk.len + 1, 8)
+  let base = stk.ptr + ((stk.len * 8) as u64)
+  Ffi.write_u32(base, tag_a)
+  Ffi.write_u32(base + 4, b)
+  stk.len = stk.len + 1
+}
+
+fn vm_add(
+  h: u64,
+  inout list: ThreadList,
+  inout stk: raw::RawBuf,
+  cur: u64,
+  stride: usize,
+  start_pc: u32,
+  t_ptr: u64,
+  t_len: usize,
+  at: usize,
+) with { Alloc, Ffi } {
+  let insts_ptr = Ffi.read_u64(h + RE_INSTS_PTR)
+  let base_ptr = Ffi.read_u64(h + RE_BASE_PTR)
+  let inside_ptr = Ffi.read_u64(h + RE_INSIDE_PTR)
+  let sin_ptr = Ffi.read_u64(h + RE_SLOTSIN_PTR)
+  let progress = Ffi.read_u64(h + RE_PROGRESS) as usize
+  let word_ext = (Ffi.read_u64(h + RE_FLAGS) & FL_WORD_EXT) != 0
+  let caps = stride - progress
+  let at32 = at as u32
+
+  // Frame encoding: top bit 0 = Explore(pc), top bit 1 = Restore(slot, old_val)
+  stk_push(inout stk, start_pc, 0)
+  while stk.len > 0 {
+    stk.len = stk.len - 1
+    let fbase = stk.ptr + ((stk.len * 8) as u64)
+    let f0 = Ffi.read_u32(fbase)
+    let f1 = Ffi.read_u32(fbase + 4)
+    if (f0 & 0x80000000) != 0 {
+      let s = (f0 & 0x7fffffff) as u64
+      Ffi.write_u32(cur + s * 4, f1)
+      continue
+    }
+    let mut pc = f0
+    while true {
+      let ia = insts_ptr + ((pc as u64) * 12)
+      let op = Ffi.read_u32(ia)
+      let a = Ffi.read_u32(ia + 4)
+      let b = Ffi.read_u32(ia + 8)
+      if op == OP_SAVE {
+        let su = a as usize
+        if su < caps {
+          let prev = Ffi.read_u32(cur + ((su * 4) as u64))
+          stk_push(inout stk, a | 0x80000000, prev)
+          Ffi.write_u32(cur + ((su * 4) as u64), at32)
+        }
+        pc = pc + 1
+      } else if op == OP_CLEAR {
+        let lim = if (b as usize) < caps { b as usize } else { caps }
+        let mut su = a as usize
+        while su < lim {
+          let prev = Ffi.read_u32(cur + ((su * 4) as u64))
+          if prev != NONE_SLOT {
+            stk_push(inout stk, (su as u32) | 0x80000000, prev)
+            Ffi.write_u32(cur + ((su * 4) as u64), NONE_SLOT)
+          }
+          su = su + 1
+        }
+        pc = pc + 1
+      } else if op == OP_MARK {
+        let su = caps + (a as usize)
+        let prev = Ffi.read_u32(cur + ((su * 4) as u64))
+        stk_push(inout stk, (su as u32) | 0x80000000, prev)
+        Ffi.write_u32(cur + ((su * 4) as u64), at32)
+        pc = pc + 1
+      } else if op == OP_CHECK {
+        let su = caps + (a as usize)
+        if Ffi.read_u32(cur + ((su * 4) as u64)) == at32 { break }
+        pc = pc + 1
+      } else if op == OP_LOOK {
+        if !prog_look(word_ext, a, t_ptr, t_len, at) { break }
+        pc = pc + 1
+      } else {
+        let mut key = Ffi.read_u32(base_ptr + ((pc as u64) * 4))
+        let in_from = Ffi.read_u32(inside_ptr + ((pc as u64) * 8)) as usize
+        let in_n = Ffi.read_u32(inside_ptr + ((pc as u64) * 8 + 4)) as usize
+        let mut bit: u32 = 0
+        while (bit as usize) < in_n {
+          let s = Ffi.read_u32(sin_ptr + (((in_from + (bit as usize)) * 4) as u64)) as usize
+          if Ffi.read_u32(cur + (((caps + s) * 4) as u64)) == at32 {
+            key = key + ((1 as u32) << bit)
+          }
+          bit = bit + 1
+        }
+        if tl_reached(inout list, key) { break }
+        if op == OP_JMP {
+          pc = a
+        } else if op == OP_SPLIT {
+          stk_push(inout stk, b, 0)
+          pc = a
+        } else {
+          let dst = list.slots + (((pc as usize) * stride * 4) as u64)
+          raw::raw_copy_bytes(dst, cur, stride * 4)
+          Ffi.write_u32(list.pcs + ((list.len * 4) as u64), pc)
+          list.len = list.len + 1
+          break
+        }
+      }
+    }
+  }
+}
+
+fn vm_run(h: u64, full: bool, t_ptr: u64, t_len: usize, start: usize, anchored_in: bool, quick: bool) -> bool with { Alloc, Ffi } {
+  if start > t_len { return false }
+  let prog_anc = (Ffi.read_u64(h + RE_FLAGS) & FL_ANCHORED) != 0
+  if prog_anc && start > 0 { return false }
+  let anchored = anchored_in || prog_anc
+
+  let ca = cache_get_or_init(h, full)
+  let stride = Ffi.read_u64(ca + CA_STRIDE) as usize
+  let cur = Ffi.read_u64(ca + CA_CUR)
+  let best = Ffi.read_u64(ca + CA_BEST)
+  let mut stk = raw::raw_load_hdr(ca + CA_STACK)
+  stk.len = 0
+
+  let mut clist = ThreadList {
+    sparse: Ffi.read_u64(ca + CA_CL_SPARSE),
+    dense: Ffi.read_u64(ca + CA_CL_DENSE),
+    seen: 0,
+    pcs: Ffi.read_u64(ca + CA_CL_PCS),
+    len: 0,
+    slots: Ffi.read_u64(ca + CA_CL_SLOTS),
+  }
+  let mut nlist = ThreadList {
+    sparse: Ffi.read_u64(ca + CA_NL_SPARSE),
+    dense: Ffi.read_u64(ca + CA_NL_DENSE),
+    seen: 0,
+    pcs: Ffi.read_u64(ca + CA_NL_PCS),
+    len: 0,
+    slots: Ffi.read_u64(ca + CA_NL_SLOTS),
+  }
+
+  let insts_ptr = Ffi.read_u64(h + RE_INSTS_PTR)
+  let cl_ptr = Ffi.read_u64(h + RE_CL_PTR)
+  let rg_ptr = Ffi.read_u64(h + RE_RANGES_PTR)
+
+  let mut matched = false
+  let mut at = start
+  while true {
+    if !matched && (at == start || !anchored) {
+      if clist.len == 0 {
+        clist.seen = 0
+        if !anchored {
+          let sk = prog_skip(h, t_ptr, t_len, at)
+          if sk < 0 { break }
+          at = sk as usize
+        }
+      }
+      let mut si: usize = 0
+      while si < stride { Ffi.write_u32(cur + ((si * 4) as u64), NONE_SLOT); si = si + 1 }
+      Ffi.write_u32(cur, at as u32)
+      vm_add(h, inout clist, inout stk, cur, stride, 0, t_ptr, t_len, at)
+    }
+    if clist.len == 0 {
+      if matched || anchored || at >= t_len { break }
+      let d = txt_decode(t_ptr, t_len, at)
+      at = at + (if d.ok && d.len > 0 { d.len } else { 1 })
+      continue
+    }
+    let ch = txt_decode(t_ptr, t_len, at)
+    nlist.seen = 0
+    nlist.len = 0
+    let mut i: usize = 0
+    while i < clist.len {
+      let pc = Ffi.read_u32(clist.pcs + ((i * 4) as u64))
+      let src_slots = clist.slots + (((pc as usize) * stride * 4) as u64)
+      let ia = insts_ptr + ((pc as u64) * 12)
+      let op = Ffi.read_u32(ia)
+      let a = Ffi.read_u32(ia + 4)
+      if op == OP_MATCH {
+        raw::raw_copy_bytes(best, src_slots, stride * 4)
+        Ffi.write_u32(best + 4, at as u32)
+        matched = true
+        if quick {
+          raw::raw_store_hdr(ca + CA_STACK, stk)
+          return true
+        }
+        break
+      }
+      let take = if op == OP_CHAR { ch.ok && ch.cp == a }
+        else if op == OP_CLASS { ch.ok && class_has(cl_ptr, rg_ptr, a, ch.cp) }
+        else { false }
+      if take {
+        let next = at + ch.len
+        raw::raw_copy_bytes(cur, src_slots, stride * 4)
+        vm_add(h, inout nlist, inout stk, cur, stride, pc + 1, t_ptr, t_len, next)
+      }
+      i = i + 1
+    }
+    // Swap clist and nlist pointers
+    let tmp_s = clist.sparse; clist.sparse = nlist.sparse; nlist.sparse = tmp_s
+    let tmp_d = clist.dense;  clist.dense = nlist.dense;   nlist.dense = tmp_d
+    let tmp_p = clist.pcs;    clist.pcs = nlist.pcs;       nlist.pcs = tmp_p
+    let tmp_l = clist.slots;  clist.slots = nlist.slots;   nlist.slots = tmp_l
+    clist.seen = nlist.seen
+    clist.len = nlist.len
+    if ch.ok { at = at + ch.len } else { break }
+  }
+  raw::raw_store_hdr(ca + CA_STACK, stk)
+  matched
+}
+
+// ---- Lazy DFA ----
+
+fn sort_u32s(inout v: Buf<u32>) {
+  let n = v.len
+  if n < 2 { return }
+  let mut start = n / 2
+  while start > 0 {
+    start = start - 1
+    let mut root = start
+    while root * 2 + 1 < n {
+      let mut child = root * 2 + 1
+      if child + 1 < n && v[child] < v[child + 1] { child = child + 1 }
+      if root < v.len && child < v.len && v[root] < v[child] {
+        let tmp = v[root]; v[root] = v[child]; v[child] = tmp
+        root = child
+      } else { break }
+    }
+  }
+  let mut end = n
+  while end > 1 {
+    end = end - 1
+    if end < v.len && 0 < v.len {
+      let tmp = v[0]; v[0] = v[end]; v[end] = tmp
+    }
+    let mut root: usize = 0
+    while root * 2 + 1 < end {
+      let mut child = root * 2 + 1
+      if child + 1 < end && child < v.len && child + 1 < v.len && v[child] < v[child + 1] { child = child + 1 }
+      if root < v.len && child < v.len && v[root] < v[child] {
+        let tmp = v[root]; v[root] = v[child]; v[child] = tmp
+        root = child
+      } else { break }
+    }
+  }
+}
+
+fn fnv_u32_slice(key: Slice<u32>) -> u32 {
+  let mut h: u32 = 0x811c9dc5
+  let mut i: usize = 0
+  while i < key.len {
+    h = (h ^ key[i]) * 0x01000193
+    i = i + 1
+  }
+  h
+}
+
+fn fnv_raw_u32(ptr: u64, off: usize, len: usize) -> u32 with { Ffi } {
+  let mut h: u32 = 0x811c9dc5
+  let mut i: usize = 0
+  while i < len {
+    let k = Ffi.read_u32(ptr + (((off + i) * 4) as u64))
+    h = (h ^ k) * 0x01000193
+    i = i + 1
+  }
+  h
+}
+
+fn ids_eq_slice(data: raw::RawBuf, off: usize, len: usize, key: Slice<u32>) -> bool with { Ffi } {
+  if len != key.len { return false }
+  let mut i: usize = 0
+  while i < len && i < key.len {
+    if raw::u32_get(data, off + i) != key[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+struct IdAddRes {
+  id: u32,
+  is_new: bool,
+}
+
+fn ids_get_or_add(
+  inout data: raw::RawBuf,
+  inout offs: raw::RawBuf,
+  inout lens: raw::RawBuf,
+  inout slots: raw::RawBuf,
+  key: Slice<u32>,
+) -> IdAddRes with { Alloc, Ffi } {
+  let mask = slots.len - 1
+  let mut pos = (fnv_u32_slice(key) as usize) & mask
+  while true {
+    let sl = raw::u32_get(slots, pos)
+    if sl == NONE_SLOT { break }
+    let off = raw::u32_get(offs, sl as usize) as usize
+    let ln = raw::u32_get(lens, sl as usize) as usize
+    if ids_eq_slice(data, off, ln, key) {
+      return IdAddRes { id: sl, is_new: false }
+    }
+    pos = (pos + 1) & mask
+  }
+  let id = offs.len as u32
+  let doff = data.len as u32
+  let mut i: usize = 0
+  while i < key.len { raw::u32_push(inout data, key[i]); i = i + 1 }
+  raw::u32_push(inout offs, doff)
+  raw::u32_push(inout lens, key.len as u32)
+  raw::u32_set(slots, pos, id)
+  if offs.len * 2 > slots.len {
+    let n = slots.len * 2
+    let mut ns = raw::u32_with_len(n, NONE_SLOT)
+    let nmask = n - 1
+    i = 0
+    while i < offs.len {
+      let o = raw::u32_get(offs, i) as usize
+      let l = raw::u32_get(lens, i) as usize
+      let mut p = (fnv_raw_u32(data.ptr, o, l) as usize) & nmask
+      while raw::u32_get(ns, p) != NONE_SLOT { p = (p + 1) & nmask }
+      raw::u32_set(ns, p, i as u32)
+      i = i + 1
+    }
+    raw::raw_free(slots)
+    slots = ns
+  }
+  IdAddRes { id: id, is_new: true }
+}
+
+fn dfa_bounds_pp(bounds: raw::RawBuf, c: u32) -> usize with { Ffi } {
+  let mut lo: usize = 0
+  let mut hi = bounds.len
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if raw::u32_get(bounds, mid) <= c { lo = mid + 1 }
+    else { hi = mid }
+  }
+  lo
+}
+
+fn dfa_new(h: u64, restart: bool) -> u64 with { Alloc, Ffi } {
+  if Ffi.read_u64(h + RE_PROGRESS) > 0 { return 1 }
+  let n_insts = Ffi.read_u64(h + RE_INSTS_LEN) as usize
+  let insts_ptr = Ffi.read_u64(h + RE_INSTS_PTR)
+  let cl_ptr = Ffi.read_u64(h + RE_CL_PTR)
+  let rg_ptr = Ffi.read_u64(h + RE_RANGES_PTR)
+  let word_ext = (Ffi.read_u64(h + RE_FLAGS) & FL_WORD_EXT) != 0
+
+  let mut cuts = Buf<u32>::new()
+  defer { cuts.free() }
+  cuts.push(0)
+  cuts.push(ps::MAX_CP + 1)
+
+  let mut pc: usize = 0
+  while pc < n_insts {
+    let ia = insts_ptr + ((pc * 12) as u64)
+    let op = Ffi.read_u32(ia)
+    let a = Ffi.read_u32(ia + 4)
+    if op == OP_CHAR {
+      cuts.push(a)
+      cuts.push(a + 1)
+    } else if op == OP_CLASS {
+      let base = cl_ptr + ((a as u64) * 24)
+      let roff = Ffi.read_u32(base + 16) as usize
+      let rlen = Ffi.read_u32(base + 20) as usize
+      let mut k: usize = 0
+      while k < rlen {
+        let ra = rg_ptr + (((roff + k) * 8) as u64)
+        cuts.push(Ffi.read_u32(ra))
+        cuts.push(Ffi.read_u32(ra + 4) + 1)
+        k = k + 1
+      }
+    }
+    pc = pc + 1
+  }
+  let word_r = ps::words_ranges(word_ext)
+  let end_r = ps::line_ends_ranges()
+  defer { word_r.free(); end_r.free() }
+  let mut k: usize = 0
+  while k < word_r.len { cuts.push(word_r[k].a); cuts.push(word_r[k].b + 1); k = k + 1 }
+  k = 0
+  while k < end_r.len { cuts.push(end_r[k].a); cuts.push(end_r[k].b + 1); k = k + 1 }
+
+  sort_u32s(inout cuts)
+  let mut ucuts = Buf<u32>::with_cap(cuts.len)
+  defer { ucuts.free() }
+  k = 0
+  while k < cuts.len {
+    let mut dup = false
+    if ucuts.len > 0 {
+      let li = ucuts.len - 1
+      if li < ucuts.len && cuts[k] == ucuts[li] { dup = true }
+    }
+    if !dup {
+      ucuts.push(cuts[k])
+    }
+    k = k + 1
+  }
+  if ucuts.len > 0 { let _ = ucuts.pop() }
+
+  let mut takers = Buf<usize>::new()
+  defer { takers.free() }
+  pc = 0
+  while pc < n_insts {
+    let op = Ffi.read_u32(insts_ptr + ((pc * 12) as u64))
+    if op == OP_CHAR || op == OP_CLASS { takers.push(pc) }
+    pc = pc + 1
+  }
+
+  let sig_words = (takers.len + 31) / 32 + 1
+  let mut sig = Buf<u32>::with_cap(sig_words)
+  defer { sig.free() }
+  k = 0
+  while k < sig_words { sig.push(0); k = k + 1 }
+
+  let mut s_data = raw::raw_empty()
+  let mut s_off = raw::raw_empty()
+  let mut s_len = raw::raw_empty()
+  let mut s_slots = raw::u32_with_len(64, NONE_SLOT)
+  let mut kind_of = Buf<u16>::with_cap(ucuts.len)
+  defer { kind_of.free() }
+
+  let mut ci: usize = 0
+  while ci < ucuts.len {
+    let ch = ucuts[ci]
+    k = 0
+    while k < sig.len { sig[k] = 0; k = k + 1 }
+    let mut tk: usize = 0
+    while tk < takers.len {
+      let tpc = takers[tk]
+      let ia = insts_ptr + ((tpc * 12) as u64)
+      let op = Ffi.read_u32(ia)
+      let a = Ffi.read_u32(ia + 4)
+      let yes = if op == OP_CHAR { a == ch } else { class_has(cl_ptr, rg_ptr, a, ch) }
+      if yes {
+        let wi = tk / 32
+        if wi < sig.len { sig[wi] = sig[wi] | ((1 as u32) << ((tk % 32) as u32)) }
+      }
+      tk = tk + 1
+    }
+    let last = sig.len - 1
+    if last < sig.len {
+      let wf: u32 = if ps::ranges_contains(word_r.as_slice(), ch) { 1 } else { 0 }
+      let ef: u32 = if ps::ranges_contains(end_r.as_slice(), ch) { 2 } else { 0 }
+      sig[last] = wf | ef
+    }
+    let res = ids_get_or_add(inout s_data, inout s_off, inout s_len, inout s_slots, sig.as_slice())
+    kind_of.push(res.id as u16)
+    if s_off.len > 1000 {
+      raw::raw_free(s_data); raw::raw_free(s_off); raw::raw_free(s_len); raw::raw_free(s_slots)
+      return 1
+    }
+    ci = ci + 1
+  }
+
+  let kinds = s_off.len
+  let words_per = (kinds + 63) / 64
+  let takes_ptr = raw::raw_alloc_bytes(n_insts * words_per * 8)
+  raw::raw_zero_bytes(takes_ptr, n_insts * words_per * 8)
+  let word_ptr = raw::raw_alloc_bytes(kinds)
+  let lend_ptr = raw::raw_alloc_bytes(kinds)
+
+  let mut id: usize = 0
+  while id < kinds {
+    let so = raw::u32_get(s_off, id) as usize
+    let sl = raw::u32_get(s_len, id) as usize
+    let mut tk: usize = 0
+    while tk < takers.len {
+      let sw = raw::u32_get(s_data, so + (tk / 32))
+      if ((sw >> ((tk % 32) as u32)) & 1) == 1 {
+        let tpc = takers[tk]
+        let addr = takes_ptr + (((tpc * words_per + (id / 64)) * 8) as u64)
+        Ffi.write_u64(addr, Ffi.read_u64(addr) | ((1 as u64) << ((id % 64) as u64)))
+      }
+      tk = tk + 1
+    }
+    let fl = raw::u32_get(s_data, so + sl - 1)
+    Ffi.write_u8(word_ptr + (id as u64), if (fl & 1) == 1 { 1 } else { 0 })
+    Ffi.write_u8(lend_ptr + (id as u64), if (fl & 2) == 2 { 1 } else { 0 })
+    id = id + 1
+  }
+  raw::raw_free(s_data); raw::raw_free(s_off); raw::raw_free(s_len); raw::raw_free(s_slots)
+
+  let bounds_raw = raw::u32_from_buf(ucuts)
+  let kindof_raw = raw::u16_from_buf(kind_of)
+  let ascii_ptr = raw::raw_alloc_bytes(128 * 2)
+  let mut ac: u32 = 0
+  while ac < 128 {
+    let pp = dfa_bounds_pp(bounds_raw, ac)
+    let kv = if pp > 0 { raw::u16_get(kindof_raw, pp - 1) } else { 0 }
+    Ffi.write_u16(ascii_ptr + ((ac * 2) as u64), kv)
+    ac = ac + 1
+  }
+
+  let seen_ptr = raw::raw_alloc_bytes(n_insts)
+  let starts_ptr = raw::raw_alloc_bytes(16 * 4)
+  k = 0
+  while k < 16 { Ffi.write_u32(starts_ptr + ((k * 4) as u64), NONE_SLOT); k = k + 1 }
+
+  let df = raw::raw_alloc_bytes(DF_BYTES)
+  raw::raw_store_hdr(df + DF_BOUNDS, bounds_raw)
+  raw::raw_store_hdr(df + DF_KINDOF, kindof_raw)
+  Ffi.write_u64(df + DF_ASCII, ascii_ptr)
+  Ffi.write_u64(df + DF_KINDS, kinds as u64)
+  Ffi.write_u64(df + DF_WORDS, words_per as u64)
+  Ffi.write_u64(df + DF_RESTART, if restart { 1 } else { 0 })
+  Ffi.write_u64(df + DF_RESETS, 0)
+  Ffi.write_u64(df + DF_TAKES, takes_ptr)
+  Ffi.write_u64(df + DF_WORD, word_ptr)
+  Ffi.write_u64(df + DF_LINEEND, lend_ptr)
+  Ffi.write_u64(df + DF_SEEN, seen_ptr)
+  Ffi.write_u64(df + DF_STARTS, starts_ptr)
+  raw::raw_store_hdr(df + DF_IDS_DATA, raw::raw_empty())
+  raw::raw_store_hdr(df + DF_IDS_OFF, raw::raw_empty())
+  raw::raw_store_hdr(df + DF_IDS_LEN, raw::raw_empty())
+  raw::raw_store_hdr(df + DF_IDS_SLOTS, raw::u32_with_len(64, NONE_SLOT))
+  raw::raw_store_hdr(df + DF_TABLE, raw::raw_empty())
+  df
+}
+
+fn dfa_kind(df: u64, cp: u32) -> usize with { Ffi } {
+  if cp < 128 {
+    return Ffi.read_u16(Ffi.read_u64(df + DF_ASCII) + ((cp * 2) as u64)) as usize
+  }
+  let bounds = raw::raw_load_hdr(df + DF_BOUNDS)
+  let kindof = raw::raw_load_hdr(df + DF_KINDOF)
+  let pp = dfa_bounds_pp(bounds, cp)
+  if pp > 0 { return raw::u16_get(kindof, pp - 1) as usize }
+  0
+}
+
+fn dfa_state(df: u64, key: Slice<u32>) -> u32 with { Alloc, Ffi } {
+  if key.len < 2 { return DFA_DEAD }
+  let mut idata = raw::raw_load_hdr(df + DF_IDS_DATA)
+  let mut ioff = raw::raw_load_hdr(df + DF_IDS_OFF)
+  let mut ilen = raw::raw_load_hdr(df + DF_IDS_LEN)
+  let mut islots = raw::raw_load_hdr(df + DF_IDS_SLOTS)
+  let res = ids_get_or_add(inout idata, inout ioff, inout ilen, inout islots, key)
+  raw::raw_store_hdr(df + DF_IDS_DATA, idata)
+  raw::raw_store_hdr(df + DF_IDS_OFF, ioff)
+  raw::raw_store_hdr(df + DF_IDS_LEN, ilen)
+  raw::raw_store_hdr(df + DF_IDS_SLOTS, islots)
+  if res.is_new {
+    let kinds = Ffi.read_u64(df + DF_KINDS) as usize
+    let mut table = raw::raw_load_hdr(df + DF_TABLE)
+    raw::u32_resize(inout table, ioff.len * (kinds + 1), 0)
+    raw::raw_store_hdr(df + DF_TABLE, table)
+  }
+  res.id
+}
+
+fn dfa_start(df: u64, ctx: u8) -> u32 with { Alloc, Ffi } {
+  let starts_ptr = Ffi.read_u64(df + DF_STARTS)
+  let cur = Ffi.read_u32(starts_ptr + (((ctx as usize) * 4) as u64))
+  if cur != NONE_SLOT { return cur }
+  let mut key = Buf<u32>::with_cap(2)
+  key.push(ctx as u32)
+  key.push(0)
+  let st = dfa_state(df, key.as_slice())
+  key.free()
+  Ffi.write_u32(starts_ptr + (((ctx as usize) * 4) as u64), st)
+  st
+}
+
+fn dfa_context(word_ext: bool, t_ptr: u64, t_len: usize, at: usize) -> u8 with { Ffi } {
+  let b = txt_before(t_ptr, t_len, at)
+  if b < 0 { return CTX_AT_START }
+  let mut x: u8 = 0
+  if is_word_cp(b, word_ext) { x = x | CTX_AFTER_WORD }
+  if ps::is_line_end(b as u32) { x = x | CTX_AFTER_LINE }
+  x
+}
+
+fn dfa_holds(ctx: u8, end: bool, is_word: bool, is_end: bool, lk: u32) -> bool {
+  if lk == ps::LOOK_START { return (ctx & CTX_AT_START) != 0 }
+  if lk == ps::LOOK_END { return end }
+  if lk == ps::LOOK_LINE_START { return (ctx & (CTX_AT_START | CTX_AFTER_LINE)) != 0 }
+  if lk == ps::LOOK_LINE_END { return end || is_end }
+  let bw = (ctx & CTX_AFTER_WORD) != 0
+  let aw = !end && is_word
+  let is_b = bw != aw
+  if lk == ps::LOOK_WORD { return is_b }
+  !is_b
+}
+
+fn dfa_step(h: u64, df: u64, s: u32, k: usize) -> u32 with { Alloc, Ffi } {
+  let n_insts = Ffi.read_u64(h + RE_INSTS_LEN) as usize
+  let insts_ptr = Ffi.read_u64(h + RE_INSTS_PTR)
+  let kinds = Ffi.read_u64(df + DF_KINDS) as usize
+  let words = Ffi.read_u64(df + DF_WORDS) as usize
+  let restart = Ffi.read_u64(df + DF_RESTART) != 0
+  let takes_ptr = Ffi.read_u64(df + DF_TAKES)
+  let word_ptr = Ffi.read_u64(df + DF_WORD)
+  let lend_ptr = Ffi.read_u64(df + DF_LINEEND)
+  let seen_ptr = Ffi.read_u64(df + DF_SEEN)
+
+  let idata = raw::raw_load_hdr(df + DF_IDS_DATA)
+  let ioff = raw::raw_load_hdr(df + DF_IDS_OFF)
+  let ilen = raw::raw_load_hdr(df + DF_IDS_LEN)
+  let koff = raw::u32_get(ioff, s as usize) as usize
+  let klen = raw::u32_get(ilen, s as usize) as usize
+  let ctx = raw::u32_get(idata, koff) as u8
+
+  let end = k == kinds
+  let kw = if !end { Ffi.read_u8(word_ptr + (k as u64)) != 0 } else { false }
+  let kl = if !end { Ffi.read_u8(lend_ptr + (k as u64)) != 0 } else { false }
+
+  raw::raw_zero_bytes(seen_ptr, n_insts)
+  let mut out = Buf<u32>::new()
+  let mut stk = Buf<u32>::new()
+  defer { out.free(); stk.free() }
+  let mut matched = false
+
+  let mut pi: usize = 1
+  while pi < klen && !matched {
+    let start_pc = raw::u32_get(idata, koff + pi)
+    stk.push(start_pc)
+    while stk.len > 0 && !matched {
+      let mut pc = stk.pop()
+      while true {
+        if Ffi.read_u8(seen_ptr + (pc as u64)) != 0 { break }
+        Ffi.write_u8(seen_ptr + (pc as u64), 1)
+        let ia = insts_ptr + ((pc as u64) * 12)
+        let op = Ffi.read_u32(ia)
+        let a = Ffi.read_u32(ia + 4)
+        let b = Ffi.read_u32(ia + 8)
+        if op == OP_SAVE || op == OP_CLEAR {
+          pc = pc + 1
+        } else if op == OP_LOOK {
+          if !dfa_holds(ctx, end, kw, kl, a) { break }
+          pc = pc + 1
+        } else if op == OP_JMP {
+          pc = a
+        } else if op == OP_SPLIT {
+          stk.push(b)
+          pc = a
+        } else if op == OP_CHAR || op == OP_CLASS {
+          out.push(pc)
+          break
+        } else if op == OP_MATCH {
+          matched = true
+          break
+        } else {
+          break
+        }
+      }
+    }
+    pi = pi + 1
+  }
+
+  let mut next = DFA_DEAD
+  if !end {
+    raw::raw_zero_bytes(seen_ptr, n_insts)
+    let mut pcs = Buf<u32>::with_cap(out.len + 2)
+    pcs.push(0)
+    let mut oi: usize = 0
+    while oi < out.len {
+      let pc = out[oi] as usize
+      let tw = Ffi.read_u64(takes_ptr + (((pc * words + (k / 64)) * 8) as u64))
+      if ((tw >> ((k % 64) as u64)) & 1) == 1 && Ffi.read_u8(seen_ptr + ((pc + 1) as u64)) == 0 {
+        Ffi.write_u8(seen_ptr + ((pc + 1) as u64), 1)
+        pcs.push((pc + 1) as u32)
+      }
+      oi = oi + 1
+    }
+    let seen_flag = (ctx & CTX_SEEN) != 0 || matched
+    if restart && !seen_flag && Ffi.read_u8(seen_ptr) == 0 {
+      pcs.push(0)
+    }
+    let mut nc: u8 = if seen_flag { CTX_SEEN } else { 0 }
+    if kw { nc = nc | CTX_AFTER_WORD }
+    if kl { nc = nc | CTX_AFTER_LINE }
+    pcs[0] = nc as u32
+    next = dfa_state(df, pcs.as_slice())
+    pcs.free()
+  }
+
+  let v = (if next == DFA_DEAD { DFA_DEAD } else { next + 1 }) | (if matched { DFA_MATCHED } else { 0 })
+  let table = raw::raw_load_hdr(df + DF_TABLE)
+  raw::u32_set(table, (s as usize) * (kinds + 1) + k, v)
+  v
+}
+
+// Returns: -2 = DFA gave up (fallback to VM), -1 = no match, >= 0 = end byte offset
+fn dfa_run(h: u64, df: u64, t_ptr: u64, t_len: usize, start: usize, quick: bool) -> i64 with { Alloc, Ffi } {
+  let restart = Ffi.read_u64(df + DF_RESTART) != 0
+  let kinds = Ffi.read_u64(df + DF_KINDS) as usize
+  let word_ext = (Ffi.read_u64(h + RE_FLAGS) & FL_WORD_EXT) != 0
+
+  let mut at = start
+  if restart && quick {
+    let sk = prog_skip(h, t_ptr, t_len, at)
+    if sk < 0 { return -1 }
+    at = sk as usize
+  }
+  let mut s = dfa_start(df, dfa_context(word_ext, t_ptr, t_len, at))
+  let mut last: i64 = -1
+  while true {
+    let ch = txt_decode(t_ptr, t_len, at)
+    let k = if ch.ok { dfa_kind(df, ch.cp) } else { kinds }
+    let len = if ch.ok { ch.len } else { 0 }
+    let row = (s as usize) * (kinds + 1) + k
+    let table = raw::raw_load_hdr(df + DF_TABLE)
+    let mut v = raw::u32_get(table, row)
+    if v == 0 {
+      let ioff = raw::raw_load_hdr(df + DF_IDS_OFF)
+      if ioff.len > 4000 || table.len > 2097152 {
+        let resets = Ffi.read_u64(df + DF_RESETS) + 1
+        Ffi.write_u64(df + DF_RESETS, resets)
+        if resets > 16 { return -2 }
+        // Preserve current key, reset DFA tables
+        let idata = raw::raw_load_hdr(df + DF_IDS_DATA)
+        let ilen = raw::raw_load_hdr(df + DF_IDS_LEN)
+        let koff = raw::u32_get(ioff, s as usize) as usize
+        let klen = raw::u32_get(ilen, s as usize) as usize
+        let mut saved = Buf<u32>::with_cap(klen)
+        let mut ki: usize = 0
+        while ki < klen { saved.push(raw::u32_get(idata, koff + ki)); ki = ki + 1 }
+
+        raw::raw_free(idata)
+        raw::raw_free(ioff)
+        raw::raw_free(ilen)
+        raw::raw_free(raw::raw_load_hdr(df + DF_IDS_SLOTS))
+        raw::raw_free(table)
+        raw::raw_store_hdr(df + DF_IDS_DATA, raw::raw_empty())
+        raw::raw_store_hdr(df + DF_IDS_OFF, raw::raw_empty())
+        raw::raw_store_hdr(df + DF_IDS_LEN, raw::raw_empty())
+        raw::raw_store_hdr(df + DF_IDS_SLOTS, raw::u32_with_len(64, NONE_SLOT))
+        raw::raw_store_hdr(df + DF_TABLE, raw::raw_empty())
+        let sp = Ffi.read_u64(df + DF_STARTS)
+        ki = 0
+        while ki < 16 { Ffi.write_u32(sp + ((ki * 4) as u64), NONE_SLOT); ki = ki + 1 }
+        s = dfa_state(df, saved.as_slice())
+        saved.free()
+      }
+      v = dfa_step(h, df, s, k)
+    }
+    if (v & DFA_MATCHED) != 0 {
+      last = at as i64
+      if quick { return last }
+    }
+    let next = v & (0xffffffff ^ DFA_MATCHED)
+    if next == DFA_DEAD || len == 0 {
+      return last
+    }
+    s = next - 1
+    at = at + len
+    if restart && quick {
+      let ilen = raw::raw_load_hdr(df + DF_IDS_LEN)
+      if raw::u32_get(ilen, s as usize) == 2 {
+        let ioff = raw::raw_load_hdr(df + DF_IDS_OFF)
+        let idata = raw::raw_load_hdr(df + DF_IDS_DATA)
+        let koff = raw::u32_get(ioff, s as usize) as usize
+        if raw::u32_get(idata, koff + 1) == 0 {
+          let sk = prog_skip(h, t_ptr, t_len, at)
+          if sk < 0 { return -1 }
+          at = sk as usize
+          s = dfa_start(df, dfa_context(word_ext, t_ptr, t_len, at))
+        }
+      }
+    }
+  }
+  last
+}
+
+fn try_dfa(h: u64, search: bool, t_ptr: u64, t_len: usize, start: usize, quick: bool) -> i64 with { Alloc, Ffi } {
+  let slot_off = if search { RE_DFA_1 } else { RE_DFA_0 }
+  let mut df = Ffi.read_u64(h + slot_off)
+  if df == 0 {
+    df = dfa_new(h, search)
+    Ffi.write_u64(h + slot_off, df)
+  }
+  if df <= 1 { return -2 }
+  let res = dfa_run(h, df, t_ptr, t_len, start, quick)
+  if res == -2 {
+    dfa_free(df)
+    Ffi.write_u64(h + slot_off, 1)
+  }
+  res
+}
+
+// ---- Public matching API ----
+
+pub fn re_match_at(h: u64, t_ptr: u64, t_len: usize, at: usize) -> i64 with { Alloc, Ffi } {
+  if at > t_len || !is_char_boundary(t_ptr, t_len, at) { return -1 }
+  let prog_anc = (Ffi.read_u64(h + RE_FLAGS) & FL_ANCHORED) != 0
+  if prog_anc && at > 0 { return -1 }
+  let dr = try_dfa(h, false, t_ptr, t_len, at, false)
+  if dr != -2 { return dr }
+  if vm_run(h, false, t_ptr, t_len, at, true, false) {
+    let ca = Ffi.read_u64(h + RE_CACHE_Q)
+    let best = Ffi.read_u64(ca + CA_BEST)
+    return Ffi.read_u32(best + 4) as i64
+  }
+  -1
+}
+
+pub fn re_is_match_at(h: u64, t_ptr: u64, t_len: usize, start_in: usize) -> bool with { Alloc, Ffi } {
+  let sb = next_boundary(t_ptr, t_len, start_in)
+  if sb < 0 { return false }
+  let start = sb as usize
+  if re_is_sticky(h) {
+    return re_match_at(h, t_ptr, t_len, start) >= 0
+  }
+  let prog_anc = (Ffi.read_u64(h + RE_FLAGS) & FL_ANCHORED) != 0
+  if prog_anc {
+    return start == 0 && re_match_at(h, t_ptr, t_len, 0) >= 0
+  }
+  let dr = try_dfa(h, true, t_ptr, t_len, start, true)
+  if dr != -2 { return dr >= 0 }
+  vm_run(h, false, t_ptr, t_len, start, false, true)
+}
+
+pub struct SpanMatch {
+  pub ok: bool,
+  pub a: u32,
+  pub b: u32,
+}
+
+pub fn re_find_at(h: u64, t_ptr: u64, t_len: usize, start_in: usize) -> SpanMatch with { Alloc, Ffi } {
+  let sb = next_boundary(t_ptr, t_len, start_in)
+  if sb < 0 { return SpanMatch { ok: false, a: 0, b: 0 } }
+  let start = sb as usize
+  let sticky = re_is_sticky(h)
+  if vm_run(h, false, t_ptr, t_len, start, sticky, false) {
+    let ca = Ffi.read_u64(h + RE_CACHE_Q)
+    let best = Ffi.read_u64(ca + CA_BEST)
+    return SpanMatch { ok: true, a: Ffi.read_u32(best), b: Ffi.read_u32(best + 4) }
+  }
+  SpanMatch { ok: false, a: 0, b: 0 }
+}
+
+pub fn re_slots(h: u64, t_ptr: u64, t_len: usize, start: usize, anchored: bool, out_ptr: u64, out_len: usize) -> bool with { Alloc, Ffi } {
+  if !vm_run(h, true, t_ptr, t_len, start, anchored, false) { return false }
+  let caps = Ffi.read_u64(h + RE_CAPS) as usize
+  let n = if caps < out_len { caps } else { out_len }
+  let ca = Ffi.read_u64(h + RE_CACHE_F)
+  let best = Ffi.read_u64(ca + CA_BEST)
+  raw::raw_copy_bytes(out_ptr, best, n * 4)
+  true
+}
+
+pub fn re_next_char_len(t_ptr: u64, t_len: usize, at: usize) -> usize with { Ffi } {
+  let d = txt_decode(t_ptr, t_len, at)
+  if d.ok && d.len > 0 { return d.len }
+  1
+}

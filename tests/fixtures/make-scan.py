@@ -2,7 +2,7 @@
 """Makes tests/fixtures/scan: pictures of codes, and `expect.txt` saying what
 each holds (file, kind, text). Run by hand when the set should change.
 
-The barcodes are drawn here from the tables in batteries/scan/bars.rs, so on
+The barcodes are drawn here from the tables in batteries/scan/bars.fl, so on
 their own they would only show that the reader agrees with itself; the
 browser test (tests/scan.real.mjs) has the browser's own BarcodeDetector
 read the same pictures, which shares no code with ours. The QR codes come
@@ -19,19 +19,32 @@ import json, os, re, struct, sys, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.join(here, "scan")
 os.makedirs(out, exist_ok=True)
-src = open(os.path.join(here, "../../batteries/scan/bars.rs")).read()
+src = open(os.path.join(here, "../../batteries/scan/bars.fl")).read()
 
 
-def table(name):
-    body = re.search(r"const %s:[^=]*=\s*\[(.*?)\];" % name, src, re.S).group(1)
-    return body
+def fn(name):
+    return re.search(r"\nfn %s\(.*?\n}" % name, src, re.S).group(0)
 
 
-EAN = [[int(c) for c in m] for m in re.findall(r"\[(\d), (\d), (\d), (\d)\]", table("EAN"))]
-FIRST = [int(b, 2) for b in re.findall(r"0b([01]+)", table("FIRST"))]
-C128 = [[int(c) for c in m] for m in re.findall(r"\[(\d), (\d), (\d), (\d), (\d), (\d)\]", table("C128"))]
-C39 = {m[0]: int(m[1], 2) for m in re.findall(r"\(b'(.)', 0b([01]+)\)", table("C39"))}
-ITF = [int(b, 2) for b in re.findall(r"0b([01]+)", table("ITF"))]
+def widths(name, n):
+    digits = re.search(r'"(\d+)"', fn(name)).group(1)
+    return [[int(c) for c in digits[i : i + n]] for i in range(0, len(digits), n)]
+
+
+def bits(name):
+    """A match's arms, turned round: {what it gives: the bits}."""
+    return {int(v): int(k) for k, v in re.findall(r"(\d+) => (\d+),", fn(name))}
+
+
+def in_order(name):
+    return [b for _, b in sorted(bits(name).items())]
+
+
+EAN = widths("ean_pat", 4)
+FIRST = in_order("ean_first_digit")
+C128 = widths("c128_pat", 6)
+C39 = {chr(c): b for c, b in bits("c39_char").items()}
+ITF = in_order("itf_digit")
 assert len(EAN) == 10 and len(C128) == 106 and len(C39) == 44 and len(ITF) == 10
 
 

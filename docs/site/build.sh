@@ -13,7 +13,7 @@
 # compiled to a page of its own); then `mote build` makes the app, which
 # ships public/ as it is; with MOTE_URL set (where the site will be), a
 # sitemap.xml of its pages and a robots.txt that names it. MOTE_BIN names the compiler (default:
-# compiler/target/debug/mote). Needs node or bun; nothing is installed.
+# build/mote). Needs node or bun; nothing is installed.
 #
 # To serve what it built:
 #   mote serve docs/site/dist --port 5540                 as plain files
@@ -33,7 +33,7 @@
 # For motelang.com: MOTE_URL=https://motelang.com docs/site/build.sh --static --out DIR
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-mote="${MOTE_BIN:-$here/../../compiler/target/debug/mote}"
+mote="${MOTE_BIN:-$here/../../build/mote}"
 out="$here/dist"
 check=0
 static=0

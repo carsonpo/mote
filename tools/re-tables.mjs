@@ -1,4 +1,4 @@
-// Writes batteries/re/tables.rs: the Unicode data the `re` engine needs, read
+// Writes batteries/re/tables.bin: the Unicode data the `re` engine needs, read
 // from the JavaScript engine that runs this script (its own `\p{…}` and its
 // own case-insensitive matching), so nothing is downloaded and the tables are
 // the same Unicode version as the RegExp the engine is compared against.
@@ -16,6 +16,15 @@
 //     kind without "u" (by toUpperCase, as ECMAScript's Canonicalize says).
 // A table is a run of LEB128 numbers: for each range, the gap from the end
 // of the one before (or from 0), then its length less one.
+//
+// The file, all numbers u32 and little-endian:
+//   - 18 of them: how many entries each directory has and where it is (the
+//     categories, their names, Script, Script_Extensions, the scripts' names,
+//     the binary properties), then where each of the two foldings is, its
+//     bytes and its entries;
+//   - the directories, four numbers an entry: where a name is and its length,
+//     and where what it stands for is (a table, or a short name) and its length;
+//   - the names and tables themselves, each written once.
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -160,69 +169,49 @@ const BINARY = [
   ["Variation_Selector", "VS"], ["White_Space", "space"], ["XID_Continue", "XIDC"], ["XID_Start", "XIDS"],
 ];
 
-const rust = [];
-rust.push("// Written by tools/re-tables.mjs from the Unicode data of the JavaScript engine that ran it");
-rust.push(`// (Node ${process.versions.node}, Unicode ${process.versions.unicode}). Do not edit: run it again.`);
-rust.push("// A table is LEB128 numbers: for each range, the gap from the end of the one before, then its length less one.");
-rust.push("");
-rust.push(`pub const UNICODE: &str = "${process.versions.unicode}";`);
 let bytes = 0;
-const table = (name, rs) => {
+const table = (rs) => {
   const b = pack(rs);
   bytes += b.length;
-  return `(${JSON.stringify(name)}, &[${b.join(",")}])`;
+  return b;
 };
-const names = (list) => list.map((n) => JSON.stringify(n)).join(", ");
+// The directories, in the file's order: [name, what it stands for], as text or bytes.
+const gc = [];
+const gcNames = [];
+const script = { sc: [], scx: [] };
+const scriptNames = [];
+const binary = [];
 
-// General categories.
-rust.push("/// The general categories: short name, ranges.");
-rust.push("pub static GC: &[(&str, &[u8])] = &[");
+// General categories, and every name of one or of a group of them.
 for (const [short, ...rest] of GC) {
-  if (!valid(`gc=${short}`)) throw Error(`gc=${short}`);
-  for (const r of rest) if (!valid(`gc=${r}`)) throw Error(`gc=${r}`);
-  rust.push(`    ${table(short, ranges(`gc=${short}`))},`);
+  for (const n of [short, ...rest]) if (!valid(`gc=${n}`)) throw Error(`gc=${n}`);
+  gc.push([short, table(ranges(`gc=${short}`))]);
 }
-rust.push("];");
-rust.push("/// Every name of a general category or a group of them, and its short name.");
-rust.push("pub static GC_NAMES: &[(&str, &str)] = &[");
 for (const [short, ...rest] of [...GC, ...GROUPS]) {
   for (const n of [short, ...rest]) {
     if (!valid(`gc=${n}`)) throw Error(`not a category: ${n}`);
-    rust.push(`    (${JSON.stringify(n)}, ${JSON.stringify(short)}),`);
+    gcNames.push([n, short]);
   }
 }
-rust.push("];");
 
 // Scripts.
 const scripts = SCRIPTS.filter(([short]) => valid(`sc=${short}`));
 const dropped = SCRIPTS.filter(([short]) => !valid(`sc=${short}`)).map((s) => s[1]);
 if (dropped.length) console.error(`scripts this engine does not know, left out: ${dropped.join(" ")}`);
-for (const kind of ["sc", "scx"]) {
-  rust.push(`/// ${kind == "sc" ? "Script" : "Script_Extensions"}: short name, ranges.`);
-  rust.push(`pub static ${kind.toUpperCase()}: &[(&str, &[u8])] = &[`);
-  for (const [short] of scripts) rust.push(`    ${table(short, ranges(`${kind}=${short}`))},`);
-  rust.push("];");
-}
-rust.push("/// Every name of a script, and its short name.");
-rust.push("pub static SCRIPT_NAMES: &[(&str, &str)] = &[");
+for (const kind of ["sc", "scx"]) for (const [short] of scripts) script[kind].push([short, table(ranges(`${kind}=${short}`))]);
 for (const [short, ...rest] of scripts) {
   for (const n of [short, ...rest]) {
     if (!valid(`sc=${n}`)) throw Error(`not a script: ${n}`);
-    rust.push(`    (${JSON.stringify(n)}, ${JSON.stringify(short)}),`);
+    scriptNames.push([n, short]);
   }
 }
-rust.push("];");
 
-// Binary properties.
-rust.push("/// Binary properties: every name, the long name first, and ranges.");
-rust.push("pub static BINARY: &[(&[&str], &[u8])] = &[");
+// Binary properties, under every name.
 for (const ns of BINARY) {
   for (const n of ns) if (!valid(n)) throw Error(`not a property: ${n}`);
-  const b = pack(ranges(ns[0]));
-  bytes += b.length;
-  rust.push(`    (&[${names(ns)}], &[${b.join(",")}]),`);
+  const b = table(ranges(ns[0]));
+  for (const n of ns) binary.push([n, b]);
 }
-rust.push("];");
 
 // Case folding with "u": the classes of characters that match each other under "iu".
 const cand = new Set();
@@ -287,13 +276,36 @@ function packFold(pairs) {
   bytes += out.length;
   return out;
 }
-rust.push("/// Case classes with \"u\" (simple case folding): for each character, the next of its class, as");
-rust.push("/// the gap from the character before and the distance to the next (zigzag).");
-rust.push(`pub static FOLD_U: &[u8] = &[${packFold(foldU).join(",")}];`);
-rust.push(`pub const FOLD_U_LEN: usize = ${foldU.length};`);
-rust.push("/// Case classes without \"u\" (ECMAScript's Canonicalize by toUpperCase), the same way.");
-rust.push(`pub static FOLD_LEGACY: &[u8] = &[${packFold(foldLegacy).join(",")}];`);
-rust.push(`pub const FOLD_LEGACY_LEN: usize = ${foldLegacy.length};`);
-rust.push("");
-writeFileSync(join(here, "../batteries/re/tables.rs"), rust.join("\n"));
-console.log(`batteries/re/tables.rs: ${bytes} bytes of tables, ${scripts.length} scripts, ${foldU.length} + ${foldLegacy.length} fold entries`);
+// Case classes, with "u" (simple case folding) and without (ECMAScript's Canonicalize by
+// toUpperCase): for each character, the next of its class, as the gap from the character before
+// and the distance to the next (zigzag).
+const folds = [[packFold(foldU), foldU.length], [packFold(foldLegacy), foldLegacy.length]];
+
+// The file.
+const directories = [gc, gcNames, script.sc, script.scx, scriptNames, binary];
+const HEAD = 18 * 4;
+const base = HEAD + directories.flat().length * 16;
+const parts = [];
+const placed = new Map();
+let size = 0;
+const place = (what) => {
+  const b = Buffer.from(what);
+  const key = b.toString("base64");
+  if (!placed.has(key)) {
+    placed.set(key, base + size);
+    parts.push(b);
+    size += b.length;
+  }
+  return [placed.get(key), b.length];
+};
+const head = [];
+const entries = [];
+for (const d of directories) {
+  head.push(d.length, HEAD + entries.length * 4);
+  for (const [name, to] of d) entries.push(...place(name), ...place(to));
+}
+for (const [b, n] of folds) head.push(...place(b), n);
+const numbers = Buffer.alloc(base);
+[...head, ...entries].forEach((v, i) => numbers.writeUInt32LE(v, i * 4));
+writeFileSync(join(here, "../batteries/re/tables.bin"), Buffer.concat([numbers, ...parts]));
+console.log(`batteries/re/tables.bin: ${base + size} bytes (${bytes} of tables, Unicode ${process.versions.unicode}), ${scripts.length} scripts, ${foldU.length} + ${foldLegacy.length} fold entries`);

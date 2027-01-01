@@ -1,7 +1,7 @@
 # Mote's runtime, in Mote
 
 What a compiled page (and the back end) runs on is written here, in Mote, and
-compiled by the compiler itself (`compiler/src/sys.rs`) to the compact
+compiled by the compiler itself (`compiler-fl/sys.fl`) to the compact
 JavaScript that ships. Three folders:
 
 - `page/`: what a page uses (the reactive core, the DOM, events, widgets, …)
@@ -93,7 +93,7 @@ written on the line of its call).
 | `STRICT ? a : b` | The same in an expression: one of the two is written. |
 | `node.strictHTML = text` | `node.innerHTML = text`; under `STRICT`, `CSPH(node, text)` (part CSP, [page/delivery.mote](page/delivery.mote)), which makes the text's `style=` and `<style>` count under the policy. For text the runtime wrote itself. The part says `uses CSP`. |
 
-A part's JavaScript holds both sides between marks, and `sys::pick` keeps
+A part's JavaScript holds both sides between marks, and `compiler-fl/sys.fl` keeps
 one when a program's runtime is put together. So a program that asked for
 neither carries the bytes it carried before these words were there: when
 you add a side, hold `mote runtime <part>` against what it printed before

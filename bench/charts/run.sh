@@ -5,8 +5,7 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../.."
-mote="${MOTE_BIN:-$root/compiler/target/release/mote}"
-[ -x "$mote" ] || mote="$root/compiler/target/debug/mote"
+mote="${MOTE_BIN:-$root/build/mote}"
 out="${TMPDIR:-/tmp}/mote-bench-charts"
 "$mote" build "$root/tests/charts_big/app.mote" --single --out "$out" >/dev/null
 ls -l "$out/index.html" | awk '{print "page: " $5 " bytes"}'

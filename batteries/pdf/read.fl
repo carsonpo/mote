@@ -1,0 +1,2445 @@
+// PDF content reader: metadata, outline, page text extraction with word bounding
+// boxes, and embedded/inline image extraction.
+
+use "pkg:rt/num.fl"
+use "../font/base.fl" as fb
+use "./enc.fl" as enc
+use "./file.fl" as pf
+use "./fonts.fl" as fnt
+use "./image.fl" as img
+use "./json.fl" as js
+use "./obj.fl" as obj
+
+// ---- 2D affine matrix [a, b, c, d, e, f] ----
+
+pub struct Mat6 {
+  pub a: f64,
+  pub b: f64,
+  pub c: f64,
+  pub d: f64,
+  pub e: f64,
+  pub f: f64,
+}
+
+pub fn mat_id() -> Mat6 {
+  Mat6 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+// TODO(flint): WASM32 sret aliases by-value struct argument in `st.ctm = mat_then(m, st.ctm)`;
+// compute all 6 scalars into locals before constructing the returned Mat6.
+pub fn mat_then(x: Mat6, y: Mat6) -> Mat6 {
+  let na = x.a * y.a + x.b * y.c
+  let nb = x.a * y.b + x.b * y.d
+  let nc = x.c * y.a + x.d * y.c
+  let nd = x.c * y.b + x.d * y.d
+  let ne = x.e * y.a + x.f * y.c + y.e
+  let nf = x.e * y.b + x.f * y.d + y.f
+  Mat6 { a: na, b: nb, c: nc, d: nd, e: ne, f: nf }
+}
+
+pub struct Pt2 {
+  pub x: f64,
+  pub y: f64,
+}
+
+pub fn mat_apply(m: Mat6, x: f64, y: f64) -> Pt2 {
+  Pt2 {
+    x: m.a * x + m.c * y + m.e,
+    y: m.b * x + m.d * y + m.f,
+  }
+}
+
+fn mat_from_ops(arena: obj::ObjArena, ops: Slice<usize>) -> Option<Mat6> {
+  if ops.len < 6 { return Option::None }
+  let base = ops.len - 6
+  let mut v: [6]f64 = [0.0; 6]
+  let mut i: usize = 0
+  while i < 6 {
+    let idx = base + i
+    if idx < ops.len {
+      if let Option::Some(n) = obj::obj_as_num(arena, ops[idx]) { v[i] = n } else { return Option::None }
+    } else { return Option::None }
+    i = i + 1
+  }
+  Option::Some(Mat6 { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+}
+
+// ---- FontPool: flat arena for parsed PDF reading fonts ----
+
+pub struct CodeRange {
+  pub nbytes: usize,
+  pub lo: u32,
+  pub hi: u32,
+}
+
+pub struct StrSpan {
+  pub has: bool,
+  pub off: usize,
+  pub len: usize,
+}
+
+pub struct UniEntry {
+  pub code: u32,
+  pub off: usize,
+  pub len: usize,
+}
+
+pub struct WidthEntry {
+  pub code: u32,
+  pub w: f64,
+}
+
+pub struct CidEntry {
+  pub code: u32,
+  pub cid: u32,
+}
+
+pub struct GlyphCharEntry {
+  pub gid: u32,
+  pub cp: u32,
+}
+
+pub struct FontInfoMeta {
+  pub obj_num: u32,
+  pub has_obj: bool,
+  /// The font's dictionary in the document's arena.
+  pub dict: usize,
+  pub type0: bool,
+  pub default_width: f64,
+  pub unicode_codes: bool,
+  pub r_off: usize,
+  pub r_len: usize,
+  pub u_off: usize,
+  pub u_len: usize,
+  pub simple_off: usize, // 256 slots in simple_slots if !type0, else 0xffffffff
+  pub w_off: usize,
+  pub w_len: usize,
+  pub c_off: usize,
+  pub c_len: usize,
+  pub g_off: usize,
+  pub g_len: usize,
+}
+
+pub linear struct FontPool {
+  pub metas: Buf<FontInfoMeta>,
+  pub ranges: Buf<CodeRange>,
+  pub unis: Buf<UniEntry>,
+  pub simple_slots: Buf<StrSpan>,
+  pub widths: Buf<WidthEntry>,
+  pub cids: Buf<CidEntry>,
+  pub glyphs: Buf<GlyphCharEntry>,
+  pub str_pool: Buf<u8>,
+}
+
+impl FontPool {
+  pub fn drop(move self) with { Alloc } {
+    self.metas.free()
+    self.ranges.free()
+    self.unis.free()
+    self.simple_slots.free()
+    self.widths.free()
+    self.cids.free()
+    self.glyphs.free()
+    self.str_pool.free()
+  }
+}
+
+pub fn font_pool_new() -> FontPool with { Alloc } {
+  FontPool {
+    metas: Buf<FontInfoMeta>::new(),
+    ranges: Buf<CodeRange>::new(),
+    unis: Buf<UniEntry>::new(),
+    simple_slots: Buf<StrSpan>::new(),
+    widths: Buf<WidthEntry>::new(),
+    cids: Buf<CidEntry>::new(),
+    glyphs: Buf<GlyphCharEntry>::new(),
+    str_pool: Buf<u8>::new(),
+  }
+}
+
+fn fp_put_str(inout fp: FontPool, s: Slice<u8>) -> StrSpan with { Alloc } {
+  let off = fp.str_pool.len
+  fp.str_pool.extend_slice(s)
+  StrSpan { has: true, off: off, len: s.len }
+}
+
+fn bytes_be_u32(s: Slice<u8>) -> u32 {
+  let mut v: u32 = 0
+  let mut i: usize = 0
+  while i < s.len {
+    v = (v << 8) | (s[i] as u32)
+    i = i + 1
+  }
+  v
+}
+
+// Sorts the numbers of `v`, smallest first (a merge sort from the bottom up).
+fn sort_keys(inout v: Buf<u64>) with { Alloc } {
+  let n = v.len
+  let mut t = Buf<u64>::zeros(n)
+  defer { t.free() }
+  let mut w: usize = 1
+  while w < n {
+    let mut lo: usize = 0
+    while lo < n {
+      let mid = if lo + w < n { lo + w } else { n }
+      let hi = if mid + w < n { mid + w } else { n }
+      let mut a = lo
+      let mut b = mid
+      let mut k = lo
+      while k < hi {
+        let left = a < mid && (b >= hi || (a < v.len && b < v.len && v[a] <= v[b]))
+        let from = if left { a } else { b }
+        if k < t.len && from < v.len { t[k] = v[from] }
+        if left { a = a + 1 } else { b = b + 1 }
+        k = k + 1
+      }
+      lo = hi
+    }
+    let mut i: usize = 0
+    while i < v.len && i < t.len { v[i] = t[i]; i = i + 1 }
+    w = w * 2
+  }
+}
+
+// Turns keys of (code << 32 | place) into the places in the order of their
+// codes, with only the last place of each code.
+fn last_places(inout keys: Buf<u64>) with { Alloc } {
+  let mut sorted = true
+  let mut i: usize = 1
+  while i < keys.len && sorted {
+    let p = i - 1
+    if p < keys.len && keys[p] > keys[i] { sorted = false }
+    i = i + 1
+  }
+  if !sorted { sort_keys(inout keys) }
+  let mut n: usize = 0
+  i = 0
+  while i < keys.len {
+    let k = keys[i]
+    let j = i + 1
+    let over = j < keys.len && (keys[j] >> 32) == (k >> 32)
+    if !over && n < keys.len { keys[n] = k & 0xffffffff; n = n + 1 }
+    i = i + 1
+  }
+  keys.resize(n, 0)
+}
+
+// Parse a ToUnicode or CMap stream into temporary buffers
+fn parse_cmap(
+  data: Slice<u8>,
+  text_mode: bool,
+  inout ranges: Buf<CodeRange>,
+  inout unis: Buf<UniEntry>,
+  inout cids: Buf<CidEntry>,
+  inout str_pool: Buf<u8>,
+) with { Alloc } {
+  let mut arena = obj::arena_new()
+  defer { arena.drop() }
+  let mut lex = obj::lex_new(0)
+  let mut ops = Buf<usize>::new()
+  let mut tbuf = Buf<u8>::new()
+  let mut s0 = Buf<u8>::new()
+  let mut s1 = Buf<u8>::new()
+  let mut s2 = Buf<u8>::new()
+  let mut utmp = Buf<u8>::new()
+  defer { ops.free(); tbuf.free(); s0.free(); s1.free(); s2.free(); utmp.free() }
+  let mut mode: u8 = 0
+
+  while true {
+    let here = lex.at
+    let or = obj::lex_obj(data, inout lex, inout arena)
+    if or.ok {
+      ops.push(or.id)
+      if mode == 1 && ops.len == 2 {
+        s0.clear(); s1.clear()
+        if obj::obj_push_str(arena, ops[0], inout s0) && obj::obj_push_str(arena, ops[1], inout s1) {
+          let nb = if s0.len > 0 { s0.len } else { 1 }
+          ranges.push(CodeRange { nbytes: nb, lo: bytes_be_u32(s0.as_slice()), hi: bytes_be_u32(s1.as_slice()) })
+        }
+        ops.clear()
+      } else if mode == 2 && ops.len == 2 {
+        s0.clear()
+        if obj::obj_push_str(arena, ops[0], inout s0) && text_mode {
+          let k1 = obj::obj_kind(arena, ops[1])
+          utmp.clear()
+          let mut ok_t = false
+          if k1 == obj::OBJ_STR {
+            s1.clear()
+            let _ = obj::obj_push_str(arena, ops[1], inout s1)
+            enc::utf16be_bytes_to_utf8(s1.as_slice(), inout utmp)
+            ok_t = true
+          } else if k1 == obj::OBJ_NAME {
+            s1.clear()
+            let _ = obj::obj_push_name(arena, ops[1], inout s1)
+            ok_t = enc::glyph_text(s1.as_slice(), inout utmp)
+          }
+          if ok_t {
+            let off = str_pool.len
+            str_pool.extend_slice(utmp.as_slice())
+            unis.push(UniEntry { code: bytes_be_u32(s0.as_slice()), off: off, len: utmp.len })
+          }
+        }
+        ops.clear()
+      } else if mode == 3 && ops.len == 3 {
+        s0.clear(); s1.clear()
+        if obj::obj_push_str(arena, ops[0], inout s0) && obj::obj_push_str(arena, ops[1], inout s1) {
+          let lo = bytes_be_u32(s0.as_slice())
+          let hi = bytes_be_u32(s1.as_slice())
+          if hi >= lo && hi - lo < 65536 && text_mode {
+            let k2 = obj::obj_kind(arena, ops[2])
+            if k2 == obj::OBJ_STR {
+              s2.clear()
+              let _ = obj::obj_push_str(arena, ops[2], inout s2)
+              utmp.clear()
+              enc::utf16be_bytes_to_utf8(s2.as_slice(), inout utmp)
+              let mut cps = Buf<u32>::new()
+              let mut ci: usize = 0
+              while ci < utmp.len {
+                let st = enc::utf8_next(utmp.as_slice(), ci)
+                ci = st.next
+                cps.push(st.cp)
+              }
+              let mut c = lo
+              while c <= hi {
+                let off = str_pool.len
+                let mut pi: usize = 0
+                while pi < cps.len { enc::push_utf8(inout str_pool, cps[pi]); pi = pi + 1 }
+                unis.push(UniEntry { code: c, off: off, len: str_pool.len - off })
+                if cps.len > 0 {
+                  let last = cps.len - 1
+                  if last < cps.len {
+                    let ncp = cps[last] + 1
+                    cps[last] = if enc::valid_scalar(ncp) { ncp } else { 0xfffd }
+                  }
+                }
+                if c == hi { break }
+                c = c + 1
+              }
+              cps.free()
+            } else if k2 == obj::OBJ_ARR {
+              let alen = obj::obj_arr_len(arena, ops[2])
+              let mut k: usize = 0
+              while k < alen {
+                s2.clear()
+                if obj::obj_push_str(arena, obj::obj_arr_get(arena, ops[2], k), inout s2) {
+                  let off = str_pool.len
+                  enc::utf16be_bytes_to_utf8(s2.as_slice(), inout str_pool)
+                  unis.push(UniEntry { code: lo + (k as u32), off: off, len: str_pool.len - off })
+                }
+                k = k + 1
+              }
+            }
+          }
+        }
+        ops.clear()
+      } else if mode == 4 && ops.len == 2 {
+        s0.clear()
+        if obj::obj_push_str(arena, ops[0], inout s0) {
+          if let Option::Some(cv) = obj::obj_as_int(arena, ops[1]) {
+            cids.push(CidEntry { code: bytes_be_u32(s0.as_slice()), cid: cv as u32 })
+          }
+        }
+        ops.clear()
+      } else if mode == 5 && ops.len == 3 {
+        s0.clear(); s1.clear()
+        if obj::obj_push_str(arena, ops[0], inout s0) && obj::obj_push_str(arena, ops[1], inout s1) {
+          if let Option::Some(cv) = obj::obj_as_int(arena, ops[2]) {
+            let lo = bytes_be_u32(s0.as_slice())
+            let hi = bytes_be_u32(s1.as_slice())
+            if hi >= lo && hi - lo < 65536 {
+              let mut k = lo
+              while k <= hi {
+                cids.push(CidEntry { code: k, cid: (cv as u32) + (k - lo) })
+                if k == hi { break }
+                k = k + 1
+              }
+            }
+          }
+        }
+        ops.clear()
+      }
+    } else {
+      lex.at = here
+      let tok = obj::lex_tok(data, inout lex, inout tbuf)
+      if tok.kind == obj::TOK_END { break }
+      if tok.kind == obj::TOK_WORD {
+        if obj::tok_word_eq(data, tok, "begincodespacerange") { mode = 1 }
+        else if obj::tok_word_eq(data, tok, "beginbfchar") { mode = 2 }
+        else if obj::tok_word_eq(data, tok, "beginbfrange") { mode = 3 }
+        else if obj::tok_word_eq(data, tok, "begincidchar") { mode = 4 }
+        else if obj::tok_word_eq(data, tok, "begincidrange") { mode = 5 }
+        else { mode = 0 }
+        ops.clear()
+      }
+    }
+  }
+}
+
+struct DiffEntry {
+  code: u8,
+  off: usize,
+  len: usize,
+}
+
+fn type1_encoding(prog: Slice<u8>, inout diffs: Buf<DiffEntry>, inout pool: Buf<u8>) with { Alloc } {
+  let mut at: usize = 0
+  if let Option::Some(p) = pf::find_bytes(prog, "/Encoding", 0) { at = p } else { return }
+  let mut end = prog.len
+  if let Option::Some(dp) = pf::find_bytes(prog, "def ", at) { end = dp }
+  if end > at + 40000 { end = at + 40000 }
+  let sub = prog[0..end]
+  let mut lex = obj::lex_new(at + 9)
+  let mut tbuf = Buf<u8>::new()
+  let mut name_buf = Buf<u8>::new()
+  defer { tbuf.free(); name_buf.free() }
+  // (A `put` counts only after one number and then one name, and nothing else.)
+  let mut seen: usize = 0
+  let mut has_int = false
+  let mut last_int: i64 = 0
+  let mut has_name = false
+  while true {
+    let tok = obj::lex_tok(sub, inout lex, inout tbuf)
+    if tok.kind == obj::TOK_END { break }
+    if tok.kind == obj::TOK_WORD {
+      if obj::tok_word_eq(sub, tok, "put") {
+        if seen == 2 && has_int && has_name && last_int >= 0 && last_int < 256 {
+          let off = pool.len
+          pool.extend_slice(name_buf.as_slice())
+          diffs.push(DiffEntry { code: last_int as u8, off: off, len: name_buf.len })
+        }
+        has_int = false; has_name = false; seen = 0
+      } else if obj::tok_word_eq(sub, tok, "dup") {
+        has_int = false; has_name = false; seen = 0
+      } else if obj::tok_word_eq(sub, tok, "readonly") || obj::tok_word_eq(sub, tok, "def") {
+        break
+      }
+    } else if tok.kind == obj::TOK_INT {
+      last_int = tok.ival
+      has_int = true
+      has_name = false
+      seen = seen + 1
+    } else if tok.kind == obj::TOK_NAME {
+      name_buf.clear()
+      name_buf.extend_slice(tbuf.as_slice())
+      has_name = true
+      seen = seen + 1
+    }
+  }
+}
+
+fn base_named(n: Slice<u8>) -> Option<u8> {
+  if js::slice_eq(n, "WinAnsiEncoding") { return Option::Some(enc::BASE_WIN) }
+  if js::slice_eq(n, "MacRomanEncoding") { return Option::Some(enc::BASE_MAC) }
+  if js::slice_eq(n, "StandardEncoding") || js::slice_eq(n, "MacExpertEncoding") || js::slice_eq(n, "PDFDocEncoding") {
+    return Option::Some(enc::BASE_STANDARD)
+  }
+  Option::None
+}
+
+fn slice_contains(hay: Slice<u8>, needle: Slice<u8>) -> bool {
+  if let Option::Some(_) = pf::find_bytes(hay, needle, 0) { return true }
+  false
+}
+
+fn slice_starts_with(hay: Slice<u8>, pre: Slice<u8>) -> bool {
+  if hay.len < pre.len { return false }
+  js::slice_eq(hay[0..pre.len], pre)
+}
+
+/// Parse a PDF font dictionary and add it to `fp`, returning its index in `fp.metas`.
+pub fn font_pool_add(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  inout fp: FontPool,
+  fdict: usize,
+  has_obj: bool,
+  obj_num: u32,
+) -> usize with { Alloc } {
+  let type0 = obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, fdict, "Subtype"), "Type0")
+  let mut ranges = Buf<CodeRange>::new()
+  let mut unis = Buf<UniEntry>::new()
+  let mut widths = Buf<WidthEntry>::new()
+  let mut cids = Buf<CidEntry>::new()
+  let mut glyphs = Buf<GlyphCharEntry>::new()
+  defer { ranges.free(); unis.free(); widths.free(); cids.free(); glyphs.free() }
+  let mut default_width: f64 = 0.0
+  let mut unicode_codes = false
+  let mut simple_off: usize = 0xffffffff
+
+  // ToUnicode stream
+  let tu = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fdict, "ToUnicode"))
+  if obj::obj_kind(doc.arena, tu) == obj::OBJ_STREAM {
+    let dec = pf::doc_decode(d, inout doc, tu)
+    if dec.ok {
+      parse_cmap(dec.data.as_slice(), true, inout ranges, inout unis, inout cids, inout fp.str_pool)
+    }
+    dec.drop()
+  }
+
+  if type0 {
+    default_width = 1.0
+    let enc_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fdict, "Encoding"))
+    let ek = obj::obj_kind(doc.arena, enc_obj)
+    if ek == obj::OBJ_NAME {
+      let mut nbuf = Buf<u8>::new()
+      let _ = obj::obj_push_name(doc.arena, enc_obj, inout nbuf)
+      if slice_starts_with(nbuf.as_slice(), "Uni") && (slice_contains(nbuf.as_slice(), "UCS2") || slice_contains(nbuf.as_slice(), "UTF16")) {
+        unicode_codes = true
+      }
+      nbuf.free()
+    } else if ek == obj::OBJ_STREAM {
+      let dec = pf::doc_decode(d, inout doc, enc_obj)
+      if dec.ok {
+        ranges.clear()
+        parse_cmap(dec.data.as_slice(), false, inout ranges, inout unis, inout cids, inout fp.str_pool)
+      }
+      dec.drop()
+    }
+    if ranges.len == 0 {
+      ranges.push(CodeRange { nbytes: 2, lo: 0, hi: 0xffff })
+    }
+    let desc_arr = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fdict, "DescendantFonts"))
+    if obj::obj_kind(doc.arena, desc_arr) == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, desc_arr) > 0 {
+      let desc0 = obj::obj_arr_get(doc.arena, desc_arr, 0)
+      if let Option::Some(cid_d) = pf::doc_dict(d, inout doc, desc0) {
+        if let Option::Some(dw) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, cid_d, "DW")) {
+          default_width = dw / 1000.0
+        }
+        let w_arr = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, cid_d, "W"))
+        if obj::obj_kind(doc.arena, w_arr) == obj::OBJ_ARR {
+          let wlen = obj::obj_arr_len(doc.arena, w_arr)
+          let mut wi: usize = 0
+          while wi + 1 < wlen {
+            let mut first: u32 = 0
+            if let Option::Some(fv) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, w_arr, wi)) { first = sat_u32(fv) }
+            let nxt = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, w_arr, wi + 1))
+            if obj::obj_kind(doc.arena, nxt) == obj::OBJ_ARR {
+              let nlen = obj::obj_arr_len(doc.arena, nxt)
+              let mut k: usize = 0
+              while k < nlen {
+                let mut v: f64 = 0.0
+                if let Option::Some(nv) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, nxt, k)) { v = nv / 1000.0 }
+                widths.push(WidthEntry { code: first + (k as u32), w: v })
+                k = k + 1
+              }
+              wi = wi + 2
+            } else {
+              if wi + 2 >= wlen { break }
+              let mut last: u32 = 0
+              if let Option::Some(lv) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, w_arr, wi + 1)) { last = sat_u32(lv) }
+              let mut v: f64 = 0.0
+              if let Option::Some(nv) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, w_arr, wi + 2)) { v = nv / 1000.0 }
+              if last >= first && last - first < 65536 {
+                let mut c = first
+                while c <= last {
+                  widths.push(WidthEntry { code: c, w: v })
+                  if c == last { break }
+                  c = c + 1
+                }
+              }
+              wi = wi + 3
+            }
+          }
+        }
+        // Fallback: reverse-map embedded TrueType FontFile2 cmap
+        if unis.len == 0 && !unicode_codes {
+          if let Option::Some(fd) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, cid_d, "FontDescriptor")) {
+            let ff2 = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fd, "FontFile2"))
+            if obj::obj_kind(doc.arena, ff2) == obj::OBJ_STREAM {
+              let dec = pf::doc_decode(d, inout doc, ff2)
+              if dec.ok {
+                let tf = fb::font_open(dec.data.as_slice(), 0)
+                if tf.err == 0 {
+                  // (A map may name glyphs the font does not have.)
+                  let ng: usize = 65536
+                  let mut g2c = Buf<u32>::zeros(ng)
+                  let mut cp: u32 = 0x20
+                  while cp < 0x10000 {
+                    if cp == 0xd800 { cp = 0xe000 }
+                    let g = fb::font_glyph(dec.data.as_slice(), tf, cp)
+                    if g != 0 && g < g2c.len && g2c[g] == 0 { g2c[g] = cp }
+                    cp = cp + 1
+                  }
+                  let cidmap = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, cid_d, "CIDToGIDMap"))
+                  if obj::obj_kind(doc.arena, cidmap) == obj::OBJ_STREAM {
+                    let mdec = pf::doc_decode(d, inout doc, cidmap)
+                    if mdec.ok {
+                      let pairs = mdec.data.len / 2
+                      let mut ci: usize = 0
+                      while ci < pairs {
+                        let p0 = ci * 2
+                        let p1 = p0 + 1
+                        if p0 < mdec.data.len && p1 < mdec.data.len {
+                          let gi = (((mdec.data[p0] as u32) << 8) | (mdec.data[p1] as u32)) as usize
+                          if gi < g2c.len && g2c[gi] != 0 {
+                            glyphs.push(GlyphCharEntry { gid: ci as u32, cp: g2c[gi] })
+                          }
+                        }
+                        ci = ci + 1
+                      }
+                    }
+                    mdec.drop()
+                  } else {
+                    let mut gi: usize = 0
+                    while gi < g2c.len {
+                      if g2c[gi] != 0 {
+                        glyphs.push(GlyphCharEntry { gid: gi as u32, cp: g2c[gi] })
+                      }
+                      gi = gi + 1
+                    }
+                  }
+                  g2c.free()
+                }
+                tf.drop()
+              }
+              dec.drop()
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // Simple font
+    let mut scale: f64 = 0.001
+    let fm = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fdict, "FontMatrix"))
+    if obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, fdict, "Subtype"), "Type3")
+      && obj::obj_kind(doc.arena, fm) == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, fm) > 0 {
+      if let Option::Some(v) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, fm, 0)) { scale = v }
+    }
+    let mut first: u32 = 0
+    if let Option::Some(fv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, fdict, "FirstChar")) { first = sat_u32(fv) }
+    let ws = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fdict, "Widths"))
+    let fd_opt = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, fdict, "FontDescriptor"))
+    let mut has_fd = false
+    let mut fd_id: usize = obj::OBJ_NONE
+    if let Option::Some(v) = fd_opt { has_fd = true; fd_id = v }
+    if has_fd {
+      if let Option::Some(mw) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, fd_id, "MissingWidth")) {
+        default_width = mw * scale
+      }
+    }
+    let mut bf_buf = Buf<u8>::new()
+    defer { bf_buf.free() }
+    let bf_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fdict, "BaseFont"))
+    let _ = obj::obj_push_name(doc.arena, bf_obj, inout bf_buf)
+    // Strip subset prefix before '+'
+    let mut plain_off: usize = 0
+    let mut bi: usize = 0
+    while bi < bf_buf.len {
+      if bf_buf[bi] == 43 { plain_off = bi + 1 }
+      bi = bi + 1
+    }
+    let plain_name = if plain_off <= bf_buf.len { bf_buf.as_slice()[plain_off..bf_buf.len] } else { "" }
+    let mut std_idx: usize = 99
+    if let Option::Some(si) = fnt::std_font_index(plain_name) { std_idx = si }
+    else if js::slice_eq(plain_name, "Arial") || js::slice_eq(plain_name, "ArialMT") { std_idx = 0 }
+    else if js::slice_eq(plain_name, "Arial,Bold") || js::slice_eq(plain_name, "Arial-BoldMT") { std_idx = 1 }
+    else if js::slice_eq(plain_name, "TimesNewRoman") || js::slice_eq(plain_name, "TimesNewRomanPSMT") { std_idx = 4 }
+    else if js::slice_eq(plain_name, "CourierNew") || js::slice_eq(plain_name, "CourierNewPSMT") { std_idx = 8 }
+
+    if obj::obj_kind(doc.arena, ws) == obj::OBJ_ARR {
+      let wlen = obj::obj_arr_len(doc.arena, ws)
+      let mut k: usize = 0
+      while k < wlen {
+        let mut v: f64 = 0.0
+        if let Option::Some(nv) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, ws, k)) { v = nv * scale }
+        widths.push(WidthEntry { code: first + (k as u32), w: v })
+        k = k + 1
+      }
+    }
+    let mut symbolic = false
+    if has_fd {
+      if let Option::Some(fl) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, fd_id, "Flags")) {
+        symbolic = (((sat_u32(fl)) & 4) != 0)
+      }
+    }
+    let mut base = if std_idx == 12 { enc::BASE_SYMBOL }
+      else if std_idx == 13 { enc::BASE_DINGBATS }
+      else if obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, fdict, "Subtype"), "TrueType") && !symbolic { enc::BASE_WIN }
+      else { enc::BASE_STANDARD }
+
+    let mut diffs = Buf<DiffEntry>::new()
+    let mut diff_pool = Buf<u8>::new()
+    defer { diffs.free(); diff_pool.free() }
+    let enc_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fdict, "Encoding"))
+    let ek = obj::obj_kind(doc.arena, enc_obj)
+    if ek == obj::OBJ_NAME {
+      let mut nb = Buf<u8>::new()
+      let _ = obj::obj_push_name(doc.arena, enc_obj, inout nb)
+      if let Option::Some(b) = base_named(nb.as_slice()) { base = b }
+      nb.free()
+    } else if ek == obj::OBJ_DICT {
+      let be_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, enc_obj, "BaseEncoding"))
+      if obj::obj_kind(doc.arena, be_obj) == obj::OBJ_NAME {
+        let mut nb = Buf<u8>::new()
+        let _ = obj::obj_push_name(doc.arena, be_obj, inout nb)
+        if let Option::Some(b) = base_named(nb.as_slice()) { base = b }
+        nb.free()
+      }
+      let da = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, enc_obj, "Differences"))
+      if obj::obj_kind(doc.arena, da) == obj::OBJ_ARR {
+        let dlen = obj::obj_arr_len(doc.arena, da)
+        let mut code: i64 = 0
+        let mut di: usize = 0
+        while di < dlen {
+          let x = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, da, di))
+          let xk = obj::obj_kind(doc.arena, x)
+          if xk == obj::OBJ_INT {
+            if let Option::Some(cv) = obj::obj_as_int(doc.arena, x) { code = cv }
+          } else if xk == obj::OBJ_NAME {
+            if code >= 0 && code < 256 {
+              let off = diff_pool.len
+              let _ = obj::obj_push_name(doc.arena, x, inout diff_pool)
+              diffs.push(DiffEntry { code: code as u8, off: off, len: diff_pool.len - off })
+            }
+            code = code + 1
+          }
+          di = di + 1
+        }
+      }
+    } else if has_fd {
+      let ff1 = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, fd_id, "FontFile"))
+      if obj::obj_kind(doc.arena, ff1) == obj::OBJ_STREAM {
+        let dec = pf::doc_decode(d, inout doc, ff1)
+        if dec.ok { type1_encoding(dec.data.as_slice(), inout diffs, inout diff_pool) }
+        dec.drop()
+      }
+    }
+
+    simple_off = fp.simple_slots.len
+    let mut cbuf = Buf<u8>::new()
+    defer { cbuf.free() }
+    let mut c: usize = 0
+    while c < 256 {
+      let cp = enc::char_of(base, c as u8)
+      if cp != 0 && enc::valid_scalar(cp) {
+        cbuf.clear()
+        enc::push_utf8(inout cbuf, cp)
+        fp.simple_slots.push(fp_put_str(inout fp, cbuf.as_slice()))
+      } else {
+        fp.simple_slots.push(StrSpan { has: false, off: 0, len: 0 })
+      }
+      c = c + 1
+    }
+    let dp = diff_pool.as_slice()
+    let mut di: usize = 0
+    while di < diffs.len {
+      let de = diffs[di]
+      let dend = de.off + de.len
+      if de.off <= dp.len && dend >= de.off && dend <= dp.len {
+        cbuf.clear()
+        if enc::glyph_text(dp[de.off..dend], inout cbuf) {
+          let sp = fp_put_str(inout fp, cbuf.as_slice())
+          let sidx = simple_off + (de.code as usize)
+          if sidx < fp.simple_slots.len { fp.simple_slots[sidx] = sp }
+        }
+      }
+      di = di + 1
+    }
+    if widths.len == 0 {
+      if std_idx < 14 {
+        let mut cc: usize = 32
+        while cc < 256 {
+          let mut wv: u16 = 0
+          if std_idx == 12 || std_idx == 13 {
+            wv = enc::std14_width(std_idx, cc as u8)
+          } else {
+            let sidx = simple_off + cc
+            if sidx < fp.simple_slots.len && fp.simple_slots[sidx].has {
+              let sp = fp.simple_slots[sidx]
+              let end = sp.off + sp.len
+              if sp.off <= fp.str_pool.len && end >= sp.off && end <= fp.str_pool.len && sp.len > 0 {
+                let first_cp = enc::utf8_next(fp.str_pool.as_slice()[sp.off..end], 0).cp
+                if let Option::Some(wc) = enc::win_code(first_cp) {
+                  if wc >= 32 { wv = enc::std14_width(std_idx, wc) }
+                }
+              }
+            }
+          }
+          if wv > 0 { widths.push(WidthEntry { code: cc as u32, w: (wv as f64) / 1000.0 }) }
+          cc = cc + 1
+        }
+      }
+      if default_width == 0.0 { default_width = 0.5 }
+    }
+  }
+
+  // Copy temporary tables into FontPool
+  let r_off = fp.ranges.len
+  let mut i: usize = 0
+  while i < ranges.len { fp.ranges.push(ranges[i]); i = i + 1 }
+  let u_off = fp.unis.len
+  i = 0
+  let mut keys = Buf<u64>::with_cap(widths.len)
+  defer { keys.free() }
+  while i < unis.len { keys.push(((unis[i].code as u64) << 32) | (i as u64)); i = i + 1 }
+  last_places(inout keys)
+  i = 0
+  while i < keys.len { let p = keys[i] as usize; if p < unis.len { fp.unis.push(unis[p]) }; i = i + 1 }
+  let u_len = fp.unis.len - u_off
+  let w_off = fp.widths.len
+  i = 0
+  keys.clear()
+  while i < widths.len { keys.push(((widths[i].code as u64) << 32) | (i as u64)); i = i + 1 }
+  last_places(inout keys)
+  i = 0
+  while i < keys.len { let p = keys[i] as usize; if p < widths.len { fp.widths.push(widths[p]) }; i = i + 1 }
+  let w_len = fp.widths.len - w_off
+  let c_off = fp.cids.len
+  i = 0
+  keys.clear()
+  while i < cids.len { keys.push(((cids[i].code as u64) << 32) | (i as u64)); i = i + 1 }
+  last_places(inout keys)
+  i = 0
+  while i < keys.len { let p = keys[i] as usize; if p < cids.len { fp.cids.push(cids[p]) }; i = i + 1 }
+  let c_len = fp.cids.len - c_off
+  let g_off = fp.glyphs.len
+  i = 0
+  while i < glyphs.len { fp.glyphs.push(glyphs[i]); i = i + 1 }
+
+  let idx = fp.metas.len
+  fp.metas.push(FontInfoMeta {
+    obj_num: obj_num,
+    has_obj: has_obj,
+    dict: fdict,
+    type0: type0,
+    default_width: default_width,
+    unicode_codes: unicode_codes,
+    r_off: r_off,
+    r_len: ranges.len,
+    u_off: u_off,
+    u_len: u_len,
+    simple_off: simple_off,
+    w_off: w_off,
+    w_len: w_len,
+    c_off: c_off,
+    c_len: c_len,
+    g_off: g_off,
+    g_len: glyphs.len,
+  })
+  idx
+}
+
+pub fn fp_lookup_cid(fp: FontPool, fi: usize, code: u32) -> u32 {
+  if fi >= fp.metas.len { return code }
+  let m = fp.metas[fi]
+  let mut lo = m.c_off
+  let mut hi = m.c_off + m.c_len
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if mid >= fp.cids.len { return code }
+    let e = fp.cids[mid]
+    if e.code == code { return e.cid }
+    if e.code < code { lo = mid + 1 } else { hi = mid }
+  }
+  code
+}
+
+pub fn fp_width(fp: FontPool, fi: usize, code: u32) -> f64 {
+  if fi >= fp.metas.len { return 0.5 }
+  let m = fp.metas[fi]
+  let key = if m.type0 { fp_lookup_cid(fp, fi, code) } else { code }
+  let mut lo = m.w_off
+  let mut hi = m.w_off + m.w_len
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if mid >= fp.widths.len { break }
+    let e = fp.widths[mid]
+    if e.code == key { return e.w }
+    if e.code < key { lo = mid + 1 } else { hi = mid }
+  }
+  m.default_width
+}
+
+pub fn fp_text_into(fp: FontPool, fi: usize, code: u32, inout out: Buf<u8>) with { Alloc } {
+  if fi >= fp.metas.len { enc::push_utf8(inout out, 0xfffd); return }
+  let m = fp.metas[fi]
+  // The ToUnicode map, in the order of its codes.
+  let mut found_u = false
+  let mut u_off: usize = 0
+  let mut u_len: usize = 0
+  let mut lo = m.u_off
+  let mut hi = m.u_off + m.u_len
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if mid >= fp.unis.len { break }
+    let e = fp.unis[mid]
+    if e.code == code { found_u = true; u_off = e.off; u_len = e.len; break }
+    if e.code < code { lo = mid + 1 } else { hi = mid }
+  }
+  if found_u {
+    let sp = fp.str_pool.as_slice()
+    let end = u_off + u_len
+    if u_off <= sp.len && end >= u_off && end <= sp.len {
+      out.extend_slice(sp[u_off..end])
+    }
+    return
+  }
+  if !m.type0 {
+    if m.simple_off != 0xffffffff && (code as usize) < 256 {
+      let sidx = m.simple_off + (code as usize)
+      if sidx < fp.simple_slots.len && fp.simple_slots[sidx].has {
+        let s = fp.simple_slots[sidx]
+        let sp = fp.str_pool.as_slice()
+        let end = s.off + s.len
+        if s.off <= sp.len && end >= s.off && end <= sp.len {
+          out.extend_slice(sp[s.off..end])
+          return
+        }
+      }
+    }
+  } else {
+    if m.unicode_codes && enc::valid_scalar(code) {
+      enc::push_utf8(inout out, code)
+      return
+    }
+    let cid = fp_lookup_cid(fp, fi, code)
+    lo = m.g_off
+    hi = m.g_off + m.g_len
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2
+      if mid >= fp.glyphs.len { break }
+      let e = fp.glyphs[mid]
+      if e.gid == cid { enc::push_utf8(inout out, e.cp); return }
+      if e.gid < cid { lo = mid + 1 } else { hi = mid }
+    }
+  }
+  enc::push_utf8(inout out, 0xfffd)
+}
+
+/// Look up simple font byte code matching single Unicode codepoint `cp` (used by form.fl).
+pub fn fp_simple_code_of(fp: FontPool, fi: usize, cp: u32) -> Option<u8> with { Alloc } {
+  if fi >= fp.metas.len { return Option::None }
+  let m = fp.metas[fi]
+  if m.type0 || m.simple_off == 0xffffffff { return Option::None }
+  let mut want = Buf<u8>::with_cap(4)
+  defer { want.free() }
+  enc::push_utf8(inout want, cp)
+  let ws = want.as_slice()
+  let sp = fp.str_pool.as_slice()
+  let mut c: usize = 0
+  while c < 256 {
+    let sidx = m.simple_off + c
+    if sidx < fp.simple_slots.len && fp.simple_slots[sidx].has {
+      let s = fp.simple_slots[sidx]
+      let end = s.off + s.len
+      if s.off <= sp.len && end >= s.off && end <= sp.len {
+        if js::slice_eq(sp[s.off..end], ws) { return Option::Some(c as u8) }
+      }
+    }
+    c = c + 1
+  }
+  Option::None
+}
+
+// ---- Content stream interpreter ----
+
+pub struct Shown {
+  pub txt_off: usize,
+  pub txt_len: usize,
+  pub x: f64,
+  pub y: f64,
+  pub end_x: f64,
+  pub end_y: f64,
+  pub size: f64,
+}
+
+pub struct Drawn {
+  pub has_obj: bool,
+  pub obj_num: u32,
+  pub has_inline: bool,
+  pub inline_stream: usize, // OBJ_STREAM node in doc.arena
+  pub m: Mat6,
+}
+
+struct GState {
+  ctm: Mat6,
+  has_font: bool,
+  font_idx: usize,
+  size: f64,
+  tc: f64,
+  tw: f64,
+  th: f64,
+  tl: f64,
+  rise: f64,
+}
+
+pub linear struct PageRun {
+  pub glyphs: Buf<Shown>,
+  pub glyph_text: Buf<u8>,
+  pub images: Buf<Drawn>,
+  pub want_images: bool,
+  pub fp: FontPool,
+}
+
+impl PageRun {
+  pub fn drop(move self) with { Alloc } {
+    self.glyphs.free()
+    self.glyph_text.free()
+    self.images.free()
+    self.fp.drop()
+  }
+}
+
+fn run_get_font(d: Slice<u8>, inout doc: pf::Doc, inout run: PageRun, res_dict: usize, name: Slice<u8>) -> Option<usize> with { Alloc } {
+  let mut fonts_d = obj::OBJ_NONE
+  if let Option::Some(fd) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, res_dict, "Font")) { fonts_d = fd } else { return Option::None }
+  let r = obj::dict_get(doc.arena, fonts_d, name)
+  let rv = obj::obj_as_ref(doc.arena, r)
+  if rv.ok {
+    let mut i: usize = 0
+    while i < run.fp.metas.len {
+      if run.fp.metas[i].has_obj && run.fp.metas[i].obj_num == rv.num {
+        return Option::Some(i)
+      }
+      i = i + 1
+    }
+  }
+  let mut fd = obj::OBJ_NONE
+  if let Option::Some(v) = pf::doc_dict(d, inout doc, r) { fd = v } else { return Option::None }
+  if !rv.ok {
+    // (A font written in place is read once too, not at every `Tf`.)
+    let mut i: usize = 0
+    while i < run.fp.metas.len {
+      if !run.fp.metas[i].has_obj && run.fp.metas[i].dict == fd { return Option::Some(i) }
+      i = i + 1
+    }
+  }
+  let idx = font_pool_add(d, inout doc, inout run.fp, fd, rv.ok, rv.num)
+  Option::Some(idx)
+}
+
+fn run_show(inout run: PageRun, s: Slice<u8>, st: GState, inout tm: Mat6) with { Alloc } {
+  if !st.has_font || st.font_idx >= run.fp.metas.len { return }
+  let m = run.fp.metas[st.font_idx]
+  let mut i: usize = 0
+  while i < s.len {
+    let mut code: u32 = 0
+    let mut clen: usize = 1
+    if !m.type0 {
+      code = s[i] as u32
+      clen = 1
+    } else {
+      let mut found = false
+      let mut n: usize = 1
+      while n <= 4 && i + n <= s.len {
+        let v = bytes_be_u32(s[i..i + n])
+        let mut ri: usize = 0
+        while ri < m.r_len {
+          let ridx = m.r_off + ri
+          if ridx < run.fp.ranges.len {
+            let rg = run.fp.ranges[ridx]
+            if rg.nbytes == n && v >= rg.lo && v <= rg.hi {
+              code = v
+              clen = n
+              found = true
+              break
+            }
+          }
+          ri = ri + 1
+        }
+        if found { break }
+        n = n + 1
+      }
+      if !found {
+        clen = if s.len - i >= 2 { 2 } else { s.len - i }
+        let cend = i + clen
+        if i <= s.len && cend >= i && cend <= s.len {
+          code = bytes_be_u32(s[i..cend])
+        }
+      }
+    }
+    i = i + clen
+
+    let w0 = fp_width(run.fp, st.font_idx, code)
+    let tm_ctm = mat_then(tm, st.ctm)
+    let trm = mat_then(Mat6 { a: st.size * st.th, b: 0.0, c: 0.0, d: st.size, e: 0.0, f: st.rise }, tm_ctm)
+    let pt0 = mat_apply(trm, 0.0, 0.0)
+    let is_space = clen == 1 && code == 32
+    let tx = (w0 * st.size + st.tc + (if is_space { st.tw } else { 0.0 })) * st.th
+    tm = mat_then(Mat6 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: 0.0 }, tm)
+    let tm_ctm2 = mat_then(tm, st.ctm)
+    let end_m = mat_then(Mat6 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: st.rise }, tm_ctm2)
+    let pt1 = mat_apply(end_m, 0.0, 0.0)
+    let sz = obj::m_sqrt(trm.c * trm.c + trm.d * trm.d)
+    let mut gtxt = Buf<u8>::new()
+    fp_text_into(run.fp, st.font_idx, code, inout gtxt)
+    let toff = run.glyph_text.len
+    run.glyph_text.extend_slice(gtxt.as_slice())
+    let tlen = gtxt.len
+    gtxt.free()
+    run.glyphs.push(Shown { txt_off: toff, txt_len: tlen, x: pt0.x, y: pt0.y, end_x: pt1.x, end_y: pt1.y, size: sz })
+  }
+}
+
+fn expand_inline_key(k: Slice<u8>) -> Slice<u8> {
+  if js::slice_eq(k, "W") { return "Width" }
+  if js::slice_eq(k, "H") { return "Height" }
+  if js::slice_eq(k, "BPC") { return "BitsPerComponent" }
+  if js::slice_eq(k, "CS") { return "ColorSpace" }
+  if js::slice_eq(k, "F") { return "Filter" }
+  if js::slice_eq(k, "DP") { return "DecodeParms" }
+  if js::slice_eq(k, "IM") { return "ImageMask" }
+  if js::slice_eq(k, "D") { return "Decode" }
+  k
+}
+
+fn expand_inline_name(n: Slice<u8>) -> Slice<u8> {
+  if js::slice_eq(n, "G") { return "DeviceGray" }
+  if js::slice_eq(n, "RGB") { return "DeviceRGB" }
+  if js::slice_eq(n, "CMYK") { return "DeviceCMYK" }
+  if js::slice_eq(n, "I") { return "Indexed" }
+  if js::slice_eq(n, "AHx") { return "ASCIIHexDecode" }
+  if js::slice_eq(n, "A85") { return "ASCII85Decode" }
+  if js::slice_eq(n, "Fl") { return "FlateDecode" }
+  if js::slice_eq(n, "DCT") { return "DCTDecode" }
+  if js::slice_eq(n, "RL") { return "RunLengthDecode" }
+  if js::slice_eq(n, "LZW") { return "LZWDecode" }
+  if js::slice_eq(n, "CCF") { return "CCITTFaxDecode" }
+  n
+}
+
+fn run_xobject(d: Slice<u8>, inout doc: pf::Doc, inout run: PageRun, res_dict: usize, name: Slice<u8>, ctm: Mat6, depth: usize) with { Alloc } {
+  let mut xs = obj::OBJ_NONE
+  if let Option::Some(v) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, res_dict, "XObject")) { xs = v } else { return }
+  let r = obj::dict_get(doc.arena, xs, name)
+  let rv = obj::obj_as_ref(doc.arena, r)
+  let resolved = pf::doc_res(d, inout doc, r)
+  if obj::obj_kind(doc.arena, resolved) != obj::OBJ_STREAM { return }
+  let mut sdict = obj::OBJ_NONE
+  if let Option::Some(v) = obj::obj_as_dict(doc.arena, resolved) { sdict = v } else { return }
+  let sub = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, sdict, "Subtype"))
+  if obj::obj_is_name(doc.arena, sub, "Image") {
+    if run.want_images {
+      run.images.push(Drawn { has_obj: rv.ok, obj_num: rv.num, has_inline: false, inline_stream: obj::OBJ_NONE, m: ctm })
+    }
+    return
+  }
+  if !obj::obj_is_name(doc.arena, sub, "Form") { return }
+  let mut fm = mat_id()
+  let m_arr = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, sdict, "Matrix"))
+  if obj::obj_kind(doc.arena, m_arr) == obj::OBJ_ARR {
+    let mut mo = Buf<usize>::new()
+    let mn = obj::obj_arr_len(doc.arena, m_arr)
+    let mut i: usize = 0
+    while i < mn { mo.push(obj::obj_arr_get(doc.arena, m_arr, i)); i = i + 1 }
+    if let Option::Some(mm) = mat_from_ops(doc.arena, mo.as_slice()) { fm = mm }
+    mo.free()
+  }
+  let mut inner = res_dict
+  if let Option::Some(ir) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, sdict, "Resources")) { inner = ir }
+  let dec = pf::doc_decode(d, inout doc, resolved)
+  if dec.ok {
+    run_content(d, inout doc, inout run, dec.data.as_slice(), inner, mat_then(fm, ctm), depth + 1)
+  }
+  dec.drop()
+}
+
+fn op_num(arena: obj::ObjArena, ops: Slice<usize>, i: usize) -> f64 {
+  if i < ops.len {
+    if let Option::Some(v) = obj::obj_as_num(arena, ops[i]) { return v }
+  }
+  0.0
+}
+
+fn run_content(d: Slice<u8>, inout doc: pf::Doc, inout run: PageRun, data: Slice<u8>, res_dict: usize, ctm: Mat6, depth: usize) with { Alloc } {
+  if depth > 12 { return }
+  let mut op_arena = obj::arena_new()
+  defer { op_arena.drop() }
+  let mut lex = obj::lex_new(0)
+  let mut ops = Buf<usize>::with_cap(16)
+  let mut stack = Buf<GState>::with_cap(16)
+  let mut tbuf = Buf<u8>::new()
+  let mut tmp = Buf<u8>::new()
+  defer { ops.free(); stack.free(); tbuf.free(); tmp.free() }
+
+  let mut st = GState { ctm: ctm, has_font: false, font_idx: 0, size: 0.0, tc: 0.0, tw: 0.0, th: 1.0, tl: 0.0, rise: 0.0 }
+  let mut tm = mat_id()
+  let mut tlm = mat_id()
+  let mut steps: usize = 0
+
+  while true {
+    steps = steps + 1
+    if steps > 20000000 { break }
+    let here = lex.at
+    let or = obj::lex_obj(data, inout lex, inout op_arena)
+    if or.ok {
+      if ops.len < 64 { ops.push(or.id) }
+      continue
+    }
+    lex.at = here
+    let tok = obj::lex_tok(data, inout lex, inout tbuf)
+    if tok.kind == obj::TOK_END { break }
+    if tok.kind != obj::TOK_WORD {
+      ops.clear()
+      continue
+    }
+    let op_end = tok.off + tok.len
+    if tok.off > data.len || op_end < tok.off || op_end > data.len { ops.clear(); continue }
+    let op = data[tok.off..op_end]
+
+    if js::slice_eq(op, "q") {
+      if stack.len < 256 { stack.push(st) }
+    } else if js::slice_eq(op, "Q") {
+      if stack.len > 0 {
+        let sl = stack.len - 1
+        if sl < stack.len {
+          st = stack[sl]
+          stack.resize(sl, st)
+        }
+      }
+    } else if js::slice_eq(op, "cm") {
+      if let Option::Some(m) = mat_from_ops(op_arena, ops.as_slice()) {
+        st.ctm = mat_then(m, st.ctm)
+      }
+    } else if js::slice_eq(op, "BT") {
+      tm = mat_id()
+      tlm = mat_id()
+    } else if js::slice_eq(op, "Tf") {
+      if ops.len >= 1 {
+        tmp.clear()
+        if obj::obj_push_name(op_arena, ops[0], inout tmp) {
+          if let Option::Some(fi) = run_get_font(d, inout doc, inout run, res_dict, tmp.as_slice()) {
+            st.has_font = true
+            st.font_idx = fi
+          } else {
+            st.has_font = false
+          }
+        }
+      }
+      st.size = op_num(op_arena, ops.as_slice(), 1)
+    } else if js::slice_eq(op, "Tc") { st.tc = op_num(op_arena, ops.as_slice(), 0) }
+    else if js::slice_eq(op, "Tw") { st.tw = op_num(op_arena, ops.as_slice(), 0) }
+    else if js::slice_eq(op, "Tz") { st.th = op_num(op_arena, ops.as_slice(), 0) / 100.0 }
+    else if js::slice_eq(op, "TL") { st.tl = op_num(op_arena, ops.as_slice(), 0) }
+    else if js::slice_eq(op, "Ts") { st.rise = op_num(op_arena, ops.as_slice(), 0) }
+    else if js::slice_eq(op, "Td") || js::slice_eq(op, "TD") {
+      let nx = op_num(op_arena, ops.as_slice(), 0)
+      let ny = op_num(op_arena, ops.as_slice(), 1)
+      if js::slice_eq(op, "TD") { st.tl = 0.0 - ny }
+      tlm = mat_then(Mat6 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: nx, f: ny }, tlm)
+      tm = tlm
+    } else if js::slice_eq(op, "Tm") {
+      if let Option::Some(m) = mat_from_ops(op_arena, ops.as_slice()) {
+        tlm = m
+        tm = m
+      }
+    } else if js::slice_eq(op, "T*") {
+      tlm = mat_then(Mat6 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 - st.tl }, tlm)
+      tm = tlm
+    } else if js::slice_eq(op, "Tj") || js::slice_eq(op, "'") || js::slice_eq(op, "\"") || js::slice_eq(op, "TJ") {
+      if js::slice_eq(op, "\"") {
+        st.tw = op_num(op_arena, ops.as_slice(), 0)
+        st.tc = op_num(op_arena, ops.as_slice(), 1)
+      }
+      if js::slice_eq(op, "'") || js::slice_eq(op, "\"") {
+        tlm = mat_then(Mat6 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 - st.tl }, tlm)
+        tm = tlm
+      }
+      if ops.len > 0 {
+        let ol = ops.len - 1
+        let last_op = if ol < ops.len { ops[ol] } else { obj::OBJ_NONE }
+        let lk = obj::obj_kind(op_arena, last_op)
+        if js::slice_eq(op, "TJ") && lk == obj::OBJ_ARR {
+          let alen = obj::obj_arr_len(op_arena, last_op)
+          let mut ai: usize = 0
+          while ai < alen {
+            let part = obj::obj_arr_get(op_arena, last_op, ai)
+            if obj::obj_kind(op_arena, part) == obj::OBJ_STR {
+              tmp.clear()
+              let _ = obj::obj_push_str(op_arena, part, inout tmp)
+              run_show(inout run, tmp.as_slice(), st, inout tm)
+            } else if let Option::Some(v) = obj::obj_as_num(op_arena, part) {
+              let tx = (0.0 - v) / 1000.0 * st.size * st.th
+              tm = mat_then(Mat6 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: 0.0 }, tm)
+            }
+            ai = ai + 1
+          }
+        } else if lk == obj::OBJ_STR {
+          tmp.clear()
+          let _ = obj::obj_push_str(op_arena, last_op, inout tmp)
+          run_show(inout run, tmp.as_slice(), st, inout tm)
+        }
+      }
+    } else if js::slice_eq(op, "Do") {
+      if ops.len >= 1 {
+        tmp.clear()
+        if obj::obj_push_name(op_arena, ops[0], inout tmp) {
+          run_xobject(d, inout doc, inout run, res_dict, tmp.as_slice(), st.ctm, depth)
+        }
+      }
+    } else if js::slice_eq(op, "BI") {
+      let idict = obj::obj_dict(inout doc.arena)
+      let mut kbuf = Buf<u8>::new()
+      while true {
+        let h2 = lex.at
+        let t2 = obj::lex_tok(data, inout lex, inout tbuf)
+        if t2.kind == obj::TOK_NAME {
+          kbuf.clear()
+          kbuf.extend_slice(expand_inline_key(tbuf.as_slice()))
+          let vr = obj::lex_obj(data, inout lex, inout doc.arena)
+          let mut vid = if vr.ok { vr.id } else { obj::OBJ_NONE }
+          if obj::obj_kind(doc.arena, vid) == obj::OBJ_NAME {
+            tmp.clear()
+            let _ = obj::obj_push_name(doc.arena, vid, inout tmp)
+            let exp = expand_inline_name(tmp.as_slice())
+            if !js::slice_eq(exp, tmp.as_slice()) {
+              vid = obj::obj_name(inout doc.arena, exp)
+            }
+          }
+          obj::dict_push_raw(inout doc.arena, idict, kbuf.as_slice(), vid)
+        } else if obj::tok_word_eq(data, t2, "ID") || t2.kind == obj::TOK_END { break } else {
+          if lex.at == h2 { break }
+        }
+      }
+      kbuf.free()
+      let has_data = lex.at + 1 <= data.len
+      let start = if has_data { lex.at + 1 } else { data.len }
+      let mut end = start
+      while end + 2 <= data.len {
+        let e1 = end + 1
+        let e2 = end + 2
+        if end < data.len && e1 < data.len && data[end] == 69 && data[e1] == 73 && end > 0 {
+          let em1 = end - 1
+          let prev_w = em1 < data.len && obj::is_white(data[em1])
+          let next_w = e2 >= data.len || (e2 < data.len && obj::is_white(data[e2]))
+          if prev_w && next_w { break }
+        }
+        end = end + 1
+      }
+      if run.want_images && has_data && start <= end && end <= data.len {
+        let cs = obj::dict_get(doc.arena, idict, "ColorSpace")
+        if obj::obj_kind(doc.arena, cs) == obj::OBJ_NAME {
+          tmp.clear()
+          let _ = obj::obj_push_name(doc.arena, cs, inout tmp)
+          if !slice_starts_with(tmp.as_slice(), "Device") && !js::slice_eq(tmp.as_slice(), "Indexed") {
+            if let Option::Some(spaces) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, res_dict, "ColorSpace")) {
+              let v = obj::dict_get(doc.arena, spaces, tmp.as_slice())
+              obj::dict_set(inout doc.arena, idict, "ColorSpace", v)
+            }
+          }
+        }
+        let st_id = obj::obj_stream_own(inout doc.arena, idict, data[start..end])
+        run.images.push(Drawn { has_obj: false, obj_num: 0, has_inline: true, inline_stream: st_id, m: st.ctm })
+      }
+      lex.at = if end + 2 < data.len { end + 2 } else { data.len }
+    }
+    ops.clear()
+  }
+}
+
+pub fn page_run(d: Slice<u8>, inout doc: pf::Doc, p: pf::Page, want_images: bool) -> PageRun with { Alloc } {
+  let mut run = PageRun {
+    glyphs: Buf<Shown>::new(),
+    glyph_text: Buf<u8>::new(),
+    images: Buf<Drawn>::new(),
+    want_images: want_images,
+    fp: font_pool_new(),
+  }
+  let data = pf::doc_content(d, inout doc, obj::dict_get(doc.arena, p.dict_id, "Contents"))
+  let mut res = obj::obj_dict(inout doc.arena)
+  if let Option::Some(rd) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, p.dict_id, "Resources")) { res = rd }
+  run_content(d, inout doc, inout run, data.as_slice(), res, mat_id(), 0)
+  data.free()
+  run
+}
+
+// ---- Viewer coordinate transform & word grouping ----
+
+pub struct Viewer {
+  pub bx0: f64,
+  pub by1: f64,
+  pub w: f64,
+  pub h: f64,
+  pub rot: i64,
+}
+
+pub fn make_viewer(d: Slice<u8>, inout doc: pf::Doc, p: pf::Page) -> Viewer with { Alloc } {
+  let b = pf::doc_page_box(d, inout doc, p)
+  let r = pf::doc_rotate(d, inout doc, p)
+  Viewer { bx0: b.x0, by1: b.y1, w: b.x1 - b.x0, h: b.y1 - b.y0, rot: r }
+}
+
+pub fn viewer_pt(v: Viewer, x: f64, y: f64) -> Pt2 {
+  let px = x - v.bx0
+  let py = v.by1 - y
+  if v.rot == 90 { return Pt2 { x: v.h - py, y: px } }
+  if v.rot == 180 { return Pt2 { x: v.w - px, y: v.h - py } }
+  if v.rot == 270 { return Pt2 { x: py, y: v.w - px } }
+  Pt2 { x: px, y: py }
+}
+
+pub struct Word {
+  pub txt_off: usize,
+  pub txt_len: usize,
+  pub x: f64,
+  pub y: f64,
+  pub w: f64,
+  pub h: f64,
+  pub line_end: bool,
+}
+
+fn trim_utf8_ws_bounds(s: Slice<u8>) -> js::BlobRef {
+  let mut start: usize = 0
+  while start < s.len {
+    let st = enc::utf8_next(s, start)
+    if enc::is_unicode_ws(st.cp) { start = st.next } else { break }
+  }
+  let mut end = start
+  let mut cur = start
+  while cur < s.len {
+    let st = enc::utf8_next(s, cur)
+    if !enc::is_unicode_ws(st.cp) { end = st.next }
+    cur = st.next
+  }
+  js::blob_ref(start, end - start)
+}
+
+fn is_all_ws(s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < s.len {
+    let st = enc::utf8_next(s, i)
+    if !enc::is_unicode_ws(st.cp) { return false }
+    i = st.next
+  }
+  true
+}
+
+fn finish_word(
+  inout has_cur: bool,
+  inout cur_txt: Buf<u8>,
+  inout cur_pts: Buf<Pt2>,
+  inout out: Buf<Word>,
+  inout word_text: Buf<u8>,
+  line_end: bool,
+) with { Alloc } {
+  if has_cur {
+    let tr = trim_utf8_ws_bounds(cur_txt.as_slice())
+    if tr.len > 0 {
+      let mut x0 = obj::m_inf()
+      let mut y0 = obj::m_inf()
+      let mut x1 = obj::m_neg_inf()
+      let mut y1 = obj::m_neg_inf()
+      let mut pi: usize = 0
+      while pi < cur_pts.len {
+        let p = cur_pts[pi]
+        x0 = obj::m_min(x0, p.x); y0 = obj::m_min(y0, p.y)
+        x1 = obj::m_max(x1, p.x); y1 = obj::m_max(y1, p.y)
+        pi = pi + 1
+      }
+      let off = word_text.len
+      let end = tr.off + tr.len
+      if tr.off <= cur_txt.len && end >= tr.off && end <= cur_txt.len {
+        word_text.extend_slice(cur_txt.as_slice()[tr.off..end])
+      }
+      out.push(Word {
+        txt_off: off,
+        txt_len: tr.len,
+        x: x0,
+        y: y0,
+        w: obj::m_max(x1 - x0, 0.0),
+        h: obj::m_max(y1 - y0, 0.0),
+        line_end: line_end,
+      })
+    } else if line_end && out.len > 0 {
+      let last = out.len - 1
+      if last < out.len {
+        let mut w = out[last]
+        w.line_end = true
+        out[last] = w
+      }
+    }
+    has_cur = false
+    cur_txt.clear()
+    cur_pts.clear()
+  } else if line_end && out.len > 0 {
+    let last = out.len - 1
+    if last < out.len {
+      let mut w = out[last]
+      w.line_end = true
+      out[last] = w
+    }
+  }
+}
+
+pub fn extract_words(d: Slice<u8>, inout doc: pf::Doc, p: pf::Page, run: PageRun, inout out: Buf<Word>, inout word_text: Buf<u8>) with { Alloc } {
+  let view = make_viewer(d, inout doc, p)
+  let mut has_cur = false
+  let mut cur_txt = Buf<u8>::new()
+  let mut cur_pts = Buf<Pt2>::new()
+  defer { cur_txt.free(); cur_pts.free() }
+  let mut has_prev = false
+  let mut prev_ex: f64 = 0.0
+  let mut prev_ey: f64 = 0.0
+  let mut prev_sz: f64 = 0.0
+
+  let gt = run.glyph_text.as_slice()
+  let mut gi: usize = 0
+  while gi < run.glyphs.len {
+    let g = run.glyphs[gi]
+    let dx = g.end_x - g.x
+    let dy = g.end_y - g.y
+    let len = obj::m_max(obj::m_sqrt(dx * dx + dy * dy), 1.0e-9)
+    let ux = if len > 1.0e-6 { dx / len } else { 1.0 }
+    let uy = if len > 1.0e-6 { dy / len } else { 0.0 }
+
+    let mut new_line = false
+    let mut gap: f64 = 0.0
+    if has_prev {
+      let rx = g.x - prev_ex
+      let ry = g.y - prev_ey
+      let along = rx * ux + ry * uy
+      let across = (0.0 - rx) * uy + ry * ux
+      let sz = obj::m_max(obj::m_max(g.size, prev_sz), 0.1)
+      if obj::m_abs(across) > sz * 0.5 || along < 0.0 - sz * 1.5 {
+        new_line = true
+      } else {
+        gap = along / sz
+      }
+    }
+    if new_line {
+      finish_word(inout has_cur, inout cur_txt, inout cur_pts, inout out, inout word_text, true)
+    } else if gap > 0.18 && has_cur {
+      finish_word(inout has_cur, inout cur_txt, inout cur_pts, inout out, inout word_text, false)
+    }
+
+    let end_t = g.txt_off + g.txt_len
+    let gslice: Slice<u8> = if g.txt_off <= gt.len && end_t >= g.txt_off && end_t <= gt.len { gt[g.txt_off..end_t] } else { "" }
+    if is_all_ws(gslice) {
+      finish_word(inout has_cur, inout cur_txt, inout cur_pts, inout out, inout word_text, false)
+      has_prev = true
+      prev_ex = g.end_x; prev_ey = g.end_y; prev_sz = g.size
+      gi = gi + 1
+      continue
+    }
+    has_cur = true
+    let mut ci: usize = 0
+    while ci < gslice.len {
+      let st = enc::utf8_next(gslice, ci)
+      ci = st.next
+      if st.cp == 0xfb00 { cur_txt.extend_slice("ff") }
+      else if st.cp == 0xfb01 { cur_txt.extend_slice("fi") }
+      else if st.cp == 0xfb02 { cur_txt.extend_slice("fl") }
+      else if st.cp == 0xfb03 { cur_txt.extend_slice("ffi") }
+      else if st.cp == 0xfb04 { cur_txt.extend_slice("ffl") }
+      else if st.cp == 0xfb05 || st.cp == 0xfb06 { cur_txt.extend_slice("st") }
+      else { enc::push_utf8(inout cur_txt, st.cp) }
+    }
+    let nx = (0.0 - uy) * g.size
+    let ny = ux * g.size
+    cur_pts.push(viewer_pt(view, g.x - nx * 0.2, g.y - ny * 0.2))
+    cur_pts.push(viewer_pt(view, g.end_x - nx * 0.2, g.end_y - ny * 0.2))
+    cur_pts.push(viewer_pt(view, g.x + nx * 0.8, g.y + ny * 0.8))
+    cur_pts.push(viewer_pt(view, g.end_x + nx * 0.8, g.end_y + ny * 0.8))
+    has_prev = true
+    prev_ex = g.end_x; prev_ey = g.end_y; prev_sz = g.size
+    gi = gi + 1
+  }
+  finish_word(inout has_cur, inout cur_txt, inout cur_pts, inout out, inout word_text, true)
+}
+
+fn chosen_pages(jdoc: js::JDoc, jroot: usize, count: usize) -> Buf<usize> with { Alloc } {
+  let mut out = Buf<usize>::new()
+  let pv = js::j_get(jdoc, jroot, "pages")
+  let pk = js::j_kind(jdoc, pv)
+  if pk == js::J_ARR {
+    let alen = js::j_arr_len(jdoc, pv)
+    let mut i: usize = 0
+    while i < alen {
+      if let Option::Some(n) = js::j_num(jdoc, js::j_arr_get(jdoc, pv, i)) {
+        if n >= 0.0 && (sat_usize(n)) < count { out.push(sat_usize(n)) }
+      }
+      i = i + 1
+    }
+    return out
+  }
+  if pk == js::J_NUM {
+    if let Option::Some(n) = js::j_num(jdoc, pv) {
+      if n >= 0.0 && (sat_usize(n)) < count {
+        out.push(sat_usize(n))
+        return out
+      }
+    }
+  }
+  let mut i: usize = 0
+  while i < count { out.push(i); i = i + 1 }
+  out
+}
+
+pub fn read_text(d: Slice<u8>, inout doc: pf::Doc, jdoc: js::JDoc, jroot: usize, with_boxes: bool) -> Buf<u8> with { Alloc } {
+  let pages = pf::doc_pages(d, inout doc)
+  let picks = chosen_pages(jdoc, jroot, pages.len)
+  defer { pages.free(); picks.free() }
+  let mut o = Buf<u8>::new()
+  js::jout_raw(inout o, "[")
+  let mut words = Buf<Word>::new()
+  let mut wtext = Buf<u8>::new()
+  let mut page_txt = Buf<u8>::new()
+  defer { words.free(); wtext.free(); page_txt.free() }
+
+  let mut pi: usize = 0
+  while pi < picks.len {
+    let idx = picks[pi]
+    if idx < pages.len {
+      let p = pages[idx]
+      let run = page_run(d, inout doc, p, false)
+      words.clear()
+      wtext.clear()
+      extract_words(d, inout doc, p, run, inout words, inout wtext)
+      run.drop()
+      let wt = wtext.as_slice()
+      if with_boxes {
+        let mut wi: usize = 0
+        while wi < words.len {
+          let w = words[wi]
+          let wend = w.txt_off + w.txt_len
+          let ws: Slice<u8> = if w.txt_off <= wt.len && wend >= w.txt_off && wend <= wt.len { wt[w.txt_off..wend] } else { "" }
+          js::jout_next(inout o)
+          js::jout_raw(inout o, "{")
+          js::jout_key(inout o, "text"); js::jout_str(inout o, ws)
+          js::jout_key(inout o, "page"); js::jout_num(inout o, idx as f64)
+          js::jout_key(inout o, "x"); js::jout_num(inout o, w.x)
+          js::jout_key(inout o, "y"); js::jout_num(inout o, w.y)
+          js::jout_key(inout o, "width"); js::jout_num(inout o, w.w)
+          js::jout_key(inout o, "height"); js::jout_num(inout o, w.h)
+          js::jout_raw(inout o, "}")
+          wi = wi + 1
+        }
+      } else {
+        page_txt.clear()
+        let mut fresh = true
+        let mut wi: usize = 0
+        while wi < words.len {
+          let w = words[wi]
+          if !fresh { page_txt.push(32) }
+          let wend = w.txt_off + w.txt_len
+          if w.txt_off <= wt.len && wend >= w.txt_off && wend <= wt.len {
+            page_txt.extend_slice(wt[w.txt_off..wend])
+          }
+          fresh = w.line_end
+          if w.line_end { page_txt.push(10) }
+          wi = wi + 1
+        }
+        // trim_end
+        let mut tlen = page_txt.len
+        while tlen > 0 {
+          let tm1 = tlen - 1
+          if tm1 < page_txt.len {
+            let c = page_txt[tm1]
+            if c == 32 || c == 10 || c == 13 || c == 9 { tlen = tm1 } else { break }
+          } else {
+            break
+          }
+        }
+        js::jout_next(inout o)
+        js::jout_str(inout o, page_txt.as_slice()[0..tlen])
+      }
+    }
+    pi = pi + 1
+  }
+  js::jout_raw(inout o, "]")
+  o
+}
+
+// ---- ISO date, Outline, Info ----
+
+fn iso_date_into(s_in: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let s = if s_in.len >= 2 && s_in[0] == 68 && s_in[1] == 58 { s_in[2..s_in.len] } else { s_in }
+  let mut dlen: usize = 0
+  while dlen < s.len && s[dlen] >= 48 && s[dlen] <= 57 { dlen = dlen + 1 }
+  if dlen < 4 || s.len < 4 { out.extend_slice(s); return }
+  out.extend_slice(s[0..4])
+  out.push(45)
+  if dlen >= 6 && s.len >= 6 { out.extend_slice(s[4..6]) } else { out.extend_slice("01") }
+  out.push(45)
+  if dlen >= 8 && s.len >= 8 { out.extend_slice(s[6..8]) } else { out.extend_slice("01") }
+  out.push(84)
+  if dlen >= 10 && s.len >= 10 { out.extend_slice(s[8..10]) } else { out.extend_slice("00") }
+  out.push(58)
+  if dlen >= 12 && s.len >= 12 { out.extend_slice(s[10..12]) } else { out.extend_slice("00") }
+  out.push(58)
+  if dlen >= 14 && s.len >= 14 { out.extend_slice(s[12..14]) } else { out.extend_slice("00") }
+  if dlen >= s.len || s[dlen] == 90 {
+    out.push(90)
+  } else if s[dlen] == 43 || s[dlen] == 45 {
+    out.push(s[dlen])
+    let mut z = Buf<u8>::new()
+    let mut zi = dlen + 1
+    while zi < s.len {
+      if s[zi] >= 48 && s[zi] <= 57 { z.push(s[zi]) }
+      zi = zi + 1
+    }
+    if z.len >= 2 { out.extend_slice(z.as_slice()[0..2]) } else { out.extend_slice("00") }
+    out.push(58)
+    if z.len >= 4 { out.extend_slice(z.as_slice()[2..4]) } else { out.extend_slice("00") }
+    z.free()
+  }
+}
+
+pub struct NamedDest {
+  pub k_off: usize,
+  pub k_len: usize,
+  pub val_id: usize,
+}
+
+fn name_tree_walk(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  node: usize,
+  inout out: Buf<NamedDest>,
+  inout pool: Buf<u8>,
+  depth: usize,
+) with { Alloc } {
+  if depth > 32 { return }
+  let mut nd = obj::OBJ_NONE
+  if let Option::Some(v) = pf::doc_dict(d, inout doc, node) { nd = v } else { return }
+  let ns = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "Names"))
+  if obj::obj_kind(doc.arena, ns) == obj::OBJ_ARR {
+    let nlen = obj::obj_arr_len(doc.arena, ns)
+    let mut i: usize = 0
+    while i + 1 < nlen {
+      let kobj = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, ns, i))
+      if obj::obj_kind(doc.arena, kobj) == obj::OBJ_STR {
+        let off = pool.len
+        let _ = obj::obj_push_str(doc.arena, kobj, inout pool)
+        out.push(NamedDest { k_off: off, k_len: pool.len - off, val_id: obj::obj_arr_get(doc.arena, ns, i + 1) })
+      }
+      i = i + 2
+    }
+  }
+  let kids = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "Kids"))
+  if obj::obj_kind(doc.arena, kids) == obj::OBJ_ARR {
+    let klen = obj::obj_arr_len(doc.arena, kids)
+    let mut i: usize = 0
+    while i < klen {
+      name_tree_walk(d, inout doc, obj::obj_arr_get(doc.arena, kids, i), inout out, inout pool, depth + 1)
+      i = i + 1
+    }
+  }
+}
+
+fn collect_named_dests(d: Slice<u8>, inout doc: pf::Doc, inout out: Buf<NamedDest>, inout pool: Buf<u8>) with { Alloc } {
+  let mut cat = obj::OBJ_NONE
+  if let Option::Some(c) = pf::doc_catalog(d, inout doc) { cat = c } else { return }
+  if let Option::Some(dd) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, cat, "Dests")) {
+    if dd < doc.arena.nodes.len && doc.arena.nodes[dd].kind == obj::OBJ_DICT {
+      let mut cur = doc.arena.nodes[dd].off
+      while cur != obj::CHAIN_END && cur < doc.arena.entries.len {
+        let e = doc.arena.entries[cur]
+        if !e.deleted {
+          let off = pool.len
+          let bs = doc.arena.bytes.as_slice()
+          let end = e.k_off + e.k_len
+          if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+            pool.extend_slice(bs[e.k_off..end])
+          }
+          out.push(NamedDest { k_off: off, k_len: pool.len - off, val_id: e.val })
+        }
+        cur = e.next
+      }
+    }
+  }
+  if let Option::Some(names) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, cat, "Names")) {
+    let dests_node = obj::dict_get(doc.arena, names, "Dests")
+    name_tree_walk(d, inout doc, dests_node, inout out, inout pool, 0)
+  }
+}
+
+fn dest_page(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  dest_obj: usize,
+  pages: Slice<pf::Page>,
+  inout has_names: bool,
+  inout names: Buf<NamedDest>,
+  inout name_pool: Buf<u8>,
+  depth: usize,
+) -> Option<usize> with { Alloc } {
+  // (A destination that leads to itself ends here.)
+  if depth > 200 { return Option::None }
+  let res = pf::doc_res(d, inout doc, dest_obj)
+  let rk = obj::obj_kind(doc.arena, res)
+  if rk == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, res) > 0 {
+    let first = obj::obj_arr_get(doc.arena, res, 0)
+    let rv = obj::obj_as_ref(doc.arena, first)
+    if rv.ok {
+      let mut i: usize = 0
+      while i < pages.len {
+        if pages[i].num == rv.num { return Option::Some(i) }
+        i = i + 1
+      }
+      return Option::None
+    }
+    if obj::obj_kind(doc.arena, first) != obj::OBJ_INT { return Option::None }
+    if let Option::Some(iv) = obj::obj_as_int(doc.arena, first) {
+      let at = (iv & 0xffffffff) as usize
+      if at < pages.len { return Option::Some(at) }
+    }
+    return Option::None
+  }
+  if rk == obj::OBJ_STR || rk == obj::OBJ_NAME {
+    if !has_names {
+      has_names = true
+      collect_named_dests(d, inout doc, inout names, inout name_pool)
+    }
+    let mut key = Buf<u8>::new()
+    defer { key.free() }
+    if rk == obj::OBJ_STR { let _ = obj::obj_push_str(doc.arena, res, inout key) }
+    else { let _ = obj::obj_push_name(doc.arena, res, inout key) }
+    let ks = key.as_slice()
+    let np = name_pool.as_slice()
+    let mut found = false
+    let mut target: usize = obj::OBJ_NONE
+    let mut i: usize = 0
+    while i < names.len {
+      let nd = names[i]
+      let end = nd.k_off + nd.k_len
+      if nd.k_off <= np.len && end >= nd.k_off && end <= np.len {
+        if js::slice_eq(np[nd.k_off..end], ks) {
+          found = true
+          target = nd.val_id
+          break
+        }
+      }
+      i = i + 1
+    }
+    if !found { return Option::None }
+    let tr = pf::doc_res(d, inout doc, target)
+    let t2 = if obj::obj_kind(doc.arena, tr) == obj::OBJ_DICT {
+      obj::dict_get(doc.arena, tr, "D")
+    } else {
+      tr
+    }
+    let t2r = pf::doc_res(d, inout doc, t2)
+    let t2k = obj::obj_kind(doc.arena, t2r)
+    if t2k == obj::OBJ_STR || t2k == obj::OBJ_NAME { return Option::None }
+    return dest_page(d, inout doc, t2, pages, inout has_names, inout names, inout name_pool, depth + 1)
+  }
+  if rk == obj::OBJ_DICT {
+    if obj::dict_has(doc.arena, res, "D") {
+      return dest_page(d, inout doc, obj::dict_get(doc.arena, res, "D"), pages, inout has_names, inout names, inout name_pool, depth + 1)
+    }
+  }
+  Option::None
+}
+
+pub struct OutlineItem {
+  pub title_off: usize,
+  pub title_len: usize,
+  pub has_page: bool,
+  pub page: usize,
+  pub level: usize,
+}
+
+fn seen_u32(xs: Slice<u32>, v: u32) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i] == v { return true }; i = i + 1 }
+  false
+}
+
+fn walk_outline(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  first: usize,
+  level: usize,
+  pages: Slice<pf::Page>,
+  inout has_names: bool,
+  inout names: Buf<NamedDest>,
+  inout name_pool: Buf<u8>,
+  inout seen: Buf<u32>,
+  inout out: Buf<OutlineItem>,
+  inout title_pool: Buf<u8>,
+) with { Alloc } {
+  let mut cur = first
+  let mut raw_t = Buf<u8>::new()
+  defer { raw_t.free() }
+  while true {
+    let rv = obj::obj_as_ref(doc.arena, cur)
+    if !rv.ok { return }
+    if seen_u32(seen.as_slice(), rv.num) || seen.len > 100000 || level > 32 { return }
+    seen.push(rv.num)
+    let mut nd = obj::OBJ_NONE
+    if let Option::Some(v) = pf::doc_dict(d, inout doc, cur) { nd = v } else { return }
+
+    let toff = title_pool.len
+    let t_obj = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "Title"))
+    raw_t.clear()
+    if obj::obj_push_str(doc.arena, t_obj, inout raw_t) {
+      obj::text_of_into(raw_t.as_slice(), inout title_pool)
+    }
+    let tlen = title_pool.len - toff
+
+    let mut has_pg = false
+    let mut pg: usize = 0
+    if obj::dict_has(doc.arena, nd, "Dest") {
+      if let Option::Some(p) = dest_page(d, inout doc, obj::dict_get(doc.arena, nd, "Dest"), pages, inout has_names, inout names, inout name_pool, 0) {
+        has_pg = true; pg = p
+      }
+    } else if let Option::Some(act) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, nd, "A")) {
+      if obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, act, "S"), "GoTo") {
+        if let Option::Some(p) = dest_page(d, inout doc, obj::dict_get(doc.arena, act, "D"), pages, inout has_names, inout names, inout name_pool, 0) {
+          has_pg = true; pg = p
+        }
+      }
+    }
+    out.push(OutlineItem { title_off: toff, title_len: tlen, has_page: has_pg, page: pg, level: level })
+    let child_first = obj::dict_get(doc.arena, nd, "First")
+    walk_outline(d, inout doc, child_first, level + 1, pages, inout has_names, inout names, inout name_pool, inout seen, inout out, inout title_pool)
+    cur = obj::dict_get(doc.arena, nd, "Next")
+  }
+}
+
+pub fn extract_outline(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  pages: Slice<pf::Page>,
+  inout out: Buf<OutlineItem>,
+  inout title_pool: Buf<u8>,
+) with { Alloc } {
+  let mut cat = obj::OBJ_NONE
+  if let Option::Some(c) = pf::doc_catalog(d, inout doc) { cat = c } else { return }
+  let mut root = obj::OBJ_NONE
+  if let Option::Some(r) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, cat, "Outlines")) { root = r } else { return }
+  let mut has_names = false
+  let mut names = Buf<NamedDest>::new()
+  let mut name_pool = Buf<u8>::new()
+  let mut seen = Buf<u32>::new()
+  defer { names.free(); name_pool.free(); seen.free() }
+  let first = obj::dict_get(doc.arena, root, "First")
+  walk_outline(d, inout doc, first, 1, pages, inout has_names, inout names, inout name_pool, inout seen, inout out, inout title_pool)
+}
+
+fn push_meta_field(d: Slice<u8>, inout doc: pf::Doc, meta_id: usize, jkey: Slice<u8>, pkey: Slice<u8>, is_date: bool, inout o: Buf<u8>) with { Alloc } {
+  let mut raw = Buf<u8>::new()
+  let mut txt = Buf<u8>::new()
+  let mut dt = Buf<u8>::new()
+  defer { raw.free(); txt.free(); dt.free() }
+  if meta_id != obj::OBJ_NONE {
+    let v = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, meta_id, pkey))
+    if obj::obj_push_str(doc.arena, v, inout raw) {
+      obj::text_of_into(raw.as_slice(), inout txt)
+    }
+  }
+  js::jout_key(inout o, jkey)
+  if is_date && txt.len > 0 {
+    iso_date_into(txt.as_slice(), inout dt)
+    js::jout_str(inout o, dt.as_slice())
+  } else {
+    js::jout_str(inout o, txt.as_slice())
+  }
+}
+
+pub fn read_info(d: Slice<u8>, inout doc: pf::Doc) -> Buf<u8> with { Alloc } {
+  let pages = pf::doc_pages(d, inout doc)
+  defer { pages.free() }
+  let mut o = Buf<u8>::new()
+  js::jout_raw(inout o, "{")
+  js::jout_key(inout o, "version"); js::jout_str(inout o, doc.version.as_slice())
+  js::jout_key(inout o, "pages"); js::jout_raw(inout o, "[")
+  let mut i: usize = 0
+  while i < pages.len {
+    let p = pages[i]
+    let b = pf::doc_page_box(d, inout doc, p)
+    let r = pf::doc_rotate(d, inout doc, p)
+    let w = if r == 90 || r == 270 { b.y1 - b.y0 } else { b.x1 - b.x0 }
+    let h = if r == 90 || r == 270 { b.x1 - b.x0 } else { b.y1 - b.y0 }
+    js::jout_next(inout o)
+    js::jout_raw(inout o, "{")
+    js::jout_key(inout o, "width"); js::jout_num(inout o, w)
+    js::jout_key(inout o, "height"); js::jout_num(inout o, h)
+    js::jout_key(inout o, "rotate"); js::jout_num(inout o, r as f64)
+    js::jout_raw(inout o, "}")
+    i = i + 1
+  }
+  js::jout_raw(inout o, "]")
+
+  let mut meta = obj::OBJ_NONE
+  if let Option::Some(m) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, doc.trailer, "Info")) { meta = m }
+  push_meta_field(d, inout doc, meta, "title", "Title", false, inout o)
+  push_meta_field(d, inout doc, meta, "author", "Author", false, inout o)
+  push_meta_field(d, inout doc, meta, "subject", "Subject", false, inout o)
+  push_meta_field(d, inout doc, meta, "keywords", "Keywords", false, inout o)
+  push_meta_field(d, inout doc, meta, "creator", "Creator", false, inout o)
+  push_meta_field(d, inout doc, meta, "producer", "Producer", false, inout o)
+  push_meta_field(d, inout doc, meta, "created", "CreationDate", true, inout o)
+  push_meta_field(d, inout doc, meta, "modified", "ModDate", true, inout o)
+
+  let mut items = Buf<OutlineItem>::new()
+  let mut tpool = Buf<u8>::new()
+  defer { items.free(); tpool.free() }
+  extract_outline(d, inout doc, pages.as_slice(), inout items, inout tpool)
+  let tp = tpool.as_slice()
+  js::jout_key(inout o, "outline"); js::jout_raw(inout o, "[")
+  i = 0
+  while i < items.len {
+    let it = items[i]
+    let tend = it.title_off + it.title_len
+    let ts: Slice<u8> = if it.title_off <= tp.len && tend >= it.title_off && tend <= tp.len { tp[it.title_off..tend] } else { "" }
+    js::jout_next(inout o)
+    js::jout_raw(inout o, "{")
+    js::jout_key(inout o, "title"); js::jout_str(inout o, ts)
+    js::jout_key(inout o, "page"); js::jout_num(inout o, if it.has_page { it.page as f64 } else { -1.0 })
+    js::jout_key(inout o, "level"); js::jout_num(inout o, it.level as f64)
+    js::jout_raw(inout o, "}")
+    i = i + 1
+  }
+  js::jout_raw(inout o, "]")
+
+  let mut cat = obj::OBJ_NONE
+  if let Option::Some(c) = pf::doc_catalog(d, inout doc) { cat = c }
+  let mut has_form = false
+  if cat != obj::OBJ_NONE {
+    if let Option::Some(af) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, cat, "AcroForm")) {
+      let fs = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, af, "Fields"))
+      if obj::obj_kind(doc.arena, fs) == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, fs) > 0 { has_form = true }
+    }
+  }
+  js::jout_key(inout o, "form"); js::jout_raw(inout o, if has_form { "true" } else { "false" })
+
+  let mut tagged = false
+  if cat != obj::OBJ_NONE {
+    if let Option::Some(mi) = pf::doc_dict(d, inout doc, obj::dict_get(doc.arena, cat, "MarkInfo")) {
+      if obj::obj_is_bool(doc.arena, pf::doc_res(d, inout doc, obj::dict_get(doc.arena, mi, "Marked")), true) {
+        tagged = true
+      }
+    }
+  }
+  js::jout_key(inout o, "tagged"); js::jout_raw(inout o, if tagged { "true" } else { "false" })
+  js::jout_key(inout o, "repaired"); js::jout_raw(inout o, if doc.repaired { "true" } else { "false" })
+  js::jout_key(inout o, "encrypted"); js::jout_raw(inout o, if doc.crypt.active { "true" } else { "false" })
+  js::jout_raw(inout o, "}")
+  o
+}
+
+// ---- Picture extraction ----
+
+const SP_GRAY: u8 = 0
+const SP_RGB: u8 = 1
+const SP_CMYK: u8 = 2
+const SP_INDEXED: u8 = 3
+const SP_INK: u8 = 4
+
+struct SpaceInfo {
+  kind: u8,
+  ink_n: usize,
+  base_kind: u8,
+  base_ink_n: usize,
+}
+
+fn parse_space(d: Slice<u8>, inout doc: pf::Doc, obj_id: usize, inout table: Buf<u8>, depth: usize) -> SpaceInfo with { Alloc } {
+  if depth > 4 { return SpaceInfo { kind: SP_RGB, ink_n: 3, base_kind: SP_RGB, base_ink_n: 3 } }
+  let res = pf::doc_res(d, inout doc, obj_id)
+  let rk = obj::obj_kind(doc.arena, res)
+  if rk == obj::OBJ_NAME {
+    if obj::obj_is_name(doc.arena, res, "DeviceGray") || obj::obj_is_name(doc.arena, res, "CalGray") || obj::obj_is_name(doc.arena, res, "G") {
+      return SpaceInfo { kind: SP_GRAY, ink_n: 1, base_kind: SP_GRAY, base_ink_n: 1 }
+    }
+    if obj::obj_is_name(doc.arena, res, "DeviceCMYK") || obj::obj_is_name(doc.arena, res, "CMYK") {
+      return SpaceInfo { kind: SP_CMYK, ink_n: 4, base_kind: SP_CMYK, base_ink_n: 4 }
+    }
+    return SpaceInfo { kind: SP_RGB, ink_n: 3, base_kind: SP_RGB, base_ink_n: 3 }
+  }
+  if rk == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, res) > 0 {
+    let k0 = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, res, 0))
+    if obj::obj_is_name(doc.arena, k0, "ICCBased") && obj::obj_arr_len(doc.arena, res) > 1 {
+      let mut n: f64 = 3.0
+      if let Option::Some(sd) = pf::doc_dict(d, inout doc, obj::obj_arr_get(doc.arena, res, 1)) {
+        if let Option::Some(nv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, sd, "N")) { n = nv }
+      }
+      if (sat_usize(n)) == 1 { return SpaceInfo { kind: SP_GRAY, ink_n: 1, base_kind: SP_GRAY, base_ink_n: 1 } }
+      if (sat_usize(n)) == 4 { return SpaceInfo { kind: SP_CMYK, ink_n: 4, base_kind: SP_CMYK, base_ink_n: 4 } }
+      return SpaceInfo { kind: SP_RGB, ink_n: 3, base_kind: SP_RGB, base_ink_n: 3 }
+    }
+    if obj::obj_is_name(doc.arena, k0, "CalGray") {
+      return SpaceInfo { kind: SP_GRAY, ink_n: 1, base_kind: SP_GRAY, base_ink_n: 1 }
+    }
+    if (obj::obj_is_name(doc.arena, k0, "Indexed") || obj::obj_is_name(doc.arena, k0, "I")) {
+      let mut under = Buf<u8>::new()
+      defer { under.free() }
+      let mut base = SpaceInfo { kind: SP_RGB, ink_n: 3, base_kind: SP_RGB, base_ink_n: 3 }
+      if obj::obj_arr_len(doc.arena, res) > 1 {
+        base = parse_space(d, inout doc, obj::obj_arr_get(doc.arena, res, 1), inout under, depth + 1)
+      }
+      let mut tbl_obj = obj::OBJ_NONE
+      if obj::obj_arr_len(doc.arena, res) > 3 { tbl_obj = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, res, 3)) }
+      let tk = obj::obj_kind(doc.arena, tbl_obj)
+      if tk == obj::OBJ_STR {
+        let _ = obj::obj_push_str(doc.arena, tbl_obj, inout table)
+      } else if tk == obj::OBJ_STREAM {
+        let dec = pf::doc_decode(d, inout doc, tbl_obj)
+        if dec.ok { table.extend_slice(dec.data.as_slice()) }
+        dec.drop()
+      }
+      if base.kind == SP_INDEXED {
+        // A table into a table: the colours themselves, for every index there can be
+        // (a byte of the first is 0 or, when it is 255, 1 in the second).
+        let mut flat = Buf<u8>::with_cap(65536 * 3)
+        let us = under.as_slice()
+        let c0 = space_rgb(base, us, 0.0, 0.0, 0.0, 0.0)
+        let c1 = space_rgb(base, us, 1.0, 0.0, 0.0, 0.0)
+        let mut ti: usize = 0
+        while ti < 65536 {
+          let px = if ti < table.len && table[ti] == 255 { c1 } else { c0 }
+          flat.push(px.r); flat.push(px.g); flat.push(px.b)
+          ti = ti + 1
+        }
+        table.clear()
+        table.extend_slice(flat.as_slice())
+        flat.free()
+        return SpaceInfo { kind: SP_INDEXED, ink_n: 1, base_kind: SP_RGB, base_ink_n: 3 }
+      }
+      return SpaceInfo { kind: SP_INDEXED, ink_n: 1, base_kind: base.kind, base_ink_n: base.ink_n }
+    }
+    if obj::obj_is_name(doc.arena, k0, "Separation") {
+      return SpaceInfo { kind: SP_INK, ink_n: 1, base_kind: SP_INK, base_ink_n: 1 }
+    }
+    if obj::obj_is_name(doc.arena, k0, "DeviceN") {
+      let mut cnt: usize = 1
+      if obj::obj_arr_len(doc.arena, res) > 1 {
+        let na = pf::doc_res(d, inout doc, obj::obj_arr_get(doc.arena, res, 1))
+        if obj::obj_kind(doc.arena, na) == obj::OBJ_ARR { cnt = obj::obj_arr_len(doc.arena, na) }
+      }
+      if cnt < 1 { cnt = 1 }
+      if cnt > 4 { cnt = 4 }
+      return SpaceInfo { kind: SP_INK, ink_n: cnt, base_kind: SP_INK, base_ink_n: cnt }
+    }
+  }
+  SpaceInfo { kind: SP_RGB, ink_n: 3, base_kind: SP_RGB, base_ink_n: 3 }
+}
+
+fn space_comps(kind: u8, ink_n: usize) -> usize {
+  if kind == SP_GRAY || kind == SP_INDEXED { return 1 }
+  if kind == SP_RGB { return 3 }
+  if kind == SP_CMYK { return 4 }
+  if ink_n < 1 { return 1 }
+  if ink_n > 4 { return 4 }
+  ink_n
+}
+
+fn byte_clamp(v: f64) -> u8 {
+  let c = obj::m_clamp(v, 0.0, 1.0)
+  sat_u8(c * 255.0 + 0.5)
+}
+
+struct Rgb3 { r: u8, g: u8, b: u8 }
+
+fn eval_base_rgb(kind: u8, c0: f64, c1: f64, c2: f64, c3: f64) -> Rgb3 {
+  if kind == SP_GRAY {
+    let g = byte_clamp(c0)
+    return Rgb3 { r: g, g: g, b: g }
+  }
+  if kind == SP_RGB {
+    return Rgb3 { r: byte_clamp(c0), g: byte_clamp(c1), b: byte_clamp(c2) }
+  }
+  if kind == SP_CMYK {
+    let k = 1.0 - c3
+    return Rgb3 { r: byte_clamp((1.0 - c0) * k), g: byte_clamp((1.0 - c1) * k), b: byte_clamp((1.0 - c2) * k) }
+  }
+  let g = byte_clamp(1.0 - c0)
+  Rgb3 { r: g, g: g, b: g }
+}
+
+fn space_rgb(sp: SpaceInfo, table: Slice<u8>, c0: f64, c1: f64, c2: f64, c3: f64) -> Rgb3 {
+  if sp.kind != SP_INDEXED {
+    return eval_base_rgb(sp.kind, c0, c1, c2, c3)
+  }
+  let n = space_comps(sp.base_kind, sp.base_ink_n)
+  let base = (sat_usize(c0)) * n
+  let mut v: [4]f64 = [0.0; 4]
+  let mut k: usize = 0
+  while k < n && k < 4 {
+    let idx = base + k
+    if idx < table.len { v[k] = (table[idx] as f64) / 255.0 }
+    k = k + 1
+  }
+  eval_base_rgb(sp.base_kind, v[0], v[1], v[2], v[3])
+}
+
+linear struct PicRes {
+  ok: bool,
+  fmt_code: u8, // 0=png, 1=jpeg, 2=jp2, 3=ccitt, 4=jbig2
+  w: u32,
+  h: u32,
+  data: Buf<u8>,
+}
+
+impl PicRes {
+  fn drop(move self) with { Alloc } {
+    self.data.free()
+  }
+}
+
+fn pic_fmt_name(code: u8) -> Slice<u8> {
+  if code == 1 { return "jpeg" }
+  if code == 2 { return "jp2" }
+  if code == 3 { return "ccitt" }
+  if code == 4 { return "jbig2" }
+  "png"
+}
+
+fn pic_none() -> PicRes with { Alloc } {
+  PicRes { ok: false, fmt_code: 0, w: 0, h: 0, data: Buf<u8>::new() }
+}
+
+fn extract_picture(d: Slice<u8>, inout doc: pf::Doc, stream_obj: usize) -> PicRes with { Alloc } {
+  let mut sdict = obj::OBJ_NONE
+  if let Option::Some(v) = obj::obj_as_dict(doc.arena, stream_obj) { sdict = v } else { return pic_none() }
+  let mut w: u32 = 0
+  if let Option::Some(v) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, sdict, "Width")) { w = sat_u32(v) }
+  else if let Option::Some(v) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, sdict, "W")) { w = sat_u32(v) }
+  else { return pic_none() }
+  let mut h: u32 = 0
+  if let Option::Some(v) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, sdict, "Height")) { h = sat_u32(v) }
+  else if let Option::Some(v) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, sdict, "H")) { h = sat_u32(v) }
+  else { return pic_none() }
+  if w == 0 || h == 0 || (w as u64) * (h as u64) > 100000000 { return pic_none() }
+
+  let dec = pf::doc_decode(d, inout doc, stream_obj)
+  if !dec.ok { dec.drop(); return pic_none() }
+  if dec.has_stopped {
+    let mut fmt_code: u8 = 4
+    if obj::obj_is_name(doc.arena, dec.stopped_name_id, "DCTDecode") || obj::obj_is_name(doc.arena, dec.stopped_name_id, "DCT") {
+      fmt_code = 1
+    } else if obj::obj_is_name(doc.arena, dec.stopped_name_id, "JPXDecode") {
+      fmt_code = 2
+    } else if obj::obj_is_name(doc.arena, dec.stopped_name_id, "CCITTFaxDecode") || obj::obj_is_name(doc.arena, dec.stopped_name_id, "CCF") {
+      fmt_code = 3
+    }
+    let mut out = Buf<u8>::with_cap(dec.data.len)
+    out.extend_slice(dec.data.as_slice())
+    dec.drop()
+    return PicRes { ok: true, fmt_code: fmt_code, w: w, h: h, data: out }
+  }
+  defer { dec.drop() }
+
+  let mask = obj::obj_is_bool(doc.arena, pf::doc_res(d, inout doc, obj::dict_get(doc.arena, sdict, "ImageMask")), true)
+  let mut bpc: u32 = 8
+  if mask { bpc = 1 }
+  else if let Option::Some(bv) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, sdict, "BitsPerComponent")) { bpc = sat_u32(bv) }
+  if bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16 { return pic_none() }
+
+  let mut pal_tbl = Buf<u8>::new()
+  defer { pal_tbl.free() }
+  let sp = parse_space(d, inout doc, obj::dict_get(doc.arena, sdict, "ColorSpace"), inout pal_tbl, 0)
+  let comps = if mask { 1 } else { space_comps(sp.kind, sp.ink_n) }
+
+  let mut decode_arr = Buf<f64>::new()
+  defer { decode_arr.free() }
+  let da = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, sdict, "Decode"))
+  if obj::obj_kind(doc.arena, da) == obj::OBJ_ARR {
+    let dlen = obj::obj_arr_len(doc.arena, da)
+    let mut di: usize = 0
+    while di < dlen {
+      if let Option::Some(dv) = pf::doc_num(d, inout doc, obj::obj_arr_get(doc.arena, da, di)) { decode_arr.push(dv) }
+      di = di + 1
+    }
+  }
+  let row = ((w as usize) * comps * (bpc as usize) + 7) / 8
+  let data = dec.data.as_slice()
+  let max_f = (((1 as u32) << bpc) - 1) as f64
+  let bpc_mask = ((1 as u32) << bpc) - 1
+
+  let mut rgb = Buf<u8>::with_cap((w as usize) * (h as usize) * 3)
+  let mut r: usize = 0
+  while r < (h as usize) {
+    let mut x: usize = 0
+    while x < (w as usize) {
+      let mut c: [4]f64 = [0.0; 4]
+      let mut k: usize = 0
+      while k < comps && k < 4 {
+        let bit = (x * comps + k) * (bpc as usize)
+        let at = r * row + bit / 8
+        let mut sv: u32 = 0
+        if bpc == 8 {
+          if at < data.len { sv = data[at] as u32 }
+        } else if bpc == 16 {
+          let b0: u32 = if at < data.len { data[at] as u32 } else { 0 }
+          let b1: u32 = if at + 1 < data.len { data[at + 1] as u32 } else { 0 }
+          sv = (b0 << 8) | b1
+        } else {
+          let b0: u32 = if at < data.len { data[at] as u32 } else { 0 }
+          let shift = 8 - (bpc as usize) - (bit % 8)
+          sv = (b0 >> (shift as u32)) & bpc_mask
+        }
+        let vf = sv as f64
+        if sp.kind != SP_INDEXED && 2 * k + 1 < decode_arr.len {
+          let lo = decode_arr[2 * k]
+          let hi = decode_arr[2 * k + 1]
+          c[k] = lo + vf / max_f * (hi - lo)
+        } else if sp.kind == SP_INDEXED {
+          c[k] = vf
+        } else {
+          c[k] = vf / max_f
+        }
+        k = k + 1
+      }
+      if mask {
+        let inv = decode_arr.len > 0 && decode_arr[0] == 1.0
+        let painted = if inv { c[0] > 0.5 } else { c[0] < 0.5 }
+        let v: u8 = if painted { 0 } else { 255 }
+        rgb.push(v); rgb.push(v); rgb.push(v)
+      } else {
+        let px = space_rgb(sp, pal_tbl.as_slice(), c[0], c[1], c[2], c[3])
+        rgb.push(px.r); rgb.push(px.g); rgb.push(px.b)
+      }
+      x = x + 1
+    }
+    r = r + 1
+  }
+
+  // Soft mask alpha
+  let sm = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, sdict, "SMask"))
+  if obj::obj_kind(doc.arena, sm) == obj::OBJ_STREAM {
+    if let Option::Some(smd) = obj::obj_as_dict(doc.arena, sm) {
+      let mut mw: u32 = 0
+      let mut mh: u32 = 0
+      if let Option::Some(v) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, smd, "Width")) { mw = sat_u32(v) }
+      if let Option::Some(v) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, smd, "Height")) { mh = sat_u32(v) }
+      if mw == w && mh == h {
+        let mdec = pf::doc_decode(d, inout doc, sm)
+        let mut mbpc: usize = 8
+        if let Option::Some(v) = pf::doc_num(d, inout doc, obj::dict_get(doc.arena, smd, "BitsPerComponent")) { mbpc = sat_usize(v) }
+        if mdec.ok && mbpc == 8 && !mdec.has_stopped {
+          let npix = rgb.len / 3
+          let mut rgba = Buf<u8>::with_cap(npix * 4)
+          let mut i: usize = 0
+          while i < npix {
+            let p3 = i * 3
+            if p3 + 2 < rgb.len {
+              rgba.push(rgb[p3]); rgba.push(rgb[p3 + 1]); rgba.push(rgb[p3 + 2])
+            }
+            if i < mdec.data.len { rgba.push(mdec.data[i]) } else { rgba.push(255) }
+            i = i + 1
+          }
+          let png = img::encode_png(w, h, 4, rgba.as_slice())
+          rgba.free()
+          mdec.drop()
+          rgb.free()
+          return PicRes { ok: true, fmt_code: 0, w: w, h: h, data: png }
+        }
+        mdec.drop()
+      }
+    }
+  }
+
+  let npix = rgb.len / 3
+  let mut is_gray = true
+  let mut gi: usize = 0
+  while gi < npix {
+    let p3 = gi * 3
+    if p3 + 2 < rgb.len && (rgb[p3] != rgb[p3 + 1] || rgb[p3 + 1] != rgb[p3 + 2]) {
+      is_gray = false
+      break
+    }
+    gi = gi + 1
+  }
+  if is_gray {
+    let mut g = Buf<u8>::with_cap(npix)
+    gi = 0
+    while gi < npix {
+      let p3 = gi * 3
+      if p3 < rgb.len { g.push(rgb[p3]) }
+      gi = gi + 1
+    }
+    let png = img::encode_png(w, h, 1, g.as_slice())
+    g.free()
+    rgb.free()
+    return PicRes { ok: true, fmt_code: 0, w: w, h: h, data: png }
+  }
+  let png = img::encode_png(w, h, 3, rgb.as_slice())
+  rgb.free()
+  PicRes { ok: true, fmt_code: 0, w: w, h: h, data: png }
+}
+
+pub linear struct ImagesOut {
+  pub json: Buf<u8>,
+  pub blob_data: Buf<u8>,
+  pub blob_lens: Buf<usize>,
+}
+
+impl ImagesOut {
+  pub fn drop(move self) with { Alloc } {
+    self.json.free()
+    self.blob_data.free()
+    self.blob_lens.free()
+  }
+}
+
+pub fn read_images(d: Slice<u8>, inout doc: pf::Doc, jdoc: js::JDoc, jroot: usize) -> ImagesOut with { Alloc } {
+  let pages = pf::doc_pages(d, inout doc)
+  let picks = chosen_pages(jdoc, jroot, pages.len)
+  defer { pages.free(); picks.free() }
+  let mut o = Buf<u8>::new()
+  let mut blob_data = Buf<u8>::new()
+  let mut blob_lens = Buf<usize>::new()
+  js::jout_raw(inout o, "[")
+
+  let mut done = Buf<u32>::new()
+  defer { done.free() }
+
+  let mut pi: usize = 0
+  while pi < picks.len {
+    let idx = picks[pi]
+    if idx < pages.len {
+      let p = pages[idx]
+      let run = page_run(d, inout doc, p, true)
+      let view = make_viewer(d, inout doc, p)
+      done.clear()
+      let mut di: usize = 0
+      while di < run.images.len {
+        let dr = run.images[di]
+        let mut stm_id = obj::OBJ_NONE
+        if dr.has_inline {
+          stm_id = dr.inline_stream
+        } else if dr.has_obj {
+          if seen_u32(done.as_slice(), dr.obj_num) { di = di + 1; continue }
+          done.push(dr.obj_num)
+          if let Option::Some(oid) = pf::doc_get(d, inout doc, dr.obj_num) {
+            if obj::obj_kind(doc.arena, oid) == obj::OBJ_STREAM { stm_id = oid }
+          }
+        }
+        if stm_id != obj::OBJ_NONE {
+          let pic = extract_picture(d, inout doc, stm_id)
+          if pic.ok {
+            let c0 = mat_apply(dr.m, 0.0, 0.0)
+            let c1 = mat_apply(dr.m, 1.0, 0.0)
+            let c2 = mat_apply(dr.m, 0.0, 1.0)
+            let c3 = mat_apply(dr.m, 1.0, 1.0)
+            let v0 = viewer_pt(view, c0.x, c0.y)
+            let v1 = viewer_pt(view, c1.x, c1.y)
+            let v2 = viewer_pt(view, c2.x, c2.y)
+            let v3 = viewer_pt(view, c3.x, c3.y)
+            let x0 = obj::m_min(obj::m_min(obj::m_min(obj::m_min(obj::m_inf(), v0.x), v1.x), v2.x), v3.x)
+            let y0 = obj::m_min(obj::m_min(obj::m_min(obj::m_min(obj::m_inf(), v0.y), v1.y), v2.y), v3.y)
+            let x1 = obj::m_max(obj::m_max(obj::m_max(obj::m_max(obj::m_neg_inf(), v0.x), v1.x), v2.x), v3.x)
+            let y1 = obj::m_max(obj::m_max(obj::m_max(obj::m_max(obj::m_neg_inf(), v0.y), v1.y), v2.y), v3.y)
+            js::jout_next(inout o)
+            js::jout_raw(inout o, "{")
+            js::jout_key(inout o, "page"); js::jout_num(inout o, idx as f64)
+            js::jout_key(inout o, "format"); js::jout_str(inout o, pic_fmt_name(pic.fmt_code))
+            js::jout_key(inout o, "width"); js::jout_num(inout o, pic.w as f64)
+            js::jout_key(inout o, "height"); js::jout_num(inout o, pic.h as f64)
+            js::jout_key(inout o, "place"); js::jout_raw(inout o, "{")
+            js::jout_key(inout o, "x"); js::jout_num(inout o, x0)
+            js::jout_key(inout o, "y"); js::jout_num(inout o, y0)
+            js::jout_key(inout o, "width"); js::jout_num(inout o, x1 - x0)
+            js::jout_key(inout o, "height"); js::jout_num(inout o, y1 - y0)
+            js::jout_raw(inout o, "}")
+            js::jout_key(inout o, "data"); js::jout_raw(inout o, "{\"$\":")
+            js::jout_num(inout o, blob_lens.len as f64)
+            js::jout_raw(inout o, "}}")
+            blob_lens.push(pic.data.len)
+            blob_data.extend_slice(pic.data.as_slice())
+          }
+          pic.drop()
+        }
+        di = di + 1
+      }
+      run.drop()
+    }
+    pi = pi + 1
+  }
+  js::jout_raw(inout o, "]")
+  ImagesOut { json: o, blob_data: blob_data, blob_lens: blob_lens }
+}

@@ -1,0 +1,2501 @@
+// Allow-list HTML/CSS sanitizer, JSON/frame serializer, and plain-text extractor.
+
+use "./css.fl" as css
+use "./core.fl" as core
+
+pub struct CidPair {
+  pub k_off: u32,
+  pub k_len: u32,
+  pub v_off: u32,
+  pub v_len: u32,
+}
+
+pub linear struct Opts {
+  pub images: u8,
+  pub proxy: Buf<u8>,
+  pub cid: Buf<CidPair>,
+  pub cid_pool: Buf<u8>,
+  pub styles: bool,
+}
+
+impl Opts {
+  pub fn drop(move self) with { Alloc } {
+    self.proxy.free()
+    self.cid.free()
+    self.cid_pool.free()
+  }
+}
+
+struct StrSpan {
+  off: u32,
+  len: u32,
+}
+
+struct CleanAttr {
+  k_off: u32,
+  k_len: u32,
+  v_off: u32,
+  v_len: u32,
+  next: usize,
+}
+
+struct CleanDecl {
+  p_off: u32,
+  p_len: u32,
+  v_off: u32,
+  v_len: u32,
+  imp: bool,
+  next: usize,
+}
+
+struct CleanNode {
+  is_el: bool,
+  s_off: u32,
+  s_len: u32,
+  first_child: usize,
+  last_child: usize,
+  next_sib: usize,
+  attr_head: usize,
+  attr_tail: usize,
+  style_head: usize,
+  style_tail: usize,
+}
+
+const MODE_STANDARDS: u8 = 0
+const MODE_LIMITED: u8 = 1
+const MODE_QUIRKS: u8 = 2
+
+const FATE_KEEP: u8 = 0
+const FATE_KEEP_PRE: u8 = 1
+const FATE_KEEP_SPAN: u8 = 2
+const FATE_UNWRAP: u8 = 3
+const FATE_DROP: u8 = 4
+
+linear struct Cleaned {
+  nodes: Buf<CleanNode>,
+  attrs: Buf<CleanAttr>,
+  decls: Buf<CleanDecl>,
+  pool: Buf<u8>,
+  body_head: usize,
+  body_tail: usize,
+  sheet: Buf<u8>,
+  mode: u8,
+  images: Buf<StrSpan>,
+  links: Buf<StrSpan>,
+  removed: Buf<StrSpan>,
+  trackers: u32,
+  root: usize,
+}
+
+impl Cleaned {
+  fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.attrs.free()
+    self.decls.free()
+    self.pool.free()
+    self.sheet.free()
+    self.images.free()
+    self.links.free()
+    self.removed.free()
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Byte/String helpers
+
+fn push_bytes(inout dst: Buf<u8>, src: Slice<u8>) with { Alloc } { dst.extend_slice(src) }
+
+fn push_u32_dec(inout out: Buf<u8>, v: u32) with { Alloc } {
+  if v == 0 {
+    out.push(48)
+    return
+  }
+  let mut buf: [12]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let mut n: usize = 0
+  let mut x = v
+  while x > 0 && n < 12 {
+    buf[n] = (48 + (x % 10)) as u8
+    x = x / 10
+    n = n + (1)
+  }
+  while n > 0 {
+    n = n - 1
+    if n < buf.len { out.push(buf[n]) }
+  }
+}
+
+fn push_i64_dec(inout out: Buf<u8>, v: i64) with { Alloc } {
+  if v == 0 {
+    out.push(48)
+    return
+  }
+  let mut x = v
+  if x < 0 {
+    out.push(45)
+    // Avoid i64::MIN overflow
+    if x == -9223372036854775807 - 1 {
+      push_bytes(inout out, "9223372036854775808")
+      return
+    }
+    x = -x
+  }
+  let mut buf: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let mut n: usize = 0
+  while x > 0 && n < 24 {
+    buf[n] = (48 + (x % 10)) as u8
+    x = x / 10
+    n = n + (1)
+  }
+  while n > 0 {
+    n = n - 1
+    if n < buf.len { out.push(buf[n]) }
+  }
+}
+
+fn pool_slice(pool: Slice<u8>, off: u32, len: u32) -> Slice<u8> {
+  let s = off as usize
+  let e = s + (len as usize)
+  if e <= pool.len { pool[s..e] } else { pool[0..0] }
+}
+
+fn starts_with(a: Slice<u8>, pfx: Slice<u8>) -> bool {
+  if a.len < pfx.len { return false }
+  let mut i: usize = 0
+  while i < pfx.len && i < a.len {
+    if a[i] != pfx[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn contains_bytes(hay: Slice<u8>, needle: Slice<u8>) -> bool {
+  if needle.len == 0 { return true }
+  if hay.len < needle.len { return false }
+  let mut i: usize = 0
+  while i + needle.len <= hay.len {
+    let mut j: usize = 0
+    let mut ok = true
+    while j < needle.len {
+      let idx = i + j
+      if idx >= hay.len || hay[idx] != needle[j] {
+        ok = false
+        break
+      }
+      j = j + 1
+    }
+    if ok { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn find_byte(s: Slice<u8>, b: u8) -> usize {
+  let mut i: usize = 0
+  while i < s.len {
+    if s[i] == b { return i }
+    i = i + 1
+  }
+  core::NONE
+}
+
+fn cmp_bytes(a: Slice<u8>, b: Slice<u8>) -> i32 {
+  let m = if a.len < b.len { a.len } else { b.len }
+  let mut i: usize = 0
+  while i < m && i < a.len && i < b.len {
+    if a[i] < b[i] { return -1 }
+    if a[i] > b[i] { return 1 }
+    i = i + 1
+  }
+  if a.len < b.len { return -1 }
+  if a.len > b.len { return 1 }
+  0
+}
+
+fn is_unicode_ws(c: u32) -> bool {
+  c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32
+    || c == 0x85 || c == 0xA0 || c == 0x1680
+    || (c >= 0x2000 && c <= 0x200A)
+    || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+  b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+  b >= 48 && b <= 57
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+  is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+// -----------------------------------------------------------------------------
+// Allow-lists
+
+fn tag_fate(tag: Slice<u8>) -> u8 {
+  if css::slice_eq(tag, "a") || css::slice_eq(tag, "abbr") || css::slice_eq(tag, "acronym")
+    || css::slice_eq(tag, "address") || css::slice_eq(tag, "article") || css::slice_eq(tag, "aside")
+    || css::slice_eq(tag, "b") || css::slice_eq(tag, "bdi") || css::slice_eq(tag, "bdo")
+    || css::slice_eq(tag, "big") || css::slice_eq(tag, "blockquote") || css::slice_eq(tag, "br")
+    || css::slice_eq(tag, "caption") || css::slice_eq(tag, "center") || css::slice_eq(tag, "cite")
+    || css::slice_eq(tag, "code") || css::slice_eq(tag, "col") || css::slice_eq(tag, "colgroup")
+    || css::slice_eq(tag, "dd") || css::slice_eq(tag, "del") || css::slice_eq(tag, "details")
+    || css::slice_eq(tag, "dfn") || css::slice_eq(tag, "div") || css::slice_eq(tag, "dl")
+    || css::slice_eq(tag, "dt") || css::slice_eq(tag, "em") || css::slice_eq(tag, "figcaption")
+    || css::slice_eq(tag, "figure") || css::slice_eq(tag, "font") || css::slice_eq(tag, "footer")
+    || css::slice_eq(tag, "h1") || css::slice_eq(tag, "h2") || css::slice_eq(tag, "h3")
+    || css::slice_eq(tag, "h4") || css::slice_eq(tag, "h5") || css::slice_eq(tag, "h6")
+    || css::slice_eq(tag, "header") || css::slice_eq(tag, "hgroup") || css::slice_eq(tag, "hr")
+    || css::slice_eq(tag, "i") || css::slice_eq(tag, "img") || css::slice_eq(tag, "ins")
+    || css::slice_eq(tag, "kbd") || css::slice_eq(tag, "li") || css::slice_eq(tag, "main")
+    || css::slice_eq(tag, "mark") || css::slice_eq(tag, "nav") || css::slice_eq(tag, "ol")
+    || css::slice_eq(tag, "p") || css::slice_eq(tag, "pre") || css::slice_eq(tag, "q")
+    || css::slice_eq(tag, "rp") || css::slice_eq(tag, "rt") || css::slice_eq(tag, "ruby")
+    || css::slice_eq(tag, "s") || css::slice_eq(tag, "samp") || css::slice_eq(tag, "section")
+    || css::slice_eq(tag, "small") || css::slice_eq(tag, "span") || css::slice_eq(tag, "strike")
+    || css::slice_eq(tag, "strong") || css::slice_eq(tag, "sub") || css::slice_eq(tag, "summary")
+    || css::slice_eq(tag, "sup") || css::slice_eq(tag, "table") || css::slice_eq(tag, "tbody")
+    || css::slice_eq(tag, "td") || css::slice_eq(tag, "tfoot") || css::slice_eq(tag, "th")
+    || css::slice_eq(tag, "thead") || css::slice_eq(tag, "time") || css::slice_eq(tag, "tr")
+    || css::slice_eq(tag, "tt") || css::slice_eq(tag, "u") || css::slice_eq(tag, "ul")
+    || css::slice_eq(tag, "var") || css::slice_eq(tag, "wbr") {
+    return FATE_KEEP
+  }
+  if css::slice_eq(tag, "xmp") || css::slice_eq(tag, "listing") || css::slice_eq(tag, "plaintext") {
+    return FATE_KEEP_PRE
+  }
+  if css::slice_eq(tag, "nobr") {
+    return FATE_KEEP_SPAN
+  }
+  if css::slice_eq(tag, "script") || css::slice_eq(tag, "style") || css::slice_eq(tag, "template")
+    || css::slice_eq(tag, "noscript") || css::slice_eq(tag, "noembed") || css::slice_eq(tag, "noframes")
+    || css::slice_eq(tag, "iframe") || css::slice_eq(tag, "frame") || css::slice_eq(tag, "frameset")
+    || css::slice_eq(tag, "object") || css::slice_eq(tag, "embed") || css::slice_eq(tag, "applet")
+    || css::slice_eq(tag, "param") || css::slice_eq(tag, "audio") || css::slice_eq(tag, "video")
+    || css::slice_eq(tag, "source") || css::slice_eq(tag, "track") || css::slice_eq(tag, "canvas")
+    || css::slice_eq(tag, "map") || css::slice_eq(tag, "area") || css::slice_eq(tag, "svg")
+    || css::slice_eq(tag, "math") || css::slice_eq(tag, "select") || css::slice_eq(tag, "textarea")
+    || css::slice_eq(tag, "input") || css::slice_eq(tag, "option") || css::slice_eq(tag, "optgroup")
+    || css::slice_eq(tag, "datalist") || css::slice_eq(tag, "output") || css::slice_eq(tag, "progress")
+    || css::slice_eq(tag, "meter") || css::slice_eq(tag, "title") || css::slice_eq(tag, "head")
+    || css::slice_eq(tag, "meta") || css::slice_eq(tag, "link") || css::slice_eq(tag, "base")
+    || css::slice_eq(tag, "basefont") || css::slice_eq(tag, "bgsound") || css::slice_eq(tag, "dialog")
+    || css::slice_eq(tag, "slot") || css::slice_eq(tag, "portal") || css::slice_eq(tag, "fencedframe")
+    || css::slice_eq(tag, "keygen") || css::slice_eq(tag, "picture") || css::slice_eq(tag, "image") {
+    return FATE_DROP
+  }
+  FATE_UNWRAP
+}
+
+fn worth_saying(tag: Slice<u8>) -> bool {
+  !(css::slice_eq(tag, "title") || css::slice_eq(tag, "head") || css::slice_eq(tag, "meta")
+    || css::slice_eq(tag, "style") || css::slice_eq(tag, "option") || css::slice_eq(tag, "optgroup")
+    || css::slice_eq(tag, "datalist") || css::slice_eq(tag, "source") || css::slice_eq(tag, "track")
+    || css::slice_eq(tag, "param"))
+}
+
+fn attr_kept(tag: Slice<u8>, name: Slice<u8>, styles: bool) -> bool {
+  if css::slice_eq(name, "dir") || css::slice_eq(name, "lang") || css::slice_eq(name, "title")
+    || css::slice_eq(name, "hidden") || css::slice_eq(name, "role") || css::slice_eq(name, "aria-label")
+    || css::slice_eq(name, "aria-hidden") {
+    return true
+  }
+  if styles {
+    if css::slice_eq(name, "align") || css::slice_eq(name, "valign") || css::slice_eq(name, "width")
+      || css::slice_eq(name, "height") || css::slice_eq(name, "bgcolor") || css::slice_eq(name, "border") {
+      return true
+    }
+  }
+  let own = if css::slice_eq(tag, "a") {
+    css::slice_eq(name, "href") || css::slice_eq(name, "name")
+  } else if css::slice_eq(tag, "img") {
+    css::slice_eq(name, "src") || css::slice_eq(name, "alt") || css::slice_eq(name, "width")
+      || css::slice_eq(name, "height") || css::slice_eq(name, "border") || css::slice_eq(name, "hspace")
+      || css::slice_eq(name, "vspace") || css::slice_eq(name, "align")
+  } else if css::slice_eq(tag, "table") {
+    css::slice_eq(name, "cellpadding") || css::slice_eq(name, "cellspacing") || css::slice_eq(name, "frame")
+      || css::slice_eq(name, "rules") || css::slice_eq(name, "summary") || css::slice_eq(name, "background")
+      || css::slice_eq(name, "width") || css::slice_eq(name, "border")
+  } else if css::slice_eq(tag, "td") || css::slice_eq(tag, "th") {
+    css::slice_eq(name, "colspan") || css::slice_eq(name, "rowspan") || css::slice_eq(name, "nowrap")
+      || css::slice_eq(name, "abbr") || css::slice_eq(name, "scope") || css::slice_eq(name, "headers")
+      || css::slice_eq(name, "background")
+  } else if css::slice_eq(tag, "tr") || css::slice_eq(tag, "tbody") || css::slice_eq(tag, "thead")
+    || css::slice_eq(tag, "tfoot") {
+    css::slice_eq(name, "background")
+  } else if css::slice_eq(tag, "col") || css::slice_eq(tag, "colgroup") {
+    css::slice_eq(name, "span")
+  } else if css::slice_eq(tag, "ol") {
+    css::slice_eq(name, "start") || css::slice_eq(name, "type") || css::slice_eq(name, "reversed")
+  } else if css::slice_eq(tag, "ul") {
+    css::slice_eq(name, "type")
+  } else if css::slice_eq(tag, "li") {
+    css::slice_eq(name, "value") || css::slice_eq(name, "type")
+  } else if css::slice_eq(tag, "font") {
+    css::slice_eq(name, "color") || css::slice_eq(name, "face") || css::slice_eq(name, "size")
+  } else if css::slice_eq(tag, "hr") {
+    css::slice_eq(name, "size") || css::slice_eq(name, "noshade") || css::slice_eq(name, "color")
+  } else if css::slice_eq(tag, "br") {
+    css::slice_eq(name, "clear")
+  } else if css::slice_eq(tag, "del") || css::slice_eq(tag, "ins") || css::slice_eq(tag, "time") {
+    css::slice_eq(name, "datetime")
+  } else if css::slice_eq(tag, "details") {
+    css::slice_eq(name, "open")
+  } else {
+    false
+  }
+  if !own { return false }
+  if !styles {
+    if css::slice_eq(name, "width") || css::slice_eq(name, "height") || css::slice_eq(name, "border")
+      || css::slice_eq(name, "hspace") || css::slice_eq(name, "vspace") || css::slice_eq(name, "align")
+      || css::slice_eq(name, "background") || css::slice_eq(name, "cellpadding")
+      || css::slice_eq(name, "cellspacing") || css::slice_eq(name, "frame") || css::slice_eq(name, "rules")
+      || css::slice_eq(name, "nowrap") || css::slice_eq(name, "color") || css::slice_eq(name, "face")
+      || css::slice_eq(name, "size") || css::slice_eq(name, "noshade") || css::slice_eq(name, "clear") {
+      return false
+    }
+  }
+  true
+}
+
+fn is_allowed_prop(p: Slice<u8>) -> bool {
+  css::slice_eq(p, "color") || css::slice_eq(p, "background") || css::slice_eq(p, "background-color")
+    || css::slice_eq(p, "background-image") || css::slice_eq(p, "background-position")
+    || css::slice_eq(p, "background-repeat") || css::slice_eq(p, "background-size")
+    || css::slice_eq(p, "background-clip") || css::slice_eq(p, "background-origin")
+    || css::slice_eq(p, "border") || css::slice_eq(p, "border-top") || css::slice_eq(p, "border-right")
+    || css::slice_eq(p, "border-bottom") || css::slice_eq(p, "border-left")
+    || css::slice_eq(p, "border-color") || css::slice_eq(p, "border-style") || css::slice_eq(p, "border-width")
+    || css::slice_eq(p, "border-top-color") || css::slice_eq(p, "border-right-color")
+    || css::slice_eq(p, "border-bottom-color") || css::slice_eq(p, "border-left-color")
+    || css::slice_eq(p, "border-top-style") || css::slice_eq(p, "border-right-style")
+    || css::slice_eq(p, "border-bottom-style") || css::slice_eq(p, "border-left-style")
+    || css::slice_eq(p, "border-top-width") || css::slice_eq(p, "border-right-width")
+    || css::slice_eq(p, "border-bottom-width") || css::slice_eq(p, "border-left-width")
+    || css::slice_eq(p, "border-radius") || css::slice_eq(p, "border-top-left-radius")
+    || css::slice_eq(p, "border-top-right-radius") || css::slice_eq(p, "border-bottom-left-radius")
+    || css::slice_eq(p, "border-bottom-right-radius") || css::slice_eq(p, "border-collapse")
+    || css::slice_eq(p, "border-spacing") || css::slice_eq(p, "margin") || css::slice_eq(p, "margin-top")
+    || css::slice_eq(p, "margin-right") || css::slice_eq(p, "margin-bottom") || css::slice_eq(p, "margin-left")
+    || css::slice_eq(p, "padding") || css::slice_eq(p, "padding-top") || css::slice_eq(p, "padding-right")
+    || css::slice_eq(p, "padding-bottom") || css::slice_eq(p, "padding-left")
+    || css::slice_eq(p, "width") || css::slice_eq(p, "min-width") || css::slice_eq(p, "max-width")
+    || css::slice_eq(p, "height") || css::slice_eq(p, "min-height") || css::slice_eq(p, "max-height")
+    || css::slice_eq(p, "font") || css::slice_eq(p, "font-family") || css::slice_eq(p, "font-size")
+    || css::slice_eq(p, "font-style") || css::slice_eq(p, "font-variant") || css::slice_eq(p, "font-weight")
+    || css::slice_eq(p, "line-height") || css::slice_eq(p, "letter-spacing") || css::slice_eq(p, "word-spacing")
+    || css::slice_eq(p, "text-align") || css::slice_eq(p, "text-decoration")
+    || css::slice_eq(p, "text-decoration-color") || css::slice_eq(p, "text-decoration-line")
+    || css::slice_eq(p, "text-decoration-style") || css::slice_eq(p, "text-indent")
+    || css::slice_eq(p, "text-transform") || css::slice_eq(p, "text-shadow")
+    || css::slice_eq(p, "white-space") || css::slice_eq(p, "word-break") || css::slice_eq(p, "word-wrap")
+    || css::slice_eq(p, "overflow-wrap") || css::slice_eq(p, "hyphens") || css::slice_eq(p, "vertical-align")
+    || css::slice_eq(p, "direction") || css::slice_eq(p, "display") || css::slice_eq(p, "float")
+    || css::slice_eq(p, "clear") || css::slice_eq(p, "overflow") || css::slice_eq(p, "overflow-x")
+    || css::slice_eq(p, "overflow-y") || css::slice_eq(p, "visibility") || css::slice_eq(p, "opacity")
+    || css::slice_eq(p, "box-sizing") || css::slice_eq(p, "box-shadow")
+    || css::slice_eq(p, "list-style-type") || css::slice_eq(p, "list-style-position")
+    || css::slice_eq(p, "table-layout") || css::slice_eq(p, "caption-side") || css::slice_eq(p, "empty-cells")
+    || css::slice_eq(p, "position") || css::slice_eq(p, "top") || css::slice_eq(p, "right")
+    || css::slice_eq(p, "bottom") || css::slice_eq(p, "left") || css::slice_eq(p, "text-size-adjust")
+    || css::slice_eq(p, "-webkit-text-size-adjust") || css::slice_eq(p, "-ms-text-size-adjust")
+    || css::slice_eq(p, "-webkit-font-smoothing") || css::slice_eq(p, "-moz-osx-font-smoothing")
+    || css::slice_eq(p, "flex") || css::slice_eq(p, "flex-direction") || css::slice_eq(p, "flex-wrap")
+    || css::slice_eq(p, "flex-grow") || css::slice_eq(p, "flex-shrink") || css::slice_eq(p, "flex-basis")
+    || css::slice_eq(p, "justify-content") || css::slice_eq(p, "align-items") || css::slice_eq(p, "align-self")
+    || css::slice_eq(p, "align-content") || css::slice_eq(p, "gap") || css::slice_eq(p, "row-gap")
+    || css::slice_eq(p, "column-gap") || css::slice_eq(p, "object-fit") || css::slice_eq(p, "object-position")
+    || css::slice_eq(p, "outline") || css::slice_eq(p, "outline-color") || css::slice_eq(p, "outline-style")
+    || css::slice_eq(p, "outline-width") || css::slice_eq(p, "text-overflow") || css::slice_eq(p, "tab-size")
+    || css::slice_eq(p, "font-feature-settings")
+}
+
+fn is_allowed_func(f: Slice<u8>) -> bool {
+  css::eq_ignore_ascii_case(f, "rgb") || css::eq_ignore_ascii_case(f, "rgba")
+    || css::eq_ignore_ascii_case(f, "hsl") || css::eq_ignore_ascii_case(f, "hsla")
+    || css::eq_ignore_ascii_case(f, "hwb") || css::eq_ignore_ascii_case(f, "lab")
+    || css::eq_ignore_ascii_case(f, "lch") || css::eq_ignore_ascii_case(f, "oklab")
+    || css::eq_ignore_ascii_case(f, "oklch") || css::eq_ignore_ascii_case(f, "color-mix")
+    || css::eq_ignore_ascii_case(f, "calc") || css::eq_ignore_ascii_case(f, "min")
+    || css::eq_ignore_ascii_case(f, "max") || css::eq_ignore_ascii_case(f, "clamp")
+    || css::eq_ignore_ascii_case(f, "linear-gradient") || css::eq_ignore_ascii_case(f, "radial-gradient")
+    || css::eq_ignore_ascii_case(f, "repeating-linear-gradient")
+    || css::eq_ignore_ascii_case(f, "repeating-radial-gradient")
+    || css::eq_ignore_ascii_case(f, "conic-gradient")
+}
+
+fn is_selector_func(f: Slice<u8>) -> bool {
+  css::eq_ignore_ascii_case(f, "not") || css::eq_ignore_ascii_case(f, "is")
+    || css::eq_ignore_ascii_case(f, "where") || css::eq_ignore_ascii_case(f, "nth-child")
+    || css::eq_ignore_ascii_case(f, "nth-last-child") || css::eq_ignore_ascii_case(f, "nth-of-type")
+    || css::eq_ignore_ascii_case(f, "nth-last-of-type") || css::eq_ignore_ascii_case(f, "lang")
+    || css::eq_ignore_ascii_case(f, "dir")
+}
+
+// -----------------------------------------------------------------------------
+// URL helpers
+
+fn hex_upper(n: u8) -> u8 {
+  if n < 10 { 48 + n } else { 55 + n }
+}
+
+fn hex_lower(n: u8) -> u8 {
+  if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn tidy_url(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut a: usize = 0
+  let mut b: usize = s.len
+  while a < b && a < s.len && s[a] <= 0x20 { a = a + 1 }
+  while b > a {
+    let bi = b - 1
+    if bi < s.len && s[bi] <= 0x20 { b = bi } else { break }
+  }
+  let mut i = a
+  while i < b && i < s.len {
+    let ch = s[i]
+    if ch != 9 && ch != 10 && ch != 13 {
+      out.push(ch)
+    }
+    i = i + 1
+  }
+}
+
+fn extract_scheme(u: Slice<u8>, inout out: Buf<u8>) -> bool with { Alloc } {
+  let colon = find_byte(u, 58)
+  if colon == core::NONE || colon == 0 || u.len == 0 { return false }
+  if !is_ascii_alpha(u[0]) { return false }
+  let mut i: usize = 0
+  while i < colon && i < u.len {
+    let b = u[i]
+    if !(is_ascii_alnum(b) || b == 43 || b == 45 || b == 46) { return false }
+    i = i + 1
+  }
+  i = 0
+  while i < colon && i < u.len {
+    out.push(css::ascii_lower_byte(u[i]))
+    i = i + 1
+  }
+  true
+}
+
+fn encode_uri_component(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    let safe = is_ascii_alnum(b) || b == 45 || b == 95 || b == 46 || b == 33 || b == 126
+      || b == 42 || b == 39 || b == 40 || b == 41
+    if safe {
+      out.push(b)
+    } else {
+      out.push(37)
+      out.push(hex_upper((b >> 4) & 15))
+      out.push(hex_upper(b & 15))
+    }
+    i = i + 1
+  }
+}
+
+fn match_data_prefix(l: Slice<u8>, pfx: Slice<u8>) -> bool {
+  if l.len <= pfx.len { return false }
+  if !starts_with(l, pfx) { return false }
+  let nx = l[pfx.len]
+  nx == 59 || nx == 44
+}
+
+fn data_picture(u: Slice<u8>) -> bool with { Alloc } {
+  let mut l = Buf<u8>::new()
+  defer { l.free() }
+  let lim = if u.len < 32 { u.len } else { 32 }
+  let mut i: usize = 0
+  while i < lim && i < u.len {
+    l.push(css::ascii_lower_byte(u[i]))
+    i = i + 1
+  }
+  let ls = l.as_slice()
+  match_data_prefix(ls, "data:image/png")
+    || match_data_prefix(ls, "data:image/gif")
+    || match_data_prefix(ls, "data:image/jpeg")
+    || match_data_prefix(ls, "data:image/jpg")
+    || match_data_prefix(ls, "data:image/webp")
+    || match_data_prefix(ls, "data:image/bmp")
+    || match_data_prefix(ls, "data:image/avif")
+}
+
+fn trim_angle(s: Slice<u8>) -> Slice<u8> {
+  let mut a: usize = 0
+  let mut b: usize = s.len
+  while a < b && a < s.len && (s[a] == 60 || s[a] == 62) { a = a + 1 }
+  while b > a {
+    let bi = b - 1
+    if bi < s.len && (s[bi] == 60 || s[bi] == 62) { b = bi } else { break }
+  }
+  s[a..b]
+}
+
+fn parse_small_px(s: Slice<u8>) -> bool {
+  let mut a: usize = 0
+  let mut b: usize = s.len
+  while a < b && a < s.len && is_ascii_ws(s[a]) { a = a + 1 }
+  while b > a {
+    let bi = b - 1
+    if bi < s.len && is_ascii_ws(s[bi]) { b = bi } else { break }
+  }
+  if b >= a + 2 {
+    let b1 = b - 1
+    let b2 = b - 2
+    if b1 < s.len && b2 < s.len && s[b2] == 112 && s[b1] == 120 {
+      b = b2
+    }
+  }
+  if a >= b { return false }
+  let mut v: u32 = 0
+  let mut i = a
+  while i < b && i < s.len {
+    let ch = s[i]
+    if !is_ascii_digit(ch) { return false }
+    if v <= 100 { v = v * 10 + ((ch - 48) as u32) }
+    i = i + 1
+  }
+  v <= 2
+}
+
+// -----------------------------------------------------------------------------
+// Cleaned arena helpers
+
+fn cl_push_str(inout cl: Cleaned, s: Slice<u8>) -> StrSpan with { Alloc } {
+  let off = cl.pool.len as u32
+  push_bytes(inout cl.pool, s)
+  StrSpan { off: off, len: (cl.pool.len as u32) - off }
+}
+
+fn cl_add_node(inout cl: Cleaned, is_el: bool, s: Slice<u8>) -> usize with { Alloc } {
+  let sp = cl_push_str(inout cl, s)
+  let id = cl.nodes.len
+  cl.nodes.push(CleanNode {
+    is_el: is_el,
+    s_off: sp.off,
+    s_len: sp.len,
+    first_child: core::NONE,
+    last_child: core::NONE,
+    next_sib: core::NONE,
+    attr_head: core::NONE,
+    attr_tail: core::NONE,
+    style_head: core::NONE,
+    style_tail: core::NONE,
+  })
+  id
+}
+
+fn cl_append_child(inout cl: Cleaned, parent: usize, child: usize) {
+  if parent >= cl.nodes.len || child >= cl.nodes.len { return }
+  let last = cl.nodes[parent].last_child
+  if last == core::NONE {
+    cl.nodes[parent].first_child = child
+    cl.nodes[parent].last_child = child
+  } else if last < cl.nodes.len {
+    cl.nodes[last].next_sib = child
+    cl.nodes[parent].last_child = child
+  }
+}
+
+fn cl_append_text_child(inout cl: Cleaned, parent: usize, s: Slice<u8>) with { Alloc } {
+  if parent >= cl.nodes.len { return }
+  let last = cl.nodes[parent].last_child
+  if last != core::NONE && last < cl.nodes.len && !cl.nodes[last].is_el {
+    let old_off = cl.nodes[last].s_off as usize
+    let old_len = cl.nodes[last].s_len as usize
+    if old_off + old_len == cl.pool.len {
+      push_bytes(inout cl.pool, s)
+      cl.nodes[last].s_len = (old_len + s.len) as u32
+    } else {
+      let new_off = cl.pool.len as u32
+      let mut i: usize = 0
+      while i < old_len {
+        if old_off + i < cl.pool.len {
+          let b = cl.pool[old_off + i]
+          cl.pool.push(b)
+        }
+        i = i + (1)
+      }
+      push_bytes(inout cl.pool, s)
+      cl.nodes[last].s_off = new_off
+      cl.nodes[last].s_len = (old_len + s.len) as u32
+    }
+    return
+  }
+  let id = cl_add_node(inout cl, false, s)
+  cl_append_child(inout cl, parent, id)
+}
+
+fn cl_push_attr(inout cl: Cleaned, el: usize, k: Slice<u8>, v: Slice<u8>) with { Alloc } {
+  let ksp = cl_push_str(inout cl, k)
+  let vsp = cl_push_str(inout cl, v)
+  if el >= cl.nodes.len { return }
+  let aid = cl.attrs.len
+  cl.attrs.push(CleanAttr { k_off: ksp.off, k_len: ksp.len, v_off: vsp.off, v_len: vsp.len, next: core::NONE })
+  let tail = cl.nodes[el].attr_tail
+  if tail == core::NONE {
+    cl.nodes[el].attr_head = aid
+    cl.nodes[el].attr_tail = aid
+  } else if tail < cl.attrs.len {
+    cl.attrs[tail].next = aid
+    cl.nodes[el].attr_tail = aid
+  }
+}
+
+fn cl_push_decl(inout cl: Cleaned, el: usize, p: Slice<u8>, v: Slice<u8>, imp: bool) with { Alloc } {
+  let psp = cl_push_str(inout cl, p)
+  let vsp = cl_push_str(inout cl, v)
+  let did = cl.decls.len
+  cl.decls.push(CleanDecl { p_off: psp.off, p_len: psp.len, v_off: vsp.off, v_len: vsp.len, imp: imp, next: core::NONE })
+  if el == core::NONE {
+    if cl.body_tail == core::NONE {
+      cl.body_head = did
+      cl.body_tail = did
+    } else if cl.body_tail < cl.decls.len {
+      cl.decls[cl.body_tail].next = did
+      cl.body_tail = did
+    }
+  } else if el < cl.nodes.len {
+    let tail = cl.nodes[el].style_tail
+    if tail == core::NONE {
+      cl.nodes[el].style_head = did
+      cl.nodes[el].style_tail = did
+    } else if tail < cl.decls.len {
+      cl.decls[tail].next = did
+      cl.nodes[el].style_tail = did
+    }
+  }
+}
+
+fn span_list_contains(list: Slice<StrSpan>, pool: Slice<u8>, s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < list.len {
+    if css::slice_eq(pool_slice(pool, list[i].off, list[i].len), s) { return true }
+    i = i + (1)
+  }
+  false
+}
+
+fn cl_remove(inout cl: Cleaned, what: Slice<u8>) with { Alloc } {
+  if !span_list_contains(cl.removed.as_slice(), cl.pool.as_slice(), what) {
+    let sp = cl_push_str(inout cl, what)
+    cl.removed.push(sp)
+  }
+}
+
+fn cl_remove_tag(inout cl: Cleaned, name: Slice<u8>) with { Alloc } {
+  let mut buf = Buf<u8>::new()
+  defer { buf.free() }
+  buf.push(60)
+  push_bytes(inout buf, name)
+  buf.push(62)
+  cl_remove(inout cl, buf.as_slice())
+}
+
+fn cl_add_image(inout cl: Cleaned, u: Slice<u8>) with { Alloc } {
+  if !span_list_contains(cl.images.as_slice(), cl.pool.as_slice(), u) {
+    let sp = cl_push_str(inout cl, u)
+    cl.images.push(sp)
+  }
+}
+
+fn cl_add_link(inout cl: Cleaned, u: Slice<u8>) with { Alloc } {
+  if !span_list_contains(cl.links.as_slice(), cl.pool.as_slice(), u) {
+    let sp = cl_push_str(inout cl, u)
+    cl.links.push(sp)
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Cleaner methods
+
+fn cl_picture(inout cl: Cleaned, o: Opts, raw: Slice<u8>, tracker: bool, inout out: Buf<u8>) -> bool with { Alloc } {
+  let mut u = Buf<u8>::new()
+  defer { u.free() }
+  tidy_url(raw, inout u)
+  if u.len == 0 { return false }
+  if starts_with(u.as_slice(), "//") {
+    let mut full = Buf<u8>::new()
+    defer { full.free() }
+    push_bytes(inout full, "https:")
+    push_bytes(inout full, u.as_slice())
+    u.clear()
+    push_bytes(inout u, full.as_slice())
+  }
+  let mut sch = Buf<u8>::new()
+  defer { sch.free() }
+  if !extract_scheme(u.as_slice(), inout sch) { return false }
+  let ss = sch.as_slice()
+  if css::slice_eq(ss, "http") || css::slice_eq(ss, "https") {
+    cl_add_image(inout cl, u.as_slice())
+    if tracker { cl.trackers = cl.trackers + (1)}
+    if o.images == 1 {
+      let mut enc = Buf<u8>::new()
+      defer { enc.free() }
+      encode_uri_component(u.as_slice(), inout enc)
+      let px = o.proxy.as_slice()
+      if contains_bytes(px, "{url}") {
+        let mut i: usize = 0
+        while i < px.len {
+          if i + 5 <= px.len && css::slice_eq(px[i..(i + 5)], "{url}") {
+            push_bytes(inout out, enc.as_slice())
+            i = i + (5)
+          } else {
+            out.push(px[i])
+            i = i + (1)
+          }
+        }
+      } else {
+        push_bytes(inout out, px)
+        push_bytes(inout out, enc.as_slice())
+      }
+      return true
+    } else if o.images == 2 {
+      push_bytes(inout out, u.as_slice())
+      return true
+    }
+    return false
+  }
+  if css::slice_eq(ss, "data") {
+    if data_picture(u.as_slice()) {
+      push_bytes(inout out, u.as_slice())
+      return true
+    }
+    cl_remove(inout cl, "data: picture")
+    return false
+  }
+  if css::slice_eq(ss, "cid") {
+    let us = u.as_slice()
+    if us.len < 4 { return false }
+    let id = trim_angle(us[4..us.len])
+    let mut i: usize = 0
+    while i < o.cid.len {
+      let cp = o.cid[i]
+      let k = trim_angle(pool_slice(o.cid_pool.as_slice(), cp.k_off, cp.k_len))
+      if css::slice_eq(k, id) {
+        let loc = pool_slice(o.cid_pool.as_slice(), cp.v_off, cp.v_len)
+        if starts_with(loc, "blob:") || data_picture(loc) {
+          push_bytes(inout out, loc)
+          return true
+        }
+        return false
+      }
+      i = i + (1)
+    }
+    return false
+  }
+  let mut msg = Buf<u8>::new()
+  defer { msg.free() }
+  push_bytes(inout msg, ss)
+  push_bytes(inout msg, ": picture")
+  cl_remove(inout cl, msg.as_slice())
+  false
+}
+
+fn cl_link(inout cl: Cleaned, o: Opts, raw: Slice<u8>, inout out: Buf<u8>) -> bool with { Alloc } {
+  let mut u = Buf<u8>::new()
+  defer { u.free() }
+  tidy_url(raw, inout u)
+  let us = u.as_slice()
+  if us.len > 0 && us[0] == 35 {
+    if !o.styles { return false }
+    push_bytes(inout out, "#h-")
+    push_bytes(inout out, us[1..us.len])
+    return true
+  }
+  if starts_with(us, "//") {
+    let mut full = Buf<u8>::new()
+    defer { full.free() }
+    push_bytes(inout full, "https:")
+    push_bytes(inout full, us)
+    u.clear()
+    push_bytes(inout u, full.as_slice())
+  }
+  let mut sch = Buf<u8>::new()
+  defer { sch.free() }
+  if !extract_scheme(u.as_slice(), inout sch) { return false }
+  let ss = sch.as_slice()
+  if css::slice_eq(ss, "http") || css::slice_eq(ss, "https")
+    || css::slice_eq(ss, "mailto") || css::slice_eq(ss, "tel") {
+    cl_add_link(inout cl, u.as_slice())
+    push_bytes(inout out, u.as_slice())
+    return true
+  }
+  let mut msg = Buf<u8>::new()
+  defer { msg.free() }
+  push_bytes(inout msg, ss)
+  push_bytes(inout msg, ": link")
+  cl_remove(inout cl, msg.as_slice())
+  false
+}
+
+fn copy_tok_to_pool(t: css::CssTok, src_pool: Slice<u8>, inout dst_pool: Buf<u8>) -> css::CssTok with { Alloc } {
+  let mut res = t
+  if t.s1_len > 0 {
+    let off = dst_pool.len as u32
+    push_bytes(inout dst_pool, css::tok_s1(src_pool, t))
+    res.s1_off = off
+    res.s1_len = (dst_pool.len as u32) - off
+  }
+  if t.s2_len > 0 {
+    let off = dst_pool.len as u32
+    push_bytes(inout dst_pool, css::tok_s2(src_pool, t))
+    res.s2_off = off
+    res.s2_len = (dst_pool.len as u32) - off
+  }
+  res
+}
+
+fn cl_css_value(
+  inout cl: Cleaned,
+  o: Opts,
+  prop: Slice<u8>,
+  ts: Slice<css::CssTok>,
+  pool: Slice<u8>,
+  inout out_text: Buf<u8>,
+) -> bool with { Alloc } {
+  let pictures = css::slice_eq(prop, "background") || css::slice_eq(prop, "background-image")
+  let mut out_toks = Buf<css::CssTok>::new()
+  let mut out_pool = Buf<u8>::new()
+  defer { out_toks.free(); out_pool.free() }
+  let mut depth: usize = 0
+  let mut i: usize = 0
+  while i < ts.len {
+    let t = ts[i]
+    let k = t.kind
+    if k == css::TOK_IDENT || k == css::TOK_NUM || k == css::TOK_PCT || k == css::TOK_DIM
+      || k == css::TOK_HASH || k == css::TOK_WS || k == css::TOK_COMMA || k == css::TOK_STR {
+      out_toks.push(copy_tok_to_pool(t, pool, inout out_pool))
+    } else if k == css::TOK_DELIM
+      && (t.ch == 47 || t.ch == 43 || t.ch == 45 || t.ch == 42 || t.ch == 46 || t.ch == 37) {
+      out_toks.push(t)
+    } else if k == css::TOK_FUNC && is_allowed_func(css::tok_s1(pool, t)) {
+      depth = depth + (1)
+      let fn_raw = css::tok_s1(pool, t)
+      let off = out_pool.len as u32
+      let mut fi: usize = 0
+      while fi < fn_raw.len {
+        out_pool.push(css::ascii_lower_byte(fn_raw[fi]))
+        fi = fi + (1)
+      }
+      out_toks.push(css::CssTok {
+        kind: css::TOK_FUNC,
+        s1_off: off,
+        s1_len: (out_pool.len as u32) - off,
+        s2_off: 0,
+        s2_len: 0,
+        ch: 0,
+      })
+    } else if k == css::TOK_LPAR {
+      depth = depth + (1)
+      out_toks.push(t)
+    } else if k == css::TOK_RPAR && depth > 0 {
+      depth = depth - (1)
+      out_toks.push(t)
+    } else if k == css::TOK_URL {
+      if !pictures {
+        let mut msg = Buf<u8>::new()
+        defer { msg.free() }
+        push_bytes(inout msg, "css url() in ")
+        push_bytes(inout msg, prop)
+        cl_remove(inout cl, msg.as_slice())
+        return false
+      }
+      let mut pic = Buf<u8>::new()
+      defer { pic.free() }
+      if cl_picture(inout cl, o, css::tok_s1(pool, t), false, inout pic) {
+        let off = out_pool.len as u32
+        push_bytes(inout out_pool, pic.as_slice())
+        out_toks.push(css::CssTok {
+          kind: css::TOK_URL, s1_off: off, s1_len: (out_pool.len as u32) - off, s2_off: 0, s2_len: 0, ch: 0,
+        })
+      } else {
+        let off = out_pool.len as u32
+        push_bytes(inout out_pool, "none")
+        out_toks.push(css::CssTok {
+          kind: css::TOK_IDENT, s1_off: off, s1_len: 4, s2_off: 0, s2_len: 0, ch: 0,
+        })
+      }
+    } else if k == css::TOK_FUNC && css::eq_ignore_ascii_case(css::tok_s1(pool, t), "url") {
+      let mut j = i + 1
+      while j < ts.len && ts[j].kind == css::TOK_WS { j = j + (1)}
+      if j >= ts.len || ts[j].kind != css::TOK_STR { return false }
+      let str_tok = ts[j]
+      j = j + (1)
+      while j < ts.len && ts[j].kind == css::TOK_WS { j = j + (1)}
+      if j >= ts.len || ts[j].kind != css::TOK_RPAR { return false }
+      if !pictures {
+        let mut msg = Buf<u8>::new()
+        defer { msg.free() }
+        push_bytes(inout msg, "css url() in ")
+        push_bytes(inout msg, prop)
+        cl_remove(inout cl, msg.as_slice())
+        return false
+      }
+      let mut pic = Buf<u8>::new()
+      defer { pic.free() }
+      if cl_picture(inout cl, o, css::tok_s1(pool, str_tok), false, inout pic) {
+        let off = out_pool.len as u32
+        push_bytes(inout out_pool, pic.as_slice())
+        out_toks.push(css::CssTok {
+          kind: css::TOK_URL, s1_off: off, s1_len: (out_pool.len as u32) - off, s2_off: 0, s2_len: 0, ch: 0,
+        })
+      } else {
+        let off = out_pool.len as u32
+        push_bytes(inout out_pool, "none")
+        out_toks.push(css::CssTok {
+          kind: css::TOK_IDENT, s1_off: off, s1_len: 4, s2_off: 0, s2_len: 0, ch: 0,
+        })
+      }
+      i = j
+    } else if k == css::TOK_FUNC {
+      let mut msg = Buf<u8>::new()
+      defer { msg.free() }
+      push_bytes(inout msg, "css ")
+      let f = css::tok_s1(pool, t)
+      let mut fi: usize = 0
+      while fi < f.len {
+        msg.push(css::ascii_lower_byte(f[fi]))
+        fi = fi + (1)
+      }
+      push_bytes(inout msg, "()")
+      cl_remove(inout cl, msg.as_slice())
+      return false
+    } else {
+      return false
+    }
+    i = i + (1)
+  }
+  if depth != 0 || out_toks.len == 0 { return false }
+  if css::slice_eq(prop, "position") {
+    let ok = out_toks.len == 1
+      && out_toks[0].kind == css::TOK_IDENT
+      && (css::eq_ignore_ascii_case(css::tok_s1(out_pool.as_slice(), out_toks[0]), "static")
+        || css::eq_ignore_ascii_case(css::tok_s1(out_pool.as_slice(), out_toks[0]), "relative"))
+    if !ok {
+      cl_remove(inout cl, "css position")
+      return false
+    }
+  }
+  if !css::write(out_toks.as_slice(), out_pool.as_slice(), inout out_text) {
+    return false
+  }
+  out_text.len > 0
+}
+
+fn cl_decls_to_el(inout cl: Cleaned, o: Opts, el: usize, ts: Slice<css::CssTok>, pool: Slice<u8>, start: usize, end: usize) with { Alloc } {
+  let ds = css::declarations(ts, pool, start, end)
+  let mut val_text = Buf<u8>::new()
+  defer { val_text.free() }
+  let mut i: usize = 0
+  while i < ds.decls.len {
+    let d = ds.decls[i]
+    let prop = pool_slice(ds.name_pool.as_slice(), d.name_off, d.name_len)
+    if !is_allowed_prop(prop) {
+      if css::slice_eq(prop, "behavior") || css::slice_eq(prop, "-moz-binding") || css::slice_eq(prop, "-ms-behavior") {
+        let mut msg = Buf<u8>::new()
+        defer { msg.free() }
+        push_bytes(inout msg, "css ")
+        push_bytes(inout msg, prop)
+        cl_remove(inout cl, msg.as_slice())
+      }
+      i = i + (1)
+      continue
+    }
+    let vs = d.val_start as usize
+    let ve = vs + (d.val_len as usize)
+    if ve <= ds.val_toks.len {
+      val_text.clear()
+      if cl_css_value(inout cl, o, prop, ds.val_toks.as_slice()[vs..ve], pool, inout val_text) {
+        cl_push_decl(inout cl, el, prop, val_text.as_slice(), d.important)
+      }
+    }
+    i = i + (1)
+  }
+}
+
+fn cl_style_attr(inout cl: Cleaned, o: Opts, el: usize, s: Slice<u8>) with { Alloc } {
+  let toks = css::tokens(s)
+  cl_decls_to_el(inout cl, o, el, toks.toks.as_slice(), toks.pool.as_slice(), 0, toks.toks.len)
+}
+
+fn cl_selector(ts: Slice<css::CssTok>, pool: Slice<u8>, inout out: Buf<u8>) -> bool with { Alloc } {
+  let mut out_toks = Buf<css::CssTok>::new()
+  let mut out_pool = Buf<u8>::new()
+  defer { out_toks.free(); out_pool.free() }
+  let mut depth: usize = 0
+  let mut i: usize = 0
+  while i < ts.len {
+    let t = ts[i]
+    let k = t.kind
+    if k == css::TOK_IDENT || k == css::TOK_WS || k == css::TOK_COMMA || k == css::TOK_COLON
+      || k == css::TOK_LBR || k == css::TOK_RBR || k == css::TOK_STR || k == css::TOK_NUM
+      || k == css::TOK_DIM {
+      out_toks.push(copy_tok_to_pool(t, pool, inout out_pool))
+    } else if k == css::TOK_DELIM
+      && (t.ch == 46 || t.ch == 42 || t.ch == 62 || t.ch == 43 || t.ch == 126
+        || t.ch == 61 || t.ch == 124 || t.ch == 94 || t.ch == 36 || t.ch == 45) {
+      out_toks.push(t)
+    } else if k == css::TOK_HASH {
+      let off = out_pool.len as u32
+      push_bytes(inout out_pool, "h-")
+      push_bytes(inout out_pool, css::tok_s1(pool, t))
+      out_toks.push(css::CssTok {
+        kind: css::TOK_HASH, s1_off: off, s1_len: (out_pool.len as u32) - off, s2_off: 0, s2_len: 0, ch: 0,
+      })
+    } else if k == css::TOK_FUNC && is_selector_func(css::tok_s1(pool, t)) {
+      depth = depth + (1)
+      out_toks.push(copy_tok_to_pool(t, pool, inout out_pool))
+    } else if k == css::TOK_RPAR && depth > 0 {
+      depth = depth - (1)
+      out_toks.push(t)
+    } else {
+      return false
+    }
+    i = i + (1)
+  }
+  let before = out.len
+  if !css::write(out_toks.as_slice(), out_pool.as_slice(), inout out) {
+    return false
+  }
+  out.len > before
+}
+
+fn cl_sheet(inout cl: Cleaned, o: Opts, ts: Slice<css::CssTok>, pool: Slice<u8>, start: usize, end: usize, depth: u32, inout out: Buf<u8>) with { Alloc } {
+  let rs = css::rules(ts, pool, start, end)
+  let mut sel = Buf<u8>::new()
+  let mut decl_buf = Buf<u8>::new()
+  let mut val_text = Buf<u8>::new()
+  defer { sel.free(); decl_buf.free(); val_text.free() }
+  let mut i: usize = 0
+  while i < rs.rules.len {
+    let r = rs.rules[i]
+    let ps = r.pre_start as usize
+    let pe = ps + (r.pre_len as usize)
+    if !r.has_at {
+      if pe <= rs.pre_toks.len && r.has_blk {
+        sel.clear()
+        if cl_selector(rs.pre_toks.as_slice()[ps..pe], pool, inout sel) {
+          let bs = r.blk_start as usize
+          let be = bs + (r.blk_len as usize)
+          let ds = css::declarations(ts, pool, bs, be)
+          decl_buf.clear()
+          let mut first = true
+          let mut di: usize = 0
+          while di < ds.decls.len {
+            let d = ds.decls[di]
+            let prop = pool_slice(ds.name_pool.as_slice(), d.name_off, d.name_len)
+            if !is_allowed_prop(prop) {
+              if css::slice_eq(prop, "behavior") || css::slice_eq(prop, "-moz-binding") || css::slice_eq(prop, "-ms-behavior") {
+                let mut msg = Buf<u8>::new()
+                defer { msg.free() }
+                push_bytes(inout msg, "css ")
+                push_bytes(inout msg, prop)
+                cl_remove(inout cl, msg.as_slice())
+              }
+              di = di + (1)
+              continue
+            }
+            let vs = d.val_start as usize
+            let ve = vs + (d.val_len as usize)
+            if ve <= ds.val_toks.len {
+              val_text.clear()
+              if cl_css_value(inout cl, o, prop, ds.val_toks.as_slice()[vs..ve], pool, inout val_text) {
+                if !first { decl_buf.push(59) }
+                first = false
+                push_bytes(inout decl_buf, prop)
+                decl_buf.push(58)
+                push_bytes(inout decl_buf, val_text.as_slice())
+                if d.important { push_bytes(inout decl_buf, " !important") }
+              }
+            }
+            di = di + (1)
+          }
+          ds.drop()
+          if decl_buf.len > 0 {
+            push_bytes(inout out, sel.as_slice())
+            out.push(123)
+            push_bytes(inout out, decl_buf.as_slice())
+            out.push(125)
+          }
+        }
+      }
+    } else {
+      let at_name = pool_slice(rs.at_pool.as_slice(), r.at_off, r.at_len)
+      if css::slice_eq(at_name, "media") && depth < 3 {
+        if r.has_blk && pe <= rs.pre_toks.len {
+          let mut ok = true
+          let mut pi = ps
+          while pi < pe {
+            let k = rs.pre_toks[pi].kind
+            if !(k == css::TOK_IDENT || k == css::TOK_NUM || k == css::TOK_DIM || k == css::TOK_WS
+              || k == css::TOK_COMMA || k == css::TOK_COLON || k == css::TOK_LPAR || k == css::TOK_RPAR) {
+              ok = false
+              break
+            }
+            pi = pi + (1)
+          }
+          if ok {
+            sel.clear()
+            if css::write(rs.pre_toks.as_slice()[ps..pe], pool, inout sel) {
+              let mut inner = Buf<u8>::new()
+              let bs = r.blk_start as usize
+              let be = bs + (r.blk_len as usize)
+              cl_sheet(inout cl, o, ts, pool, bs, be, depth + 1, inout inner)
+              if inner.len > 0 {
+                push_bytes(inout out, "@media ")
+                push_bytes(inout out, sel.as_slice())
+                out.push(123)
+                push_bytes(inout out, inner.as_slice())
+                out.push(125)
+              }
+              inner.free()
+            }
+          }
+        }
+      } else if css::slice_eq(at_name, "import") || css::slice_eq(at_name, "font-face") || css::slice_eq(at_name, "namespace") {
+        let mut msg = Buf<u8>::new()
+        defer { msg.free() }
+        push_bytes(inout msg, "css @")
+        push_bytes(inout msg, at_name)
+        cl_remove(inout cl, msg.as_slice())
+      }
+    }
+    i = i + (1)
+  }
+}
+
+fn raw_style_has_display_none(s: Slice<u8>) -> bool with { Alloc } {
+  let mut tmp = Buf<u8>::new()
+  defer { tmp.free() }
+  let mut i: usize = 0
+  while i < s.len {
+    if s[i] != 32 {
+      tmp.push(css::ascii_lower_byte(s[i]))
+    }
+    i = i + (1)
+  }
+  contains_bytes(tmp.as_slice(), "display:none")
+}
+
+fn cl_el_has_display_none(cl: Cleaned, el: usize) -> bool {
+  if el >= cl.nodes.len { return false }
+  let mut d = cl.nodes[el].style_head
+  while d != core::NONE && d < cl.decls.len {
+    let dc = cl.decls[d]
+    if css::slice_eq(pool_slice(cl.pool.as_slice(), dc.p_off, dc.p_len), "display")
+      && css::slice_eq(pool_slice(cl.pool.as_slice(), dc.v_off, dc.v_len), "none") {
+      return true
+    }
+    d = dc.next
+  }
+  false
+}
+
+fn cl_el_has_attr(cl: Cleaned, el: usize, k: Slice<u8>) -> bool {
+  if el >= cl.nodes.len { return false }
+  let mut a = cl.nodes[el].attr_head
+  while a != core::NONE && a < cl.attrs.len {
+    let at = cl.attrs[a]
+    if css::slice_eq(pool_slice(cl.pool.as_slice(), at.k_off, at.k_len), k) { return true }
+    a = at.next
+  }
+  false
+}
+
+fn cl_el_has_external_href(cl: Cleaned, el: usize) -> bool {
+  if el >= cl.nodes.len { return false }
+  let mut a = cl.nodes[el].attr_head
+  while a != core::NONE && a < cl.attrs.len {
+    let at = cl.attrs[a]
+    if css::slice_eq(pool_slice(cl.pool.as_slice(), at.k_off, at.k_len), "href") {
+      let v = pool_slice(cl.pool.as_slice(), at.v_off, at.v_len)
+      if !(v.len > 0 && v[0] == 35) { return true }
+    }
+    a = at.next
+  }
+  false
+}
+
+fn cl_el_find_style_val(cl: Cleaned, el: usize, prop: Slice<u8>) -> usize {
+  if el >= cl.nodes.len { return core::NONE }
+  let mut d = cl.nodes[el].style_head
+  while d != core::NONE && d < cl.decls.len {
+    let dc = cl.decls[d]
+    if css::slice_eq(pool_slice(cl.pool.as_slice(), dc.p_off, dc.p_len), prop) {
+      return d
+    }
+    d = dc.next
+  }
+  core::NONE
+}
+
+fn truncate_utf8_chars(s: Slice<u8>, max_chars: usize, inout out: Buf<u8>) with { Alloc } {
+  let mut chars = Buf<u32>::new()
+  defer { chars.free() }
+  css::decode_utf8_lossy(s, inout chars)
+  let lim = if chars.len < max_chars { chars.len } else { max_chars }
+  let mut i: usize = 0
+  while i < lim && i < chars.len {
+    css::push_utf8(inout out, chars[i])
+    i = i + 1
+  }
+}
+
+/// Where the children of an element of the page go: into which element, how deep.
+struct Into {
+  go: bool,
+  out: usize,
+  depth: usize,
+}
+
+/// Children still to be done: the next of them, and where they go.
+struct Pending {
+  k: usize,
+  out: usize,
+  depth: usize,
+}
+
+/// The children of `first`'s parent from `first` on, and all that is in them, cleaned into `out`.
+/// (With a list of what is still to do, not by calling itself: how deep a page is must not be
+/// how deep the engine's stack is.)
+fn cl_els(inout cl: Cleaned, t: core::Tree, o: Opts, first: usize, out: usize) with { Alloc } {
+  let mut todo = Buf<Pending>::new()
+  todo.push(Pending { k: first, out: out, depth: 1 })
+  while todo.len > 0 {
+    let top = todo.len - 1
+    if top >= todo.len { break }
+    let p = todo[top]
+    if p.k == core::NONE || p.k >= t.nodes.len {
+      let _ = todo.pop()
+      continue
+    }
+    todo[top].k = t.nodes[p.k].next_sib
+    let r = cl_el(inout cl, t, o, p.k, p.out, p.depth)
+    if r.go && p.k < t.nodes.len { todo.push(Pending { k: t.nodes[p.k].first_child, out: r.out, depth: r.depth }) }
+  }
+  todo.free()
+}
+
+fn cl_el(inout cl: Cleaned, t: core::Tree, o: Opts, n: usize, parent_out: usize, depth: usize) -> Into with { Alloc } {
+  let stop = Into { go: false, out: 0, depth: 0 }
+  if n >= t.nodes.len { return stop }
+  let nd = t.nodes[n]
+  if nd.kind == core::KIND_TEXT {
+    cl_append_text_child(inout cl, parent_out, core::tree_text(t, n))
+    return stop
+  }
+  if nd.kind != core::KIND_EL { return stop }
+  let name = core::tree_name(t, n)
+  if nd.ns != core::HTML {
+    cl_remove_tag(inout cl, name)
+    return stop
+  }
+  let f = if css::slice_eq(name, "font") && !o.styles { FATE_UNWRAP } else { tag_fate(name) }
+  if f == FATE_DROP {
+    if worth_saying(name) { cl_remove_tag(inout cl, name) }
+    return stop
+  }
+  if f == FATE_UNWRAP {
+    if css::slice_eq(name, "form") || css::slice_eq(name, "button") || css::slice_eq(name, "fieldset") {
+      cl_remove_tag(inout cl, name)
+    }
+    return Into { go: true, out: parent_out, depth: depth }
+  }
+  let tag_name = if f == FATE_KEEP_PRE {
+    "pre"
+  } else if f == FATE_KEEP_SPAN {
+    "span"
+  } else {
+    name
+  }
+  let el = cl_add_node(inout cl, true, tag_name)
+  if css::slice_eq(name, "nobr") && o.styles {
+    cl_push_decl(inout cl, el, "white-space", "nowrap", false)
+  }
+  let mut tmp = Buf<u8>::new()
+  defer { tmp.free() }
+  let mut a = nd.attr_head
+  while a != core::NONE && a < t.attrs.len {
+    let at = t.attrs[a]
+    let an = pool_slice(t.pool.as_slice(), at.k_off, at.k_len)
+    let av = pool_slice(t.pool.as_slice(), at.v_off, at.v_len)
+    a = at.next
+    if starts_with(an, "on") {
+      cl_remove(inout cl, an)
+      continue
+    }
+    if css::slice_eq(an, "style") {
+      if o.styles {
+        cl_style_attr(inout cl, o, el, av)
+      }
+      continue
+    }
+    if css::slice_eq(an, "class") && o.styles {
+      tmp.clear()
+      let mut ci: usize = 0
+      while ci < av.len {
+        while ci < av.len && is_ascii_ws(av[ci]) { ci = ci + (1)}
+        let ws = ci
+        while ci < av.len && !is_ascii_ws(av[ci]) { ci = ci + (1)}
+        let wlen = ci - ws
+        if wlen > 0 && wlen < 100 {
+          if tmp.len > 0 { tmp.push(32) }
+          push_bytes(inout tmp, av[ws..ci])
+        }
+      }
+      if tmp.len > 0 {
+        cl_push_attr(inout cl, el, "class", tmp.as_slice())
+      }
+      continue
+    }
+    if css::slice_eq(an, "id") && o.styles {
+      tmp.clear()
+      push_bytes(inout tmp, "h-")
+      push_bytes(inout tmp, av)
+      cl_push_attr(inout cl, el, "id", tmp.as_slice())
+      continue
+    }
+    if css::slice_eq(an, "srcset") || css::slice_eq(an, "formaction") || css::slice_eq(an, "action")
+      || css::slice_eq(an, "xlink:href") || css::slice_eq(an, "ping") || css::slice_eq(an, "poster")
+      || css::slice_eq(an, "lowsrc") || css::slice_eq(an, "dynsrc") || css::slice_eq(an, "data")
+      || css::slice_eq(an, "codebase") || css::slice_eq(an, "manifest") || css::slice_eq(an, "http-equiv") {
+      cl_remove(inout cl, an)
+      continue
+    }
+    if !attr_kept(tag_name, an, o.styles) { continue }
+    if css::slice_eq(an, "href") {
+      tmp.clear()
+      if cl_link(inout cl, o, av, inout tmp) {
+        cl_push_attr(inout cl, el, "href", tmp.as_slice())
+      }
+    } else if css::slice_eq(an, "name") {
+      if o.styles {
+        tmp.clear()
+        push_bytes(inout tmp, "h-")
+        push_bytes(inout tmp, av)
+        cl_push_attr(inout cl, el, "name", tmp.as_slice())
+      }
+    } else if css::slice_eq(an, "src") {
+      let mut hidden = cl_el_has_display_none(cl, el)
+      if !hidden {
+        let sa = core::tree_find_attr(t, n, "style")
+        if sa != core::NONE {
+          hidden = raw_style_has_display_none(core::tree_attr_val(t, sa))
+        }
+      }
+      let wa = core::tree_find_attr(t, n, "width")
+      let ha = core::tree_find_attr(t, n, "height")
+      let small_wh = wa != core::NONE && ha != core::NONE
+        && parse_small_px(core::tree_attr_val(t, wa))
+        && parse_small_px(core::tree_attr_val(t, ha))
+      let tracker = small_wh || hidden
+      tmp.clear()
+      if cl_picture(inout cl, o, av, tracker, inout tmp) {
+        cl_push_attr(inout cl, el, "src", tmp.as_slice())
+      }
+    } else if css::slice_eq(an, "background") {
+      tmp.clear()
+      if cl_picture(inout cl, o, av, false, inout tmp) {
+        cl_push_attr(inout cl, el, "background", tmp.as_slice())
+      }
+    } else {
+      tmp.clear()
+      truncate_utf8_chars(av, 2000, inout tmp)
+      cl_push_attr(inout cl, el, an, tmp.as_slice())
+    }
+  }
+  if css::slice_eq(tag_name, "img") && cl_el_has_attr(cl, el, "src") {
+    let wd = cl_el_find_style_val(cl, el, "width")
+    let hd = cl_el_find_style_val(cl, el, "height")
+    if wd != core::NONE && hd != core::NONE && wd < cl.decls.len && hd < cl.decls.len {
+      let ws = pool_slice(cl.pool.as_slice(), cl.decls[wd].v_off, cl.decls[wd].v_len)
+      let hs = pool_slice(cl.pool.as_slice(), cl.decls[hd].v_off, cl.decls[hd].v_len)
+      let wa = core::tree_find_attr(t, n, "width")
+      let ha = core::tree_find_attr(t, n, "height")
+      let attr_small = wa != core::NONE && ha != core::NONE
+        && parse_small_px(core::tree_attr_val(t, wa))
+        && parse_small_px(core::tree_attr_val(t, ha))
+      if parse_small_px(ws) && parse_small_px(hs) && !attr_small {
+        cl.trackers = cl.trackers + (1)
+      }
+    }
+  }
+  if css::slice_eq(tag_name, "a") && cl_el_has_external_href(cl, el) {
+    cl_push_attr(inout cl, el, "target", "_blank")
+    cl_push_attr(inout cl, el, "rel", "noopener noreferrer")
+  }
+  if depth > 500 {
+    // (Past the browsers' depth, what is inside is put beside.)
+    cl_append_child(inout cl, parent_out, el)
+    return Into { go: true, out: parent_out, depth: depth }
+  }
+  cl_append_child(inout cl, parent_out, el)
+  Into { go: true, out: el, depth: depth + 1 }
+}
+
+/// The node after `n` in the order they are written, within `top`: past `n`'s own children if `past`.
+fn after(t: core::Tree, n: usize, top: usize, past: bool) -> usize {
+  if n >= t.nodes.len { return core::NONE }
+  if !past && t.nodes[n].first_child != core::NONE { return t.nodes[n].first_child }
+  let mut k = n
+  while k < t.nodes.len && k != top {
+    if t.nodes[k].next_sib != core::NONE { return t.nodes[k].next_sib }
+    k = t.nodes[k].parent
+  }
+  core::NONE
+}
+
+fn collect_styles(t: core::Tree, n: usize, inout cl: Cleaned, o: Opts, inout sheet: Buf<u8>) with { Alloc } {
+  let mut k = after(t, n, n, false)
+  while k != core::NONE && k < t.nodes.len {
+    let nd = t.nodes[k]
+    let into = nd.kind == core::KIND_EL && nd.ns == core::HTML
+    let style = into && css::slice_eq(core::tree_name(t, k), "style")
+    if style {
+      let mut s = Buf<u8>::new()
+      let mut c = nd.first_child
+      while c != core::NONE && c < t.nodes.len {
+        if t.nodes[c].kind == core::KIND_TEXT {
+          push_bytes(inout s, core::tree_text(t, c))
+        }
+        c = t.nodes[c].next_sib
+      }
+      let toks = css::tokens(s.as_slice())
+      cl_sheet(inout cl, o, toks.toks.as_slice(), toks.pool.as_slice(), 0, toks.toks.len, 0, inout sheet)
+      toks.drop()
+      s.free()
+    }
+    k = after(t, k, n, style || !into)
+  }
+}
+
+fn is_limited_quirks(src: Slice<u8>) -> bool with { Alloc } {
+  let mut chars = Buf<u32>::new()
+  defer { chars.free() }
+  // (Four hundred characters are looked at, of four bytes at most.)
+  css::decode_utf8_lossy(if src.len > 1600 { src[0..1600] } else { src }, inout chars)
+  let lim = if chars.len < 400 { chars.len } else { 400 }
+  let mut head = Buf<u8>::new()
+  defer { head.free() }
+  let mut i: usize = 0
+  while i < lim && i < chars.len {
+    let c = chars[i]
+    let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+    css::push_utf8(inout head, lc)
+    i = i + 1
+  }
+  let hs = head.as_slice()
+  let mut at = core::NONE
+  let mut j: usize = 0
+  while j + 9 <= hs.len {
+    if css::slice_eq(hs[j..(j + 9)], "<!doctype") {
+      at = j
+      break
+    }
+    j = j + (1)
+  }
+  if at == core::NONE { return false }
+  let mut end = hs.len
+  j = at
+  while j < hs.len {
+    if hs[j] == 62 {
+      end = j
+      break
+    }
+    j = j + (1)
+  }
+  let d = hs[at..end]
+  if contains_bytes(d, "-//w3c//dtd xhtml 1.0 transitional//")
+    || contains_bytes(d, "-//w3c//dtd xhtml 1.0 frameset//") {
+    return true
+  }
+  if contains_bytes(d, "-//w3c//dtd html 4.01 transitional//")
+    || contains_bytes(d, "-//w3c//dtd html 4.01 frameset//") {
+    let mut quotes: usize = 0
+    let mut qi: usize = 0
+    while qi < d.len {
+      if d[qi] == 34 { quotes = quotes + (1)}
+      qi = qi + (1)
+    }
+    return quotes >= 4
+  }
+  false
+}
+
+fn do_clean(src: Slice<u8>, o: Opts) -> Cleaned with { Alloc } {
+  let t = core::parse(src)
+  let mut cl = Cleaned {
+    nodes: Buf<CleanNode>::new(),
+    attrs: Buf<CleanAttr>::new(),
+    decls: Buf<CleanDecl>::new(),
+    pool: Buf<u8>::new(),
+    body_head: core::NONE,
+    body_tail: core::NONE,
+    sheet: Buf<u8>::new(),
+    mode: MODE_STANDARDS,
+    images: Buf<StrSpan>::new(),
+    links: Buf<StrSpan>::new(),
+    removed: Buf<StrSpan>::new(),
+    trackers: 0,
+    root: 0,
+  }
+  cl.root = cl_add_node(inout cl, true, "")
+  if o.styles {
+    let mut sh = Buf<u8>::new()
+    collect_styles(t, 0, inout cl, o, inout sh)
+    push_bytes(inout cl.sheet, sh.as_slice())
+    sh.free()
+  }
+  let head = core::tree_part(t, "head")
+  let mut i: usize = 0
+  while i < t.nodes.len {
+    let nd = t.nodes[i]
+    if nd.kind == core::KIND_EL && nd.ns == core::HTML {
+      let nm = core::tree_name(t, i)
+      if css::slice_eq(nm, "meta") && core::tree_find_attr(t, i, "http-equiv") != core::NONE {
+        cl_remove(inout cl, "<meta http-equiv>")
+      } else if css::slice_eq(nm, "link") {
+        cl_remove(inout cl, "<link>")
+      } else if css::slice_eq(nm, "base") {
+        cl_remove(inout cl, "<base>")
+      } else if css::slice_eq(nm, "script") && head != core::NONE && nd.parent == head {
+        cl_remove(inout cl, "<script>")
+      }
+    }
+    i = i + (1)
+  }
+  let mut root = core::tree_part(t, "body")
+  if root == core::NONE { root = core::tree_part(t, "frameset") }
+  if root != core::NONE && root < t.nodes.len {
+    if css::slice_eq(core::tree_name(t, root), "frameset") {
+      cl_remove(inout cl, "<frameset>")
+    } else {
+      if o.styles {
+        let mut tmp = Buf<u8>::new()
+        let bg = core::tree_find_attr(t, root, "bgcolor")
+        if bg != core::NONE {
+          tmp.clear()
+          push_bytes(inout tmp, "background-color:")
+          push_bytes(inout tmp, core::tree_attr_val(t, bg))
+          cl_style_attr(inout cl, o, core::NONE, tmp.as_slice())
+        }
+        let tx = core::tree_find_attr(t, root, "text")
+        if tx != core::NONE {
+          tmp.clear()
+          push_bytes(inout tmp, "color:")
+          push_bytes(inout tmp, core::tree_attr_val(t, tx))
+          cl_style_attr(inout cl, o, core::NONE, tmp.as_slice())
+        }
+        let bgi = core::tree_find_attr(t, root, "background")
+        if bgi != core::NONE {
+          let mut pic = Buf<u8>::new()
+          if cl_picture(inout cl, o, core::tree_attr_val(t, bgi), false, inout pic) {
+            tmp.clear()
+            push_bytes(inout tmp, "url(")
+            css::quote(pic.as_slice(), inout tmp)
+            tmp.push(41)
+            cl_push_decl(inout cl, core::NONE, "background-image", tmp.as_slice(), false)
+          }
+          pic.free()
+        }
+        let st = core::tree_find_attr(t, root, "style")
+        if st != core::NONE {
+          cl_style_attr(inout cl, o, core::NONE, core::tree_attr_val(t, st))
+        }
+        tmp.free()
+      }
+      let mut a = t.nodes[root].attr_head
+      while a != core::NONE && a < t.attrs.len {
+        let an = pool_slice(t.pool.as_slice(), t.attrs[a].k_off, t.attrs[a].k_len)
+        if starts_with(an, "on") { cl_remove(inout cl, an) }
+        a = t.attrs[a].next
+      }
+      let cl_root = cl.root
+      cl_els(inout cl, t, o, t.nodes[root].first_child, cl_root)
+    }
+  }
+  cl.mode = if t.quirks {
+    MODE_QUIRKS
+  } else if is_limited_quirks(src) {
+    MODE_LIMITED
+  } else {
+    MODE_STANDARDS
+  }
+  cl
+}
+
+// -----------------------------------------------------------------------------
+// Serialization: HTML & JSON
+
+fn write_decls(cl: Cleaned, head: usize, inout out: Buf<u8>) with { Alloc } {
+  let mut first = true
+  let mut d = head
+  while d != core::NONE && d < cl.decls.len {
+    let dc = cl.decls[d]
+    if !first { out.push(59) }
+    first = false
+    push_bytes(inout out, pool_slice(cl.pool.as_slice(), dc.p_off, dc.p_len))
+    out.push(58)
+    push_bytes(inout out, pool_slice(cl.pool.as_slice(), dc.v_off, dc.v_len))
+    if dc.imp { push_bytes(inout out, " !important") }
+    d = dc.next
+  }
+}
+
+fn esc_text(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 38 {
+      push_bytes(inout out, "&amp;")
+    } else if b == 60 {
+      push_bytes(inout out, "&lt;")
+    } else if b == 62 {
+      push_bytes(inout out, "&gt;")
+    } else if b == 0xC2 && i + 1 < s.len && s[i + 1] == 0xA0 {
+      push_bytes(inout out, "&nbsp;")
+      i = i + (1)
+    } else {
+      out.push(b)
+    }
+    i = i + (1)
+  }
+}
+
+fn esc_attr(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 38 {
+      push_bytes(inout out, "&amp;")
+    } else if b == 34 {
+      push_bytes(inout out, "&quot;")
+    } else if b == 60 {
+      push_bytes(inout out, "&lt;")
+    } else if b == 62 {
+      push_bytes(inout out, "&gt;")
+    } else if b == 0xC2 && i + 1 < s.len && s[i + 1] == 0xA0 {
+      push_bytes(inout out, "&nbsp;")
+      i = i + (1)
+    } else {
+      out.push(b)
+    }
+    i = i + (1)
+  }
+}
+
+fn is_void_tag(t: Slice<u8>) -> bool {
+  css::slice_eq(t, "br") || css::slice_eq(t, "col") || css::slice_eq(t, "hr")
+    || css::slice_eq(t, "img") || css::slice_eq(t, "wbr")
+}
+
+fn write_html_node_open(cl: Cleaned, n: usize, inout out: Buf<u8>) -> bool with { Alloc } {
+  if n >= cl.nodes.len { return false }
+  let nd = cl.nodes[n]
+  let s = pool_slice(cl.pool.as_slice(), nd.s_off, nd.s_len)
+  if !nd.is_el {
+    esc_text(s, inout out)
+    return false
+  }
+  out.push(60)
+  push_bytes(inout out, s)
+  let mut a = nd.attr_head
+  while a != core::NONE && a < cl.attrs.len {
+    let at = cl.attrs[a]
+    out.push(32)
+    push_bytes(inout out, pool_slice(cl.pool.as_slice(), at.k_off, at.k_len))
+    push_bytes(inout out, "=\"")
+    esc_attr(pool_slice(cl.pool.as_slice(), at.v_off, at.v_len), inout out)
+    out.push(34)
+    a = at.next
+  }
+  if nd.style_head != core::NONE {
+    let mut sb = Buf<u8>::new()
+    write_decls(cl, nd.style_head, inout sb)
+    push_bytes(inout out, " style=\"")
+    esc_attr(sb.as_slice(), inout out)
+    out.push(34)
+    sb.free()
+  }
+  out.push(62)
+  if css::slice_eq(s, "pre") && nd.first_child != core::NONE && nd.first_child < cl.nodes.len {
+    let fc = cl.nodes[nd.first_child]
+    if !fc.is_el && fc.s_len > 0 {
+      let fs = pool_slice(cl.pool.as_slice(), fc.s_off, fc.s_len)
+      if fs.len > 0 && fs[0] == 10 { out.push(10) }
+    }
+  }
+  if is_void_tag(s) { return false }
+  true
+}
+
+fn write_html_node(cl: Cleaned, first: usize, inout out: Buf<u8>) with { Alloc } {
+  // The elements that are open, each with the child of it that is next.
+  let mut open = Buf<usize>::new()
+  if write_html_node_open(cl, first, inout out) { open.push(first) }
+  let mut k = if open.len > 0 && first < cl.nodes.len { cl.nodes[first].first_child } else { core::NONE }
+  while open.len > 0 {
+    if k != core::NONE && k < cl.nodes.len {
+      if write_html_node_open(cl, k, inout out) {
+        open.push(k)
+        k = cl.nodes[k].first_child
+      } else {
+        k = cl.nodes[k].next_sib
+      }
+      continue
+    }
+    let n = open.pop()
+    if n < cl.nodes.len {
+      push_bytes(inout out, "</")
+      push_bytes(inout out, pool_slice(cl.pool.as_slice(), cl.nodes[n].s_off, cl.nodes[n].s_len))
+      out.push(62)
+      k = cl.nodes[n].next_sib
+    }
+  }
+  open.free()
+}
+
+fn write_html(cl: Cleaned, inout out: Buf<u8>) with { Alloc } {
+  if cl.sheet.len > 0 {
+    push_bytes(inout out, "<style>")
+    push_bytes(inout out, cl.sheet.as_slice())
+    push_bytes(inout out, "</style>")
+  }
+  if cl.body_head != core::NONE {
+    let mut sb = Buf<u8>::new()
+    write_decls(cl, cl.body_head, inout sb)
+    push_bytes(inout out, "<div style=\"")
+    esc_attr(sb.as_slice(), inout out)
+    push_bytes(inout out, "\">")
+    sb.free()
+  }
+  if cl.root < cl.nodes.len {
+    let mut k = cl.nodes[cl.root].first_child
+    while k != core::NONE && k < cl.nodes.len {
+      write_html_node(cl, k, inout out)
+      k = cl.nodes[k].next_sib
+    }
+  }
+  if cl.body_head != core::NONE {
+    push_bytes(inout out, "</div>")
+  }
+}
+
+fn push_hex4(inout out: Buf<u8>, v: u32) with { Alloc } {
+  out.push(hex_lower(((v >> 12) & 15) as u8))
+  out.push(hex_lower(((v >> 8) & 15) as u8))
+  out.push(hex_lower(((v >> 4) & 15) as u8))
+  out.push(hex_lower((v & 15) as u8))
+}
+
+fn json_str(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut chars = Buf<u32>::new()
+  defer { chars.free() }
+  css::decode_utf8_lossy(s, inout chars)
+  out.push(34)
+  let mut i: usize = 0
+  while i < chars.len {
+    let c = chars[i]
+    if c == 34 {
+      push_bytes(inout out, "\\\"")
+    } else if c == 92 {
+      push_bytes(inout out, "\\\\")
+    } else if c == 10 {
+      push_bytes(inout out, "\\n")
+    } else if c == 13 {
+      push_bytes(inout out, "\\r")
+    } else if c == 9 {
+      push_bytes(inout out, "\\t")
+    } else if c < 0x20 || c == 0x2028 || c == 0x2029 {
+      push_bytes(inout out, "\\u")
+      push_hex4(inout out, c)
+    } else {
+      css::push_utf8(inout out, c)
+    }
+    i = i + (1)
+  }
+  out.push(34)
+}
+
+fn json_decls(cl: Cleaned, head: usize, inout out: Buf<u8>) with { Alloc } {
+  out.push(91)
+  let mut first = true
+  let mut d = head
+  while d != core::NONE && d < cl.decls.len {
+    let dc = cl.decls[d]
+    if !first { out.push(44) }
+    first = false
+    json_str(pool_slice(cl.pool.as_slice(), dc.p_off, dc.p_len), inout out)
+    out.push(44)
+    json_str(pool_slice(cl.pool.as_slice(), dc.v_off, dc.v_len), inout out)
+    push_bytes(inout out, if dc.imp { ",1" } else { ",0" })
+    d = dc.next
+  }
+  out.push(93)
+}
+
+fn json_node_open(cl: Cleaned, n: usize, inout out: Buf<u8>) -> bool with { Alloc } {
+  if n >= cl.nodes.len { return false }
+  let nd = cl.nodes[n]
+  let s = pool_slice(cl.pool.as_slice(), nd.s_off, nd.s_len)
+  if !nd.is_el {
+    json_str(s, inout out)
+    return false
+  }
+  out.push(91)
+  json_str(s, inout out)
+  push_bytes(inout out, ",[")
+  let mut first = true
+  let mut a = nd.attr_head
+  while a != core::NONE && a < cl.attrs.len {
+    let at = cl.attrs[a]
+    if !first { out.push(44) }
+    first = false
+    json_str(pool_slice(cl.pool.as_slice(), at.k_off, at.k_len), inout out)
+    out.push(44)
+    json_str(pool_slice(cl.pool.as_slice(), at.v_off, at.v_len), inout out)
+    a = at.next
+  }
+  push_bytes(inout out, "],")
+  json_decls(cl, nd.style_head, inout out)
+  true
+}
+
+fn json_node(cl: Cleaned, first: usize, inout out: Buf<u8>) with { Alloc } {
+  // The elements that are open, each with the child of it that is next.
+  let mut open = Buf<usize>::new()
+  if json_node_open(cl, first, inout out) { open.push(first) }
+  let mut k = if open.len > 0 && first < cl.nodes.len { cl.nodes[first].first_child } else { core::NONE }
+  while open.len > 0 {
+    if k != core::NONE && k < cl.nodes.len {
+      out.push(44)
+      if json_node_open(cl, k, inout out) {
+        open.push(k)
+        k = cl.nodes[k].first_child
+      } else {
+        k = cl.nodes[k].next_sib
+      }
+      continue
+    }
+    let n = open.pop()
+    if n < cl.nodes.len {
+      out.push(93)
+      k = cl.nodes[n].next_sib
+    }
+  }
+  open.free()
+}
+
+fn json_span_list(list: Slice<StrSpan>, pool: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  out.push(91)
+  let mut i: usize = 0
+  while i < list.len {
+    if i > 0 { out.push(44) }
+    json_str(pool_slice(pool, list[i].off, list[i].len), inout out)
+    i = i + (1)
+  }
+  out.push(93)
+}
+
+pub fn clean_answer(src: Slice<u8>, o: Opts, include_tree: bool, inout out: Buf<u8>) with { Alloc } {
+  let mut cl = do_clean(src, o)
+  // Sort `removed` lexicographically to match Rust BTreeSet<String>.
+  let mut si: usize = 1
+  while si < cl.removed.len {
+    let key = cl.removed[si]
+    let mut sj = si
+    while sj > 0 {
+      let prev = sj - 1
+      if prev < cl.removed.len && sj < cl.removed.len
+        && cmp_bytes(
+          pool_slice(cl.pool.as_slice(), key.off, key.len),
+          pool_slice(cl.pool.as_slice(), cl.removed[prev].off, cl.removed[prev].len),
+        ) < 0 {
+        cl.removed[sj] = cl.removed[prev]
+        sj = prev
+      } else {
+        break
+      }
+    }
+    if sj < cl.removed.len { cl.removed[sj] = key }
+    si = si + 1
+  }
+  let mut html_buf = Buf<u8>::new()
+  defer { html_buf.free() }
+  write_html(cl, inout html_buf)
+  push_bytes(inout out, "{\"html\":")
+  json_str(html_buf.as_slice(), inout out)
+  push_bytes(inout out, ",\"images\":")
+  json_span_list(cl.images.as_slice(), cl.pool.as_slice(), inout out)
+  push_bytes(inout out, ",\"links\":")
+  json_span_list(cl.links.as_slice(), cl.pool.as_slice(), inout out)
+  push_bytes(inout out, ",\"removed\":")
+  json_span_list(cl.removed.as_slice(), cl.pool.as_slice(), inout out)
+  push_bytes(inout out, ",\"trackers\":")
+  push_u32_dec(inout out, cl.trackers)
+  if include_tree {
+    push_bytes(inout out, ",\"mode\":")
+    if cl.mode == MODE_QUIRKS {
+      json_str("quirks", inout out)
+    } else if cl.mode == MODE_LIMITED {
+      json_str("limited", inout out)
+    } else {
+      json_str("standards", inout out)
+    }
+    push_bytes(inout out, ",\"sheet\":")
+    json_str(cl.sheet.as_slice(), inout out)
+    push_bytes(inout out, ",\"body\":")
+    json_decls(cl, cl.body_head, inout out)
+    push_bytes(inout out, ",\"tree\":[")
+    if cl.root < cl.nodes.len {
+      let mut first = true
+      let mut k = cl.nodes[cl.root].first_child
+      while k != core::NONE && k < cl.nodes.len {
+        if !first { out.push(44) }
+        first = false
+        json_node(cl, k, inout out)
+        k = cl.nodes[k].next_sib
+      }
+    }
+    out.push(93)
+  }
+  out.push(125)
+}
+
+// -----------------------------------------------------------------------------
+// Plain text extraction
+
+struct TextLine {
+  quote: usize,
+  off: u32,
+  len: u32,
+}
+
+struct ListState {
+  numbered: bool,
+  next_num: i64,
+}
+
+linear struct TextCtx {
+  links: bool,
+  lines: Buf<TextLine>,
+  line_buf: Buf<u8>,
+  owed: u8,
+  space: bool,
+  quote: usize,
+  pre: usize,
+  lists: Buf<ListState>,
+  in_link: bool,
+  link_words: Buf<u8>,
+}
+
+impl TextCtx {
+  fn drop(move self) with { Alloc } {
+    self.lines.free()
+    self.line_buf.free()
+    self.lists.free()
+    self.link_words.free()
+  }
+}
+
+fn is_block_tag(s: Slice<u8>) -> bool {
+  css::slice_eq(s, "address") || css::slice_eq(s, "article") || css::slice_eq(s, "aside")
+    || css::slice_eq(s, "blockquote") || css::slice_eq(s, "center") || css::slice_eq(s, "details")
+    || css::slice_eq(s, "dialog") || css::slice_eq(s, "dir") || css::slice_eq(s, "div")
+    || css::slice_eq(s, "dl") || css::slice_eq(s, "dd") || css::slice_eq(s, "dt")
+    || css::slice_eq(s, "fieldset") || css::slice_eq(s, "figcaption") || css::slice_eq(s, "figure")
+    || css::slice_eq(s, "footer") || css::slice_eq(s, "form") || css::slice_eq(s, "h1")
+    || css::slice_eq(s, "h2") || css::slice_eq(s, "h3") || css::slice_eq(s, "h4")
+    || css::slice_eq(s, "h5") || css::slice_eq(s, "h6") || css::slice_eq(s, "header")
+    || css::slice_eq(s, "hgroup") || css::slice_eq(s, "hr") || css::slice_eq(s, "li")
+    || css::slice_eq(s, "main") || css::slice_eq(s, "menu") || css::slice_eq(s, "nav")
+    || css::slice_eq(s, "ol") || css::slice_eq(s, "p") || css::slice_eq(s, "pre")
+    || css::slice_eq(s, "section") || css::slice_eq(s, "summary") || css::slice_eq(s, "table")
+    || css::slice_eq(s, "tbody") || css::slice_eq(s, "thead") || css::slice_eq(s, "tfoot")
+    || css::slice_eq(s, "tr") || css::slice_eq(s, "ul") || css::slice_eq(s, "caption")
+    || css::slice_eq(s, "listing") || css::slice_eq(s, "xmp") || css::slice_eq(s, "plaintext")
+}
+
+fn is_para_tag(s: Slice<u8>) -> bool {
+  css::slice_eq(s, "p") || css::slice_eq(s, "h1") || css::slice_eq(s, "h2") || css::slice_eq(s, "h3")
+    || css::slice_eq(s, "h4") || css::slice_eq(s, "h5") || css::slice_eq(s, "h6")
+    || css::slice_eq(s, "blockquote") || css::slice_eq(s, "pre") || css::slice_eq(s, "table")
+    || css::slice_eq(s, "hr") || css::slice_eq(s, "dl") || css::slice_eq(s, "figure")
+}
+
+fn is_invisible(c: u32) -> bool {
+  c == 0x200B || c == 0x200C || c == 0x200D || c == 0x2060 || c == 0xFEFF
+    || c == 0x034F || c == 0x00AD || c == 0x180E
+}
+
+fn is_hidden_el(t: core::Tree, n: usize) -> bool with { Alloc } {
+  if core::tree_find_attr(t, n, "hidden") != core::NONE { return true }
+  let sa = core::tree_find_attr(t, n, "style")
+  if sa == core::NONE { return false }
+  let raw = core::tree_attr_val(t, sa)
+  let mut tmp = Buf<u8>::new()
+  defer { tmp.free() }
+  let mut i: usize = 0
+  while i < raw.len {
+    let b = raw[i]
+    if b != 32 && b != 9 && b != 10 {
+      tmp.push(css::ascii_lower_byte(b))
+    }
+    i = i + (1)
+  }
+  let s = tmp.as_slice()
+  contains_bytes(s, "display:none") || contains_bytes(s, "visibility:hidden")
+}
+
+fn parse_i64_trimmed(s: Slice<u8>, default_val: i64) -> i64 {
+  let mut a: usize = 0
+  let mut b: usize = s.len
+  while a < b && a < s.len && is_ascii_ws(s[a]) { a = a + 1 }
+  while b > a {
+    let bi = b - 1
+    if bi < s.len && is_ascii_ws(s[bi]) { b = bi } else { break }
+  }
+  if a >= b || a >= s.len { return default_val }
+  let mut neg = false
+  if s[a] == 45 { neg = true; a = a + 1 }
+  else if s[a] == 43 { a = a + 1 }
+  if a >= b { return default_val }
+  let mut v: i64 = 0
+  let mut i = a
+  while i < b && i < s.len {
+    let ch = s[i]
+    if !is_ascii_digit(ch) { return default_val }
+    v = v * 10 + ((ch - 48) as i64)
+    i = i + 1
+  }
+  if neg { -v } else { v }
+}
+
+fn tx_breaks(inout w: TextCtx, n: u8) {
+  if w.lines.len > 0 && n > w.owed {
+    w.owed = n
+  }
+  w.space = false
+}
+
+fn tx_newline(inout w: TextCtx) with { Alloc } {
+  let off = w.line_buf.len as u32
+  w.lines.push(TextLine { quote: w.quote, off: off, len: 0 })
+}
+
+fn tx_words(inout w: TextCtx, s: Slice<u8>) with { Alloc } {
+  if s.len == 0 { return }
+  if w.owed > 0 && w.lines.len > 0 {
+    let mut k: u8 = 0
+    while k < w.owed {
+      tx_newline(inout w)
+      k = k + (1)
+    }
+  }
+  w.owed = 0
+  if w.lines.len == 0 {
+    tx_newline(inout w)
+  }
+  let quote = w.quote
+  let space = w.space
+  w.space = false
+  if w.lines.len == 0 { return }
+  let last_idx = w.lines.len - 1
+  if last_idx < w.lines.len {
+    if w.lines[last_idx].len == 0 {
+      w.lines[last_idx].quote = quote
+      w.lines[last_idx].off = w.line_buf.len as u32
+    } else if space {
+      w.line_buf.push(32)
+      w.lines[last_idx].len = w.lines[last_idx].len + 1
+    }
+    push_bytes(inout w.line_buf, s)
+    w.lines[last_idx].len = w.lines[last_idx].len + (s.len as u32)
+  }
+  if w.in_link {
+    push_bytes(inout w.link_words, s)
+  }
+}
+
+/// The text of a `pre`: its lines are lines.
+fn tx_pre(inout w: TextCtx, s: Slice<u8>) with { Alloc } {
+  let mut chars = Buf<u32>::new()
+  defer { chars.free() }
+  css::decode_utf8_lossy(s, inout chars)
+  if w.pre > 0 {
+    let mut line = Buf<u8>::new()
+    defer { line.free() }
+    let mut i: usize = 0
+    let mut line_idx: usize = 0
+    while true {
+      line.clear()
+      while i < chars.len && chars[i] != 10 {
+        let c = chars[i]
+        if !is_invisible(c) { css::push_utf8(inout line, c) }
+        i = i + (1)
+      }
+      if line_idx > 0 && w.lines.len > 0 {
+        if w.owed < 3 { w.owed = w.owed + (1)}
+      }
+      if line.len > 0 {
+        tx_words(inout w, line.as_slice())
+      }
+      if i >= chars.len { break }
+      i = i + (1)
+      line_idx = line_idx + (1)
+    }
+    return
+  }
+}
+
+fn tx_text(inout w: TextCtx, s: Slice<u8>) with { Alloc } {
+  if w.pre > 0 {
+    tx_pre(inout w, s)
+    return
+  }
+  // A word as it stands in the text, from `from`; what is before a character that is not seen is
+  // put in `word`, and the word goes on after it.
+  let mut word = Buf<u8>::new()
+  defer { word.free() }
+  let mut from: usize = 0
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    let mut len: usize = 1
+    let mut gap = b <= 32
+    let mut unseen = false
+    if b >= 0x80 {
+      len = if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+      let c = char_at(s, i, len)
+      unseen = is_invisible(c)
+      gap = is_unicode_ws(c)
+    } else if gap {
+      gap = b == 32 || (b >= 9 && b <= 13)
+    }
+    if gap || unseen {
+      if from < i && i <= s.len {
+        if gap && word.len == 0 { tx_words(inout w, s[from..i]) } else { word.extend_slice(s[from..i]) }
+      }
+      if gap {
+        if word.len > 0 {
+          tx_words(inout w, word.as_slice())
+          word.clear()
+        }
+        w.space = true
+      }
+      from = i + len
+    }
+    i = i + len
+  }
+  if from < s.len { word.extend_slice(s[from..s.len]) }
+  if word.len > 0 { tx_words(inout w, word.as_slice()) }
+}
+
+/// The character of `len` bytes at `at`, in good UTF-8.
+fn char_at(s: Slice<u8>, at: usize, len: usize) -> u32 {
+  if at >= s.len { return 0 }
+  let mut c = (s[at] as u32) & (if len == 1 { 0x7f } else if len == 2 { 0x1f } else if len == 3 { 0x0f } else { 7 })
+  for k in 1..len {
+    let i = at + k
+    if i < s.len { c = (c << 6) | ((s[i] & 0x3f) as u32) }
+  }
+  c
+}
+
+fn strip_shown(u: Slice<u8>) -> Slice<u8> {
+  let mut a: usize = 0
+  let mut b: usize = u.len
+  if b >= a + 7 && starts_with(u[a..b], "mailto:") { a = a + 7 }
+  if b >= a + 4 && starts_with(u[a..b], "tel:") { a = a + 4 }
+  if b >= a + 8 && starts_with(u[a..b], "https://") { a = a + 8 }
+  if b >= a + 7 && starts_with(u[a..b], "http://") { a = a + 7 }
+  while b > a {
+    let bi = b - 1
+    if bi < u.len && u[bi] == 47 { b = bi } else { break }
+  }
+  u[a..b]
+}
+
+fn trim_unicode_ws(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut chars = Buf<u32>::new()
+  defer { chars.free() }
+  css::decode_utf8_lossy(s, inout chars)
+  let mut a: usize = 0
+  let mut b: usize = chars.len
+  while a < b && a < chars.len && is_unicode_ws(chars[a]) { a = a + 1 }
+  while b > a {
+    let bi = b - 1
+    if bi < chars.len && is_unicode_ws(chars[bi]) { b = bi } else { break }
+  }
+  let mut i = a
+  while i < b && i < chars.len {
+    css::push_utf8(inout out, chars[i])
+    i = i + 1
+  }
+}
+
+fn trim_end_unicode_ws(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut b = s.len
+  while b > 0 {
+    let mut i = b - 1
+    while i > 0 && i < s.len && (s[i] & 0xc0) == 0x80 { i = i - 1 }
+    if !is_unicode_ws(char_at(s, i, b - i)) { break }
+    b = i
+  }
+  if b <= s.len { out.extend_slice(s[0..b]) }
+}
+
+/// What comes before what is in a node, or all of one that nothing is read in (then false).
+fn tx_open(inout w: TextCtx, t: core::Tree, n: usize) -> bool with { Alloc } {
+  if n >= t.nodes.len { return false }
+  let nd = t.nodes[n]
+  if nd.kind == core::KIND_TEXT {
+    tx_text(inout w, core::tree_text(t, n))
+    return false
+  }
+  if nd.kind != core::KIND_EL || nd.ns != core::HTML { return false }
+  let name = core::tree_name(t, n)
+  if css::slice_eq(name, "head") || css::slice_eq(name, "script") || css::slice_eq(name, "style")
+    || css::slice_eq(name, "template") || css::slice_eq(name, "noscript") || css::slice_eq(name, "title")
+    || css::slice_eq(name, "iframe") || css::slice_eq(name, "object") || css::slice_eq(name, "embed")
+    || css::slice_eq(name, "select") || css::slice_eq(name, "textarea") || css::slice_eq(name, "noembed")
+    || css::slice_eq(name, "noframes") || css::slice_eq(name, "audio") || css::slice_eq(name, "video")
+    || css::slice_eq(name, "canvas") || css::slice_eq(name, "map") || is_hidden_el(t, n) {
+    return false
+  }
+  let block = is_block_tag(name)
+  let para = is_para_tag(name) || ((css::slice_eq(name, "ul") || css::slice_eq(name, "ol")) && w.lists.len == 0)
+  if block {
+    tx_breaks(inout w, if para { 2 } else { 1 })
+  }
+  if css::slice_eq(name, "br") {
+    if w.lines.len > 0 && w.owed < 3 { w.owed = w.owed + (1)}
+    w.space = false
+    return false
+  }
+  if css::slice_eq(name, "hr") {
+    tx_words(inout w, "---")
+    tx_breaks(inout w, 2)
+    return false
+  }
+  if css::slice_eq(name, "img") {
+    let aa = core::tree_find_attr(t, n, "alt")
+    if aa != core::NONE {
+      let mut alt = Buf<u8>::new()
+      trim_unicode_ws(core::tree_attr_val(t, aa), inout alt)
+      if alt.len > 0 { tx_text(inout w, alt.as_slice()) }
+      alt.free()
+    }
+    return false
+  }
+  if css::slice_eq(name, "td") || css::slice_eq(name, "th") {
+    let mut is_first = false
+    if nd.parent != core::NONE && nd.parent < t.nodes.len {
+      let mut sib = t.nodes[nd.parent].first_child
+      while sib != core::NONE && sib < t.nodes.len {
+        if t.nodes[sib].kind == core::KIND_EL {
+          is_first = sib == n
+          break
+        }
+        sib = t.nodes[sib].next_sib
+      }
+    }
+    if !is_first { w.space = true }
+  } else if css::slice_eq(name, "ul") || css::slice_eq(name, "ol") {
+    let sa = core::tree_find_attr(t, n, "start")
+    let start = if sa != core::NONE { parse_i64_trimmed(core::tree_attr_val(t, sa), 1) } else { 1 }
+    w.lists.push(ListState { numbered: css::slice_eq(name, "ol"), next_num: start })
+  } else if css::slice_eq(name, "li") {
+    let depth = if w.lists.len > 0 { w.lists.len } else { 1 }
+    let mut mark = Buf<u8>::new()
+    let mut di: usize = 0
+    while di + 1 < depth {
+      push_bytes(inout mark, "  ")
+      di = di + (1)
+    }
+    let mut used_num = false
+    if w.lists.len > 0 {
+      let li = w.lists.len - 1
+      if li < w.lists.len && w.lists[li].numbered {
+        let num = w.lists[li].next_num
+        w.lists[li].next_num = num + 1
+        push_i64_dec(inout mark, num)
+        mark.push(46)
+        used_num = true
+      }
+    }
+    if !used_num {
+      mark.push(45)
+    }
+    tx_words(inout w, mark.as_slice())
+    mark.free()
+    w.space = true
+  } else if css::slice_eq(name, "blockquote") {
+    w.quote = w.quote + (1)
+  } else if css::slice_eq(name, "pre") || css::slice_eq(name, "listing")
+    || css::slice_eq(name, "xmp") || css::slice_eq(name, "plaintext") {
+    w.pre = w.pre + (1)
+  } else if css::slice_eq(name, "a") {
+    if w.links {
+      w.in_link = true
+      w.link_words.clear()
+    }
+  }
+  true
+}
+
+/// What comes after it.
+fn tx_close(inout w: TextCtx, t: core::Tree, n: usize) with { Alloc } {
+  let name = core::tree_name(t, n)
+  if css::slice_eq(name, "ul") || css::slice_eq(name, "ol") {
+    if w.lists.len > 0 { let _ = w.lists.pop() }
+  } else if css::slice_eq(name, "blockquote") {
+    tx_breaks(inout w, 2)
+    if w.quote > 0 { w.quote = w.quote - (1)}
+  } else if css::slice_eq(name, "pre") || css::slice_eq(name, "listing")
+    || css::slice_eq(name, "xmp") || css::slice_eq(name, "plaintext") {
+    if w.pre > 0 { w.pre = w.pre - (1)}
+  } else if css::slice_eq(name, "a") {
+    if w.in_link {
+      w.in_link = false
+      let ha = core::tree_find_attr(t, n, "href")
+      if ha != core::NONE {
+        let mut href = Buf<u8>::new()
+        let mut sch = Buf<u8>::new()
+        let mut tw = Buf<u8>::new()
+        tidy_url(core::tree_attr_val(t, ha), inout href)
+        let has_s = extract_scheme(href.as_slice(), inout sch)
+        let fits = has_s
+          && (css::slice_eq(sch.as_slice(), "http") || css::slice_eq(sch.as_slice(), "https")
+            || css::slice_eq(sch.as_slice(), "mailto") || css::slice_eq(sch.as_slice(), "tel"))
+        trim_unicode_ws(w.link_words.as_slice(), inout tw)
+        if fits && !css::slice_eq(strip_shown(href.as_slice()), strip_shown(tw.as_slice())) {
+          if tw.len == 0 {
+            tx_words(inout w, href.as_slice())
+          } else {
+            w.space = true
+            let mut brk = Buf<u8>::new()
+            brk.push(60)
+            push_bytes(inout brk, href.as_slice())
+            brk.push(62)
+            tx_words(inout w, brk.as_slice())
+            brk.free()
+          }
+        }
+        href.free()
+        sch.free()
+        tw.free()
+      }
+      w.link_words.clear()
+    }
+  }
+  if is_block_tag(name) {
+    let para = is_para_tag(name) || ((css::slice_eq(name, "ul") || css::slice_eq(name, "ol")) && w.lists.len == 0)
+    tx_breaks(inout w, if para { 2 } else { 1 })
+  }
+}
+
+pub fn text(src: Slice<u8>, links: bool, inout out: Buf<u8>) with { Alloc } {
+  let t = core::parse(src)
+  let mut w = TextCtx {
+    links: links,
+    lines: Buf<TextLine>::new(),
+    line_buf: Buf<u8>::new(),
+    owed: 0,
+    space: false,
+    quote: 0,
+    pre: 0,
+    lists: Buf<ListState>::new(),
+    in_link: false,
+    link_words: Buf<u8>::new(),
+  }
+  let body = core::tree_part(t, "body")
+  if body != core::NONE && body < t.nodes.len {
+    let mut k = t.nodes[body].first_child
+    while k != core::NONE && k < t.nodes.len && k != body {
+      if tx_open(inout w, t, k) {
+        if t.nodes[k].first_child != core::NONE {
+          k = t.nodes[k].first_child
+          continue
+        }
+        tx_close(inout w, t, k)
+      }
+      // The next one beside it, or beside what it is in, which ends.
+      while k != body && k < t.nodes.len && t.nodes[k].next_sib == core::NONE {
+        k = t.nodes[k].parent
+        if k != body { tx_close(inout w, t, k) }
+      }
+      if k == body || k >= t.nodes.len { break }
+      k = t.nodes[k].next_sib
+    }
+  }
+  // Trim trailing whitespace from each line.
+  let mut trimmed_lines = Buf<TextLine>::new()
+  let mut trimmed_buf = Buf<u8>::new()
+  defer { trimmed_lines.free(); trimmed_buf.free() }
+  let mut i: usize = 0
+  while i < w.lines.len {
+    let ln = w.lines[i]
+    let off = trimmed_buf.len as u32
+    trim_end_unicode_ws(pool_slice(w.line_buf.as_slice(), ln.off, ln.len), inout trimmed_buf)
+    trimmed_lines.push(TextLine { quote: ln.quote, off: off, len: (trimmed_buf.len as u32) - off })
+    i = i + (1)
+  }
+  while trimmed_lines.len > 0 {
+    let last_i = trimmed_lines.len - 1
+    if last_i < trimmed_lines.len && trimmed_lines[last_i].len == 0 {
+      let _ = trimmed_lines.pop()
+    } else {
+      break
+    }
+  }
+  // Blank line gets min(quote of nearest non-empty line before, after).
+  i = 0
+  while i < trimmed_lines.len {
+    if trimmed_lines[i].len == 0 {
+      let mut before: usize = 0
+      let mut bi = i
+      while bi > 0 {
+        bi = bi - (1)
+        if bi < trimmed_lines.len && trimmed_lines[bi].len > 0 {
+          before = trimmed_lines[bi].quote
+          break
+        }
+      }
+      let mut after: usize = 0
+      let mut ai = i
+      while ai < trimmed_lines.len {
+        if trimmed_lines[ai].len > 0 {
+          after = trimmed_lines[ai].quote
+          break
+        }
+        ai = ai + (1)
+      }
+      trimmed_lines[i].quote = if before < after { before } else { after }
+    }
+    i = i + (1)
+  }
+  i = 0
+  while i < trimmed_lines.len {
+    if i > 0 { out.push(10) }
+    let ln = trimmed_lines[i]
+    if ln.quote > 0 {
+      let mut qi: usize = 0
+      while qi < ln.quote {
+        out.push(62)
+        qi = qi + (1)
+      }
+      if ln.len > 0 { out.push(32) }
+    }
+    push_bytes(inout out, pool_slice(trimmed_buf.as_slice(), ln.off, ln.len))
+    i = i + (1)
+  }
+}

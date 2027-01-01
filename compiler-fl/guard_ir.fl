@@ -1,0 +1,756 @@
+// compiler-fl/guard_ir.fl — Guard expression IR compiler (value/exists/rule-call compilation).
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rules.fl" as mr
+use "num.fl" as num
+
+pub const TEST_FIX: Slice<u8> = "a rule's test may use its parameters, `me`, `me.email`, `setting(\"KEY\")`, values written out, == != && || !, `in [list]`, `exists(Model, {field: value})`, `signedIn` and other rules; anything richer is checked in the fn's body"
+
+pub fn ty_kind(a: ast::AstArena, tid: u32) -> u8 {
+  if tid == ast::NO_ID { return 0 }
+  let ti = tid as usize
+  if ti >= a.tys.len { return 0 }
+  let t = a.tys[ti]
+  if t.kind != ast::TY_NAME { return 0 }
+  let n = ast::ast_slice(a, t.name)
+  if dg::slice_eq(n, "string") || dg::slice_eq(n, "id") { return 115 }
+  if dg::slice_eq(n, "number") || dg::slice_eq(n, "int") || dg::slice_eq(n, "time") { return 110 }
+  if dg::slice_eq(n, "bool") { return 98 }
+  0
+}
+
+pub fn same_k(a: u8, b: u8) -> bool { a == 63 || b == 63 || a == b }
+
+pub fn seconds_of(per: Slice<u8>) -> u32 {
+  if dg::slice_eq(per, "second") { return 1 }
+  if dg::slice_eq(per, "minute") { return 60 }
+  if dg::slice_eq(per, "hour") { return 3600 }
+  if dg::slice_eq(per, "day") { return 86400 }
+  0
+}
+
+pub fn n_of_expr(a: ast::AstArena, eid: u32) -> Slice<u8> {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return "" }
+  if a.exprs[ei].kind == ast::EX_ID { return ast::ast_slice(a, a.exprs[ei].text) }
+  if a.exprs[ei].kind == ast::EX_CALL {
+    let ci = a.exprs[ei].a as usize
+    if a.exprs[ei].a != ast::NO_ID && ci < a.exprs.len && a.exprs[ci].kind == ast::EX_ID {
+      return ast::ast_slice(a, a.exprs[ci].text)
+    }
+  }
+  ""
+}
+
+pub fn is_scope_char(b: u8) -> bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+    || b == 95 || b == 46 || b == 58 || b == 42 || b == 47 || b == 45
+}
+
+pub fn scope_word_ok(w: Slice<u8>) -> bool {
+  if w.len == 0 || w.len > 64 { return false }
+  let mut i: usize = 0
+  while i < w.len {
+    if !is_scope_char(w[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub linear struct ShapeField {
+  pub name: StrBuf,
+  pub ty: u32,
+}
+
+impl ShapeField {
+  fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct ShapeRec {
+  pub name: StrBuf,
+  pub fields: Buf<ShapeField>,
+}
+
+impl ShapeRec {
+  fn drop(move self) with { Alloc } { self.name.free(); self.fields.free() }
+}
+
+pub fn shapes_of(a: ast::AstArena, body_id: u32) -> Buf<ShapeRec> with { Alloc } {
+  let mut out = Buf<ShapeRec>::new()
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return out }
+  let ilist = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid < a.items.len && a.items[iid].kind == ast::IT_SHAPE {
+      let it = a.items[iid]
+      let mut fs = Buf<ShapeField>::with_cap(it.list.len as usize)
+      let mut k: usize = 0
+      while k < (it.list.len as usize) {
+        let fi = (it.list.off as usize) + k
+        if fi < a.ty_fields.len {
+          let sf = ShapeField { name: mc::sb_of(ast::ast_slice(a, a.ty_fields[fi].name)), ty: a.ty_fields[fi].ty }
+          fs.push(move sf)
+        }
+        k = k + 1
+      }
+      let sr = ShapeRec { name: mc::sb_of(ast::ast_slice(a, it.name)), fields: fs }
+      out.push(move sr)
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn shape_field_kind(a: ast::AstArena, sh: ShapeRec, field: Slice<u8>) -> u8 {
+  let mut k: usize = 0
+  while k < sh.fields.len {
+    if dg::slice_eq(sh.fields[k].name.as_slice(), field) {
+      return ty_kind(a, sh.fields[k].ty)
+    }
+    k = k + 1
+  }
+  0
+}
+
+pub fn find_shape_field_kind(a: ast::AstArena, shapes: Slice<ShapeRec>, shape_name: Slice<u8>, field: Slice<u8>) -> u8 {
+  let mut i: usize = 0
+  while i < shapes.len {
+    if dg::slice_eq(shapes[i].name.as_slice(), shape_name) {
+      return shape_field_kind(a, shapes[i], field)
+    }
+    i = i + 1
+  }
+  0
+}
+
+pub fn find_record_field_kind(a: ast::AstArena, tid: u32, field: Slice<u8>) -> u8 {
+  let ti = tid as usize
+  if tid == ast::NO_ID || ti >= a.tys.len || a.tys[ti].kind != ast::TY_RECORD { return 0 }
+  let lr = a.tys[ti].fields
+  let mut k: usize = 0
+  while k < (lr.len as usize) {
+    let fi = (lr.off as usize) + k
+    if fi < a.ty_fields.len && dg::slice_eq(ast::ast_slice(a, a.ty_fields[fi].name), field) {
+      return ty_kind(a, a.ty_fields[fi].ty)
+    }
+    k = k + 1
+  }
+  0
+}
+
+pub linear struct GuardCtx {
+  pub what: StrBuf,
+  pub params: Buf<StrBuf>,
+  pub types: Buf<u32>,
+  pub path: Buf<StrBuf>,
+  pub has_req: bool,
+  pub req_name: StrBuf,
+  pub is_req: bool,
+  pub pos: dg::Pos,
+}
+
+impl GuardCtx {
+  fn drop(move self) with { Alloc } {
+    self.what.free()
+    self.params.free()
+    self.types.free()
+    self.path.free()
+    self.req_name.free()
+  }
+}
+
+pub linear struct ValRes {
+  pub json: StrBuf,
+  pub kind: u8,
+}
+
+impl ValRes {
+  fn drop(move self) with { Alloc } { self.json.free() }
+}
+
+pub fn ctx_side(
+  a: ast::AstArena,
+  ctx: GuardCtx,
+  shapes: Slice<ShapeRec>,
+  eid: u32,
+  lower: bool,
+  inout errs: dg::DiagList,
+) -> ValRes with { Alloc } {
+  let w = mr::guard_word(a, eid, lower)
+  if w.kind == 1 {
+    let j = mc::sb_of(w.val.as_slice())
+    w.drop()
+    return ValRes { json: j, kind: 115 }
+  }
+  if w.kind == 2 {
+    dg::err_at(inout errs, ctx.pos, "H163", w.val.as_slice(), w.fix.as_slice())
+    w.drop()
+    return ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  w.drop()
+  ctx_value(a, ctx, shapes, eid, inout errs)
+}
+
+pub fn ctx_value(
+  a: ast::AstArena,
+  ctx: GuardCtx,
+  shapes: Slice<ShapeRec>,
+  eid: u32,
+  inout errs: dg::DiagList,
+) -> ValRes with { Alloc } {
+  let w = mr::guard_word(a, eid, false)
+  if w.kind != 0 {
+    if w.kind == 1 {
+      let j = mc::sb_of(w.val.as_slice())
+      w.drop()
+      return ValRes { json: j, kind: 115 }
+    }
+    dg::err_at(inout errs, ctx.pos, "H163", w.val.as_slice(), w.fix.as_slice())
+    w.drop()
+    return ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  w.drop()
+
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len {
+    return ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if dg::slice_eq(n, "me") {
+      return ValRes { json: mc::sb_of("[\"me\"]"), kind: 115 }
+    }
+    let pi = mc::strbuf_idx(ctx.params.as_slice(), n)
+    if pi >= 0 && !(ctx.has_req && dg::slice_eq(ctx.req_name.as_slice(), n)) {
+      let pu = pi as usize
+      if pu < ctx.types.len {
+        let tid = ctx.types[pu]
+        if tid != ast::NO_ID {
+          let k = ty_kind(a, tid)
+          if k != 0 {
+            let mut j = StrBuf::new()
+            j.push_str("[\"a\","); j.push_u64(pu as u64); j.push_byte(93)
+            return ValRes { json: j, kind: k }
+          }
+          let ts = me::ty_text_guard(a, tid)
+          let mut msg = StrBuf::new()
+          msg.push_str(ctx.what.as_slice()); msg.push_str(" reads `"); msg.push_str(n)
+          msg.push_str("`, which is `"); msg.push_str(ts.as_slice())
+          msg.push_str("`: a rule compares an id, a text, a number or a bool")
+          ts.free()
+          let ti = tid as usize
+          let is_opt = ti < a.tys.len && a.tys[ti].kind == ast::TY_OPT
+          let fix = if is_opt {
+            "a value that may be none is not one a rule can match a row on: make the parameter one that is always there, or check this in the fn's body"
+          } else {
+            "pass the id as its own parameter (`server fn purge(channel: id, …) requires member(channel)`), or name a field of it (`o.channel`) where it is a shape"
+          }
+          dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), fix)
+          msg.free()
+          return ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+        }
+        let mut msg = StrBuf::new()
+        msg.push_str(ctx.what.as_slice()); msg.push_str(" reads `"); msg.push_str(n); msg.push_str("`, which has no type")
+        let mut fix = StrBuf::new()
+        fix.push_str("say what it is: `"); fix.push_str(n); fix.push_str(": id`")
+        dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+        return ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+      }
+    }
+    if mc::strbuf_has(ctx.path.as_slice(), n) {
+      let mut j = StrBuf::new()
+      j.push_str("[\"p\","); dg::push_json_str(inout j, n); j.push_byte(93)
+      return ValRes { json: j, kind: 115 }
+    }
+    let mut have = StrBuf::new()
+    let mut first = true
+    let mut i: usize = 0
+    while i < ctx.params.len {
+      let pn = ctx.params[i].as_slice()
+      if !(ctx.has_req && dg::slice_eq(ctx.req_name.as_slice(), pn)) {
+        if !first { have.push_str(", ") }
+        first = false
+        have.push_byte(96); have.push_str(pn); have.push_byte(96)
+      }
+      i = i + 1
+    }
+    i = 0
+    while i < ctx.path.len {
+      if !first { have.push_str(", ") }
+      first = false
+      have.push_byte(96); have.push_str(ctx.path[i].as_slice()); have.push_byte(96)
+      i = i + 1
+    }
+    if !first { have.push_str(", ") }
+    have.push_str("`me`")
+    let mut msg = StrBuf::new()
+    msg.push_str(ctx.what.as_slice()); msg.push_str(" reads `"); msg.push_str(n); msg.push_str("`, which is not one of its parameters")
+    let mut fix = StrBuf::new()
+    fix.push_str("it may read: "); fix.push_str(have.as_slice()); fix.push_str(", and values written out")
+    dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), fix.as_slice())
+    have.free(); msg.free(); fix.free()
+    return ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  if e.kind == ast::EX_MEMBER && !e.bval {
+    let field = ast::ast_slice(a, e.text)
+    let oi = e.a as usize
+    if e.a != ast::NO_ID && oi < a.exprs.len {
+      let oe = a.exprs[oi]
+      if ctx.has_req && oe.kind == ast::EX_MEMBER && !oe.bval && dg::slice_eq(ast::ast_slice(a, oe.text), "params") {
+        let ri = oe.a as usize
+        if oe.a != ast::NO_ID && ri < a.exprs.len && a.exprs[ri].kind == ast::EX_ID
+          && dg::slice_eq(ast::ast_slice(a, a.exprs[ri].text), ctx.req_name.as_slice())
+          && mc::strbuf_has(ctx.path.as_slice(), field)
+        {
+          let mut j = StrBuf::new()
+          j.push_str("[\"p\","); dg::push_json_str(inout j, field); j.push_byte(93)
+          return ValRes { json: j, kind: 115 }
+        }
+      }
+      if oe.kind == ast::EX_ID {
+        let on = ast::ast_slice(a, oe.text)
+        let pi = mc::strbuf_idx(ctx.params.as_slice(), on)
+        if pi >= 0 {
+          let pu = pi as usize
+          if pu < ctx.types.len {
+            let tid = ctx.types[pu]
+            let ti = tid as usize
+            let mut fk: u8 = 0
+            if tid != ast::NO_ID && ti < a.tys.len {
+              if a.tys[ti].kind == ast::TY_NAME {
+                fk = find_shape_field_kind(a, shapes, ast::ast_slice(a, a.tys[ti].name), field)
+              } else if a.tys[ti].kind == ast::TY_RECORD {
+                fk = find_record_field_kind(a, tid, field)
+              }
+            }
+            if fk != 0 {
+              let mut j = StrBuf::new()
+              j.push_str("[\"a\","); j.push_u64(pu as u64); j.push_byte(44)
+              dg::push_json_str(inout j, field); j.push_byte(93)
+              return ValRes { json: j, kind: fk }
+            }
+          }
+        }
+      }
+    }
+    let sh = me::show_expr(a, eid)
+    let mut msg = StrBuf::new()
+    msg.push_str(ctx.what.as_slice()); msg.push_str(" reads `"); msg.push_str(sh.as_slice())
+    msg.push_str("`, which is not an id, a text, a number or a bool of one of its parameters")
+    dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), "pass the id as its own parameter")
+    sh.free(); msg.free()
+    return ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  if e.kind == ast::EX_NUM || e.kind == ast::EX_STR || e.kind == ast::EX_BOOL || e.kind == ast::EX_NONE
+    || (e.kind == ast::EX_UNARY && dg::slice_eq(ast::ast_slice(a, e.text), "-"))
+  {
+    let lr = me::literal_json(a, eid)
+    if lr.ok {
+      let k: u8 = if e.kind == ast::EX_STR { 115 }
+        else if e.kind == ast::EX_BOOL { 98 }
+        else if e.kind == ast::EX_NONE { 63 }
+        else { 110 }
+      let mut j = StrBuf::new()
+      j.push_str("[\"v\","); j.push_str(lr.json.as_slice()); j.push_byte(93)
+      lr.drop()
+      return ValRes { json: j, kind: k }
+    }
+    lr.drop()
+  }
+  let sh = me::show_expr(a, eid)
+  let mut msg = StrBuf::new()
+  msg.push_str(ctx.what.as_slice()); msg.push_str(" cannot say `"); msg.push_str(sh.as_slice()); msg.push_byte(96)
+  dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), TEST_FIX)
+  sh.free(); msg.free()
+  ValRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+}
+
+pub fn ctx_call_word(a: ast::AstArena, ctx: GuardCtx, eid: u32, inout errs: dg::DiagList) -> StrBuf with { Alloc, Ffi } {
+  let n = n_of_expr(a, eid)
+  if !ctx.is_req {
+    let mut msg = StrBuf::new()
+    msg.push_str(ctx.what.as_slice()); msg.push_str(" cannot say `"); msg.push_str(n)
+    msg.push_str("`: it is about the call, and a model's line reads rows with no call")
+    let mut fix = StrBuf::new()
+    fix.push_str("say it after `requires` itself: `requires signedIn && "); fix.push_str(n); fix.push_str("…`")
+    dg::err_at(inout errs, ctx.pos, "H295", msg.as_slice(), fix.as_slice())
+    msg.free(); fix.free()
+    return mc::sb_of("[\"v\",false]")
+  }
+  let ei = eid as usize
+  let args = if eid != ast::NO_ID && ei < a.exprs.len && a.exprs[ei].kind == ast::EX_CALL {
+    a.exprs[ei].list
+  } else { ast::list_empty() }
+
+  if dg::slice_eq(n, "secondFactor") {
+    if args.len == 0 { return mc::sb_of("[\"second\",0]") }
+    if args.len == 1 {
+      let a0 = ast::ast_id_at(a, args, 0) as usize
+      if a0 < a.exprs.len && a.exprs[a0].kind == ast::EX_NUM {
+        let m = num::f64_or(ast::ast_slice(a, a.exprs[a0].text), -1.0)
+        if m > 0.0 && m <= 43200.0 {
+          let secs = ((m * 60.0) + 0.5) as u64
+          let mut o = StrBuf::new()
+          o.push_str("[\"second\","); o.push_u64(secs); o.push_byte(93)
+          return o
+        }
+      }
+    }
+    dg::err_at(inout errs, ctx.pos, "H295",
+      "`secondFactor` takes how many minutes ago it may have been shown, written out",
+      "`requires secondFactor(10)`: shown in this session in the last ten minutes; `requires secondFactor`: at all")
+    return mc::sb_of("[\"v\",false]")
+  }
+  if dg::slice_eq(n, "scope") {
+    if args.len == 1 {
+      let a0 = ast::ast_id_at(a, args, 0) as usize
+      if a0 < a.exprs.len && a.exprs[a0].kind == ast::EX_STR {
+        let w = ast::ast_slice(a, a.exprs[a0].text)
+        if scope_word_ok(w) {
+          let mut o = StrBuf::new()
+          o.push_str("[\"scope\","); dg::push_json_str(inout o, w); o.push_byte(93)
+          return o
+        }
+      }
+    }
+    dg::err_at(inout errs, ctx.pos, "H295",
+      "`scope` takes one scope, written out: letters, digits and _ . : * / -",
+      "`requires scope(\"orders:read\")`")
+    return mc::sb_of("[\"v\",false]")
+  }
+  if dg::slice_eq(n, "apiCall") && args.len == 0 {
+    return mc::sb_of("[\"api\"]")
+  }
+  dg::err_at(inout errs, ctx.pos, "H295", "`apiCall` takes nothing",
+    "`requires apiCall && scope(\"orders:read\")`: only an API key or a token")
+  mc::sb_of("[\"v\",false]")
+}
+
+pub fn ctx_compile_exists(
+  a: ast::AstArena,
+  ctx: GuardCtx,
+  shapes: Slice<ShapeRec>,
+  other: mc::ModelInfo,
+  obj_list: ast::ListRef,
+  inout errs: dg::DiagList,
+) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("[\"exists\","); dg::push_json_str(inout o, other.name.as_slice()); o.push_str(",[")
+  let mut k: usize = 0
+  while k < (obj_list.len as usize) {
+    if k > 0 { o.push_byte(44) }
+    let fi = (obj_list.off as usize) + k
+    if fi < a.obj_fields.len {
+      let vf = a.obj_fields[fi]
+      let kname = ast::ast_slice(a, vf.key)
+      let rv = ctx_value(a, ctx, shapes, vf.val, inout errs)
+      let ofi = mc::model_field_idx(other, kname)
+      let mut field_ok = false
+      if ofi >= 0 {
+        let ofu = ofi as usize
+        if ofu < other.fields.len && mc::field_plain(other.fields[ofu]) {
+          field_ok = true
+          let mut fk = other.fields[ofu].kind
+          if fk == 105 { fk = 110 }
+          if !same_k(fk, rv.kind) {
+            let sv = me::show_expr(a, vf.val)
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(other.name.as_slice()); msg.push_byte(46)
+            msg.push_str(kname); msg.push_str("` and `"); msg.push_str(sv.as_slice()); msg.push_str("` are different kinds of value")
+            dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), "match a field with a value of its own type")
+            sv.free(); msg.free()
+          }
+        }
+      }
+      if !field_ok {
+        let mut have = StrBuf::new()
+        let mut f0 = true
+        let mut p: usize = 0
+        while p < other.fields.len {
+          if mc::field_plain(other.fields[p]) {
+            if !f0 { have.push_str(", ") }
+            f0 = false
+            have.push_str(other.fields[p].name.as_slice())
+          }
+          p = p + 1
+        }
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(other.name.as_slice()); msg.push_str("` has no field `")
+        msg.push_str(kname); msg.push_str("` to match on")
+        let mut fix = StrBuf::new(); fix.push_str("it has: "); fix.push_str(have.as_slice())
+        dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), fix.as_slice())
+        have.free(); msg.free(); fix.free()
+      }
+      o.push_byte(91); dg::push_json_str(inout o, kname); o.push_byte(44); o.push_str(rv.json.as_slice()); o.push_byte(93)
+      rv.drop()
+    }
+    k = k + 1
+  }
+  o.push_str("]]")
+  o
+}
+
+pub fn ctx_compile_rule_call(
+  a: ast::AstArena,
+  ctx: GuardCtx,
+  shapes: Slice<ShapeRec>,
+  r: mr::RuleDecl,
+  args: ast::ListRef,
+  inout errs: dg::DiagList,
+) -> StrBuf with { Alloc } {
+  if (args.len as usize) != r.params.len {
+    let msg = mr::rules_wrong_count(r, args.len as usize)
+    let fix = mr::rules_said(a, r)
+    dg::err_at(inout errs, ctx.pos, "H130", msg.as_slice(), fix.as_slice())
+    msg.free(); fix.free()
+    return mc::sb_of("[\"v\",false]")
+  }
+  let mut o = StrBuf::new()
+  o.push_str("[\"call\","); dg::push_json_str(inout o, r.name.as_slice()); o.push_str(",[")
+  let mut i: usize = 0
+  while i < (args.len as usize) {
+    if i > 0 { o.push_byte(44) }
+    let aid = ast::ast_id_at(a, args, i)
+    let rv = ctx_value(a, ctx, shapes, aid, inout errs)
+    let want_tid = if i < r.types.len { r.types[i] } else { ast::NO_ID }
+    let mut want_k = ty_kind(a, want_tid)
+    if want_k == 0 { want_k = 63 }
+    if !same_k(want_k, rv.kind) {
+      let sa = me::show_expr(a, aid)
+      let ts = if want_tid != ast::NO_ID { me::ty_text_guard(a, want_tid) } else { StrBuf::new() }
+      let mut msg = StrBuf::new()
+      msg.push_str("the rule `"); msg.push_str(r.name.as_slice()); msg.push_str("` takes `")
+      if i < r.params.len { msg.push_str(r.params[i].as_slice()) }
+      msg.push_str(": "); msg.push_str(ts.as_slice()); msg.push_str("`, and `"); msg.push_str(sa.as_slice())
+      msg.push_str("` is another kind of value")
+      let fix = mr::rules_said(a, r)
+      dg::err_at(inout errs, ctx.pos, "H130", msg.as_slice(), fix.as_slice())
+      sa.free(); ts.free(); msg.free(); fix.free()
+    }
+    o.push_str(rv.json.as_slice())
+    rv.drop()
+    i = i + 1
+  }
+  o.push_str("]]")
+  o
+}
+
+pub fn ctx_compile(
+  a: ast::AstArena,
+  ctx: GuardCtx,
+  shapes: Slice<ShapeRec>,
+  schema: mc::Schema,
+  rules: mr::Rules,
+  eid: u32,
+  inout errs: dg::DiagList,
+  depth: usize,
+) -> StrBuf with { Alloc, Ffi } {
+  if depth > 64 || eid == ast::NO_ID { return mc::sb_of("[\"v\",false]") }
+  let ei = eid as usize
+  if ei >= a.exprs.len { return mc::sb_of("[\"v\",false]") }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_BIN {
+    let op = ast::ast_slice(a, e.text)
+    if dg::slice_eq(op, "&&") || dg::slice_eq(op, "||") {
+      let ja = ctx_compile(a, ctx, shapes, schema, rules, e.a, inout errs, depth + 1)
+      let jb = ctx_compile(a, ctx, shapes, schema, rules, e.b, inout errs, depth + 1)
+      let mut o = StrBuf::new()
+      o.push_str(if dg::slice_eq(op, "&&") { "[\"and\"," } else { "[\"or\"," })
+      o.push_str(ja.as_slice()); o.push_byte(44); o.push_str(jb.as_slice()); o.push_byte(93)
+      ja.free(); jb.free()
+      return o
+    }
+    if dg::slice_eq(op, "==") || dg::slice_eq(op, "!=") {
+      let lower = mr::guard_is_email(a, e.a) || mr::guard_is_email(a, e.b)
+      let ec = mr::guard_email_case(a, e.a, e.b)
+      if ec.kind == 2 { dg::err_at(inout errs, ctx.pos, "H163", ec.val.as_slice(), ec.fix.as_slice()) }
+      ec.drop()
+      let ra = ctx_side(a, ctx, shapes, e.a, lower, inout errs)
+      let rb = ctx_side(a, ctx, shapes, e.b, lower, inout errs)
+      if !same_k(ra.kind, rb.kind) {
+        let sh = me::show_expr(a, eid)
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(sh.as_slice()); msg.push_str("` compares two different kinds of value: it is always the same answer")
+        dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), "compare a parameter with a value of its own type, or with `me` (an id)")
+        sh.free(); msg.free()
+      }
+      let mut o = StrBuf::new()
+      o.push_str("[\""); o.push_str(op); o.push_str("\",")
+      o.push_str(ra.json.as_slice()); o.push_byte(44); o.push_str(rb.json.as_slice()); o.push_byte(93)
+      ra.drop(); rb.drop()
+      return o
+    }
+    if dg::slice_eq(op, "in") {
+      let lower = mr::guard_is_email(a, e.a)
+      let ec = mr::guard_email_case(a, e.a, e.b)
+      if ec.kind == 2 { dg::err_at(inout errs, ctx.pos, "H163", ec.val.as_slice(), ec.fix.as_slice()) }
+      ec.drop()
+      let ra = ctx_side(a, ctx, shapes, e.a, false, inout errs)
+      let wl = mr::guard_word_list(a, e.b, lower)
+      if wl.kind == 1 {
+        let mut o = StrBuf::new()
+        o.push_str("[\"in\","); o.push_str(ra.json.as_slice()); o.push_byte(44)
+        o.push_str(wl.val.as_slice()); o.push_byte(93)
+        ra.drop(); wl.drop()
+        return o
+      }
+      if wl.kind == 2 {
+        dg::err_at(inout errs, ctx.pos, "H163", wl.val.as_slice(), wl.fix.as_slice())
+        ra.drop(); wl.drop()
+        return mc::sb_of("[\"v\",false]")
+      }
+      wl.drop()
+      let mut o = StrBuf::new()
+      o.push_str("[\"in\","); o.push_str(ra.json.as_slice()); o.push_str(",[")
+      let bi = e.b as usize
+      if e.b != ast::NO_ID && bi < a.exprs.len && a.exprs[bi].kind == ast::EX_ARRAY {
+        let lst_r = a.exprs[bi].list
+        let mut i: usize = 0
+        while i < (lst_r.len as usize) {
+          if i > 0 { o.push_byte(44) }
+          let cid = ast::ast_id_at(a, lst_r, i)
+          let rx = ctx_value(a, ctx, shapes, cid, inout errs)
+          if !same_k(ra.kind, rx.kind) {
+            let sx = me::show_expr(a, cid); let sa = me::show_expr(a, e.a)
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(sx.as_slice()); msg.push_str("` is not the kind of value `")
+            msg.push_str(sa.as_slice()); msg.push_str("` holds")
+            dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), "list values of the parameter's own type")
+            sx.free(); sa.free(); msg.free()
+          }
+          o.push_str(rx.json.as_slice())
+          rx.drop()
+          i = i + 1
+        }
+      } else {
+        dg::err_at(inout errs, ctx.pos, "H132", "`in` takes a list written out", "`role in [\"owner\", \"admin\"]`")
+      }
+      o.push_str("]]")
+      ra.drop()
+      return o
+    }
+  }
+  if e.kind == ast::EX_UNARY && dg::slice_eq(ast::ast_slice(a, e.text), "!") {
+    let ja = ctx_compile(a, ctx, shapes, schema, rules, e.a, inout errs, depth + 1)
+    let mut o = StrBuf::new()
+    o.push_str("[\"not\","); o.push_str(ja.as_slice()); o.push_byte(93)
+    ja.free()
+    return o
+  }
+  if e.kind == ast::EX_CALL {
+    let ci = e.a as usize
+    if e.a != ast::NO_ID && ci < a.exprs.len && a.exprs[ci].kind == ast::EX_ID
+      && dg::slice_eq(ast::ast_slice(a, a.exprs[ci].text), "exists")
+    {
+      let mut omi: i64 = -1
+      if e.list.len >= 1 {
+        let a0 = ast::ast_id_at(a, e.list, 0) as usize
+        if a0 < a.exprs.len && a.exprs[a0].kind == ast::EX_ID {
+          let cand = mc::schema_model_idx(schema, ast::ast_slice(a, a.exprs[a0].text))
+          if cand >= 0 {
+            let cu = cand as usize
+            if cu < schema.models.len && !schema.models[cu].is_local { omi = cand }
+          }
+        }
+      }
+      let mut has_obj = false
+      let mut obj_off: u32 = 0
+      let mut obj_len: u32 = 0
+      if e.list.len >= 2 {
+        let a1 = ast::ast_id_at(a, e.list, 1) as usize
+        if a1 < a.exprs.len && a.exprs[a1].kind == ast::EX_OBJECT {
+          has_obj = true
+          obj_off = a.exprs[a1].list.off
+          obj_len = a.exprs[a1].list.len
+        }
+      }
+      if omi >= 0 && has_obj {
+        let omu = omi as usize
+        if omu < schema.models.len {
+          return ctx_compile_exists(a, ctx, shapes, schema.models[omu], ast::ListRef { off: obj_off, len: obj_len }, inout errs)
+        }
+      }
+      dg::err_at(inout errs, ctx.pos, "H132", "`exists` takes a model and a record of its fields",
+        "`exists(Member, {channel: channel, who: me})`: a model kept on the back end, and its fields against values")
+      return mc::sb_of("[\"v\",false]")
+    }
+  }
+  if e.kind == ast::EX_BOOL {
+    return mc::sb_of(if e.bval { "[\"v\",true]" } else { "[\"v\",false]" })
+  }
+  if e.kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, e.text), "signedIn") {
+    return mc::sb_of("[\"signedIn\"]")
+  }
+  if (e.kind == ast::EX_ID || e.kind == ast::EX_CALL) && mc::is_call_word(n_of_expr(a, eid)) {
+    return ctx_call_word(a, ctx, eid, inout errs)
+  }
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if dg::slice_eq(n, "anyone") || dg::slice_eq(n, "peer") {
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(n)
+      msg.push_str(if ctx.is_req { "` stands alone after `requires`: it is not joined to other tests" } else { "` is a word of `requires`, not something a rule tests" })
+      let fix = if dg::slice_eq(n, "anyone") {
+        "`requires anyone` says the fn is open to everyone, on purpose; with a rule beside it there is nothing left for the rule to refuse"
+      } else {
+        "`requires peer` is for a fn only other back ends call; a fn people call too is a second fn, which calls the first"
+      }
+      dg::err_at(inout errs, ctx.pos, "H131", msg.as_slice(), fix)
+      msg.free()
+      return mc::sb_of("[\"v\",false]")
+    }
+    let pi = mc::strbuf_idx(ctx.params.as_slice(), n)
+    if pi >= 0 {
+      let pu = pi as usize
+      if pu < ctx.types.len && ty_kind(a, ctx.types[pu]) == 98 {
+        let vr = ctx_value(a, ctx, shapes, eid, inout errs)
+        let j = mc::sb_of(vr.json.as_slice())
+        vr.drop()
+        return j
+      }
+    }
+  }
+  let rc = mr::rules_called(a, rules, eid)
+  if rc.rule_idx >= 0 {
+    let ru = rc.rule_idx as usize
+    if ru < rules.items.len {
+      return ctx_compile_rule_call(a, ctx, shapes, rules.items[ru], rc.args, inout errs)
+    }
+  }
+  let nm = n_of_expr(a, eid)
+  if nm.len > 0 {
+    let mut msg = StrBuf::new()
+    msg.push_str(ctx.what.as_slice()); msg.push_str(": there is no rule `"); msg.push_str(nm); msg.push_byte(96)
+    let mut fix = StrBuf::new()
+    if rules.items.len == 0 {
+      fix.push_str("declare it: `rule "); fix.push_str(nm)
+      fix.push_str(" = exists(Member, {who: me, role: \"admin\"})`; the words there always are: `signedIn`, `anyone`, `peer`")
+    } else {
+      fix.push_str("the rules are: ")
+      let mut i: usize = 0
+      while i < rules.items.len {
+        if i > 0 { fix.push_str(", ") }
+        fix.push_byte(96); fix.push_str(rules.items[i].name.as_slice()); fix.push_byte(96)
+        i = i + 1
+      }
+      fix.push_str("; and `signedIn`, `anyone`, `peer`")
+    }
+    dg::err_at(inout errs, ctx.pos, "H131", msg.as_slice(), fix.as_slice())
+    msg.free(); fix.free()
+  } else {
+    let sh = me::show_expr(a, eid)
+    let mut msg = StrBuf::new()
+    msg.push_str(ctx.what.as_slice()); msg.push_str(" cannot say `"); msg.push_str(sh.as_slice()); msg.push_byte(96)
+    dg::err_at(inout errs, ctx.pos, "H132", msg.as_slice(), TEST_FIX)
+    sh.free(); msg.free()
+  }
+  mc::sb_of("[\"v\",false]")
+}

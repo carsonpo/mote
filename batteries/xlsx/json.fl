@@ -1,0 +1,408 @@
+// Flat tape-based JSON parser & serializer for xlsx battery.
+
+use "./dec.fl" as dec
+use "pkg:rt/chars.fl" as ch
+
+pub const J_NULL: u8 = 0
+pub const J_BOOL: u8 = 1
+pub const J_NUM:  u8 = 2
+pub const J_STR:  u8 = 3
+pub const J_ARR:  u8 = 4
+pub const J_OBJ:  u8 = 5
+
+pub struct JNode {
+  pub kind: u8,
+  pub bval: bool,
+  pub nval: f64,
+  pub off: usize,
+  pub len: usize,
+  // For Arr/Obj: linked list of children (first_child, last_child, next_sibling); -1 = none
+  pub first_child: i32,
+  pub next_sib: i32,
+  // For Obj member value node: key stored in arena
+  pub key_off: usize,
+  pub key_len: usize,
+}
+
+pub linear struct JDoc {
+  pub ok: bool,
+  pub nodes: Buf<JNode>,
+  pub arena: Buf<u8>,
+}
+
+impl JDoc {
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.arena.free()
+  }
+}
+
+pub fn node_at(doc: JDoc, idx: i32) -> JNode {
+  if idx >= 0 {
+    let u = idx as usize
+    if u < doc.nodes.len { return doc.nodes[u] }
+  }
+  JNode { kind: J_NULL, bval: false, nval: 0.0, off: 0, len: 0, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 }
+}
+
+fn arena_eq(arena: Slice<u8>, off: usize, len: usize, want: Slice<u8>) -> bool {
+  if len != want.len { return false }
+  let mut i: usize = 0
+  while i < len && i < want.len {
+    let idx = off + i
+    if idx >= arena.len || arena[idx] != want[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn obj_get(doc: JDoc, obj_idx: i32, key: Slice<u8>) -> i32 {
+  let n = node_at(doc, obj_idx)
+  if n.kind != J_OBJ { return -1 }
+  let mut cur = n.first_child
+  while cur >= 0 {
+    let ch = node_at(doc, cur)
+    if arena_eq(doc.arena.as_slice(), ch.key_off, ch.key_len, key) {
+      return cur
+    }
+    cur = ch.next_sib
+  }
+  -1
+}
+
+pub fn is_yes(doc: JDoc, idx: i32) -> bool {
+  let n = node_at(doc, idx)
+  n.kind == J_BOOL && n.bval
+}
+
+pub fn is_str(doc: JDoc, idx: i32) -> bool {
+  node_at(doc, idx).kind == J_STR
+}
+
+pub fn is_num(doc: JDoc, idx: i32) -> bool {
+  node_at(doc, idx).kind == J_NUM
+}
+
+pub fn str_slice(doc: JDoc, idx: i32) -> Slice<u8> {
+  let n = node_at(doc, idx)
+  if n.kind == J_STR && n.off <= doc.arena.len && n.off + n.len <= doc.arena.len {
+    return doc.arena.as_slice()[n.off..n.off + n.len]
+  }
+  ""
+}
+
+pub fn raw_slice(doc: JDoc, idx: i32) -> Slice<u8> {
+  let n = node_at(doc, idx)
+  if n.kind == J_NUM && n.off <= doc.arena.len && n.off + n.len <= doc.arena.len {
+    return doc.arena.as_slice()[n.off..n.off + n.len]
+  }
+  ""
+}
+
+pub fn arr_collect(doc: JDoc, arr_idx: i32) -> Buf<i32> with { Alloc } {
+  let mut out = Buf<i32>::new()
+  let n = node_at(doc, arr_idx)
+  if n.kind != J_ARR { return out }
+  let mut cur = n.first_child
+  while cur >= 0 {
+    out.push(cur)
+    cur = node_at(doc, cur).next_sib
+  }
+  out
+}
+
+// ---- Parser ----
+
+struct Span {
+  ok: bool,
+  off: usize,
+  len: usize,
+  at: usize,
+}
+
+fn skip_ws(t: Slice<u8>, at_in: usize) -> usize {
+  let mut at = at_in
+  while at < t.len && dec::is_ws(t[at]) { at = at + 1 }
+  at
+}
+
+fn match_lit(t: Slice<u8>, at: usize, lit: Slice<u8>) -> bool {
+  if at + lit.len > t.len { return false }
+  let mut i: usize = 0
+  while i < lit.len {
+    let idx = at + i
+    if idx >= t.len || t[idx] != lit[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn hex_dig(b: u8) -> i32 {
+  if b >= 48 && b <= 57 { return (b - 48) as i32 }
+  if b >= 97 && b <= 102 { return (b - 87) as i32 }
+  if b >= 65 && b <= 70 { return (b - 55) as i32 }
+  -1
+}
+
+fn parse_hex4(t: Slice<u8>, at: usize) -> i32 {
+  if at + 4 > t.len { return -1 }
+  let mut v: i32 = 0
+  // (A plus before three digits is passed over, as Rust's parsing of numbers does.)
+  let mut i: usize = if at < t.len && t[at] == 43 { 1 } else { 0 }
+  while i < 4 {
+    let idx = at + i
+    if idx >= t.len { return -1 }
+    let d = hex_dig(t[idx])
+    if d < 0 { return -1 }
+    v = (v << 4) | d
+    i = i + 1
+  }
+  v
+}
+
+fn push_utf8(inout o: Buf<u8>, cp: u32) with { Alloc } {
+  if cp < 0x80 {
+    o.push(cp as u8)
+  } else if cp < 0x800 {
+    o.push((0xc0 | (cp >> 6)) as u8)
+    o.push((0x80 | (cp & 0x3f)) as u8)
+  } else if cp < 0x10000 {
+    o.push((0xe0 | (cp >> 12)) as u8)
+    o.push((0x80 | ((cp >> 6) & 0x3f)) as u8)
+    o.push((0x80 | (cp & 0x3f)) as u8)
+  } else {
+    o.push((0xf0 | (cp >> 18)) as u8)
+    o.push((0x80 | ((cp >> 12) & 0x3f)) as u8)
+    o.push((0x80 | ((cp >> 6) & 0x3f)) as u8)
+    o.push((0x80 | (cp & 0x3f)) as u8)
+  }
+}
+
+fn parse_string(t: Slice<u8>, at_in: usize, inout arena: Buf<u8>) -> Span with { Alloc } {
+  if at_in >= t.len || t[at_in] != 34 {
+    return Span { ok: false, off: 0, len: 0, at: at_in }
+  }
+  let mut at = at_in + 1
+  let start = arena.len
+  let mut run = at
+  let mut wide = false
+  while at < t.len {
+    let b = t[at]
+    if b >= 128 { wide = true }
+    if (b == 34 || b == 92) && wide {
+      if run <= at && !ch::valid_utf8(t[run..at]) { return Span { ok: false, off: 0, len: 0, at: at } }
+      wide = false
+    }
+    if b == 34 {
+      return Span { ok: true, off: start, len: arena.len - start, at: at + 1 }
+    }
+    if b == 92 {
+      let np = at + 1
+      if np >= t.len { return Span { ok: false, off: 0, len: 0, at: at } }
+      let e = t[np]
+      at = at + 2
+      if e == 110 { arena.push(10) }
+      else if e == 116 { arena.push(9) }
+      else if e == 114 { arena.push(13) }
+      else if e == 98 { arena.push(8) }
+      else if e == 102 { arena.push(12) }
+      else if e == 117 {
+        let h = parse_hex4(t, at)
+        if h < 0 { return Span { ok: false, off: 0, len: 0, at: at } }
+        at = at + 4
+        let mut cp = h as u32
+        if cp >= 0xd800 && cp < 0xdc00 && match_lit(t, at, "\\u") {
+          let h2 = parse_hex4(t, at + 2)
+          if h2 < 0 { return Span { ok: false, off: 0, len: 0, at: at } }
+          at = at + 6
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (((h2 as u32) - 0xdc00) & 0x3ff)
+        }
+        if cp >= 0xd800 && cp <= 0xdfff { cp = 0xfffd }
+        push_utf8(inout arena, cp)
+      } else {
+        push_utf8(inout arena, e as u32)
+      }
+      run = at
+    } else {
+      arena.push(b)
+      at = at + 1
+    }
+  }
+  Span { ok: false, off: 0, len: 0, at: at }
+}
+
+struct ValRes {
+  idx: i32,
+  at: usize,
+}
+
+fn parse_val(t: Slice<u8>, at_in: usize, depth: u32, inout nodes: Buf<JNode>, inout arena: Buf<u8>) -> ValRes with { Alloc } {
+  if depth > 64 { return ValRes { idx: -1, at: at_in } }
+  let at = skip_ws(t, at_in)
+  if at >= t.len { return ValRes { idx: -1, at: at } }
+  let b = t[at]
+  if b == 110 && match_lit(t, at, "null") {
+    let id = nodes.len as i32
+    nodes.push(JNode { kind: J_NULL, bval: false, nval: 0.0, off: 0, len: 0, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 })
+    return ValRes { idx: id, at: at + 4 }
+  }
+  if b == 116 && match_lit(t, at, "true") {
+    let id = nodes.len as i32
+    nodes.push(JNode { kind: J_BOOL, bval: true, nval: 0.0, off: 0, len: 0, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 })
+    return ValRes { idx: id, at: at + 4 }
+  }
+  if b == 102 && match_lit(t, at, "false") {
+    let id = nodes.len as i32
+    nodes.push(JNode { kind: J_BOOL, bval: false, nval: 0.0, off: 0, len: 0, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 })
+    return ValRes { idx: id, at: at + 5 }
+  }
+  if b == 34 {
+    let sp = parse_string(t, at, inout arena)
+    if !sp.ok { return ValRes { idx: -1, at: sp.at } }
+    let id = nodes.len as i32
+    nodes.push(JNode { kind: J_STR, bval: false, nval: 0.0, off: sp.off, len: sp.len, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 })
+    return ValRes { idx: id, at: sp.at }
+  }
+  if b == 91 {
+    let arr_id = nodes.len as i32
+    nodes.push(JNode { kind: J_ARR, bval: false, nval: 0.0, off: 0, len: 0, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 })
+    let mut cur = skip_ws(t, at + 1)
+    if cur < t.len && t[cur] == 93 {
+      return ValRes { idx: arr_id, at: cur + 1 }
+    }
+    let mut last_ch: i32 = -1
+    while true {
+      let ch = parse_val(t, cur, depth + 1, inout nodes, inout arena)
+      if ch.idx < 0 { return ValRes { idx: -1, at: ch.at } }
+      if last_ch < 0 {
+        let au = arr_id as usize
+        if au < nodes.len { nodes[au].first_child = ch.idx }
+      } else {
+        let lu = last_ch as usize
+        if lu < nodes.len { nodes[lu].next_sib = ch.idx }
+      }
+      last_ch = ch.idx
+      cur = skip_ws(t, ch.at)
+      if cur < t.len && t[cur] == 44 {
+        cur = cur + 1
+        continue
+      }
+      if cur < t.len && t[cur] == 93 {
+        return ValRes { idx: arr_id, at: cur + 1 }
+      }
+      return ValRes { idx: -1, at: cur }
+    }
+    return ValRes { idx: -1, at: cur }
+  }
+  if b == 123 {
+    let obj_id = nodes.len as i32
+    nodes.push(JNode { kind: J_OBJ, bval: false, nval: 0.0, off: 0, len: 0, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 })
+    let mut cur = skip_ws(t, at + 1)
+    if cur < t.len && t[cur] == 125 {
+      return ValRes { idx: obj_id, at: cur + 1 }
+    }
+    let mut last_ch: i32 = -1
+    while true {
+      cur = skip_ws(t, cur)
+      let ks = parse_string(t, cur, inout arena)
+      if !ks.ok { return ValRes { idx: -1, at: ks.at } }
+      cur = skip_ws(t, ks.at)
+      if cur >= t.len || t[cur] != 58 { return ValRes { idx: -1, at: cur } }
+      let ch = parse_val(t, cur + 1, depth + 1, inout nodes, inout arena)
+      if ch.idx < 0 { return ValRes { idx: -1, at: ch.at } }
+      let cu = ch.idx as usize
+      if cu < nodes.len {
+        nodes[cu].key_off = ks.off
+        nodes[cu].key_len = ks.len
+      }
+      if last_ch < 0 {
+        let ou = obj_id as usize
+        if ou < nodes.len { nodes[ou].first_child = ch.idx }
+      } else {
+        let lu = last_ch as usize
+        if lu < nodes.len { nodes[lu].next_sib = ch.idx }
+      }
+      last_ch = ch.idx
+      cur = skip_ws(t, ch.at)
+      if cur < t.len && t[cur] == 44 {
+        cur = cur + 1
+        continue
+      }
+      if cur < t.len && t[cur] == 125 {
+        return ValRes { idx: obj_id, at: cur + 1 }
+      }
+      return ValRes { idx: -1, at: cur }
+    }
+    return ValRes { idx: -1, at: cur }
+  }
+  // Number
+  let start = at
+  let mut cur = at
+  while cur < t.len {
+    let ch = t[cur]
+    if ch == 45 || ch == 43 || ch == 46 || ch == 101 || ch == 69 || dec::is_digit(ch) {
+      cur = cur + 1
+    } else {
+      break
+    }
+  }
+  if cur == start || cur > t.len { return ValRes { idx: -1, at: cur } }
+  let raw = t[start..cur]
+  if let Option::Some(nv) = dec::parse_dec(raw) {
+    let roff = arena.len
+    arena.extend_slice(raw)
+    let id = nodes.len as i32
+    nodes.push(JNode { kind: J_NUM, bval: false, nval: nv, off: roff, len: raw.len, first_child: -1, next_sib: -1, key_off: 0, key_len: 0 })
+    return ValRes { idx: id, at: cur }
+  }
+  ValRes { idx: -1, at: cur }
+}
+
+pub fn parse_json(t: Slice<u8>) -> JDoc with { Alloc } {
+  let mut nodes = Buf<JNode>::new()
+  let mut arena = Buf<u8>::new()
+  let res = parse_val(t, 0, 0, inout nodes, inout arena)
+  if res.idx < 0 {
+    return JDoc { ok: false, nodes: nodes, arena: arena }
+  }
+  let end = skip_ws(t, res.at)
+  JDoc { ok: end == t.len, nodes: nodes, arena: arena }
+}
+
+// ---- JSON serializer ----
+
+fn hex_lo(n: u32) -> u8 {
+  let d = n & 15
+  if d < 10 { return (48 + d) as u8 }
+  (87 + d) as u8
+}
+
+pub fn write_str(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  out.push(34)
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 34 { dec::push_str(inout out, "\\\"") }
+    else if b == 92 { dec::push_str(inout out, "\\\\") }
+    else if b == 10 { dec::push_str(inout out, "\\n") }
+    else if b == 13 { dec::push_str(inout out, "\\r") }
+    else if b == 9 { dec::push_str(inout out, "\\t") }
+    else if b < 0x20 {
+      dec::push_str(inout out, "\\u00")
+      out.push(hex_lo((b as u32) >> 4))
+      out.push(hex_lo(b as u32))
+    } else {
+      out.push(b)
+    }
+    i = i + 1
+  }
+  out.push(34)
+}
+
+pub fn write_num(n: f64, inout out: Buf<u8>) with { Alloc } {
+  if !dec::is_finite_f64(n) {
+    dec::push_str(inout out, "null")
+  } else {
+    dec::dec_text(n, inout out)
+  }
+}

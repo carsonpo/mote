@@ -1,0 +1,498 @@
+// desktop/fl/host.fl — Local desktop host supervisor: generates a per-launch
+// 256-bit secret token from /dev/urandom, spawns the Mote desktop host
+// (`bun host.js --port 0` or standalone binary), reads the bound
+// `http://127.0.0.1:<port>` address, passes on what the host prints after that,
+// and tears down cleanly on exit.
+
+use "std/env.fl"
+use "std/fs.fl"
+use "std/string.fl"
+use "./config.fl" as cfg
+use "./json.fl" as json
+@cfg("!windows")
+use "./proc.fl" as proc
+@cfg(windows)
+use "./proc_win.fl" as proc
+
+@cfg("!windows")
+@link_name("open")
+extern "C" fn posix_open2(path: u64, flags: i32) -> i32 with { Ffi }
+
+@cfg("!windows")
+@link_name("read")
+extern "C" fn posix_read(fd: i32, buf: u64, count: usize) -> i64 with { Ffi }
+
+@cfg("!windows")
+@link_name("close")
+extern "C" fn posix_close(fd: i32) -> i32 with { Ffi }
+
+pub linear struct HostStart {
+  pub ok: bool,
+  pub err_msg: StrBuf,
+  pub url: StrBuf,
+  pub token: StrBuf,
+  pub pid: i32,
+}
+
+impl HostStart {
+  pub fn drop(move self) with { Alloc } {
+    self.err_msg.free()
+    self.url.free()
+    self.token.free()
+  }
+}
+
+fn host_fail(msg: Slice<u8>) -> HostStart with { Alloc } {
+  HostStart {
+    ok: false,
+    err_msg: StrBuf::from_slice(msg),
+    url: StrBuf::new(),
+    token: StrBuf::new(),
+    pid: 0,
+  }
+}
+
+/// Puts 32 random bytes at `to`: 0, or less than 0.
+@cfg("!windows")
+fn fill_random(to: u64) -> i32 with { Ffi, Alloc } {
+  let path = cfg::cstr_from_slice("/dev/urandom")
+  defer { path.free() }
+  let fd = posix_open2(Ffi.buf_ptr(path), 0 as i32)
+  if fd < 0 { return -1 as i32 }
+  let mut got: usize = 0
+  while got < 32 {
+    let n = posix_read(fd, to + (got as u64), 32 - got)
+    if n <= 0 {
+      let _ = posix_close(fd)
+      return -2 as i32
+    }
+    got = got + (n as usize)
+  }
+  let _ = posix_close(fd)
+  0
+}
+
+@cfg(windows)
+@link(lib = "bcrypt")
+@link_name("BCryptGenRandom")
+extern "C" fn w_random(alg: u64, to: u64, n: u32, flags: u32) -> i32 with { Ffi }
+
+@cfg(windows)
+fn fill_random(to: u64) -> i32 with { Ffi, Alloc } {
+  // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+  if w_random(0, to, 32, 2) == 0 { 0 } else { -1 }
+}
+
+pub fn random_token_hex() -> Result<StrBuf, i32> with { Ffi, Alloc } {
+  let mut buf = Buf<u8>::zeros(32)
+  defer { buf.free() }
+  let failed = fill_random(Ffi.buf_ptr(buf))
+  if failed != 0 { return Err(failed) }
+
+  let hex: Slice<u8> = "0123456789abcdef"
+  let mut out = StrBuf::with_cap(64)
+  let mut i: usize = 0
+  while i < 32 && i < buf.len {
+    let b = buf[i]
+    let hi = ((b >> 4) & 15) as usize
+    let lo = (b & 15) as usize
+    if hi < hex.len { out.push_byte(hex[hi]) }
+    if lo < hex.len { out.push_byte(hex[lo]) }
+    i = i + 1
+  }
+  Ok(out)
+}
+
+pub fn default_data_dir(app_id: Slice<u8>) -> StrBuf with { Env, Ffi, Alloc } {
+  let mut safe = StrBuf::with_cap(app_id.len + 16)
+  let mut i: usize = 0
+  while i < app_id.len {
+    let c = app_id[i]
+    // One `-` for a character, not for each of its bytes: the folder must stay the same.
+    if c >= 0x80 && c < 0xC0 { i = i + 1; continue }
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45 || c == 95
+    safe.push_byte(if ok { c } else { 45 })
+    i = i + 1
+  }
+  if safe.len() == 0 { safe.push_str("mote-app") }
+  let out = default_data_dir_os(safe.as_slice())
+  safe.free()
+  out
+}
+
+@cfg(macos)
+fn default_data_dir_os(safe: Slice<u8>) -> StrBuf with { Env, Ffi, Alloc } {
+  if let Option::Some(home) = env_get("HOME") {
+    let base = path_join(home.as_slice(), "Library/Application Support")
+    let full = path_join(base.as_slice(), safe)
+    home.free(); base.free()
+    return full
+  }
+  let td = temp_dir()
+  let mut nm = StrBuf::from_slice("mote-data-")
+  nm.push_str(safe)
+  let full = path_join(td.as_slice(), nm.as_slice())
+  td.free(); nm.free()
+  full
+}
+
+@cfg(linux)
+fn default_data_dir_os(safe: Slice<u8>) -> StrBuf with { Env, Ffi, Alloc } {
+  if let Option::Some(xdg) = env_get("XDG_DATA_HOME") {
+    let full = path_join(xdg.as_slice(), safe)
+    xdg.free()
+    return full
+  }
+  if let Option::Some(home) = env_get("HOME") {
+    let base = path_join(home.as_slice(), ".local/share")
+    let full = path_join(base.as_slice(), safe)
+    home.free(); base.free()
+    return full
+  }
+  let td = temp_dir()
+  let mut nm = StrBuf::from_slice("mote-data-")
+  nm.push_str(safe)
+  let full = path_join(td.as_slice(), nm.as_slice())
+  td.free(); nm.free()
+  full
+}
+
+@cfg(windows)
+fn default_data_dir_os(safe: Slice<u8>) -> StrBuf with { Env, Ffi, Alloc } {
+  if let Option::Some(roaming) = env_get("APPDATA") {
+    let full = path_join(roaming.as_slice(), safe)
+    roaming.free()
+    return full
+  }
+  let td = temp_dir()
+  let mut nm = StrBuf::from_slice("mote-data-")
+  nm.push_str(safe)
+  let full = path_join(td.as_slice(), nm.as_slice())
+  td.free(); nm.free()
+  full
+}
+
+// Between the folders in `PATH`, Bun's own name, and where a user's folder is said.
+@cfg("!windows")
+const PATH_SEP: u8 = 58
+@cfg(windows)
+const PATH_SEP: u8 = 59
+@cfg("!windows")
+const BUN: Slice<u8> = "bun"
+@cfg(windows)
+const BUN: Slice<u8> = "bun.exe"
+@cfg("!windows")
+const BUN_HOME: Slice<u8> = ".bun/bin/bun"
+@cfg(windows)
+const BUN_HOME: Slice<u8> = ".bun/bin/bun.exe"
+@cfg("!windows")
+const HOME: Slice<u8> = "HOME"
+@cfg(windows)
+const HOME: Slice<u8> = "USERPROFILE"
+
+pub fn find_bun() -> Option<StrBuf> with { Env, Fs, Ffi, Alloc } {
+  if let Option::Some(explicit) = env_get("MOTE_BUN") {
+    if is_file(explicit.as_slice()) { return Option::Some(explicit) }
+    explicit.free()
+  }
+  if let Option::Some(path_env) = env_get("PATH") {
+    let ps = path_env.as_slice()
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while i <= ps.len {
+      if i >= ps.len || ps[i] == PATH_SEP {
+        if start <= i {
+          let dir = ps[start..i]
+          let cand = path_join(dir, BUN)
+          if is_file(cand.as_slice()) {
+            path_env.free()
+            return Option::Some(cand)
+          }
+          cand.free()
+        }
+        start = i + 1
+      }
+      i = i + 1
+    }
+    path_env.free()
+  }
+  if let Option::Some(home) = env_get(HOME) {
+    let c1 = path_join(home.as_slice(), BUN_HOME)
+    if is_file(c1.as_slice()) { home.free(); return Option::Some(c1) }
+    c1.free()
+    let c2 = path_join(home.as_slice(), ".local/bin/bun")
+    if is_file(c2.as_slice()) { home.free(); return Option::Some(c2) }
+    c2.free()
+    home.free()
+  }
+  if is_file("/opt/homebrew/bin/bun") { return Option::Some(StrBuf::from_slice("/opt/homebrew/bin/bun")) }
+  if is_file("/usr/local/bin/bun") { return Option::Some(StrBuf::from_slice("/usr/local/bin/bun")) }
+  Option::None
+}
+
+fn is_js_script(p: Slice<u8>) -> bool {
+  let ext = path_extension(p)
+  cfg::slice_eq(ext, "js") || cfg::slice_eq(ext, "mjs") || cfg::slice_eq(ext, "cjs") || cfg::slice_eq(ext, "ts")
+}
+
+pub fn extract_listening_address(line: Slice<u8>) -> Option<StrBuf> with { Ffi, Alloc } {
+  let trimmed = json::trim(line)
+  if trimmed.len == 0 || trimmed[0] != 123 { return Option::None } // '{'
+  let doc = match json::parse(trimmed) {
+    Ok(d) => d,
+    Err(e) => { e.free(); return Option::None }
+  }
+  defer { doc.free() }
+  // (A field `kind`, `event` or `what` that is "listening" holds this text too.)
+  if !cfg::slice_contains(trimmed, "\"listening\"") { return Option::None }
+  let addr = doc.str_or(doc.root(), "address", "")
+  if !cfg::slice_starts_with(addr, "http://127.0.0.1:") { return Option::None }
+  Option::Some(StrBuf::from_slice(addr))
+}
+
+/// Prints one line of the host on our standard error.
+fn pass_on(line_in: Slice<u8>) with { Ffi, Alloc } {
+  let mut line = line_in
+  let end = if line.len > 0 { line.len - 1 } else { 0 }
+  if end < line.len && line[end] == 13 { line = line[0..end] }
+  if line.len == 0 { return }
+  let mut out = StrBuf::with_cap(line.len + 8)
+  out.push_str("[host] ")
+  out.push_str(line)
+  out.push_byte(10)
+  let _ = proc::write_all(2 as i32, out.as_slice())
+  out.free()
+}
+
+/// Prints the whole lines in `text` and leaves the rest. Until `url` holds the address, looks for it.
+fn take_lines(inout text: Buf<u8>, inout url: StrBuf, at_end: bool) with { Ffi, Alloc } {
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i <= text.len {
+    let last = i == text.len
+    if last && !(at_end && i > start) { break }
+    if last || (i < text.len && text[i] == 10) {
+      let line = if start <= i && i <= text.len { text.slice(start, i) } else { "" }
+      let mut found = false
+      if url.len() == 0 {
+        if let Option::Some(addr) = extract_listening_address(line) {
+          url.push_str(addr.as_slice())
+          addr.free()
+          found = true
+        }
+      }
+      if !found { pass_on(line) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  let mut rest = Buf<u8>::new()
+  if start < text.len { rest.extend_slice(text.slice(start, text.len)) }
+  text.clear()
+  text.extend_slice(rest.as_slice())
+  rest.free()
+}
+
+/// Prints what the host says while the app runs. If nothing reads the pipe, the host stops at a
+/// full pipe; if the pipe is closed, it ends at its next line.
+/// `arg`: a C heap block with the descriptor, and the start of a line that was already read.
+extern "C" fn host_output_thread(arg: u64) -> u64 {
+  provide { Alloc, Ffi } {
+    let fd = cfg::slot_get_u64(arg, 0) as i32
+    let head = cfg::slot_get_str(arg, 1)
+    cfg::slot_clear_str(arg, 1)
+    cfg::heap_free(arg)
+    let mut text = Buf<u8>::new()
+    text.extend_slice(head.as_slice())
+    head.free()
+    let mut url = StrBuf::from_slice("known")
+    while proc::read_some(fd, inout text) > 0 {
+      take_lines(inout text, inout url, false)
+    }
+    take_lines(inout text, inout url, true)
+    proc::close(fd)
+    text.free(); url.free()
+    0
+  }
+}
+
+pub fn host_spawn(host_path: Slice<u8>, app_id: Slice<u8>) -> HostStart with { Env, Fs, Clock, Ffi, Alloc } {
+  let token = match random_token_hex() {
+    Ok(t) => t,
+    Err(_) => { return host_fail("failed to read random token from /dev/urandom") }
+  }
+  let data_dir = default_data_dir(app_id)
+  let _ = mkdir_all(data_dir.as_slice())
+  defer { data_dir.free() }
+
+  let mut prog = StrBuf::new()
+  defer { prog.free() }
+  let script_mode = is_js_script(host_path)
+  if script_mode {
+    if let Option::Some(bun) = find_bun() {
+      prog.push_str(bun.as_slice())
+      bun.free()
+    } else {
+      token.free()
+      return host_fail("mote-desktop: could not find `bun` on PATH, ~/.bun/bin, or /opt/homebrew/bin")
+    }
+  } else {
+    prog.push_str(host_path)
+  }
+
+  let mut cmd = proc::cmd(prog.as_slice())
+  if script_mode { cmd.arg(host_path) }
+  cmd.arg("--port")
+  cmd.arg("0")
+  cmd.env("MOTE_DESKTOP_TOKEN", token.as_slice())
+  cmd.env("MOTE_DATA", data_dir.as_slice())
+  let mut pid_str = StrBuf::new()
+  pid_str.push_i32(proc::own_pid())
+  cmd.env("MOTE_PARENT_PID", pid_str.as_slice())
+  pid_str.free()
+  if let Option::Some(ml) = env_get("MOTE_LOG") {
+    cmd.env("MOTE_LOG", ml.as_slice())
+    ml.free()
+  } else {
+    cmd.env("MOTE_LOG", "info")
+  }
+  cmd.die_with_us()
+
+  let started = cmd.spawn(proc::NULL, proc::PIPE, proc::INHERIT)
+  cmd.free()
+  let child = match started {
+    Ok(c) => c,
+    Err(e) => {
+      token.free()
+      let mut m = StrBuf::from_slice("mote-desktop: failed to start host ")
+      m.push_str(host_path)
+      m.push_str(": ")
+      proc::push_error(inout m, e)
+      let res = host_fail(m.as_slice())
+      m.free()
+      return res
+    }
+  }
+
+  // Read lines until the host says where it listens: at most 15 seconds.
+  let deadline = Clock.now_ns() + 15000000000
+  let mut text = Buf<u8>::new()
+  let mut url = StrBuf::new()
+  let mut why = StrBuf::new()
+  defer { text.free(); why.free() }
+  while url.len() == 0 && why.len() == 0 {
+    let now = Clock.now_ns()
+    if now >= deadline {
+      why.push_str("timed out waiting 15s for desktop host to start")
+      break
+    }
+    if !proc::readable(child.stdout, ((deadline - now) / 1000000 + 1) as i32) { continue }
+    let n = proc::read_some(child.stdout, inout text)
+    take_lines(inout text, inout url, n <= 0)
+    if n < 0 {
+      why.push_str("host stdout read error: ")
+      proc::push_error(inout why, (0 - n) as i32)
+    } else if n == 0 && url.len() == 0 {
+      why.push_str("host exited before reporting its listening address")
+    }
+  }
+  if url.len() == 0 {
+    proc::send_signal(child.pid, 9 as i32)
+    let _ = proc::wait(child.pid)
+    proc::close(child.stdout)
+    token.free(); url.free()
+    let mut m = StrBuf::from_slice("mote-desktop: ")
+    m.push_str(why.as_slice())
+    let res = host_fail(m.as_slice())
+    m.free()
+    return res
+  }
+
+  let arg = cfg::heap_alloc_bytes(16)
+  cfg::slot_set_u64(arg, 0, child.stdout as u64)
+  cfg::slot_set_str(arg, 1, text.as_slice())
+  let _ = proc::thread(host_output_thread, arg)
+
+  HostStart {
+    ok: true,
+    err_msg: StrBuf::new(),
+    url: url,
+    token: token,
+    pid: child.pid,
+  }
+}
+
+/// SIGTERM, up to 3 seconds for `native stop` to run, then SIGKILL.
+pub fn host_shutdown_pid(pid: i32) with { Clock, Ffi, Alloc } {
+  if pid <= 0 { return }
+  proc::send_signal(pid, 15 as i32)
+  let mut i: usize = 0
+  while i < 150 {
+    if proc::ended(pid) { return }
+    sleep_ms(20)
+    i = i + 1
+  }
+  proc::send_signal(pid, 9 as i32)
+  let _ = proc::wait(pid)
+}
+
+test "the address line of the host" {
+  provide { Alloc, Ffi } {
+    let a = extract_listening_address("  {\"level\":\"info\",\"kind\":\"listening\",\"address\":\"http://127.0.0.1:4123\"}\n")
+    check match a { Option::Some(u) => { let ok = cfg::slice_eq(u.as_slice(), "http://127.0.0.1:4123"); u.free(); ok }, Option::None => false }
+    check extract_listening_address("{\"what\":\"listening\",\"address\":\"http://0.0.0.0:80\"}").is_none()
+    check extract_listening_address("{\"what\":\"started\",\"address\":\"http://127.0.0.1:80\"}").is_none()
+    check extract_listening_address("listening http://127.0.0.1:80").is_none()
+    check extract_listening_address("{\"what\":\"listening\",").is_none()
+  }
+}
+
+test "the data folder and the token" {
+  provide { Alloc, Env, Ffi } {
+    let a = default_data_dir("dev.mote/My Äpp")
+    check cfg::slice_contains(a.as_slice(), "/dev.mote-My--pp")
+    a.free()
+    let b = default_data_dir("")
+    check cfg::slice_contains(b.as_slice(), "/mote-app")
+    b.free()
+    match random_token_hex() {
+      Ok(t) => { check t.len() == 64; t.free() }
+      Err(_) => { check false }
+    }
+  }
+}
+
+@cfg("!windows")
+test "a host starts, talks and stops" {
+  provide { Alloc, Env, Fs, Clock, Ffi } {
+    let _ = env_set("HOME", "/tmp/mote-desktop-host-test")
+    let _ = env_set("XDG_DATA_HOME", "/tmp/mote-desktop-host-test/share")
+    let path = "/tmp/mote-desktop-host-test/host"
+    let _ = mkdir_all("/tmp/mote-desktop-host-test")
+    let _ = write_file(path, "#!/bin/sh\ntrap 'echo bye > \"$MOTE_DATA/stopped\"; exit 0' TERM\necho \"$MOTE_DESKTOP_TOKEN\" > \"$MOTE_DATA/token\"\necho before\necho '{\"what\":\"listening\",\"address\":\"http://127.0.0.1:9\"}'\ni=0; while :; do echo \"line $i\"; i=$((i+1)); sleep 0.05; done\n")
+    let mut ch = proc::cmd("chmod")
+    ch.arg("+x"); ch.arg(path)
+    let _ = ch.status()
+    ch.free()
+    let h = host_spawn(path, "t")
+    check h.ok && cfg::slice_eq(h.url.as_slice(), "http://127.0.0.1:9")
+    // (It still writes to the pipe: with nobody to read, a line would end it.)
+    sleep_ms(300)
+    check !proc::ended(h.pid)
+    host_shutdown_pid(h.pid)
+    let data = default_data_dir("t")
+    let stopped = path_join(data.as_slice(), "stopped")
+    check is_file(stopped.as_slice())
+    stopped.free(); data.free()
+    h.drop()
+
+    let q = host_spawn("/tmp/mote-desktop-host-test/none", "t")
+    check !q.ok && cfg::slice_eq(q.err_msg.as_slice(), "mote-desktop: failed to start host /tmp/mote-desktop-host-test/none: No such file or directory (os error 2)")
+    q.drop()
+    let _ = write_file(path, "#!/bin/sh\necho nothing\n")
+    let r = host_spawn(path, "t")
+    check !r.ok && cfg::slice_eq(r.err_msg.as_slice(), "mote-desktop: host exited before reporting its listening address")
+    r.drop()
+    let _ = remove_dir_all("/tmp/mote-desktop-host-test")
+  }
+}

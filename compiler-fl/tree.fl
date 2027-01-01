@@ -1,0 +1,311 @@
+// compiler-fl/tree.fl — Nested syntax tree & end_of span lookup (`mote tree`).
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "toks.fl" as tk
+use "parse_expr.fl" as pe
+use "parse.fl" as ps
+
+pub struct TreeSpan {
+  pub kind: ast::StrRef,
+  pub name: ast::StrRef,
+  pub start_line: u32,
+  pub start_col: u32,
+  pub end_line: u32,
+  pub end_col: u32,
+}
+
+pub struct TreeNode {
+  pub span: TreeSpan,
+  pub first_child: u32,
+  pub next_sib: u32,
+}
+
+pub linear struct Tree {
+  pub nodes: Buf<TreeNode>,
+  pub roots: Buf<u32>,
+  pub pool: Buf<u8>,
+}
+
+impl Tree {
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.roots.free()
+    self.pool.free()
+  }
+}
+
+fn pool_slice(pool: Buf<u8>, sr: ast::StrRef) -> Slice<u8> {
+  let n = pool.len
+  let off = sr.off as usize
+  let end = off + (sr.len as usize)
+  if off <= n && end >= off && end <= n { pool.as_slice()[off..end] } else { "" }
+}
+
+fn pool_push(inout pool: Buf<u8>, s: Slice<u8>) -> ast::StrRef with { Alloc } {
+  let off = pool.len as u32
+  pool.extend_slice(s)
+  ast::StrRef { off: off, len: s.len as u32 }
+}
+
+fn pos_lt(l1: u32, c1: u32, l2: u32, c2: u32) -> bool {
+  l1 < l2 || (l1 == l2 && c1 < c2)
+}
+
+fn pos_ge(l1: u32, c1: u32, l2: u32, c2: u32) -> bool {
+  l1 > l2 || (l1 == l2 && c1 >= c2)
+}
+
+fn span_comes_before(a: TreeSpan, b: TreeSpan) -> bool {
+  if a.start_line != b.start_line { return a.start_line < b.start_line }
+  if a.start_col != b.start_col { return a.start_col < b.start_col }
+  // Longer span first (descending end)
+  if a.end_line != b.end_line { return a.end_line > b.end_line }
+  a.end_col > b.end_col
+}
+
+fn span_eq(pool: Buf<u8>, a: TreeSpan, b: TreeSpan) -> bool {
+  a.start_line == b.start_line && a.start_col == b.start_col
+    && a.end_line == b.end_line && a.end_col == b.end_col
+    && dg::slice_eq(pool_slice(pool, a.kind), pool_slice(pool, b.kind))
+    && dg::slice_eq(pool_slice(pool, a.name), pool_slice(pool, b.name))
+}
+
+fn sort_spans(inout sp: Buf<TreeSpan>) {
+  let mut i: usize = 1
+  while i < sp.len {
+    let cur = sp[i]
+    let mut j = i
+    while j > 0 && j < sp.len {
+      let jm1 = j - 1
+      if jm1 >= sp.len { break }
+      if span_comes_before(cur, sp[jm1]) {
+        sp[j] = sp[jm1]
+        j = jm1
+      } else { break }
+    }
+    if j < sp.len { sp[j] = cur }
+    i = i + 1
+  }
+}
+
+fn attach_child(inout nodes: Buf<TreeNode>, parent_idx: u32, child_idx: u32) {
+  let pi = parent_idx as usize
+  if pi >= nodes.len { return }
+  if nodes[pi].first_child == ast::NO_ID {
+    nodes[pi].first_child = child_idx
+    return
+  }
+  let mut cur = nodes[pi].first_child as usize
+  while cur < nodes.len && nodes[cur].next_sib != ast::NO_ID {
+    cur = nodes[cur].next_sib as usize
+  }
+  if cur < nodes.len { nodes[cur].next_sib = child_idx }
+}
+
+pub fn nest(inout spans: Buf<TreeSpan>, pool: Buf<u8>) -> Tree with { Alloc } {
+  sort_spans(inout spans)
+  let mut out_pool = Buf<u8>::with_cap(pool.len)
+  out_pool.extend_slice(pool.as_slice())
+  let mut nodes = Buf<TreeNode>::with_cap(spans.len)
+  let mut roots = Buf<u32>::new()
+  let mut open = Buf<u32>::new()
+
+  let mut i: usize = 0
+  while i < spans.len {
+    let sp = spans[i]
+    if i > 0 && i - 1 < spans.len && span_eq(pool, spans[i - 1], sp) { i = i + 1; continue }
+    while open.len > 0 {
+      let oi = open.len - 1
+      if oi >= open.len { break }
+      let top = open[oi] as usize
+      if top < nodes.len && pos_ge(sp.start_line, sp.start_col, nodes[top].span.end_line, nodes[top].span.end_col) {
+        let done = open[oi]
+        let _ = open.pop()
+        if open.len > 0 {
+          let pi = open.len - 1
+          if pi < open.len { attach_child(inout nodes, open[pi], done) }
+        } else {
+          roots.push(done)
+        }
+      } else { break }
+    }
+    let idx = nodes.len as u32
+    nodes.push(TreeNode { span: sp, first_child: ast::NO_ID, next_sib: ast::NO_ID })
+    open.push(idx)
+    i = i + 1
+  }
+  while open.len > 0 {
+    let oi = open.len - 1
+    if oi >= open.len { break }
+    let done = open[oi]
+    let _ = open.pop()
+    if open.len > 0 {
+      let pi = open.len - 1
+      if pi < open.len { attach_child(inout nodes, open[pi], done) }
+    } else {
+      roots.push(done)
+    }
+  }
+  open.free()
+  Tree { nodes: nodes, roots: roots, pool: out_pool }
+}
+
+pub fn end_of(spans: Buf<ast::SpanRec>, at: dg::Pos) -> dg::Pos {
+  let mut found = false
+  let mut best_l: u32 = 0
+  let mut best_c: u32 = 0
+  let mut i: usize = 0
+  while i < spans.len {
+    let s = spans[i]
+    if s.start_line == at.line && s.start_col == at.col {
+      if !found || pos_lt(s.end_line, s.end_col, best_l, best_c) {
+        found = true; best_l = s.end_line; best_c = s.end_col
+      }
+    }
+    i = i + 1
+  }
+  if found { dg::pos_new(best_l, best_c) } else { dg::pos_zero() }
+}
+
+pub fn of_src(src: Slice<u8>) -> Tree with { Alloc, Ffi } {
+  let mut p = pe::parser_in_file(src, 0)
+  let _ = ps::parse_body(inout p)
+  let mut pool = Buf<u8>::with_cap(p.ast.pool.len + 256)
+  pool.extend_slice(p.ast.pool.as_slice())
+  let mut spans = Buf<TreeSpan>::with_cap(p.ast.spans.len + 32)
+  let mut i: usize = 0
+  while i < p.ast.spans.len {
+    let s = p.ast.spans[i]
+    spans.push(TreeSpan {
+      kind: s.kind, name: s.name,
+      start_line: s.start_line, start_col: s.start_col,
+      end_line: s.end_line, end_col: s.end_col,
+    })
+    i = i + 1
+  }
+  p.drop()
+
+  let toks = tk::scan(src)
+  let mut ti: usize = 0
+  while ti < toks.toks.len {
+    let t = toks.toks[ti]
+    if t.k == tk::K_COMMENT {
+      let raw = tk::scan_text(toks, t)
+      let mut a: usize = 0
+      while a < raw.len && raw[a] == 47 { a = a + 1 }
+      while a < raw.len && (raw[a] == 32 || raw[a] == 9) { a = a + 1 }
+      let mut b = raw.len
+      while b > a {
+        let bm1 = b - 1
+        if bm1 >= raw.len { break }
+        let ch = raw[bm1]
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 { b = bm1 } else { break }
+      }
+      let trimmed = if a <= b && b <= raw.len { raw[a..b] } else { "" }
+      let ksr = pool_push(inout pool, "comment")
+      let nsr = pool_push(inout pool, trimmed)
+      spans.push(TreeSpan {
+        kind: ksr, name: nsr,
+        start_line: t.line, start_col: t.col,
+        end_line: t.line, end_col: t.col + t.char_len,
+      })
+    }
+    ti = ti + 1
+  }
+  toks.drop()
+
+  let tree = nest(inout spans, pool)
+  spans.free(); pool.free()
+  tree
+}
+
+fn fmt_node_text(t: Tree, idx: u32, depth: usize, inout out: StrBuf) with { Alloc } {
+  let ni = idx as usize
+  if ni >= t.nodes.len { return }
+  let n = t.nodes[ni]
+  let mut d: usize = 0
+  while d < depth { out.push_str("  "); d = d + 1 }
+  out.push_str(pool_slice(t.pool, n.span.kind))
+  let nm = pool_slice(t.pool, n.span.name)
+  if nm.len > 0 { out.push_byte(32); out.push_str(nm) }
+  out.push_str("  ")
+  out.push_u64(n.span.start_line as u64); out.push_byte(58); out.push_u64(n.span.start_col as u64)
+  out.push_byte(45)
+  out.push_u64(n.span.end_line as u64); out.push_byte(58); out.push_u64(n.span.end_col as u64)
+  out.push_byte(10)
+  let mut ch = n.first_child
+  while ch != ast::NO_ID {
+    let ci = ch as usize
+    if ci >= t.nodes.len { break }
+    fmt_node_text(t, ch, depth + 1, inout out)
+    ch = t.nodes[ci].next_sib
+  }
+}
+
+pub fn format_text(t: Tree) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(512)
+  let mut i: usize = 0
+  while i < t.roots.len {
+    fmt_node_text(t, t.roots[i], 0, inout out)
+    i = i + 1
+  }
+  out
+}
+
+fn fmt_node_json(t: Tree, idx: u32, inout out: StrBuf) with { Alloc } {
+  let ni = idx as usize
+  if ni >= t.nodes.len { return }
+  let n = t.nodes[ni]
+  out.push_str("{\"kind\":"); dg::push_json_strict(inout out, pool_slice(t.pool, n.span.kind))
+  out.push_str(",\"name\":"); dg::push_json_strict(inout out, pool_slice(t.pool, n.span.name))
+  out.push_str(",\"start\":["); out.push_u64(n.span.start_line as u64); out.push_byte(44); out.push_u64(n.span.start_col as u64)
+  out.push_str("],\"end\":["); out.push_u64(n.span.end_line as u64); out.push_byte(44); out.push_u64(n.span.end_col as u64)
+  out.push_str("],\"children\":[")
+  let mut ch = n.first_child
+  let mut first = true
+  while ch != ast::NO_ID {
+    let ci = ch as usize
+    if ci >= t.nodes.len { break }
+    if !first { out.push_byte(44) }
+    first = false
+    fmt_node_json(t, ch, inout out)
+    ch = t.nodes[ci].next_sib
+  }
+  out.push_str("]}")
+}
+
+pub fn format_json(t: Tree) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(512)
+  out.push_byte(91)
+  let mut i: usize = 0
+  while i < t.roots.len {
+    if i > 0 { out.push_byte(44) }
+    fmt_node_json(t, t.roots[i], inout out)
+    i = i + 1
+  }
+  out.push_byte(93)
+  out
+}
+
+test "tree_nesting_and_end_of" {
+  provide { Alloc, Ffi } {
+    let t = of_src("// How many.\nstate n = 0\nfn twice(a: number): number\n  return a * 2 + n\ntext `${twice(n)}` color=red\n")
+    let txt = format_text(t)
+    check str_starts_with(txt.as_slice(), "comment How many.  1:1-1:13\nstate n  2:1-2:12\n")
+    let js = format_json(t)
+    check str_starts_with(js.as_slice(), "[{\"kind\":\"comment\"")
+    txt.free(); js.free(); t.drop()
+
+    let mut p = pe::parser_in_file("state total = price.net * count\n", 0)
+    let _ = ps::parse_body(inout p)
+    let e1 = end_of(p.ast.spans, dg::pos_new(1, 15))
+    check e1.line == 1 && e1.col == 20
+    let e2 = end_of(p.ast.spans, dg::pos_new(1, 27))
+    check e2.line == 1 && e2.col == 32
+    let e3 = end_of(p.ast.spans, dg::pos_new(1, 2))
+    check e3.line == 0 && e3.col == 0
+    p.drop()
+  }
+}

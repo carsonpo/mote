@@ -1,0 +1,526 @@
+// compiler-fl/model_rule_ir.fl — Model rule expression compiler (SQL/JS rule IR) and string helpers.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rules.fl" as mr
+
+const RULE_FIX: Slice<u8> = "a rule may use the row's fields, a field of the row a reference points at (`channel.workspace`), `me`, `me.email`, `setting(\"KEY\")`, values written out, == != && || !, `in [list]` and `exists(Other, {field: value})`; anything richer is a `server fn`"
+
+pub fn is_ascii_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+pub fn is_ascii_alnum_or_us(b: u8) -> bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+pub fn all_alnum_us(s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < s.len {
+    if !is_ascii_alnum_or_us(s[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn starts_with(s: Slice<u8>, p: Slice<u8>) -> bool {
+  if p.len > s.len { return false }
+  let mut i: usize = 0
+  while i < p.len && i < s.len {
+    if s[i] != p[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn ends_with(s: Slice<u8>, suf: Slice<u8>) -> bool {
+  if suf.len > s.len { return false }
+  let off = s.len - suf.len
+  let mut i: usize = 0
+  while i < suf.len {
+    let idx = off + i
+    if idx >= s.len || s[idx] != suf[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn contains_sub(s: Slice<u8>, sub: Slice<u8>) -> bool {
+  if sub.len == 0 { return true }
+  if sub.len > s.len { return false }
+  let last = s.len - sub.len
+  let mut i: usize = 0
+  while i <= last {
+    let mut ok = true
+    let mut j: usize = 0
+    while j < sub.len {
+      let idx = i + j
+      if idx >= s.len || s[idx] != sub[j] { ok = false; break }
+      j = j + 1
+    }
+    if ok { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn same_kind(a: u8, b: u8) -> bool {
+  let ca = if a == 105 { 110 as u8 } else { a }
+  let cb = if b == 105 { 110 as u8 } else { b }
+  a == 63 || b == 63 || ca == cb
+}
+
+pub fn find_model_in_buf(all: Slice<mc::ModelInfo>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < all.len {
+    if dg::slice_eq(all[i].name.as_slice(), name) { return i as i64 }
+    i = i + 1
+  }
+  -1 as i64
+}
+
+pub fn near_mark(inout near: Buf<mc::NearEntry>, model_name: Slice<u8>, has_pin: bool, pin: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < near.len {
+    if dg::slice_eq(near[i].model.as_slice(), model_name) {
+      if !has_pin || !near[i].has_pin || !dg::slice_eq(near[i].pin.as_slice(), pin) {
+        near[i].has_pin = false
+        near[i].pin.clear()
+      }
+      return
+    }
+    i = i + 1
+  }
+  let entry = mc::NearEntry {
+    model: mc::sb_of(model_name),
+    has_pin: has_pin,
+    pin: mc::sb_of(pin),
+  }
+  near.push(move entry)
+}
+
+pub fn plain_field_list(m: mc::ModelInfo) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  let mut first = true
+  let mut i: usize = 0
+  while i < m.fields.len {
+    if mc::field_plain(m.fields[i]) {
+      if !first { o.push_str(", ") }
+      first = false
+      o.push_str(m.fields[i].name.as_slice())
+    }
+    i = i + 1
+  }
+  o
+}
+
+pub fn all_field_list(m: mc::ModelInfo) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  let mut i: usize = 0
+  while i < m.fields.len {
+    if i > 0 { o.push_str(", ") }
+    o.push_str(m.fields[i].name.as_slice())
+    i = i + 1
+  }
+  o
+}
+
+pub linear struct OpRes {
+  pub json: StrBuf,
+  pub kind: u8,
+}
+
+impl OpRes {
+  fn drop(move self) with { Alloc } {
+    self.json.free()
+  }
+}
+
+pub fn ref_field_operand(
+  other: mc::ModelInfo,
+  mname: Slice<u8>,
+  rname: Slice<u8>,
+  field: Slice<u8>,
+  inout near: Buf<mc::NearEntry>,
+  inout errs: dg::DiagList,
+  pos: dg::Pos,
+) -> OpRes with { Alloc } {
+  let ofi = mc::model_field_idx(other, field)
+  if ofi >= 0 {
+    let ofu = ofi as usize
+    if ofu < other.fields.len && mc::field_plain(other.fields[ofu]) {
+      let fk = other.fields[ofu].kind
+      near_mark(inout near, other.name.as_slice(), false, "")
+      let mut j = StrBuf::new()
+      j.push_str("[\"r\","); dg::push_json_str(inout j, rname)
+      j.push_byte(44); dg::push_json_str(inout j, field); j.push_byte(93)
+      return OpRes { json: j, kind: fk }
+    }
+  }
+  let have = plain_field_list(other)
+  let mut msg = StrBuf::new()
+  msg.push_str("a rule of `"); msg.push_str(mname); msg.push_str("` reads `")
+  msg.push_str(rname); msg.push_byte(46); msg.push_str(field)
+  msg.push_str("`, and the row `"); msg.push_str(rname); msg.push_str("` points at has no such field")
+  let mut fix = StrBuf::new()
+  fix.push_str("it has: "); fix.push_str(have.as_slice())
+  dg::err_at(inout errs, pos, "H111", msg.as_slice(), fix.as_slice())
+  have.free(); msg.free(); fix.free()
+  OpRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+}
+
+pub fn rule_operand(
+  a: ast::AstArena,
+  eid: u32,
+  m: mc::ModelInfo,
+  all: Slice<mc::ModelInfo>,
+  inout near: Buf<mc::NearEntry>,
+  inout errs: dg::DiagList,
+  pos: dg::Pos,
+  lower: bool,
+) -> OpRes with { Alloc } {
+  let w = mr::guard_word(a, eid, lower)
+  if w.kind == 1 {
+    let j = mc::sb_of(w.val.as_slice())
+    w.drop()
+    return OpRes { json: j, kind: 115 }
+  }
+  if w.kind == 2 {
+    dg::err_at(inout errs, pos, "H163", w.val.as_slice(), w.fix.as_slice())
+    w.drop()
+    return OpRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  w.drop()
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len {
+    return OpRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, e.text), "me") {
+    return OpRes { json: mc::sb_of("[\"me\"]"), kind: 115 }
+  }
+  // `channel.workspace`: one-step reference field
+  if e.kind == ast::EX_MEMBER && !e.bval {
+    let oi = e.a as usize
+    if e.a != ast::NO_ID && oi < a.exprs.len && a.exprs[oi].kind == ast::EX_ID {
+      let rname = ast::ast_slice(a, a.exprs[oi].text)
+      let rfi = mc::model_field_idx(m, rname)
+      if rfi >= 0 {
+        let rfu = rfi as usize
+        if rfu < m.fields.len && m.fields[rfu].has_refm {
+          let field = ast::ast_slice(a, e.text)
+          let omi = find_model_in_buf(all, m.fields[rfu].refm.as_slice())
+          if omi >= 0 {
+            let omu = omi as usize
+            if omu < all.len {
+              return ref_field_operand(all[omu], m.name.as_slice(), rname, field, inout near, inout errs, pos)
+            }
+          }
+          let mut msg = StrBuf::new()
+          msg.push_str("a rule of `"); msg.push_str(m.name.as_slice()); msg.push_str("` reads `")
+          msg.push_str(rname); msg.push_byte(46); msg.push_str(field)
+          msg.push_str("`, and the row `"); msg.push_str(rname); msg.push_str("` points at has no such field")
+          dg::err_at(inout errs, pos, "H111", msg.as_slice(), "it has: ")
+          msg.free()
+          return OpRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+        }
+      }
+    }
+  }
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    let fi = mc::model_field_idx(m, n)
+    if fi >= 0 {
+      let fu = fi as usize
+      if fu < m.fields.len {
+        let mut j = StrBuf::new()
+        j.push_str("[\"f\","); dg::push_json_str(inout j, n); j.push_byte(93)
+        return OpRes { json: j, kind: m.fields[fu].kind }
+      }
+    }
+    let have = all_field_list(m)
+    let mut msg = StrBuf::new()
+    msg.push_str("a rule of `"); msg.push_str(m.name.as_slice())
+    msg.push_str("` reads `"); msg.push_str(n); msg.push_str("`, which is not one of its fields")
+    let mut fix = StrBuf::new()
+    fix.push_str("it has: "); fix.push_str(have.as_slice()); fix.push_str(", and `me`")
+    dg::err_at(inout errs, pos, "H111", msg.as_slice(), fix.as_slice())
+    have.free(); msg.free(); fix.free()
+    return OpRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+  }
+  if e.kind == ast::EX_NUM || e.kind == ast::EX_STR || e.kind == ast::EX_BOOL || e.kind == ast::EX_NONE
+    || (e.kind == ast::EX_UNARY && dg::slice_eq(ast::ast_slice(a, e.text), "-"))
+  {
+    let lr = me::literal_json(a, eid)
+    if lr.ok {
+      let k: u8 = if e.kind == ast::EX_STR { 115 }
+        else if e.kind == ast::EX_BOOL { 98 }
+        else if e.kind == ast::EX_NONE { 63 }
+        else { 110 }
+      let mut j = StrBuf::new()
+      j.push_str("[\"v\","); j.push_str(lr.json.as_slice()); j.push_byte(93)
+      lr.drop()
+      return OpRes { json: j, kind: k }
+    }
+    lr.drop()
+  }
+  let sh = me::show_expr(a, eid)
+  let mut msg = StrBuf::new()
+  msg.push_str("a rule cannot say `"); msg.push_str(sh.as_slice()); msg.push_byte(96)
+  dg::err_at(inout errs, pos, "H111", msg.as_slice(), RULE_FIX)
+  sh.free(); msg.free()
+  OpRes { json: mc::sb_of("[\"v\",null]"), kind: 63 }
+}
+
+pub fn compile_exists_rule(
+  a: ast::AstArena,
+  m: mc::ModelInfo,
+  other: mc::ModelInfo,
+  all: Slice<mc::ModelInfo>,
+  obj_list: ast::ListRef,
+  inout near: Buf<mc::NearEntry>,
+  inout errs: dg::DiagList,
+  pos: dg::Pos,
+) -> StrBuf with { Alloc } {
+  let mut has_pin = false
+  let mut pin = StrBuf::new()
+  let mut i: usize = 0
+  while i < (obj_list.len as usize) {
+    let fi = (obj_list.off as usize) + i
+    if fi < a.obj_fields.len {
+      let vf = a.obj_fields[fi]
+      let vi = vf.val as usize
+      if vf.val != ast::NO_ID && vi < a.exprs.len && a.exprs[vi].kind == ast::EX_ID
+        && dg::slice_eq(ast::ast_slice(a, a.exprs[vi].text), "me")
+      {
+        has_pin = true
+        pin.push_str(ast::ast_slice(a, vf.key))
+        break
+      }
+    }
+    i = i + 1
+  }
+  near_mark(inout near, other.name.as_slice(), has_pin, pin.as_slice())
+  pin.free()
+  let mut o = StrBuf::new()
+  o.push_str("[\"exists\","); dg::push_json_str(inout o, other.name.as_slice()); o.push_str(",[")
+  let mut k: usize = 0
+  while k < (obj_list.len as usize) {
+    if k > 0 { o.push_byte(44) }
+    let fi = (obj_list.off as usize) + k
+    if fi < a.obj_fields.len {
+      let vf = a.obj_fields[fi]
+      let kname = ast::ast_slice(a, vf.key)
+      let rv = rule_operand(a, vf.val, m, all, inout near, inout errs, pos, false)
+      let ofi = mc::model_field_idx(other, kname)
+      let mut ok_f = false
+      if ofi >= 0 {
+        let ofu = ofi as usize
+        if ofu < other.fields.len && mc::field_plain(other.fields[ofu]) {
+          ok_f = true
+          if !same_kind(other.fields[ofu].kind, rv.kind) {
+            let sv = me::show_expr(a, vf.val)
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(other.name.as_slice()); msg.push_byte(46)
+            msg.push_str(kname); msg.push_str("` and `"); msg.push_str(sv.as_slice())
+            msg.push_str("` are different kinds of value")
+            dg::err_at(inout errs, pos, "H111", msg.as_slice(), "match a field with a value of its own type")
+            sv.free(); msg.free()
+          }
+        }
+      }
+      if !ok_f {
+        let have = plain_field_list(other)
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(other.name.as_slice())
+        msg.push_str("` has no field `"); msg.push_str(kname); msg.push_str("` to match on")
+        let mut fix = StrBuf::new()
+        fix.push_str("it has: "); fix.push_str(have.as_slice())
+        dg::err_at(inout errs, pos, "H111", msg.as_slice(), fix.as_slice())
+        have.free(); msg.free(); fix.free()
+      }
+      o.push_byte(91); dg::push_json_str(inout o, kname); o.push_byte(44)
+      o.push_str(rv.json.as_slice()); o.push_byte(93)
+      rv.drop()
+    }
+    k = k + 1
+  }
+  o.push_str("]]")
+  o
+}
+
+pub fn compile_rule(
+  a: ast::AstArena,
+  eid: u32,
+  m: mc::ModelInfo,
+  all: Slice<mc::ModelInfo>,
+  inout near: Buf<mc::NearEntry>,
+  inout errs: dg::DiagList,
+  pos: dg::Pos,
+  depth: usize,
+) -> StrBuf with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return mc::sb_of("[\"v\",false]") }
+  let ei = eid as usize
+  if ei >= a.exprs.len { return mc::sb_of("[\"v\",false]") }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_BIN {
+    let op = ast::ast_slice(a, e.text)
+    if dg::slice_eq(op, "&&") || dg::slice_eq(op, "||") {
+      let ja = compile_rule(a, e.a, m, all, inout near, inout errs, pos, depth + 1)
+      let jb = compile_rule(a, e.b, m, all, inout near, inout errs, pos, depth + 1)
+      let mut o = StrBuf::new()
+      o.push_str(if dg::slice_eq(op, "&&") { "[\"and\"," } else { "[\"or\"," })
+      o.push_str(ja.as_slice()); o.push_byte(44); o.push_str(jb.as_slice()); o.push_byte(93)
+      ja.free(); jb.free()
+      return o
+    }
+    if dg::slice_eq(op, "==") || dg::slice_eq(op, "!=") {
+      let lower = mr::guard_is_email(a, e.a) || mr::guard_is_email(a, e.b)
+      let ec = mr::guard_email_case(a, e.a, e.b)
+      if ec.kind == 2 { dg::err_at(inout errs, pos, "H163", ec.val.as_slice(), ec.fix.as_slice()) }
+      ec.drop()
+      let ra = rule_operand(a, e.a, m, all, inout near, inout errs, pos, lower)
+      let rb = rule_operand(a, e.b, m, all, inout near, inout errs, pos, lower)
+      if !same_kind(ra.kind, rb.kind) {
+        let sh = me::show_expr(a, eid)
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(sh.as_slice())
+        msg.push_str("` compares two different kinds of value: it is always the same answer")
+        dg::err_at(inout errs, pos, "H111", msg.as_slice(), "compare a field with a value of its own type, or with `me` (an id)")
+        sh.free(); msg.free()
+      }
+      let mut o = StrBuf::new()
+      o.push_str("[\""); o.push_str(op); o.push_str("\",")
+      o.push_str(ra.json.as_slice()); o.push_byte(44); o.push_str(rb.json.as_slice()); o.push_byte(93)
+      ra.drop(); rb.drop()
+      return o
+    }
+    if dg::slice_eq(op, "in") {
+      let lower = mr::guard_is_email(a, e.a)
+      let ec = mr::guard_email_case(a, e.a, e.b)
+      if ec.kind == 2 { dg::err_at(inout errs, pos, "H163", ec.val.as_slice(), ec.fix.as_slice()) }
+      ec.drop()
+      let ra = rule_operand(a, e.a, m, all, inout near, inout errs, pos, false)
+      let wl = mr::guard_word_list(a, e.b, lower)
+      if wl.kind == 1 {
+        let mut o = StrBuf::new()
+        o.push_str("[\"in\","); o.push_str(ra.json.as_slice()); o.push_byte(44)
+        o.push_str(wl.val.as_slice()); o.push_byte(93)
+        ra.drop(); wl.drop()
+        return o
+      }
+      if wl.kind == 2 {
+        dg::err_at(inout errs, pos, "H163", wl.val.as_slice(), wl.fix.as_slice())
+        ra.drop(); wl.drop()
+        return mc::sb_of("[\"v\",false]")
+      }
+      wl.drop()
+      let mut o = StrBuf::new()
+      o.push_str("[\"in\","); o.push_str(ra.json.as_slice()); o.push_str(",[")
+      let bi = e.b as usize
+      if e.b != ast::NO_ID && bi < a.exprs.len && a.exprs[bi].kind == ast::EX_ARRAY {
+        let lst = a.exprs[bi].list
+        let mut i: usize = 0
+        while i < (lst.len as usize) {
+          if i > 0 { o.push_byte(44) }
+          let cid = ast::ast_id_at(a, lst, i)
+          let rx = rule_operand(a, cid, m, all, inout near, inout errs, pos, false)
+          if !same_kind(ra.kind, rx.kind) {
+            let sx = me::show_expr(a, cid)
+            let sa = me::show_expr(a, e.a)
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(sx.as_slice()); msg.push_str("` is not the kind of value `")
+            msg.push_str(sa.as_slice()); msg.push_str("` holds")
+            dg::err_at(inout errs, pos, "H111", msg.as_slice(), "list values of the field's own type")
+            sx.free(); sa.free(); msg.free()
+          }
+          o.push_str(rx.json.as_slice())
+          rx.drop()
+          i = i + 1
+        }
+      } else {
+        dg::err_at(inout errs, pos, "H111", "`in` takes a list written out", "`state in [\"open\", \"held\"]`")
+      }
+      o.push_str("]]")
+      ra.drop()
+      return o
+    }
+  }
+  if e.kind == ast::EX_UNARY && dg::slice_eq(ast::ast_slice(a, e.text), "!") {
+    let ja = compile_rule(a, e.a, m, all, inout near, inout errs, pos, depth + 1)
+    let mut o = StrBuf::new()
+    o.push_str("[\"not\","); o.push_str(ja.as_slice()); o.push_byte(93)
+    ja.free()
+    return o
+  }
+  if e.kind == ast::EX_CALL {
+    let ci = e.a as usize
+    if e.a != ast::NO_ID && ci < a.exprs.len && a.exprs[ci].kind == ast::EX_ID
+      && dg::slice_eq(ast::ast_slice(a, a.exprs[ci].text), "exists")
+    {
+      let mut omi: i64 = -1
+      if e.list.len >= 1 {
+        let a0 = ast::ast_id_at(a, e.list, 0) as usize
+        if a0 < a.exprs.len && a.exprs[a0].kind == ast::EX_ID {
+          let cand = find_model_in_buf(all, ast::ast_slice(a, a.exprs[a0].text))
+          if cand >= 0 {
+            let cu = cand as usize
+            if cu < all.len && !all[cu].is_local { omi = cand }
+          }
+        }
+      }
+      let mut has_obj = false
+      let mut obj_off: u32 = 0
+      let mut obj_len: u32 = 0
+      if e.list.len >= 2 {
+        let a1 = ast::ast_id_at(a, e.list, 1) as usize
+        if a1 < a.exprs.len && a.exprs[a1].kind == ast::EX_OBJECT {
+          has_obj = true
+          obj_off = a.exprs[a1].list.off
+          obj_len = a.exprs[a1].list.len
+        }
+      }
+      if omi >= 0 && has_obj {
+        let omu = omi as usize
+        if omu < all.len {
+          return compile_exists_rule(a, m, all[omu], all, ast::ListRef { off: obj_off, len: obj_len }, inout near, inout errs, pos)
+        }
+      }
+      dg::err_at(inout errs, pos, "H111", "`exists` takes a model and a record of its fields", "`exists(Member, {room: room, user: me})`: a model kept on the back end, and its fields against this row's")
+      return mc::sb_of("[\"v\",false]")
+    }
+  }
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    let fi = mc::model_field_idx(m, n)
+    if fi >= 0 {
+      let fu = fi as usize
+      if fu < m.fields.len && m.fields[fu].kind == 98 {
+        let mut o = StrBuf::new()
+        o.push_str("[\"f\","); dg::push_json_str(inout o, n); o.push_byte(93)
+        return o
+      }
+    }
+  }
+  if e.kind == ast::EX_BOOL {
+    return mc::sb_of(if e.bval { "[\"v\",true]" } else { "[\"v\",false]" })
+  }
+  let sh = me::show_expr(a, eid)
+  let mut msg = StrBuf::new()
+  msg.push_str("a rule cannot say `"); msg.push_str(sh.as_slice()); msg.push_byte(96)
+  dg::err_at(inout errs, pos, "H111", msg.as_slice(), RULE_FIX)
+  sh.free(); msg.free()
+  mc::sb_of("[\"v\",false]")
+}
+
+
+pub fn push_str_list_json(inout o: StrBuf, xs: Slice<StrBuf>) with { Alloc } {
+  o.push_byte(91)
+  let mut i: usize = 0
+  while i < xs.len {
+    if i > 0 { o.push_byte(44) }
+    dg::push_json_str(inout o, xs[i].as_slice())
+    i = i + 1
+  }
+  o.push_byte(93)
+}

@@ -1,0 +1,853 @@
+// compiler-fl/keyflow_eval.fl — Keyflow expression, call, sink, and statement abstract evaluator.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_rules.fl" as mr
+use "keyflow_taint.fl" as kt
+use "keyflow_why.fl" as kw
+
+pub linear struct KfCtx {
+  pub units: Buf<kt::UnitRec>,
+  pub components: Buf<StrBuf>,
+  pub kit_components: Buf<StrBuf>,
+  pub persist: Buf<StrBuf>,
+  pub sources: Buf<StrBuf>,
+}
+
+impl KfCtx {
+  fn drop(move self) with { Alloc } {
+    self.units.free()
+    self.components.free()
+    self.kit_components.free()
+    self.persist.free()
+    self.sources.free()
+  }
+}
+
+pub fn trace_expr(
+  a: ast::AstArena,
+  ctx: KfCtx,
+  inout facts: kt::Facts,
+  inout st: kw::RunState,
+  eid: u32,
+  inout errs: dg::DiagList,
+  depth: usize,
+) -> Buf<kw::StepRec> with { Alloc } {
+  let mut out = Buf<kw::StepRec>::new()
+  if depth > 12 || eid == ast::NO_ID { return out }
+  let t = eval_expr(a, ctx, inout facts, inout st, eid, inout errs, 0)
+  let why = kw::why_t(ctx.units.as_slice(), facts, ctx.sources.as_slice(), st.at_line, st.me.as_slice(), t)
+  t.drop()
+  if why.len() == 0 { why.free(); return out }
+  let ei = eid as usize
+  if ei >= a.exprs.len { why.free(); return out }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if kw::env_is_local(st.env.as_slice(), n) {
+      let lt = kw::env_get_t(st.env.as_slice(), n)
+      let def = kw::env_get_def(st.env.as_slice(), n)
+      if def == ast::NO_ID {
+        let mut p_idx: i64 = -1
+        let mut i: usize = 0
+        while i < lt.entries.len {
+          if lt.entries[i].path.len() == 0 {
+            let pi = kt::parse_param_label(lt.entries[i].label.as_slice())
+            if pi.ok { p_idx = pi.idx as i64; break }
+          }
+          i = i + 1
+        }
+        lt.drop()
+        if p_idx >= 0 {
+          why.free()
+          let pw = kw::param_why(ctx.units.as_slice(), facts, ctx.sources.as_slice(), st.at_line, st.me.as_slice(), p_idx as usize)
+          let sr = kw::StepRec { text: pw, is_head: true }
+          out.push(move sr)
+          return out
+        }
+      } else {
+        lt.drop()
+        let di = def as usize
+        let same_id = di < a.exprs.len && a.exprs[di].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[di].text), n)
+        if !same_id {
+          let sub = trace_expr(a, ctx, inout facts, inout st, def, inout errs, depth + 1)
+          let mut k: usize = 0
+          while k < sub.len {
+            let sr = kw::StepRec { text: mc::sb_of(sub[k].text.as_slice()), is_head: sub[k].is_head }
+            out.push(move sr); k = k + 1
+          }
+          sub.free()
+        }
+      }
+      why.free()
+      let mut s = StrBuf::new(); s.push_byte(96); s.push_str(n); s.push_byte(96)
+      let sr = kw::StepRec { text: s, is_head: false }
+      out.push(move sr)
+      return out
+    }
+    why.free()
+    let mut s = StrBuf::new(); s.push_byte(96); s.push_str(n); s.push_byte(96)
+    let sr = kw::StepRec { text: s, is_head: false }
+    out.push(move sr)
+    return out
+  }
+  if e.kind == ast::EX_MEMBER {
+    let fname = ast::ast_slice(a, e.text)
+    let oi = e.a as usize
+    if (dg::slice_eq(fname, "first") || dg::slice_eq(fname, "second"))
+      && e.a != ast::NO_ID && oi < a.exprs.len && a.exprs[oi].kind == ast::EX_MEMBER
+      && dg::slice_eq(ast::ast_slice(a, a.exprs[oi].text), "prf")
+    {
+      let sr = kw::StepRec { text: why, is_head: true }
+      out.push(move sr)
+      return out
+    }
+    let mut sub = trace_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    if sub.len == 0 {
+      sub.free()
+      let sr = kw::StepRec { text: why, is_head: true }
+      out.push(move sr)
+      return out
+    }
+    why.free()
+    let last = sub.len - 1
+    if last < sub.len && !sub[last].is_head {
+      let lt = sub[last].text.as_slice()
+      let mut has_paren = false
+      let mut k: usize = 0
+      while k < lt.len { if lt[k] == 40 { has_paren = true; break }; k = k + 1 }
+      if lt.len > 0 && lt[0] == 96 && !has_paren {
+        let mut end = lt.len
+        while end > 0 {
+          let em1 = end - 1
+          if em1 < lt.len && lt[em1] == 96 { end = em1 } else { break }
+        }
+        let mut nt = StrBuf::new()
+        if end <= lt.len { nt.push_str(lt[0..end]) }
+        nt.push_byte(46); nt.push_str(fname); nt.push_byte(96)
+        sub[last].text.clear(); sub[last].text.push_str(nt.as_slice())
+        nt.free()
+      }
+    }
+    out.free()
+    return sub
+  }
+  if e.kind == ast::EX_CALL {
+    let ci = e.a as usize
+    if e.a != ast::NO_ID && ci < a.exprs.len {
+      let c = a.exprs[ci]
+      if c.kind == ast::EX_MEMBER {
+        let coi = c.a as usize
+        let is_c = kw::is_crypto_id(a, c.a, st.env.as_slice())
+          || (c.a != ast::NO_ID && coi < a.exprs.len && a.exprs[coi].kind == ast::EX_MEMBER && kw::is_crypto_id(a, a.exprs[coi].a, st.env.as_slice()))
+        if is_c {
+          let sr = kw::StepRec { text: why, is_head: true }
+          out.push(move sr)
+          return out
+        }
+      } else if c.kind == ast::EX_ID {
+        let fn_n = ast::ast_slice(a, c.text)
+        if !kw::env_is_local(st.env.as_slice(), fn_n) && kt::unit_find(ctx.units.as_slice(), fn_n) >= 0 {
+          let gi = kt::kv_t_find(facts.gives.as_slice(), fn_n)
+          let mut arg_i: usize = 0
+          while arg_i < (e.list.len as usize) {
+            let aid = ast::ast_id_at(a, e.list, arg_i)
+            let at = eval_expr(a, ctx, inout facts, inout st, aid, inout errs, 0)
+            let mut got = kt::t_empty()
+            if gi >= 0 {
+              let gu = gi as usize
+              if gu < facts.gives.len {
+                let g2 = kw::gives_for_single_arg(facts.gives[gu].val, arg_i, at)
+                kt::t_join(inout got, g2); g2.drop()
+              }
+            }
+            at.drop()
+            let gw = kw::why_t(ctx.units.as_slice(), facts, ctx.sources.as_slice(), st.at_line, st.me.as_slice(), got)
+            got.drop()
+            if gw.len() > 0 {
+              gw.free(); why.free()
+              let mut sub = trace_expr(a, ctx, inout facts, inout st, aid, inout errs, depth + 1)
+              let mut s = StrBuf::new()
+              s.push_byte(96); s.push_str(fn_n); s.push_str("(…)` (its argument "); s.push_u64((arg_i + 1) as u64); s.push_byte(41)
+              let sr = kw::StepRec { text: s, is_head: false }
+              sub.push(move sr)
+              out.free()
+              return sub
+            }
+            gw.free()
+            arg_i = arg_i + 1
+          }
+          let s1 = kw::StepRec { text: why, is_head: true }
+          let mut s2t = StrBuf::new(); s2t.push_byte(96); s2t.push_str(fn_n); s2t.push_str("(…)`")
+          let s2 = kw::StepRec { text: s2t, is_head: false }
+          out.push(move s1); out.push(move s2)
+          return out
+        }
+      }
+    }
+  }
+  why.free()
+  let ks = kw::collect_kids(a, eid)
+  let mut ki: usize = 0
+  while ki < ks.len {
+    let kt = eval_expr(a, ctx, inout facts, inout st, ks[ki], inout errs, 0)
+    let kw = kw::why_t(ctx.units.as_slice(), facts, ctx.sources.as_slice(), st.at_line, st.me.as_slice(), kt)
+    kt.drop()
+    if kw.len() > 0 {
+      kw.free()
+      let res = trace_expr(a, ctx, inout facts, inout st, ks[ki], inout errs, depth + 1)
+      ks.free()
+      out.free()
+      return res
+    }
+    kw.free()
+    ki = ki + 1
+  }
+  ks.free()
+  out
+}
+
+pub fn sink_t(
+  a: ast::AstArena,
+  ctx: KfCtx,
+  inout facts: kt::Facts,
+  inout st: kw::RunState,
+  t: kt::TVal,
+  what: Slice<u8>,
+  expr_id: u32,
+  arg_idx: usize,
+  arg_total: usize,
+  inout errs: dg::DiagList,
+) with { Alloc } {
+  if !st.do_say { return }
+  let why = kw::why_t(ctx.units.as_slice(), facts, ctx.sources.as_slice(), st.at_line, st.me.as_slice(), t)
+  if why.len() == 0 { why.free(); return }
+  let saved_line = st.at_line
+  let saved_col = st.at_col
+  st.do_say = false
+  let steps = if expr_id != ast::NO_ID {
+    trace_expr(a, ctx, inout facts, inout st, expr_id, inout errs, 0)
+  } else { Buf<kw::StepRec>::new() }
+  st.do_say = true
+  st.at_line = saved_line
+  st.at_col = saved_col
+
+  let mut way = Buf<StrBuf>::new()
+  way.push(move why)
+  let mut i: usize = 0
+  while i < steps.len {
+    if !steps[i].is_head {
+      let mut same_prev = false
+      if way.len > 0 {
+        let last = way.len - 1
+        if last < way.len && dg::slice_eq(way[last].as_slice(), steps[i].text.as_slice()) { same_prev = true }
+      }
+      if !same_prev { way.push(mc::sb_of(steps[i].text.as_slice())) }
+    }
+    i = i + 1
+  }
+  steps.free()
+
+  let mut msg = StrBuf::new()
+  msg.push_str(what); msg.push_str(" key bytes: ")
+  let joined = mc::strbuf_join(way.as_slice(), " → ")
+  msg.push_str(joined.as_slice()); joined.free(); way.free()
+  if arg_total > 1 {
+    msg.push_str(", in argument "); msg.push_u64((arg_idx + 1) as u64)
+    msg.push_str(" of "); msg.push_u64(arg_total as u64)
+  }
+
+  let c = kw::concrete_t(facts, st.me.as_slice(), t)
+  let mut all_hot = false
+  let mut hot_fields = Buf<StrBuf>::new()
+  i = 0
+  while i < c.entries.len {
+    let ep = c.entries[i].path.as_slice()
+    let w = kw::label_why(facts, ctx.sources.as_slice(), saved_line, c.entries[i].label.as_slice())
+    if w.len() > 0 {
+      if ep.len == 0 {
+        all_hot = true
+      } else {
+        let mut dot: usize = 0
+        while dot < ep.len && ep[dot] != 46 { dot = dot + 1 }
+        let seg = ep[0..dot]
+        let mut tick = StrBuf::new(); tick.push_byte(96); tick.push_str(seg); tick.push_byte(96)
+        if !mc::strbuf_has(hot_fields.as_slice(), tick.as_slice()) { hot_fields.push(move tick) } else { tick.free() }
+      }
+    }
+    w.free()
+    i = i + 1
+  }
+  c.drop()
+  if !all_hot && hot_fields.len > 0 {
+    msg.push_str(", in its field")
+    if hot_fields.len != 1 { msg.push_byte(115) }
+    msg.push_byte(32)
+    let hf = mc::strbuf_join(hot_fields.as_slice(), ", ")
+    msg.push_str(hf.as_slice()); hf.free()
+  }
+  hot_fields.free()
+  dg::err_at(inout errs, dg::pos_new(saved_line, saved_col), "H460", msg.as_slice(), kt::KEYFLOW_FIX)
+  msg.free()
+}
+
+pub fn written_state(
+  a: ast::AstArena,
+  ctx: KfCtx,
+  inout facts: kt::Facts,
+  inout st: kw::RunState,
+  state_name: Slice<u8>,
+  t: kt::TVal,
+  expr_id: u32,
+  inout errs: dg::DiagList,
+) with { Alloc } {
+  let c = kw::concrete_t(facts, st.me.as_slice(), t)
+  let cap = kt::t_capped(c)
+  c.drop()
+  if kt::kv_t_join(inout facts.globals, state_name, cap) { st.changed = true }
+  cap.drop()
+  if mc::strbuf_has(ctx.persist.as_slice(), state_name) {
+    let mut what = StrBuf::new()
+    what.push_str("the `persist` state `"); what.push_str(state_name); what.push_str("` would keep, in the clear,")
+    sink_t(a, ctx, inout facts, inout st, t, what.as_slice(), expr_id, 0, 0, inout errs)
+    what.free()
+  }
+}
+
+pub fn call_unit(
+  a: ast::AstArena,
+  ctx: KfCtx,
+  inout facts: kt::Facts,
+  inout st: kw::RunState,
+  name: Slice<u8>,
+  args: Slice<kt::TVal>,
+  site: Slice<u8>,
+  exprs: Slice<u32>,
+  inout errs: dg::DiagList,
+) -> kt::TVal with { Alloc } {
+  let ui = kt::unit_find(ctx.units.as_slice(), name)
+  let mut is_door = false
+  if ui >= 0 {
+    let uu = ui as usize
+    if uu < ctx.units.len { is_door = ctx.units[uu].is_door }
+  }
+  let n = args.len
+  let mut i: usize = 0
+  while i < n {
+    if is_door && !st.is_back {
+      let eid = if i < exprs.len { exprs[i] } else { ast::NO_ID }
+      let mut what = StrBuf::new()
+      what.push_byte(96); what.push_str(name); what.push_str("` is a `server fn`: this call would send to the back end")
+      sink_t(a, ctx, inout facts, inout st, args[i], what.as_slice(), eid, i, n, inout errs)
+      what.free()
+      i = i + 1; continue
+    }
+    let c = kw::concrete_t(facts, st.me.as_slice(), args[i])
+    if !kt::t_is_empty(c) {
+      let cap = kt::t_capped(c)
+      if kt::handed_join(inout facts.handed, name, i, cap) { st.changed = true }
+      cap.drop()
+      if kt::handed_at_find(facts.handed_at.as_slice(), name, i) < 0 {
+        let w = kw::why_t(ctx.units.as_slice(), facts, ctx.sources.as_slice(), st.at_line, st.me.as_slice(), args[i])
+        if w.len() > 0 {
+          let ha = kt::HandedAtRec { unit: mc::sb_of(name), idx: i, pos: dg::pos_new(st.at_line, st.at_col), what: w }
+          facts.handed_at.push(move ha)
+          st.changed = true
+        } else { w.free() }
+      }
+    }
+    c.drop()
+    let mut kp_idx: i64 = -1
+    let mut k: usize = 0
+    while k < facts.key_params.len {
+      if dg::slice_eq(facts.key_params[k].key.as_slice(), name) { kp_idx = k as i64; break }
+      k = k + 1
+    }
+    if kp_idx >= 0 {
+      let kpu = kp_idx as usize
+      if kpu < facts.key_params.len {
+        let pnames = kw::strset_clone_items(facts.key_params[kpu])
+        let mut m: usize = 0
+        while m < pnames.len {
+          let pl = pnames[m].as_slice()
+          let pi = kt::parse_param_label(pl)
+          if pi.ok && pi.idx == i {
+            let used = kt::part_of(args[i], pl, pi)
+            kw::keyed_t(inout facts, inout st, used)
+            used.drop()
+          }
+          m = m + 1
+        }
+        pnames.free()
+      }
+    }
+    i = i + 1
+  }
+
+  let gi = kt::kv_t_find(facts.gives.as_slice(), name)
+  if gi < 0 { return kt::t_empty() }
+  let gu = gi as usize
+  if gu >= facts.gives.len { return kt::t_empty() }
+
+  let out = kw::apply_gives(facts.gives[gu].val, args, facts.owners.as_slice(), name, site)
+  if kt::kv_str_insert_if_absent(inout facts.owners, site, st.me.as_slice()) { st.changed = true }
+  out
+}
+
+pub fn eval_call(
+  a: ast::AstArena,
+  ctx: KfCtx,
+  inout facts: kt::Facts,
+  inout st: kw::RunState,
+  eid: u32,
+  c_eid: u32,
+  args_lr: ast::ListRef,
+  inout errs: dg::DiagList,
+  depth: usize,
+) -> kt::TVal with { Alloc } {
+  let n = args_lr.len as usize
+  let mut ts = Buf<kt::TVal>::with_cap(n)
+  let mut arg_ids = Buf<u32>::with_cap(n)
+  let mut i: usize = 0
+  while i < n {
+    let aid = ast::ast_id_at(a, args_lr, i)
+    arg_ids.push(aid)
+    ts.push(eval_expr(a, ctx, inout facts, inout st, aid, inout errs, depth + 1))
+    i = i + 1
+  }
+
+  let ci = c_eid as usize
+  if c_eid == ast::NO_ID || ci >= a.exprs.len {
+    ts.free(); arg_ids.free()
+    return kt::t_empty()
+  }
+  let c = a.exprs[ci]
+  if c.kind == ast::EX_ID {
+    let name = ast::ast_slice(a, c.text)
+    if !kw::env_is_local(st.env.as_slice(), name) {
+      let place = if dg::slice_eq(name, "log") { "`log` would write out" }
+        else if dg::slice_eq(name, "toast") { "`toast` would show" }
+        else if dg::slice_eq(name, "fail") { "`fail` would say, in its words or its data," }
+        else { "" }
+      if place.len > 0 {
+        i = 0
+        while i < n && i < ts.len && i < arg_ids.len {
+          sink_t(a, ctx, inout facts, inout st, ts[i], place, arg_ids[i], i, n, inout errs)
+          i = i + 1
+        }
+      }
+      if dg::slice_eq(name, "String") {
+        let mut all = kt::t_empty()
+        i = 0
+        while i < ts.len { let m = kt::t_mashed(ts[i]); kt::t_join(inout all, m); m.drop(); i = i + 1 }
+        ts.free(); arg_ids.free()
+        return all
+      }
+      if kt::unit_find(ctx.units.as_slice(), name) >= 0 && !mc::strbuf_has(ctx.components.as_slice(), name) {
+        let mut site = StrBuf::new(); site.push_byte(101); site.push_u64(eid as u64)
+        let res = call_unit(a, ctx, inout facts, inout st, name, ts.as_slice(), site.as_slice(), arg_ids.as_slice(), inout errs)
+        site.free(); ts.free(); arg_ids.free()
+        return res
+      }
+    }
+    ts.free(); arg_ids.free()
+    return kt::t_empty()
+  }
+
+  if c.kind == ast::EX_MEMBER {
+    let mname = ast::ast_slice(a, c.text)
+    let oi = c.a as usize
+    let mut is_crypto = false
+    let mut has_group = false
+    let mut group_off: u32 = 0
+    let mut group_len: u32 = 0
+    if kw::is_crypto_id(a, c.a, st.env.as_slice()) {
+      is_crypto = true
+    } else if c.a != ast::NO_ID && oi < a.exprs.len && a.exprs[oi].kind == ast::EX_MEMBER
+      && kw::is_crypto_id(a, a.exprs[oi].a, st.env.as_slice())
+    {
+      is_crypto = true
+      has_group = true
+      group_off = a.exprs[oi].text.off
+      group_len = a.exprs[oi].text.len
+    }
+    if is_crypto {
+      let group = ast::ast_slice(a, ast::StrRef { off: group_off, len: group_len })
+      if !has_group && dg::slice_eq(mname, "reveal") {
+        ts.free(); arg_ids.free()
+        return kt::t_empty()
+      }
+      if kt::is_key_arg0(has_group, group, mname) && ts.len > 0 {
+        kw::keyed_t(inout facts, inout st, ts[0])
+      }
+      let mut id_s = StrBuf::new(); id_s.push_byte(101); id_s.push_u64(eid as u64)
+      if dg::slice_eq(mname, "randomBytes") || dg::slice_eq(mname, "random") {
+        if kt::kv_str_insert_if_absent(inout facts.owners, id_s.as_slice(), st.me.as_slice()) { st.changed = true }
+      }
+      let mut rlbl = StrBuf::new()
+      rlbl.push_str("r:"); rlbl.push_u64(st.at_line as u64); rlbl.push_byte(124); rlbl.push_str(id_s.as_slice())
+      let res = kt::crypto_gives(a, has_group, group, mname, args_lr, st.at_line, rlbl.as_slice())
+      id_s.free(); rlbl.free(); ts.free(); arg_ids.free()
+      return res
+    }
+
+    if c.a != ast::NO_ID && oi < a.exprs.len && a.exprs[oi].kind == ast::EX_ID {
+      let ns = ast::ast_slice(a, a.exprs[oi].text)
+      if !kw::env_is_local(st.env.as_slice(), ns) && kt::kv_t_find(facts.globals.as_slice(), ns) < 0 {
+        if dg::slice_eq(ns, "log") {
+          let mut what = StrBuf::new()
+          what.push_str("`log."); what.push_str(mname); what.push_str("` would write out")
+          i = 0
+          while i < n && i < ts.len && i < arg_ids.len {
+            sink_t(a, ctx, inout facts, inout st, ts[i], what.as_slice(), arg_ids[i], i, n, inout errs)
+            i = i + 1
+          }
+          what.free(); ts.free(); arg_ids.free()
+          return kt::t_empty()
+        }
+        if (dg::slice_eq(ns, "store") || dg::slice_eq(ns, "db")) && dg::slice_eq(mname, "set") {
+          if ts.len >= 2 && arg_ids.len >= 2 {
+            let mut what = StrBuf::new()
+            what.push_byte(96); what.push_str(ns); what.push_str(".set` would keep, in the clear,")
+            sink_t(a, ctx, inout facts, inout st, ts[1], what.as_slice(), arg_ids[1], 0, 0, inout errs)
+            what.free()
+          }
+          ts.free(); arg_ids.free()
+          return kt::t_empty()
+        }
+        if kt::is_makes_of(ns) {
+          let mut all = kt::t_empty()
+          i = 0
+          while i < ts.len { let m = kt::t_mashed(ts[i]); kt::t_join(inout all, m); m.drop(); i = i + 1 }
+          ts.free(); arg_ids.free()
+          return all
+        }
+        ts.free(); arg_ids.free()
+        return kt::t_empty()
+      }
+    }
+
+    let of = eval_expr(a, ctx, inout facts, inout st, c.a, inout errs, depth + 1)
+    let mut all_args = kt::t_empty()
+    i = 0
+    while i < ts.len { let m = kt::t_mashed(ts[i]); kt::t_join(inout all_args, m); m.drop(); i = i + 1 }
+
+    let mut out = kt::t_empty()
+    if dg::slice_eq(mname, "filter") || dg::slice_eq(mname, "slice") || dg::slice_eq(mname, "sort")
+      || dg::slice_eq(mname, "reverse") || dg::slice_eq(mname, "toSorted") || dg::slice_eq(mname, "toReversed")
+    {
+      kt::t_join(inout out, of)
+    } else if dg::slice_eq(mname, "concat") {
+      kt::t_join(inout out, of)
+      i = 0
+      while i < ts.len {
+        let el = kt::t_member(ts[i], "[]")
+        let ls = kt::t_list(el)
+        kt::t_join(inout out, ls)
+        ls.drop(); el.drop()
+        i = i + 1
+      }
+    } else if dg::slice_eq(mname, "find") || dg::slice_eq(mname, "findLast") || dg::slice_eq(mname, "at")
+      || dg::slice_eq(mname, "pop") || dg::slice_eq(mname, "shift")
+    {
+      let el = kt::t_member(of, "[]")
+      kt::t_join(inout out, el)
+      el.drop()
+    } else {
+      let mo = kt::t_mashed(of)
+      kt::t_join(inout out, mo); mo.drop()
+      kt::t_join(inout out, all_args)
+    }
+    if dg::slice_eq(mname, "slice") || dg::slice_eq(mname, "at") {
+      kt::t_join(inout out, all_args)
+    }
+    of.drop()
+
+    let st_name = kw::state_of(a, c.a, st.env.as_slice(), facts, 0)
+    if st_name.len() > 0 && !kt::t_is_empty(all_args) {
+      let mut hot_eid = ast::NO_ID
+      i = 0
+      while i < ts.len && i < arg_ids.len {
+        let w = kw::why_t(ctx.units.as_slice(), facts, ctx.sources.as_slice(), st.at_line, st.me.as_slice(), ts[i])
+        if w.len() > 0 { hot_eid = arg_ids[i]; w.free(); break }
+        w.free()
+        i = i + 1
+      }
+      written_state(a, ctx, inout facts, inout st, st_name.as_slice(), all_args, hot_eid, inout errs)
+    }
+    st_name.free(); all_args.drop(); ts.free(); arg_ids.free()
+    return out
+  }
+
+  let _ = eval_expr(a, ctx, inout facts, inout st, c_eid, inout errs, depth + 1)
+  ts.free(); arg_ids.free()
+  kt::t_empty()
+}
+
+pub fn eval_expr(
+  a: ast::AstArena,
+  ctx: KfCtx,
+  inout facts: kt::Facts,
+  inout st: kw::RunState,
+  eid: u32,
+  inout errs: dg::DiagList,
+  depth: usize,
+) -> kt::TVal with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return kt::t_empty() }
+  let ei = eid as usize
+  if ei >= a.exprs.len { return kt::t_empty() }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if kw::env_is_local(st.env.as_slice(), n) { return kw::env_get_t(st.env.as_slice(), n) }
+    let gi = kt::kv_t_find(facts.globals.as_slice(), n)
+    if gi >= 0 {
+      let gu = gi as usize
+      if gu < facts.globals.len { return kt::t_clone(facts.globals[gu].val) }
+    }
+    return kt::t_empty()
+  }
+  if e.kind == ast::EX_TPL {
+    let mut out = kt::t_empty()
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        let ct = eval_expr(a, ctx, inout facts, inout st, a.tpl_elems[ti].expr, inout errs, depth + 1)
+        let m = kt::t_mashed(ct); kt::t_join(inout out, m); m.drop(); ct.drop()
+      }
+      i = i + 1
+    }
+    return out
+  }
+  if e.kind == ast::EX_MEMBER {
+    let t = eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    let fname = ast::ast_slice(a, e.text)
+    if dg::slice_eq(fname, "length") { t.drop(); return kt::t_empty() }
+    let mut out = kt::t_member(t, fname)
+    t.drop()
+    let oi = e.a as usize
+    if (dg::slice_eq(fname, "first") || dg::slice_eq(fname, "second"))
+      && e.a != ast::NO_ID && oi < a.exprs.len && a.exprs[oi].kind == ast::EX_MEMBER
+      && dg::slice_eq(ast::ast_slice(a, a.exprs[oi].text), "prf")
+    {
+      let mut w = StrBuf::new()
+      w.push_str("a passkey's PRF output (`prf."); w.push_str(fname); w.push_str("`)")
+      let l = kt::make_k_label(st.at_line, w.as_slice())
+      kt::t_insert(inout out, "", l.as_slice())
+      w.free(); l.free()
+    }
+    return out
+  }
+  if e.kind == ast::EX_INDEX {
+    let it = eval_expr(a, ctx, inout facts, inout st, e.b, inout errs, depth + 1)
+    it.drop()
+    let at = eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    let out = kt::t_member(at, "[]")
+    at.drop()
+    return out
+  }
+  if e.kind == ast::EX_CALL {
+    return eval_call(a, ctx, inout facts, inout st, eid, e.a, e.list, inout errs, depth)
+  }
+  if e.kind == ast::EX_LAMBDA {
+    kw::env_push(inout st.env)
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let pi = (e.list.off as usize) + i
+      if pi < a.params.len {
+        let emp = kt::t_empty()
+        kw::env_bind(inout st.env, ast::ast_slice(a, a.params[pi].name), emp, ast::NO_ID)
+        emp.drop()
+      }
+      i = i + 1
+    }
+    let bt = eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    kw::env_pop(inout st.env)
+    let m = kt::t_mashed(bt); bt.drop()
+    return m
+  }
+  if e.kind == ast::EX_UNARY {
+    let t = eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    if dg::slice_eq(ast::ast_slice(a, e.text), "!") { t.drop(); return kt::t_empty() }
+    return t
+  }
+  if e.kind == ast::EX_BIN {
+    let op = ast::ast_slice(a, e.text)
+    let mut x = eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    let y = eval_expr(a, ctx, inout facts, inout st, e.b, inout errs, depth + 1)
+    if dg::slice_eq(op, "==") || dg::slice_eq(op, "!=") || dg::slice_eq(op, "<") || dg::slice_eq(op, ">")
+      || dg::slice_eq(op, "<=") || dg::slice_eq(op, ">=") || dg::slice_eq(op, "&&") || dg::slice_eq(op, "||")
+      || dg::slice_eq(op, "in") || dg::slice_eq(op, "is")
+    {
+      x.drop(); y.drop()
+      return kt::t_empty()
+    }
+    kt::t_join(inout x, y); y.drop()
+    if !dg::slice_eq(op, "??") {
+      let m = kt::t_mashed(x); x.drop(); return m
+    }
+    return x
+  }
+  if e.kind == ast::EX_COND {
+    let ct = eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    ct.drop()
+    let mut x = eval_expr(a, ctx, inout facts, inout st, e.b, inout errs, depth + 1)
+    let y = eval_expr(a, ctx, inout facts, inout st, e.c, inout errs, depth + 1)
+    kt::t_join(inout x, y); y.drop()
+    return x
+  }
+  if e.kind == ast::EX_ELSE {
+    let mut x = eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+    let y = eval_expr(a, ctx, inout facts, inout st, e.b, inout errs, depth + 1)
+    kt::t_join(inout x, y); y.drop()
+    return x
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut el = kt::t_empty()
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let cid = ast::ast_id_at(a, e.list, i)
+      let ci = cid as usize
+      if cid != ast::NO_ID && ci < a.exprs.len && a.exprs[ci].kind == ast::EX_SPREAD {
+        let t = eval_expr(a, ctx, inout facts, inout st, a.exprs[ci].a, inout errs, depth + 1)
+        let m = kt::t_member(t, "[]")
+        kt::t_join(inout el, m); m.drop(); t.drop()
+      } else {
+        let t = eval_expr(a, ctx, inout facts, inout st, cid, inout errs, depth + 1)
+        kt::t_join(inout el, t); t.drop()
+      }
+      i = i + 1
+    }
+    let out = kt::t_list(el); el.drop()
+    return out
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut out = kt::t_empty()
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len {
+        let f = a.obj_fields[fi]
+        let t = eval_expr(a, ctx, inout facts, inout st, f.val, inout errs, depth + 1)
+        if f.key.len == 0 {
+          kt::t_join(inout out, t)
+        } else if !kt::t_is_empty(t) {
+          let wr = kt::t_wrap_field(ast::ast_slice(a, f.key), t)
+          kt::t_join(inout out, wr); wr.drop()
+        }
+        t.drop()
+      }
+      i = i + 1
+    }
+    return out
+  }
+  if e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY {
+    return eval_expr(a, ctx, inout facts, inout st, e.a, inout errs, depth + 1)
+  }
+  if e.kind == ast::EX_BLOCK {
+    kw::env_push(inout st.env)
+    walk_stmts_kf(a, ctx, inout facts, inout st, e.list, inout errs, depth + 1)
+    kw::env_pop(inout st.env)
+    return kt::t_empty()
+  }
+  kt::t_empty()
+}
+
+pub fn walk_stmts_kf(
+  a: ast::AstArena,
+  ctx: KfCtx,
+  inout facts: kt::Facts,
+  inout st: kw::RunState,
+  slist: ast::ListRef,
+  inout errs: dg::DiagList,
+  depth: usize,
+) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < (slist.len as usize) {
+    let sid = ast::ast_id_at(a, slist, i) as usize
+    if sid >= a.stmts.len { i = i + 1; continue }
+    let s = a.stmts[sid]
+    if s.kind == ast::ST_LET {
+      st.at_line = s.pos_line; st.at_col = s.pos_col
+      let t = eval_expr(a, ctx, inout facts, inout st, s.expr1, inout errs, depth + 1)
+      kw::env_bind(inout st.env, ast::ast_slice(a, s.name), t, s.expr1)
+      t.drop()
+    } else if s.kind == ast::ST_ASSIGN {
+      st.at_line = s.pos_line; st.at_col = s.pos_col
+      let t = eval_expr(a, ctx, inout facts, inout st, s.expr2, inout errs, depth + 1)
+      let li = s.expr1 as usize
+      let mut did_local = false
+      if s.expr1 != ast::NO_ID && li < a.exprs.len && a.exprs[li].kind == ast::EX_ID {
+        did_local = kw::env_join_local(inout st.env, ast::ast_slice(a, a.exprs[li].text), t)
+      }
+      if !did_local {
+        let sn = kw::state_of(a, s.expr1, st.env.as_slice(), facts, 0)
+        if sn.len() > 0 {
+          let is_direct = s.expr1 != ast::NO_ID && li < a.exprs.len && a.exprs[li].kind == ast::EX_ID
+          if is_direct {
+            written_state(a, ctx, inout facts, inout st, sn.as_slice(), t, s.expr2, inout errs)
+          } else {
+            let m = kt::t_mashed(t)
+            written_state(a, ctx, inout facts, inout st, sn.as_slice(), m, s.expr2, inout errs)
+            m.drop()
+          }
+        } else {
+          let tl = eval_expr(a, ctx, inout facts, inout st, s.expr1, inout errs, depth + 1)
+          tl.drop()
+        }
+        sn.free()
+      }
+      t.drop()
+    } else if s.kind == ast::ST_EXPR {
+      st.at_line = s.pos_line; st.at_col = s.pos_col
+      let t = eval_expr(a, ctx, inout facts, inout st, s.expr1, inout errs, depth + 1)
+      t.drop()
+    } else if s.kind == ast::ST_IF {
+      let ct = eval_expr(a, ctx, inout facts, inout st, s.expr1, inout errs, depth + 1)
+      ct.drop()
+      kw::env_push(inout st.env)
+      walk_stmts_kf(a, ctx, inout facts, inout st, s.body1, inout errs, depth + 1)
+      kw::env_pop(inout st.env)
+      if s.has_else {
+        kw::env_push(inout st.env)
+        walk_stmts_kf(a, ctx, inout facts, inout st, s.body2, inout errs, depth + 1)
+        kw::env_pop(inout st.env)
+      }
+    } else if s.kind == ast::ST_FOR {
+      let it = eval_expr(a, ctx, inout facts, inout st, s.expr1, inout errs, depth + 1)
+      let el = kt::t_member(it, "[]"); it.drop()
+      let mut pass: usize = 0
+      while pass < 2 {
+        kw::env_push(inout st.env)
+        kw::env_bind(inout st.env, ast::ast_slice(a, s.name), el, s.expr1)
+        walk_stmts_kf(a, ctx, inout facts, inout st, s.body1, inout errs, depth + 1)
+        kw::env_pop(inout st.env)
+        pass = pass + 1
+      }
+      el.drop()
+    } else if s.kind == ast::ST_WHILE {
+      let mut pass: usize = 0
+      while pass < 2 {
+        let ct = eval_expr(a, ctx, inout facts, inout st, s.expr1, inout errs, depth + 1)
+        ct.drop()
+        kw::env_push(inout st.env)
+        walk_stmts_kf(a, ctx, inout facts, inout st, s.body1, inout errs, depth + 1)
+        kw::env_pop(inout st.env)
+        pass = pass + 1
+      }
+    } else if s.kind == ast::ST_ATOMIC {
+      kw::env_push(inout st.env)
+      walk_stmts_kf(a, ctx, inout facts, inout st, s.body1, inout errs, depth + 1)
+      kw::env_pop(inout st.env)
+    } else if s.kind == ast::ST_RETURN && s.expr1 != ast::NO_ID {
+      let t = eval_expr(a, ctx, inout facts, inout st, s.expr1, inout errs, depth + 1)
+      kt::t_join(inout st.ret, t)
+      t.drop()
+    }
+    i = i + 1
+  }
+}

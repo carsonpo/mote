@@ -1,0 +1,602 @@
+// compiler-fl/model_lock.fl — Schema lock file parsing, serialization, and per-model migration diff.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rule_ir.fl" as mri
+use "model_sql.fl" as msql
+
+pub linear struct KeptField {
+  pub name: StrBuf,
+  pub kind: u8,
+  pub opt: bool,
+}
+
+impl KeptField {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct Kept {
+  pub name: StrBuf,
+  pub is_local: bool,
+  pub key: StrBuf,
+  pub fields: Buf<KeptField>,
+  pub indexes: Buf<msql::IdxDef>,
+  pub fulltext: Buf<StrBuf>,
+}
+
+impl Kept {
+  pub fn drop(move self) with { Alloc } {
+    self.name.free()
+    self.key.free()
+    self.fields.free()
+    self.indexes.free()
+    self.fulltext.free()
+  }
+}
+
+pub fn kept_clone(k: Kept) -> Kept with { Alloc } {
+  let mut fs = Buf<KeptField>::with_cap(k.fields.len)
+  let mut i: usize = 0
+  while i < k.fields.len {
+    let kf = KeptField { name: mc::sb_of(k.fields[i].name.as_slice()), kind: k.fields[i].kind, opt: k.fields[i].opt }
+    fs.push(move kf); i = i + 1
+  }
+  let mut xs = Buf<msql::IdxDef>::with_cap(k.indexes.len)
+  i = 0
+  while i < k.indexes.len { xs.push(msql::idx_def_clone(k.indexes[i])); i = i + 1 }
+  let mut ft = Buf<StrBuf>::with_cap(k.fulltext.len)
+  i = 0
+  while i < k.fulltext.len { ft.push(mc::sb_of(k.fulltext[i].as_slice())); i = i + 1 }
+  Kept { name: mc::sb_of(k.name.as_slice()), is_local: k.is_local, key: mc::sb_of(k.key.as_slice()), fields: fs, indexes: xs, fulltext: ft }
+}
+
+pub linear struct LockStep {
+  pub version: u32,
+  pub is_local: bool,
+  pub sql: StrBuf,
+}
+
+impl LockStep {
+  pub fn drop(move self) with { Alloc } { self.sql.free() }
+}
+
+pub linear struct Lock {
+  pub version: u32,
+  pub models: Buf<Kept>,
+  pub steps: Buf<LockStep>,
+}
+
+impl Lock {
+  pub fn drop(move self) with { Alloc } {
+    self.models.free()
+    self.steps.free()
+  }
+}
+
+pub fn lock_new() -> Lock with { Alloc } {
+  Lock { version: 0, models: Buf<Kept>::new(), steps: Buf<LockStep>::new() }
+}
+
+pub fn lock_clone(l: Lock) -> Lock with { Alloc } {
+  let mut ms = Buf<Kept>::with_cap(l.models.len)
+  let mut i: usize = 0
+  while i < l.models.len { ms.push(kept_clone(l.models[i])); i = i + 1 }
+  let mut ss = Buf<LockStep>::with_cap(l.steps.len)
+  i = 0
+  while i < l.steps.len {
+    let st = LockStep { version: l.steps[i].version, is_local: l.steps[i].is_local, sql: mc::sb_of(l.steps[i].sql.as_slice()) }
+    ss.push(move st); i = i + 1
+  }
+  Lock { version: l.version, models: ms, steps: ss }
+}
+
+pub fn keep_model(m: mc::ModelInfo) -> Kept with { Alloc } {
+  let mut fs = Buf<KeptField>::with_cap(m.fields.len)
+  let mut i: usize = 0
+  while i < m.fields.len {
+    let kf = KeptField { name: mc::sb_of(m.fields[i].name.as_slice()), kind: m.fields[i].kind, opt: m.fields[i].opt }
+    fs.push(move kf); i = i + 1
+  }
+  let mut ft = Buf<StrBuf>::with_cap(m.fulltext.len)
+  i = 0
+  while i < m.fulltext.len { ft.push(mc::sb_of(m.fulltext[i].as_slice())); i = i + 1 }
+  Kept {
+    name: mc::sb_of(m.name.as_slice()), is_local: m.is_local, key: mc::sb_of(m.key.as_slice()),
+    fields: fs, indexes: msql::model_indexes(m), fulltext: ft,
+  }
+}
+
+pub fn parse_u32_simple(s: Slice<u8>) -> u32 {
+  let mut v: u32 = 0
+  let mut i: usize = 0
+  while i < s.len {
+    if s[i] < 48 || s[i] > 57 { return 0 }
+    v = v * 10 + ((s[i] - 48) as u32)
+    i = i + 1
+  }
+  v
+}
+
+pub fn split_ws(line: Slice<u8>) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < line.len {
+    while i < line.len && (line[i] == 32 || line[i] == 9 || line[i] == 13) { i = i + 1 }
+    if i >= line.len { break }
+    let start = i
+    while i < line.len && line[i] != 32 && line[i] != 9 && line[i] != 13 { i = i + 1 }
+    out.push(mc::sb_of(line[start..i]))
+  }
+  out
+}
+
+pub fn find_substr(hay: Slice<u8>, needle: Slice<u8>) -> i64 {
+  if needle.len == 0 || needle.len > hay.len { return -1 as i64 }
+  let last = hay.len - needle.len
+  let mut i: usize = 0
+  while i <= last {
+    let mut ok = true
+    let mut j: usize = 0
+    while j < needle.len {
+      let idx = i + j
+      if idx >= hay.len || hay[idx] != needle[j] { ok = false; break }
+      j = j + 1
+    }
+    if ok { return i as i64 }
+    i = i + 1
+  }
+  -1 as i64
+}
+
+pub fn lock_parse(text: Slice<u8>) -> Lock with { Alloc } {
+  let mut lock = lock_new()
+  let mut pos: usize = 0
+  while pos <= text.len {
+    let start = pos
+    while pos < text.len && text[pos] != 10 { pos = pos + 1 }
+    let mut end = pos
+    if pos > start && pos <= text.len {
+      let pm1 = pos - 1
+      if pm1 < text.len && text[pm1] == 13 { end = pm1 }
+    }
+    let line = if start <= end && end <= text.len { text[start..end] } else { "" }
+    pos = pos + 1
+    let ws = split_ws(line)
+    if ws.len >= 3 && dg::slice_eq(ws[0].as_slice(), "mote") && dg::slice_eq(ws[1].as_slice(), "schema") {
+      lock.version = parse_u32_simple(ws[2].as_slice())
+    } else if ws.len == 4 && dg::slice_eq(ws[0].as_slice(), "model") && dg::slice_eq(ws[2].as_slice(), "key") {
+      let k = Kept {
+        name: mc::sb_of(ws[1].as_slice()), is_local: false, key: mc::sb_of(ws[3].as_slice()),
+        fields: Buf<KeptField>::new(), indexes: Buf<msql::IdxDef>::new(), fulltext: Buf<StrBuf>::new(),
+      }
+      lock.models.push(move k)
+    } else if ws.len == 5 && dg::slice_eq(ws[0].as_slice(), "local") && dg::slice_eq(ws[1].as_slice(), "model")
+      && dg::slice_eq(ws[3].as_slice(), "key")
+    {
+      let k = Kept {
+        name: mc::sb_of(ws[2].as_slice()), is_local: true, key: mc::sb_of(ws[4].as_slice()),
+        fields: Buf<KeptField>::new(), indexes: Buf<msql::IdxDef>::new(), fulltext: Buf<StrBuf>::new(),
+      }
+      lock.models.push(move k)
+    } else if line.len > 0 && line[0] == 32 && lock.models.len > 0 {
+      let last = lock.models.len - 1
+      if last < lock.models.len {
+        if ws.len == 4 && dg::slice_eq(ws[0].as_slice(), "field") {
+          let ks = ws[2].as_slice()
+          let kb: u8 = if ks.len > 0 { ks[0] } else { 115 }
+          let kf = KeptField { name: mc::sb_of(ws[1].as_slice()), kind: kb, opt: dg::slice_eq(ws[3].as_slice(), "opt") }
+          lock.models[last].fields.push(move kf)
+        } else if ws.len >= 3 && dg::slice_eq(ws[0].as_slice(), "index") {
+          let mut fs = Buf<StrBuf>::new()
+          let mut k: usize = 3
+          while k < ws.len { fs.push(mc::sb_of(ws[k].as_slice())); k = k + 1 }
+          let id = msql::IdxDef { name: mc::sb_of(ws[1].as_slice()), is_unique: dg::slice_eq(ws[2].as_slice(), "unique"), fields: fs }
+          lock.models[last].indexes.push(move id)
+        } else if ws.len >= 1 && dg::slice_eq(ws[0].as_slice(), "fulltext") {
+          lock.models[last].fulltext.clear()
+          let mut k: usize = 1
+          while k < ws.len { lock.models[last].fulltext.push(mc::sb_of(ws[k].as_slice())); k = k + 1 }
+        }
+      }
+    } else if ws.len >= 3 && dg::slice_eq(ws[0].as_slice(), "step") {
+      let side = ws[2].as_slice()
+      let at = find_substr(line, side)
+      let off: usize = if at >= 0 { (at as usize) + side.len + 1 } else { line.len }
+      let sql_s = if off <= line.len { line[off..line.len] } else { "" }
+      let st = LockStep {
+        version: parse_u32_simple(ws[1].as_slice()),
+        is_local: dg::slice_eq(side, "local"),
+        sql: mc::sb_of(sql_s),
+      }
+      lock.steps.push(move st)
+    }
+    ws.free()
+  }
+  lock
+}
+
+pub fn push_kept_text(inout o: StrBuf, m: Kept) with { Alloc } {
+  if m.is_local { o.push_str("local ") }
+  o.push_str("model "); o.push_str(m.name.as_slice())
+  o.push_str(" key "); o.push_str(m.key.as_slice()); o.push_byte(10)
+  let mut f: usize = 0
+  while f < m.fields.len {
+    o.push_str("  field "); o.push_str(m.fields[f].name.as_slice())
+    o.push_byte(32); o.push_byte(m.fields[f].kind); o.push_byte(32)
+    o.push_str(if m.fields[f].opt { "opt\n" } else { "must\n" })
+    f = f + 1
+  }
+  let mut x: usize = 0
+  while x < m.indexes.len {
+    o.push_str("  index "); o.push_str(m.indexes[x].name.as_slice())
+    o.push_str(if m.indexes[x].is_unique { " unique " } else { " plain " })
+    let joined = mc::strbuf_join(m.indexes[x].fields.as_slice(), " ")
+    o.push_str(joined.as_slice()); joined.free(); o.push_byte(10)
+    x = x + 1
+  }
+  if m.fulltext.len > 0 {
+    o.push_str("  fulltext ")
+    let joined = mc::strbuf_join(m.fulltext.as_slice(), " ")
+    o.push_str(joined.as_slice()); joined.free(); o.push_byte(10)
+  }
+}
+
+pub fn lock_text(lock: Lock) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("mote schema "); o.push_u64(lock.version as u64); o.push_byte(10)
+  o.push_str("# Written by mote; keep it with the source. It is what the last build made of the models,\n")
+  o.push_str("# and every step a database takes to get there. Do not edit it: change the models.\n")
+  let mut i: usize = 0
+  while i < lock.models.len {
+    push_kept_text(inout o, lock.models[i])
+    i = i + 1
+  }
+  i = 0
+  while i < lock.steps.len {
+    o.push_str("step "); o.push_u64(lock.steps[i].version as u64)
+    o.push_str(if lock.steps[i].is_local { " local " } else { " server " })
+    o.push_str(lock.steps[i].sql.as_slice()); o.push_byte(10)
+    i = i + 1
+  }
+  o
+}
+
+pub fn adds_only(sql: Slice<u8>) -> bool {
+  mri::starts_with(sql, "CREATE TABLE ") || mri::starts_with(sql, "CREATE INDEX ")
+    || mri::starts_with(sql, "CREATE VIRTUAL TABLE ") || mri::starts_with(sql, "CREATE TRIGGER ")
+    || (mri::starts_with(sql, "ALTER TABLE ") && mri::contains_sub(sql, " ADD COLUMN "))
+    || (mri::starts_with(sql, "INSERT INTO ") && mri::ends_with(sql, " VALUES ('rebuild')"))
+}
+
+pub fn lock_reads(lock: Lock, local: bool) -> u32 {
+  let mut mx: u32 = 1
+  let mut i: usize = 0
+  while i < lock.steps.len {
+    if lock.steps[i].is_local == local && !adds_only(lock.steps[i].sql.as_slice()) {
+      if lock.steps[i].version > mx { mx = lock.steps[i].version }
+    }
+    i = i + 1
+  }
+  mx
+}
+
+pub fn lock_plan_json(lock: Lock, schema: mc::Schema, local: bool) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("{version:"); o.push_u64(lock.version as u64)
+  o.push_str(",reads:"); o.push_u64(lock_reads(lock, local) as u64)
+  o.push_str(",create:[")
+  let mut first_c = true
+  let mut i: usize = 0
+  while i < schema.models.len {
+    if schema.models[i].is_local == local {
+      let cs = msql::create_sql(schema.models[i])
+      let mut j: usize = 0
+      while j < cs.len {
+        if !first_c { o.push_byte(44) }
+        first_c = false
+        dg::push_json_str(inout o, cs[j].as_slice())
+        j = j + 1
+      }
+      cs.free()
+    }
+    i = i + 1
+  }
+  o.push_str("],steps:[")
+  let mut first_s = true
+  let mut v: u32 = 2
+  while v <= lock.version {
+    let mut any = false
+    let mut si: usize = 0
+    while si < lock.steps.len {
+      if lock.steps[si].version == v && lock.steps[si].is_local == local { any = true; break }
+      si = si + 1
+    }
+    if any {
+      if !first_s { o.push_byte(44) }
+      first_s = false
+      o.push_byte(91); o.push_u64(v as u64); o.push_str(",[")
+      let mut first_q = true
+      si = 0
+      while si < lock.steps.len {
+        if lock.steps[si].version == v && lock.steps[si].is_local == local {
+          if !first_q { o.push_byte(44) }
+          first_q = false
+          dg::push_json_str(inout o, lock.steps[si].sql.as_slice())
+        }
+        si = si + 1
+      }
+      o.push_str("]]")
+    }
+    v = v + 1
+  }
+  o.push_str("]}")
+  o
+}
+
+pub linear struct SqlStep {
+  pub is_local: bool,
+  pub sql: StrBuf,
+}
+
+impl SqlStep {
+  pub fn drop(move self) with { Alloc } { self.sql.free() }
+}
+
+pub linear struct PlanRes {
+  pub lock: Lock,
+  pub sql: Buf<SqlStep>,
+}
+
+impl PlanRes {
+  pub fn drop(move self) with { Alloc } {
+    self.lock.drop()
+    self.sql.free()
+  }
+}
+
+pub fn buf_str_eq(a: Slice<StrBuf>, b: Slice<StrBuf>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if !dg::slice_eq(a[i].as_slice(), b[i].as_slice()) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn usize_has(xs: Slice<usize>, v: usize) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i] == v { return true }; i = i + 1 }
+  false
+}
+
+pub fn idx_list_has(xs: Slice<msql::IdxDef>, needle: msql::IdxDef) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if msql::idx_def_eq(xs[i], needle) { return true }; i = i + 1 }
+  false
+}
+
+pub fn plan_model_diff(
+  m: mc::ModelInfo,
+  o: Kept,
+  drops: Slice<StrBuf>,
+  inout sql: Buf<SqlStep>,
+  inout errs: dg::DiagList,
+) with { Alloc } {
+  let side = m.is_local
+  let mname = m.name.as_slice()
+  let mut table = StrBuf::new(); msql::push_q(inout table, mname)
+  let reindex = !buf_str_eq(o.fulltext.as_slice(), m.fulltext.as_slice())
+    || (!dg::slice_eq(o.name.as_slice(), mname) && m.fulltext.len > 0)
+  if reindex && o.fulltext.len > 0 {
+    let fds = msql::fulltext_drop(o.name.as_slice())
+    let mut j: usize = 0
+    while j < fds.len {
+      let st = SqlStep { is_local: side, sql: mc::sb_of(fds[j].as_slice()) }
+      sql.push(move st); j = j + 1
+    }
+    fds.free()
+  }
+  if !dg::slice_eq(o.name.as_slice(), mname) {
+    let mut s = StrBuf::new()
+    s.push_str("ALTER TABLE "); msql::push_q(inout s, o.name.as_slice())
+    s.push_str(" RENAME TO "); s.push_str(table.as_slice())
+    let st = SqlStep { is_local: side, sql: s }
+    sql.push(move st)
+  }
+  if !dg::slice_eq(o.key.as_slice(), m.key.as_slice()) {
+    let kfi = mc::model_field_idx(m, m.key.as_slice())
+    let mut key_renamed = false
+    if kfi >= 0 {
+      let kfu = kfi as usize
+      if kfu < m.fields.len && m.fields[kfu].has_was && dg::slice_eq(m.fields[kfu].was.as_slice(), o.key.as_slice()) {
+        key_renamed = true
+      }
+    }
+    if !key_renamed {
+      let mut msg = StrBuf::new()
+      msg.push_str("the key of `"); msg.push_str(mname); msg.push_str("` was `")
+      msg.push_str(o.key.as_slice()); msg.push_str("` and is now `")
+      msg.push_str(m.key.as_slice()); msg.push_str("`: every row is known by its key")
+      dg::err_at(inout errs, m.pos, "H115", msg.as_slice(),
+        "keep the key; or make a new model, move the rows in a `server fn`, and drop the old one")
+      msg.free()
+    }
+  }
+  let mut seen = Buf<StrBuf>::new()
+  let mut renames = Buf<StrBuf>::new()
+  let mut adds = Buf<StrBuf>::new()
+  let mut fi: usize = 0
+  while fi < m.fields.len {
+    let fname = m.fields[fi].name.as_slice()
+    let mut had_idx: i64 = -1
+    let mut ok_i: usize = 0
+    while ok_i < o.fields.len {
+      if dg::slice_eq(o.fields[ok_i].name.as_slice(), fname) { had_idx = ok_i as i64; break }
+      ok_i = ok_i + 1
+    }
+    if had_idx < 0 && m.fields[fi].has_was {
+      let fwas = m.fields[fi].was.as_slice()
+      if mc::model_field_idx(m, fwas) < 0 {
+        ok_i = 0
+        while ok_i < o.fields.len {
+          if dg::slice_eq(o.fields[ok_i].name.as_slice(), fwas) { had_idx = ok_i as i64; break }
+          ok_i = ok_i + 1
+        }
+      }
+    }
+    let mut found_old = false
+    if had_idx >= 0 {
+      let hu = had_idx as usize
+      if hu < o.fields.len {
+        found_old = true
+        let oname = o.fields[hu].name.as_slice()
+        seen.push(mc::sb_of(oname))
+        if !dg::slice_eq(oname, fname) {
+          let mut rs = StrBuf::new()
+          rs.push_str("ALTER TABLE "); rs.push_str(table.as_slice()); rs.push_str(" RENAME COLUMN ")
+          msql::push_q(inout rs, oname); rs.push_str(" TO "); msql::push_q(inout rs, fname)
+          renames.push(move rs)
+        }
+        if o.fields[hu].kind != m.fields[fi].kind {
+          let mut msg = StrBuf::new()
+          msg.push_byte(96); msg.push_str(mname); msg.push_byte(46); msg.push_str(fname)
+          msg.push_str("` was kept as "); msg.push_str(msql::sql_col(o.fields[hu].kind))
+          msg.push_str(" and is now "); msg.push_str(msql::sql_col(m.fields[fi].kind))
+          msg.push_str(": what is kept would not read back")
+          let mut fix = StrBuf::new()
+          fix.push_str("add a field of the new type beside it, fill it in a `server fn`, then remove the old one (`mote migrate --drop ")
+          fix.push_str(mname); fix.push_byte(46); fix.push_str(fname); fix.push_str("`)")
+          dg::err_at(inout errs, m.fields[fi].pos, "H115", msg.as_slice(), fix.as_slice())
+          msg.free(); fix.free()
+        }
+        if o.fields[hu].opt && !m.fields[fi].opt {
+          let dv = msql::sql_default_value(m.fields[fi])
+          if dv.len() > 0 {
+            let mut up = StrBuf::new()
+            up.push_str("UPDATE "); up.push_str(table.as_slice()); up.push_str(" SET ")
+            msql::push_q(inout up, fname); up.push_str(" = "); up.push_str(dv.as_slice())
+            up.push_str(" WHERE "); msql::push_q(inout up, fname); up.push_str(" IS NULL")
+            adds.push(move up)
+          } else if m.fields[fi].fill == mc::FILL_NOW {
+            let mut up = StrBuf::new()
+            up.push_str("UPDATE "); up.push_str(table.as_slice()); up.push_str(" SET ")
+            msql::push_q(inout up, fname); up.push_str(" = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE ")
+            msql::push_q(inout up, fname); up.push_str(" IS NULL")
+            adds.push(move up)
+          } else {
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(mname); msg.push_byte(46); msg.push_str(fname)
+            msg.push_str("` could be none and now must be there: the rows that have none have nothing to put")
+            dg::err_at(inout errs, m.fields[fi].pos, "H115", msg.as_slice(),
+              "give it a default (`= \"\"`, `= 0`, `= now`), or keep the `?`")
+            msg.free()
+          }
+          dv.free()
+        }
+      }
+    }
+    if !found_old {
+      let mut col = StrBuf::new()
+      col.push_str("ALTER TABLE "); col.push_str(table.as_slice()); col.push_str(" ADD COLUMN ")
+      msql::push_q(inout col, fname); col.push_byte(32); col.push_str(msql::sql_col(m.fields[fi].kind))
+      let dv = msql::sql_default_value(m.fields[fi])
+      if dv.len() > 0 {
+        col.push_str(" DEFAULT "); col.push_str(dv.as_slice())
+        adds.push(move col)
+      } else if m.fields[fi].fill == mc::FILL_NOW {
+        adds.push(move col)
+        let mut up = StrBuf::new()
+        up.push_str("UPDATE "); up.push_str(table.as_slice()); up.push_str(" SET ")
+        msql::push_q(inout up, fname); up.push_str(" = CAST(strftime('%s','now') AS INTEGER) * 1000")
+        adds.push(move up)
+      } else if m.fields[fi].opt {
+        adds.push(move col)
+      } else {
+        col.free()
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(mname); msg.push_byte(46); msg.push_str(fname)
+        msg.push_str("` is new and must be there, and the rows already kept have nothing for it")
+        let fk = m.fields[fi].kind
+        let eg = if fk == 115 { "\"\"" } else if fk == 110 || fk == 105 { "0" } else if fk == 98 { "false" } else { "[]" }
+        let mut fix = StrBuf::new()
+        fix.push_str("give it a default (`"); fix.push_str(fname); fix.push_str(": … = "); fix.push_str(eg)
+        fix.push_str("`), or let it be none (`?`); if it is an old field under a new name: `")
+        fix.push_str(fname); fix.push_str(": … was oldName`")
+        dg::err_at(inout errs, m.fields[fi].pos, "H115", msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+      }
+      dv.free()
+    }
+    fi = fi + 1
+  }
+
+  let now_idxs = msql::model_indexes(m)
+  let mut x: usize = 0
+  while x < o.indexes.len {
+    if !idx_list_has(now_idxs.as_slice(), o.indexes[x]) {
+      let mut s = StrBuf::new()
+      s.push_str("DROP INDEX IF EXISTS "); msql::push_q(inout s, o.indexes[x].name.as_slice())
+      let st = SqlStep { is_local: side, sql: s }
+      sql.push(move st)
+    }
+    x = x + 1
+  }
+  x = 0
+  while x < renames.len {
+    let st = SqlStep { is_local: side, sql: mc::sb_of(renames[x].as_slice()) }
+    sql.push(move st); x = x + 1
+  }
+  x = 0
+  while x < o.fields.len {
+    let oname = o.fields[x].name.as_slice()
+    if !mc::strbuf_has(seen.as_slice(), oname) {
+      let mut full = mc::sb_of(mname); full.push_byte(46); full.push_str(oname)
+      if mc::strbuf_has(m.dropped.as_slice(), oname) || mc::strbuf_has(drops, full.as_slice()) {
+        let mut s = StrBuf::new()
+        s.push_str("ALTER TABLE "); s.push_str(table.as_slice()); s.push_str(" DROP COLUMN "); msql::push_q(inout s, oname)
+        let st = SqlStep { is_local: side, sql: s }
+        sql.push(move st)
+      } else {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(full.as_slice())
+        msg.push_str("` was kept and is not in the source any more: removing a field loses what it held")
+        let mut fix = StrBuf::new()
+        fix.push_str("renamed? `newName: type was "); fix.push_str(oname)
+        fix.push_str("`. To let it go: `mote migrate --drop "); fix.push_str(full.as_slice())
+        fix.push_str("`, or the line `dropped "); fix.push_str(oname); fix.push_str("` in the model, once")
+        dg::err_at(inout errs, m.pos, "H115", msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+      }
+      full.free()
+    }
+    x = x + 1
+  }
+  x = 0
+  while x < adds.len {
+    let st = SqlStep { is_local: side, sql: mc::sb_of(adds[x].as_slice()) }
+    sql.push(move st); x = x + 1
+  }
+  x = 0
+  while x < now_idxs.len {
+    if !idx_list_has(o.indexes.as_slice(), now_idxs[x]) {
+      let s = msql::index_sql(mname, now_idxs[x].name.as_slice(), now_idxs[x].is_unique, now_idxs[x].fields.as_slice())
+      let st = SqlStep { is_local: side, sql: s }
+      sql.push(move st)
+    }
+    x = x + 1
+  }
+  if reindex && m.fulltext.len > 0 {
+    let fts = msql::fulltext_sql(mname, m.fulltext.as_slice())
+    x = 0
+    while x < fts.len {
+      let st = SqlStep { is_local: side, sql: mc::sb_of(fts[x].as_slice()) }
+      sql.push(move st); x = x + 1
+    }
+    fts.free()
+  }
+  table.free(); seen.free(); renames.free(); adds.free(); now_idxs.free()
+}

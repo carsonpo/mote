@@ -8,19 +8,19 @@ Mote. Back to the [map](README.md).
 ## The pieces
 
 ```text
-compiler/     Rust. The `mote` binary. No dependencies (see Cargo.toml).
-  build.rs      embeds the runtime's sources and the icon table; builds the batteries to wasm
-  src/          the passes (below)
-desktop/      Rust. The thin native desktop shell (`mote-desktop`, zero dependencies).
-  src/          host supervisor + cross-platform shell (`platform/macos.rs` WKWebView + AppKit)
+build.sh      builds it all with `flint`: the batteries, the compiler, the desktop shell
+compiler-fl/  Flint. The `mote` binary. No dependencies. The passes (below)
+  gen_embed.mjs writes runtime_embed.fl: the runtime, the kit and the batteries' wasm, embedded
+desktop/fl/   Flint. The thin native desktop shell (`mote-desktop`, no dependencies):
+                host supervisor (`host.fl`) + a window for each system (`macos.fl`, `linux.fl`, `windows.fl`)
 runtime/      Mote, in the runtime dialect. What a page and the back end run on.
   page/         the page's parts: the reactive core, the DOM, events, widgets, …
   shared/       parts both sides use: bytes, patterns, net, the search, syntax and font drivers
   server/       the back end's parts: the server, auth, live, data, push
   README.md     the dialect's reference
-batteries/    Rust, built to wasm with `rustc` alone: argon2 mlkem pow zip img mp4 aud scan search syntax font xlsx pdf re plot layouts html charsets
-  rt.rs         the allocator and how data crosses, shared by all
-  sqlite/       SQLite's own wasm, pinned, with glue.js (the one thing that is not Mote's own Rust)
+batteries/    Flint, built to wasm with `flint` alone: argon2 mlkem pow zip img mp4 aud scan search syntax grammar font xlsx pdf re plot layouts html charsets
+  rt.fl         the allocator and how data crosses, shared by all
+  sqlite/       SQLite's own wasm, pinned, with glue.js (the one thing that is not Mote's own)
 kit/          Mote. The components that come with it.
 icons/        Lucide's icons as text, one per line.
 tests/        browser tests and their expectations (testing.md)
@@ -34,31 +34,31 @@ what its program uses.
 
 ## From source to page
 
-`build::compile(entry, mode)` in `compiler/src/build.rs` runs it all. In
+`compile` in `compiler-fl/build.fl` runs it all. In
 order:
 
 | Step | Where | What it does |
 |---|---|---|
-| 1. Read | `build.rs`: `load` | Reads the entry and every file it reaches with `use` (and `pkg:` through `mote.toml`), into one `Body`. |
-| 2. Lex | `lex.rs`: `lex` | Text to tokens. Indentation becomes `Indent`/`Dedent`; a newline inside brackets is whitespace. Each token knows whether a space came before it, which markup needs ("a space ends a value"). |
-| 3. Parse | `parse.rs`: `Parser::body` | Tokens to the tree in `ast.rs`: a `Body` is `items` (declarations) and `view` (markup nodes). Two grammars share one expression parser: logic (`stmt`) and markup (`node`, `attr_value`). `match` is turned into an `if` chain here. A position's line number also says which file it is in (`FILE_LINES`). |
-| 4. Survey | `agents.rs`: `survey`, `read` | What the program says of itself (actions, state, routes, calls), before the kit joins it; `agents.mote` is read and checked. |
-| 5. Kit | `build.rs`: `with_kit` | The kit components the page names, and those they use, are parsed from the embedded kit and put before the page's items. |
-| 6. Mark | `agents.rs`: `mark` | Adds `data-mote` to every control. |
-| 7. Check | `types.rs`: `check` | Types. Passes that learn each fn's return type until none changes, then one pass that reports. `Checker::call` holds the standard library's signatures. |
-| 8. Split | `emit.rs`: `find_server`, `find_off`, `find_async` | Which fns are the back end's and which never reach the page; which fns go to workers (a fn's own `main`/`off`, else its file's `fns` line or `mote.toml`'s: `Body.fns`, `build.rs` `Placing`; what of the runtime's own an `off fn` may call, its parts made once in the worker: `WORKER_PARTS`); which fns and actions wait. |
-| 9. Moves | `moves.rs`: `find` | Which named values are moved to a worker instead of copied. |
-| 10. Emit logic | `emit.rs`: `Gen::items`; `wasm.rs` | Declarations to JavaScript: state as signals, derives, resources, fns, actions, components, and `wasm fn` modules (`wasm.rs`, with zero-copy `shared` views and `mut` write-back). Every runtime part that is needed is noted with `g.u("NAME")`. |
-| 11. Emit markup & route splitting | `view.rs`: `html_nodes`, then `nodes`; `split.rs` | If nothing on the page can change, it is HTML and no JavaScript ships. Otherwise each element is split (`prep`) into what is known now (HTML text, atomic CSS classes) and what is dynamic (effects, listeners). In standard builds and `mote dev`, `split.rs` splits non-trivial top-level `route` arms — with exclusive components, fns, and heavy runtime parts — into hashed ES chunks (`assets/r.<slug>.<hash>.js`). |
-| 12. Runtime | `build.rs`: `runtime_for` | The parts noted in step 10 and 11, and all they need, compiled from the runtime's Mote by `sys.rs`. |
-| 13. Back end | `build.rs`: `finish` | A second `Gen` in `server_mode` emits the `server fn`s and what they reach, with the server's runtime parts and the table of parameter types (`wire`). |
-| 2b. The tree as written | `parse.rs`: `note`; `tree.rs` | As it reads, the parser notes every part with where it starts and ends (`ast::Span`, kept on `Body::tree`). `tree.rs` puts them inside one another (`mote tree`) and gives a diagnostic's place its end. The tree the passes compile is `ast.rs`'s; this one is beside it, and is whole: nothing written is missing from it. |
-| 14b. Source maps | `srcmap.rs` | The emitter leaves a mark where each statement, declaration and node of markup was written (`Gen::stmt`, `Gen::items`, `Gen::nodes`), and `runtime_for` one where each part begins. `strip` takes the marks out of the page's script and of the back end's module (what ships is as it would be without them) and says where each stood; `write` makes `server/page.map` (in `index.html`'s lines and columns) and `server/main.js.map` of that. A runtime part maps to its file, by its name. |
-| 14a. Read back | `jscheck.rs`; `build.rs`: `written_wrong` | Each script the build wrote (the page's, the back end's module, the push handler's) is read back before it ships: every name a runtime part ships (`sys::Part::defines`) that the compiler's own code calls must be in a part the file carries (`H535`), and the whole must load: brackets that pair, `await` only where it may wait (`H536`). A fault of the compiler's, said as one ([testing.md](testing.md#what-the-build-writes-read-back)). |
-| 14. Assemble | `build.rs`: `finish` | The document: head, base CSS, the atomic classes (`Css::render`), the agent block, static HTML, one `<script type=module>` holding runtime + worker set-up + declarations + view. For a full build: manifest, service worker, icons, assets, `public/`, `agent.json`, `llms.txt` (`pwa.rs`, `assets.rs`). |
+| 1. Read | `build_load.fl`: `load_program` | Reads the entry and every file it reaches with `use` (and `pkg:` through `mote.toml`), into one `Body`. |
+| 2. Lex | `lex.fl`: `lex` | Text to tokens. Indentation becomes `Indent`/`Dedent`; a newline inside brackets is whitespace. Each token knows whether a space came before it, which markup needs ("a space ends a value"). |
+| 3. Parse | `parse.fl`: `parse_body` | Tokens to the tree in `ast.fl`: a `Body` is `items` (declarations) and `view` (markup nodes). Two grammars share one expression parser: logic (`parse_stmt`, `parse_expr.fl`) and markup (`parse_node`, `parse_attr_value`, `parse_node.fl`). `match` is turned into an `if` chain here. A position's line number also says which file it is in (`FILE_LINES`). |
+| 4. Survey | `agents_survey.fl`, `agents.fl`: `survey`, `read_notes_file` | What the program says of itself (actions, state, routes, calls), before the kit joins it; `agents.mote` is read and checked. |
+| 5. Kit | `build_prep.fl`: `with_kit` | The kit components the page names, and those they use, are parsed from the embedded kit and put before the page's items. |
+| 6. Mark | `agents_survey.fl`: `mark` | Adds `data-mote` to every control. |
+| 7. Check | `types.fl`: `check_body`; `ty_expr.fl`: `check_call` | Types. Passes that learn each fn's return type until none changes, then one pass that reports. `check_call` holds the standard library's signatures. |
+| 8. Split | `emit_off.fl`, `emit_scan.fl`: `find_server`, `find_off`, `find_async` | Which fns are the back end's and which never reach the page; which fns go to workers (a fn's own `main`/`off`, else its file's `fns` line or `mote.toml`'s: `Placing`, `build_load.fl`; what of the runtime's own an `off fn` may call, its parts made once in the worker: `WORKER_PARTS`); which fns and actions wait. |
+| 9. Moves | `moves.fl`: `find_moves` | Which named values are moved to a worker instead of copied. |
+| 10. Emit logic | `view.fl`: `emit_items`; `wasm.fl` | Declarations to JavaScript: state as signals, derives, resources, fns, actions, components, and `wasm fn` modules (`wasm.fl`, with zero-copy `shared` views and `mut` write-back). Every runtime part that is needed is noted with `g_u(inout g, "NAME")`. |
+| 11. Emit markup & route splitting | `view_prep.fl`, `view.fl`: `v_html_nodes`, then `v_nodes`; `split_plan.fl` | If nothing on the page can change, it is HTML and no JavaScript ships. Otherwise each element is split (`v_prep`) into what is known now (HTML text, atomic CSS classes) and what is dynamic (effects, listeners). In standard builds and `mote dev`, `split_plan.fl` splits non-trivial top-level `route` arms — with exclusive components, fns, and heavy runtime parts — into hashed ES chunks (`assets/r.<slug>.<hash>.js`). |
+| 12. Runtime | `build_rt.fl`: `runtime_for` | The parts noted in step 10 and 11, and all they need, compiled from the runtime's Mote by `sys.fl`. |
+| 13. Back end | `build.fl`: `finish`; `build_server.fl` | A second `Gen` in `server_mode` emits the `server fn`s and what they reach, with the server's runtime parts and the table of parameter types (`fn_wire_params`). |
+| 2b. The tree as written | `parse_base.fl`: `note_span`; `tree.fl` | As it reads, the parser notes every part with where it starts and ends (`SpanRec`, `ast.fl`). `tree.fl` puts them inside one another (`mote tree`) and gives a diagnostic's place its end. The tree the passes compile is `ast.fl`'s; this one is beside it, and is whole: nothing written is missing from it. |
+| 14b. Source maps | `srcmap.fl` | The emitter leaves a mark where each statement, declaration and node of markup was written (`g_stmt`, `emit_items`, `v_nodes`), and `runtime_for` one where each part begins. `strip` takes the marks out of the page's script and of the back end's module (what ships is as it would be without them) and says where each stood; `write` makes `server/page.map` (in `index.html`'s lines and columns) and `server/main.js.map` of that. A runtime part maps to its file, by its name. |
+| 14a. Read back | `jscheck.fl`; `build_rt.fl`: `written_wrong` | Each script the build wrote (the page's, the back end's module, the push handler's) is read back before it ships: every name a runtime part ships that the compiler's own code calls must be in a part the file carries (`H535`), and the whole must load: brackets that pair, `await` only where it may wait (`H536`). A fault of the compiler's, said as one ([testing.md](testing.md#what-the-build-writes-read-back)). |
+| 14. Assemble | `build.fl`: `finish` | The document: head, base CSS, the atomic classes (`css_render`), the agent block, static HTML, one `<script type=module>` holding runtime + worker set-up + declarations + view. For a full build: manifest, service worker, icons, assets, `public/`, `agent.json`, `llms.txt` (`pwa.fl`, `assets.fl`). |
 
 Diagnostics from every step are collected, sorted and reported together
-(`diag.rs`). Any error means nothing is written.
+(`diag.fl`). Any error means nothing is written.
 
 ### What the emitted code looks like
 
@@ -74,12 +74,11 @@ text `${n}`                     const _1=el("span");const _2=tx("");_1.append(_2
   signal, `D` derive, `E` effect, `I` if, `L` list, `el`, `tx`, `A`
   attribute, `O` listen, `W` a worker call, `RPC` a back-end call).
 - A write into state is followed by a tell: `$todos.v.push(x);$todos.n();`.
-  `Gen::write` finds which states to tell by following the written value
-  back through locals, loop variables and `for` rows (`Gen::srcs`, the `K`
-  enum). A parameter's write tells every state that is not plain
-  (`types::Door::plain`: a number, a text, a bool); a prop's is
+  `g_write` finds which states to tell by following the written value
+  back through locals, loop variables and `for` rows (`g_srcs`, `KVal`). A parameter's write tells every state that is not plain
+  (`Door`'s `plain`: a number, a text, a bool); a prop's is
   `p.list$n?.()`, which the caller wrote as `list$n:()=>{$todos.n();}`
-  for a component in `Gen::writers` (`Gen::tells`, `view.rs`).
+  for a component in `Gen`'s `writers` (`g_tells`, `emit_gen.fl`).
 - A call that waits is `await`ed and makes its fn `async`; an action that
   waits is wrapped in `AC(…)`.
 
@@ -90,7 +89,7 @@ To see what a program compiles to, build it with `--single` and read the
 
 The runtime is written in Mote's own logic syntax, with what a runtime needs
 added: [../runtime/README.md](../runtime/README.md) is the dialect's
-reference. `compiler/src/sys.rs` compiles it (`sys::compile`).
+reference. `compiler-fl/sys.fl` and the `sys_*.fl` beside it compile it.
 
 A runtime file is a list of **parts**:
 
@@ -107,14 +106,14 @@ part D needs core                    // `needs`: parts that must come with it
 ```
 
 **How a part is chosen.** The compiler never ships the whole runtime. When
-`emit.rs` or `view.rs` writes code that calls something of the runtime, it
-says so with `self.u("PART")` (for example `self.u("RC")` where a resource
+`emit_expr.fl` or `view.fl` writes code that calls something of the runtime, it
+says so with `g_u(inout g, "PART")` (for example `"RC"` where a resource
 is declared, then writes `RC(…)`). At the end, `runtime_for` takes those
 names, adds every part they `need`, to a fixed point, and writes the chosen
 parts in order, each after the parts it needs. A name no part has is an
 error for the back end ("a `server fn` uses something only a page has").
 
-**How a part is written out.** `sys.rs` checks every name (a local, a
+**How a part is written out.** `sys.fl` checks every name (a local, a
 part's `let` or `fn`, a `host` name; anything else is an error), gives
 locals one- and two-letter names, and ships each part's own names as written
 or as their `as`, and fields as written or as their `short`. So the source
@@ -134,12 +133,12 @@ rebuilding the compiler:
 
 ```sh
 MOTE_RUNTIME=$PWD/runtime mote runtime
-MOTE_RUNTIME=$PWD/runtime MOTE_BIN=$PWD/compiler/target/debug/mote tests/all.sh real_el
+MOTE_RUNTIME=$PWD/runtime MOTE_BIN=$PWD/build/mote tests/all.sh real_el
 ```
 
 The runtime's files are embedded when the compiler is built
-(`compiler/build.rs`, `runtime_mote`), so a change to `runtime/` reaches
-everyone only after `cargo build`.
+(`compiler-fl/gen_embed.mjs`), so a change to `runtime/` reaches
+everyone only after `./build.sh compiler`.
 
 ### The parts, by file
 
@@ -159,7 +158,7 @@ everyone only after `cargo build`.
 | `page/events.mote` | `EV` `WA` `DR` `PST` `PT` `WH` `WHW` `KM` `KF` `KS` | Timers, `watch`, drop, paste, pointer, wheel, `keys`, which keys typed in a field are heard around it, `shortcut` lines. |
 | `page/drag.mote` | `DD` | `drag=`, `dropped=`, `over=`. |
 | `page/touch.mote` | `PH` `PCD` `SW` `TF` | A pointer held from its press to its one end, however that comes; `pointerdown=` with `pointermove=` or `pointercancel=`; `swipe=`; `el.transform`. |
-| `page/routes.mote` | `RT` `RTA` `RS` `HR` `RTP` `RTQ` `RTF` `RTT` | Routes, after `#` or as paths; the page's whole address, origin and links; its query; what stands after `#` (`RTF`), and that taken out of the address by the page's first script (`RTT`, with `TAKE_FRAGMENT` in `build.rs`). |
+| `page/routes.mote` | `RT` `RTA` `RS` `HR` `RTP` `RTQ` `RTF` `RTT` | Routes, after `#` or as paths; the page's whole address, origin and links; its query; what stands after `#` (`RTF`), and that taken out of the address by the page's first script (`RTT`, with `TAKE_FRAGMENT` in `build_types.fl`). |
 | `page/virtual.mote` | `VR` `VLS` `SEEN` | `for … virtual`: the rows in view drawn, spacers for the rest, sizes in Fenwick trees over the lines, the row at the top held still, keys, aria, a place kept for coming back; a row of one by key or place, `el.inView`, `el.shown`; `seen=`. |
 | `page/screen.mote` | `RO` `SC` `SCI` `SCP` `SCF` `SCW` | `root` (values of the whole page, less motion); `screen`, `scheme`, in front and focused; `screen.idle`; print; the whole screen; `screen.awake` (a wake lock, asked for again whenever the page is seen). |
 | `page/workers.mote` | `WK` `NWS` `WX` `SK` | The worker pool; ending a call in a worker that a `newest` action called off; a battery's wasm in a worker, asked of the page or unpacked there; `search`'s calls, a searcher's to the search worker (one of the pool's source, kept apart), the rest to the pool. |
@@ -170,11 +169,11 @@ everyone only after `cargo build`.
 | `shared/batteries.mote` | `SY` `SE` `FT` `ZP` `IM` `HT` | The drivers of syntax, search, font, zip, img and html: the back end has them too (`html`'s is called there by name, `HT(…)`, not through `W`). |
 | `page/htmlframe.mote` | `HF` | `htmlframe`: a letter cleaned by `HT` (with the tree), built element by element into a sandboxed frame of the page's own with a policy of its own, its height followed, its links the page's ([text.md](text.md#htmlframe)). |
 | `shared/keys.mote` | `AES` `X25` `EDS` `RNB` `A2` `KEM` `POW` | `crypto`'s own keys ([data.md](data.md#keys-of-the-pages-own)): AES-256-GCM, X25519 and Ed25519 over the host's WebCrypto (X25519 on the back end over `node:crypto`); the drivers of argon2 (with BLAKE2b), mlkem (with SHA-3) and pow, each of which zeroes its module's memory after a call that held a secret. Every fn here is whole in itself, so that a worker can be sent it when an `off fn` calls `crypto`. |
-| `shared/sheets.mote` | `SH` | `csv` (read and written here, in a worker for a whole file) and the driver of the xlsx battery, which uses `zip`'s and `flate`'s Rust as modules of its own. |
+| `shared/sheets.mote` | `SH` | `csv` (read and written here, in a worker for a whole file) and the driver of the xlsx battery, which uses `zip`'s and `flate`'s code as modules of its own. |
 | `shared/pdf.mote` | `PDP` `PDF` `PB` | `pdf`: the parts of a document, a call (its bytes beside its JSON, pictures decoded by img first), the driver. |
 | `page/font.mote` | `UFT` | `font.use`. |
 | `page/storage.mote` | `DB` `ROOM` `FULL` `FS` `FSOP` `FWR` `NFP` `NXP` `FSK` `SQ` | `db`, how much room there is, a full disk's failure, `fs` (and its `append`, `info`, `entries`, `move`, `mkdir`), what `fs.open` reads a private file through (in a worker, in place) and `fs.writer`, a file as a page's `net.send` body and `progress` (an `XMLHttpRequest`), the file chooser, `sql`. |
-| `shared/files.mote` | `RDR` `FSO` `ZPS` `TAR` | Large files a piece at a time ([data.md](data.md#large-files)): a reader over a source (`RDR`, and `RDB` over a Blob), `fs.open`, a .zip's list read from its end with zip64 and an entry inflated as it is read (`ZPD` `ZPN` `ZPO` `ZPI`, the zip battery's op 8, `flate::inflate_more`), `zip.gunzipStream` (`ZPG`), `tar.entries` (`TRE`). Every fn is whole in itself: an `off fn` that reads a file is sent them by name (`build.rs`, `worker`). The back end's `FSOP` and `FWR` are in `server/data.mote`. |
+| `shared/files.mote` | `RDR` `FSO` `ZPS` `TAR` | Large files a piece at a time ([data.md](data.md#large-files)): a reader over a source (`RDR`, and `RDB` over a Blob), `fs.open`, a .zip's list read from its end with zip64 and an entry inflated as it is read (`ZPD` `ZPN` `ZPO` `ZPI`, the zip battery's op 8, `inflate_more`), `zip.gunzipStream` (`ZPG`), `tar.entries` (`TRE`). Every fn is whole in itself: an `off fn` that reads a file is sent them by name (`build_page.fl`, `worker_setup`). The back end's `FSOP` and `FWR` are in `server/data.mote`. |
 | `page/rpc.mote` | `LBK` `RPC` `NO` `LV` `LVR` `FUP` | Calls to the back end (each under an id, sent again when it got no answer); `net.online`; live values and events; a model's read kept by its rows ([below](#rows-not-lists)); `files.upload`, `files.sending`. |
 | `page/window.mote`, `shared/window.mote`, `server/window.mote` | `WV` `WINM` `WIN` | A `live` read kept a window at a time ([below](#a-list-a-window-at-a-time)): in the page the value (`WV`), the places a `for … virtual` draws (`WVD`) and their keys (`WVK`), the writes shown at once put in it; on both sides the places held and the steps that change them (`WINM`); on the back end each window's reads and turns (`WIN`, wrapping the line and `modelTell` once `WINS()` is called). |
 | `page/writes.mote` | `MW` | A model's write from the page, shown at once ([below](#a-write-shown-at-once)): the row expected, the writes in order, what is taken back; `pending(row)`. |
@@ -186,7 +185,7 @@ everyone only after `cargo build`.
 | `page/paint.mote` | `PA` | `paint`, `canvas layers=`. |
 | `page/surface.mote` | `SF` `SFL` `SFT` `GLS` | `surface`; layers and reading back; typing; `surface gl`. |
 | `page/boxes.mote`, `trace.mote`, `three.mote` | `BX` `BT` `TH` | The 3D canvas, its lit picture, `three.*`. |
-| `page/pictures.mote` | `BXP` `BTP` | Pictures on materials (`map`) and a thing's sides in a material of their own (`sides`): the page's decoded pictures, a context's array texture, the program that draws what is dressed (`BXP`), and what the tracer's shader is given to read them (`BTP`, with `render=`). `BX` and `BT` only `use` them (`typeof … != "undefined"`): the compiler asks for them where the program says `map` or `sides` as a field of a record (`Gen::dress_said`, `build.rs`), so a scene with neither carries none of it. |
+| `page/pictures.mote` | `BXP` `BTP` | Pictures on materials (`map`) and a thing's sides in a material of their own (`sides`): the page's decoded pictures, a context's array texture, the program that draws what is dressed (`BXP`), and what the tracer's shader is given to read them (`BTP`, with `render=`). `BX` and `BT` only `use` them (`typeof … != "undefined"`): the compiler asks for them where the program says `map` or `sides` as a field of a record, so a scene with neither carries none of it. |
 | `page/video.mote`, `reel.mote` | `VD` `RL` | `vid`, `aud`, `reel`. |
 | `page/camera.mote` | `CM` | `camera`, `cam`. |
 | `page/media.mote` | `REC` `MEL` `SND` `TTL` | `mic.record` and `mic.meter`; an `audio` or `video` led from the page; `sound`; `title` and `badge`. |
@@ -195,7 +194,7 @@ everyone only after `cargo build`.
 | `page/editor.mote`, `terminal.mote`, `flow.mote` | `ED` `TM` `FL` | The widgets. |
 | `page/richtext.mote`, `shared/richtext.mote` | `RX` `RXM` | `richtext`: the editing surface, drawn from the document, its input (`beforeinput`, and a composition read back), toolbar, link field, paste and pictures (`RX`); the document itself, whole in one fn so that a worker can be sent it: made whole, its operations done and taken back, mail of it (`RXM`). |
 | `shared/bytes.mote` | `rmv` `BY` `BYJ` `BYN` `SHA` `HMAC` `CEQ` `CRC` `RND` `CV` | `remove`, bytes (`join`; `read` and `write`), hashing (`crypto.hash`, `hmac`, `equal`, `crc32`), random, a field's number. |
-| `shared/check.mote` | `CHK` | `check(value, Shape)`: a value held to a shape as api.json describes it (the checker writes the description, `types/outside.rs`), the path and what is there when it differs. |
+| `shared/check.mote` | `CHK` | `check(value, Shape)`: a value held to a shape as api.json describes it (the checker writes the description, `ty_outside.fl`), the path and what is there when it differs. |
 | `shared/patterns.mote` | `RE` `REI` `INF` | `re`; its engine made from the wasm carried beside it (the back end, a page that is one file), and the inflate that needs. |
 | `shared/net.mote` | `NET` | `net`. |
 | `shared/js.mote`, `page/js.mote` | `XJ` `XJB` | `extern js`: a file loaded once, its export called and waited for, what it gives checked against the declared type, `mote:gone` for an element handed to it; where the page's files are found from ([js.md](js.md)). |
@@ -204,7 +203,7 @@ everyone only after `cargo build`.
 | `server/off.mote` | `SOFF` `SOFFR` | `server off fn`: Bun Worker thread execution, `progress(v)`, `cancelled()` (`SharedArrayBuffer`/`Atomics`), `application/x-mote-stream` with 4 s `k:` keep-alive frames, and off-thread dispatch from plain `server fn`s (`SOFFR`). |
 | `server/data.mote` | `DATA` `KEPT` `DBS` `ENV` `SQ` `FS` | The data folder and the settings that name folders (`MOTE_SQL`, `MOTE_BACKUP`); the folders nothing is served from (`KEPT`: all a back end that keeps nothing has of this file); the one place a database on disk is opened (a write-ahead log, a wait, snapshots) and, at the stop, closed (a last snapshot first); `env`, `sql`, `fs` and `fs.folder`. |
 | `server/pg.mote` | `PGW` `PGS` `PGA` `PGQ` | Postgres for the back end's own stores (`MOTE_SQL=postgres://…`): the wire protocol on part TCP's connections (TLS, SCRAM, the pool, statements kept by name unless a pooler stands before it, LISTEN); the setting; and SQLite's SQL as the engine writes it, said again as Postgres's (`$n`, `IS NOT DISTINCT FROM`, `mote_rowid`, the types). `server/model.mote` runs a turn on it (a lock of the transaction), `server/shared.mote` brings its schema and carries the bus on it (`mote_changes` and NOTIFY); `PGA` says the accounts' statements again for their tables (`mote_user`, `mote_session`, …) and counts `limit`s for every back end (`mote_limits`). |
-| `server/move.mote` | `MOVE` | `mote migrate --to postgres`: the mover a program is built as in place of the server (`build::compile_move`, `MOVE(schema, plan)`; its runtime is this part, what it needs, and `NOTE`, `FILE`, `AUTH` where the program has them: no part that asks for a setting of its own as it loads): the data folder's SQLite files taken with an exclusive lock, the target's schema made by `modelSchema` under the name of a move not over, a copier a store (models, records, accounts, notify, the log's segments into `mote_log_rows`, the facts; their tables made by parts ST and NOTE first) in batches written down in `mote_move`, every table counted and summed on both sides; with `MOTE_FILES`, the stored files sent to the store after their rows by part FILE's own requests (`storeStream`, SigV4) and listed there after; the report. In no other build. |
+| `server/move.mote` | `MOVE` | `mote migrate --to postgres`: the mover a program is built as in place of the server (`compile_move`, `build.fl`, `MOVE(schema, plan)`; its runtime is this part, what it needs, and `NOTE`, `FILE`, `AUTH` where the program has them: no part that asks for a setting of its own as it loads): the data folder's SQLite files taken with an exclusive lock, the target's schema made by `modelSchema` under the name of a move not over, a copier a store (models, records, accounts, notify, the log's segments into `mote_log_rows`, the facts; their tables made by parts ST and NOTE first) in batches written down in `mote_move`, every table counted and summed on both sides; with `MOTE_FILES`, the stored files sent to the store after their rows by part FILE's own requests (`storeStream`, SigV4) and listed there after; the report. In no other build. |
 | `server/shared.mote` | `BUS` `MSH` `LCK` | Several apps at one database: the bus (`publish`, `subscribe`, an adapter), the lease (and `lock(name)` on it), a program's start-up among other programs' tables, and the database as the bus's first carrier (`mote_changes`, polled). At the stop its leases are let go and the polling ends. |
 | `server/proc.mote` | `PROC` | `proc`: other programs. |
 | `server/socket.mote` | `TCP` `WSC` `LSN` | `tcp.open` (on `Bun.connect`: TLS checked here, as Bun does not refuse a certificate it could not verify), reading by count, delimiter or as it comes, `startTls`, a proxy's CONNECT, the pools of `tcp.take`; `ws.open` (the host's WebSocket), reconnecting; `server listen` (on `Bun.listen`: caps, a limit by address, paused while much waits unread, certificates read again as their files change, TLS as the server through a TLS listener of its own on 127.0.0.1, since Bun 1.2's `upgradeTLS` of an accepted socket crashes when it closes); every one closed at the stop. |
@@ -230,7 +229,7 @@ everyone only after `cargo build`.
 | `server/batteries.mote` | `WK` `WX` | Batteries on the back end: the same wasm, run in place. |
 | `server/dom.mote` | `DOM` `DOMK` | A page's DOM stood in for on the back end: elements, texts, fragments, attributes, styles, a parser for the markup the compiler writes, simple selectors; what the page is drawn into ahead of time. |
 | `server/ahead.mote` | `AHD` `AHX` | `render=ahead`, in the back end: the process that draws begun (Bun again, with its script `AHWS` on standard input, which the build writes from parts `DOM` and `AHW`; none of the back end's settings; messages both ways), each drawing asked of it and timed, the page's calls answered here as the asker's and its `live` values read over the line's handlers with no socket, what was drawn written into the page with what the calls answered, and the title and description the page set there (`root title=`, `root description=`: `TTL`, `DSC`) into its head; a process that does not come back is ended and another begun, and one grown past `MOTE_AHEAD_MB` or `MOTE_AHEAD_TURNS` is let go when its last drawing is in; a path that could not be drawn is not tried for a minute; with `MOTE_AHEAD_KEEP`, drawings kept by address and by who is signed in, and drawn again behind when old. |
-| `compiler/src/main.rs`: `draw_pages` | | `mote build`, for a program drawn ahead with no back end of its own (`Output::drawn`): the back end just built run at a free port, each written-out route asked for, and what it sent written as that address's `index.html`; the page as built kept as `server/index.html` (which `serve.mote` then draws from). |
+| `compiler-fl/cli_ops.fl`: `draw_pages` | | `mote build`, for a program drawn ahead with no back end of its own (`drawn`, on what `compile` gives): the back end just built run at a free port, each written-out route asked for, and what it sent written as that address's `index.html`; the page as built kept as `server/index.html` (which `serve.mote` then draws from). |
 | `server/aheadwork.mote` | `AHW` | That process: the page's script run in a context of its own (`node:vm`) against the stand-in, until at rest or the limit; its `fetch` and its `WebSocket` are messages to the back end; a `Worker` of the page's is its script run there in a context of its own (with `DecompressionStream` stood in for over `node:zlib`, and compiled `WebAssembly` modules kept, for the batteries). |
 
 ### Rows, not lists
@@ -304,15 +303,15 @@ before: the pieces are parts of their own, and the back end's is put in front of
 needs from outside it.
 
 - **The compiler.** The checker types the read `T?[]` and holds it to what it needs
-  (`types.rs`, `window_checks`: `H327`–`H332`). `emit.rs` writes `WV(…)` for it in place of
-  `LV(…)` and notes its name; `view.rs` writes a `for … virtual` over that name with its row
+  (`ty_model_q.fl`, `window_checks`: `H327`–`H332`). `emit_expr.fl` writes `WV(…)` for it in place of
+  `LV(…)` and notes its name; `view.fl` writes a `for … virtual` over that name with its row
   fn wrapped, `WVD($xs, row)` (each row it makes tells the value its place while it is
   drawn), and its key wrapped, `WVK($xs, key, measured)` (a place not come yet has a key of
   its own, by its place; in a list whose rows are measured, a row just come to a place keeps
   that key for the one drawing it comes in, `fresh`, so that the list, which holds the row at
   the top of its view still by its key, holds it there; a moment after it is drawn again
   under its own). A
-  page that has `WV` has its back end call `WINS()` before it starts (`build.rs`).
+  page that has `WV` has its back end call `WINS()` before it starts (`build.fl`).
 - **What both hold** (`shared/window.mote`, `WINM`): the count `n`, and the places held,
   `held`, each `{i, row, ord}` (`ord`: the row's order field and key). The order is the field
   and then the key, so a row's place among the held ones is told from its two values
@@ -357,7 +356,7 @@ needs from outside it.
 `T.add`, `T.set` and `T.del` in a page, for a model the back end keeps
 ([models.md](models.md#a-write-shows-at-once)). The pieces:
 
-- **The compiler** (`emit.rs`, `at_once`) decides at each call whether the
+- **The compiler** (`emit_gen.fl`, `g_at_once`) decides at each call whether the
   write is one the page can show: not under `confirmed` (the call, the
   model, `app … writes=confirmed`), not in a `fn` that passes its failure
   on, not where the row is used after a `server before` hook may have
@@ -365,7 +364,7 @@ needs from outside it.
   `MW("T","add",[args],$action,late)` in place of `RPC("T.add",[args])`:
   `$action` is the action the call stands in, `late` the `else` beside it
   as a fn of the failure. The page is told the model's key and what fills
-  its fields (`MWS({…})`, from `model::page_data`: nothing hidden, no rule).
+  its fields (`MWS({…})`, from `page_data`, `model_sql.fl`: nothing hidden, no rule).
 - **`MW`** (`page/writes.mote`) keeps one record for each row with a write
   not yet answered: `base`, the row as the back end last said it was, and
   `ops`, the writes in order. What the page shows of the row is `base`
@@ -401,38 +400,38 @@ needs from outside it.
 
 ## Batteries
 
-A battery is a piece of Mote's standard library written in Rust and run as
+A battery is a piece of Mote's standard library written in Flint and run as
 wasm: `argon2`, `mlkem`, `pow`, `zip`, `img`, `mp4`, `aud`, `scan`, `search`, `syntax`,
-`font`, `xlsx`, `pdf`, `re`, `plot`, `layouts`, `html`, `charsets`. (`batteries/flate/` is not one: it is the inflate and deflate that
+`grammar`, `font`, `xlsx`, `pdf`, `re`, `plot`, `layouts`, `html`, `charsets`. (`batteries/flate/` is not one: it is the inflate and deflate that
 `zip`, `img`, `font` and `pdf` share; `pdf` takes `font`'s reading of a font
-file, `batteries/font/face.rs` and its parts, by `#[path]` too.)
+file, `batteries/font/base.fl` and its parts, with `use` too.)
 
-**Built.** `compiler/build.rs` compiles each `batteries/<name>/lib.rs` with
-`rustc` alone (`--target wasm32-unknown-unknown`, no crate, no `std`) and
-leaves `<name>.wasm` in the build's output folder. `batteries/rt.rs`,
-`include!`d by each, is the allocator and the calls that carry data in and
-out: the page writes input into memory from `alloc`, calls the battery's
-entry, and reads the result at `out_ptr()` for `out_len()` bytes; `reset`
-frees everything. A battery's pure core (`core.rs`) is also compiled into
-the compiler's unit tests (`#[path]` in `main.rs`), where it is tested
-natively.
+**Built.** `./build.sh` compiles each `batteries/<name>/lib.fl` with `flint`
+alone (`--target wasm32 -Oz`) and leaves `<name>.wasm` in `build/wasm`.
+`batteries/rt.fl`, which each takes with `use "pkg:rt/rt.fl"`, is the
+allocator and the calls that carry data in and out: the page writes input
+into memory from `alloc`, calls the battery's entry, and reads the result at
+`out_ptr()` for `out_len()` bytes; `reset` frees everything. A battery's own
+tests are `test` blocks in its files (`flint test batteries/mlkem/lib.fl`),
+and `bun tests/battery_cases/run.mjs` holds all of them to written answers
+([testing.md](testing.md)).
 
-**Carried.** `build.rs` holds each wasm with `include_bytes!`. When a
-program uses a battery (`g.batteries` in `emit.rs`), the page is handed it
-beside the battery's driver (`worker` in `finish`), in one of two ways
-(`Carry` in `build.rs`):
+**Carried.** `runtime_embed.fl` holds each wasm with `@embed_bytes`, as it is
+and deflated. When a
+program uses a battery (`g_battery` in `emit_gen.fl`), the page is handed it
+beside the battery's driver (`worker_setup` in `build_page.fl`), in one of two
+ways (`Carry` in `build_rt.fl`):
 
 - **As a file of the build** (`mote build`, `mote dev`). The wasm is written
-  once, as it is, at `assets/<battery>.<hash>.wasm` (`batteries()` in
-  `build.rs`: the first eight digits of its contents' hash, as an asset's
+  once, as it is, at `assets/<battery>.<hash>.wasm` (`build_rt.fl`: the first eight digits of its contents' hash, as an asset's
   name has, so the back end and any host that knows the convention send it
   to be kept for good), and the page carries only that path:
   `WK([…fns],{IM,IMW:"assets/img.1a2b3c4d.wasm",WX})`. Nothing of a battery
   is in the page, and none is fetched until something calls it. The files
   are in the service worker's list, so an installed app has them offline;
-  with a back end a `.gz` is written beside each (`ops::zips`); `mote dev`
+  with a back end a `.gz` is written beside each (`zips`, `ops.fl`); `mote dev`
   writes nothing and answers the path from the compiler's own copy
-  (`battery_at`).
+  (`battery_at_path`).
 - **Inside the page** (`mote build --single`, which is one file and opens
   from `file://`, where nothing can be fetched; and `mote test`): deflated,
   as base64, `IMW:"…"`.
@@ -464,19 +463,18 @@ not be reached for), is forgotten, and is asked for again by the next call.
 
 **On the back end** there is no pool: `runtime/server/batteries.mote` runs
 the same wasm in place. `search`, `syntax`, `font`, `zip`, `img`, `xlsx`, `pdf`, `argon2`, `mlkem`, `pow` and `html` are offered there
-(`finish` in `build.rs` lists them).
+(`server_battery_prefix` in `build_rt.fl` lists them).
 
 **`re` is called where it is used**, not in a worker: a pattern runs in a
-derive or a binding, where nothing may wait. `batteries/re/core.rs` is the
-engine (also compiled into the compiler, which reads a written-out pattern
-with it: `types/re.rs`, H300 to H303, and into any battery that wants it:
-`#[path = "../re/core.rs"] mod re;`); `batteries/re/lib.rs` is its wasm
+derive or a binding, where nothing may wait. `batteries/re/parse.fl` and `vm.fl` are
+the engine (also compiled into the compiler, which reads a written-out pattern
+with it: `ty_io.fl`, H300 to H303, and into any battery that wants it:
+`use "../re/vm.fl"`); `batteries/re/lib.fl` is its wasm
 interface, with an allocator of its own that gives memory back, since the
 compiled patterns and the last text stay between calls. Part `RE`
 (`runtime/shared/patterns.mote`) drives it. Its Unicode tables are
-`batteries/re/tables.rs`, written by `tools/re-tables.mjs` from Node's own
-RegExp; `tests/re_table.mjs` writes the cases the engine is held to (`cargo
-test re_`), and `tests/re_diff.mjs` holds the runtime part to the host's
+`batteries/re/tables.bin`, written by `tools/re-tables.mjs` from Node's own
+RegExp; `tests/re_table.mjs` holds the engine to JavaScript's own answers, and `tests/re_diff.mjs` holds the runtime part to the host's
 RegExp on random patterns.
 
 Where the engine comes from depends on the build, as for the others:
@@ -487,7 +485,7 @@ Where the engine comes from depends on the build, as for the others:
 - In a page of `mote build` or `mote dev` it is a file like any battery,
   `assets/re.<hash>.wasm`, and `REW` is its path. A pattern cannot wait for
   a fetch, so the engine is brought **before any code that can run a pattern
-  runs**, and `compiler/src/lazy.rs` works out where that is, from the
+  runs**, and `compiler-fl/lazy.fl` works out where that is, from the
   program's names alone:
   - *The page's own lines run one* (a top-level `state`, `derive` or
     `resource`, a model's `check`, the markup outside every component, a fn
@@ -497,7 +495,7 @@ Where the engine comes from depends on the build, as for the others:
     its script begins with `await REP();`.
   - *Only components do.* A component whose own code can run a pattern (its
     declarations, its markup, its handlers, the fns they call) is drawn
-    under the engine's arrival: where one is written, `view.rs` writes
+    under the engine's arrival: where one is written, `view.fl` writes
     `I(parent,REQ,…)`, an `if` on `REQ()`, which is true at once when the
     engine is here, and otherwise asks for it and turns true when it
     arrives. Nothing of the component runs before. A component that only
@@ -523,35 +521,34 @@ Where the engine comes from depends on the build, as for the others:
 
 **The charsets battery is placed as `re` is.** `b.text(label)` with a
 legacy multi-byte set (Shift_JIS, GBK, Big5, …) reads it with
-`batteries/charsets` (the WHATWG Encoding Standard's decoders, `core.rs`,
-over its index files: `tables.rs`, written by `tools/charset-tables.mjs` as
-runs of pointers in LEB128 and base64, read back when the battery is
-compiled, written out into memory of its own the first time an encoding is
+`batteries/charsets` (the WHATWG Encoding Standard's decoders, `lib.fl`,
+over its index files: `tables.bin`, written by `tools/charset-tables.mjs` as
+runs of pointers in LEB128, embedded in the battery, written out into memory of its own the first time an encoding is
 asked for). Such a read cannot wait either, so the compiler marks every
 `b.text` whose label is not written out as another set's (`TXB`,
-`lazy::label_may_be_multibyte`), and `lazy::charsets` places the battery as
-`lazy::re` places the engine: `await CSP();` at the page's start (and a
+`label_may_be_multibyte`, `lazy.fl`), and `lazy.fl` places the battery as it
+places the engine: `await CSP();` at the page's start (and a
 `preload` link) where the page's own lines can read one, `I(…,CSQ,…)` around
 a component that can (`()=>REQ()&CSQ()` for one that needs both), `CSP();`
 in one that draws such a component. A call the page makes of an `off fn` that can read one
-(`lazy::charsets_fns`) first has the worker ask the page for the file
+first has the worker ask the page for the file
 (`CSR`, by `WX`): the fn's entry in the worker's table is wrapped (`CSRW`,
-built in `finish`), so the fn itself, which other fns in the worker call
+built in `build_page.fl`), so the fn itself, which other fns in the worker call
 as it is, is not made to wait. On the back end it is carried
 inside, deflated (`const CSW="…"` from `runtime_for`), and made at the first
 read. The runtime's `if CHARSETS` (part TXC) is turned on only for a side
 whose runtime has `TXB`, so a program that reads none of these is built as it
-was. Its tests: `compiler/src/tests_charsets.rs` (the decoders natively, and
-the builds) and `tests/all.sh real_charsets`.
+was. Its tests: `tests/battery_cases/` (the decoders) and `tests/all.sh
+real_charsets`.
 
 **Charts keep their data.** `plot` (and `layouts`, the same code built with
 `--cfg rare`: the rarer charts and the tree and flow layouts) is driven not by
 the pool but by a worker of the charts' own (`runtime/page/chart.mote`, part
 `CH`, which makes it from `chartServe`'s text), because a chart's columns stay
 in the battery between calls: a frame is sent once, and then only views are
-asked for. Its allocator gives memory back (`batteries/plot/wasm.rs`). The
+asked for. Its allocator gives memory back (`batteries/plot/store.fl`). The
 compiler hands both over as `CHI("…","…")` (paths or base64, as above), the
-second only where the program names a rarer chart (`tables::chart_rare`); the
+second only where the program names a rarer chart (`chart_rare`, `tables.fl`); the
 worker asks the page for a file the same way the pool's do, when a chart first
 needs it. [charts.md](charts.md).
 
@@ -563,8 +560,7 @@ fetched when a database is first opened: `SQI("assets/sqlite.….js","assets/sql
 
 `tests/expect/real_batteries.txt` is the record of all this as a browser
 sees it (what the page holds, what it asks for and when, a file that is
-gone, offline, `--single`, drawn ahead); `compiler/src/tests_batteries.rs`
-holds the compiler's side.
+gone, offline, `--single`, drawn ahead).
 
 **A page drawn ahead** (`render=ahead`) runs the same script in the back
 end's drawing process, where a battery's file is fetched from the back end
@@ -597,43 +593,43 @@ part SLG
 
 Check it alone: `MOTE_RUNTIME=$PWD/runtime mote runtime | grep SLG`.
 
-**2. The type.** In `compiler/src/types.rs`, in `Checker::call`, among the
-namespaces (beside `("re", "test")`):
+**2. The type.** In `compiler-fl/ty_calls.fl`, in `ns_call`, among the
+namespaces (beside `"zip"`):
 
 ```rust
 // `slug.make(text)`: a text as part of an address.
-("slug", "make") => {
-    match args.first() {
-        Some(a) => {
-            self.fit(a, &Y::Str, "the text `slug.make` takes");
-        }
-        None => self.err(p, "H064", "`slug.make` takes a text", None),
-    }
-    Y::Str
-}
-("slug", _) => {
-    self.err(p, "H063", &format!("slug has no `{m}`"), Some("slug has make"));
-    Y::Unknown
+if dg::slice_eq(g, "slug") {
+  if dg::slice_eq(m, "make") {
+    if argc > 0 { let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, 0), ta::TY_STR, "the text `slug.make` takes") }
+    else { tc::c_err(inout c, p, "H064", "`slug.make` takes a text", "") }
+    return ta::TY_STR
+  }
+  let mut msg = StrBuf::new(); msg.push_str("slug has no `"); msg.push_str(m); msg.push_byte(96)
+  tc::c_err(inout c, p, "H063", msg.as_slice(), "slug has make"); msg.free()
+  return ta::TY_UNKNOWN
 }
 ```
 
-Without this the call still compiles, as `json`, unchecked. The second arm
-is what makes `slug.nope()` an error with the list of what there is.
+`g` is the namespace, `m` the method, `p` the place. Without this the call
+still compiles, as `json`, unchecked. What follows the first `if` is what
+makes `slug.nope()` an error with the list of what there is.
 
-**3. The call.** In `compiler/src/emit.rs`, in `Gen::call`, among the
-namespaces (beside `if ns == "re"`):
+**3. The call.** In `compiler-fl/emit_ns_web.fl`, in `emit_ns_web`, among the
+namespaces (beside `"re"`):
 
 ```rust
-if ns == "slug" && self.lookup(ns).is_none() {
-    self.u("SLG");
-    return format!("SLG({})", self.args(args));
+if dg::slice_eq(ns, "slug") {
+  eg::g_u(inout g, "SLG")
+  let mut o = StrBuf::new(); o.push_str("SLG("); o.push_str(aj.as_slice()); o.push_byte(41)
+  return res_ok(move o)
 }
 ```
 
-`self.u("SLG")` is what puts the part in the page. `self.lookup(ns).is_none()`
-lets a program still have a variable of its own called `slug`.
+`g_u` is what puts the part in the page; `aj` is the arguments, written out.
+A program may still have a variable of its own called `slug`: a name of the
+program's is looked for before this is reached.
 
-Build the compiler, then:
+Build the compiler (`./build.sh compiler`), then:
 
 ```mote
 state title = "Red Oak Door!"
@@ -645,31 +641,31 @@ server fn onBack(t: string): string
 
 **If the call waits or can fail**, three more things:
 
-- Its type is `Y::Fail(Box::new(…))`, so callers must settle it.
-- The emitted call goes through `self.wait(…)`, which `await`s it and
+- Its type is `ta::ty_fail(inout c.ta, …)`, so callers must settle it.
+- The emitted call goes through `g_wait(inout g, …)`, which `await`s it and
   refuses it in a binding (`H082`).
-- Add the namespace to the list in `find_async` (`emit.rs`), so the fns and
+- Add the namespace to the list in `emit_scan.fl` (`find_async`'s), so the fns and
   actions that call it are known to wait.
 
 **If it is a battery**, also:
 
-- `batteries/<name>/lib.rs` (include `../rt.rs`), and its name and
-  optimisation level in the list in `compiler/build.rs`;
-- an `include_bytes!` constant in `build.rs`, and a row in the list in
-  `finish`'s `worker` closure (`("name", "XX", NAME)`), and in the back
-  end's list if it runs there;
+- `batteries/<name>/lib.fl` (`use "pkg:rt/rt.fl"`), which `build.sh` finds by
+  itself, and its name in the list in `compiler-fl/gen_embed.mjs`;
+- its name in `battery_name_at` (`build_rt.fl`), its name and its part in
+  `worker_setup` (`build_page.fl`), and in `server_battery_prefix`
+  (`build_rt.fl`) if it runs on the back end;
 - a driver part `XX needs WX` in `runtime/page/batteries.mote` (or
   `shared/` for both sides);
-- in `Gen::call`: `self.u("XX"); self.off_used = true;
-  self.batteries.insert("name");` and
-  `self.wait(format!("W(\"XX\",[{op},{a}]{k})"))`;
-- in `moves.rs`, `battery`, if its first argument is large data that may be
+- where the call is written (`emit_ns_media.fl` has the others):
+  `eg::g_u(inout g, "XX"); g.off_used = true; eg::g_battery(inout g, "name")`,
+  and `g_wait` around `W("XX",[op,…])`;
+- in `moves.fl`, `is_battery`, if its first argument is large data that may be
   moved.
 
 **Then, always:**
 
-- a unit test in `compiler/src/tests.rs` (`ok(…)` for the output, `ids(…)`
-  for the refusal) and a browser test ([testing.md](testing.md#writing-a-test));
+- a `test` block beside the code where a fn can be tried alone
+  (`flint test compiler-fl/main.fl`), and a browser test ([testing.md](testing.md#writing-a-test));
 - the name in the editor grammar's namespace list
   (`tools/vscode-mote/syntaxes/mote.tmLanguage.json`);
 - the docs: a section on the namespace's page, a row in the
@@ -683,32 +679,32 @@ server fn onBack(t: string): string
 Write `part NAME needs …` in the file where it belongs (or a new `.mote`
 file under `runtime/page`, `shared` or `server`: every file there is read).
 Give what compiled pages call an `as` name. Make the compiler ask for it
-with `self.u("NAME")` wherever it emits a call to it. (A build that calls the
+with `g_u(inout g, "NAME")` wherever it emits a call to it. (A build that calls the
 name without the part is refused, `H535`. A plain fn nothing reaches is
 written only to be checked, and thrown away with all it told the build to
-carry: `Gen::kept`, `Gen::keep`; a new flag or list of `Gen`'s that says what
+carry: `g_kept`, `g_keep`; a new flag or list of `Gen`'s that says what
 the page's start writes belongs in those.) A part that reads
-another part's names must reach it through `needs` (or `uses`), or `sys.rs`
+another part's names must reach it through `needs` (or `uses`), or `sys.fl`
 refuses it.
 
 What only some builds are to carry (and the rest not one byte of) is
 written under `if STRICT` or `if ASK`, which are settled when a program is
-built ([the dialect](../runtime/README.md#the-dialect); `sys::pick`): the
+built ([the dialect](../runtime/README.md#the-dialect); `compiler-fl/sys.fl`): the
 runtime's other way of writing styles under `policy=strict`, the headers a
 back end then sends.
 
 ### Adding a tag, an attribute, a style, an event
 
-`compiler/src/tables.rs` is the vocabulary: `tag`, `HTML_ATTRS`, `CSS` and
+`compiler-fl/tables.fl` is the vocabulary: `tag`, `HTML_ATTRS`, `CSS` and
 `CSS_FAMILIES`, `event`, `role`, `UNITLESS`, `habit` (what people coming
 from elsewhere write, and Mote's word for it). An event that hands its
-handler something also needs its payload in `types.rs` (`Checker::payload`)
-and in `view.rs` (`Dyn::Event` in `Gen::el`).
+handler something also needs its payload in `ty_events.fl` (`event_payload`)
+and in `view.fl` (`v_el`).
 
 ### Adding a widget
 
-A row in `tables::widget` (the tag, its runtime part, its typed
-attributes), the tag in `tables::tag`, and the part in `runtime/page/`: a
+A row in `widget_sec`, `tables.fl` (the tag, its runtime part, its typed
+attributes), the tag in `tag`, and the part in `runtime/page/`: a
 fn `(element, gets, sets)` where `gets` has a getter per attribute the page
 gave and `sets` a setter per attribute it can write back. See
 [widgets.md](widgets.md).
@@ -716,21 +712,20 @@ gave and `sets` a setter per attribute it can write back. See
 ### Adding a kit component
 
 Write it in the right `kit/*.mote` file. It is ordinary Mote; it sees only
-its props. A new file must be added to `KIT` in `build.rs`.
+its props. A new file must be added to the kit's list in `compiler-fl/gen_embed.mjs`.
 See [kit.md](kit.md#where-a-new-component-goes).
 
 ### Adding a diagnostic
 
-`self.err(pos, "H0xx", "what is wrong", Some("what to write instead"))`.
+`tc::c_err(inout c, pos, "H0xx", "what is wrong", "what to write instead")`.
 Take the next free id in the range for its kind
 ([cli.md](cli.md#the-ids)); ids are stable and are never reused. Say what
 is wrong in one line and give the fix as text to write.
 
 ## Conventions
 
-- `cargo fmt` in `compiler/` (its `rustfmt.toml`) before handing work over.
-- No crates: the compiler and the batteries use the standard library (or
-  `core` and `alloc`) alone.
+- No dependencies: the compiler and the batteries use Flint's standard
+  library alone.
 - Comments say what a thing is and why, in plain sentences; each runtime
   part and each module starts with one.
 - The compiler binary is shared by everything in the repository (tests,
@@ -740,23 +735,23 @@ is wrong in one line and give the fix as text to write.
 
 | File | Lines of thought |
 |---|---|
-| `compiler/src/main.rs` | The command line. |
-| `compiler/src/build.rs` | The whole pipeline (`compile`, `finish`), files and packages, the kit, choosing runtime parts, the back end's module. |
-| `compiler/src/lex.rs`, `parse.rs`, `ast.rs` | Text to tree. |
-| `compiler/src/types.rs` | The checker and the standard library's signatures. |
-| `compiler/src/emit.rs` | Logic to JavaScript; atomic CSS (`Css`); workers, waiting, the back end's split. |
-| `compiler/src/view.rs` | Markup to HTML and DOM code. |
-| `compiler/src/tables.rs` | The vocabulary. |
-| `compiler/src/model.rs` | Models: what a declaration means, rules as data, tables, `schema.lock` and what a change asks of a database ([models.md](models.md)). |
-| `compiler/src/moves.rs`, `perf.rs` | Moves to workers; `--perf`. |
-| `compiler/src/openapi.rs` | `api Name from "spec.json"`: an OpenAPI 3 file made into Mote source (shapes, a call fn, a fn an operation), parsed in `build.rs` `load` as though a file of it were used; `mote api expand` prints it ([services.md](services.md#a-service-with-an-openapi-file)). |
-| `compiler/src/access.rs` | `mote check --access`: who may do what ([back-end.md](back-end.md#who-may-do-what)). |
-| `compiler/src/agents.rs` | Pages for agents. |
-| `compiler/src/assets.rs`, `icons.rs`, `pwa.rs` | Assets, icons, what makes a build installable. |
-| `compiler/src/policy.rs` | How a build is delivered ([delivery.md](delivery.md)): SHA-256, `build.txt` and the build's hash, the strict policy read off the page as built, `_headers`. |
-| `compiler/src/dev.rs` | `mote dev`, `mote serve`. |
-| `compiler/src/sys.rs` | The runtime dialect's compiler. |
-| `compiler/src/diag.rs` | Diagnostics. |
-| `compiler/src/srcmap.rs` | Source maps: the marks, taken out, and the maps' JSON. |
-| `compiler/src/jscheck.rs` | What the build wrote, read back: the names it calls, brackets, `await` where it may wait. |
-| `compiler/src/tests.rs` | Unit tests. |
+| `compiler-fl/main.fl` | The command line. |
+| `compiler-fl/build*.fl` | The whole pipeline (`compile`, `finish`), files and packages, the kit, choosing runtime parts, the back end's module. |
+| `compiler-fl/lex.fl`, `parse.fl`, `ast.fl` | Text to tree. |
+| `compiler-fl/types.fl`, `ty_*.fl` | The checker and the standard library's signatures. |
+| `compiler-fl/emit*.fl` | Logic to JavaScript; atomic CSS (`Css`); workers, waiting, the back end's split. |
+| `compiler-fl/view*.fl` | Markup to HTML and DOM code. |
+| `compiler-fl/tables.fl` | The vocabulary. |
+| `compiler-fl/model*.fl` | Models: what a declaration means, rules as data, tables, `schema.lock` and what a change asks of a database ([models.md](models.md)). |
+| `compiler-fl/moves.fl`, `perf.fl` | Moves to workers; `--perf`. |
+| `compiler-fl/openapi.fl` | `api Name from "spec.json"`: an OpenAPI 3 file made into Mote source (shapes, a call fn, a fn an operation), parsed in `build_load.fl` `load_program` as though a file of it were used; `mote api expand` prints it ([services.md](services.md#a-service-with-an-openapi-file)). |
+| `compiler-fl/access*.fl` | `mote check --access`: who may do what ([back-end.md](back-end.md#who-may-do-what)). |
+| `compiler-fl/agents.fl` | Pages for agents. |
+| `compiler-fl/assets.fl`, `icons.fl`, `pwa.fl` | Assets, icons, what makes a build installable. |
+| `compiler-fl/policy.fl` | How a build is delivered ([delivery.md](delivery.md)): SHA-256, `build.txt` and the build's hash, the strict policy read off the page as built, `_headers`. |
+| `compiler-fl/dev.fl` | `mote dev`, `mote serve`. |
+| `compiler-fl/sys.fl` | The runtime dialect's compiler. |
+| `compiler-fl/diag.fl` | Diagnostics. |
+| `compiler-fl/srcmap.fl` | Source maps: the marks, taken out, and the maps' JSON. |
+| `compiler-fl/jscheck.fl` | What the build wrote, read back: the names it calls, brackets, `await` where it may wait. |
+| `tests/programs.mjs`, `tests/battery_cases/` | Small programs and the batteries' calls, held to written answers. |

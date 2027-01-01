@@ -1,4 +1,4 @@
-// Writes batteries/html/entities.rs: the named character references of HTML
+// Writes batteries/html/entities.bin: the named character references of HTML
 // (`&amp;`, `&nbsp`, `&NotNestedLessLess;`, …), from the list the HTML standard
 // publishes, https://html.spec.whatwg.org/entities.json, which this script is
 // handed as a file (it downloads nothing):
@@ -8,7 +8,12 @@
 //
 // What it writes: every name without its `&` (with its `;` where it has one; a
 // few old names are also listed without it), sorted by its bytes, each with the
-// text it stands for, so that the battery can look a name up by halves.
+// text it stands for, so that the battery (entities.fl) can look a name up by
+// halves. Numbers are little-endian:
+//
+//   u32                how many names there are
+//   u32, u16, u16      for each: where it is in the file, its length, its text's length
+//   the names, in UTF-8, each followed at once by its text
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,15 +28,15 @@ const list = JSON.parse(readFileSync(from, "utf8"));
 const names = Object.keys(list)
   .map((k) => k.slice(1))
   .sort((a, b) => (Buffer.compare(Buffer.from(a), Buffer.from(b))));
-const rust = (s) =>
-  [...s].map((c) => {
-    const n = c.codePointAt(0);
-    return n < 0x20 || n > 0x7e || c === '"' || c === "\\" ? `\\u{${n.toString(16)}}` : c;
-  }).join("");
-let out = `// Written by tools/html-entities.mjs from the HTML standard's entities.json: do not edit.
-// Every named character reference, without its \`&\`, sorted by its bytes, and what it stands for.
-pub static ENTITIES: &[(&str, &str)] = &[\n`;
-for (const n of names) out += `    ("${n}", "${rust(list["&" + n].characters)}"),\n`;
-out += "];\n";
-writeFileSync(join(here, "../batteries/html/entities.rs"), out);
-console.log(`batteries/html/entities.rs: ${names.length} names`);
+const entries = names.map((n) => [Buffer.from(n), Buffer.from(list["&" + n].characters)]);
+const head = Buffer.alloc(4 + entries.length * 8);
+head.writeUInt32LE(entries.length, 0);
+let at = head.length;
+entries.forEach(([name, text], i) => {
+  head.writeUInt32LE(at, 4 + i * 8);
+  head.writeUInt16LE(name.length, 8 + i * 8);
+  head.writeUInt16LE(text.length, 10 + i * 8);
+  at += name.length + text.length;
+});
+writeFileSync(join(here, "../batteries/html/entities.bin"), Buffer.concat([head, ...entries.flat()]));
+console.log(`batteries/html/entities.bin: ${names.length} names, ${at} bytes`);

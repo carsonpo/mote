@@ -549,13 +549,13 @@ brief list here. Painting on pixels (`paint.*`) is
 
 | What | Where |
 |---|---|
-| `surface`, `draw=`, `animate=`, `gl` | `compiler/src/view.rs`: `Gen::el` (the `surface` branch) |
-| `draw.*`, `gl.*` names | `compiler/src/types.rs`: `Checker::call`; `compiler/src/emit.rs`: `Gen::call` |
+| `surface`, `draw=`, `animate=`, `gl` | `compiler-fl/view.fl`: `v_el` (the `surface` branch) |
+| `draw.*`, `gl.*` names | `compiler-fl/ty_expr.fl`: `check_call`; `compiler-fl/emit_expr.fl`: `g_call` |
 | The 2D pen | `runtime/page/surface.mote`: part `SF` (`ink` is fills, `mood` opacity, blend and shadow) |
 | Layers, `draw.read`, `draw.picture` | `runtime/page/surface.mote`: part `SFL` |
-| Typing on a surface | `runtime/page/surface.mote`: part `SFT`; `compiler/src/view.rs` (`typed`, `composing`, `caret`) |
+| Typing on a surface | `runtime/page/surface.mote`: part `SFT`; `compiler-fl/view.fl` (`typed`, `composing`, `caret`) |
 | WebGL | `runtime/page/surface.mote`: part `GLS` (`block` reads back; `away` is `gl.pen`; `filter`) |
-| Boxes | `runtime/page/boxes.mote`; attributes checked in `compiler/src/types.rs`, `Checker::el` |
+| Boxes | `runtime/page/boxes.mote`; attributes checked in `compiler-fl/ty_view.fl`, `check_el` |
 | The lit picture | `runtime/page/trace.mote` |
-| `three.*`, `canvas scene=` | `runtime/page/three.mote`; `compiler/src/types.rs` and `emit.rs` (`three`) |
+| `three.*`, `canvas scene=` | `runtime/page/three.mote`; `compiler-fl/ty_calls.fl` and `emit_ns_media.fl` (`three`) |
 | Recorded behaviour | `tests/surface`, `tests/draw2`, `tests/glread`, `tests/boxes`, `examples/playground/pages/surface.mote`, `charts.mote`, `boxes.mote` |

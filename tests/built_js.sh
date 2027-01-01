@@ -2,7 +2,7 @@
 # Every program in the repository built, and every script of every build read by Node: the
 # compiler's output, held to what a browser and Bun accept, over all of it at once. Each build
 # also reads back what it wrote itself (`mote build` refuses a script that calls a part of the
-# runtime it does not carry, H535, or that would not load, H536: compiler/src/jscheck.rs); this
+# runtime it does not carry, H535, or that would not load, H536: compiler-fl/jscheck.fl); this
 # is the slower, surer check, Node's own parser, for the test suite and not for each build.
 #
 #   tests/built_js.sh [work folder]
@@ -17,11 +17,11 @@
 # script Node does not read, with what it said. Nothing else: then "every script reads". How many
 # were built and read, and the programs that do not build on their own (one that needs its test's
 # set-up: refused for its own reasons, not this check's), are written to <work>/report.txt.
-# MOTE_BIN names the compiler (default compiler/target/release/mote); JOBS how many build at once.
+# MOTE_BIN names the compiler (default build/mote); JOBS how many build at once.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
-mote="${MOTE_BIN:-$root/compiler/target/release/mote}"
+mote="${MOTE_BIN:-$root/build/mote}"
 work="${1:-${TMPDIR:-/tmp}/mote-built-js}"
 jobs="${JOBS:-8}"
 rm -rf "$work"

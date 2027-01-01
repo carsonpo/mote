@@ -1,0 +1,771 @@
+// compiler-fl/access_look_a.fl — Access finding helpers and Look A / Look B checks.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rules.fl" as mr
+use "routes.fl" as rt
+use "c3.fl" as c3
+use "listen.fl" as ls
+use "access_who.fl" as aw
+use "access_dnf.fl" as ad
+use "access_shape.fl" as ash
+use "access_types.fl" as at
+use "access_direct.fl" as adr
+use "access_page.fl" as apg
+
+pub fn op_name_str(m: at::ModelRow, r: at::RuleRow) -> StrBuf with { Alloc } {
+  let mut s = StrBuf::new()
+  s.push_str(m.name.as_slice()); s.push_byte(46); s.push_str(r.op.as_slice())
+  if r.fields.len > 0 {
+    let j = mc::strbuf_join(r.fields.as_slice(), ", ")
+    s.push_str(" ("); s.push_str(j.as_slice()); s.push_byte(41)
+    j.free()
+  }
+  s
+}
+
+pub fn door_is_call(d: at::Door) -> bool {
+  let k = d.kind.as_slice()
+  dg::slice_eq(k, "fn") || dg::slice_eq(k, "live fn")
+}
+
+pub fn door_around(d: at::Door, model: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut said = Buf<StrBuf>::new()
+  if d.does.fails > 0 {
+    let mut f = StrBuf::new()
+    f.push_u64(d.does.fails as u64); f.push_str(" `fail` check")
+    if d.does.fails != 1 { f.push_byte(115) }
+    said.push(move f)
+  }
+  let mut wrote = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < d.does.ops.len {
+    if !dg::slice_eq(d.does.ops[i].model.as_slice(), model) && at::is_write_op(d.does.ops[i].op.as_slice()) {
+      aw::add_unique_sorted(inout wrote, d.does.ops[i].model.as_slice())
+    }
+    i = i + 1
+  }
+  if wrote.len > 0 {
+    let l = ash::list_str(wrote.as_slice(), 5)
+    let mut w = StrBuf::new(); w.push_str("writes "); w.push_str(l.as_slice()); l.free()
+    said.push(move w)
+  }
+  wrote.free()
+  if d.does.effects.len > 0 {
+    said.push(ash::list_str(d.does.effects.as_slice(), 4))
+  }
+  if said.len == 0 { said.free(); return mc::sb_of("nothing else") }
+  let res = mc::strbuf_join(said.as_slice(), "; ")
+  said.free()
+  res
+}
+
+pub fn touches_some(d: at::Does, most: usize) -> StrBuf with { Alloc } {
+  let mut parts = Buf<StrBuf>::new()
+  let mut pass: usize = 0
+  while pass < 2 {
+    let want_write = pass == 0
+    let word = if want_write { "writes" } else { "reads" }
+    let mut names = Buf<StrBuf>::new()
+    let mut i: usize = 0
+    while i < d.ops.len {
+      if at::is_write_op(d.ops[i].op.as_slice()) == want_write {
+        let t = d.ops[i].model.as_slice()
+        let mut has_plain = false
+        let mut j: usize = 0
+        while j < d.ops.len {
+          if dg::slice_eq(d.ops[j].model.as_slice(), t)
+            && at::is_write_op(d.ops[j].op.as_slice()) == want_write
+            && !d.ops[j].as_me
+          { has_plain = true; break }
+          j = j + 1
+        }
+        let mut nm = StrBuf::new()
+        nm.push_str(t)
+        if d.ops[i].as_me && !has_plain { nm.push_str(" (as me)") }
+        if !mc::strbuf_has(names.as_slice(), nm.as_slice()) { names.push(move nm) } else { nm.free() }
+      }
+      i = i + 1
+    }
+    if names.len > 0 {
+      let lim = if most < names.len { most } else { names.len }
+      let ls = ash::list_str(names.as_slice(), lim)
+      let mut p = StrBuf::new(); p.push_str(word); p.push_byte(32); p.push_str(ls.as_slice()); ls.free()
+      parts.push(move p)
+    }
+    names.free()
+    pass = pass + 1
+  }
+  let res = mc::strbuf_join(parts.as_slice(), " · ")
+  parts.free()
+  res
+}
+
+pub fn conj_has_own(wa: aw::WhoArena, c: ad::Conj) -> bool {
+  let mut k: usize = 0
+  while k < c.lits.len {
+    let l = c.lits[k]
+    if l.yes {
+      let lu = l.who as usize
+      if lu < wa.nodes.len && wa.nodes[lu].kind == aw::W_OWN { return true }
+    }
+    k = k + 1
+  }
+  false
+}
+
+pub fn dnf_all_own(wa: aw::WhoArena, cs: Slice<ad::Conj>) -> bool {
+  if cs.len == 0 { return false }
+  let mut i: usize = 0
+  while i < cs.len {
+    if !conj_has_own(wa, cs[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn rule_is_own(inout wa: aw::WhoArena, who: u32) -> bool with { Alloc } {
+  let dr = ad::dnf_of(inout wa, who, true, 0)
+  let res = dr.ok && dnf_all_own(wa, dr.clauses.as_slice())
+  dr.drop()
+  res
+}
+
+pub fn door_writes_model_op_direct(d: at::Door, model: Slice<u8>, op: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < d.does.ops.len {
+    if dg::slice_eq(d.does.ops[i].model.as_slice(), model)
+      && !d.does.ops[i].as_me
+      && dg::slice_eq(at::rule_of_op(d.does.ops[i].op.as_slice()), op)
+      && at::is_write_op(d.does.ops[i].op.as_slice())
+    { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn door_other_written_count(d: at::Door, model: Slice<u8>) -> usize with { Alloc } {
+  let mut others = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < d.does.ops.len {
+    if !dg::slice_eq(d.does.ops[i].model.as_slice(), model) && at::is_write_op(d.does.ops[i].op.as_slice()) {
+      aw::add_unique_sorted(inout others, d.does.ops[i].model.as_slice())
+    }
+    i = i + 1
+  }
+  let n = others.len
+  others.free()
+  n
+}
+
+pub fn door_secret_param(d: at::Door) -> StrBuf with { Alloc } {
+  let mut i: usize = 0
+  while i < d.params.len {
+    let pn = d.params[i].a.as_slice()
+    if ash::says_secret(pn) || dg::slice_eq(pn, "key") || dg::slice_eq(pn, "code") {
+      return mc::sb_of(pn)
+    }
+    i = i + 1
+  }
+  StrBuf::new()
+}
+
+pub linear struct ProofEntry {
+  pub model: StrBuf,
+  pub field: StrBuf,
+  pub fns: Buf<StrBuf>,
+}
+
+impl ProofEntry {
+  fn drop(move self) with { Alloc } {
+    self.model.free(); self.field.free(); self.fns.free()
+  }
+}
+
+pub fn proof_add(inout ps: Buf<ProofEntry>, model: Slice<u8>, field: Slice<u8>, fn_name: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < ps.len {
+    if dg::slice_eq(ps[i].model.as_slice(), model) && dg::slice_eq(ps[i].field.as_slice(), field) {
+      ps[i].fns.push(mc::sb_of(fn_name))
+      return
+    }
+    i = i + 1
+  }
+  let mut fs = Buf<StrBuf>::with_cap(1); fs.push(mc::sb_of(fn_name))
+  ps.push(ProofEntry { model: mc::sb_of(model), field: mc::sb_of(field), fns: fs })
+}
+
+pub fn proof_find(ps: Slice<ProofEntry>, model: Slice<u8>, field: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < ps.len {
+    if dg::slice_eq(ps[i].model.as_slice(), model) && dg::slice_eq(ps[i].field.as_slice(), field) { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub linear struct SeenMember {
+  pub name: StrBuf,
+  pub write: bool,
+  pub shapes: Buf<ash::Shape>,
+  pub own: bool,
+}
+
+impl SeenMember {
+  fn drop(move self) with { Alloc } { self.name.free(); self.shapes.free() }
+}
+
+pub fn shapes_list_eq(wa: aw::WhoArena, a: Slice<ash::Shape>, b: Slice<ash::Shape>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if !ash::shape_eq(wa, a[i], b[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn shapes_has(wa: aw::WhoArena, xs: Slice<ash::Shape>, s: ash::Shape) -> bool {
+  let mut i: usize = 0
+  while i < xs.len {
+    if ash::shape_eq(wa, xs[i], s) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn shape_lits_find(lits: Slice<ash::ShapeLit>, key: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < lits.len {
+    if dg::slice_eq(lits[i].key.as_slice(), key) { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn shape_narrower_than(wa: aw::WhoArena, sh: ash::Shape, base: ash::Shape) -> bool {
+  if !dg::slice_eq(sh.model.as_slice(), base.model.as_slice()) { return false }
+  if sh.pins.len != base.pins.len { return false }
+  let mut i: usize = 0
+  while i < sh.pins.len && i < base.pins.len {
+    if !dg::slice_eq(sh.pins[i].as_slice(), base.pins[i].as_slice()) { return false }
+    i = i + 1
+  }
+  if ash::shape_eq(wa, sh, base) { return false }
+  i = 0
+  while i < base.lits.len {
+    let k = base.lits[i].key.as_slice()
+    let si = shape_lits_find(sh.lits.as_slice(), k)
+    if si < 0 { return false }
+    let su = si as usize
+    if su >= sh.lits.len { return false }
+    if !shape_vals_subset(wa, sh.lits[su], base.lits[i]) { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn shape_vals_subset(wa: aw::WhoArena, sub: ash::ShapeLit, sup: ash::ShapeLit) -> bool {
+  let mut wi: usize = 0
+  while wi < sub.vals.len {
+    let mut hit = false
+    let mut vi: usize = 0
+    while vi < sup.vals.len {
+      if aw::val_eq(wa, sub.vals[wi], sup.vals[vi]) { hit = true; break }
+      vi = vi + 1
+    }
+    if !hit { return false }
+    wi = wi + 1
+  }
+  true
+}
+
+pub fn shape_lit_vals_text(wa: aw::WhoArena, sl: ash::ShapeLit) -> StrBuf with { Alloc } {
+  let mut s = StrBuf::new()
+  let k = sl.key.as_slice()
+  let mut i: usize = 0
+  while i < sl.vals.len {
+    if i > 0 { s.push_str(" or ") }
+    let vw = ad::val_words(wa, k, sl.vals[i])
+    s.push_str(vw.as_slice()); vw.free()
+    i = i + 1
+  }
+  s
+}
+
+pub fn beyond_lits(wa: aw::WhoArena, sh: ash::Shape, than: Slice<ash::ShapeLit>) -> Buf<at::PairStr> with { Alloc } {
+  let mut out = Buf<at::PairStr>::new()
+  let mut i: usize = 0
+  while i < sh.lits.len {
+    let k = sh.lits[i].key.as_slice()
+    let ti = shape_lits_find(than, k)
+    let mut same = false
+    if ti >= 0 {
+      let tu = ti as usize
+      if tu < than.len && ash::shape_vals_eq(wa, sh.lits[i].vals.as_slice(), than[tu].vals.as_slice()) {
+        same = true
+      }
+    }
+    if !same {
+      out.push(at::PairStr { a: mc::sb_of(k), b: shape_lit_vals_text(wa, sh.lits[i]) })
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub linear struct FloorEntry {
+  pub model: StrBuf,
+  pub lits: Buf<ash::ShapeLit>,
+}
+
+impl FloorEntry {
+  fn drop(move self) with { Alloc } { self.model.free(); self.lits.free() }
+}
+
+pub fn floor_entry_intersect(wa: aw::WhoArena, inout fl: FloorEntry, sh: ash::Shape) with { Alloc } {
+  let mut kept = Buf<ash::ShapeLit>::new()
+  let mut k: usize = 0
+  while k < fl.lits.len {
+    let key = fl.lits[k].key.as_slice()
+    let si = shape_lits_find(sh.lits.as_slice(), key)
+    if si >= 0 {
+      let su = si as usize
+      if su < sh.lits.len && ash::shape_vals_eq(wa, fl.lits[k].vals.as_slice(), sh.lits[su].vals.as_slice()) {
+        kept.push(shapelit_clone_a(sh.lits[su]))
+      }
+    }
+    k = k + 1
+  }
+  fl.lits.clear()
+  k = 0
+  while k < kept.len {
+    fl.lits.push(shapelit_clone_a(kept[k]))
+    k = k + 1
+  }
+  kept.free()
+}
+
+pub fn shapelit_clone_a(sl: ash::ShapeLit) -> ash::ShapeLit with { Alloc } {
+  let mut vs = Buf<aw::ValNode>::with_cap(sl.vals.len)
+  let mut vi: usize = 0
+  while vi < sl.vals.len { vs.push(sl.vals[vi]); vi = vi + 1 }
+  ash::ShapeLit { key: mc::sb_of(sl.key.as_slice()), vals: vs }
+}
+
+pub fn floor_update(wa: aw::WhoArena, inout floors: Buf<FloorEntry>, sh: ash::Shape) with { Alloc } {
+  let mut i: usize = 0
+  while i < floors.len {
+    if dg::slice_eq(floors[i].model.as_slice(), sh.model.as_slice()) {
+      floor_entry_intersect(wa, inout floors[i], sh)
+      return
+    }
+    i = i + 1
+  }
+  let mut ls = Buf<ash::ShapeLit>::with_cap(sh.lits.len)
+  let mut k: usize = 0
+  while k < sh.lits.len {
+    ls.push(shapelit_clone_a(sh.lits[k]))
+    k = k + 1
+  }
+  floors.push(FloorEntry { model: mc::sb_of(sh.model.as_slice()), lits: ls })
+}
+
+pub linear struct MoreGroup {
+  pub extra: StrBuf,
+  pub names: Buf<StrBuf>,
+}
+
+impl MoreGroup {
+  fn drop(move self) with { Alloc } { self.extra.free(); self.names.free() }
+}
+
+pub fn more_group_clone(g: MoreGroup) -> MoreGroup with { Alloc } {
+  let mut ns = Buf<StrBuf>::with_cap(g.names.len)
+  let mut t: usize = 0
+  while t < g.names.len { ns.push(mc::sb_of(g.names[t].as_slice())); t = t + 1 }
+  MoreGroup { extra: mc::sb_of(g.extra.as_slice()), names: ns }
+}
+
+pub fn more_group_set(inout dst: MoreGroup, src: MoreGroup) with { Alloc } {
+  dst.extra.clear(); dst.extra.push_str(src.extra.as_slice())
+  dst.names.clear()
+  let mut t: usize = 0
+  while t < src.names.len { dst.names.push(mc::sb_of(src.names[t].as_slice())); t = t + 1 }
+}
+
+pub fn more_add(inout mg: Buf<MoreGroup>, extra: Slice<u8>, name: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < mg.len {
+    if dg::slice_eq(mg[i].extra.as_slice(), extra) {
+      if !mc::strbuf_has(mg[i].names.as_slice(), name) { mg[i].names.push(mc::sb_of(name)) }
+      return
+    }
+    i = i + 1
+  }
+  let mut ns = Buf<StrBuf>::with_cap(1); ns.push(mc::sb_of(name))
+  mg.push(MoreGroup { extra: mc::sb_of(extra), names: ns })
+  let mut k = mg.len
+  while k > 1 {
+    let a = k - 2
+    let b = k - 1
+    if a < mg.len && b < mg.len && aw::slice_cmp(mg[a].extra.as_slice(), mg[b].extra.as_slice()) > 0 {
+      let g1 = more_group_clone(mg[a])
+      let g2 = more_group_clone(mg[b])
+      more_group_set(inout mg[a], g2)
+      more_group_set(inout mg[b], g1)
+      g1.drop(); g2.drop()
+    } else { break }
+    k = k - 1
+  }
+}
+
+pub fn conj_shapes(wa: aw::WhoArena, c: ad::Conj) -> Buf<ash::Shape> with { Alloc } {
+  let mut shs = Buf<ash::Shape>::new()
+  let mut k: usize = 0
+  while k < c.lits.len {
+    if c.lits[k].yes {
+      let sh = ash::shape_of(wa, c.lits[k].who)
+      if sh.ok { shs.push(move sh) } else { sh.drop() }
+    }
+    k = k + 1
+  }
+  shs
+}
+
+pub fn split_first_dot(s: Slice<u8>) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < s.len && s[i] != 46 { i = i + 1 }
+  if i <= s.len { s[0..i] } else { s }
+}
+
+pub fn split_first_dot_or_colon(s: Slice<u8>) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < s.len && s[i] != 46 && s[i] != 58 { i = i + 1 }
+  if i <= s.len { s[0..i] } else { s }
+}
+
+pub fn conj_is_neg_of_single(wa: aw::WhoArena, a: ad::Conj, b: ad::Conj) -> bool {
+  if a.lits.len != 1 || b.lits.len != 1 { return false }
+  let la = a.lits[0]
+  let lb = b.lits[0]
+  la.yes != lb.yes && aw::who_eq(wa, la.who, lb.who, 0)
+}
+
+pub fn look_a_model(
+  inout wa: aw::WhoArena,
+  m: at::ModelRow,
+  doors: Slice<at::Door>,
+  inout out: Buf<at::Look>,
+  inout both: Buf<StrBuf>,
+) with { Alloc } {
+  if m.readonly { return }
+  let mname = m.name.as_slice()
+  let mut lines = Buf<StrBuf>::new()
+  let mut about = Buf<StrBuf>::with_cap(1); about.push(mc::sb_of(mname))
+  let mut mixed = Buf<StrBuf>::new()
+  let mut past = Buf<StrBuf>::new()
+  let mut op_i: usize = 0
+  while op_i < 3 {
+    let op = if op_i == 0 { "add" } else if op_i == 1 { "change" } else { "remove" }
+    let mut r_idxs = Buf<usize>::new()
+    let mut ri: usize = 0
+    while ri < m.rules.len {
+      if dg::slice_eq(m.rules[ri].op.as_slice(), op) {
+        if !rule_is_own(inout wa, m.rules[ri].who) { r_idxs.push(ri) }
+      }
+      ri = ri + 1
+    }
+    if r_idxs.len > 0 {
+      let mut by_idxs = Buf<usize>::new()
+      let mut di: usize = 0
+      while di < doors.len {
+        if door_is_call(doors[di])
+          && !(doors[di].has_req && dg::slice_eq(doors[di].req.as_slice(), "peer"))
+          && door_writes_model_op_direct(doors[di], mname, op)
+          && door_other_written_count(doors[di], mname) < apg::MANY_MODELS
+        {
+          by_idxs.push(di)
+        }
+        di = di + 1
+      }
+      if by_idxs.len > 0 {
+        if mc::strbuf_has(m.asked.as_slice(), op) {
+          let mut bnames = Buf<StrBuf>::with_cap(by_idxs.len)
+          let mut bi: usize = 0
+          while bi < by_idxs.len {
+            let d_u = by_idxs[bi]
+            if d_u < doors.len { bnames.push(mc::sb_of(doors[d_u].name.as_slice())) }
+            bi = bi + 1
+          }
+          let bl = ash::list_str(bnames.as_slice(), 3)
+          let mut mx = StrBuf::new()
+          mx.push_str(mname); mx.push_byte(46); mx.push_str(op)
+          mx.push_str(" ("); mx.push_str(bl.as_slice()); mx.push_byte(41)
+          mixed.push(move mx)
+          bl.free(); bnames.free()
+        } else {
+          let mut ki: usize = 0
+          while ki < r_idxs.len {
+            let ru = r_idxs[ki]
+            if ru < m.rules.len {
+              let mut ln = StrBuf::new()
+              ln.push_str(op)
+              if m.rules[ru].fields.len > 0 {
+                let fj = mc::strbuf_join(m.rules[ru].fields.as_slice(), ", ")
+                ln.push_byte(32); ln.push_str(fj.as_slice()); fj.free()
+              }
+              let cl = ash::clip_text(m.rules[ru].text.as_slice(), 90)
+              ln.push_str(": open to a page under `"); ln.push_str(cl.as_slice()); ln.push_str("` (")
+              ln.push_str(m.rules[ru].at.as_slice()); ln.push_byte(41)
+              cl.free()
+              lines.push(move ln)
+            }
+            ki = ki + 1
+          }
+          let lim = if by_idxs.len < 4 { by_idxs.len } else { 4 }
+          let mut bi: usize = 0
+          while bi < lim && bi < by_idxs.len {
+            let du = by_idxs[bi]
+            if du < doors.len {
+              let mut ln = StrBuf::new()
+              ln.push_str("  `"); ln.push_str(doors[du].name.as_slice()); ln.push_str("` (")
+              if doors[du].has_req { ln.push_str("requires "); ln.push_str(doors[du].req.as_slice()) }
+              else { ln.push_str("no requires") }
+              ln.push_str(", "); ln.push_str(doors[du].at.as_slice())
+              ln.push_str(") does it for the page, and around the write: ")
+              let ar = door_around(doors[du], mname)
+              ln.push_str(ar.as_slice()); ar.free()
+              lines.push(move ln)
+              if !mc::strbuf_has(about.as_slice(), doors[du].name.as_slice()) {
+                about.push(mc::sb_of(doors[du].name.as_slice()))
+              }
+            }
+            bi = bi + 1
+          }
+          if by_idxs.len > 4 {
+            let mut ln = StrBuf::new()
+            ln.push_str("  and "); ln.push_u64((by_idxs.len - 4) as u64); ln.push_str(" more")
+            lines.push(move ln)
+          }
+          let mut ps = StrBuf::new()
+          ps.push_byte(96); ps.push_str(mname); ps.push_byte(46); ps.push_str(op); ps.push_byte(96)
+          past.push(move ps)
+        }
+      }
+      by_idxs.free()
+    }
+    r_idxs.free()
+    op_i = op_i + 1
+  }
+  if lines.len > 0 {
+    let pj = mc::strbuf_join(past.as_slice(), ", ")
+    let mut ln = StrBuf::new()
+    ln.push_str("no page code of this program asks for "); ln.push_str(pj.as_slice()); ln.push_str(" itself")
+    pj.free(); lines.push(move ln)
+    let mut bhooks = Buf<StrBuf>::new()
+    let mut hi: usize = 0
+    while hi < m.hooks.len {
+      if dg::slice_eq(m.hooks[hi].when.as_slice(), "before") {
+        let mut hs = StrBuf::new()
+        hs.push_str("before "); hs.push_str(m.hooks[hi].op.as_slice())
+        hs.push_str(" ("); hs.push_str(m.hooks[hi].at.as_slice())
+        if m.hooks[hi].refuses { hs.push_str(", can refuse") }
+        hs.push_byte(41)
+        bhooks.push(move hs)
+      }
+      hi = hi + 1
+    }
+    let mut hl = StrBuf::new()
+    if bhooks.len == 0 {
+      hl.push_byte(96); hl.push_str(mname)
+      hl.push_str("` has no `before` hook: a direct write meets the rule (and `check`s) and nothing else")
+    } else {
+      let hj = mc::strbuf_join(bhooks.as_slice(), ", ")
+      hl.push_str("a direct write does meet `"); hl.push_str(mname); hl.push_str("`'s hooks: "); hl.push_str(hj.as_slice())
+      hj.free()
+    }
+    bhooks.free(); lines.push(move hl)
+    let mut hd = StrBuf::new()
+    hd.push_byte(96); hd.push_str(mname)
+    hd.push_str("`: a page may write it directly, past the `server fn` that writes it")
+    out.push(at::Look {
+      kind: mc::sb_of("past-a-fn"), about: about, head: hd, lines: lines, parts: Buf<StrBuf>::new(),
+    })
+  } else {
+    lines.free(); about.free()
+  }
+  let mut mxi: usize = 0
+  while mxi < mixed.len { both.push(mc::sb_of(mixed[mxi].as_slice())); mxi = mxi + 1 }
+  mixed.free(); past.free()
+}
+
+pub fn door_collect_proofs(d: at::Door, inout proofs: Buf<ProofEntry>) with { Alloc } {
+  if !door_is_call(d) && !dg::slice_eq(d.kind.as_slice(), "route") { return }
+  let mut li: usize = 0
+  while li < d.does.lookups.len {
+    proof_add(inout proofs, d.does.lookups[li].model.as_slice(), d.does.lookups[li].field.as_slice(), d.name.as_slice())
+    li = li + 1
+  }
+}
+
+pub fn look_b_field(
+  wa: aw::WhoArena,
+  m: at::ModelRow,
+  read_rule: at::RuleRow,
+  f: mc::Field,
+  key_name: Slice<u8>,
+  proofs: Slice<ProofEntry>,
+  tested: Slice<ad::TestedEntry>,
+  page_fields: Slice<apg::FieldCount>,
+  inout out: Buf<at::Look>,
+) with { Alloc } {
+  if f.hidden || f.is_private || dg::slice_eq(f.name.as_slice(), key_name) || f.has_refm { return }
+  let pi = proof_find(proofs, m.name.as_slice(), f.name.as_slice())
+  let named_sec = f.kind == 115 && ash::says_secret(f.name.as_slice())
+  if pi < 0 && !named_sec { return }
+  let mut lines = Buf<StrBuf>::new()
+  let cl = ash::clip_text(read_rule.text.as_slice(), 150)
+  let mut l0 = StrBuf::new()
+  l0.push_str("read `"); l0.push_str(cl.as_slice()); l0.push_str("` (")
+  l0.push_str(read_rule.at.as_slice()); l0.push_byte(41)
+  cl.free(); lines.push(move l0)
+  let ws = ad::who_words(wa, read_rule.who, tested, 0)
+  let mut wi: usize = 0
+  while wi < ws.len {
+    let mut lw = StrBuf::new()
+    if wi == 0 { lw.push_str("  = ") } else { lw.push_str("  or ") }
+    lw.push_str(ws[wi].as_slice())
+    lines.push(move lw)
+    wi = wi + 1
+  }
+  ws.free()
+  let mut about = Buf<StrBuf>::with_cap(1); about.push(mc::sb_of(m.name.as_slice()))
+  if pi >= 0 {
+    let pu = pi as usize
+    if pu < proofs.len {
+      let tks = ash::ticks_list(proofs[pu].fns.as_slice())
+      let tj = mc::strbuf_join(tks.as_slice(), ", ")
+      let mut lp = StrBuf::new()
+      lp.push_str(tj.as_slice()); lp.push_str(" find")
+      if proofs[pu].fns.len == 1 { lp.push_byte(115) }
+      lp.push_str(" the `"); lp.push_str(m.name.as_slice())
+      lp.push_str("` row by `"); lp.push_str(f.name.as_slice())
+      lp.push_str("` alone, from a value the caller sends: whoever knows it is taken at its word")
+      lines.push(move lp)
+      tj.free(); tks.free()
+      push_proof_fns(proofs[pu], inout about)
+    }
+  } else {
+    let mut lp = StrBuf::new()
+    lp.push_str("its name says a secret (`"); lp.push_str(f.name.as_slice())
+    lp.push_str("`); nothing here finds a row by it")
+    lines.push(move lp)
+  }
+  let mut wnames = Buf<StrBuf>::new()
+  let mut ri: usize = 0
+  while ri < m.rules.len {
+    if !dg::slice_eq(m.rules[ri].op.as_slice(), "read") {
+      wnames.push(op_name_str(m, m.rules[ri]))
+    }
+    ri = ri + 1
+  }
+  if wnames.len > 0 {
+    let wj = mc::strbuf_join(wnames.as_slice(), ", ")
+    let mut lw = StrBuf::new()
+    lw.push_str("none of its write rules ("); lw.push_str(wj.as_slice()); lw.push_str(") admits all of those readers")
+    wj.free(); lines.push(move lw)
+  }
+  wnames.free()
+  let cnt = apg::find_page_field_count(page_fields, f.name.as_slice())
+  let mut lc = StrBuf::new()
+  if cnt > 0 {
+    lc.push_str("page code reads a `."); lc.push_str(f.name.as_slice())
+    lc.push_str("` in "); lc.push_u64(cnt as u64); lc.push_str(" place")
+    if cnt != 1 { lc.push_byte(115) }
+    lc.push_str(" (of this model or another)")
+  } else {
+    lc.push_str("no page code of this program reads a `."); lc.push_str(f.name.as_slice())
+    lc.push_str("`: `hidden` would keep it from every page")
+  }
+  lines.push(move lc)
+  let mut hd = StrBuf::new()
+  hd.push_byte(96); hd.push_str(m.name.as_slice()); hd.push_byte(46)
+  hd.push_str(f.name.as_slice()); hd.push_str("` is sent to everyone who may read the row")
+  out.push(at::Look {
+    kind: mc::sb_of("secret"), about: about, head: hd, lines: lines, parts: Buf<StrBuf>::new(),
+  })
+}
+
+pub fn push_proof_fns(pe: ProofEntry, inout about: Buf<StrBuf>) with { Alloc } {
+  let mut k: usize = 0
+  while k < pe.fns.len { about.push(mc::sb_of(pe.fns[k].as_slice())); k = k + 1 }
+}
+
+pub fn look_b_model(
+  inout wa: aw::WhoArena,
+  m: at::ModelRow,
+  schema: mc::Schema,
+  proofs: Slice<ProofEntry>,
+  tested: Slice<ad::TestedEntry>,
+  page_fields: Slice<apg::FieldCount>,
+  inout out: Buf<at::Look>,
+) with { Alloc } {
+  let mut read_idx: i64 = -1
+  let mut ri: usize = 0
+  while ri < m.rules.len {
+    if dg::slice_eq(m.rules[ri].op.as_slice(), "read") { read_idx = ri as i64; break }
+    ri = ri + 1
+  }
+  if read_idx < 0 { return }
+  let riu = read_idx as usize
+  if riu >= m.rules.len { return }
+  let dr = ad::dnf_of(inout wa, m.rules[riu].who, true, 0)
+  if !dr.ok { dr.drop(); return }
+  let readers = ad::dnf_people(wa, dr.clauses.as_slice())
+  let all_own_r = dnf_all_own(wa, readers.as_slice())
+  let mut any_writer_covers = false
+  ri = 0
+  while ri < m.rules.len && !all_own_r {
+    if !dg::slice_eq(m.rules[ri].op.as_slice(), "read") {
+      let wdr = ad::dnf_of(inout wa, m.rules[ri].who, true, 0)
+      if wdr.ok {
+        let writers = ad::dnf_people(wa, wdr.clauses.as_slice())
+        if ad::dnf_within(wa, readers.as_slice(), writers.as_slice()) { any_writer_covers = true }
+        writers.free()
+      }
+      wdr.drop()
+      if any_writer_covers { break }
+    }
+    ri = ri + 1
+  }
+  readers.free()
+  dr.drop()
+  if all_own_r || any_writer_covers { return }
+  let smi = mc::schema_model_idx(schema, m.name.as_slice())
+  if smi < 0 { return }
+  let smu = smi as usize
+  if smu >= schema.models.len { return }
+  look_b_model_fields(wa, m, m.rules[riu], schema.models[smu], proofs, tested, page_fields, inout out)
+}
+
+pub fn look_b_model_fields(
+  wa: aw::WhoArena,
+  m: at::ModelRow,
+  read_rule: at::RuleRow,
+  minfo: mc::ModelInfo,
+  proofs: Slice<ProofEntry>,
+  tested: Slice<ad::TestedEntry>,
+  page_fields: Slice<apg::FieldCount>,
+  inout out: Buf<at::Look>,
+) with { Alloc } {
+  let mut fi: usize = 0
+  while fi < minfo.fields.len {
+    look_b_field(wa, m, read_rule, minfo.fields[fi], minfo.key.as_slice(), proofs, tested, page_fields, inout out)
+    fi = fi + 1
+  }
+}

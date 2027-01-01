@@ -26,8 +26,8 @@ textarea with coloured lines over it, a terminal's canvas, a pan-and-zoom
 surface). The page talks to it through its attributes and events, and never
 sees inside.
 
-How it is wired (`compiler/src/tables.rs`, `widget`; `view.rs`, the widget
-branch of `Gen::el`):
+How it is wired (`compiler-fl/tables.fl`, `widget_sec`; `view.fl`, the widget
+branch of `v_el`):
 
 - Each widget names a runtime part (`ED`, `TM`, `FL`) and a list of its own
   attributes with their types.
@@ -300,9 +300,9 @@ How to add one to the compiler: [internals.md](internals.md#adding-a-widget).
 
 | What | Where |
 |---|---|
-| The widget table: part and typed attributes | `compiler/src/tables.rs`: `widget` |
-| Getters, setters, the part's call | `compiler/src/view.rs`: `Gen::el` |
-| Attribute types checked | `compiler/src/types.rs`: `Checker::el` |
+| The widget table: part and typed attributes | `compiler-fl/tables.fl`: `widget_sec` |
+| Getters, setters, the part's call | `compiler-fl/view.fl`: `v_el` |
+| Attribute types checked | `compiler-fl/ty_view.fl`: `check_el` |
 | The editor | `runtime/page/editor.mote` |
 | The terminal | `runtime/page/terminal.mote` |
 | The flow canvas | `runtime/page/flow.mote` |

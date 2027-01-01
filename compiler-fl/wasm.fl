@@ -1,0 +1,777 @@
+// compiler-fl/wasm.fl — WebAssembly module compiler, binary section assembler,
+// JS loader/bridge generator, and test suite.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "pwa.fl" as pwa
+use "wasm_types.fl" as wt
+use "wasm_stmt.fl" as ws
+use "parse_expr.fl" as pe
+use "parse.fl" as prs
+
+fn push_section(inout out: Buf<u8>, id: u8, body: Slice<u8>) with { Alloc } {
+  out.push(id)
+  wt::leb(inout out, body.len as u64)
+  out.extend_slice(body)
+}
+
+fn push_wname(inout out: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  wt::leb(inout out, s.len as u64)
+  out.extend_slice(s)
+}
+
+linear struct ByteVec {
+  pub b: Buf<u8>,
+}
+
+impl ByteVec {
+  pub fn drop(move self) with { Alloc } { self.b.free() }
+}
+
+fn bytes_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn str_list_at(a: ast::AstArena, lr: ast::ListRef, idx: usize) -> ast::StrRef {
+  let u = (lr.off as usize) + idx
+  if u < a.str_list.len { a.str_list[u] } else { ast::str_empty() }
+}
+
+fn sig_copy_pm(sig: wt::WSig, inout pt: Buf<u32>, inout pm: Buf<bool>) with { Alloc } {
+  let mut k: usize = 0
+  while k < sig.params.len { pt.push(sig.params[k]); k = k + 1 }
+  k = 0
+  while k < sig.muts.len { pm.push(sig.muts[k]); k = k + 1 }
+}
+
+fn scope0_set_ta_cache(inout sc: wt::WScope, k: usize, data_l: u32, len_l: u32) {
+  if k < sc.vars.len {
+    sc.vars[k].has_ta_cache = true
+    sc.vars[k].ta_data_l = data_l
+    sc.vars[k].ta_len_l = len_l
+  }
+}
+
+fn make_root_way(ta: wt::WTypeArena, sig: wt::WSig) -> wt::MadeFn with { Alloc } {
+  let mut wc = Buf<u8>::new()
+  let mut op_vals = Buf<u8>::with_cap(sig.params.len)
+  let mut k: usize = 0
+  while k < sig.params.len {
+    let pt = sig.params[k]
+    wt::c_get(inout wc, k as u32)
+    if wt::wt_kind(ta, pt) == wt::WK_INT { wt::c_call(inout wc, wt::TO_INT) }
+    op_vals.push(outer_val(ta, pt))
+    k = k + 1
+  }
+  wt::c_call(inout wc, sig.index)
+  if wt::wt_kind(ta, sig.ret) == wt::WK_INT { wt::c_op(inout wc, 0xb9) }
+  let mut or_vals = Buf<u8>::with_cap(1); or_vals.push(outer_val(ta, sig.ret))
+  wt::MadeFn { params: op_vals, results: or_vals, locals: Buf<u8>::new(), code: wc }
+}
+
+fn emit_made_body(mf: wt::MadeFn, inout s10: Buf<u8>) with { Alloc } {
+  let mut fb = Buf<u8>::new()
+  wt::leb(inout fb, mf.locals.len as u64)
+  let mut li: usize = 0
+  while li < mf.locals.len { fb.push(1); fb.push(mf.locals[li]); li = li + 1 }
+  fb.extend_slice(mf.code.as_slice())
+  fb.push(0x0b)
+  wt::leb(inout s10, fb.len as u64)
+  s10.extend_slice(fb.as_slice())
+  fb.free()
+}
+
+fn build_root_meta(
+  ta: wt::WTypeArena, shapes: Slice<wt::WShapeDef>, sig: wt::WSig,
+  root_name: Slice<u8>, ri: usize, any_alloc: bool,
+  inout root_types: Buf<StrBuf>, inout fast: Buf<wt::FastSig>,
+) with { Alloc } {
+  let mut ts = StrBuf::new()
+  ts.push_str("[[")
+  let mut k: usize = 0
+  while k < sig.params.len {
+    if k > 0 { ts.push_byte(44) }
+    let d = wt::described_type(ta, shapes, sig.params[k], true, 0)
+    ts.push_str(d.as_slice()); d.free()
+    k = k + 1
+  }
+  ts.push_str("],")
+  let dr = wt::described_type(ta, shapes, sig.ret, true, 0)
+  ts.push_str(dr.as_slice()); dr.free()
+  ts.push_str(",[")
+  let mut first_m = true
+  k = 0
+  while k < sig.muts.len {
+    if sig.muts[k] {
+      if !first_m { ts.push_byte(44) }
+      ts.push_u64(k as u64)
+      first_m = false
+    }
+    k = k + 1
+  }
+  ts.push_str("]]")
+  root_types.push(move ts)
+
+  let rk = wt::wt_kind(ta, sig.ret)
+  let has_fr = rk == wt::WK_NUM || rk == wt::WK_F32 || rk == wt::WK_INT || rk == wt::WK_I32 || rk == wt::WK_U32 || rk == wt::WK_BOOL
+  if has_fr {
+    let fr: u8 = if rk == wt::WK_U32 { wt::FR_U32 } else if rk == wt::WK_BOOL { wt::FR_BOOL } else { wt::FR_NUM }
+    let mut fparams = Buf<u8>::with_cap(sig.params.len)
+    let mut ok_fp = true
+    k = 0
+    while k < sig.params.len {
+      let pk = wt::wt_kind(ta, sig.params[k])
+      if pk == wt::WK_NUM || pk == wt::WK_F32 || pk == wt::WK_INT { fparams.push(wt::FP_NUM) }
+      else if pk == wt::WK_I32 { fparams.push(wt::FP_I32) }
+      else if pk == wt::WK_U32 { fparams.push(wt::FP_U32) }
+      else if pk == wt::WK_BOOL { fparams.push(wt::FP_BOOL) }
+      else if pk == wt::WK_TYPED {
+        let sub = wt::wt_sub(ta, sig.params[k])
+        if sub == wt::TK_F64 { fparams.push(wt::FP_TF64) }
+        else if sub == wt::TK_I32 { fparams.push(wt::FP_TI32) }
+        else if sub == wt::TK_F32 { fparams.push(wt::FP_TF32) }
+        else { fparams.push(wt::FP_TU32) }
+      } else { ok_fp = false; break }
+      k = k + 1
+    }
+    if ok_fp {
+      fast.push(wt::FastSig {
+        name: mc::sb_of(root_name), index: ri, params: fparams, ret: fr, scratch: any_alloc,
+      })
+    } else {
+      fparams.free()
+    }
+  }
+}
+
+fn encode_sig(params: Slice<u8>, results: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut t = Buf<u8>::new()
+  t.push(0x60)
+  wt::leb(inout t, params.len as u64)
+  t.extend_slice(params)
+  wt::leb(inout t, results.len as u64)
+  t.extend_slice(results)
+  t
+}
+
+fn intern_type(inout types: Buf<ByteVec>, sig: Slice<u8>) -> u32 with { Alloc } {
+  let mut i: usize = 0
+  while i < types.len {
+    if bytes_eq(types[i].b.as_slice(), sig) { return i as u32 }
+    i = i + 1
+  }
+  let idx = types.len as u32
+  let mut nb = Buf<u8>::with_cap(sig.len)
+  nb.extend_slice(sig)
+  types.push(ByteVec { b: nb })
+  idx
+}
+
+struct PlainFnRef {
+  pub func_idx: usize,
+}
+
+fn find_plain(a: ast::AstArena, plain: Slice<PlainFnRef>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < plain.len {
+    let fi = plain[i].func_idx
+    if fi < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fi].name), name) {
+      return i as i64
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn collect_calls(a: ast::AstArena, plain: Slice<PlainFnRef>, body: ast::ListRef, inout called: Buf<StrBuf>) with { Alloc } {
+  let all = ast::walk_stmts_ids(a, body)
+  let mut i: usize = 0
+  while i < all.len {
+    let u = all[i] as usize
+    i = i + 1
+    if u < a.exprs.len && a.exprs[u].kind == ast::EX_CALL {
+      let cu = a.exprs[u].a as usize
+      if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_ID {
+        let nm = ast::ast_slice(a, a.exprs[cu].text)
+        if find_plain(a, plain, nm) >= 0 { called.push(mc::sb_of(nm)) }
+      }
+    }
+  }
+  all.free()
+}
+
+/// Whether a body makes anything in the per-call scratch: a list, a shape, a typed array, `push`, `slice`.
+fn stmts_allocs(a: ast::AstArena, sl: ast::ListRef) -> bool with { Alloc } {
+  let all = ast::walk_stmts_ids(a, sl)
+  let mut hit = false
+  let mut i: usize = 0
+  while i < all.len {
+    let u = all[i] as usize
+    i = i + 1
+    if u < a.exprs.len {
+      let e = a.exprs[u]
+      let cu = e.a as usize
+      if e.kind == ast::EX_ARRAY || e.kind == ast::EX_OBJECT { hit = true }
+      else if e.kind == ast::EX_CALL && cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+        let m = ast::ast_slice(a, a.exprs[cu].text)
+        let ou = a.exprs[cu].a as usize
+        if dg::slice_eq(m, "push") || dg::slice_eq(m, "slice") { hit = true }
+        else if (dg::slice_eq(m, "new") || dg::slice_eq(m, "of")) && ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID
+          && wt::typed_kind_from_name(ast::ast_slice(a, a.exprs[ou].text)) >= 0
+        { hit = true }
+      }
+    }
+  }
+  all.free()
+  hit
+}
+
+fn outer_val(ta: wt::WTypeArena, t: u32) -> u8 {
+  if wt::wt_kind(ta, t) == wt::WK_INT { wt::F64 } else { wt::wt_val(ta, t) }
+}
+
+/// Compile all `wasm fn`s and every plain `fn` they reach in `body_id` into one WASM module.
+pub fn compile_wasm(a: ast::AstArena, body_id: u32, inout errs: dg::DiagList) -> wt::WasmModule with { Alloc, Ffi } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return wt::wasm_module_none() }
+  let body = a.bodies[bi]
+  if body.wasm.len == 0 { return wt::wasm_module_none() }
+
+  let mut g = wt::WGroup {
+    ta: wt::wta_new(),
+    shapes: Buf<wt::WShapeDef>::new(),
+    sigs: Buf<wt::WSig>::new(),
+    errs: dg::diags_new(),
+    demoted: Buf<dg::Pos>::new(),
+    whole: Buf<wt::WholeParam>::new(),
+    again: false,
+  }
+
+  // Fixpoint shape layout
+  while true {
+    let before = g.shapes.len
+    let mut ii: usize = 0
+    while ii < (body.items.len as usize) {
+      let iu = ast::ast_id_at(a, body.items, ii) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_SHAPE {
+        let it = a.items[iu]
+        let sn = ast::ast_slice(a, it.name)
+        if wt::find_shape(g.shapes.as_slice(), sn) < 0 {
+          let mut fs = Buf<wt::WShapeField>::new()
+          let mut all_ok = true
+          let mut fi: usize = 0
+          while fi < (it.list.len as usize) {
+            let fidx = (it.list.off as usize) + fi
+            if fidx < a.ty_fields.len {
+              let tf = a.ty_fields[fidx]
+              let wt_id = wt::w_ty_from_ast(inout g.ta, a, tf.ty, g.shapes.as_slice(), sn, 0)
+              if wt_id == wt::WT_NONE { all_ok = false; break }
+              fs.push(wt::WShapeField { name: mc::sb_of(ast::ast_slice(a, tf.name)), ty: wt_id })
+            }
+            fi = fi + 1
+          }
+          if all_ok { g.shapes.push(wt::WShapeDef { name: mc::sb_of(sn), fields: fs }) }
+          else { fs.free() }
+        }
+      }
+      ii = ii + 1
+    }
+    if g.shapes.len == before { break }
+  }
+
+  // Collect plain pure functions (thread 0..=2)
+  let mut plain = Buf<PlainFnRef>::new()
+  let mut ii: usize = 0
+  while ii < (body.items.len as usize) {
+    let iu = ast::ast_id_at(a, body.items, ii) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && a.funcs[fu].is_pure && a.funcs[fu].thread <= 2 {
+        plain.push(PlainFnRef { func_idx: fu })
+      }
+    }
+    ii = ii + 1
+  }
+
+  // Reachability DFS from body.wasm
+  let mut order = Buf<StrBuf>::new()
+  let mut todo = Buf<StrBuf>::new()
+  let mut wi = body.wasm.len as usize
+  while wi > 0 {
+    wi = wi - 1
+    let sr = str_list_at(a, body.wasm, wi)
+    todo.push(mc::sb_of(ast::ast_slice(a, sr)))
+  }
+  while todo.len > 0 {
+    let popped = todo.pop()
+    match popped {
+      Some(nm) => {
+        if !mc::strbuf_has(order.as_slice(), nm.as_slice()) {
+          let pi = find_plain(a, plain.as_slice(), nm.as_slice())
+          if pi >= 0 {
+            let pu = pi as usize
+            if pu < plain.len {
+              let fu = plain[pu].func_idx
+              order.push(mc::sb_of(nm.as_slice()))
+              if fu < a.funcs.len {
+                let mut called = Buf<StrBuf>::new()
+                collect_calls(a, plain.as_slice(), a.funcs[fu].body, inout called)
+                let mut ci = called.len
+                while ci > 0 {
+                  ci = ci - 1
+                  if ci < called.len { todo.push(mc::sb_of(called[ci].as_slice())) }
+                }
+                called.free()
+              }
+            }
+          }
+        }
+        nm.free()
+      },
+      None => {},
+    }
+  }
+  todo.free()
+
+  let mut roots = Buf<StrBuf>::new()
+  let mut rwi: usize = 0
+  while rwi < (body.wasm.len as usize) {
+    let rn = ast::ast_slice(a, str_list_at(a, body.wasm, rwi))
+    if mc::strbuf_has(order.as_slice(), rn) { roots.push(mc::sb_of(rn)) }
+    rwi = rwi + 1
+  }
+
+  // Iterative compile loop (demoted `let`s and `whole` params converge monotonically)
+  let mut bodies = Buf<wt::MadeFn>::new()
+  let mut guard_iters: usize = 0
+  while guard_iters < 64 {
+    guard_iters = guard_iters + 1
+    dg::diags_truncate(inout g.errs, 0)
+    g.again = false
+    g.sigs.clear()
+    bodies.clear()
+
+    // Register signatures
+    let mut oi: usize = 0
+    while oi < order.len {
+      let nm = order[oi].as_slice()
+      let pi = find_plain(a, plain.as_slice(), nm)
+      if pi >= 0 {
+        let pu = pi as usize
+        if pu < plain.len {
+        let fu = plain[pu].func_idx
+        if fu < a.funcs.len {
+          let func = a.funcs[fu]
+          let pos = dg::pos_new(func.pos_line, func.pos_col)
+          let mut said = Buf<u32>::new()
+          let mut muts = Buf<bool>::new()
+          let mut k: usize = 0
+          while k < (func.params.len as usize) {
+            let pidx = (func.params.off as usize) + k
+            if pidx < a.params.len {
+              let pr = a.params[pidx]
+              muts.push(pr.is_mut)
+              let wt_id = wt::w_ty_from_ast(inout g.ta, a, pr.ty, g.shapes.as_slice(), "", 0)
+              if wt_id != wt::WT_NONE {
+                if wt::wt_kind(g.ta, wt_id) == wt::WK_NUM && wt::has_whole(g.whole.as_slice(), nm, k) {
+                  said.push(wt::WT_INT)
+                } else {
+                  said.push(wt_id)
+                }
+              } else {
+                let what = wt::ty_written(a, pr.ty, 0)
+                let mut msg = StrBuf::new()
+                msg.push_byte(96); msg.push_str(nm)
+                msg.push_str("` is compiled to WebAssembly (it says `wasm`, or a `wasm fn` calls it), and its parameter `")
+                msg.push_str(ast::ast_slice(a, pr.name)); msg.push_str("` ("); msg.push_str(what.as_slice())
+                msg.push_str(") cannot go there")
+                dg::err_at(inout g.errs, pos, "H220", msg.as_slice(),
+                  "a wasm fn takes numbers, ints, bools, typed arrays (f64[], i32[], f32[], u32[]), shapes of those and lists of those")
+                msg.free(); what.free()
+                said.push(wt::WT_NUM)
+              }
+            }
+            k = k + 1
+          }
+          let gives = wt::w_ty_from_ast(inout g.ta, a, func.ret_ty, g.shapes.as_slice(), "", 0)
+          if gives == wt::WT_NONE {
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(nm)
+            msg.push_str("` is compiled to WebAssembly (it says `wasm`, or a `wasm fn` calls it), and must say what it gives")
+            dg::err_at(inout g.errs, pos, "H221", msg.as_slice(),
+              "after its parameters: `: number`, `: int`, `: i32`, `: bool`, `: f64[]`, a shape, or a list of those")
+            msg.free()
+          }
+          g.sigs.push(wt::WSig {
+            name: mc::sb_of(nm),
+            params: said,
+            muts: muts,
+            ret: if gives != wt::WT_NONE { gives } else { wt::WT_NUM },
+            index: wt::FIRST + (oi as u32),
+          })
+        }
+        }
+      }
+      oi = oi + 1
+    }
+
+    ws::push_helpers(inout bodies)
+
+    // Compile each function body
+    oi = 0
+    while oi < order.len {
+      let nm = order[oi].as_slice()
+      let pi = find_plain(a, plain.as_slice(), nm)
+      let si = wt::find_sig(g.sigs.as_slice(), nm)
+      if pi >= 0 && si >= 0 {
+        let pu = pi as usize
+        let su = si as usize
+        if pu < plain.len && su < g.sigs.len {
+        let fu = plain[pu].func_idx
+        if fu < a.funcs.len {
+          let func = a.funcs[fu]
+          let ret_t = g.sigs[su].ret
+          let mut ptypes = Buf<u32>::new()
+          let mut pmuts = Buf<bool>::new()
+          sig_copy_pm(g.sigs[su], inout ptypes, inout pmuts)
+          let mut k: usize = 0
+
+          let mut scope0 = wt::WScope { vars: Buf<wt::WVar>::new() }
+          k = 0
+          while k < (func.params.len as usize) && k < ptypes.len {
+            let pidx = (func.params.off as usize) + k
+            if pidx < a.params.len {
+              let pr = a.params[pidx]
+              let ptu = pr.ty as usize
+              let is_num_ty = pr.ty != ast::NO_ID && ptu < a.tys.len
+                && a.tys[ptu].kind == ast::TY_NAME && dg::slice_eq(ast::ast_slice(a, a.tys[ptu].name), "number")
+              let is_m = if k < pmuts.len { pmuts[k] } else { false }
+              let t = ptypes[k]
+              scope0.vars.push(wt::WVar {
+                name: mc::sb_of(ast::ast_slice(a, pr.name)),
+                l: k as u32,
+                t: t,
+                handed: wt::wt_held(g.ta, t) && !is_m,
+                has_decl: false,
+                decl: dg::pos_zero(),
+                pinned: !is_num_ty,
+                has_param: is_num_ty,
+                param_idx: k,
+                has_ta_cache: false,
+                ta_data_l: 0,
+                ta_len_l: 0,
+              })
+            }
+            k = k + 1
+          }
+          let count = func.params.len
+          let mut locs = Buf<u8>::with_cap(8)
+          locs.push(wt::I64); locs.push(wt::I64); locs.push(wt::I64); locs.push(wt::F64)
+          let mut scopes = Buf<wt::WScope>::with_cap(4)
+          scopes.push(move scope0)
+          let mut wf = wt::WFn {
+            code: Buf<u8>::new(),
+            locals: locs,
+            params: count,
+            scopes: scopes,
+            ret: ret_t,
+            open: Buf<u8>::new(),
+            pos: dg::pos_new(func.pos_line, func.pos_col),
+            name: mc::sb_of(nm),
+            s0: count, s1: count + 1, s2: count + 2, s3: count + 3,
+          }
+          // Hoist fixed-length TypedArray (data_ptr, len) into locals
+          k = 0
+          while k < ptypes.len {
+            if wt::wt_kind(g.ta, ptypes[k]) == wt::WK_TYPED {
+              let data_l = wf.params + (wf.locals.len as u32); wf.locals.push(wt::I32)
+              let len_l = wf.params + (wf.locals.len as u32); wf.locals.push(wt::I32)
+              wt::c_get(inout wf.code, k as u32); wt::c_load_i(inout wf.code, 0); wt::c_set(inout wf.code, data_l)
+              wt::c_get(inout wf.code, k as u32); wt::c_load_i(inout wf.code, 4); wt::c_set(inout wf.code, len_l)
+              if wf.scopes.len > 0 {
+                scope0_set_ta_cache(inout wf.scopes[0], k, data_l, len_l)
+              }
+            }
+            k = k + 1
+          }
+          ws::fn_block(inout g, inout wf, a, func.body)
+          wt::c_op(inout wf.code, 0x00) // trap if fallthrough without return
+
+          let mut p_vals = Buf<u8>::with_cap(ptypes.len)
+          k = 0
+          while k < ptypes.len { p_vals.push(wt::wt_val(g.ta, ptypes[k])); k = k + 1 }
+          let mut r_vals = Buf<u8>::with_cap(1); r_vals.push(wt::wt_val(g.ta, ret_t))
+          let mut out_locs = Buf<u8>::with_cap(wf.locals.len); out_locs.extend_slice(wf.locals.as_slice())
+          let mut out_code = Buf<u8>::with_cap(wf.code.len); out_code.extend_slice(wf.code.as_slice())
+          bodies.push(wt::MadeFn { params: p_vals, results: r_vals, locals: out_locs, code: out_code })
+          wf.drop(); ptypes.free(); pmuts.free()
+        }
+        }
+      }
+      oi = oi + 1
+    }
+
+    if !g.again || g.errs.items.len > 0 { break }
+  }
+
+  if g.errs.items.len > 0 {
+    let mut ei: usize = 0
+    while ei < g.errs.items.len {
+      let it = g.errs.items[ei]
+      dg::err_at(inout errs, dg::pos_new(it.line, it.col),
+        dg::diags_slice(g.errs, it.id), dg::diags_slice(g.errs, it.msg), dg::diags_slice(g.errs, it.fix))
+      ei = ei + 1
+    }
+    bodies.free(); roots.free(); order.free(); plain.free(); g.drop()
+    return wt::wasm_module_none()
+  }
+
+  // Root entry wrappers
+  let mut ways = Buf<u32>::with_cap(roots.len)
+  let mut ri: usize = 0
+  while ri < roots.len {
+    let si = wt::find_sig(g.sigs.as_slice(), roots[ri].as_slice())
+    if si >= 0 {
+      let su = si as usize
+      if su < g.sigs.len {
+        ways.push(wt::FIRST + (order.len as u32) + (ways.len as u32))
+        bodies.push(make_root_way(g.ta, g.sigs[su]))
+      }
+    }
+    ri = ri + 1
+  }
+
+  // Assemble binary WASM module
+  let mut out = Buf<u8>::new()
+  out.push(0x00); out.push(0x61); out.push(0x73); out.push(0x6d)
+  out.push(0x01); out.push(0x00); out.push(0x00); out.push(0x00)
+
+  let mut types_sec = Buf<ByteVec>::new()
+  let mut imp_types = Buf<u32>::with_cap(wt::IMPORT_COUNT)
+  let mut k: usize = 0
+  while k < wt::IMPORT_COUNT {
+    let ar = wt::import_arity(k)
+    let mut ps = Buf<u8>::with_cap(ar)
+    let mut j: usize = 0
+    while j < ar { ps.push(wt::F64); j = j + 1 }
+    let mut rs = Buf<u8>::with_cap(1); rs.push(wt::F64)
+    let sig_b = encode_sig(ps.as_slice(), rs.as_slice())
+    imp_types.push(intern_type(inout types_sec, sig_b.as_slice()))
+    sig_b.free(); ps.free(); rs.free()
+    k = k + 1
+  }
+  let mut fn_types = Buf<u32>::with_cap(bodies.len)
+  k = 0
+  while k < bodies.len {
+    let sig_b = encode_sig(bodies[k].params.as_slice(), bodies[k].results.as_slice())
+    fn_types.push(intern_type(inout types_sec, sig_b.as_slice()))
+    sig_b.free()
+    k = k + 1
+  }
+
+  // Section 1: Types
+  let mut s1 = Buf<u8>::new()
+  wt::leb(inout s1, types_sec.len as u64)
+  k = 0
+  while k < types_sec.len { s1.extend_slice(types_sec[k].b.as_slice()); k = k + 1 }
+  push_section(inout out, 1, s1.as_slice()); s1.free(); types_sec.free()
+
+  // Section 2: Imports
+  let mut s2 = Buf<u8>::new()
+  wt::leb(inout s2, wt::IMPORT_COUNT as u64)
+  k = 0
+  while k < wt::IMPORT_COUNT && k < imp_types.len {
+    push_wname(inout s2, "m"); push_wname(inout s2, wt::import_name(k))
+    s2.push(0); wt::leb(inout s2, imp_types[k] as u64)
+    k = k + 1
+  }
+  push_section(inout out, 2, s2.as_slice()); s2.free(); imp_types.free()
+
+  // Section 3: Functions
+  let mut s3 = Buf<u8>::new()
+  wt::leb(inout s3, fn_types.len as u64)
+  k = 0
+  while k < fn_types.len { wt::leb(inout s3, fn_types[k] as u64); k = k + 1 }
+  push_section(inout out, 3, s3.as_slice()); s3.free(); fn_types.free()
+
+  // Section 5: Memory (min 1 page)
+  let mut s5 = Buf<u8>::new(); s5.push(1); s5.push(0); s5.push(1)
+  push_section(inout out, 5, s5.as_slice()); s5.free()
+
+  // Section 6: Globals (2 mutable i32 globals at 16)
+  let mut s6 = Buf<u8>::new()
+  s6.push(2)
+  s6.push(wt::I32); s6.push(1); s6.push(0x41); s6.push(16); s6.push(0x0b)
+  s6.push(wt::I32); s6.push(1); s6.push(0x41); s6.push(16); s6.push(0x0b)
+  push_section(inout out, 6, s6.as_slice()); s6.free()
+
+  // Section 7: Exports
+  let mut s7 = Buf<u8>::new()
+  wt::leb(inout s7, (5 + ways.len) as u64)
+  push_wname(inout s7, "memory"); s7.push(2); s7.push(0)
+  push_wname(inout s7, "a"); s7.push(0); wt::leb(inout s7, wt::ALLOC as u64)
+  push_wname(inout s7, "k"); s7.push(0); wt::leb(inout s7, wt::MARK as u64)
+  push_wname(inout s7, "r"); s7.push(0); wt::leb(inout s7, wt::RESET as u64)
+  push_wname(inout s7, "p"); s7.push(0); wt::leb(inout s7, wt::PALLOC as u64)
+  k = 0
+  while k < ways.len {
+    let mut fn_nm = StrBuf::new(); fn_nm.push_byte(102); fn_nm.push_u64(k as u64)
+    push_wname(inout s7, fn_nm.as_slice()); s7.push(0); wt::leb(inout s7, ways[k] as u64)
+    fn_nm.free()
+    k = k + 1
+  }
+  push_section(inout out, 7, s7.as_slice()); s7.free(); ways.free()
+
+  // Section 10: Code
+  let mut s10 = Buf<u8>::new()
+  wt::leb(inout s10, bodies.len as u64)
+  k = 0
+  while k < bodies.len {
+    emit_made_body(bodies[k], inout s10)
+    k = k + 1
+  }
+  push_section(inout out, 10, s10.as_slice()); s10.free(); bodies.free()
+
+  // Root metadata (`types`) and fast-path table (`fast`)
+  let mut any_alloc = false
+  k = 0
+  while k < order.len {
+    let pi = find_plain(a, plain.as_slice(), order[k].as_slice())
+    if pi >= 0 {
+      let pu = pi as usize
+      if pu < plain.len {
+        let fu = plain[pu].func_idx
+        if fu < a.funcs.len && stmts_allocs(a, a.funcs[fu].body) { any_alloc = true; break }
+      }
+    }
+    k = k + 1
+  }
+
+  let mut root_types = Buf<StrBuf>::with_cap(roots.len)
+  let mut fast = Buf<wt::FastSig>::new()
+  ri = 0
+  while ri < roots.len {
+    let si = wt::find_sig(g.sigs.as_slice(), roots[ri].as_slice())
+    if si >= 0 {
+      let su = si as usize
+      if su < g.sigs.len {
+        build_root_meta(g.ta, g.shapes.as_slice(), g.sigs[su], roots[ri].as_slice(), ri, any_alloc, inout root_types, inout fast)
+      }
+    }
+    ri = ri + 1
+  }
+
+  plain.free(); g.drop()
+  wt::WasmModule { has: true, bytes: out, roots: roots, fns: order, types: root_types, fast: fast }
+}
+
+pub fn wasm_loader(m: wt::WasmModule) -> StrBuf with { Alloc } {
+  if !m.has { return StrBuf::new() }
+  let mut types_j = StrBuf::new()
+  let mut i: usize = 0
+  while i < m.types.len {
+    if i > 0 { types_j.push_byte(44) }
+    types_j.push_str(m.types[i].as_slice())
+    i = i + 1
+  }
+  let mut imps_j = StrBuf::new()
+  i = 0
+  while i < wt::IMPORT_COUNT {
+    if i > 0 { imps_j.push_byte(44) }
+    let nm = wt::import_name(i)
+    if dg::slice_eq(nm, "fmod") { imps_j.push_str("fmod:(a,b)=>a%b") }
+    else { imps_j.push_str(nm); imps_j.push_str(":Math."); imps_j.push_str(nm) }
+    i = i + 1
+  }
+  let b64 = pwa::base64(m.bytes.as_slice())
+  let mut o = StrBuf::with_cap(b64.len() + 2600)
+  o.push_str("function WSL(){const G=globalThis;G.__motew=0;if(typeof process!=\"undefined\"&&process.env&&process.env.MOTE_WASM==\"off\")return;const WT=[")
+  o.push_str(types_j.as_slice())
+  o.push_str("];const TA={f64:[Float64Array,8,\"f64\"],i32a:[Int32Array,4,\"i32\"],f32a:[Float32Array,4,\"f32\"],u32a:[Uint32Array,4,\"u32\"]};")
+  o.push_str("const TK={f64:\"f64\",i32:\"i32a\",f32:\"f32a\",u32:\"u32a\"};const WM=new WeakMap();G.__motewm=WM;")
+  o.push_str("let _db=0,_dv=0,_fs=0;const DV=m=>_db===m.memory.buffer?_dv:(_db=m.memory.buffer,_dv=new DataView(_db));")
+  o.push_str("const PUT=(m,t,at,x)=>{const w=DV(m);t==\"n\"?w.setFloat64(at,x,1):t==\"f\"?w.setFloat32(at,x,1):t==\"i\"?w.setBigInt64(at,x,1):t==\"u32\"?w.setUint32(at,x,1):w.setInt32(at,x,1)};")
+  o.push_str("const GET=(m,t,at)=>{const w=DV(m);return t==\"n\"?w.getFloat64(at,1):t==\"f\"?w.getFloat32(at,1):t==\"i\"?Number(w.getBigInt64(at,1)):t==\"i32\"?w.getInt32(at,1):t==\"u32\"?w.getUint32(at,1):WR(m,t,w.getInt32(at,1))};")
+  o.push_str("const WW=(m,t,v)=>{if(t==\"n\"||t==\"f\")return+v;if(t==\"i32\")return v|0;if(t==\"u32\")return v>>>0;if(t==\"b\")return v?1:0;if(t==\"i\")return BigInt(v);")
+  o.push_str("const ta=TA[t];if(ta){const e=WM.get(v);if(e&&e[1]==ta[2]&&v.buffer===m.memory.buffer)return e[0];const n=v.length,h=m.a(16),d=m.a((n||1)*ta[1]);const w=DV(m);w.setInt32(h,d,1);w.setInt32(h+4,n,1);w.setInt32(h+8,n||1,1);if(n)new ta[0](m.memory.buffer,d,n).set(v);return h}")
+  o.push_str("if(t[0]==\"l\"){const n=v.length,h=m.a(16),d=m.a((n||1)*8),e=t[1];let w=DV(m);w.setInt32(h,d,1);w.setInt32(h+4,n,1);w.setInt32(h+8,n||1,1);")
+  o.push_str("if(e==\"n\")new Float64Array(m.memory.buffer,d,n).set(v);else for(let i=0;i<n;i++)PUT(m,e,d+i*8,WW(m,e,v[i]));return h}")
+  o.push_str("const f=t[1],p=m.a((f.length||1)*8);for(let i=0;i<f.length;i++)PUT(m,f[i][1],p+i*8,WW(m,f[i][1],v[f[i][0]]));return p};")
+  o.push_str("const WB=(m,t,x,v)=>{const ta=TA[t];if(ta){const e=WM.get(v);if(e&&v.buffer===m.memory.buffer)return;const w=DV(m),d=w.getInt32(x,1),n=w.getInt32(x+4,1);if(n)v.set(new ta[0](m.memory.buffer,d,n));return}")
+  o.push_str("if(t[0]==\"l\"){const w=DV(m),d=w.getInt32(x,1),n=w.getInt32(x+4,1),e=t[1];v.length=n;if(e==\"n\"){const s=new Float64Array(m.memory.buffer,d,n);for(let i=0;i<n;i++)v[i]=s[i]}else for(let i=0;i<n;i++)v[i]=GET(m,e,d+i*8);return}")
+  o.push_str("if(t[0]==\"s\"){const f=t[1];for(let i=0;i<f.length;i++){const k=f[i][0],ft=f[i][1];if(TA[ft]||Array.isArray(ft))WB(m,ft,DV(m).getInt32(x+i*8,1),v[k]);else v[k]=GET(m,ft,x+i*8)}}};")
+  o.push_str("const WR=(m,t,x)=>{if(t==\"n\"||t==\"f\"||t==\"i32\")return x;if(t==\"u32\")return x>>>0;if(t==\"b\")return!!x;const w=DV(m);")
+  o.push_str("const ta=TA[t];if(ta){const d=w.getInt32(x,1),n=w.getInt32(x+4,1);return new ta[0](new ta[0](m.memory.buffer,d,n))}")
+  o.push_str("if(t[0]==\"l\"){const d=w.getInt32(x,1),n=w.getInt32(x+4,1),e=t[1];if(e==\"n\")return Array.from(new Float64Array(m.memory.buffer,d,n));const o=new Array(n);for(let i=0;i<n;i++)o[i]=GET(m,e,d+i*8);return o}")
+  o.push_str("const o={},f=t[1];for(let i=0;i<f.length;i++)o[f[i][0]]=GET(m,f[i][1],x+i*8);return o};")
+  o.push_str("G.__motews=(k,n)=>{const ta=TA[TK[k]];const m=G.__motew;if(!m)return new ta[0](n);const h=m.p(16),d=m.p((n||1)*ta[1]);const w=DV(m);w.setInt32(h,d,1);w.setInt32(h+4,n,1);w.setInt32(h+8,n||1,1);const v=new ta[0](m.memory.buffer,d,n);WM.set(v,[h,k]);return v};")
+  o.push_str("G.__motewe=(i,a)=>{const m=G.__motew,t=WT[i],pt=t[0],mt=t[2],top=m.k();if(!_fs)_fs=WT.map((_,k)=>m[\"f\"+k]);try{const n=a.length,ps=new Array(n);for(let j=0;j<n;j++)ps[j]=WW(m,pt[j],a[j]);const r=_fs[i](...ps);for(let k=0;k<mt.length;k++){const j=mt[k];WB(m,pt[j],ps[j],a[j])}")
+  o.push_str("const rt=t[1],_ta=TA[rt];if(_ta){for(let j=0;j<n;j++){if(pt[j]===rt&&ps[j]===r){const v=a[j];const e=WM.get(v);if(e&&v.buffer!==m.memory.buffer){const w=DV(m),d=w.getInt32(r,1),n2=w.getInt32(r+4,1),nv=new _ta[0](m.memory.buffer,d,n2);WM.set(nv,[r,_ta[2]]);return nv}return v}}}")
+  o.push_str("return WR(m,rt,r)}catch(e){if(e instanceof WebAssembly.RuntimeError||e instanceof RangeError||e instanceof SyntaxError||e instanceof TypeError)return G.__motewe;throw e}finally{m.r(top)}};")
+  o.push_str("const _wb=Uint8Array.from(atob(\""); o.push_str(b64.as_slice()); o.push_str("\"),c=>c.charCodeAt(0)),_wi={m:{")
+  o.push_str(imps_j.as_slice())
+  o.push_str("}};if(typeof window==\"undefined\"||_wb.length<=4096){try{G.__motew=new WebAssembly.Instance(new WebAssembly.Module(_wb),_wi).exports}catch{}}")
+  o.push_str("if(!G.__motew)WebAssembly.instantiate(_wb,_wi).then(r=>{G.__motew=r.instance.exports},()=>0)}")
+  types_j.free(); imps_j.free(); b64.free()
+  o
+}
+
+fn contains_sub(hay: Slice<u8>, needle: Slice<u8>) -> bool {
+  if needle.len == 0 { return true }
+  if needle.len > hay.len { return false }
+  let mut i: usize = 0
+  while i + needle.len <= hay.len {
+    let mut ok = true
+    let mut j: usize = 0
+    while j < needle.len {
+      let hj = i + j
+      if hj >= hay.len || hay[hj] != needle[j] { ok = false; break }
+      j = j + 1
+    }
+    if ok { return true }
+    i = i + 1
+  }
+  false
+}
+
+test "wasm_compiles_helpers_typed_arrays_and_rejects_bad_ops" {
+  provide { Alloc, Ffi } {
+    let src = "fn sq(a: number): number = a * a\nwasm fn sum(xs: number[]): number\n  let t = 0\n  for x in xs\n    t += sq(x)\n  return t\nwasm fn scale(mut xs: f64[], idx: i32[], k: number): f64[]\n  let n: i32 = i32(idx.length)\n  let i: i32 = 0\n  while i < n\n    let r: i32 = idx[i]\n    xs[r] += k\n    i += 1\n  return xs\n"
+    let mut p = pe::parser_in_file(src, 0)
+    let bid = prs::parse_body(inout p)
+    check p.errs.items.len == 0
+    let mut errs = dg::diags_new()
+    let m = compile_wasm(p.ast, bid, inout errs)
+    check errs.items.len == 0
+    check m.has
+    check m.bytes.len > 100
+    check m.bytes[0] == 0x00 && m.bytes[1] == 0x61 && m.bytes[2] == 0x73 && m.bytes[3] == 0x6d
+    check m.roots.len == 2
+    check m.fns.len == 3
+    let ldr = wasm_loader(m)
+    check contains_sub(ldr.as_slice(), "function WSL()")
+    check contains_sub(ldr.as_slice(), "[\"f64\",\"i32a\",\"n\"],\"f64\",[0]")
+    let mut ps = Buf<StrBuf>::new(); ps.push(mc::sb_of("xs"))
+    let ej = wt::entry_js(m, "sum", ps.as_slice())
+    check contains_sub(ej.as_slice(), "g.__motewe(0,[$xs])")
+    ps.free(); ej.free(); ldr.free(); m.drop(); errs.drop(); p.drop()
+
+    // Rejection tests (H220 / H221)
+    let bad = "wasm fn f(a: string): number = 1\nwasm fn g(a: number)\n  return a\n"
+    let mut p2 = pe::parser_in_file(bad, 0)
+    let bid2 = prs::parse_body(inout p2)
+    let mut errs2 = dg::diags_new()
+    let m2 = compile_wasm(p2.ast, bid2, inout errs2)
+    check !m2.has
+    check errs2.items.len >= 2
+    m2.drop(); errs2.drop(); p2.drop()
+  }
+}

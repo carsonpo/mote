@@ -1,0 +1,814 @@
+// JSON arena parser, writer, and PDF battery framing (`unpack` / `pack`).
+
+use "pkg:rt/num.fl"
+use "./../chars.fl" as ch
+use "./enc.fl" as enc
+
+pub const J_NULL: u8 = 0
+pub const J_BOOL: u8 = 1
+pub const J_NUM: u8 = 2
+pub const J_STR: u8 = 3
+pub const J_ARR: u8 = 4
+pub const J_OBJ: u8 = 5
+pub const J_BLOB: u8 = 6
+
+pub const J_NONE: usize = 0 // Node 0 is always J_NULL
+
+pub struct JNode {
+  pub kind: u8,
+  pub bval: bool,
+  pub nval: f64,
+  pub off: usize,  // str: byte offset; arr: start in items; obj: head in pairs; blob: blob index
+  pub len: usize,  // str: byte len; arr: item count; obj: tail in pairs (unused if empty)
+  pub count: usize, // obj: pair count
+}
+
+pub struct JPair {
+  pub k_off: usize,
+  pub k_len: usize,
+  pub val: usize,
+  pub next: usize,
+}
+
+pub struct BlobRef {
+  pub off: usize,
+  pub len: usize,
+}
+
+pub fn blob_ref(off: usize, len: usize) -> BlobRef {
+  BlobRef { off: off, len: len }
+}
+
+pub linear struct JDoc {
+  pub ok: bool,
+  pub nodes: Buf<JNode>,
+  pub pool: Buf<u8>,
+  pub items: Buf<usize>,
+  pub pairs: Buf<JPair>,
+  pub root: usize,
+}
+
+impl JDoc {
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.pool.free()
+    self.items.free()
+    self.pairs.free()
+  }
+}
+
+pub fn jdoc_new() -> JDoc with { Alloc } {
+  let mut nodes = Buf<JNode>::with_cap(64)
+  nodes.push(JNode { kind: J_NULL, bval: false, nval: 0.0, off: 0, len: 0, count: 0 })
+  JDoc {
+    ok: true,
+    nodes: nodes,
+    pool: Buf<u8>::with_cap(256),
+    items: Buf<usize>::with_cap(64),
+    pairs: Buf<JPair>::with_cap(64),
+    root: 0,
+  }
+}
+
+pub fn slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn slice_eq_ascii_lower(a: Slice<u8>, lower_lit: Slice<u8>) -> bool {
+  if a.len != lower_lit.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < lower_lit.len {
+    let mut c = a[i]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c != lower_lit[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn j_add_str(inout doc: JDoc, s: Slice<u8>) -> usize with { Alloc } {
+  let off = doc.pool.len
+  doc.pool.extend_slice(s)
+  let id = doc.nodes.len
+  doc.nodes.push(JNode { kind: J_STR, bval: false, nval: 0.0, off: off, len: s.len, count: 0 })
+  id
+}
+
+pub fn j_add_num(inout doc: JDoc, v: f64) -> usize with { Alloc } {
+  let id = doc.nodes.len
+  doc.nodes.push(JNode { kind: J_NUM, bval: false, nval: v, off: 0, len: 0, count: 0 })
+  id
+}
+
+pub fn j_add_bool(inout doc: JDoc, b: bool) -> usize with { Alloc } {
+  let id = doc.nodes.len
+  doc.nodes.push(JNode { kind: J_BOOL, bval: b, nval: 0.0, off: 0, len: 0, count: 0 })
+  id
+}
+
+pub fn j_add_blob(inout doc: JDoc, idx: usize) -> usize with { Alloc } {
+  let id = doc.nodes.len
+  doc.nodes.push(JNode { kind: J_BLOB, bval: false, nval: 0.0, off: idx, len: 0, count: 0 })
+  id
+}
+
+pub fn j_add_arr(inout doc: JDoc, xs: Slice<usize>) -> usize with { Alloc } {
+  let off = doc.items.len
+  let mut i: usize = 0
+  while i < xs.len {
+    doc.items.push(xs[i])
+    i = i + 1
+  }
+  let id = doc.nodes.len
+  doc.nodes.push(JNode { kind: J_ARR, bval: false, nval: 0.0, off: off, len: xs.len, count: 0 })
+  id
+}
+
+pub fn j_add_obj(inout doc: JDoc) -> usize with { Alloc } {
+  let id = doc.nodes.len
+  doc.nodes.push(JNode { kind: J_OBJ, bval: false, nval: 0.0, off: 0xffffffff, len: 0xffffffff, count: 0 })
+  id
+}
+
+pub fn j_obj_push(inout doc: JDoc, obj_id: usize, k: Slice<u8>, val: usize) with { Alloc } {
+  if obj_id >= doc.nodes.len || doc.nodes[obj_id].kind != J_OBJ { return }
+  let k_off = doc.pool.len
+  doc.pool.extend_slice(k)
+  let pid = doc.pairs.len
+  doc.pairs.push(JPair { k_off: k_off, k_len: k.len, val: val, next: 0xffffffff })
+  let mut node = doc.nodes[obj_id]
+  if node.count == 0 {
+    node.off = pid
+    node.len = pid
+  } else {
+    let tail = node.len
+    if tail < doc.pairs.len {
+      let mut tp = doc.pairs[tail]
+      tp.next = pid
+      doc.pairs[tail] = tp
+    }
+    node.len = pid
+  }
+  node.count = node.count + 1
+  doc.nodes[obj_id] = node
+}
+
+/// Clone an object node (shallow copy of pairs) so extra fields can be pushed without mutating original.
+pub fn j_clone_obj_with_extra(inout doc: JDoc, src_id: usize, k: Slice<u8>, val: usize) -> usize with { Alloc } {
+  if src_id >= doc.nodes.len || doc.nodes[src_id].kind != J_OBJ { return src_id }
+  let dst = j_add_obj(inout doc)
+  if src_id >= doc.nodes.len || dst >= doc.nodes.len { return dst }
+  let src_node = doc.nodes[src_id]
+  let mut cur = src_node.off
+  let mut left = src_node.count
+  while left > 0 && cur < doc.pairs.len {
+    let p = doc.pairs[cur]
+    let pid = doc.pairs.len
+    doc.pairs.push(JPair { k_off: p.k_off, k_len: p.k_len, val: p.val, next: 0xffffffff })
+    if dst < doc.nodes.len {
+      let mut dn = doc.nodes[dst]
+      if dn.count == 0 {
+        dn.off = pid
+        dn.len = pid
+      } else {
+        let tail = dn.len
+        if tail < doc.pairs.len {
+          let mut tp = doc.pairs[tail]
+          tp.next = pid
+          doc.pairs[tail] = tp
+        }
+        dn.len = pid
+      }
+      dn.count = dn.count + 1
+      doc.nodes[dst] = dn
+    }
+    cur = p.next
+    left = left - 1
+  }
+  j_obj_push(inout doc, dst, k, val)
+  dst
+}
+
+// ---- Accessors ----
+
+pub fn j_kind(doc: JDoc, id: usize) -> u8 {
+  if id < doc.nodes.len { return doc.nodes[id].kind }
+  J_NULL
+}
+
+pub fn j_get(doc: JDoc, id: usize, k: Slice<u8>) -> usize {
+  if id >= doc.nodes.len { return J_NONE }
+  let n = doc.nodes[id]
+  if n.kind != J_OBJ { return J_NONE }
+  let pool = doc.pool.as_slice()
+  let mut cur = n.off
+  let mut left = n.count
+  while left > 0 && cur < doc.pairs.len {
+    let p = doc.pairs[cur]
+    let end = p.k_off + p.k_len
+    if p.k_off <= pool.len && end >= p.k_off && end <= pool.len {
+      if slice_eq(pool[p.k_off..end], k) { return p.val }
+    }
+    cur = p.next
+    left = left - 1
+  }
+  J_NONE
+}
+
+pub fn j_has(doc: JDoc, id: usize, k: Slice<u8>) -> bool {
+  j_kind(doc, j_get(doc, id, k)) != J_NULL
+}
+
+pub fn is_finite_f64(v: f64) -> bool {
+  let d = v - v
+  d == 0.0
+}
+
+pub fn j_num(doc: JDoc, id: usize) -> Option<f64> {
+  if id < doc.nodes.len {
+    let n = doc.nodes[id]
+    if n.kind == J_NUM && is_finite_f64(n.nval) {
+      return Option::Some(n.nval)
+    }
+  }
+  Option::None
+}
+
+/// A number as it is, also one past what a double holds.
+pub fn j_raw_num(doc: JDoc, id: usize) -> Option<f64> {
+  if id < doc.nodes.len {
+    let n = doc.nodes[id]
+    if n.kind == J_NUM { return Option::Some(n.nval) }
+  }
+  Option::None
+}
+
+pub fn j_bool(doc: JDoc, id: usize) -> Option<bool> {
+  if id < doc.nodes.len {
+    let n = doc.nodes[id]
+    if n.kind == J_BOOL { return Option::Some(n.bval) }
+  }
+  Option::None
+}
+
+pub fn j_blob(doc: JDoc, id: usize) -> Option<usize> {
+  if id < doc.nodes.len {
+    let n = doc.nodes[id]
+    if n.kind == J_BLOB { return Option::Some(n.off) }
+  }
+  Option::None
+}
+
+pub fn j_str_span(doc: JDoc, id: usize) -> BlobRef {
+  if id < doc.nodes.len {
+    let n = doc.nodes[id]
+    if n.kind == J_STR { return BlobRef { off: n.off, len: n.len } }
+  }
+  BlobRef { off: 0, len: 0 }
+}
+
+pub fn j_is_str(doc: JDoc, id: usize) -> bool {
+  j_kind(doc, id) == J_STR
+}
+
+pub fn j_push_str(doc: JDoc, id: usize, inout dst: Buf<u8>) -> bool with { Alloc } {
+  if id >= doc.nodes.len { return false }
+  let n = doc.nodes[id]
+  if n.kind != J_STR { return false }
+  let pool = doc.pool.as_slice()
+  let end = n.off + n.len
+  if n.off <= pool.len && end >= n.off && end <= pool.len {
+    dst.extend_slice(pool[n.off..end])
+  }
+  true
+}
+
+pub fn j_str_eq(doc: JDoc, id: usize, lit: Slice<u8>) -> bool {
+  if id >= doc.nodes.len { return false }
+  let n = doc.nodes[id]
+  if n.kind != J_STR { return false }
+  let pool = doc.pool.as_slice()
+  let end = n.off + n.len
+  if n.off <= pool.len && end >= n.off && end <= pool.len {
+    return slice_eq(pool[n.off..end], lit)
+  }
+  false
+}
+
+pub fn j_n(doc: JDoc, id: usize, k: Slice<u8>, def: f64) -> f64 {
+  if let Option::Some(v) = j_num(doc, j_get(doc, id, k)) { return v }
+  def
+}
+
+pub fn j_b(doc: JDoc, id: usize, k: Slice<u8>, def: bool) -> bool {
+  if let Option::Some(v) = j_bool(doc, j_get(doc, id, k)) { return v }
+  def
+}
+
+pub fn j_s_push(doc: JDoc, id: usize, k: Slice<u8>, def: Slice<u8>, inout dst: Buf<u8>) with { Alloc } {
+  if !j_push_str(doc, j_get(doc, id, k), inout dst) {
+    dst.extend_slice(def)
+  }
+}
+
+pub fn j_arr_len(doc: JDoc, id: usize) -> usize {
+  if id < doc.nodes.len && doc.nodes[id].kind == J_ARR { return doc.nodes[id].len }
+  0
+}
+
+pub fn j_arr_get(doc: JDoc, id: usize, idx: usize) -> usize {
+  if id < doc.nodes.len && doc.nodes[id].kind == J_ARR && idx < doc.nodes[id].len {
+    let pos = doc.nodes[id].off + idx
+    if pos < doc.items.len { return doc.items[pos] }
+  }
+  J_NONE
+}
+
+pub fn j_obj_count(doc: JDoc, id: usize) -> usize {
+  if id < doc.nodes.len && doc.nodes[id].kind == J_OBJ { return doc.nodes[id].count }
+  0
+}
+
+pub fn j_obj_head(doc: JDoc, id: usize) -> usize {
+  if id < doc.nodes.len && doc.nodes[id].kind == J_OBJ { return doc.nodes[id].off }
+  0xffffffff
+}
+
+// ---- Number parsing ----
+
+pub fn parse_number(b: Slice<u8>) -> Option<f64> {
+  if b.len == 0 { return Option::None }
+  let mut i: usize = 0
+  let mut neg = false
+  if b[0] == 45 { neg = true; i = 1 }
+  else if b[0] == 43 { i = 1 }
+  let mut v: f64 = 0.0
+  let mut digits: usize = 0
+  while i < b.len && b[i] >= 48 && b[i] <= 57 {
+    v = v * 10.0 + ((b[i] - 48) as f64)
+    i = i + 1
+    digits = digits + 1
+  }
+  if i < b.len && b[i] == 46 {
+    i = i + 1
+    let mut scale: f64 = 0.1
+    while i < b.len && b[i] >= 48 && b[i] <= 57 {
+      v = v + ((b[i] - 48) as f64) * scale
+      scale = scale / 10.0
+      i = i + 1
+      digits = digits + 1
+    }
+  }
+  if digits == 0 { return Option::None }
+  if i < b.len && (b[i] == 101 || b[i] == 69) {
+    i = i + 1
+    let mut eneg = false
+    if i < b.len && b[i] == 45 { eneg = true; i = i + 1 }
+    else if i < b.len && b[i] == 43 { i = i + 1 }
+    let mut e: i32 = 0
+    while i < b.len && b[i] >= 48 && b[i] <= 57 {
+      let mut ne = e * 10 + ((b[i] - 48) as i32)
+      if ne > 400 { ne = 400 }
+      e = ne
+      i = i + 1
+    }
+    let mut k: i32 = 0
+    while k < e {
+      if eneg { v = v / 10.0 } else { v = v * 10.0 }
+      k = k + 1
+    }
+  }
+  if i != b.len { return Option::None }
+  if neg { return Option::Some(0.0 - v) }
+  Option::Some(v)
+}
+
+// ---- JSON Parser ----
+
+struct JParser {
+  at: usize,
+  ok: bool,
+}
+
+fn jp_space(d: Slice<u8>, inout p: JParser) {
+  while p.at < d.len {
+    let c = d[p.at]
+    if c == 32 || c == 10 || c == 13 || c == 9 { p.at = p.at + 1 } else { break }
+  }
+}
+
+fn jp_eat(d: Slice<u8>, inout p: JParser, ch: u8) -> bool {
+  jp_space(d, inout p)
+  if p.at < d.len && d[p.at] == ch {
+    p.at = p.at + 1
+    return true
+  }
+  false
+}
+
+fn jp_word(d: Slice<u8>, inout p: JParser, w: Slice<u8>) -> bool {
+  if p.at > d.len || w.len > d.len - p.at { return false }
+  let mut i: usize = 0
+  while i < w.len {
+    let idx = p.at + i
+    if idx >= d.len || d[idx] != w[i] { return false }
+    i = i + 1
+  }
+  p.at = p.at + w.len
+  true
+}
+
+fn jp_hex4(d: Slice<u8>, inout p: JParser) -> Option<u32> {
+  if p.at > d.len || 4 > d.len - p.at { return Option::None }
+  let mut v: u32 = 0
+  // (A plus sign may come first, as Rust reads a number.)
+  let mut i: usize = if p.at < d.len && d[p.at] == 43 { 1 } else { 0 }
+  while i < 4 {
+    let idx = p.at + i
+    if idx >= d.len { return Option::None }
+    let c = d[idx]
+    let digit: u32 = if c >= 48 && c <= 57 { (c - 48) as u32 }
+      else if c >= 97 && c <= 102 { (c - 97 + 10) as u32 }
+      else if c >= 65 && c <= 70 { (c - 65 + 10) as u32 }
+      else { return Option::None }
+    v = (v << 4) | digit
+    i = i + 1
+  }
+  p.at = p.at + 4
+  Option::Some(v)
+}
+
+fn jp_string_into(d: Slice<u8>, inout p: JParser, inout out: Buf<u8>) -> bool with { Alloc } {
+  if p.at >= d.len || d[p.at] != 34 { return false }
+  p.at = p.at + 1
+  let mut high = false
+  while p.at < d.len {
+    let c = d[p.at]
+    p.at = p.at + 1
+    if c >= 128 { high = true }
+    if c == 34 { return !high || ch::valid_utf8(out.as_slice()) }
+    if c == 92 {
+      if p.at >= d.len { return false }
+      let e = d[p.at]
+      p.at = p.at + 1
+      if e == 110 { out.push(10) }
+      else if e == 116 { out.push(9) }
+      else if e == 114 { out.push(13) }
+      else if e == 98 { out.push(8) }
+      else if e == 102 { out.push(12) }
+      else if e == 117 {
+        let mut u: u32 = 0
+        if let Option::Some(v) = jp_hex4(d, inout p) { u = v } else { return false }
+        let p0 = p.at
+        let p1 = p.at + 1
+        if u >= 0xd800 && u < 0xdc00 && p0 < d.len && p1 < d.len && d[p0] == 92 && d[p1] == 117 {
+          p.at = p.at + 2
+          let mut lo: u32 = 0
+          if let Option::Some(v) = jp_hex4(d, inout p) { lo = v } else { return false }
+          u = 0x10000 + ((u - 0xd800) << 10) + ((lo - 0xdc00) & 0x3ff)
+        }
+        enc::push_utf8(inout out, u)
+      } else {
+        enc::push_utf8(inout out, e as u32)
+      }
+    } else {
+      out.push(c)
+    }
+  }
+  false
+}
+
+fn jp_value(d: Slice<u8>, inout p: JParser, inout doc: JDoc, depth: usize) -> usize with { Alloc } {
+  if depth > 200 || !p.ok { p.ok = false; return J_NONE }
+  jp_space(d, inout p)
+  if p.at >= d.len { p.ok = false; return J_NONE }
+  let c = d[p.at]
+  if c == 123 { // '{'
+    p.at = p.at + 1
+    let obj_id = j_add_obj(inout doc)
+    if !jp_eat(d, inout p, 125) {
+      let mut key_buf = Buf<u8>::new()
+      defer { key_buf.free() }
+      while true {
+        jp_space(d, inout p)
+        key_buf.clear()
+        if !jp_string_into(d, inout p, inout key_buf) { p.ok = false; return J_NONE }
+        if !jp_eat(d, inout p, 58) { p.ok = false; return J_NONE }
+        let val = jp_value(d, inout p, inout doc, depth + 1)
+        if !p.ok { return J_NONE }
+        j_obj_push(inout doc, obj_id, key_buf.as_slice(), val)
+        if jp_eat(d, inout p, 125) { break }
+        if !jp_eat(d, inout p, 44) { p.ok = false; return J_NONE }
+      }
+    }
+    // Check `{"$": n}` -> J_BLOB
+    if obj_id < doc.nodes.len && doc.nodes[obj_id].count == 1 {
+      let pid = doc.nodes[obj_id].off
+      if pid < doc.pairs.len {
+        let pair = doc.pairs[pid]
+        let pool = doc.pool.as_slice()
+        if pair.k_len == 1 && pair.k_off < pool.len && pool[pair.k_off] == 36 {
+          if let Option::Some(nv) = j_raw_num(doc, pair.val) {
+            return j_add_blob(inout doc, sat_usize(nv))
+          }
+        }
+      }
+    }
+    return obj_id
+  }
+  if c == 91 { // '['
+    p.at = p.at + 1
+    let mut xs = Buf<usize>::new()
+    defer { xs.free() }
+    if !jp_eat(d, inout p, 93) {
+      while true {
+        let v = jp_value(d, inout p, inout doc, depth + 1)
+        if !p.ok { return J_NONE }
+        xs.push(v)
+        if jp_eat(d, inout p, 93) { break }
+        if !jp_eat(d, inout p, 44) { p.ok = false; return J_NONE }
+      }
+    }
+    return j_add_arr(inout doc, xs.as_slice())
+  }
+  if c == 34 { // '"'
+    let mut sb = Buf<u8>::new()
+    defer { sb.free() }
+    if !jp_string_into(d, inout p, inout sb) { p.ok = false; return J_NONE }
+    return j_add_str(inout doc, sb.as_slice())
+  }
+  if c == 116 { // 't'
+    if jp_word(d, inout p, "true") { return j_add_bool(inout doc, true) }
+    p.ok = false; return J_NONE
+  }
+  if c == 102 { // 'f'
+    if jp_word(d, inout p, "false") { return j_add_bool(inout doc, false) }
+    p.ok = false; return J_NONE
+  }
+  if c == 110 { // 'n'
+    if jp_word(d, inout p, "null") { return J_NONE }
+    p.ok = false; return J_NONE
+  }
+  let start = p.at
+  while p.at < d.len {
+    let ch = d[p.at]
+    if (ch >= 48 && ch <= 57) || ch == 45 || ch == 43 || ch == 46 || ch == 101 || ch == 69 {
+      p.at = p.at + 1
+    } else {
+      break
+    }
+  }
+  if start <= d.len && p.at >= start && p.at <= d.len {
+    if let Option::Some(nv) = parse_number(d[start..p.at]) {
+      return j_add_num(inout doc, nv)
+    }
+  }
+  p.ok = false
+  J_NONE
+}
+
+pub fn parse_json(text: Slice<u8>) -> JDoc with { Alloc } {
+  let mut doc = jdoc_new()
+  let mut p = JParser { at: 0, ok: true }
+  let root = jp_value(text, inout p, inout doc, 0)
+  jp_space(text, inout p)
+  if !p.ok || p.at != text.len {
+    doc.ok = false
+    return doc
+  }
+  doc.root = root
+  doc
+}
+
+// ---- JSON Writer & Number Formatting ----
+
+pub fn push_int_dec(inout out: Buf<u8>, v_in: i64) with { Alloc } {
+  let mut v: u64 = 0
+  if v_in < 0 {
+    out.push(45)
+    v = (0 - (v_in + 1)) as u64 + 1
+  } else {
+    v = v_in as u64
+  }
+  if v == 0 {
+    out.push(48)
+    return
+  }
+  let mut tmp: [24]u8 = [0; 24]
+  let mut i: usize = 24
+  while v > 0 && i > 0 {
+    i = i - 1
+    tmp[i] = (48 + (v % 10)) as u8
+    v = v / 10
+  }
+  while i < 24 {
+    out.push(tmp[i])
+    i = i + 1
+  }
+}
+
+/// Format a float with up to `digits` fractional places, no exponent, no `-0`.
+pub fn fmt_num_into(inout out: Buf<u8>, v: f64, digits: u32) with { Alloc } {
+  if !is_finite_f64(v) {
+    out.push(48)
+    return
+  }
+  let d = if digits > 5 { 5 } else { digits }
+  let scales: [6]f64 = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0]
+  let du = d as usize
+  let scale = if du < 6 { scales[du] } else { 100000.0 }
+  let scale_i = sat_i64(scale)
+  let r0 = v * scale
+  let r = if r0 < 0.0 { 0.0 - ((sat_i64(0.0 - r0 + 0.5)) as f64) } else { (sat_i64(r0 + 0.5)) as f64 }
+  let n: i64 = if r < 0.0 { sat_i64(0.0 - r) } else { sat_i64(r) }
+  if r < 0.0 && n != 0 { out.push(45) }
+  let whole = if scale_i > 0 { n / scale_i } else { 0 }
+  let mut part = if scale_i > 0 { n % scale_i } else { 0 }
+  push_int_dec(inout out, whole)
+  if part != 0 {
+    out.push(46)
+    let mut places = d
+    let mut div = scale_i / 10
+    while part != 0 && places > 0 && div > 0 {
+      out.push((48 + (part / div)) as u8)
+      part = part % div
+      div = div / 10
+      places = places - 1
+    }
+  }
+}
+
+pub fn jout_raw(inout out: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  out.extend_slice(s)
+}
+
+pub fn jout_str(inout out: Buf<u8>, s: Slice<u8>) with { Alloc } {
+  let hex: Slice<u8> = "0123456789abcdef"
+  out.push(34)
+  let mut i: usize = 0
+  while i < s.len {
+    let c = s[i]
+    if c == 34 { out.extend_slice("\\\"") }
+    else if c == 92 { out.extend_slice("\\\\") }
+    else if c == 10 { out.extend_slice("\\n") }
+    else if c == 13 { out.extend_slice("\\r") }
+    else if c == 9 { out.extend_slice("\\t") }
+    else if c < 32 {
+      out.extend_slice("\\u00")
+      let hi = (c >> 4) as usize
+      let lo = (c & 15) as usize
+      if hi < hex.len { out.push(hex[hi]) }
+      if lo < hex.len { out.push(hex[lo]) }
+    } else {
+      out.push(c)
+    }
+    i = i + 1
+  }
+  out.push(34)
+}
+
+pub fn jout_num(inout out: Buf<u8>, v: f64) with { Alloc } {
+  fmt_num_into(inout out, v, 3)
+}
+
+pub fn jout_next(inout out: Buf<u8>) with { Alloc } {
+  if out.len > 0 {
+    let last_idx = out.len - 1
+    if last_idx < out.len {
+      let last = out[last_idx]
+      if last != 123 && last != 91 { out.push(44) }
+    }
+  }
+}
+
+pub fn jout_key(inout out: Buf<u8>, k: Slice<u8>) with { Alloc } {
+  jout_next(inout out)
+  jout_str(inout out, k)
+  out.push(58)
+}
+
+// ---- Framing: unpack / pack ----
+
+pub fn push_u32_le(inout out: Buf<u8>, v: u32) with { Alloc } {
+  out.push((v & 255) as u8)
+  out.push(((v >> 8) & 255) as u8)
+  out.push(((v >> 16) & 255) as u8)
+  out.push(((v >> 24) & 255) as u8)
+}
+
+fn rd_u32_le_opt(d: Slice<u8>, at: usize) -> Option<usize> {
+  if at > d.len || 4 > d.len - at { return Option::None }
+  let i1 = at + 1
+  let i2 = at + 2
+  let i3 = at + 3
+  if at >= d.len || i1 >= d.len || i2 >= d.len || i3 >= d.len { return Option::None }
+  let v = (d[at] as usize)
+    | ((d[i1] as usize) << 8)
+    | ((d[i2] as usize) << 16)
+    | ((d[i3] as usize) << 24)
+  Option::Some(v)
+}
+
+// TODO(flint): flint-check's `field_may_contain_buf_len` matches field names
+// globally across all structs in a program, so naming a `Buf<u8>` field `err`
+// collides with `BitState.err: u32` in `std/compress/deflate.fl` and triggers
+// spurious F301 in `read_dynamic_header_sc`. Using `err_msg` avoids it.
+pub linear struct Unpacked {
+  pub ok: bool,
+  pub err_msg: Buf<u8>,
+  pub jdoc: JDoc,
+  pub blobs: Buf<BlobRef>,
+}
+
+impl Unpacked {
+  pub fn drop(move self) with { Alloc } {
+    self.err_msg.free()
+    self.jdoc.drop()
+    self.blobs.free()
+  }
+}
+
+fn unpacked_err(msg: Slice<u8>) -> Unpacked with { Alloc } {
+  let mut err = Buf<u8>::new()
+  err.extend_slice(msg)
+  Unpacked { ok: false, err_msg: err, jdoc: jdoc_new(), blobs: Buf<BlobRef>::new() }
+}
+
+pub fn unpack(d: Slice<u8>) -> Unpacked with { Alloc } {
+  let mut n: usize = 0
+  if let Option::Some(v) = rd_u32_le_opt(d, 0) { n = v } else { return unpacked_err("the call's data is cut short") }
+  if n > d.len || 4 > d.len - n { return unpacked_err("the call's data is cut short") }
+  let end_j = 4 + n
+  if end_j > d.len { return unpacked_err("the call's data is cut short") }
+  let jdoc = parse_json(d[4..end_j])
+  if !jdoc.ok {
+    jdoc.drop()
+    return unpacked_err("the call's data is not JSON")
+  }
+  let mut count: usize = 0
+  if let Option::Some(v) = rd_u32_le_opt(d, end_j) { count = v } else {
+    jdoc.drop()
+    return unpacked_err("the call's data is cut short")
+  }
+  let mut at = end_j + 4
+  let mut blobs = Buf<BlobRef>::new()
+  let mut i: usize = 0
+  while i < count {
+    let mut blen: usize = 0
+    if let Option::Some(v) = rd_u32_le_opt(d, at) { blen = v } else {
+      blobs.free()
+      jdoc.drop()
+      return unpacked_err("the call's data is cut short")
+    }
+    let start = at + 4
+    if start > d.len || blen > d.len - start {
+      blobs.free()
+      jdoc.drop()
+      return unpacked_err("the call's data is cut short")
+    }
+    blobs.push(BlobRef { off: start, len: blen })
+    at = start + blen
+    i = i + 1
+  }
+  Unpacked { ok: true, err_msg: Buf<u8>::new(), jdoc: jdoc, blobs: blobs }
+}
+
+/// Pack JSON + 0 blobs.
+pub fn pack_json(json_bytes: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::with_cap(json_bytes.len + 8)
+  out.extend_slice(json_bytes)
+  push_u32_le(inout out, json_bytes.len as u32)
+  push_u32_le(inout out, 0)
+  out
+}
+
+/// Pack JSON + 1 blob (moves blob in place without copying!).
+pub fn pack_one_blob(json_bytes: Slice<u8>, move blob: Buf<u8>) -> Buf<u8> with { Alloc } {
+  let blen = blob.len
+  let mut out = blob
+  out.extend_slice(json_bytes)
+  push_u32_le(inout out, blen as u32)
+  push_u32_le(inout out, json_bytes.len as u32)
+  push_u32_le(inout out, 1)
+  out
+}
+
+/// Pack JSON + N blobs stored contiguously in `blob_data` with lengths in `blob_lens`.
+pub fn pack_many_blobs(json_bytes: Slice<u8>, move blob_data: Buf<u8>, blob_lens: Slice<usize>) -> Buf<u8> with { Alloc } {
+  let mut out = blob_data
+  out.extend_slice(json_bytes)
+  let mut i: usize = 0
+  while i < blob_lens.len {
+    push_u32_le(inout out, blob_lens[i] as u32)
+    i = i + 1
+  }
+  push_u32_le(inout out, json_bytes.len as u32)
+  push_u32_le(inout out, blob_lens.len as u32)
+  out
+}

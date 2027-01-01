@@ -6,6 +6,15 @@ change what a program means, and says so here.
 
 ## Unreleased
 
+- **Mote is written in Flint.** The compiler, the batteries and the desktop
+  shell, which were Rust, are [Flint](https://github.com/carsonpo/flint) now,
+  and say and build the same. `./build.sh` and `./build.sh compiler` make
+  `build/mote` ([README](README.md#build-and-run)); `cargo install` no longer
+  does. The batteries are smaller (0.8 MB gzipped in all, from 1.1), and a Mac
+  also makes the compiler and the desktop shell for Linux (x86-64, ARM64) and
+  Windows. Not made for now: a compiler for Macs with Intel processors. The
+  last version in Rust is the tag `last-rust`.
+
 - **Route-level code splitting for pages.** Standard builds (`mote build`) and `mote dev` now split non-trivial top-level `route` arms — along with components, fns, and heavy runtime parts (`CH`, `ED`, `RX`, `TM`, `BX`, `FL`, …) exclusive to that route — into hashed ES module chunks (`assets/r.<slug>.<hash>.js`) loaded on demand via `import()`, with `<link rel=modulepreload>` for `/` and full `policy=strict` CSP/Permissions-Policy and `routes=paths` support (`--single` stays inline; [Routes](docs/markup.md#routes)).
 
 - **Typed numeric lists (`f64[]`, `i32[]`, `f32[]`, `u32[]`), integer types, `mut` parameters, and WASM zero-copy / in-place updates.** Construct typed arrays via `f64.new(n)`, `f64.of([...])`, or `f64.shared(n)` (persistent WASM linear-memory views backed by a non-mutating `WeakMap`); `int`/`i32`/`u32`/`f32`/`f64` stay native in `wasm fn` with hoisted `(data_ptr, len)` locals and a direct JS-to-WASM fast path; `mut` parameters (`fn f(mut xs: f64[])`) allow in-place writes in both JS (notifying `state` when called from an `action`) and WASM (in-place write-back and zero-duplication return); `for x in xs` over arrays, typed arrays, and bytes compiles to an indexed `for` loop; H030 checks are now consistent across entry points via interprocedural state-flow analysis ([Types](docs/language.md#types)).

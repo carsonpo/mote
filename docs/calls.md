@@ -727,10 +727,10 @@ first, `{v: proof}` ([the proof](#proving-the-peers-verify), 64 hex digits).
 
 ## Where a new call goes
 
-A method of a call: `call_says` in `compiler/src/types.rs` (what it takes
+A method of a call: `call_says` in `compiler-fl/ty_builtin_calls.fl` (what it takes
 and gives, whether it waits), the method on `call.pub` in
 `runtime/page/rtc.mote`, and its row in [the call](#the-call) above. A
-peer's field: `peer()` in `types.rs` and `peer.pub` in the runtime.
+peer's field: `t_peer` in `ty_builtins.fl` and `peer.pub` in the runtime.
 
 ## In the source
 
@@ -738,10 +738,10 @@ peer's field: `peer()` in `types.rs` and `peer.pub` in the runtime.
 |---|---|
 | The page's side: joining, each pair's connection, tracks, levels, `video of=`, the proof (`prints`, `prove`, `check`) | `runtime/page/rtc.mote`, part `RTC` |
 | The back end's side: rooms, the guard, passing notes on, ICE servers and TURN passwords | `runtime/server/rtc.mote`, part `RTS` |
-| Rooms across back ends in Postgres: the members' table, notes over `LISTEN`/`NOTIFY`, the beat | `runtime/server/rtc.mote`, part `RTSQ` (what other back ends say, to the members here: `farHeard` in `RTS`); included by `build.rs` where the program has calls and models |
+| Rooms across back ends in Postgres: the members' table, notes over `LISTEN`/`NOTIFY`, the beat | `runtime/server/rtc.mote`, part `RTSQ` (what other back ends say, to the members here: `farHeard` in `RTS`); included by `build.fl` where the program has calls and models |
 | Where the open line hands a call's messages over | `runtime/page/rpc.mote` (`liveOther`), `runtime/server/live.mote` (`RTSM`, `RTSX`) |
-| `server call`, `on rtc.message`, `on rtc.answer` | `compiler/src/parse.rs`; checked in `types.rs` (`H116`); wired in `build.rs` (`RTSG`) and `emit.rs` (`RTCH`, `RTCA`) |
-| Rings on devices | `runtime/server/rtc.mote` (part `RTSP`, with `notifyRing` in `push.mote`); the service worker's `RING` in `compiler/src/pwa.rs`; `rtc.decline` put in the table of calls by `build.rs` |
-| The types `call` and `peer`, `rtc.join`, a call's methods | `compiler/src/types.rs`: `call`, `peer`, `call_options`, `call_says` |
-| `video of=` | `compiler/src/view.rs` (`RTCV`) |
-| Recorded behaviour | `tests/rtc` with `tests/rtc.real.mjs` (`tests/all.sh real_rtc`); `tests/rtc_verify` with `tests/rtc_verify.real.mjs` (`real_rtc_verify`: a signalling relay that puts a third page in the middle, and a TURN server of the test's own); `tests/pg_rooms` with `tests/pg_rooms.real.mjs` (`real_pg_rooms`: three back ends at one Postgres, pages on each, a back end killed mid-call, rings across back ends); `compiler/src/tests_rtc.rs` |
+| `server call`, `on rtc.message`, `on rtc.answer` | `compiler-fl/parse.fl`; checked in `ty_decl.fl` (`H116`); wired in `build_server.fl` (`RTSG`) and `view.fl` (`RTCH`, `RTCA`) |
+| Rings on devices | `runtime/server/rtc.mote` (part `RTSP`, with `notifyRing` in `push.mote`); the service worker's part of it, `rings` in `compiler-fl/pwa.fl`; `rtc.decline` put in the table of calls by `build_server.fl` |
+| The types `call` and `peer`, `rtc.join`, a call's methods | `compiler-fl/ty_builtins.fl`, `ty_builtin_calls.fl`: `t_call`, `t_peer`, `t_call_options`, `call_says` |
+| `video of=` | `compiler-fl/view.fl` (`RTCV`) |
+| Recorded behaviour | `tests/rtc` with `tests/rtc.real.mjs` (`tests/all.sh real_rtc`); `tests/rtc_verify` with `tests/rtc_verify.real.mjs` (`real_rtc_verify`: a signalling relay that puts a third page in the middle, and a TURN server of the test's own); `tests/pg_rooms` with `tests/pg_rooms.real.mjs` (`real_pg_rooms`: three back ends at one Postgres, pages on each, a back end killed mid-call, rings across back ends) |

@@ -1,0 +1,658 @@
+// compiler-fl/guard_checks.fl — Secret leakage, acting-guard, and constant-rule static checks.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "routes.fl" as rts
+use "listen.fl" as lst
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model_rules.fl" as mr
+use "guard_ir.fl" as gir
+use "num.fl" as num
+
+const SECRET_FIX: Slice<u8> = "use the secret where it was read (sign with it, send it to the service it is for) and give back what a page may know. A value a page may read is a setting: `env`. (This check follows a value inside one fn.)"
+
+fn holds_secret(a: ast::AstArena, eid: u32, kept: Slice<StrBuf>, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let ei = eid as usize
+  if ei >= a.exprs.len { return false }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_ID { return mc::strbuf_has(kept, ast::ast_slice(a, e.text)) }
+  if e.kind == ast::EX_CALL {
+    let ci = e.a as usize
+    if e.a != ast::NO_ID && ci < a.exprs.len {
+      let c = a.exprs[ci]
+      if c.kind == ast::EX_ID {
+        let cn = ast::ast_slice(a, c.text)
+        if dg::slice_eq(cn, "secret") { return true }
+        if dg::slice_eq(cn, "String") {
+          let mut i: usize = 0
+          while i < (e.list.len as usize) {
+            if holds_secret(a, ast::ast_id_at(a, e.list, i), kept, depth + 1) { return true }
+            i = i + 1
+          }
+        }
+        return false
+      }
+      if c.kind == ast::EX_MEMBER { return holds_secret(a, c.a, kept, depth + 1) }
+    }
+    return false
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code && holds_secret(a, a.tpl_elems[ti].expr, kept, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_INDEX || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TRY || e.kind == ast::EX_TYPED {
+    return holds_secret(a, e.a, kept, depth + 1)
+  }
+  if e.kind == ast::EX_BIN {
+    let op = ast::ast_slice(a, e.text)
+    if dg::slice_eq(op, "==") || dg::slice_eq(op, "!=") || dg::slice_eq(op, "<") || dg::slice_eq(op, ">")
+      || dg::slice_eq(op, "<=") || dg::slice_eq(op, ">=") || dg::slice_eq(op, "&&") || dg::slice_eq(op, "||")
+    { return false }
+    return holds_secret(a, e.a, kept, depth + 1) || holds_secret(a, e.b, kept, depth + 1)
+  }
+  if e.kind == ast::EX_ELSE { return holds_secret(a, e.a, kept, depth + 1) || holds_secret(a, e.b, kept, depth + 1) }
+  if e.kind == ast::EX_COND { return holds_secret(a, e.b, kept, depth + 1) || holds_secret(a, e.c, kept, depth + 1) }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      if holds_secret(a, ast::ast_id_at(a, e.list, i), kept, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && holds_secret(a, a.obj_fields[fi].val, kept, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  false
+}
+
+fn secret_look_expr(a: ast::AstArena, eid: u32, kept: Slice<StrBuf>, schema: mc::Schema, inout errs: dg::DiagList, at: dg::Pos) with { Alloc } {
+  let all = ast::walk_ids(a, eid)
+  let mut k: usize = 0
+  while k < all.len {
+    let u = all[k] as usize
+    k = k + 1
+    if u < a.exprs.len {
+      let e = a.exprs[u]
+      if e.kind == ast::EX_CALL {
+        let ci = e.a as usize
+        if e.a != ast::NO_ID && ci < a.exprs.len {
+          let c = a.exprs[ci]
+          let mut why = StrBuf::new()
+          if c.kind == ast::EX_ID {
+            let cn = ast::ast_slice(a, c.text)
+            if dg::slice_eq(cn, "emit") || dg::slice_eq(cn, "emitTo") {
+              why.push_byte(96); why.push_str(cn); why.push_str("` sends it to pages")
+            } else if dg::slice_eq(cn, "fail") {
+              why.push_str("`fail`'s words are what the page is told")
+            }
+          } else if c.kind == ast::EX_MEMBER && mc::is_model_write(ast::ast_slice(a, c.text)) {
+            let op = ast::ast_slice(a, c.text)
+            let oi = c.a as usize
+            let mut mn_off: u32 = 0
+            let mut mn_len: u32 = 0
+            if c.a != ast::NO_ID && oi < a.exprs.len {
+              let oe = a.exprs[oi]
+              if oe.kind == ast::EX_ID {
+                mn_off = oe.text.off; mn_len = oe.text.len
+              } else if oe.kind == ast::EX_CALL {
+                let ici = oe.a as usize
+                if oe.a != ast::NO_ID && ici < a.exprs.len && a.exprs[ici].kind == ast::EX_MEMBER
+                  && dg::slice_eq(ast::ast_slice(a, a.exprs[ici].text), "as")
+                {
+                  let mi = a.exprs[ici].a as usize
+                  if a.exprs[ici].a != ast::NO_ID && mi < a.exprs.len && a.exprs[mi].kind == ast::EX_ID {
+                    mn_off = a.exprs[mi].text.off; mn_len = a.exprs[mi].text.len
+                  }
+                }
+              }
+            }
+            let mname = ast::ast_slice(a, ast::StrRef { off: mn_off, len: mn_len })
+            if mname.len > 0 && mc::schema_model_idx(schema, mname) >= 0 {
+              why.push_byte(96); why.push_str(mname); why.push_byte(46); why.push_str(op)
+              why.push_str("` keeps it in a row, which pages read")
+            }
+          }
+          if why.len() > 0 {
+            let mut leaks = false
+            let mut i: usize = 0
+            while i < (e.list.len as usize) {
+              if holds_secret(a, ast::ast_id_at(a, e.list, i), kept, 0) { leaks = true; break }
+              i = i + 1
+            }
+            if leaks {
+              let mut msg = StrBuf::new()
+              msg.push_str("what `secret(…)` gave would leave the back end: "); msg.push_str(why.as_slice())
+              dg::err_at(inout errs, at, "H136", msg.as_slice(), SECRET_FIX)
+              msg.free()
+            }
+          }
+          why.free()
+        }
+      }
+    }
+  }
+  all.free()
+}
+
+fn secret_walk_stmts(
+  a: ast::AstArena,
+  slist: ast::ListRef,
+  inout kept: Buf<StrBuf>,
+  has_door: bool,
+  door_name: Slice<u8>,
+  schema: mc::Schema,
+  inout errs: dg::DiagList,
+  inout at_line: u32,
+  inout at_col: u32,
+  depth: usize,
+) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < (slist.len as usize) {
+    let sid = ast::ast_id_at(a, slist, i) as usize
+    if sid >= a.stmts.len { i = i + 1; continue }
+    let s = a.stmts[sid]
+    if s.kind == ast::ST_LET {
+      at_line = s.pos_line; at_col = s.pos_col
+      secret_look_expr(a, s.expr1, kept.as_slice(), schema, inout errs, dg::pos_new(at_line, at_col))
+      let vn = ast::ast_slice(a, s.name)
+      if holds_secret(a, s.expr1, kept.as_slice(), 0) && !mc::strbuf_has(kept.as_slice(), vn) {
+        kept.push(mc::sb_of(vn))
+      }
+    } else if s.kind == ast::ST_ASSIGN {
+      at_line = s.pos_line; at_col = s.pos_col
+      secret_look_expr(a, s.expr2, kept.as_slice(), schema, inout errs, dg::pos_new(at_line, at_col))
+      let li = s.expr1 as usize
+      if s.expr1 != ast::NO_ID && li < a.exprs.len && a.exprs[li].kind == ast::EX_ID
+        && holds_secret(a, s.expr2, kept.as_slice(), 0)
+      {
+        let vn = ast::ast_slice(a, a.exprs[li].text)
+        if !mc::strbuf_has(kept.as_slice(), vn) { kept.push(mc::sb_of(vn)) }
+      }
+    } else if s.kind == ast::ST_EXPR {
+      at_line = s.pos_line; at_col = s.pos_col
+      secret_look_expr(a, s.expr1, kept.as_slice(), schema, inout errs, dg::pos_new(at_line, at_col))
+    } else if s.kind == ast::ST_IF {
+      secret_look_expr(a, s.expr1, kept.as_slice(), schema, inout errs, dg::pos_new(at_line, at_col))
+      secret_walk_stmts(a, s.body1, inout kept, has_door, door_name, schema, inout errs, inout at_line, inout at_col, depth + 1)
+      if s.has_else {
+        secret_walk_stmts(a, s.body2, inout kept, has_door, door_name, schema, inout errs, inout at_line, inout at_col, depth + 1)
+      }
+    } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+      secret_look_expr(a, s.expr1, kept.as_slice(), schema, inout errs, dg::pos_new(at_line, at_col))
+      secret_walk_stmts(a, s.body1, inout kept, has_door, door_name, schema, inout errs, inout at_line, inout at_col, depth + 1)
+    } else if s.kind == ast::ST_ATOMIC {
+      secret_walk_stmts(a, s.body1, inout kept, has_door, door_name, schema, inout errs, inout at_line, inout at_col, depth + 1)
+    } else if s.kind == ast::ST_RETURN && s.expr1 != ast::NO_ID {
+      secret_look_expr(a, s.expr1, kept.as_slice(), schema, inout errs, dg::pos_new(at_line, at_col))
+      if has_door && holds_secret(a, s.expr1, kept.as_slice(), 0) {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(door_name)
+        msg.push_str("` returns what `secret(…)` gave: a `server fn` answers a page, and a secret never leaves the back end")
+        dg::err_at(inout errs, dg::pos_new(at_line, at_col), "H136", msg.as_slice(), SECRET_FIX)
+        msg.free()
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn secrets_leaving(a: ast::AstArena, body_id: u32, schema: mc::Schema, inout errs: dg::DiagList) with { Alloc } {
+  if mr::guard_own(a, body_id, "secret") { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let ilist = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid < a.items.len && a.items[iid].kind == ast::IT_FUNC {
+      let fi = a.items[iid].ref1 as usize
+      if fi < a.funcs.len {
+        let f = a.funcs[fi]
+        let mut kept = Buf<StrBuf>::new()
+        let mut at_line = f.pos_line
+        let mut at_col = f.pos_col
+        let is_door = f.thread == 3 || f.thread == 4 || f.thread == ast::SERVER_OFF
+        secret_walk_stmts(a, f.body, inout kept, is_door, ast::ast_slice(a, f.name), schema, inout errs, inout at_line, inout at_col, 0)
+        kept.free()
+      }
+    }
+    i = i + 1
+  }
+}
+
+// ---- `auth.as` checks ----
+
+fn expr_has_act(a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let ei = eid as usize
+  if ei >= a.exprs.len { return false }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_CALL {
+    let ci = e.a as usize
+    if e.a != ast::NO_ID && ci < a.exprs.len && a.exprs[ci].kind == ast::EX_MEMBER
+      && dg::slice_eq(ast::ast_slice(a, a.exprs[ci].text), "as")
+    {
+      let oi = a.exprs[ci].a as usize
+      if a.exprs[ci].a != ast::NO_ID && oi < a.exprs.len && a.exprs[oi].kind == ast::EX_ID
+        && dg::slice_eq(ast::ast_slice(a, a.exprs[oi].text), "auth")
+      { return true }
+    }
+    if expr_has_act(a, e.a, depth + 1) { return true }
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      if expr_has_act(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TRY || e.kind == ast::EX_TYPED || e.kind == ast::EX_LAMBDA {
+    return expr_has_act(a, e.a, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return expr_has_act(a, e.a, depth + 1) || expr_has_act(a, e.b, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return expr_has_act(a, e.a, depth + 1) || expr_has_act(a, e.b, depth + 1) || expr_has_act(a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) { if expr_has_act(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }; i = i + 1 }
+  } else if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && expr_has_act(a, a.obj_fields[fi].val, depth + 1) { return true }
+      i = i + 1
+    }
+  } else if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code && expr_has_act(a, a.tpl_elems[ti].expr, depth + 1) { return true }
+      i = i + 1
+    }
+  } else if e.kind == ast::EX_BLOCK {
+    return stmts_have_act(a, e.list, depth + 1)
+  }
+  false
+}
+
+fn stmts_have_act(a: ast::AstArena, slist: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < (slist.len as usize) {
+    let sid = ast::ast_id_at(a, slist, i) as usize
+    if sid < a.stmts.len {
+      let s = a.stmts[sid]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        if expr_has_act(a, s.expr1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ASSIGN {
+        if expr_has_act(a, s.expr1, depth + 1) || expr_has_act(a, s.expr2, depth + 1) { return true }
+      } else if s.kind == ast::ST_IF {
+        if expr_has_act(a, s.expr1, depth + 1) || stmts_have_act(a, s.body1, depth + 1)
+          || (s.has_else && stmts_have_act(a, s.body2, depth + 1)) { return true }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        if expr_has_act(a, s.expr1, depth + 1) || stmts_have_act(a, s.body1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if stmts_have_act(a, s.body1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn nodes_have_act(a: ast::AstArena, nlist: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < (nlist.len as usize) {
+    let nid = ast::ast_id_at(a, nlist, i) as usize
+    if nid < a.nodes.len {
+      let n = a.nodes[nid]
+      if n.kind == ast::ND_EL {
+        let eli = n.expr1 as usize
+        if eli < a.els.len {
+          let el = a.els[eli]
+          if expr_has_act(a, el.text_expr, depth + 1) { return true }
+          let mut k: usize = 0
+          while k < (el.attrs.len as usize) {
+            let ai = (el.attrs.off as usize) + k
+            if ai < a.attrs.len && expr_has_act(a, a.attrs[ai].val, depth + 1) { return true }
+            k = k + 1
+          }
+          if nodes_have_act(a, el.children, depth + 1) { return true }
+        }
+      } else if n.kind == ast::ND_TASK || n.kind == ast::ND_TIMER || n.kind == ast::ND_WATCH {
+        if expr_has_act(a, n.expr1, depth + 1) || stmts_have_act(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_SHORTCUT || n.kind == ast::ND_LET {
+        if expr_has_act(a, n.expr1, depth + 1) { return true }
+      } else if n.kind == ast::ND_ROUTE || n.kind == ast::ND_FOR {
+        if expr_has_act(a, n.expr1, depth + 1) || nodes_have_act(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_IF {
+        if expr_has_act(a, n.expr1, depth + 1) || nodes_have_act(a, n.list1, depth + 1)
+          || nodes_have_act(a, n.list2, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn acts(a: ast::AstArena, body_id: u32) -> bool {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  if nodes_have_act(a, a.bodies[bi].view, 0) { return true }
+  let ilist = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid < a.items.len {
+      let it = a.items[iid]
+      if it.kind == ast::IT_FUNC {
+        let fi = it.ref1 as usize
+        if fi < a.funcs.len && stmts_have_act(a, a.funcs[fi].body, 0) { return true }
+      } else if it.kind == ast::IT_DERIVE {
+        if expr_has_act(a, it.ref1, 0) { return true }
+      } else if it.kind == ast::IT_STATE || it.kind == ast::IT_RESOURCE {
+        if expr_has_act(a, it.ref2, 0) { return true }
+      } else if it.kind == ast::IT_COMPONENT {
+        if acts(a, it.ref1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn acting_guarded(a: ast::AstArena, body_id: u32, inout errs: dg::DiagList) with { Alloc } {
+  let fix = "call it in a `server fn` whose `requires` says who may: `rule support = exists(Staff, {who: me, support: true})`, then `server fn actAs(u: id): string requires support` with `return (auth.as(u)?).email` in it"
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let ilist = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid < a.items.len && a.items[iid].kind == ast::IT_FUNC {
+      let fi = a.items[iid].ref1 as usize
+      if fi < a.funcs.len {
+        let f = a.funcs[fi]
+        if stmts_have_act(a, f.body, 0) {
+          let fname = ast::ast_slice(a, f.name)
+          let req = ast::ast_slice(a, f.req_str)
+          if f.thread == 3 && f.has_req && !dg::slice_eq(req, "anyone") && !dg::slice_eq(req, "peer") {
+            i = i + 1; continue
+          }
+          let mut msg = StrBuf::new()
+          if f.thread == 3 && f.has_req && dg::slice_eq(req, "anyone") {
+            msg.push_byte(96); msg.push_str(fname); msg.push_str("` calls `auth.as` and says `requires anyone`: anyone could then act as anyone")
+          } else if f.thread == 3 && f.has_req && dg::slice_eq(req, "peer") {
+            msg.push_byte(96); msg.push_str(fname); msg.push_str("` calls `auth.as` and is for other back ends (`requires peer`): there is no session of a person's to act from")
+          } else if f.thread == 3 && !f.has_req {
+            msg.push_byte(96); msg.push_str(fname); msg.push_str("` calls `auth.as` and has no `requires`: anyone could then act as anyone")
+          } else {
+            msg.push_str("`auth.as` is called in a `server fn` that says who may, and this is not one")
+          }
+          dg::err_at(inout errs, dg::pos_new(f.pos_line, f.pos_col), "H137", msg.as_slice(), fix)
+          msg.free()
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+// ---- Constant rule detection (`constant_rules`, `H162`) & `warned` ----
+
+fn collect_chain(a: ast::AstArena, eid: u32, op: Slice<u8>, inout out: Buf<u32>, depth: usize) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let ei = eid as usize
+  if ei < a.exprs.len && a.exprs[ei].kind == ast::EX_BIN && dg::slice_eq(ast::ast_slice(a, a.exprs[ei].text), op) {
+    collect_chain(a, a.exprs[ei].a, op, inout out, depth + 1)
+    collect_chain(a, a.exprs[ei].b, op, inout out, depth + 1)
+  } else {
+    out.push(eid)
+  }
+}
+
+fn expr_is_named(a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 32 || eid == ast::NO_ID { return false }
+  let ei = eid as usize
+  if ei >= a.exprs.len { return false }
+  if a.exprs[ei].kind == ast::EX_ID { return true }
+  if a.exprs[ei].kind == ast::EX_MEMBER { return expr_is_named(a, a.exprs[ei].a, depth + 1) }
+  false
+}
+
+linear struct PinRec {
+  ok: bool,
+  name: StrBuf,
+  val: StrBuf,
+  shown: StrBuf,
+  is_eq: bool,
+}
+
+impl PinRec {
+  fn drop(move self) with { Alloc } { self.name.free(); self.val.free(); self.shown.free() }
+}
+
+fn pinned(a: ast::AstArena, eid: u32) -> PinRec with { Alloc, Ffi } {
+  let empty = PinRec { ok: false, name: StrBuf::new(), val: StrBuf::new(), shown: StrBuf::new(), is_eq: false }
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len || a.exprs[ei].kind != ast::EX_BIN { return empty }
+  let e = a.exprs[ei]
+  let op = ast::ast_slice(a, e.text)
+  if !dg::slice_eq(op, "==") && !dg::slice_eq(op, "!=") { return empty }
+  let na = expr_is_named(a, e.a, 0)
+  let nb = expr_is_named(a, e.b, 0)
+  if na == nb { return empty }
+  let name_e = if na { e.a } else { e.b }
+  let lit_e = if na { e.b } else { e.a }
+  let li = lit_e as usize
+  let mut val = StrBuf::new()
+  let mut ok = false
+  if lit_e != ast::NO_ID && li < a.exprs.len && a.exprs[li].kind == ast::EX_NUM {
+    let f = num::f64_or(ast::ast_slice(a, a.exprs[li].text), -1.0)
+    if f >= 0.0 {
+      let fi = f as i64
+      if (fi as f64) == f { val.push_u64(fi as u64) } else { num::push_f64(inout val, f) }
+      ok = true
+    }
+  } else {
+    let lr = me::literal_json(a, lit_e)
+    if lr.ok { val.push_str(lr.json.as_slice()); ok = true }
+    lr.drop()
+  }
+  if !ok { val.free(); return empty }
+  empty.drop()
+  PinRec { ok: true, name: me::show_expr(a, name_e), val: val, shown: me::show_expr(a, lit_e), is_eq: dg::slice_eq(op, "==") }
+}
+
+linear struct FixedRes {
+  known: bool,
+  yes: bool,
+  why: StrBuf,
+}
+
+impl FixedRes {
+  fn drop(move self) with { Alloc } { self.why.free() }
+}
+
+fn fixed_rule(a: ast::AstArena, eid: u32, depth: usize) -> FixedRes with { Alloc, Ffi } {
+  if depth > 64 || eid == ast::NO_ID { return FixedRes { known: false, yes: false, why: StrBuf::new() } }
+  let ei = eid as usize
+  if ei >= a.exprs.len { return FixedRes { known: false, yes: false, why: StrBuf::new() } }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_UNARY && dg::slice_eq(ast::ast_slice(a, e.text), "!") {
+    let r = fixed_rule(a, e.a, depth + 1)
+    if r.known {
+      let mut w = StrBuf::new()
+      w.push_str("it is `!` of a test where "); w.push_str(r.why.as_slice())
+      let ny = !r.yes
+      r.drop()
+      return FixedRes { known: true, yes: ny, why: w }
+    }
+    return r
+  }
+  if e.kind == ast::EX_BIN {
+    let op = ast::ast_slice(a, e.text)
+    if dg::slice_eq(op, "in") {
+      let bi = e.b as usize
+      if e.b != ast::NO_ID && bi < a.exprs.len && a.exprs[bi].kind == ast::EX_ARRAY && a.exprs[bi].list.len == 0 {
+        return FixedRes { known: true, yes: false, why: mc::sb_of("nothing is in an empty list") }
+      }
+    }
+    if dg::slice_eq(op, "&&") || dg::slice_eq(op, "||") {
+      let is_all = dg::slice_eq(op, "&&")
+      let mut parts = Buf<u32>::new()
+      collect_chain(a, eid, op, inout parts, 0)
+      let mut all_known = parts.len > 0
+      let mut first_yes = false
+      let mut first_why = StrBuf::new()
+      let mut i: usize = 0
+      while i < parts.len {
+        let r = fixed_rule(a, parts[i], depth + 1)
+        if r.known {
+          if r.yes != is_all {
+            let w = mc::sb_of(r.why.as_slice())
+            r.drop(); first_why.free(); parts.free()
+            return FixedRes { known: true, yes: !is_all, why: w }
+          }
+          if i == 0 { first_yes = r.yes; first_why.push_str(r.why.as_slice()) }
+        } else {
+          all_known = false
+        }
+        r.drop()
+        i = i + 1
+      }
+      let mut pins = Buf<PinRec>::new()
+      i = 0
+      while i < parts.len {
+        let p = pinned(a, parts[i])
+        if p.ok { pins.push(move p) } else { p.drop() }
+        i = i + 1
+      }
+      i = 0
+      while i < pins.len {
+        let mut j = i + 1
+        while j < pins.len && i < pins.len {
+          if dg::slice_eq(pins[i].name.as_slice(), pins[j].name.as_slice()) {
+            let eq1 = pins[i].is_eq; let eq2 = pins[j].is_eq
+            let same_v = dg::slice_eq(pins[i].val.as_slice(), pins[j].val.as_slice())
+            if eq1 == is_all && eq2 == is_all && !same_v {
+              let mut w = StrBuf::new()
+              w.push_byte(96); w.push_str(pins[i].name.as_slice())
+              if is_all {
+                w.push_str("` cannot be both "); w.push_str(pins[i].shown.as_slice())
+                w.push_str(" and "); w.push_str(pins[j].shown.as_slice())
+              } else {
+                w.push_str("` is always other than "); w.push_str(pins[i].shown.as_slice())
+                w.push_str(" or other than "); w.push_str(pins[j].shown.as_slice())
+              }
+              pins.free(); first_why.free(); parts.free()
+              return FixedRes { known: true, yes: !is_all, why: w }
+            }
+            if eq1 != eq2 && same_v {
+              let mut w = StrBuf::new()
+              w.push_byte(96); w.push_str(pins[i].name.as_slice())
+              if is_all {
+                w.push_str("` cannot be "); w.push_str(pins[i].shown.as_slice()); w.push_str(" and not be it")
+              } else {
+                w.push_str("` is "); w.push_str(pins[i].shown.as_slice()); w.push_str(" or it is not")
+              }
+              pins.free(); first_why.free(); parts.free()
+              return FixedRes { known: true, yes: !is_all, why: w }
+            }
+          }
+          j = j + 1
+        }
+        i = i + 1
+      }
+      pins.free(); parts.free()
+      if all_known {
+        return FixedRes { known: true, yes: first_yes, why: first_why }
+      }
+      first_why.free()
+    }
+  }
+  FixedRes { known: false, yes: false, why: StrBuf::new() }
+}
+
+fn check_const_rule(a: ast::AstArena, what: Slice<u8>, eid: u32, pos: dg::Pos, kit: u32, inout out: dg::DiagList) with { Alloc, Ffi } {
+  if kit != 0 && (pos.line / ast::FILE_LINES) == kit { return }
+  let r = fixed_rule(a, eid, 0)
+  if !r.known { r.drop(); return }
+  let mut msg = StrBuf::new()
+  msg.push_str(what)
+  if r.yes {
+    msg.push_str(" passes for anyone, whatever the row: "); msg.push_str(r.why.as_slice())
+    dg::err_at(inout out, pos, "H162", msg.as_slice(),
+      "write `anyone` if it is meant to be open; to refuse each value, join the tests with `&&`: `kind != \"a\" && kind != \"b\"`")
+  } else {
+    msg.push_str(" can never pass: "); msg.push_str(r.why.as_slice())
+    dg::err_at(inout out, pos, "H162", msg.as_slice(),
+      "to pass for either value write `kind in [\"a\", \"b\"]` (or `||`); to keep it closed to the page, leave the line out")
+  }
+  msg.free(); r.drop()
+}
+
+pub fn constant_rules(a: ast::AstArena, body_id: u32, kit: u32, inout out: dg::DiagList) with { Alloc, Ffi } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let ilist = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid < a.items.len {
+      let it = a.items[iid]
+      if it.kind == ast::IT_MODEL {
+        let mi = it.ref1 as usize
+        if mi < a.models.len {
+          let m = a.models[mi]
+          let mname = ast::ast_slice(a, m.name)
+          let mut r: usize = 0
+          while r < (m.rules.len as usize) {
+            let ri = (m.rules.off as usize) + r
+            if ri < a.model_rules.len && a.model_rules[ri].cond_expr != ast::NO_ID {
+              let mr = a.model_rules[ri]
+              let mut what = StrBuf::new()
+              what.push_byte(96); what.push_str(mname); what.push_str("`: the rule for `")
+              let mut oi: usize = 0
+              while oi < (mr.ops.len as usize) {
+                if oi > 0 { what.push_str(", ") }
+                let si = (mr.ops.off as usize) + oi
+                if si < a.str_list.len { what.push_str(ast::ast_slice(a, a.str_list[si])) }
+                oi = oi + 1
+              }
+              what.push_byte(96)
+              check_const_rule(a, what.as_slice(), mr.cond_expr, dg::pos_new(mr.pos_line, mr.pos_col), kit, inout out)
+              what.free()
+            }
+            r = r + 1
+          }
+        }
+      } else if it.kind == ast::IT_RULE {
+        let mut what = StrBuf::new()
+        what.push_str("the rule `"); what.push_str(ast::ast_slice(a, it.name)); what.push_byte(96)
+        check_const_rule(a, what.as_slice(), it.ref1, dg::pos_new(it.pos_line, it.pos_col), kit, inout out)
+        what.free()
+      }
+    }
+    i = i + 1
+  }
+}

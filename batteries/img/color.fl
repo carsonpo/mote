@@ -1,0 +1,870 @@
+// ICC colour spaces: matrix + curve parsing/writing, named spaces, Bradford adaptation,
+// and linear-light pixel conversion.
+
+use "pkg:rt/num.fl"
+use "./base.fl" as base
+
+const SQRT_2: f64 = 1.4142135623730951
+const LN_2: f64 = 0.6931471805599453
+
+pub fn ln(x: f64) -> f64 {
+  let bits = f64_to_bits(x)
+  let mut e: i64 = (((bits >> 52) & 0x7ff) as i64) - 1023
+  let mut m = f64_from_bits((bits & 0x000fffffffffffff) | 0x3ff0000000000000)
+  if m > SQRT_2 {
+    m = m * 0.5
+    e = e + 1
+  }
+  let t = (m - 1.0) / (m + 1.0)
+  let mut sum: f64 = 0.0
+  let mut term = t
+  let mut k: f64 = 1.0
+  let mut i: usize = 0
+  while i < 24 {
+    sum = sum + term / k
+    term = term * (t * t)
+    k = k + 2.0
+    i = i + 1
+  }
+  2.0 * sum + (e as f64) * LN_2
+}
+
+pub fn exp(x: f64) -> f64 {
+  let k = sat_i64(x / LN_2 + (if x < 0.0 { -0.5 } else { 0.5 }))
+  if k < -1000 { return 0.0 }
+  let r = x - (k as f64) * LN_2
+  let mut sum: f64 = 1.0
+  let mut term: f64 = 1.0
+  let mut i: usize = 1
+  while i < 24 {
+    term = term * (r / (i as f64))
+    sum = sum + term
+    i = i + 1
+  }
+  let kc = if k > 1000 { 1000 } else { k }
+  sum * f64_from_bits(((kc + 1023) as u64) << 52)
+}
+
+pub fn pow(x: f64, y: f64) -> f64 {
+  if x <= 0.0 { return 0.0 }
+  if y == 1.0 { return x }
+  exp(y * ln(x))
+}
+
+// 3x3 matrix flattened as [9]f64 (row-major: m[i*3 + j]).
+fn mat_mul(a: [9]f64, b: [9]f64) -> [9]f64 {
+  let mut m: [9]f64 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  let mut i: usize = 0
+  while i < 3 {
+    let mut j: usize = 0
+    while j < 3 {
+      m[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+  m
+}
+
+fn mat_apply(m: [9]f64, v: [3]f64) -> [3]f64 {
+  [
+    m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+    m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+    m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+  ]
+}
+
+fn cofactor(m: [9]f64, i: usize, j: usize) -> f64 {
+  let r1 = (i + 1) % 3
+  let r2 = (i + 2) % 3
+  let c1 = (j + 1) % 3
+  let c2 = (j + 2) % 3
+  m[r1 * 3 + c1] * m[r2 * 3 + c2] - m[r1 * 3 + c2] * m[r2 * 3 + c1]
+}
+
+fn mat_invert(m: [9]f64) -> [9]f64 {
+  let det = m[0] * cofactor(m, 0, 0) + m[1] * cofactor(m, 0, 1) + m[2] * cofactor(m, 0, 2)
+  let mut out: [9]f64 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  let mut i: usize = 0
+  while i < 3 {
+    let mut j: usize = 0
+    while j < 3 {
+      out[i * 3 + j] = cofactor(m, j, i) / det
+      j = j + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub struct CurveSpec {
+  pub is_table: bool,
+  pub g: f64,
+  pub a: f64,
+  pub b: f64,
+  pub c: f64,
+  pub d: f64,
+  pub e: f64,
+  pub f: f64,
+  pub tbl_off: usize,
+  pub tbl_len: usize,
+}
+
+fn curve_gamma(g: f64) -> CurveSpec {
+  CurveSpec { is_table: false, g: g, a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0, tbl_off: 0, tbl_len: 0 }
+}
+
+fn curve_srgb() -> CurveSpec {
+  CurveSpec {
+    is_table: false,
+    g: 2.4,
+    a: 1.0 / 1.055,
+    b: 0.055 / 1.055,
+    c: 1.0 / 12.92,
+    d: 0.04045,
+    e: 0.0,
+    f: 0.0,
+    tbl_off: 0,
+    tbl_len: 0,
+  }
+}
+
+fn curve_eq(a: CurveSpec, b: CurveSpec, ta: Slice<u16>, tb: Slice<u16>) -> bool {
+  if a.is_table != b.is_table { return false }
+  if !a.is_table {
+    return a.g == b.g && a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.e == b.e && a.f == b.f
+  }
+  if a.tbl_len != b.tbl_len { return false }
+  let mut i: usize = 0
+  while i < a.tbl_len {
+    let ia = a.tbl_off + i
+    let ib = b.tbl_off + i
+    if ia >= ta.len || ib >= tb.len || ta[ia] != tb[ib] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn curve_light(cv: CurveSpec, tbl: Slice<u16>, x: f64) -> f64 {
+  if !cv.is_table {
+    if x >= cv.d {
+      return pow(cv.a * x + cv.b, cv.g) + cv.e
+    }
+    return cv.c * x + cv.f
+  }
+  if cv.tbl_len < 2 { return base::clamp_f64(x, 0.0, 1.0) }
+  let at = base::clamp_f64(x, 0.0, 1.0) * ((cv.tbl_len - 1) as f64)
+  let i = base::min_usize(sat_usize(at), cv.tbl_len - 2)
+  let i0 = cv.tbl_off + i
+  let i1 = i0 + 1
+  if i0 >= tbl.len || i1 >= tbl.len { return 0.0 }
+  let v0 = tbl[i0] as f64
+  let v1 = tbl[i1] as f64
+  (v0 + (v1 - v0) * (at - (i as f64))) / 65535.0
+}
+
+fn curve_stored(cv: CurveSpec, tbl: Slice<u16>, y: f64) -> f64 {
+  if !cv.is_table {
+    let x = if cv.d <= 0.0 || y >= pow(cv.a * cv.d + cv.b, cv.g) + cv.e {
+      (pow(y - cv.e, 1.0 / cv.g) - cv.b) / cv.a
+    } else if cv.c != 0.0 {
+      (y - cv.f) / cv.c
+    } else {
+      0.0
+    }
+    return base::clamp_f64(x, 0.0, 1.0)
+  }
+  let mut lo: f64 = 0.0
+  let mut hi: f64 = 1.0
+  let mut iter: usize = 0
+  while iter < 24 {
+    let mid = (lo + hi) * 0.5
+    if curve_light(cv, tbl, mid) < y {
+      lo = mid
+    } else {
+      hi = mid
+    }
+    iter = iter + 1
+  }
+  (lo + hi) * 0.5
+}
+
+pub linear struct Space {
+  pub ok: bool,
+  pub to_xyz: [9]f64,
+  pub adapt: [9]f64,
+  pub c0: CurveSpec,
+  pub c1: CurveSpec,
+  pub c2: CurveSpec,
+  pub tbl: Buf<u16>,
+}
+
+impl Space {
+  pub fn drop(move self) with { Alloc } {
+    self.tbl.free()
+  }
+}
+
+fn empty_space() -> Space with { Alloc } {
+  let z: [9]f64 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  let g = curve_gamma(1.0)
+  Space { ok: false, to_xyz: z, adapt: z, c0: g, c1: g, c2: g, tbl: Buf<u16>::new() }
+}
+
+fn space_curve(s: Space, idx: usize) -> CurveSpec {
+  if idx == 0 { return s.c0 }
+  if idx == 1 { return s.c1 }
+  s.c2
+}
+
+pub fn space_from_xy(c: [8]f64, cv: CurveSpec) -> Space with { Alloc } {
+  let r0 = c[0] / c[1]
+  let r2 = (1.0 - c[0] - c[1]) / c[1]
+  let g0 = c[2] / c[3]
+  let g2 = (1.0 - c[2] - c[3]) / c[3]
+  let b0 = c[4] / c[5]
+  let b2 = (1.0 - c[4] - c[5]) / c[5]
+  let white: [3]f64 = [c[6] / c[7], 1.0, (1.0 - c[6] - c[7]) / c[7]]
+  let mut m: [9]f64 = [r0, g0, b0, 1.0, 1.0, 1.0, r2, g2, b2]
+  let scale = mat_apply(mat_invert(m), white)
+  let mut row: usize = 0
+  while row < 3 {
+    m[row * 3] = m[row * 3] * scale[0]
+    m[row * 3 + 1] = m[row * 3 + 1] * scale[1]
+    m[row * 3 + 2] = m[row * 3 + 2] * scale[2]
+    row = row + 1
+  }
+  let bradford: [9]f64 = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+  let d50: [3]f64 = [0.964202880859375, 1.0, 0.8249053955078125]
+  let from = mat_apply(bradford, white)
+  let to = mat_apply(bradford, d50)
+  let gain: [9]f64 = [to[0] / from[0], 0.0, 0.0, 0.0, to[1] / from[1], 0.0, 0.0, 0.0, to[2] / from[2]]
+  let adapt = mat_mul(mat_invert(bradford), mat_mul(gain, bradford))
+  let to_xyz = mat_mul(adapt, m)
+  Space { ok: true, to_xyz: to_xyz, adapt: adapt, c0: cv, c1: cv, c2: cv, tbl: Buf<u16>::new() }
+}
+
+pub fn space_named_id(id: u8) -> Space with { Alloc } {
+  let is_lin = id >= base::SPACE_LINEAR_SRGB && id <= base::SPACE_LINEAR_PROPHOTO
+  let base_id = if is_lin { id - 4 } else { id }
+  if base_id == base::SPACE_SRGB {
+    let xy: [8]f64 = [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290]
+    return space_from_xy(xy, if is_lin { curve_gamma(1.0) } else { curve_srgb() })
+  }
+  if base_id == base::SPACE_DISPLAY_P3 {
+    let xy: [8]f64 = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.3290]
+    return space_from_xy(xy, if is_lin { curve_gamma(1.0) } else { curve_srgb() })
+  }
+  if base_id == base::SPACE_ADOBE_RGB {
+    let xy: [8]f64 = [0.64, 0.33, 0.21, 0.71, 0.15, 0.06, 0.3127, 0.3290]
+    return space_from_xy(xy, if is_lin { curve_gamma(1.0) } else { curve_gamma(563.0 / 256.0) })
+  }
+  if base_id == base::SPACE_PROPHOTO {
+    let xy: [8]f64 = [0.7347, 0.2653, 0.1596, 0.8404, 0.0366, 0.0001, 0.3457, 0.3585]
+    return space_from_xy(xy, if is_lin { curve_gamma(1.0) } else { curve_gamma(1.8) })
+  }
+  empty_space()
+}
+
+pub fn space_named(name: Slice<u8>) -> Space with { Alloc } {
+  space_named_id(base::space_id_from_name(name))
+}
+
+pub fn space_from_png(power: f64, c: [8]f64) -> Space with { Alloc } {
+  let cv = if base::abs_f64(power - 2.2) < 0.0001 { curve_srgb() } else { curve_gamma(power) }
+  let xy: [8]f64 = [c[2], c[3], c[4], c[5], c[6], c[7], c[0], c[1]]
+  space_from_xy(xy, cv)
+}
+
+pub fn space_name_id(s: Space) -> u8 with { Alloc } {
+  if !s.ok { return base::SPACE_NONE }
+  let xs: [6]f64 = [0.03, 0.1, 0.25, 0.5, 0.75, 0.9]
+  let mut id: u8 = 1
+  while id <= 8 {
+    let known = space_named_id(id)
+    let mut near = true
+    let mut k: usize = 0
+    while k < 9 {
+      if !(base::abs_f64(s.to_xyz[k] - known.to_xyz[k]) < 0.004) {
+        near = false
+        break
+      }
+      k = k + 1
+    }
+    if near {
+      let mut alike = true
+      let mut c: usize = 0
+      while c < 3 && alike {
+        let sc = space_curve(s, c)
+        let kc = space_curve(known, c)
+        let mut xi: usize = 0
+        while xi < 6 {
+          let x = xs[xi]
+          if !(base::abs_f64(curve_light(sc, s.tbl.as_slice(), x) - curve_light(kc, known.tbl.as_slice(), x)) < 0.002) {
+            alike = false
+            break
+          }
+          xi = xi + 1
+        }
+        c = c + 1
+      }
+      if alike { return id }
+    }
+    id = id + 1
+  }
+  base::SPACE_NONE
+}
+
+fn icc_find_tag(icc: Slice<u8>, tag_name: Slice<u8>) -> Option<usize> {
+  let mut n_raw: usize = 0
+  match base::rd_u32_be(icc, 128) { Option::Some(v) => { n_raw = v as usize }, Option::None => { return Option::None } }
+  let lim = base::min_usize(n_raw, 200)
+  let mut i: usize = 0
+  while i < lim {
+    let e = 132 + 12 * i
+    let e4 = e + 4
+    if e + 8 <= icc.len && e <= e4 && e4 <= icc.len && base::slice_eq(icc[e..e4], tag_name) {
+      return match base::rd_u32_be(icc, e + 4) {
+        Option::Some(v) => Option::Some(v as usize),
+        Option::None => Option::None,
+      }
+    }
+    i = i + 1
+  }
+  Option::None
+}
+
+fn icc_fixed(icc: Slice<u8>, at: usize) -> Option<f64> {
+  match base::rd_u32_be(icc, at) {
+    Option::Some(v) => Option::Some(((v as i32) as f64) / 65536.0),
+    Option::None => Option::None,
+  }
+}
+
+struct CurveParse {
+  ok: bool,
+  cv: CurveSpec,
+}
+
+fn icc_parse_curve(icc: Slice<u8>, tag_name: Slice<u8>, inout tbl: Buf<u16>) -> CurveParse with { Alloc } {
+  let mut at: usize = 0
+  match icc_find_tag(icc, tag_name) {
+    Option::Some(v) => { at = v },
+    Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } },
+  }
+  if at + 4 > icc.len { return CurveParse { ok: false, cv: curve_gamma(1.0) } }
+  let kind = icc[at..(at + 4)]
+  if base::slice_eq(kind, "curv") {
+    let mut n: usize = 0
+    match base::rd_u32_be(icc, at + 8) {
+      Option::Some(v) => { n = v as usize },
+      Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } },
+    }
+    if n == 0 { return CurveParse { ok: true, cv: curve_gamma(1.0) } }
+    if n == 1 {
+      if at + 13 >= icc.len { return CurveParse { ok: false, cv: curve_gamma(1.0) } }
+      let g = (icc[at + 12] as f64) + ((icc[at + 13] as f64) / 256.0)
+      return CurveParse { ok: true, cv: curve_gamma(g) }
+    }
+    let need = 2 * n
+    if at + 12 > icc.len || need > icc.len - (at + 12) {
+      return CurveParse { ok: false, cv: curve_gamma(1.0) }
+    }
+    let off = tbl.len
+    let mut i: usize = 0
+    while i < n {
+      let p = at + 12 + 2 * i
+      let v = match base::rd_u16_be(icc, p) { Option::Some(x) => x, Option::None => 0 }
+      tbl.push(v)
+      i = i + 1
+    }
+    return CurveParse {
+      ok: true,
+      cv: CurveSpec { is_table: true, g: 1.0, a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0, tbl_off: off, tbl_len: n },
+    }
+  }
+  if base::slice_eq(kind, "para") {
+    let mut pkind: u16 = 0
+    match base::rd_u16_be(icc, at + 8) {
+      Option::Some(v) => { pkind = v },
+      Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } },
+    }
+    let mut g: f64 = 1.0
+    match icc_fixed(icc, at + 12) {
+      Option::Some(v) => { g = v },
+      Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } },
+    }
+    let mut a: f64 = 1.0
+    let mut b: f64 = 0.0
+    let mut c: f64 = 0.0
+    let mut d: f64 = 0.0
+    let mut e: f64 = 0.0
+    let mut f: f64 = 0.0
+    if pkind >= 1 {
+      match icc_fixed(icc, at + 16) { Option::Some(v) => { a = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+      match icc_fixed(icc, at + 20) { Option::Some(v) => { b = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+      d = -b / a
+    }
+    if pkind == 0 || pkind == 1 {
+      let _ = 0
+    } else if pkind == 2 {
+      let mut v3: f64 = 0.0
+      match icc_fixed(icc, at + 24) { Option::Some(v) => { v3 = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+      e = v3
+      f = v3
+    } else if pkind == 3 {
+      match icc_fixed(icc, at + 24) { Option::Some(v) => { c = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+      match icc_fixed(icc, at + 28) { Option::Some(v) => { d = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+    } else if pkind == 4 {
+      match icc_fixed(icc, at + 24) { Option::Some(v) => { c = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+      match icc_fixed(icc, at + 28) { Option::Some(v) => { d = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+      match icc_fixed(icc, at + 32) { Option::Some(v) => { e = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+      match icc_fixed(icc, at + 36) { Option::Some(v) => { f = v }, Option::None => { return CurveParse { ok: false, cv: curve_gamma(1.0) } } }
+    } else {
+      return CurveParse { ok: false, cv: curve_gamma(1.0) }
+    }
+    return CurveParse {
+      ok: true,
+      cv: CurveSpec { is_table: false, g: g, a: a, b: b, c: c, d: d, e: e, f: f, tbl_off: 0, tbl_len: 0 },
+    }
+  }
+  CurveParse { ok: false, cv: curve_gamma(1.0) }
+}
+
+struct XyzRes {
+  ok: bool,
+  x: f64,
+  y: f64,
+  z: f64,
+}
+
+fn icc_parse_xyz(icc: Slice<u8>, tag_name: Slice<u8>) -> XyzRes {
+  let mut at: usize = 0
+  match icc_find_tag(icc, tag_name) {
+    Option::Some(v) => { at = v },
+    Option::None => { return XyzRes { ok: false, x: 0.0, y: 0.0, z: 0.0 } },
+  }
+  let mut x: f64 = 0.0
+  let mut y: f64 = 0.0
+  let mut z: f64 = 0.0
+  match icc_fixed(icc, at + 8) { Option::Some(v) => { x = v }, Option::None => { return XyzRes { ok: false, x: 0.0, y: 0.0, z: 0.0 } } }
+  match icc_fixed(icc, at + 12) { Option::Some(v) => { y = v }, Option::None => { return XyzRes { ok: false, x: 0.0, y: 0.0, z: 0.0 } } }
+  match icc_fixed(icc, at + 16) { Option::Some(v) => { z = v }, Option::None => { return XyzRes { ok: false, x: 0.0, y: 0.0, z: 0.0 } } }
+  XyzRes { ok: true, x: x, y: y, z: z }
+}
+
+pub fn space_parse(icc: Slice<u8>) -> Space with { Alloc } {
+  if icc.len < 20 { return empty_space() }
+  let cs = icc[16..20]
+  if base::slice_eq(cs, "RGB ") {
+    let r = icc_parse_xyz(icc, "rXYZ")
+    let g = icc_parse_xyz(icc, "gXYZ")
+    let b = icc_parse_xyz(icc, "bXYZ")
+    if !r.ok || !g.ok || !b.ok { return empty_space() }
+    let mut tbl = Buf<u16>::new()
+    let cr = icc_parse_curve(icc, "rTRC", inout tbl)
+    let cg = icc_parse_curve(icc, "gTRC", inout tbl)
+    let cb = icc_parse_curve(icc, "bTRC", inout tbl)
+    if !cr.ok || !cg.ok || !cb.ok {
+      tbl.free()
+      return empty_space()
+    }
+    let m: [9]f64 = [r.x, g.x, b.x, r.y, g.y, b.y, r.z, g.z, b.z]
+    let z: [9]f64 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    return Space { ok: true, to_xyz: m, adapt: z, c0: cr.cv, c1: cg.cv, c2: cb.cv, tbl: tbl }
+  }
+  if base::slice_eq(cs, "GRAY") {
+    let mut tbl = Buf<u16>::new()
+    let ck = icc_parse_curve(icc, "kTRC", inout tbl)
+    if !ck.ok {
+      tbl.free()
+      return empty_space()
+    }
+    let srgb = space_named_id(base::SPACE_SRGB)
+    return Space { ok: true, to_xyz: srgb.to_xyz, adapt: srgb.adapt, c0: ck.cv, c1: ck.cv, c2: ck.cv, tbl: tbl }
+  }
+  empty_space()
+}
+
+fn push_fixed_be(inout out: Buf<u8>, v: f64) with { Alloc } {
+  let iv = sat_i32(v * 65536.0 + (if v < 0.0 { -0.5 } else { 0.5 }))
+  base::push_u32_be(inout out, iv as u32)
+}
+
+fn make_mluc_tag(s: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  out.extend_slice("mluc")
+  out.push(0); out.push(0); out.push(0); out.push(0)
+  out.push(0); out.push(0); out.push(0); out.push(1)
+  out.push(0); out.push(0); out.push(0); out.push(12)
+  out.extend_slice("enUS")
+  base::push_u32_be(inout out, (2 * s.len) as u32)
+  base::push_u32_be(inout out, 28)
+  let mut i: usize = 0
+  while i < s.len {
+    out.push(0)
+    out.push(s[i])
+    i = i + 1
+  }
+}
+
+fn make_xyz_tag(x: f64, y: f64, z: f64, inout out: Buf<u8>) with { Alloc } {
+  out.extend_slice("XYZ ")
+  out.push(0); out.push(0); out.push(0); out.push(0)
+  push_fixed_be(inout out, x)
+  push_fixed_be(inout out, y)
+  push_fixed_be(inout out, z)
+}
+
+pub fn space_icc(s: Space, title: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut tag_desc = Buf<u8>::new()
+  let mut tag_cprt = Buf<u8>::new()
+  let mut tag_wtpt = Buf<u8>::new()
+  let mut tag_chad = Buf<u8>::new()
+  let mut tag_rxyz = Buf<u8>::new()
+  let mut tag_gxyz = Buf<u8>::new()
+  let mut tag_bxyz = Buf<u8>::new()
+  let mut tag_trc = Buf<u8>::new()
+  defer {
+    tag_desc.free(); tag_cprt.free(); tag_wtpt.free(); tag_chad.free()
+    tag_rxyz.free(); tag_gxyz.free(); tag_bxyz.free(); tag_trc.free()
+  }
+  make_mluc_tag(title, inout tag_desc)
+  make_mluc_tag("No copyright: use freely", inout tag_cprt)
+  make_xyz_tag(0.964202880859375, 1.0, 0.8249053955078125, inout tag_wtpt)
+  tag_chad.extend_slice("sf32")
+  tag_chad.push(0); tag_chad.push(0); tag_chad.push(0); tag_chad.push(0)
+  let mut ci: usize = 0
+  while ci < 9 {
+    push_fixed_be(inout tag_chad, s.adapt[ci])
+    ci = ci + 1
+  }
+  make_xyz_tag(s.to_xyz[0], s.to_xyz[3], s.to_xyz[6], inout tag_rxyz)
+  make_xyz_tag(s.to_xyz[1], s.to_xyz[4], s.to_xyz[7], inout tag_gxyz)
+  make_xyz_tag(s.to_xyz[2], s.to_xyz[5], s.to_xyz[8], inout tag_bxyz)
+
+  tag_trc.extend_slice("para")
+  tag_trc.push(0); tag_trc.push(0); tag_trc.push(0); tag_trc.push(0)
+  if !s.c0.is_table && (s.c0.c != 0.0 || s.c0.d != 0.0) {
+    tag_trc.push(0); tag_trc.push(3); tag_trc.push(0); tag_trc.push(0)
+    push_fixed_be(inout tag_trc, s.c0.g)
+    push_fixed_be(inout tag_trc, s.c0.a)
+    push_fixed_be(inout tag_trc, s.c0.b)
+    push_fixed_be(inout tag_trc, s.c0.c)
+    push_fixed_be(inout tag_trc, s.c0.d)
+  } else if !s.c0.is_table {
+    tag_trc.push(0); tag_trc.push(0); tag_trc.push(0); tag_trc.push(0)
+    push_fixed_be(inout tag_trc, s.c0.g)
+  } else {
+    tag_trc.push(0); tag_trc.push(0); tag_trc.push(0); tag_trc.push(0)
+    push_fixed_be(inout tag_trc, 2.2)
+  }
+
+  let mut out = base::bytes_zero(128)
+  if out.len < 128 { return out }
+  out[8] = 4; out[9] = 0x20; out[10] = 0; out[11] = 0
+  let hdr_str: Slice<u8> = "mntrRGB XYZ "
+  let mut i: usize = 0
+  while i < 12 && i < hdr_str.len && 12 + i < out.len { out[12 + i] = hdr_str[i]; i = i + 1 }
+  out[24] = 0x07; out[25] = 0xea; out[27] = 1; out[29] = 1
+  out[36] = 97; out[37] = 99; out[38] = 115; out[39] = 112 // "acsp"
+  let mut d50_b = Buf<u8>::new()
+  defer { d50_b.free() }
+  push_fixed_be(inout d50_b, 0.964202880859375)
+  push_fixed_be(inout d50_b, 1.0)
+  push_fixed_be(inout d50_b, 0.8249053955078125)
+  i = 0
+  while i < 12 && i < d50_b.len && 68 + i < out.len { out[68 + i] = d50_b[i]; i = i + 1 }
+
+  base::push_u32_be(inout out, 10)
+  let base_at: usize = 132 + 12 * 10
+  let mut body = Buf<u8>::new()
+  defer { body.free() }
+
+  // Emit 10 tag entries; gTRC and bTRC share rTRC offset/len
+  let mut trc_off: u32 = 0
+  let mut trc_len: u32 = 0
+  let mut ti: usize = 0
+  while ti < 10 {
+    let at = (base_at + body.len) as u32
+    if ti == 0 {
+      out.extend_slice("desc")
+      base::push_u32_be(inout out, at)
+      base::push_u32_be(inout out, tag_desc.len as u32)
+      body.extend_slice(tag_desc.as_slice())
+    } else if ti == 1 {
+      out.extend_slice("cprt")
+      base::push_u32_be(inout out, at)
+      base::push_u32_be(inout out, tag_cprt.len as u32)
+      body.extend_slice(tag_cprt.as_slice())
+    } else if ti == 2 {
+      out.extend_slice("wtpt")
+      base::push_u32_be(inout out, at)
+      base::push_u32_be(inout out, tag_wtpt.len as u32)
+      body.extend_slice(tag_wtpt.as_slice())
+    } else if ti == 3 {
+      out.extend_slice("chad")
+      base::push_u32_be(inout out, at)
+      base::push_u32_be(inout out, tag_chad.len as u32)
+      body.extend_slice(tag_chad.as_slice())
+    } else if ti == 4 {
+      out.extend_slice("rXYZ")
+      base::push_u32_be(inout out, at)
+      base::push_u32_be(inout out, tag_rxyz.len as u32)
+      body.extend_slice(tag_rxyz.as_slice())
+    } else if ti == 5 {
+      out.extend_slice("gXYZ")
+      base::push_u32_be(inout out, at)
+      base::push_u32_be(inout out, tag_gxyz.len as u32)
+      body.extend_slice(tag_gxyz.as_slice())
+    } else if ti == 6 {
+      out.extend_slice("bXYZ")
+      base::push_u32_be(inout out, at)
+      base::push_u32_be(inout out, tag_bxyz.len as u32)
+      body.extend_slice(tag_bxyz.as_slice())
+    } else if ti == 7 {
+      out.extend_slice("rTRC")
+      trc_off = at
+      trc_len = tag_trc.len as u32
+      base::push_u32_be(inout out, trc_off)
+      base::push_u32_be(inout out, trc_len)
+      body.extend_slice(tag_trc.as_slice())
+    } else if ti == 8 {
+      out.extend_slice("gTRC")
+      base::push_u32_be(inout out, trc_off)
+      base::push_u32_be(inout out, trc_len)
+    } else {
+      out.extend_slice("bTRC")
+      base::push_u32_be(inout out, trc_off)
+      base::push_u32_be(inout out, trc_len)
+    }
+    while (body.len & 3) != 0 { body.push(0) }
+    ti = ti + 1
+  }
+  out.extend_slice(body.as_slice())
+  let sz = out.len as u32
+  if out.len >= 4 {
+    out[0] = ((sz >> 24) & 0xff) as u8
+    out[1] = ((sz >> 16) & 0xff) as u8
+    out[2] = ((sz >> 8) & 0xff) as u8
+    out[3] = (sz & 0xff) as u8
+  }
+  out
+}
+
+pub fn profile(name: Slice<u8>, inout out: Buf<u8>) -> bool with { Alloc } {
+  let id = base::space_id_from_name(name)
+  if id == base::SPACE_NONE { return false }
+  let sp = space_named_id(id)
+  if !sp.ok { return false }
+  let is_lin = id >= base::SPACE_LINEAR_SRGB
+  let base_id = if is_lin { id - 4 } else { id }
+  let mut title = Buf<u8>::new()
+  defer { title.free() }
+  if is_lin { title.extend_slice("Linear ") }
+  if base_id == base::SPACE_SRGB { title.extend_slice("sRGB") }
+  else if base_id == base::SPACE_DISPLAY_P3 { title.extend_slice("Display P3") }
+  else if base_id == base::SPACE_ADOBE_RGB { title.extend_slice("Compatible with Adobe RGB (1998)") }
+  else if base_id == base::SPACE_PROPHOTO { title.extend_slice("ProPhoto RGB") }
+  let icc = space_icc(sp, title.as_slice())
+  out.extend_slice(icc.as_slice())
+  icc.free()
+  true
+}
+
+pub fn title(icc: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut at: usize = 0
+  match icc_find_tag(icc, "desc") {
+    Option::Some(v) => { at = v },
+    Option::None => { return },
+  }
+  if at + 4 > icc.len { return }
+  let kind = icc[at..(at + 4)]
+  if base::slice_eq(kind, "desc") {
+    let mut n: usize = 0
+    match base::rd_u32_be(icc, at + 8) { Option::Some(v) => { n = v as usize }, Option::None => { return } }
+    let start = at + 12
+    if start > icc.len || n > icc.len - start { return }
+    let mut i: usize = 0
+    while i < n {
+      let b = icc[start + i]
+      if b >= 32 && b < 127 { out.push(b) }
+      i = i + 1
+    }
+    return
+  }
+  if base::slice_eq(kind, "mluc") {
+    let mut n: usize = 0
+    let mut from: usize = 0
+    match base::rd_u32_be(icc, at + 20) { Option::Some(v) => { n = v as usize }, Option::None => { return } }
+    match base::rd_u32_be(icc, at + 24) { Option::Some(v) => { from = v as usize }, Option::None => { return } }
+    let start = at + from
+    if start > icc.len || n > icc.len - start { return }
+    let mut i: usize = 0
+    while i + 1 < n {
+      let p = start + i
+      let b = if p < icc.len && p + 1 < icc.len && icc[p] == 0 { icc[p + 1] } else { 63 }
+      if b >= 32 && b < 127 { out.push(b) }
+      i = i + 2
+    }
+  }
+}
+
+pub fn name(icc: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let sp = space_parse(icc)
+  let id = space_name_id(sp)
+  if id != base::SPACE_NONE {
+    out.extend_slice(base::space_name_bytes(id))
+  } else {
+    title(icc, inout out)
+  }
+}
+
+/// Writes the side buffer `(u32 name_len, name_bytes, icc_bytes)` for a decoded picture's colour.
+pub fn write_carried_side(has_icc: bool, icc: Slice<u8>, space_id: u8, inout side: Buf<u8>) with { Alloc } {
+  if !has_icc {
+    let nm = base::space_name_bytes(space_id)
+    base::push_u32_le(inout side, nm.len as u32)
+    side.extend_slice(nm)
+    return
+  }
+  let mut said = Buf<u8>::new()
+  defer { said.free() }
+  name(icc, inout said)
+  base::push_u32_le(inout side, said.len as u32)
+  side.extend_slice(said.as_slice())
+  if icc.len >= 20 && base::slice_eq(icc[16..20], "GRAY") {
+    let sp = space_parse(icc)
+    if sp.ok && space_name_id(sp) == base::SPACE_NONE && !sp.c0.is_table {
+      let made = space_icc(sp, if said.len > 0 { said.as_slice() } else { "Grey" })
+      side.extend_slice(made.as_slice())
+      made.free()
+    }
+  } else {
+    side.extend_slice(icc)
+  }
+}
+
+fn back_lookup(t: Slice<f32>, v: f32) -> f32 {
+  let low: u32 = (127 - 32) << 23
+  if v >= 1.0 {
+    return if 8192 < t.len { t[8192] } else { 0.0 }
+  }
+  let bits = f32_to_bits(v)
+  if bits >= 0x80000000 || bits <= low { return 0.0 }
+  let i = ((bits - low) >> 15) as usize
+  let f = ((bits & 0x7fff) as f32) * (1.0 / 32768.0)
+  if i + 1 < t.len {
+    return t[i] + (t[i + 1] - t[i]) * f
+  }
+  0.0
+}
+
+pub fn convert_in_place(inout im: base::Image, from: Space, to: Space) with { Alloc } {
+  let deep = base::img_deep(im)
+  let levels: usize = if deep { 65536 } else { 256 }
+  let top = (levels - 1) as f64
+
+  let mut l0 = Buf<f32>::with_cap(levels)
+  let mut l1 = Buf<f32>::new()
+  let mut l2 = Buf<f32>::new()
+  defer { l0.free(); l1.free(); l2.free() }
+  let mut i: usize = 0
+  while i < levels {
+    l0.push(curve_light(from.c0, from.tbl.as_slice(), (i as f64) / top) as f32)
+    i = i + 1
+  }
+  let same_l1 = curve_eq(from.c1, from.c0, from.tbl.as_slice(), from.tbl.as_slice())
+  let same_l2 = curve_eq(from.c2, from.c0, from.tbl.as_slice(), from.tbl.as_slice())
+  if !same_l1 {
+    i = 0
+    while i < levels {
+      l1.push(curve_light(from.c1, from.tbl.as_slice(), (i as f64) / top) as f32)
+      i = i + 1
+    }
+  }
+  if !same_l2 {
+    i = 0
+    while i < levels {
+      l2.push(curve_light(from.c2, from.tbl.as_slice(), (i as f64) / top) as f32)
+      i = i + 1
+    }
+  }
+
+  let m64 = mat_mul(mat_invert(to.to_xyz), from.to_xyz)
+  let m00 = m64[0] as f32; let m01 = m64[1] as f32; let m02 = m64[2] as f32
+  let m10 = m64[3] as f32; let m11 = m64[4] as f32; let m12 = m64[5] as f32
+  let m20 = m64[6] as f32; let m21 = m64[7] as f32; let m22 = m64[8] as f32
+
+  let low: u32 = (127 - 32) << 23
+  let mut s0 = Buf<f32>::with_cap(8193)
+  let mut s1 = Buf<f32>::new()
+  let mut s2 = Buf<f32>::new()
+  defer { s0.free(); s1.free(); s2.free() }
+  let mut si: u32 = 0
+  while si <= 8192 {
+    let lv = f32_from_bits(low + (si << 15)) as f64
+    s0.push((curve_stored(to.c0, to.tbl.as_slice(), lv) * top) as f32)
+    si = si + 1
+  }
+  let same_s1 = curve_eq(to.c1, to.c0, to.tbl.as_slice(), to.tbl.as_slice())
+  let same_s2 = curve_eq(to.c2, to.c0, to.tbl.as_slice(), to.tbl.as_slice())
+  if !same_s1 {
+    si = 0
+    while si <= 8192 {
+      let lv = f32_from_bits(low + (si << 15)) as f64
+      s1.push((curve_stored(to.c1, to.tbl.as_slice(), lv) * top) as f32)
+      si = si + 1
+    }
+  }
+  if !same_s2 {
+    si = 0
+    while si <= 8192 {
+      let lv = f32_from_bits(low + (si << 15)) as f64
+      s2.push((curve_stored(to.c2, to.tbl.as_slice(), lv) * top) as f32)
+      si = si + 1
+    }
+  }
+
+  let l0s = l0.as_slice()
+  let l1s = if same_l1 { l0.as_slice() } else { l1.as_slice() }
+  let l2s = if same_l2 { l0.as_slice() } else { l2.as_slice() }
+  let s0s = s0.as_slice()
+  let s1s = if same_s1 { s0.as_slice() } else { s1.as_slice() }
+  let s2s = if same_s2 { s0.as_slice() } else { s2.as_slice() }
+
+  if deep {
+    let mut p: usize = 0
+    while p + 7 < im.data.len {
+      let r = ((im.data[p] as u16) | ((im.data[p + 1] as u16) << 8)) as usize
+      let g = ((im.data[p + 2] as u16) | ((im.data[p + 3] as u16) << 8)) as usize
+      let b = ((im.data[p + 4] as u16) | ((im.data[p + 5] as u16) << 8)) as usize
+      let lr = if r < l0s.len { l0s[r] } else { 0.0 }
+      let lg = if g < l1s.len { l1s[g] } else { 0.0 }
+      let lb = if b < l2s.len { l2s[b] } else { 0.0 }
+      let or = (back_lookup(s0s, m00 * lr + m01 * lg + m02 * lb) + 0.5) as u16
+      let og = (back_lookup(s1s, m10 * lr + m11 * lg + m12 * lb) + 0.5) as u16
+      let ob = (back_lookup(s2s, m20 * lr + m21 * lg + m22 * lb) + 0.5) as u16
+      im.data[p] = (or & 0xff) as u8
+      im.data[p + 1] = ((or >> 8) & 0xff) as u8
+      im.data[p + 2] = (og & 0xff) as u8
+      im.data[p + 3] = ((og >> 8) & 0xff) as u8
+      im.data[p + 4] = (ob & 0xff) as u8
+      im.data[p + 5] = ((ob >> 8) & 0xff) as u8
+      p = p + 8
+    }
+    return
+  }
+  let mut p: usize = 0
+  while p + 3 < im.data.len {
+    let r = im.data[p] as usize
+    let g = im.data[p + 1] as usize
+    let b = im.data[p + 2] as usize
+    let lr = if r < l0s.len { l0s[r] } else { 0.0 }
+    let lg = if g < l1s.len { l1s[g] } else { 0.0 }
+    let lb = if b < l2s.len { l2s[b] } else { 0.0 }
+    im.data[p] = (back_lookup(s0s, m00 * lr + m01 * lg + m02 * lb) + 0.5) as u8
+    im.data[p + 1] = (back_lookup(s1s, m10 * lr + m11 * lg + m12 * lb) + 0.5) as u8
+    im.data[p + 2] = (back_lookup(s2s, m20 * lr + m21 * lg + m22 * lb) + 0.5) as u8
+    p = p + 4
+  }
+}

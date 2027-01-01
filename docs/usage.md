@@ -856,6 +856,6 @@ Settings of the extension: `USAGE_KEEP_DAYS` (90), `USAGE_ZONE` (`UTC`),
 `MOTE_USAGE_*` above, with `MOTE_USAGE_GRACE` (30000: how long a tab's line may
 stay closed before the tab is gone).
 
-Source: `compiler/src/usage.rs`, `runtime/page/usage.mote`,
+Source: `compiler-fl/usage.fl`, `runtime/page/usage.mote`,
 `runtime/server/usage.mote`, `extensions/usage/` (`visits.mote` and
 `web.mote` for the web's numbers).

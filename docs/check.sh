@@ -7,14 +7,14 @@
 #   docs/check.sh language     only docs/language.md (any number of names)
 #   docs/check.sh --keep       leave the extracted programs in $TMPDIR/mote-docs
 #
-# MOTE_BIN names the compiler; the default is compiler/target/debug/mote.
+# MOTE_BIN names the compiler; the default is build/mote.
 # A block that is a fragment (one declaration, a few lines of markup) has no
 # marker and is not checked: mark every example that can stand alone.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-mote="${MOTE_BIN:-$here/../compiler/target/debug/mote}"
+mote="${MOTE_BIN:-$here/../build/mote}"
 if [ ! -x "$mote" ]; then
-  echo "no compiler at $mote: build it (cd compiler && cargo build) or set MOTE_BIN" >&2
+  echo "no compiler at $mote: ./build.sh compiler makes it, or set MOTE_BIN" >&2
   exit 2
 fi
 keep=0

@@ -1,0 +1,1180 @@
+// compiler-fl/build_load.fl — `mote.toml` `[packages]`/`[fns]` resolution, recursive `use`
+// loading, `data`/`grammar`/`api`/`words` expansion, `title_from`, `public_files`, `schema_docs`.
+
+use "std/fs.fl"
+use "std/env.fl"
+use "std/string.fl"
+use "std/utf8.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "ty_core.fl" as tc
+use "parse_base.fl" as pb
+use "parse_items.fl" as pi
+use "parse.fl" as ps
+use "pwa.fl" as pwa
+use "js.fl" as js
+use "api_json.fl" as aj
+use "api_desc.fl" as ad
+use "openapi.fl" as oa
+use "build_types.fl" as bt
+use "../batteries/syntax/grammar.fl" as grm
+use "why.fl" as wy
+
+// ---------------------------------------------------------------------------
+// Path canonicalization & unsaved overlay (`read_source`)
+// ---------------------------------------------------------------------------
+
+pub fn read_source_opt(path: Slice<u8>, unsaved: Slice<bt::UnsavedFile>) -> Result<StrBuf, i32> with { Alloc, Fs, Ffi } {
+  if unsaved.len > 0 {
+    let real = wy::whole_path(path)
+    let mut i: usize = 0
+    while i < unsaved.len {
+      if dg::slice_eq(unsaved[i].path.as_slice(), real.as_slice()) || dg::slice_eq(unsaved[i].path.as_slice(), path) {
+        let copy = mc::sb_of(unsaved[i].text.as_slice())
+        real.free()
+        return Ok(copy)
+      }
+      i = i + 1
+    }
+    real.free()
+  }
+  match read_file(path) {
+    Ok(b) => {
+      if !utf8_is_valid(b.as_slice()) { b.free(); return Err(wy::NOT_TEXT) }
+      let s = mc::sb_of(b.as_slice()); b.free(); Ok(s)
+    }
+    Err(e) => Err(e),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `Placing`: `[packages]` and `[fns]` from nearest `mote.toml`
+// ---------------------------------------------------------------------------
+
+pub linear struct PkgPlace {
+  pub folder: StrBuf,
+  pub mode: u8,
+}
+
+impl PkgPlace {
+  pub fn drop(move self) with { Alloc } { self.folder.free() }
+}
+
+pub linear struct PkgName {
+  pub name: StrBuf,
+  pub folder: StrBuf,
+}
+
+impl PkgName {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.folder.free() }
+}
+
+pub linear struct Placing {
+  pub has_own: bool,
+  pub own_dir: StrBuf,
+  pub own_mode: u8,
+  pub packages: Buf<PkgPlace>,
+  pub names: Buf<PkgName>,
+}
+
+impl Placing {
+  pub fn drop(move self) with { Alloc } {
+    self.own_dir.free(); self.packages.free(); self.names.free()
+  }
+}
+
+pub fn placing_empty() -> Placing with { Alloc } {
+  Placing {
+    has_own: false, own_dir: StrBuf::new(), own_mode: 0,
+    packages: Buf<PkgPlace>::new(), names: Buf<PkgName>::new(),
+  }
+}
+
+fn trim_quotes(s: Slice<u8>) -> Slice<u8> {
+  let t = str_trim(s)
+  let mut lo: usize = 0; let mut hi = t.len
+  while lo < hi && lo < t.len && t[lo] == 34 { lo = lo + 1 }
+  while hi > lo {
+    let hm1 = hi - 1
+    if hm1 < t.len && t[hm1] == 34 { hi = hm1 } else { break }
+  }
+  if lo <= hi && hi <= t.len { t[lo..hi] } else { "" }
+}
+
+fn parse_fn_place_word(v: Slice<u8>) -> i32 {
+  let w = trim_quotes(v)
+  if dg::slice_eq(w, "auto") { return 0 }
+  if dg::slice_eq(w, "off") { return 1 }
+  if dg::slice_eq(w, "main") { return 2 }
+  -1
+}
+
+fn strip_hash_comment(line: Slice<u8>) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < line.len { if line[i] == 35 { return str_trim(line[0..i]) }; i = i + 1 }
+  str_trim(line)
+}
+
+linear struct SaidFnRow {
+  line_idx: usize,
+  name: StrBuf,
+  mode: u8,
+}
+
+impl SaidFnRow {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub fn placing_read(entry: Slice<u8>, inout errs: dg::DiagList) -> Placing with { Alloc, Fs, Ffi } {
+  let start = wy::whole_path(entry)
+  let mut dir = mc::sb_of(path_parent(start.as_slice()))
+  start.free()
+  let mut guard: usize = 0
+  while dir.len() > 0 && guard < 64 {
+    let file = path_join(dir.as_slice(), "mote.toml")
+    if is_file(file.as_slice()) {
+      let mut text = StrBuf::new()
+      match read_file(file.as_slice()) { Ok(b) => { text.push_str(b.as_slice()); b.free() }, Err(_) => {} }
+      let words_fix = "\"main\" (on the page), \"off\" (in a worker, each that can go) or \"auto\" (as the compiler finds)"
+      let mut section = StrBuf::new()
+      let mut own_mode: u8 = 0
+      let mut names = Buf<PkgName>::new()
+      let mut said = Buf<SaidFnRow>::new()
+
+      let tsl = text.as_slice()
+      let mut lstart: usize = 0
+      let mut line_no: usize = 0
+      let mut i: usize = 0
+      while i <= tsl.len {
+        if i >= tsl.len || tsl[i] == 10 {
+          let raw_l = if lstart <= i && i <= tsl.len { tsl[lstart..i] } else { "" }
+          let line = strip_hash_comment(raw_l)
+          if line.len > 0 && line[0] == 91 {
+            section.clear(); section.push_str(line)
+          } else {
+            let eq = str_find(line, "=")
+            if eq < line.len {
+              let k = str_trim(line[0..eq])
+              let v = if eq + 1 <= line.len { str_trim(line[(eq + 1)..line.len]) } else { "" }
+              let sec = section.as_slice()
+              if dg::slice_eq(sec, "[packages]") {
+                let rel = trim_quotes(v)
+                let joined = path_join(dir.as_slice(), rel)
+                let canon = wy::whole_path(joined.as_slice())
+                joined.free()
+                names.push(PkgName { name: mc::sb_of(k), folder: canon })
+              } else if dg::slice_eq(sec, "[fns]") || (sec.len == 0 && dg::slice_eq(k, "fns")) {
+                let w = parse_fn_place_word(v)
+                if w >= 0 {
+                  if sec.len == 0 { own_mode = w as u8 }
+                  else { said.push(SaidFnRow { line_idx: line_no, name: mc::sb_of(k), mode: w as u8 }) }
+                } else {
+                  let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(line); msg.push_str("`: "); msg.push_str(v); msg.push_str(" is not a place fns run")
+                  let idx = dg::diags_push_fix(inout errs, (line_no as u32) + 1, 1, "H102", msg.as_slice(), words_fix)
+                  dg::diags_set_file(inout errs, idx, file.as_slice())
+                  msg.free()
+                }
+              }
+            }
+          }
+          line_no = line_no + 1
+          lstart = i + 1
+        }
+        i = i + 1
+      }
+      section.free(); text.free()
+
+      let mut packages = Buf<PkgPlace>::new()
+      let mut si: usize = 0
+      while si < said.len {
+        let mut found: i64 = -1
+        let mut ni: usize = 0
+        while ni < names.len {
+          if dg::slice_eq(names[ni].name.as_slice(), said[si].name.as_slice()) { found = ni as i64; break }
+          ni = ni + 1
+        }
+        if found >= 0 {
+          let fu = found as usize
+          if fu < names.len { packages.push(PkgPlace { folder: mc::sb_of(names[fu].folder.as_slice()), mode: said[si].mode }) }
+        } else {
+          let mut msg = StrBuf::new(); msg.push_str("`[fns]` names `"); msg.push_str(said[si].name.as_slice()); msg.push_str("`, and `[packages]` has no `"); msg.push_str(said[si].name.as_slice()); msg.push_byte(96)
+          let idx = dg::diags_push_fix(inout errs, (said[si].line_idx as u32) + 1, 1, "H102", msg.as_slice(),
+            "under [fns], a line for a package of [packages]: engine = \"main\"; the project's own files are `fns = \"main\"` at the top of mote.toml")
+          dg::diags_set_file(inout errs, idx, file.as_slice())
+          msg.free()
+        }
+        si = si + 1
+      }
+      said.free()
+      let mut ni: usize = 0
+      while ni < names.len {
+        let mut has = false
+        let mut pi: usize = 0
+        while pi < packages.len { if dg::slice_eq(packages[pi].folder.as_slice(), names[ni].folder.as_slice()) { has = true; break }; pi = pi + 1 }
+        if !has { packages.push(PkgPlace { folder: mc::sb_of(names[ni].folder.as_slice()), mode: 0 }) }
+        ni = ni + 1
+      }
+      file.free()
+      return Placing { has_own: true, own_dir: dir, own_mode: own_mode, packages: packages, names: names }
+    }
+    file.free()
+    let par = path_parent(dir.as_slice())
+    if par.len == 0 || dg::slice_eq(par, dir.as_slice()) { break }
+    let next = mc::sb_of(par); dir.clear(); dir.push_str(next.as_slice()); next.free()
+    guard = guard + 1
+  }
+  dir.free()
+  placing_empty()
+}
+
+fn path_starts_with_dir(path: Slice<u8>, dir: Slice<u8>) -> bool {
+  if dir.len == 0 { return false }
+  if dg::slice_eq(path, dir) { return true }
+  if str_starts_with(path, dir) {
+    if dir.len < path.len && path[dir.len] == 47 { return true }
+    let dm1 = dir.len - 1
+    if dm1 < dir.len && dir[dm1] == 47 { return true }
+  }
+  false
+}
+
+fn path_depth(p: Slice<u8>) -> usize {
+  let mut n: usize = 0
+  let mut i: usize = 0
+  while i < p.len { if p[i] == 47 { n = n + 1 }; i = i + 1 }
+  n
+}
+
+pub fn placing_package_of(pl: Placing, file: Slice<u8>) -> u32 with { Alloc, Fs, Ffi } {
+  let real = wy::whole_path(file)
+  let mut best_i: i64 = -1
+  let mut best_d: usize = 0
+  let mut i: usize = 0
+  while i < pl.packages.len {
+    if path_starts_with_dir(real.as_slice(), pl.packages[i].folder.as_slice()) {
+      let d = path_depth(pl.packages[i].folder.as_slice())
+      if best_i < 0 || d >= best_d { best_i = i as i64; best_d = d }
+    }
+    i = i + 1
+  }
+  real.free()
+  if best_i >= 0 { (best_i as u32) + 1 } else { 0 }
+}
+
+pub fn placing_name_of(pl: Placing, n: u32) -> StrBuf with { Alloc } {
+  if n == 0 { return StrBuf::new() }
+  let u = (n - 1) as usize
+  if u >= pl.packages.len { return StrBuf::new() }
+  let folder = pl.packages[u].folder.as_slice()
+  let mut i: usize = 0
+  while i < pl.names.len {
+    if dg::slice_eq(pl.names[i].folder.as_slice(), folder) { return mc::sb_of(pl.names[i].name.as_slice()) }
+    i = i + 1
+  }
+  StrBuf::new()
+}
+
+pub fn placing_of(pl: Placing, file: Slice<u8>) -> u8 with { Alloc, Fs, Ffi } {
+  let real = wy::whole_path(file)
+  let mut best_i: i64 = -1
+  let mut best_d: usize = 0
+  let mut i: usize = 0
+  while i < pl.packages.len {
+    if path_starts_with_dir(real.as_slice(), pl.packages[i].folder.as_slice()) {
+      let d = path_depth(pl.packages[i].folder.as_slice())
+      if best_i < 0 || d >= best_d { best_i = i as i64; best_d = d }
+    }
+    i = i + 1
+  }
+  let res = if best_i >= 0 {
+    let bu = best_i as usize
+    if bu < pl.packages.len { pl.packages[bu].mode } else { 0 }
+  } else if pl.has_own && path_starts_with_dir(real.as_slice(), pl.own_dir.as_slice()) {
+    pl.own_mode
+  } else { 0 }
+  real.free()
+  res
+}
+
+fn resolve_pkg_from(from_file: Slice<u8>, pkg_rest: Slice<u8>) -> Result<StrBuf, StrBuf> with { Alloc, Fs, Ffi } {
+  let slash = str_find(pkg_rest, "/")
+  let name = if slash < pkg_rest.len { pkg_rest[0..slash] } else { pkg_rest }
+  let rest = if slash + 1 <= pkg_rest.len { pkg_rest[(slash + 1)..pkg_rest.len] } else { "" }
+  let start = wy::whole_path(from_file)
+  let mut dir = mc::sb_of(path_parent(start.as_slice()))
+  start.free()
+  let mut guard: usize = 0
+  while dir.len() > 0 && guard < 64 {
+    let toml = path_join(dir.as_slice(), "mote.toml")
+    if is_file(toml.as_slice()) {
+      let mut text = StrBuf::new()
+      match read_file(toml.as_slice()) { Ok(b) => { text.push_str(b.as_slice()); b.free() }, Err(_) => {} }
+      let tsl = text.as_slice()
+      let mut on = false
+      let mut lstart: usize = 0
+      let mut i: usize = 0
+      while i <= tsl.len {
+        if i >= tsl.len || tsl[i] == 10 {
+          let raw_l = if lstart <= i && i <= tsl.len { tsl[lstart..i] } else { "" }
+          let line = strip_hash_comment(raw_l)
+          if line.len > 0 && line[0] == 91 { on = dg::slice_eq(line, "[packages]") }
+          else if on {
+            let eq = str_find(line, "=")
+            if eq < line.len && dg::slice_eq(str_trim(line[0..eq]), name) {
+              let v = if eq + 1 <= line.len { trim_quotes(line[(eq + 1)..line.len]) } else { "" }
+              let p1 = path_join(dir.as_slice(), v)
+              let p2 = path_join(p1.as_slice(), rest)
+              p1.free(); text.free(); toml.free(); dir.free()
+              return Ok(p2)
+            }
+          }
+          lstart = i + 1
+        }
+        i = i + 1
+      }
+      text.free()
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(toml.as_slice()); msg.push_str("` has no package `"); msg.push_str(name); msg.push_byte(96)
+      toml.free(); dir.free()
+      return Err(msg)
+    }
+    toml.free()
+    let par = path_parent(dir.as_slice())
+    if par.len == 0 || dg::slice_eq(par, dir.as_slice()) { break }
+    let next = mc::sb_of(par); dir.clear(); dir.push_str(next.as_slice()); next.free()
+    guard = guard + 1
+  }
+  dir.free()
+  let mut msg = StrBuf::new(); msg.push_str("`pkg:"); msg.push_str(name); msg.push_str("/…` needs a mote.toml that says where `"); msg.push_str(name); msg.push_str("` is, and there is none here or above")
+  Err(msg)
+}
+
+// ---------------------------------------------------------------------------
+// JSON -> AST Expr (`data_expr`) & `api_said` / `api_expand`
+// ---------------------------------------------------------------------------
+
+pub fn data_expr(inout a: ast::AstArena, d: aj::JsonDoc, node: u32, depth: usize) -> u32 with { Alloc } {
+  if depth > 64 { return ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_NONE, ast::str_empty())) }
+  let k = aj::j_kind(d, node)
+  if k == aj::J_NULL { return ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_NONE, ast::str_empty())) }
+  if k == aj::J_BOOL {
+    let mut e = ast::expr_simple(ast::EX_BOOL, ast::str_empty())
+    e.bval = aj::j_bool_val(d, node)
+    return ast::ast_add_expr(inout a, e)
+  }
+  if k == aj::J_NUM {
+    let ns = aj::j_num_val(d, node)
+    if ns.len > 1 && ns[0] == 45 {
+      let inner = ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_NUM, ast::ast_str(inout a, ns[1..ns.len])))
+      let mut u = ast::expr_simple(ast::EX_UNARY, ast::ast_str(inout a, "-"))
+      u.a = inner
+      return ast::ast_add_expr(inout a, u)
+    }
+    return ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_NUM, ast::ast_str(inout a, ns)))
+  }
+  if k == aj::J_STR {
+    return ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_STR, ast::ast_str(inout a, aj::j_str_val(d, node))))
+  }
+  if k == aj::J_ARR {
+    let n = aj::j_arr_len(d, node)
+    let mut ids = Buf<u32>::with_cap(n)
+    let mut i: usize = 0
+    while i < n { ids.push(data_expr(inout a, d, aj::j_arr_at(d, node, i), depth + 1)); i = i + 1 }
+    let lr = ast::ast_add_ids(inout a, ids.as_slice()); ids.free()
+    let mut e = ast::expr_simple(ast::EX_ARRAY, ast::str_empty()); e.list = lr
+    return ast::ast_add_expr(inout a, e)
+  }
+  if k == aj::J_OBJ {
+    let n = aj::j_obj_len(d, node)
+    let mut fs = Buf<ast::ObjField>::with_cap(n)
+    let mut i: usize = 0
+    while i < n {
+      let ksr = ast::ast_str(inout a, aj::j_obj_key(d, node, i))
+      let v = data_expr(inout a, d, aj::j_obj_val(d, node, i), depth + 1)
+      fs.push(ast::ObjField { key: ksr, val: v })
+      i = i + 1
+    }
+    let lr = ast::ast_add_obj_fields(inout a, fs.as_slice()); fs.free()
+    let mut e = ast::expr_simple(ast::EX_OBJECT, ast::str_empty()); e.list = lr
+    return ast::ast_add_expr(inout a, e)
+  }
+  ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_NONE, ast::str_empty()))
+}
+
+pub linear struct ApiSaidRes {
+  pub ok: bool,
+  pub rel: StrBuf,
+  pub said: oa::Said,
+}
+
+impl ApiSaidRes {
+  pub fn drop(move self) with { Alloc } { self.rel.free(); self.said.drop() }
+}
+
+fn split_src_lines(src: Slice<u8>) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i < src.len {
+    if src[i] == 10 {
+      let mut end = i
+      if end > start { let pm1 = end - 1; if pm1 < src.len && src[pm1] == 13 { end = pm1 } }
+      if start <= end && end <= src.len { out.push(mc::sb_of(src[start..end])) } else { out.push(StrBuf::new()) }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start < src.len {
+    let mut end = src.len
+    if end > start { let pm1 = end - 1; if pm1 < src.len && src[pm1] == 13 { end = pm1 } }
+    if start <= end && end <= src.len { out.push(mc::sb_of(src[start..end])) }
+  }
+  out
+}
+
+fn parse_u32_num(s: Slice<u8>) -> i64 {
+  if s.len == 0 { return -1 }
+  let mut v: i64 = 0
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b < 48 || b > 57 { return -1 }
+    v = v * 10 + ((b - 48) as i64)
+    i = i + 1
+  }
+  v
+}
+
+pub fn api_said(a: ast::AstArena, it: ast::ItemRec, src: Slice<u8>) -> ApiSaidRes with { Alloc } {
+  let empty_said = oa::Said { name: StrBuf::new(), pos: dg::pos_zero(), has_only: false, only: Buf<StrBuf>::new(), lines: Buf<oa::PosLine>::new() }
+  if it.kind != ast::IT_DERIVE { return ApiSaidRes { ok: false, rel: StrBuf::new(), said: empty_said } }
+  let eu = it.ref1 as usize
+  if eu >= a.exprs.len || a.exprs[eu].kind != ast::EX_CALL { return ApiSaidRes { ok: false, rel: StrBuf::new(), said: empty_said } }
+  let ce = a.exprs[eu]
+  let fu = ce.a as usize
+  if fu >= a.exprs.len || a.exprs[fu].kind != ast::EX_ID || !dg::slice_eq(ast::ast_slice(a, a.exprs[fu].text), "api$from") {
+    return ApiSaidRes { ok: false, rel: StrBuf::new(), said: empty_said }
+  }
+  if ce.list.len != 3 { return ApiSaidRes { ok: false, rel: StrBuf::new(), said: empty_said } }
+  let a0 = ast::ast_id_at(a, ce.list, 0) as usize
+  let a1 = ast::ast_id_at(a, ce.list, 1) as usize
+  let a2 = ast::ast_id_at(a, ce.list, 2) as usize
+  if a0 >= a.exprs.len || a.exprs[a0].kind != ast::EX_STR || a2 >= a.exprs.len || a.exprs[a2].kind != ast::EX_ARRAY {
+    return ApiSaidRes { ok: false, rel: StrBuf::new(), said: empty_said }
+  }
+  empty_said.drop()
+  let rel = mc::sb_of(ast::ast_slice(a, a.exprs[a0].text))
+  let mut has_only = false
+  let mut only = Buf<StrBuf>::new()
+  if a1 < a.exprs.len && a.exprs[a1].kind == ast::EX_ARRAY {
+    has_only = true
+    let ol = a.exprs[a1].list
+    let mut k: usize = 0
+    while k < ol.len as usize {
+      let xu = ast::ast_id_at(a, ol, k) as usize
+      if xu < a.exprs.len && a.exprs[xu].kind == ast::EX_STR { only.push(mc::sb_of(ast::ast_slice(a, a.exprs[xu].text))) }
+      else { only.push(StrBuf::new()) }
+      k = k + 1
+    }
+  }
+  let all_lines = split_src_lines(src)
+  let mut lines = Buf<oa::PosLine>::new()
+  let ll = a.exprs[a2].list
+  let mut k: usize = 0
+  while k < ll.len as usize {
+    let lu = ast::ast_id_at(a, ll, k) as usize
+    if lu < a.exprs.len && a.exprs[lu].kind == ast::EX_NUM {
+      let lnum = parse_u32_num(ast::ast_slice(a, a.exprs[lu].text))
+      if lnum >= 0 {
+        let l32 = lnum as u32
+        let local = (l32 % ast::FILE_LINES) as usize
+        let idx = if local > 0 { local - 1 } else { 0 }
+        let raw_t = if idx < all_lines.len { all_lines[idx].as_slice() } else { "" }
+        let cpos = str_find(raw_t, " //")
+        let t = if cpos < raw_t.len { raw_t[0..cpos] } else { raw_t }
+        let tr_s = str_trim_start(t)
+        let col = 1 + ((t.len - tr_s.len) as u32)
+        lines.push(oa::PosLine { pos: dg::pos_new(l32, col), line: mc::sb_of(str_trim(t)) })
+      }
+    }
+    k = k + 1
+  }
+  all_lines.free()
+  let said = oa::Said {
+    name: mc::sb_of(ast::ast_slice(a, it.name)),
+    pos: dg::pos_new(it.pos_line, it.pos_col),
+    has_only: has_only, only: only, lines: lines,
+  }
+  ApiSaidRes { ok: true, rel: rel, said: said }
+}
+
+pub linear struct ApiExpandOut {
+  pub ok: bool,
+  pub code: StrBuf,
+  pub errs: dg::DiagList,
+}
+
+impl ApiExpandOut {
+  pub fn drop(move self) with { Alloc } { self.code.free(); self.errs.drop() }
+}
+
+pub fn api_expand(path: Slice<u8>, has_which: bool, which: Slice<u8>, unsaved: Slice<bt::UnsavedFile>) -> ApiExpandOut with { Alloc, Fs, Ffi } {
+  let mut errs = dg::diags_new()
+  let src = match read_source_opt(path, unsaved) {
+    Ok(s) => s,
+    Err(e) => {
+      let mut msg = StrBuf::from_slice("can't read the file"); wy::push_why(inout msg, e)
+      dg::err_at(inout errs, dg::pos_new(1, 1), "H090", msg.as_slice(), ""); msg.free()
+      return ApiExpandOut { ok: false, code: StrBuf::new(), errs: errs }
+    }
+  }
+  defer { src.free() }
+  let mut p = pb::parser_in_file(src.as_slice(), 0)
+  let bid = ps::parse_body(inout p)
+  let mut out = StrBuf::new()
+  let par = folder_of(path)
+  let dir = par
+  let bi = bid as usize
+  if bi < p.ast.bodies.len {
+    let items = p.ast.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(p.ast, items, i) as usize
+      if iu < p.ast.items.len {
+        let ar = api_said(p.ast, p.ast.items[iu], src.as_slice())
+        if ar.ok && (!has_which || dg::slice_eq(ar.said.name.as_slice(), which)) {
+          let fpath = path_join(dir, ar.rel.as_slice())
+          match read_source_opt(fpath.as_slice(), unsaved) {
+            Err(e) => {
+              let mut msg = StrBuf::new(); msg.push_str("can't read the OpenAPI file `"); msg.push_str(ar.rel.as_slice()); msg.push_byte(96); wy::push_why(inout msg, e)
+              dg::err_at(inout errs, ar.said.pos, "H322", msg.as_slice(), ""); msg.free()
+            }
+            Ok(text) => {
+              let made = oa::make(ar.said, text.as_slice()); text.free()
+              let mut ei: usize = 0
+              while ei < made.errs.items.len {
+                let it2 = made.errs.items[ei]
+                let idx = dg::diags_push_fix(inout errs, it2.line, it2.col, dg::diags_slice(made.errs, it2.id), dg::diags_slice(made.errs, it2.msg), dg::diags_slice(made.errs, it2.fix))
+                dg::diags_set_file(inout errs, idx, path)
+                ei = ei + 1
+              }
+              if out.len() > 0 && made.code.len() > 0 { out.push_byte(10) }
+              out.push_str(made.code.as_slice())
+              made.drop()
+            }
+          }
+          fpath.free()
+        }
+        ar.drop()
+      }
+      i = i + 1
+    }
+  }
+  p.drop()
+  let mut ei: usize = 0
+  while ei < errs.items.len { dg::diags_set_file(inout errs, ei, path); ei = ei + 1 }
+  if errs.items.len > 0 { out.free(); return ApiExpandOut { ok: false, code: StrBuf::new(), errs: errs } }
+  if out.len() == 0 {
+    let mut msg = StrBuf::new(); msg.push_str(path); msg.push_str(" has no `api ")
+    if has_which { msg.push_str(which); msg.push_str(" from …`") } else { msg.push_str("… from …`") }
+    dg::err_at(inout errs, dg::pos_new(1, 1), "H322", msg.as_slice(), "api Pets from \"./pets.json\" only [\"listPets\"]")
+    msg.free(); out.free()
+    return ApiExpandOut { ok: false, code: StrBuf::new(), errs: errs }
+  }
+  ApiExpandOut { ok: true, code: out, errs: errs }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive program loader (`load_program`)
+// ---------------------------------------------------------------------------
+
+fn append_diags_from(inout dst: dg::DiagList, src: dg::DiagList) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.items.len {
+    let r = src.items[i]
+    let idx = if r.has_fix {
+      dg::diags_push_fix(inout dst, r.line, r.col, dg::diags_slice(src, r.id), dg::diags_slice(src, r.msg), dg::diags_slice(src, r.fix))
+    } else {
+      dg::diags_push(inout dst, r.line, r.col, dg::diags_slice(src, r.id), dg::diags_slice(src, r.msg))
+    }
+    if r.file.len > 0 { dg::diags_set_file(inout dst, idx, dg::diags_slice(src, r.file)) }
+    if r.end_line != 0 || r.end_col != 0 { dg::diags_set_end(inout dst, idx, r.end_line, r.end_col) }
+    i = i + 1
+  }
+}
+
+fn seen_has_path(seen: Slice<StrBuf>, target: Slice<u8>, real: Slice<u8>) -> bool with { Alloc, Fs, Ffi } {
+  let mut i: usize = 0
+  while i < seen.len {
+    if dg::slice_eq(seen[i].as_slice(), target) { return true }
+    if real.len > 0 {
+      let sc = wy::whole_path(seen[i].as_slice())
+      let eq = dg::slice_eq(sc.as_slice(), real)
+      sc.free()
+      if eq { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn parse_into_arena(inout p: pb::Parser, src: Slice<u8>, file_idx: u32, fns_place: u8) -> u32 with { Alloc, Ffi } {
+  pb::parser_reset_source(inout p, src, file_idx)
+  p.fns = fns_place
+  ps::parse_body(inout p)
+}
+
+pub fn load_program(
+  inout p: pb::Parser, path: Slice<u8>, inout seen: Buf<StrBuf>, inout errs: dg::DiagList,
+  top: bool, placing: Placing, unsaved: Slice<bt::UnsavedFile>, inout has_grammars: bool,
+) -> u32 with { Alloc, Fs, Ffi } {
+  let src = match read_source_opt(path, unsaved) {
+    Ok(s) => s,
+    Err(e) => {
+      let mut msg = StrBuf::from_slice("can't read the file"); wy::push_why(inout msg, e)
+      let idx = dg::diags_push(inout errs, 1, 1, "H090", msg.as_slice()); msg.free()
+      dg::diags_set_file(inout errs, idx, path)
+      return ast::ast_add_body(inout p.ast, ast::body_empty())
+    }
+  }
+  defer { src.free() }
+  let file_idx = seen.len as u32
+  seen.push(mc::sb_of(path))
+  let fns_place = placing_of(placing, path)
+  let bid = parse_into_arena(inout p, src.as_slice(), file_idx, fns_place)
+  append_diags_from(inout errs, p.errs)
+  dg::diags_truncate(inout p.errs, 0)
+
+  let par = folder_of(path)
+  let dir = par
+  let bi = bid as usize
+  if bi >= p.ast.bodies.len { return bid }
+  let orig_items = p.ast.bodies[bi].items
+  let wlist = p.ast.bodies[bi].words
+
+  // Place `extern js` paths relative to this file
+  js::place(inout p.ast, orig_items, dir)
+
+  // Load `words "de" from "./de.words"`
+  let mut wi: usize = 0
+  while wi < wlist.len as usize {
+    let wu = (wlist.off as usize) + wi
+    if wu < p.ast.words.len && p.ast.words[wu].has_from {
+      let rel = mc::sb_of(ast::ast_slice(p.ast, p.ast.words[wu].from))
+      let wpos = dg::pos_new(p.ast.words[wu].pos_line, p.ast.words[wu].pos_col)
+      let wfile = path_join(dir, rel.as_slice())
+      match read_source_opt(wfile.as_slice(), unsaved) {
+        Ok(wtxt) => {
+          let w_idx = seen.len as u32
+          seen.push(mc::sb_of(wfile.as_slice()))
+          pb::parser_reset_source(inout p, wtxt.as_slice(), w_idx)
+          let lines_lr = pi::parse_word_lines(inout p, false)
+          append_diags_from(inout errs, p.errs)
+          dg::diags_truncate(inout p.errs, 0)
+          if wu < p.ast.words.len { p.ast.words[wu].lines = lines_lr }
+          wtxt.free()
+        }
+        Err(_) => {
+          let mut msg = StrBuf::new(); msg.push_str("no file `"); msg.push_str(rel.as_slice()); msg.push_str("` beside this one")
+          dg::err_at(inout errs, wpos, "H254", msg.as_slice(),
+            "words \"de\" from \"./de.words\": a file of `key = \"text\"` lines, beside the file that names it")
+          msg.free()
+        }
+      }
+      wfile.free(); rel.free()
+    }
+    wi = wi + 1
+  }
+
+  let mut items_out = Buf<u32>::new()
+  let mut starts_out = Buf<u32>::new()
+  let mut fills_out = Buf<ast::FillRec>::new()
+  let mut fns_out = Buf<ast::FnPlaceRec>::new()
+  let mut wasm_out = Buf<ast::StrRef>::new()
+  let mut scripts_out = Buf<ast::ScriptRec>::new()
+  let mut words_out = Buf<ast::WordsRec>::new()
+  let mut tree_out = Buf<ast::SpanRec>::new()
+
+  // Seed own metadata
+  if bi >= p.ast.bodies.len {
+    items_out.free(); starts_out.free(); fills_out.free(); fns_out.free()
+    wasm_out.free(); scripts_out.free(); words_out.free(); tree_out.free()
+    return bid
+  }
+  let b_own = p.ast.bodies[bi]
+  let mut k: usize = 0
+  while k < b_own.fn_places.len as usize { let idx = (b_own.fn_places.off as usize) + k; if idx < p.ast.fn_places.len { fns_out.push(p.ast.fn_places[idx]) }; k = k + 1 }
+  k = 0; while k < b_own.wasm.len as usize { let idx = (b_own.wasm.off as usize) + k; if idx < p.ast.str_list.len { wasm_out.push(p.ast.str_list[idx]) }; k = k + 1 }
+  k = 0; while k < b_own.scripts.len as usize { let idx = (b_own.scripts.off as usize) + k; if idx < p.ast.scripts.len { scripts_out.push(p.ast.scripts[idx]) }; k = k + 1 }
+  k = 0; while k < b_own.words.len as usize { let idx = (b_own.words.off as usize) + k; if idx < p.ast.words.len { words_out.push(p.ast.words[idx]) }; k = k + 1 }
+  k = 0; while k < b_own.spans.len as usize { let idx = (b_own.spans.off as usize) + k; if idx < p.ast.spans.len { tree_out.push(p.ast.spans[idx]) }; k = k + 1 }
+
+  let mut ii: usize = 0
+  while ii < orig_items.len as usize {
+    let iid = ast::ast_id_at(p.ast, orig_items, ii)
+    let iu = iid as usize
+    if iu >= p.ast.items.len { ii = ii + 1; continue }
+    let it = p.ast.items[iu]
+
+    // 1. `data name from "./file"`
+    if it.kind == ast::IT_DERIVE {
+      let mut call_eid = it.ref1
+      let mut ty_id = ast::NO_ID
+      let eu = it.ref1 as usize
+      if eu < p.ast.exprs.len && p.ast.exprs[eu].kind == ast::EX_TYPED {
+        call_eid = p.ast.exprs[eu].a; ty_id = p.ast.exprs[eu].b
+      }
+      let cu = call_eid as usize
+      if cu < p.ast.exprs.len && p.ast.exprs[cu].kind == ast::EX_CALL && p.ast.exprs[cu].list.len == 1 {
+        let fu = p.ast.exprs[cu].a as usize
+        let a0u = ast::ast_id_at(p.ast, p.ast.exprs[cu].list, 0) as usize
+        if fu < p.ast.exprs.len && p.ast.exprs[fu].kind == ast::EX_ID && a0u < p.ast.exprs.len && p.ast.exprs[a0u].kind == ast::EX_STR {
+          let fnm = ast::ast_slice(p.ast, p.ast.exprs[fu].text)
+          if dg::slice_eq(fnm, "data$from") {
+            let rel = mc::sb_of(ast::ast_slice(p.ast, p.ast.exprs[a0u].text))
+            let pos = dg::pos_new(it.pos_line, it.pos_col)
+            let mut is_text = false; let mut is_bytes = false
+            if ty_id != ast::NO_ID {
+              let tu = ty_id as usize
+              if tu < p.ast.tys.len && p.ast.tys[tu].kind == ast::TY_NAME {
+                let tn = ast::ast_slice(p.ast, p.ast.tys[tu].name)
+                if dg::slice_eq(tn, "text") || dg::slice_eq(tn, "string") { is_text = true }
+                else if dg::slice_eq(tn, "bytes") { is_bytes = true }
+              }
+            }
+            let mut made = ast::NO_ID
+            if rel.len() > 0 {
+              let dfile = path_join(dir, rel.as_slice())
+              if is_bytes {
+                match read_file(dfile.as_slice()) {
+                  Err(e) => {
+                    let mut msg = StrBuf::new(); msg.push_str("can't read the data file `"); msg.push_str(rel.as_slice()); msg.push_byte(96); wy::push_why(inout msg, e)
+                    dg::err_at(inout errs, pos, "H333", msg.as_slice(), "a data file is beside this one: `data raw: bytes from \"./file.bin\"`"); msg.free()
+                  }
+                  Ok(raw) => {
+                    let b64 = pwa::base64(raw.as_slice()); raw.free()
+                    let mut id_e = ast::expr_simple(ast::EX_ID, ast::ast_str(inout p.ast, "data$bytes"))
+                    id_e.pos_line = pos.line; id_e.pos_col = pos.col
+                    let callee = ast::ast_add_expr(inout p.ast, id_e)
+                    let arg = ast::ast_add_expr(inout p.ast, ast::expr_simple(ast::EX_STR, ast::ast_str(inout p.ast, b64.as_slice())))
+                    b64.free()
+                    let mut av = Buf<u32>::with_cap(1); av.push(arg)
+                    let lr = ast::ast_add_ids(inout p.ast, av.as_slice()); av.free()
+                    let mut ce2 = ast::expr_simple(ast::EX_CALL, ast::str_empty()); ce2.a = callee; ce2.list = lr
+                    made = ast::ast_add_expr(inout p.ast, ce2)
+                  }
+                }
+              } else if is_text {
+                match read_source_opt(dfile.as_slice(), unsaved) {
+                  Err(e) => {
+                    let mut msg = StrBuf::new(); msg.push_str("can't read the data file `"); msg.push_str(rel.as_slice()); msg.push_byte(96); wy::push_why(inout msg, e)
+                    dg::err_at(inout errs, pos, "H333", msg.as_slice(), "a data file is beside this one: `data page: text from \"./template.html\"`"); msg.free()
+                  }
+                  Ok(txt) => {
+                    made = ast::ast_add_expr(inout p.ast, ast::expr_simple(ast::EX_STR, ast::ast_str(inout p.ast, txt.as_slice())))
+                    txt.free()
+                  }
+                }
+              } else {
+                match read_source_opt(dfile.as_slice(), unsaved) {
+                  Err(e) => {
+                    let mut msg = StrBuf::new(); msg.push_str("can't read the data file `"); msg.push_str(rel.as_slice()); msg.push_byte(96); wy::push_why(inout msg, e)
+                    dg::err_at(inout errs, pos, "H333", msg.as_slice(), "a data file is JSON, text or bytes beside this one: `data prices from \"./prices.json\"`"); msg.free()
+                  }
+                  Ok(txt) => {
+                    let jdoc = aj::parse(txt.as_slice()); txt.free()
+                    if jdoc.ok { made = data_expr(inout p.ast, jdoc, jdoc.root, 0) }
+                    else {
+                      let mut msg = StrBuf::new(); msg.push_str("this is not JSON: "); msg.push_str(jdoc.err.as_slice())
+                      let didx = dg::diags_push(inout errs, 1, 1, "H334", msg.as_slice())
+                      dg::diags_set_file(inout errs, didx, dfile.as_slice()); msg.free()
+                    }
+                    jdoc.drop()
+                  }
+                }
+              }
+              dfile.free()
+            }
+            rel.free()
+            let final_expr = if made != ast::NO_ID {
+              let use_ty = if is_text {
+                let mut tn = ast::ty_node_simple(ast::TY_NAME, ast::ast_str(inout p.ast, "string"))
+                tn.pos_line = pos.line; tn.pos_col = pos.col
+                ast::ast_add_ty(inout p.ast, tn)
+              } else { ty_id }
+              if use_ty != ast::NO_ID {
+                let mut te = ast::expr_simple(ast::EX_TYPED, ast::str_empty()); te.a = made; te.b = use_ty
+                ast::ast_add_expr(inout p.ast, te)
+              } else { made }
+            } else {
+              ast::ast_add_expr(inout p.ast, ast::expr_simple(ast::EX_RAW, ast::ast_str(inout p.ast, "null")))
+            }
+            if iu < p.ast.items.len { p.ast.items[iu].ref1 = final_expr }
+            items_out.push(iid); ii = ii + 1; continue
+          }
+          // 2. `grammar Calc from "./calc.grammar"`
+          if dg::slice_eq(fnm, "grammar$from") && ty_id == ast::NO_ID {
+            let rel = mc::sb_of(ast::ast_slice(p.ast, p.ast.exprs[a0u].text))
+            let pos = dg::pos_new(it.pos_line, it.pos_col)
+            let gfile = path_join(dir, rel.as_slice())
+            let mut gtext = StrBuf::new()
+            let mut rules_arr = ast::ast_add_expr(inout p.ast, ast::expr_simple(ast::EX_ARRAY, ast::str_empty()))
+            match read_source_opt(gfile.as_slice(), unsaved) {
+              Err(e) => {
+                let mut msg = StrBuf::new(); msg.push_str("can't read the grammar `"); msg.push_str(rel.as_slice()); msg.push_byte(96); wy::push_why(inout msg, e)
+                dg::err_at(inout errs, pos, "H310", msg.as_slice(), "a grammar is a file beside this one: `grammar Calc from \"./calc.grammar\"`"); msg.free()
+              }
+              Ok(txt) => {
+                let gr = grm::compile(txt.as_slice())
+                if gr.ok {
+                  let mut rj = BufU8::new()
+                  grm::write_rules_json(gr, inout rj)
+                  let jdoc = aj::parse(rj.as_slice()); rj.free()
+                  if jdoc.ok { rules_arr = data_expr(inout p.ast, jdoc, jdoc.root, 0) }
+                  jdoc.drop()
+                  gtext.push_str(txt.as_slice())
+                } else {
+                  let didx = dg::diags_push(inout errs, gr.err_line, gr.err_col, "H311", gr.err_msg.as_slice())
+                  dg::diags_set_file(inout errs, didx, gfile.as_slice())
+                }
+                gr.drop(); txt.free()
+              }
+            }
+            has_grammars = true
+            let mut ofs = Buf<ast::ObjField>::with_cap(2)
+            ofs.push(ast::ObjField {
+              key: ast::ast_str(inout p.ast, "grammar"),
+              val: ast::ast_add_expr(inout p.ast, ast::expr_simple(ast::EX_STR, ast::ast_str(inout p.ast, gtext.as_slice()))),
+            })
+            ofs.push(ast::ObjField { key: ast::ast_str(inout p.ast, "rules"), val: rules_arr })
+            let flr = ast::ast_add_obj_fields(inout p.ast, ofs.as_slice()); ofs.free(); gtext.free()
+            let mut oe = ast::expr_simple(ast::EX_OBJECT, ast::str_empty()); oe.list = flr
+            let made_e = ast::ast_add_expr(inout p.ast, oe)
+            if iu < p.ast.items.len { p.ast.items[iu].ref1 = made_e }
+            gfile.free(); rel.free()
+            items_out.push(iid); ii = ii + 1; continue
+          }
+        }
+      }
+      // 3. `api Pets from "./pets.json"`
+      let ar = api_said(p.ast, it, src.as_slice())
+      if ar.ok {
+        let afile = path_join(dir, ar.rel.as_slice())
+        let mut made_src = StrBuf::new()
+        match read_source_opt(afile.as_slice(), unsaved) {
+          Err(e) => {
+            let mut msg = StrBuf::new(); msg.push_str("can't read the OpenAPI file `"); msg.push_str(ar.rel.as_slice()); msg.push_byte(96); wy::push_why(inout msg, e)
+            dg::err_at(inout errs, ar.said.pos, "H322", msg.as_slice(),
+              "an OpenAPI 3 file in JSON, kept beside this one: `api Pets from \"./pets.json\"`"); msg.free()
+          }
+          Ok(txt) => {
+            let res = oa::make(ar.said, txt.as_slice()); txt.free()
+            append_diags_from(inout errs, res.errs)
+            made_src.push_str(res.code.as_slice())
+            res.drop()
+          }
+        }
+        if made_src.len() > 0 {
+          let mut vname = StrBuf::new()
+          vname.push_str(afile.as_slice()); vname.push_str(" (api "); vname.push_str(ar.said.name.as_slice()); vname.push_byte(41)
+          let af_idx = seen.len as u32
+          seen.push(move vname)
+          let mbid = parse_into_arena(inout p, made_src.as_slice(), af_idx, 0)
+          append_diags_from(inout errs, p.errs); dg::diags_truncate(inout p.errs, 0)
+          let mbu = mbid as usize
+          if mbu < p.ast.bodies.len {
+            let mitems = p.ast.bodies[mbu].items
+            let mut mk: usize = 0
+            while mk < mitems.len as usize { items_out.push(ast::ast_id_at(p.ast, mitems, mk)); mk = mk + 1 }
+          }
+        }
+        made_src.free(); afile.free(); ar.drop()
+        ii = ii + 1; continue
+      }
+      ar.drop()
+    }
+
+    // 4. `use "rel"` / `use "pkg:name/file.mote"`
+    if it.kind == ast::IT_USE {
+      let rel = mc::sb_of(ast::ast_slice(p.ast, it.name))
+      let pos = dg::pos_new(it.pos_line, it.pos_col)
+      let mut target = StrBuf::new()
+      let mut got_target = false
+      let rsl = rel.as_slice()
+      if str_starts_with(rsl, "pkg:") && rsl.len >= 4 {
+        let rest = rsl[4..rsl.len]
+        let sl = str_find(rest, "/")
+        let pname = if sl < rest.len { rest[0..sl] } else { rest }
+        let inside = if sl + 1 <= rest.len { rest[(sl + 1)..rest.len] } else { "" }
+        let mut ni: usize = 0
+        while ni < placing.names.len {
+          if dg::slice_eq(placing.names[ni].name.as_slice(), pname) {
+            let j = path_join(placing.names[ni].folder.as_slice(), inside)
+            target.push_str(j.as_slice()); j.free(); got_target = true; break
+          }
+          ni = ni + 1
+        }
+        if !got_target {
+          match resolve_pkg_from(path, rest) {
+            Ok(t) => { target.push_str(t.as_slice()); t.free(); got_target = true }
+            Err(why) => {
+              dg::err_at(inout errs, pos, "H091", why.as_slice(),
+                "beside the entry (or above it), a mote.toml with:  [packages]  name = \"../folder\"")
+              why.free()
+            }
+          }
+        }
+      } else {
+        let j = path_join(dir, rsl); target.push_str(j.as_slice()); j.free(); got_target = true
+      }
+      if got_target {
+        let real = wy::whole_path(target.as_slice())
+        if !seen_has_path(seen.as_slice(), target.as_slice(), real.as_slice()) {
+          if !exists(target.as_slice()) {
+            let mut msg = StrBuf::new(); msg.push_str("no file `"); msg.push_str(rel.as_slice()); msg.push_byte(96)
+            dg::err_at(inout errs, pos, "H091", msg.as_slice(), ""); msg.free()
+          } else {
+            let ubid = load_program(inout p, target.as_slice(), inout seen, inout errs, false, placing, unsaved, inout has_grammars)
+            let ubu = ubid as usize
+            if ubu < p.ast.bodies.len {
+              let ub = p.ast.bodies[ubu]
+              k = 0; while k < ub.fills.len as usize { let idx = (ub.fills.off as usize) + k; if idx < p.ast.fills.len { fills_out.push(p.ast.fills[idx]) }; k = k + 1 }
+              k = 0; while k < ub.fn_places.len as usize { let idx = (ub.fn_places.off as usize) + k; if idx < p.ast.fn_places.len { fns_out.push(p.ast.fn_places[idx]) }; k = k + 1 }
+              k = 0; while k < ub.wasm.len as usize { let idx = (ub.wasm.off as usize) + k; if idx < p.ast.str_list.len { wasm_out.push(p.ast.str_list[idx]) }; k = k + 1 }
+              k = 0; while k < ub.scripts.len as usize { let idx = (ub.scripts.off as usize) + k; if idx < p.ast.scripts.len { scripts_out.push(p.ast.scripts[idx]) }; k = k + 1 }
+              k = 0; while k < ub.words.len as usize { let idx = (ub.words.off as usize) + k; if idx < p.ast.words.len { words_out.push(p.ast.words[idx]) }; k = k + 1 }
+              k = 0; while k < ub.spans.len as usize { let idx = (ub.spans.off as usize) + k; if idx < p.ast.spans.len { tree_out.push(p.ast.spans[idx]) }; k = k + 1 }
+              k = 0; while k < ub.items.len as usize { items_out.push(ast::ast_id_at(p.ast, ub.items, k)); k = k + 1 }
+              k = 0; while k < ub.view.len as usize { starts_out.push(ast::ast_id_at(p.ast, ub.view, k)); k = k + 1 }
+            }
+          }
+        }
+        real.free()
+      }
+      target.free(); rel.free()
+      ii = ii + 1; continue
+    }
+
+    items_out.push(iid)
+    ii = ii + 1
+  }
+
+  // Own fills come after used fills
+  k = 0; while k < b_own.fills.len as usize { let idx = (b_own.fills.off as usize) + k; if idx < p.ast.fills.len { fills_out.push(p.ast.fills[idx]) }; k = k + 1 }
+
+  // Own view nodes (filtered when `!top`)
+  k = 0
+  while k < b_own.view.len as usize {
+    let nid = ast::ast_id_at(p.ast, b_own.view, k)
+    let nu = nid as usize
+    let mut keep_n = top
+    if !top && nu < p.ast.nodes.len {
+      let nd = p.ast.nodes[nu]
+      if nd.kind == ast::ND_START || nd.kind == ast::ND_TASK || nd.kind == ast::ND_TIMER
+        || nd.kind == ast::ND_WATCH || nd.kind == ast::ND_SHORTCUT
+      { keep_n = true }
+      else if nd.kind == ast::ND_EL {
+        let eu = nd.expr1 as usize
+        if eu < p.ast.els.len && dg::slice_eq(ast::ast_slice(p.ast, p.ast.els[eu].tag), "root") { keep_n = true }
+      }
+    }
+    if keep_n { starts_out.push(nid) }
+    k = k + 1
+  }
+
+  let items_lr = ast::ast_add_ids(inout p.ast, items_out.as_slice())
+  let view_lr = ast::ast_add_ids(inout p.ast, starts_out.as_slice())
+  let fills_off = p.ast.fills.len as u32
+  k = 0; while k < fills_out.len { p.ast.fills.push(fills_out[k]); k = k + 1 }
+  let fills_lr = ast::ListRef { off: fills_off, len: fills_out.len as u32 }
+  let fns_off = p.ast.fn_places.len as u32
+  k = 0; while k < fns_out.len { p.ast.fn_places.push(fns_out[k]); k = k + 1 }
+  let fns_lr = ast::ListRef { off: fns_off, len: fns_out.len as u32 }
+  let wasm_off = p.ast.str_list.len as u32
+  k = 0; while k < wasm_out.len { p.ast.str_list.push(wasm_out[k]); k = k + 1 }
+  let wasm_lr = ast::ListRef { off: wasm_off, len: wasm_out.len as u32 }
+  let sc_off = p.ast.scripts.len as u32
+  k = 0; while k < scripts_out.len { p.ast.scripts.push(scripts_out[k]); k = k + 1 }
+  let scripts_lr = ast::ListRef { off: sc_off, len: scripts_out.len as u32 }
+  let w_off = p.ast.words.len as u32
+  k = 0; while k < words_out.len { p.ast.words.push(words_out[k]); k = k + 1 }
+  let words_lr = ast::ListRef { off: w_off, len: words_out.len as u32 }
+  let sp_off = p.ast.spans.len as u32
+  k = 0; while k < tree_out.len { p.ast.spans.push(tree_out[k]); k = k + 1 }
+  let tree_lr = ast::ListRef { off: sp_off, len: tree_out.len as u32 }
+  items_out.free(); starts_out.free(); fills_out.free(); fns_out.free()
+  wasm_out.free(); scripts_out.free(); words_out.free(); tree_out.free()
+
+  if bi < p.ast.bodies.len {
+    p.ast.bodies[bi].items = items_lr
+    p.ast.bodies[bi].view = view_lr
+    p.ast.bodies[bi].fills = fills_lr
+    p.ast.bodies[bi].fn_places = fns_lr
+    p.ast.bodies[bi].wasm = wasm_lr
+    p.ast.bodies[bi].scripts = scripts_lr
+    p.ast.bodies[bi].words = words_lr
+    p.ast.bodies[bi].spans = tree_lr
+  }
+  bid
+}
+
+// ---------------------------------------------------------------------------
+// `title_from`, `public_files`, `schema_docs`
+// ---------------------------------------------------------------------------
+
+pub fn title_from(entry: Slice<u8>) -> StrBuf with { Alloc, Fs, Ffi } {
+  let fname = path_file_name(entry)
+  let ext = path_extension(entry)
+  let stem = if ext.len > 0 && fname.len > ext.len + 1 {
+    let slen = fname.len - ext.len - 1
+    if slen <= fname.len { fname[0..slen] } else { fname }
+  } else if fname.len > 0 { fname } else { "app" }
+
+  let mut name = mc::sb_of(stem)
+  if dg::slice_eq(stem, "app") || dg::slice_eq(stem, "index") {
+    let canon = wy::whole_path(entry)
+    let par = path_parent(canon.as_slice())
+    let pfn = path_file_name(par)
+    if pfn.len > 0 { name.clear(); name.push_str(pfn) }
+    canon.free()
+  }
+  let nsl = name.as_slice()
+  let mut o = StrBuf::with_cap(nsl.len + 1)
+  if nsl.len == 0 { o.push_str("App") }
+  else {
+    let b0 = nsl[0]
+    o.push_byte(if b0 >= 97 && b0 <= 122 { b0 - 32 } else { b0 })
+    if nsl.len > 1 { o.push_str(nsl[1..nsl.len]) }
+  }
+  name.free()
+  o
+}
+
+pub fn public_files(dir: Slice<u8>, prefix: Slice<u8>, inout out: Buf<bt::FileBytes>) with { Alloc, Fs, Ffi } {
+  match read_dir(dir) {
+    Ok(entries) => {
+      let mut i: usize = 0
+      while i < entries.len {
+        let nm = entries[i].name.as_slice()
+        let full = path_join(dir, nm)
+        let mut rel = StrBuf::new(); rel.push_str(prefix); rel.push_str(nm)
+        if entries[i].is_dir {
+          rel.push_byte(47)
+          public_files(full.as_slice(), rel.as_slice(), inout out)
+        } else {
+          match read_file(full.as_slice()) {
+            Ok(b) => { out.push(bt::FileBytes { name: mc::sb_of(rel.as_slice()), bytes: b }) }
+            Err(_) => {}
+          }
+        }
+        rel.free(); full.free()
+        i = i + 1
+      }
+      entries.free()
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn schema_docs(a: ast::AstArena, body_id: u32, sources: Slice<StrBuf>) -> Buf<tc::KVStr> with { Alloc, Fs, Ffi } {
+  let mut out = Buf<tc::KVStr>::new()
+  let mut cache = ad::doc_cache_new()
+  defer { cache.drop() }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return out }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_SHAPE {
+        let nm = ast::ast_slice(a, it.name)
+        let pos = dg::pos_new(it.pos_line, it.pos_col)
+        let d = ad::doc_of(sources, inout cache, pos)
+        if d.len() > 0 {
+          let mut k = StrBuf::new(); k.push_str("shape:"); k.push_str(nm)
+          out.push(tc::KVStr { key: k, val: d })
+        } else { d.free() }
+        // Field comments inside shape
+        let fidx = (pos.line / ast::FILE_LINES) as usize
+        let lnum = (pos.line % ast::FILE_LINES) as usize
+        if fidx < sources.len {
+          match read_file(sources[fidx].as_slice()) {
+            Ok(raw) => {
+              let ls = split_src_lines(raw.as_slice()); raw.free()
+              let mut said = Buf<StrBuf>::new()
+              let mut li = lnum
+              while li < ls.len {
+                let l = ls[li].as_slice()
+                let t = str_trim(l)
+                if l.len > 0 && l[0] != 32 && l[0] != 9 && t.len > 0 { break }
+                if str_starts_with(t, "//") {
+                  let rest = if t.len >= 2 { str_trim(t[2..t.len]) } else { "" }
+                  said.push(mc::sb_of(rest))
+                } else {
+                  let colon = str_find(t, ":")
+                  if colon < t.len {
+                    let fk = str_trim(t[0..colon])
+                    let mut has_f = false
+                    let mut fi: usize = 0
+                    while fi < it.list.len as usize {
+                      let tfu = (it.list.off as usize) + fi
+                      if tfu < a.ty_fields.len && dg::slice_eq(ast::ast_slice(a, a.ty_fields[tfu].name), fk) { has_f = true; break }
+                      fi = fi + 1
+                    }
+                    if has_f && said.len > 0 {
+                      let joined = mc::strbuf_join(said.as_slice(), " ")
+                      let jt = str_trim(joined.as_slice())
+                      if jt.len > 0 && jt[0] != 40 {
+                        let mut k = StrBuf::new(); k.push_str(nm); k.push_byte(46); k.push_str(fk)
+                        out.push(tc::KVStr { key: k, val: mc::sb_of(jt) })
+                      }
+                      joined.free()
+                    }
+                  }
+                  said.clear()
+                }
+                li = li + 1
+              }
+              said.free(); ls.free()
+            }
+            Err(_) => {}
+          }
+        }
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len {
+          let f = a.funcs[fu]
+          let d = ad::doc_of(sources, inout cache, dg::pos_new(f.pos_line, f.pos_col))
+          if d.len() > 0 {
+            let mut k = StrBuf::new(); k.push_str("fn:"); k.push_str(ast::ast_slice(a, f.name))
+            out.push(tc::KVStr { key: k, val: d })
+          } else { d.free() }
+        }
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// The folder a program is in, "" for a file name alone (so nothing is said to be in `./`).
+pub fn folder_of(entry: Slice<u8>) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < entry.len {
+    if entry[i] == 47 {
+      // (A `.` at its end says nothing: `./x` beside `././a.mote` is `././x`, not `./././x`.)
+      let par = path_parent(entry)
+      let mut end = par.len
+      while end > 1 && end <= par.len {
+        let last = end - 1
+        let before = end - 2
+        if last < par.len && before < par.len && (par[last] == 47 || (par[last] == 46 && par[before] == 47)) { end = last } else { break }
+      }
+      return if end <= par.len { par[0..end] } else { par }
+    }
+    i = i + 1
+  }
+  ""
+}

@@ -1,0 +1,1316 @@
+// 2D vector, image compositing, and TrueType/OpenType/WOFF text rasterizer for `img.draw`.
+
+use "./base.fl" as base
+use "./ops.fl" as ops
+use "./codec.fl" as codec
+use "pkg:rt/num.fl"
+use "../font/base.fl" as fbase
+use "../font/sfnt.fl" as sfnt
+use "../font/shape.fl" as fshape
+
+const PI: f32 = 3.141592653589793
+
+// A number made whole, as Rust does it (`num.fl`); most need no more than the first line.
+@inline
+fn whole(x: f32) -> i32 {
+  if x > -2147483000.0 && x < 2147483000.0 { x as i32 } else { sat_i32(x as f64) }
+}
+
+@inline
+fn byte(x: f32) -> u8 { if x > 0.0 && x < 255.5 { x as i32 as u8 } else if x >= 255.5 { 255 } else { 0 } }
+
+// The smaller and the greater of two, and of a number and a NaN the number.
+@inline
+fn least(a: f32, b: f32) -> f32 { if a < b || b != b { a } else { b } }
+
+@inline
+fn most(a: f32, b: f32) -> f32 { if a > b || b != b { a } else { b } }
+
+fn floor_f32(x: f32) -> f32 {
+  let f = whole(x) as f32
+  if x < f { f - 1.0 } else { f }
+}
+
+fn ceil_f32(x: f32) -> f32 {
+  let f = whole(x) as f32
+  if x > f { f + 1.0 } else { f }
+}
+
+// The first place at or after `x` (0 at least), and the one past the last before `x` (`top` at most).
+fn from_px(x: f32) -> usize {
+  let i = whole(floor_f32(x))
+  if i < 0 { 0 } else { i as usize }
+}
+
+fn to_px(x: f32, top: usize) -> usize {
+  let i = whole(ceil_f32(x))
+  if i < 0 { 0 } else if (i as usize) > top { top } else { i as usize }
+}
+
+fn sqrt_f32(x: f32) -> f32 {
+  if x <= 0.0 { return 0.0 }
+  let mut y = f32_from_bits(0x1fbd1df5 + (f32_to_bits(x) >> 1))
+  y = 0.5 * (y + x / y)
+  y = 0.5 * (y + x / y)
+  y = 0.5 * (y + x / y)
+  y
+}
+
+fn sin_rad(x_in: f32) -> f32 {
+  let mut x = x_in
+  if x > PI * 0.5 { x = PI - x }
+  else if x < -PI * 0.5 { x = -PI - x }
+  let x2 = x * x
+  x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 / 362880.0))))
+}
+
+fn cos_rad(x: f32) -> f32 {
+  let mut r = x + PI * 0.5
+  if r > PI { r = r - 2.0 * PI }
+  sin_rad(r)
+}
+
+// What is left of `x` after as many whole turns as it holds (360 degrees), exactly.
+fn turn_left(x: f32) -> f32 {
+  let bits = f32_to_bits(x)
+  let e = ((bits >> 23) & 255) as i32
+  let size = if x < 0.0 { -x } else { x }
+  if size < 360.0 { return x }
+  if e == 255 { return x - x }
+  // (`x` is a whole number of this many 2^-k, or 2^-k times as many.)
+  let m = ((bits & 0x7fffff) | 0x800000) as u64
+  let k = 150 - e
+  let left = if k >= 0 {
+    ((m % (360 << (k as u64))) as f32) / ((1 << (k as u64)) as f32)
+  } else {
+    let mut r = m % 360
+    let mut i = k
+    while i < 0 {
+      r = (r * 2) % 360
+      i = i + 1
+    }
+    r as f32
+  }
+  if x < 0.0 { -left } else { left }
+}
+
+fn norm_deg_rad(deg: f32) -> f32 {
+  let rad = turn_left(deg) * (PI / 180.0)
+  if rad > PI { rad - 2.0 * PI } else if rad < -PI { rad + 2.0 * PI } else { rad }
+}
+
+fn blend_px(inout data: Buf<u8>, at: usize, r: u8, g: u8, b: u8, a: u8, cov: f32) {
+  if cov <= 0.0 || a == 0 || at > data.len || at + 4 > data.len { return }
+  let sa = ((a as f32) / 255.0) * least(cov, 1.0)
+  if sa >= 0.999 {
+    data.store_u32_le(at, (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 0xff000000)
+    return
+  }
+  let old = data.load_u32_le(at)
+  let da = ((old >> 24) as f32) / 255.0
+  let out_a = sa + da * (1.0 - sa)
+  if out_a <= 1e-6 { return }
+  let inv = 1.0 / out_a
+  let k = da * (1.0 - sa)
+  let nr = byte(((r as f32) * sa + ((old & 255) as f32) * k) * inv + 0.5) as u32
+  let ng = byte(((g as f32) * sa + (((old >> 8) & 255) as f32) * k) * inv + 0.5) as u32
+  let nb = byte(((b as f32) * sa + (((old >> 16) & 255) as f32) * k) * inv + 0.5) as u32
+  let na = byte(out_a * 255.0 + 0.5) as u32
+  data.store_u32_le(at, nr | (ng << 8) | (nb << 16) | (na << 24))
+}
+
+fn sdf_round_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r_in: f32) -> f32 {
+  let hw = w * 0.5
+  let hh = h * 0.5
+  let r = least(least(most(r_in, 0.0), hw), hh)
+  let qx = base::abs_f32(px - (x + hw)) - (hw - r)
+  let qy = base::abs_f32(py - (y + hh)) - (hh - r)
+  let ox = most(qx, 0.0)
+  let oy = most(qy, 0.0)
+  sqrt_f32(ox * ox + oy * oy) + least(most(qx, qy), 0.0) - r
+}
+
+fn sdf_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+  let dx = x2 - x1
+  let dy = y2 - y1
+  let len2 = dx * dx + dy * dy
+  let t0 = if len2 > 1e-6 { ((px - x1) * dx + (py - y1) * dy) / len2 } else { 0.0 }
+  let t = base::clamp_f32(t0, 0.0, 1.0)
+  let ex = px - (x1 + dx * t)
+  let ey = py - (y1 + dy * t)
+  sqrt_f32(ex * ex + ey * ey)
+}
+
+// -----------------------------------------------------------------------------
+// Binary command stream reader
+
+struct DRead {
+  at: usize,
+  err: u32,
+}
+
+fn dr_u8(buf: Slice<u8>, inout r: DRead) -> u8 {
+  if r.err != base::ERR_OK || r.at >= buf.len { r.err = base::ERR_SHORT; return 0 }
+  let v = buf[r.at]
+  r.at = r.at + 1
+  v
+}
+
+fn dr_u32(buf: Slice<u8>, inout r: DRead) -> u32 {
+  if r.err != base::ERR_OK { return 0 }
+  match base::rd_u32_le(buf, r.at) {
+    Option::Some(v) => { r.at = r.at + 4; v as u32 },
+    Option::None => { r.err = base::ERR_SHORT; 0 },
+  }
+}
+
+fn dr_f32(buf: Slice<u8>, inout r: DRead) -> f32 {
+  f32_from_bits(dr_u32(buf, inout r))
+}
+
+struct AssetRec {
+  is_raw: bool,
+  w: usize,
+  h: usize,
+  off: usize,
+  len: usize,
+  unpacked_off: usize,
+  unpacked_len: usize,
+}
+
+// -----------------------------------------------------------------------------
+// Vector primitives
+
+fn draw_gradient(
+  inout data: Buf<u8>, cw: usize, ch: usize,
+  fr: u8, fg: u8, fb: u8, fa: u8,
+  tr: u8, tg: u8, tb: u8, ta: u8,
+  angle: f32, rx: f32, ry: f32, rw: f32, rh: f32, rr: f32,
+) {
+  let rad = norm_deg_rad(angle)
+  let dir_x = sin_rad(rad)
+  let dir_y = -cos_rad(rad)
+  let p0 = rx * dir_x + ry * dir_y
+  let p1 = (rx + rw) * dir_x + ry * dir_y
+  let p2 = rx * dir_x + (ry + rh) * dir_y
+  let p3 = (rx + rw) * dir_x + (ry + rh) * dir_y
+  let mut t_min: f32 = 3.4028234663852886e38
+  let mut t_max: f32 = -3.4028234663852886e38
+  let p: [4]f32 = [p0, p1, p2, p3]
+  let mut i: usize = 0
+  while i < 4 {
+    if p[i] < t_min { t_min = p[i] }
+    if p[i] > t_max { t_max = p[i] }
+    i = i + 1
+  }
+  let span = most(t_max - t_min, 1e-5)
+  let x0 = from_px(rx)
+  let y0 = from_px(ry)
+  let x1 = to_px(rx + rw, cw)
+  let y1 = to_px(ry + rh, ch)
+  let masked = rr > 0.0 || rx > 0.0 || ry > 0.0 || rw < (cw as f32) || rh < (ch as f32)
+  let opaque = fa == 255 && ta == 255
+  let mut py = y0
+  while py < y1 {
+    let fy = (py as f32) + 0.5
+    let row = py * cw * 4
+    let mut px = x0
+    while px < x1 {
+      let fx = (px as f32) + 0.5
+      let cov = if masked { base::clamp_f32(0.5 - sdf_round_rect(fx, fy, rx, ry, rw, rh, rr), 0.0, 1.0) } else { 1.0 }
+      if !(cov <= 0.0) {
+        let t = base::clamp_f32(((fx * dir_x + fy * dir_y) - t_min) / span, 0.0, 1.0)
+        let cr = byte((fr as f32) + ((tr as f32) - (fr as f32)) * t + 0.5)
+        let cg = byte((fg as f32) + ((tg as f32) - (fg as f32)) * t + 0.5)
+        let cb = byte((fb as f32) + ((tb as f32) - (fb as f32)) * t + 0.5)
+        let ca = byte((fa as f32) + ((ta as f32) - (fa as f32)) * t + 0.5)
+        let at = row + px * 4
+        if opaque && cov >= 0.999 && at <= data.len && at + 4 <= data.len {
+          data.store_u32_le(at, (cr as u32) | ((cg as u32) << 8) | ((cb as u32) << 16) | ((ca as u32) << 24))
+        } else {
+          blend_px(inout data, at, cr, cg, cb, ca, cov)
+        }
+      }
+      px = px + 1
+    }
+    py = py + 1
+  }
+}
+
+fn draw_rect(
+  inout data: Buf<u8>, cw: usize, ch: usize,
+  rx: f32, ry: f32, rw: f32, rh: f32, rr: f32,
+  fr: u8, fg: u8, fb: u8, fa: u8,
+  sr: u8, sg: u8, sb: u8, sa: u8, sw: f32,
+) {
+  let has_fill = fa > 0
+  let has_stroke = sa > 0 && sw > 0.0
+  if !has_fill && !has_stroke { return }
+  let pad: f32 = 2.0
+  let x0 = from_px(rx - pad)
+  let y0 = from_px(ry - pad)
+  let x1 = to_px(rx + rw + pad, cw)
+  let y1 = to_px(ry + rh + pad, ch)
+  let mut py = y0
+  while py < y1 {
+    let fy = (py as f32) + 0.5
+    let row = py * cw * 4
+    let mut px = x0
+    while px < x1 {
+      let fx = (px as f32) + 0.5
+      let d = sdf_round_rect(fx, fy, rx, ry, rw, rh, rr)
+      if !(d > 1.0) {
+        let at = row + px * 4
+        if has_fill {
+          let cov = base::clamp_f32(0.5 - d, 0.0, 1.0)
+          if cov > 0.0 { blend_px(inout data, at, fr, fg, fb, fa, cov) }
+        }
+        if has_stroke {
+          let ds = base::abs_f32(d + sw * 0.5) - sw * 0.5
+          let cov = base::clamp_f32(0.5 - ds, 0.0, 1.0)
+          if cov > 0.0 { blend_px(inout data, at, sr, sg, sb, sa, cov) }
+        }
+      }
+      px = px + 1
+    }
+    py = py + 1
+  }
+}
+
+fn draw_circle(
+  inout data: Buf<u8>, cw: usize, ch: usize,
+  cx: f32, cy: f32, cr: f32,
+  fr: u8, fg: u8, fb: u8, fa: u8,
+  sr: u8, sg: u8, sb: u8, sa: u8, sw: f32,
+) {
+  let has_fill = fa > 0
+  let has_stroke = sa > 0 && sw > 0.0
+  if !has_fill && !has_stroke { return }
+  let pad: f32 = 2.0
+  let x0 = from_px(cx - cr - pad)
+  let y0 = from_px(cy - cr - pad)
+  let x1 = to_px(cx + cr + pad, cw)
+  let y1 = to_px(cy + cr + pad, ch)
+  let mut py = y0
+  while py < y1 {
+    let dy = ((py as f32) + 0.5) - cy
+    let row = py * cw * 4
+    let mut px = x0
+    while px < x1 {
+      let dx = ((px as f32) + 0.5) - cx
+      let d = sqrt_f32(dx * dx + dy * dy) - cr
+      if !(d > 1.0) {
+        let at = row + px * 4
+        if has_fill {
+          let cov = base::clamp_f32(0.5 - d, 0.0, 1.0)
+          if cov > 0.0 { blend_px(inout data, at, fr, fg, fb, fa, cov) }
+        }
+        if has_stroke {
+          let ds = base::abs_f32(d + sw * 0.5) - sw * 0.5
+          let cov = base::clamp_f32(0.5 - ds, 0.0, 1.0)
+          if cov > 0.0 { blend_px(inout data, at, sr, sg, sb, sa, cov) }
+        }
+      }
+      px = px + 1
+    }
+    py = py + 1
+  }
+}
+
+fn draw_line(inout data: Buf<u8>, cw: usize, ch: usize, x1: f32, y1: f32, x2: f32, y2: f32, r: u8, g: u8, b: u8, a: u8, lw: f32) {
+  if a == 0 { return }
+  let half = lw * 0.5
+  let pad = half + 1.5
+  let lx = least(x1, x2)
+  let hx = most(x1, x2)
+  let ly = least(y1, y2)
+  let hy = most(y1, y2)
+  let min_x = sat_i32(floor_f32(lx - pad) as f64)
+  let min_y = sat_i32(floor_f32(ly - pad) as f64)
+  let min_x = (if min_x < 0 { 0 } else { min_x }) as usize
+  let min_y = (if min_y < 0 { 0 } else { min_y }) as usize
+  let max_x = to_px(hx + pad, cw)
+  let max_y = to_px(hy + pad, ch)
+  let mut py = min_y
+  while py < max_y {
+    let fy = (py as f32) + 0.5
+    let row = py * cw * 4
+    let mut px = min_x
+    while px < max_x {
+      let fx = (px as f32) + 0.5
+      let d = sdf_segment(fx, fy, x1, y1, x2, y2) - half
+      let cov = base::clamp_f32(0.5 - d, 0.0, 1.0)
+      if cov > 0.0 {
+        blend_px(inout data, row + px * 4, r, g, b, a, cov)
+      }
+      px = px + 1
+    }
+    py = py + 1
+  }
+}
+
+fn shrunk(move im: base::Image, w: usize, h: usize) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let out = ops::resize(im, w, h)
+  im.drop()
+  out
+}
+
+fn cut(move im: base::Image, x: usize, y: usize, w: usize, h: usize) -> base::Image with { Alloc } {
+  let out = ops::crop(im, x, y, w, h)
+  im.drop()
+  out
+}
+
+fn draw_image(
+  inout data: Buf<u8>, cw: usize, ch: usize, cmd: Slice<u8>,
+  asset: AssetRec, dx: f32, dy: f32, dw: f32, dh: f32, rr: f32, fit: u8, opacity: f32,
+) -> u32 with { Alloc, Unsafe, Ffi } {
+  let a_end = asset.off + asset.len
+  if asset.off > cmd.len || a_end < asset.off || a_end > cmd.len { return base::ERR_SHORT }
+  let raw = cmd[asset.off..a_end]
+  let src = if asset.is_raw {
+    let mut buf = Buf<u8>::with_cap(raw.len)
+    buf.extend_slice(raw)
+    base::Image { err: base::ERR_OK, w: asset.w, h: asset.h, data: buf }
+  } else {
+    let dec = codec::decode(raw)
+    base::img_to_depth(move dec, false)
+  }
+  if src.err != base::ERR_OK || src.w == 0 || src.h == 0 {
+    let err = src.err
+    src.drop()
+    return err
+  }
+  // As large as it is drawn: 0 covers, 1 is contained, 2 is stretched.
+  let tw = sat_usize(most(dw + 0.5, 1.0) as f64)
+  let th = sat_usize(most(dh + 0.5, 1.0) as f64)
+  let sx = (tw as f32) / (src.w as f32)
+  let sy = (th as f32) / (src.h as f32)
+  let mut ox: f32 = 0.0
+  let mut oy: f32 = 0.0
+  let mut rw = tw
+  let mut rh = th
+  if fit == 1 {
+    let s = least(sx, sy)
+    rw = sat_usize(most((src.w as f32) * s + 0.5, 1.0) as f64)
+    rh = sat_usize(most((src.h as f32) * s + 0.5, 1.0) as f64)
+    ox = ((tw as f32) - (rw as f32)) * 0.5
+    oy = ((th as f32) - (rh as f32)) * 0.5
+  } else if fit != 2 {
+    let s = most(sx, sy)
+    rw = sat_usize(most((src.w as f32) * s + 0.5, tw as f32) as f64)
+    rh = sat_usize(most((src.h as f32) * s + 0.5, th as f32) as f64)
+  }
+  let sized = if rw == src.w && rh == src.h { src } else { shrunk(move src, rw, rh) }
+  let placed = if sized.err != base::ERR_OK || fit == 1 || fit == 2 || (rw == tw && rh == th) { sized } else {
+    cut(move sized, (if rw > tw { rw - tw } else { 0 }) / 2, (if rh > th { rh - th } else { 0 }) / 2, tw, th)
+  }
+  defer { placed.drop() }
+  if placed.err != base::ERR_OK { return placed.err }
+  let x0 = from_px(dx)
+  let y0 = from_px(dy)
+  let x1 = to_px(dx + dw, cw)
+  let y1 = to_px(dy + dh, ch)
+  let mut py = y0
+  while py < y1 {
+    let fy = (py as f32) + 0.5
+    let sy = whole(floor_f32(fy - (dy + oy)))
+    if sy >= 0 && (sy as usize) < placed.h {
+      let srow = (sy as usize) * placed.w * 4
+      let drow = py * cw * 4
+      let mut px = x0
+      while px < x1 {
+        let fx = (px as f32) + 0.5
+        let sx = whole(floor_f32(fx - (dx + ox)))
+        if sx >= 0 && (sx as usize) < placed.w {
+          let mask = if rr > 0.0 { base::clamp_f32(0.5 - sdf_round_rect(fx, fy, dx, dy, dw, dh, rr), 0.0, 1.0) } else { 1.0 }
+          let cov = mask * opacity
+          if !(cov <= 0.0) {
+            let sat = srow + (sx as usize) * 4
+            if sat < placed.data.len && sat + 4 <= placed.data.len {
+              blend_px(inout data, drow + px * 4, placed.data[sat], placed.data[sat + 1], placed.data[sat + 2], placed.data[sat + 3], cov)
+            }
+          }
+        }
+        px = px + 1
+      }
+    }
+    py = py + 1
+  }
+  base::ERR_OK
+}
+
+// -----------------------------------------------------------------------------
+// Scanline polygon rasterizer (4x vertical AA + exact horizontal coverage)
+
+struct Edge {
+  x0: f32,
+  y0: f32,
+  x1: f32,
+  y1: f32,
+  dir: i32,
+}
+
+fn push_edge(inout edges: Buf<Edge>, x0: f32, y0: f32, x1: f32, y1: f32) with { Alloc } {
+  if base::abs_f32(y1 - y0) < 1e-6 { return }
+  if y0 < y1 {
+    edges.push(Edge { x0: x0, y0: y0, x1: x1, y1: y1, dir: 1 })
+  } else {
+    edges.push(Edge { x0: x1, y0: y1, x1: x0, y1: y0, dir: -1 })
+  }
+}
+
+fn flatten_cubic(
+  inout edges: Buf<Edge>,
+  x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, depth: u8,
+) with { Alloc } {
+  let dx = x3 - x0
+  let dy = y3 - y0
+  let d1 = base::abs_f32((x1 - x3) * dy - (y1 - y3) * dx)
+  let d2 = base::abs_f32((x2 - x3) * dy - (y2 - y3) * dx)
+  let tol: f32 = 0.18
+  if depth >= 6 || (d1 + d2) * (d1 + d2) <= tol * tol * (dx * dx + dy * dy + 1e-4) {
+    push_edge(inout edges, x0, y0, x3, y3)
+    return
+  }
+  let x01 = (x0 + x1) * 0.5; let y01 = (y0 + y1) * 0.5
+  let x12 = (x1 + x2) * 0.5; let y12 = (y1 + y2) * 0.5
+  let x23 = (x2 + x3) * 0.5; let y23 = (y2 + y3) * 0.5
+  let x012 = (x01 + x12) * 0.5; let y012 = (y01 + y12) * 0.5
+  let x123 = (x12 + x23) * 0.5; let y123 = (y12 + y23) * 0.5
+  let xm = (x012 + x123) * 0.5; let ym = (y012 + y123) * 0.5
+  flatten_cubic(inout edges, x0, y0, x01, y01, x012, y012, xm, ym, depth + 1)
+  flatten_cubic(inout edges, xm, ym, x123, y123, x23, y23, x3, y3, depth + 1)
+}
+
+struct Hit {
+  x: f32,
+  dir: i32,
+}
+
+// A number's place among all of them (Rust's `total_cmp`).
+@inline
+fn order(x: f32) -> i32 {
+  let bits = f32_to_bits(x)
+  if (bits >> 31) == 1 { (bits ^ 0x7fffffff) as i32 } else { bits as i32 }
+}
+
+fn rasterize_edges(inout data: Buf<u8>, cw: usize, ch: usize, edges: Slice<Edge>, r: u8, g: u8, b: u8, a: u8) with { Alloc } {
+  if edges.len == 0 || a == 0 { return }
+  let mut min_y: f32 = 3.4028234663852886e38
+  let mut max_y: f32 = -3.4028234663852886e38
+  let mut min_x: f32 = 3.4028234663852886e38
+  let mut max_x: f32 = -3.4028234663852886e38
+  let mut ei: usize = 0
+  while ei < edges.len {
+    let e = edges[ei]
+    min_y = least(min_y, e.y0)
+    max_y = most(max_y, e.y1)
+    min_x = least(min_x, least(e.x0, e.x1))
+    max_x = most(max_x, most(e.x0, e.x1))
+    ei = ei + 1
+  }
+  let iy0 = from_px(min_y)
+  let ix0 = from_px(min_x)
+  let iy1 = to_px(max_y, ch)
+  let ix1 = to_px(max_x, cw)
+  if iy0 >= iy1 || ix0 >= ix1 { return }
+
+  let subs: [4]f32 = [0.125, 0.375, 0.625, 0.875]
+  let span_w = ix1 - ix0
+  let mut cov_row = Buf<f32>::with_cap(span_w)
+  let mut hits = Buf<Hit>::new()
+  defer { cov_row.free(); hits.free() }
+  let mut ci: usize = 0
+  while ci < span_w { cov_row.push(0.0); ci = ci + 1 }
+
+  let mut py = iy0
+  while py < iy1 {
+    ci = 0
+    while ci < span_w && ci < cov_row.len { cov_row[ci] = 0.0; ci = ci + 1 }
+    let mut si: usize = 0
+    while si < 4 {
+      let sy = (py as f32) + subs[si]
+      hits.clear()
+      ei = 0
+      while ei < edges.len {
+        let e = edges[ei]
+        if sy >= e.y0 && sy < e.y1 {
+          let t = (sy - e.y0) / (e.y1 - e.y0)
+          hits.push(Hit { x: e.x0 + (e.x1 - e.x0) * t, dir: e.dir })
+        }
+        ei = ei + 1
+      }
+      if hits.len >= 2 {
+        // Insertion sort hits by x ascending
+        let mut hi: usize = 1
+        while hi < hits.len {
+          let key = hits[hi]
+          let mut hj = hi
+          while hj > 0 {
+            let prev = hj - 1
+            if prev < hits.len && hj < hits.len && order(key.x) < order(hits[prev].x) {
+              hits[hj] = hits[prev]
+              hj = prev
+            } else {
+              break
+            }
+          }
+          if hj < hits.len { hits[hj] = key }
+          hi = hi + 1
+        }
+        let mut winding: i32 = 0
+        let mut k: usize = 0
+        while k + 1 < hits.len {
+          winding = winding + hits[k].dir
+          if winding != 0 {
+            let xa = base::clamp_f32(hits[k].x, ix0 as f32, ix1 as f32)
+            let xb = base::clamp_f32(hits[k + 1].x, ix0 as f32, ix1 as f32)
+            if !(xb <= xa) {
+              let px_start = from_px(xa)
+              let px_end = to_px(xb, ix1)
+              let mut px = px_start
+              while px < px_end {
+                let pf = px as f32
+                let lo = most(xa, pf)
+                let hi_x = least(xb, pf + 1.0)
+                if hi_x > lo && px >= ix0 && px - ix0 < cov_row.len {
+                  cov_row[px - ix0] = cov_row[px - ix0] + (hi_x - lo) * 0.25
+                }
+                px = px + 1
+              }
+            }
+          }
+          k = k + 1
+        }
+      }
+      si = si + 1
+    }
+    let row = py * cw * 4
+    ci = 0
+    while ci < span_w && ci < cov_row.len {
+      let cov = cov_row[ci]
+      if cov > 0.001 {
+        blend_px(inout data, row + (ix0 + ci) * 4, r, g, b, a, cov)
+      }
+      ci = ci + 1
+    }
+    py = py + 1
+  }
+}
+
+// -----------------------------------------------------------------------------
+// UTF-8 decoding + word wrapping
+
+fn decode_utf8_strict(s: Slice<u8>, inout cps: Buf<u32>) -> bool with { Alloc } {
+  let mut i: usize = 0
+  while i < s.len {
+    let b0 = s[i] as u32
+    if b0 < 0x80 {
+      cps.push(b0); i = i + 1
+    } else if b0 >= 0xc2 && b0 <= 0xdf {
+      if i + 1 >= s.len { return false }
+      let b1 = s[i + 1] as u32
+      if (b1 & 0xc0) != 0x80 { return false }
+      cps.push(((b0 & 0x1f) << 6) | (b1 & 0x3f)); i = i + 2
+    } else if b0 >= 0xe0 && b0 <= 0xef {
+      if i + 2 >= s.len { return false }
+      let b1 = s[i + 1] as u32; let b2 = s[i + 2] as u32
+      if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { return false }
+      if b0 == 0xe0 && b1 < 0xa0 { return false }
+      if b0 == 0xed && b1 >= 0xa0 { return false }
+      cps.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)); i = i + 3
+    } else if b0 >= 0xf0 && b0 <= 0xf4 {
+      if i + 3 >= s.len { return false }
+      let b1 = s[i + 1] as u32; let b2 = s[i + 2] as u32; let b3 = s[i + 3] as u32
+      if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 { return false }
+      if b0 == 0xf0 && b1 < 0x90 { return false }
+      if b0 == 0xf4 && b1 >= 0x90 { return false }
+      cps.push(((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)); i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn is_ws_cp(c: u32) -> bool {
+  c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32
+    || c == 0x85 || c == 0xA0 || c == 0x1680
+    || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+    || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+struct LineSpan {
+  off: usize,
+  len: usize,
+}
+
+linear struct WrappedLines {
+  lines: Buf<LineSpan>,
+  pool: Buf<u32>,
+}
+
+impl WrappedLines {
+  fn drop(move self) with { Alloc } {
+    self.lines.free()
+    self.pool.free()
+  }
+}
+
+fn measure_cps(has_font: bool, fbytes: Slice<u8>, f: fbase::Font, cps: Slice<u32>, scale: f32, adv: f32) -> f32 with { Alloc } {
+  if !has_font { return (cps.len as f32) * adv }
+  let placed = fshape::shape_cps(fbytes, f, cps, true, true)
+  defer { placed.free() }
+  let mut tot: f32 = 0.0
+  let mut i: usize = 0
+  while i < placed.len {
+    tot = tot + (placed[i].advance as f32)
+    i = i + 1
+  }
+  tot * scale
+}
+
+fn push_line_buf(inout wl: WrappedLines, buf: Slice<u32>) with { Alloc } {
+  let off = wl.pool.len
+  let mut i: usize = 0
+  while i < buf.len { wl.pool.push(buf[i]); i = i + 1 }
+  wl.lines.push(LineSpan { off: off, len: buf.len })
+}
+
+fn wrap_cps(
+  cps: Slice<u32>,
+  max_w: f32,
+  max_lines: usize,
+  ell_single: bool,
+  has_font: bool,
+  fbytes: Slice<u8>,
+  f: fbase::Font,
+  scale: f32,
+  adv: f32,
+) -> WrappedLines with { Alloc } {
+  let mut wl = WrappedLines { lines: Buf<LineSpan>::new(), pool: Buf<u32>::new() }
+  let mut cur = Buf<u32>::new()
+  let mut cand = Buf<u32>::new()
+  defer { cur.free(); cand.free() }
+
+  let mut pstart: usize = 0
+  while true {
+    let mut pend = pstart
+    while pend < cps.len && cps[pend] != 10 { pend = pend + 1 }
+    if max_w <= 0.0 {
+      if pstart <= pend && pend <= cps.len { push_line_buf(inout wl, cps[pstart..pend]) }
+    } else {
+      cur.clear()
+      let mut i = pstart
+      while i < pend && i < cps.len {
+        while i < pend && i < cps.len && is_ws_cp(cps[i]) { i = i + 1 }
+        let ws = i
+        while i < pend && i < cps.len && !is_ws_cp(cps[i]) { i = i + 1 }
+        if i == ws { break }
+        if ws > i || i > cps.len { break }
+        let word = cps[ws..i]
+        cand.clear()
+        let mut ci: usize = 0
+        while ci < cur.len { cand.push(cur[ci]); ci = ci + 1 }
+        if cur.len > 0 { cand.push(32) }
+        ci = 0
+        while ci < word.len { cand.push(word[ci]); ci = ci + 1 }
+        if measure_cps(has_font, fbytes, f, cand.as_slice(), scale, adv) <= max_w {
+          cur.clear()
+          ci = 0
+          while ci < cand.len { cur.push(cand[ci]); ci = ci + 1 }
+        } else {
+          if cur.len > 0 {
+            push_line_buf(inout wl, cur.as_slice())
+            cur.clear()
+          }
+          if measure_cps(has_font, fbytes, f, word, scale, adv) <= max_w {
+            ci = 0
+            while ci < word.len { cur.push(word[ci]); ci = ci + 1 }
+          } else {
+            let mut wi: usize = 0
+            while wi < word.len {
+              cand.clear()
+              ci = 0
+              while ci < cur.len { cand.push(cur[ci]); ci = ci + 1 }
+              cand.push(word[wi])
+              if cur.len > 0 && measure_cps(has_font, fbytes, f, cand.as_slice(), scale, adv) > max_w {
+                push_line_buf(inout wl, cur.as_slice())
+                cur.clear()
+              }
+              cur.push(word[wi])
+              wi = wi + 1
+            }
+          }
+        }
+      }
+      push_line_buf(inout wl, cur.as_slice())
+    }
+    if pend >= cps.len { break }
+    pstart = pend + 1
+  }
+
+  let mut truncated = false
+  if max_lines > 0 && wl.lines.len > max_lines {
+    while wl.lines.len > max_lines { let _ = wl.lines.pop() }
+    truncated = true
+  }
+  if truncated && max_w > 0.0 && wl.lines.len > 0 {
+    let li = wl.lines.len - 1
+    if li < wl.lines.len {
+      let sp = wl.lines[li]
+      cur.clear()
+      let mut i: usize = 0
+      while i < sp.len && sp.off + i < wl.pool.len {
+        cur.push(wl.pool[sp.off + i])
+        i = i + 1
+      }
+      let mut fitted_ok = false
+      while cur.len > 0 {
+        let mut trim_len = cur.len
+        while trim_len > 0 {
+          let ti = trim_len - 1
+          if ti < cur.len && is_ws_cp(cur[ti]) { trim_len = ti } else { break }
+        }
+        cand.clear()
+        let mut k: usize = 0
+        while k < trim_len && k < cur.len { cand.push(cur[k]); k = k + 1 }
+        if ell_single {
+          cand.push(0x2026)
+        } else {
+          cand.push(46); cand.push(46); cand.push(46)
+        }
+        if measure_cps(has_font, fbytes, f, cand.as_slice(), scale, adv) <= max_w {
+          let off = wl.pool.len
+          k = 0
+          while k < cand.len { wl.pool.push(cand[k]); k = k + 1 }
+          wl.lines[li] = LineSpan { off: off, len: cand.len }
+          fitted_ok = true
+          break
+        }
+        let _ = cur.pop()
+      }
+      if !fitted_ok {
+        let off = wl.pool.len
+        if ell_single {
+          wl.pool.push(0x2026)
+          wl.lines[li] = LineSpan { off: off, len: 1 }
+        } else {
+          wl.pool.push(46); wl.pool.push(46); wl.pool.push(46)
+          wl.lines[li] = LineSpan { off: off, len: 3 }
+        }
+      }
+    }
+  }
+  wl
+}
+
+fn draw_text_font(
+  inout data: Buf<u8>, cw: usize, ch: usize,
+  fbytes: Slice<u8>, f: fbase::Font, cps: Slice<u32>,
+  tx: f32, ty: f32, size: f32, r: u8, g: u8, b: u8, a: u8,
+  max_w: f32, line_h: f32, max_lines: usize, align: u8,
+) with { Alloc } {
+  if cps.len == 0 || a == 0 || f.units == 0 { return }
+  let scale = size / (f.units as f32)
+  let ell_single = fbase::font_glyph(fbytes, f, 0x2026) != 0
+  let wl = wrap_cps(cps, max_w, max_lines, ell_single, true, fbytes, f, scale, 0.0)
+  let step_y = size * line_h
+  let mut edges = Buf<Edge>::new()
+  defer { edges.free() }
+  let mut li: usize = 0
+  while li < wl.lines.len {
+    let sp = wl.lines[li]
+    if sp.off + sp.len <= wl.pool.len {
+      let line = wl.pool.as_slice()[sp.off..(sp.off + sp.len)]
+      let placed = fshape::shape_cps(fbytes, f, line, true, true)
+      let mut line_w: f32 = 0.0
+      let mut pi: usize = 0
+      while pi < placed.len {
+        line_w = line_w + (placed[pi].advance as f32)
+        pi = pi + 1
+      }
+      line_w = line_w * scale
+      let box_w = if max_w > 0.0 { max_w } else { line_w }
+      let start_x = if align == 1 {
+        tx + (box_w - line_w) * 0.5
+      } else if align == 2 {
+        tx + (box_w - line_w)
+      } else {
+        tx
+      }
+      let baseline_y = ty + (li as f32) * step_y
+      let mut pen_x = start_x
+      pi = 0
+      while pi < placed.len {
+        let gl = placed[pi]
+        let segs = fshape::font_outline(fbytes, f, gl.id)
+        if segs.len > 0 {
+          edges.clear()
+          let gx = pen_x + (gl.dx as f32) * scale
+          let gy = baseline_y - (gl.dy as f32) * scale
+          let mut sx: f32 = 0.0
+          let mut sy: f32 = 0.0
+          let mut cx: f32 = 0.0
+          let mut cy: f32 = 0.0
+          let mut open = false
+          let mut si: usize = 0
+          while si < segs.len {
+            let sg = segs[si]
+            if sg.kind == 0 {
+              if open { push_edge(inout edges, cx, cy, sx, sy) }
+              sx = gx + sg.x1 * scale
+              sy = gy - sg.y1 * scale
+              cx = sx; cy = sy; open = true
+            } else if sg.kind == 1 {
+              let nx = gx + sg.x1 * scale
+              let ny = gy - sg.y1 * scale
+              push_edge(inout edges, cx, cy, nx, ny)
+              cx = nx; cy = ny
+            } else {
+              let nx = gx + sg.x3 * scale
+              let ny = gy - sg.y3 * scale
+              flatten_cubic(
+                inout edges, cx, cy,
+                gx + sg.x1 * scale, gy - sg.y1 * scale,
+                gx + sg.x2 * scale, gy - sg.y2 * scale,
+                nx, ny, 0,
+              )
+              cx = nx; cy = ny
+            }
+            si = si + 1
+          }
+          if open { push_edge(inout edges, cx, cy, sx, sy) }
+          rasterize_edges(inout data, cw, ch, edges.as_slice(), r, g, b, a)
+        }
+        segs.free()
+        pen_x = pen_x + (gl.advance as f32) * scale
+        pi = pi + 1
+      }
+      placed.free()
+    }
+    li = li + 1
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Built-in geometric stroke fallback font
+
+fn push_seg(inout out: Buf<f32>, a: f32, b: f32, c: f32, d: f32) with { Alloc } {
+  out.push(a); out.push(b); out.push(c); out.push(d)
+}
+
+fn builtin_strokes(c_in: u32, inout out: Buf<f32>) with { Alloc } {
+  let c = if c_in >= 97 && c_in <= 122 { c_in - 32 } else { c_in }
+  if c == 65 {
+    push_seg(inout out, 0.0, 1.0, 0.5, 0.0); push_seg(inout out, 0.5, 0.0, 1.0, 1.0); push_seg(inout out, 0.18, 0.65, 0.82, 0.65)
+  } else if c == 66 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 1.0); push_seg(inout out, 0.0, 0.0, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 0.95, 0.22)
+    push_seg(inout out, 0.95, 0.22, 0.75, 0.48); push_seg(inout out, 0.0, 0.48, 0.8, 0.48); push_seg(inout out, 0.8, 0.48, 1.0, 0.72)
+    push_seg(inout out, 1.0, 0.72, 0.78, 1.0); push_seg(inout out, 0.78, 1.0, 0.0, 1.0)
+  } else if c == 67 {
+    push_seg(inout out, 1.0, 0.2, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 0.25, 0.0); push_seg(inout out, 0.25, 0.0, 0.0, 0.25)
+    push_seg(inout out, 0.0, 0.25, 0.0, 0.75); push_seg(inout out, 0.0, 0.75, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.75, 1.0)
+    push_seg(inout out, 0.75, 1.0, 1.0, 0.8)
+  } else if c == 68 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 1.0); push_seg(inout out, 0.0, 0.0, 0.65, 0.0); push_seg(inout out, 0.65, 0.0, 1.0, 0.3)
+    push_seg(inout out, 1.0, 0.3, 1.0, 0.7); push_seg(inout out, 1.0, 0.7, 0.65, 1.0); push_seg(inout out, 0.65, 1.0, 0.0, 1.0)
+  } else if c == 69 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 1.0); push_seg(inout out, 0.0, 0.0, 0.95, 0.0); push_seg(inout out, 0.0, 0.5, 0.75, 0.5); push_seg(inout out, 0.0, 1.0, 0.95, 1.0)
+  } else if c == 70 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 1.0); push_seg(inout out, 0.0, 0.0, 0.95, 0.0); push_seg(inout out, 0.0, 0.5, 0.75, 0.5)
+  } else if c == 71 {
+    push_seg(inout out, 1.0, 0.2, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 0.25, 0.0); push_seg(inout out, 0.25, 0.0, 0.0, 0.25)
+    push_seg(inout out, 0.0, 0.25, 0.0, 0.75); push_seg(inout out, 0.0, 0.75, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.8, 1.0)
+    push_seg(inout out, 0.8, 1.0, 1.0, 0.8); push_seg(inout out, 1.0, 0.8, 1.0, 0.52); push_seg(inout out, 1.0, 0.52, 0.55, 0.52)
+  } else if c == 72 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 1.0); push_seg(inout out, 1.0, 0.0, 1.0, 1.0); push_seg(inout out, 0.0, 0.5, 1.0, 0.5)
+  } else if c == 73 {
+    push_seg(inout out, 0.2, 0.0, 0.8, 0.0); push_seg(inout out, 0.5, 0.0, 0.5, 1.0); push_seg(inout out, 0.2, 1.0, 0.8, 1.0)
+  } else if c == 74 {
+    push_seg(inout out, 0.8, 0.0, 0.8, 0.75); push_seg(inout out, 0.8, 0.75, 0.55, 1.0); push_seg(inout out, 0.55, 1.0, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.0, 0.78)
+  } else if c == 75 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 1.0); push_seg(inout out, 0.95, 0.0, 0.0, 0.55); push_seg(inout out, 0.25, 0.42, 1.0, 1.0)
+  } else if c == 76 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 1.0); push_seg(inout out, 0.0, 1.0, 0.95, 1.0)
+  } else if c == 77 {
+    push_seg(inout out, 0.0, 1.0, 0.0, 0.0); push_seg(inout out, 0.0, 0.0, 0.5, 0.6); push_seg(inout out, 0.5, 0.6, 1.0, 0.0); push_seg(inout out, 1.0, 0.0, 1.0, 1.0)
+  } else if c == 78 {
+    push_seg(inout out, 0.0, 1.0, 0.0, 0.0); push_seg(inout out, 0.0, 0.0, 1.0, 1.0); push_seg(inout out, 1.0, 1.0, 1.0, 0.0)
+  } else if c == 79 || c == 48 {
+    push_seg(inout out, 0.25, 0.0, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 1.0, 0.25); push_seg(inout out, 1.0, 0.25, 1.0, 0.75)
+    push_seg(inout out, 1.0, 0.75, 0.75, 1.0); push_seg(inout out, 0.75, 1.0, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.0, 0.75)
+    push_seg(inout out, 0.0, 0.75, 0.0, 0.25); push_seg(inout out, 0.0, 0.25, 0.25, 0.0)
+  } else if c == 80 {
+    push_seg(inout out, 0.0, 1.0, 0.0, 0.0); push_seg(inout out, 0.0, 0.0, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 1.0, 0.22)
+    push_seg(inout out, 1.0, 0.22, 0.75, 0.52); push_seg(inout out, 0.75, 0.52, 0.0, 0.52)
+  } else if c == 81 {
+    push_seg(inout out, 0.25, 0.0, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 1.0, 0.25); push_seg(inout out, 1.0, 0.25, 1.0, 0.75)
+    push_seg(inout out, 1.0, 0.75, 0.75, 1.0); push_seg(inout out, 0.75, 1.0, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.0, 0.75)
+    push_seg(inout out, 0.0, 0.75, 0.0, 0.25); push_seg(inout out, 0.0, 0.25, 0.25, 0.0); push_seg(inout out, 0.65, 0.7, 1.05, 1.05)
+  } else if c == 82 {
+    push_seg(inout out, 0.0, 1.0, 0.0, 0.0); push_seg(inout out, 0.0, 0.0, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 1.0, 0.22)
+    push_seg(inout out, 1.0, 0.22, 0.75, 0.52); push_seg(inout out, 0.75, 0.52, 0.0, 0.52); push_seg(inout out, 0.55, 0.52, 1.0, 1.0)
+  } else if c == 83 {
+    push_seg(inout out, 0.95, 0.18, 0.7, 0.0); push_seg(inout out, 0.7, 0.0, 0.25, 0.0); push_seg(inout out, 0.25, 0.0, 0.0, 0.2)
+    push_seg(inout out, 0.0, 0.2, 0.2, 0.45); push_seg(inout out, 0.2, 0.45, 0.8, 0.55); push_seg(inout out, 0.8, 0.55, 1.0, 0.78)
+    push_seg(inout out, 1.0, 0.78, 0.75, 1.0); push_seg(inout out, 0.75, 1.0, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.0, 0.82)
+  } else if c == 84 {
+    push_seg(inout out, 0.0, 0.0, 1.0, 0.0); push_seg(inout out, 0.5, 0.0, 0.5, 1.0)
+  } else if c == 85 {
+    push_seg(inout out, 0.0, 0.0, 0.0, 0.75); push_seg(inout out, 0.0, 0.75, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.75, 1.0)
+    push_seg(inout out, 0.75, 1.0, 1.0, 0.75); push_seg(inout out, 1.0, 0.75, 1.0, 0.0)
+  } else if c == 86 {
+    push_seg(inout out, 0.0, 0.0, 0.5, 1.0); push_seg(inout out, 0.5, 1.0, 1.0, 0.0)
+  } else if c == 87 {
+    push_seg(inout out, 0.0, 0.0, 0.22, 1.0); push_seg(inout out, 0.22, 1.0, 0.5, 0.42); push_seg(inout out, 0.5, 0.42, 0.78, 1.0); push_seg(inout out, 0.78, 1.0, 1.0, 0.0)
+  } else if c == 88 {
+    push_seg(inout out, 0.0, 0.0, 1.0, 1.0); push_seg(inout out, 1.0, 0.0, 0.0, 1.0)
+  } else if c == 89 {
+    push_seg(inout out, 0.0, 0.0, 0.5, 0.5); push_seg(inout out, 1.0, 0.0, 0.5, 0.5); push_seg(inout out, 0.5, 0.5, 0.5, 1.0)
+  } else if c == 90 {
+    push_seg(inout out, 0.0, 0.0, 1.0, 0.0); push_seg(inout out, 1.0, 0.0, 0.0, 1.0); push_seg(inout out, 0.0, 1.0, 1.0, 1.0)
+  } else if c == 49 {
+    push_seg(inout out, 0.2, 0.22, 0.55, 0.0); push_seg(inout out, 0.55, 0.0, 0.55, 1.0); push_seg(inout out, 0.18, 1.0, 0.9, 1.0)
+  } else if c == 50 {
+    push_seg(inout out, 0.05, 0.22, 0.3, 0.0); push_seg(inout out, 0.3, 0.0, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 0.98, 0.22)
+    push_seg(inout out, 0.98, 0.22, 0.0, 1.0); push_seg(inout out, 0.0, 1.0, 1.0, 1.0)
+  } else if c == 51 {
+    push_seg(inout out, 0.05, 0.15, 0.3, 0.0); push_seg(inout out, 0.3, 0.0, 0.78, 0.0); push_seg(inout out, 0.78, 0.0, 0.98, 0.22)
+    push_seg(inout out, 0.98, 0.22, 0.72, 0.48); push_seg(inout out, 0.4, 0.48, 0.72, 0.48); push_seg(inout out, 0.72, 0.48, 1.0, 0.74)
+    push_seg(inout out, 1.0, 0.74, 0.75, 1.0); push_seg(inout out, 0.75, 1.0, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.0, 0.85)
+  } else if c == 52 {
+    push_seg(inout out, 0.78, 1.0, 0.78, 0.0); push_seg(inout out, 0.78, 0.0, 0.0, 0.68); push_seg(inout out, 0.0, 0.68, 1.0, 0.68)
+  } else if c == 53 {
+    push_seg(inout out, 0.95, 0.0, 0.08, 0.0); push_seg(inout out, 0.08, 0.0, 0.05, 0.45); push_seg(inout out, 0.05, 0.45, 0.75, 0.45)
+    push_seg(inout out, 0.75, 0.45, 1.0, 0.7); push_seg(inout out, 1.0, 0.7, 0.75, 1.0); push_seg(inout out, 0.75, 1.0, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.0, 0.85)
+  } else if c == 54 {
+    push_seg(inout out, 0.88, 0.12, 0.65, 0.0); push_seg(inout out, 0.65, 0.0, 0.25, 0.0); push_seg(inout out, 0.25, 0.0, 0.0, 0.3)
+    push_seg(inout out, 0.0, 0.3, 0.0, 0.78); push_seg(inout out, 0.0, 0.78, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.75, 1.0)
+    push_seg(inout out, 0.75, 1.0, 1.0, 0.75); push_seg(inout out, 1.0, 0.75, 0.75, 0.48); push_seg(inout out, 0.75, 0.48, 0.0, 0.48)
+  } else if c == 55 {
+    push_seg(inout out, 0.0, 0.0, 1.0, 0.0); push_seg(inout out, 1.0, 0.0, 0.35, 1.0)
+  } else if c == 56 {
+    push_seg(inout out, 0.25, 0.0, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 0.95, 0.22); push_seg(inout out, 0.95, 0.22, 0.75, 0.48)
+    push_seg(inout out, 0.75, 0.48, 0.25, 0.48); push_seg(inout out, 0.25, 0.48, 0.05, 0.22); push_seg(inout out, 0.05, 0.22, 0.25, 0.0)
+    push_seg(inout out, 0.25, 0.48, 0.0, 0.74); push_seg(inout out, 0.0, 0.74, 0.25, 1.0); push_seg(inout out, 0.25, 1.0, 0.75, 1.0)
+    push_seg(inout out, 0.75, 1.0, 1.0, 0.74); push_seg(inout out, 1.0, 0.74, 0.75, 0.48)
+  } else if c == 57 {
+    push_seg(inout out, 0.12, 0.88, 0.35, 1.0); push_seg(inout out, 0.35, 1.0, 0.75, 1.0); push_seg(inout out, 0.75, 1.0, 1.0, 0.7)
+    push_seg(inout out, 1.0, 0.7, 1.0, 0.22); push_seg(inout out, 1.0, 0.22, 0.75, 0.0); push_seg(inout out, 0.75, 0.0, 0.25, 0.0)
+    push_seg(inout out, 0.25, 0.0, 0.0, 0.25); push_seg(inout out, 0.0, 0.25, 0.25, 0.52); push_seg(inout out, 0.25, 0.52, 1.0, 0.52)
+  } else if c == 45 {
+    push_seg(inout out, 0.15, 0.52, 0.85, 0.52)
+  } else if c == 95 {
+    push_seg(inout out, 0.0, 1.0, 1.0, 1.0)
+  } else if c == 46 {
+    push_seg(inout out, 0.45, 0.92, 0.55, 0.92)
+  } else if c == 44 {
+    push_seg(inout out, 0.5, 0.88, 0.35, 1.08)
+  } else if c == 58 {
+    push_seg(inout out, 0.45, 0.32, 0.55, 0.32); push_seg(inout out, 0.45, 0.82, 0.55, 0.82)
+  } else if c == 33 {
+    push_seg(inout out, 0.5, 0.0, 0.5, 0.68); push_seg(inout out, 0.48, 0.92, 0.52, 0.92)
+  } else if c == 63 {
+    push_seg(inout out, 0.12, 0.22, 0.35, 0.0); push_seg(inout out, 0.35, 0.0, 0.78, 0.0); push_seg(inout out, 0.78, 0.0, 0.95, 0.22)
+    push_seg(inout out, 0.95, 0.22, 0.5, 0.55); push_seg(inout out, 0.5, 0.55, 0.5, 0.72); push_seg(inout out, 0.48, 0.92, 0.52, 0.92)
+  } else if c == 47 {
+    push_seg(inout out, 0.1, 1.0, 0.9, 0.0)
+  } else if c == 40 {
+    push_seg(inout out, 0.7, 0.0, 0.35, 0.28); push_seg(inout out, 0.35, 0.28, 0.35, 0.72); push_seg(inout out, 0.35, 0.72, 0.7, 1.0)
+  } else if c == 41 {
+    push_seg(inout out, 0.3, 0.0, 0.65, 0.28); push_seg(inout out, 0.65, 0.28, 0.65, 0.72); push_seg(inout out, 0.65, 0.72, 0.3, 1.0)
+  } else if c == 43 {
+    push_seg(inout out, 0.1, 0.5, 0.9, 0.5); push_seg(inout out, 0.5, 0.15, 0.5, 0.85)
+  } else if c == 61 {
+    push_seg(inout out, 0.1, 0.36, 0.9, 0.36); push_seg(inout out, 0.1, 0.66, 0.9, 0.66)
+  }
+}
+
+fn draw_text_builtin(
+  inout data: Buf<u8>, cw: usize, ch: usize, cps: Slice<u32>,
+  tx: f32, ty: f32, size: f32, r: u8, g: u8, b: u8, a: u8,
+  max_w: f32, line_h: f32, max_lines: usize, align: u8,
+) with { Alloc } {
+  if cps.len == 0 || a == 0 { return }
+  let adv = size * 0.62
+  let dummy = fbase::font_open(data.as_slice()[0..0], 0)
+  let wl = wrap_cps(cps, max_w, max_lines, false, false, data.as_slice()[0..0], dummy, 0.0, adv)
+  let step_y = size * line_h
+  let sw0 = size * 0.095
+  let stroke_w = most(sw0, 1.25)
+  let mut segs = Buf<f32>::new()
+  defer { segs.free() }
+  let mut li: usize = 0
+  while li < wl.lines.len {
+    let sp = wl.lines[li]
+    let line_w = (sp.len as f32) * adv
+    let box_w = if max_w > 0.0 { max_w } else { line_w }
+    let start_x = if align == 1 {
+      tx + (box_w - line_w) * 0.5
+    } else if align == 2 {
+      tx + (box_w - line_w)
+    } else {
+      tx
+    }
+    let baseline_y = ty + (li as f32) * step_y
+    let mut ci: usize = 0
+    while ci < sp.len {
+      let c_cp = if sp.off + ci < wl.pool.len { wl.pool[sp.off + ci] } else { 0 }
+      let gx = start_x + (ci as f32) * adv
+      let gy = baseline_y - size * 0.78
+      let gw = size * 0.46
+      let gh = size * 0.78
+      segs.clear()
+      builtin_strokes(c_cp, inout segs)
+      let mut si: usize = 0
+      while si + 3 < segs.len {
+        draw_line(
+          inout data, cw, ch,
+          gx + segs[si] * gw, gy + segs[si + 1] * gh,
+          gx + segs[si + 2] * gw, gy + segs[si + 3] * gh,
+          r, g, b, a, stroke_w,
+        )
+        si = si + 4
+      }
+      ci = ci + 1
+    }
+    li = li + 1
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Command stream entry point
+
+pub fn render(w: usize, h: usize, cmd: Slice<u8>) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let serr = base::sized(w, h)
+  if serr != base::ERR_OK { return base::img_err(serr) }
+  let mut data = base::bytes_zero(w * h * 4)
+  let mut rd = DRead { at: 0, err: base::ERR_OK }
+  let asset_count = dr_u32(cmd, inout rd) as usize
+  if rd.err != base::ERR_OK { data.free(); return base::img_err(rd.err) }
+  if asset_count > 1024 { data.free(); return base::img_err(base::ERR_ARGUMENT) }
+
+  let mut assets = Buf<AssetRec>::with_cap(asset_count)
+  let mut unpacked_pool = Buf<u8>::new()
+  defer { assets.free(); unpacked_pool.free() }
+
+  let mut ai: usize = 0
+  while ai < asset_count {
+    let kind = dr_u8(cmd, inout rd)
+    if rd.err != base::ERR_OK { data.free(); return base::img_err(rd.err) }
+    if kind == 0 {
+      let len = dr_u32(cmd, inout rd) as usize
+      if rd.err != base::ERR_OK || rd.at > cmd.len || len > cmd.len - rd.at {
+        data.free(); return base::img_err(base::ERR_SHORT)
+      }
+      assets.push(AssetRec { is_raw: false, w: 0, h: 0, off: rd.at, len: len, unpacked_off: 0, unpacked_len: 0 })
+      rd.at = rd.at + len
+    } else if kind == 1 {
+      let aw = dr_u32(cmd, inout rd) as usize
+      let ah = dr_u32(cmd, inout rd) as usize
+      let len = dr_u32(cmd, inout rd) as usize
+      if rd.err != base::ERR_OK || rd.at > cmd.len || len > cmd.len - rd.at {
+        data.free(); return base::img_err(base::ERR_SHORT)
+      }
+      if aw == 0 || ah == 0 || aw * ah > 0x3fffffff || aw * ah * 4 != len {
+        data.free(); return base::img_err(base::ERR_ARGUMENT)
+      }
+      assets.push(AssetRec { is_raw: true, w: aw, h: ah, off: rd.at, len: len, unpacked_off: 0, unpacked_len: 0 })
+      rd.at = rd.at + len
+    } else {
+      data.free(); return base::img_err(base::ERR_ARGUMENT)
+    }
+    ai = ai + 1
+  }
+
+  let op_count = dr_u32(cmd, inout rd) as usize
+  if rd.err != base::ERR_OK { data.free(); return base::img_err(rd.err) }
+  if op_count > 100000 { data.free(); return base::img_err(base::ERR_ARGUMENT) }
+
+  let mut oi: usize = 0
+  let mut fail: u32 = base::ERR_OK
+  while oi < op_count && fail == base::ERR_OK {
+    let tag = dr_u8(cmd, inout rd)
+    if rd.err != base::ERR_OK { fail = rd.err; break }
+    if tag == 1 {
+      let c = dr_u32(cmd, inout rd)
+      if rd.err != base::ERR_OK { fail = rd.err; break }
+      let r = ((c >> 24) & 0xff) as u8
+      let g = ((c >> 16) & 0xff) as u8
+      let b = ((c >> 8) & 0xff) as u8
+      let a = (c & 0xff) as u8
+      if a == 255 {
+        let mut p: usize = 0
+        let rgba = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 0xff000000
+        while p + 4 <= data.len {
+          data.store_u32_le(p, rgba)
+          p = p + 4
+        }
+      } else if a > 0 {
+        let mut p: usize = 0
+        while p + 3 < data.len {
+          blend_px(inout data, p, r, g, b, a, 1.0)
+          p = p + 4
+        }
+      }
+    } else if tag == 2 {
+      let cf = dr_u32(cmd, inout rd)
+      let ct = dr_u32(cmd, inout rd)
+      let angle = dr_f32(cmd, inout rd)
+      let rx = dr_f32(cmd, inout rd)
+      let ry = dr_f32(cmd, inout rd)
+      let rw0 = dr_f32(cmd, inout rd)
+      let rh0 = dr_f32(cmd, inout rd)
+      let rr = dr_f32(cmd, inout rd)
+      if rd.err != base::ERR_OK { fail = rd.err; break }
+      let rw = if rw0 <= 0.0 { w as f32 } else { rw0 }
+      let rh = if rh0 <= 0.0 { h as f32 } else { rh0 }
+      draw_gradient(
+        inout data, w, h,
+        ((cf >> 24) & 0xff) as u8, ((cf >> 16) & 0xff) as u8, ((cf >> 8) & 0xff) as u8, (cf & 0xff) as u8,
+        ((ct >> 24) & 0xff) as u8, ((ct >> 16) & 0xff) as u8, ((ct >> 8) & 0xff) as u8, (ct & 0xff) as u8,
+        angle, rx, ry, rw, rh, rr,
+      )
+    } else if tag == 3 {
+      let rx = dr_f32(cmd, inout rd)
+      let ry = dr_f32(cmd, inout rd)
+      let rw = dr_f32(cmd, inout rd)
+      let rh = dr_f32(cmd, inout rd)
+      let rr = dr_f32(cmd, inout rd)
+      let fl = dr_u32(cmd, inout rd)
+      let st = dr_u32(cmd, inout rd)
+      let sw = dr_f32(cmd, inout rd)
+      if rd.err != base::ERR_OK { fail = rd.err; break }
+      if rw > 0.0 && rh > 0.0 {
+        draw_rect(
+          inout data, w, h, rx, ry, rw, rh, rr,
+          ((fl >> 24) & 0xff) as u8, ((fl >> 16) & 0xff) as u8, ((fl >> 8) & 0xff) as u8, (fl & 0xff) as u8,
+          ((st >> 24) & 0xff) as u8, ((st >> 16) & 0xff) as u8, ((st >> 8) & 0xff) as u8, (st & 0xff) as u8, sw,
+        )
+      }
+    } else if tag == 4 {
+      let cx = dr_f32(cmd, inout rd)
+      let cy = dr_f32(cmd, inout rd)
+      let cr = dr_f32(cmd, inout rd)
+      let fl = dr_u32(cmd, inout rd)
+      let st = dr_u32(cmd, inout rd)
+      let sw = dr_f32(cmd, inout rd)
+      if rd.err != base::ERR_OK { fail = rd.err; break }
+      if cr > 0.0 {
+        draw_circle(
+          inout data, w, h, cx, cy, cr,
+          ((fl >> 24) & 0xff) as u8, ((fl >> 16) & 0xff) as u8, ((fl >> 8) & 0xff) as u8, (fl & 0xff) as u8,
+          ((st >> 24) & 0xff) as u8, ((st >> 16) & 0xff) as u8, ((st >> 8) & 0xff) as u8, (st & 0xff) as u8, sw,
+        )
+      }
+    } else if tag == 5 {
+      let x1 = dr_f32(cmd, inout rd)
+      let y1 = dr_f32(cmd, inout rd)
+      let x2 = dr_f32(cmd, inout rd)
+      let y2 = dr_f32(cmd, inout rd)
+      let c = dr_u32(cmd, inout rd)
+      let lw0 = dr_f32(cmd, inout rd)
+      if rd.err != base::ERR_OK { fail = rd.err; break }
+      let lw = most(lw0, 0.5)
+      draw_line(
+        inout data, w, h, x1, y1, x2, y2,
+        ((c >> 24) & 0xff) as u8, ((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8, lw,
+      )
+    } else if tag == 6 {
+      let idx = dr_u32(cmd, inout rd) as usize
+      let ix = dr_f32(cmd, inout rd)
+      let iy = dr_f32(cmd, inout rd)
+      let iw = dr_f32(cmd, inout rd)
+      let ih = dr_f32(cmd, inout rd)
+      let ir = dr_f32(cmd, inout rd)
+      let fit = dr_u8(cmd, inout rd)
+      let op0 = dr_f32(cmd, inout rd)
+      if rd.err != base::ERR_OK { fail = rd.err; break }
+      if idx >= assets.len { fail = base::ERR_ARGUMENT; break }
+      let opacity = base::clamp_f32(op0, 0.0, 1.0)
+      if iw > 0.0 && ih > 0.0 && opacity > 0.0 {
+        fail = draw_image(inout data, w, h, cmd, assets[idx], ix, iy, iw, ih, ir, fit, opacity)
+      }
+    } else if tag == 7 {
+      let font_idx = dr_u32(cmd, inout rd) as i32
+      let tx = dr_f32(cmd, inout rd)
+      let ty = dr_f32(cmd, inout rd)
+      let size0 = dr_f32(cmd, inout rd)
+      let col = dr_u32(cmd, inout rd)
+      let max_w0 = dr_f32(cmd, inout rd)
+      let lh0 = dr_f32(cmd, inout rd)
+      let max_lines = dr_u32(cmd, inout rd) as usize
+      let align = dr_u8(cmd, inout rd)
+      let text_len = dr_u32(cmd, inout rd) as usize
+      let t_end = rd.at + text_len
+      if rd.err != base::ERR_OK || rd.at > cmd.len || t_end < rd.at || t_end > cmd.len {
+        fail = base::ERR_SHORT; break
+      }
+      let t_bytes = cmd[rd.at..t_end]
+      rd.at = rd.at + text_len
+      let mut cps = Buf<u32>::new()
+      let ok_utf8 = decode_utf8_strict(t_bytes, inout cps)
+      if !ok_utf8 { cps.free(); fail = base::ERR_ARGUMENT; break }
+      let size = base::clamp_f32(size0, 1.0, 2000.0)
+      let max_w = most(max_w0, 0.0)
+      let line_h = if lh0 <= 0.0 { 1.2 } else { lh0 }
+      let cr = ((col >> 24) & 0xff) as u8
+      let cg = ((col >> 16) & 0xff) as u8
+      let cb = ((col >> 8) & 0xff) as u8
+      let ca = (col & 0xff) as u8
+      if font_idx >= 0 {
+        let idx = font_idx as usize
+        if idx >= assets.len || assets[idx].is_raw {
+          cps.free(); fail = base::ERR_ARGUMENT; break
+        }
+        let rec = assets[idx]
+        let r_end = rec.off + rec.len
+        if rec.off > cmd.len || r_end < rec.off || r_end > cmd.len {
+          cps.free(); fail = base::ERR_SHORT; break
+        }
+        let raw = cmd[rec.off..r_end]
+        if rec.unpacked_len == 0 && raw.len >= 4 && base::slice_eq(raw[0..4], "wOFF") {
+          if let Option::Some(plain) = sfnt::unwoff(raw) {
+            let uoff = unpacked_pool.len
+            unpacked_pool.extend_slice(plain.as_slice())
+            let ulen = plain.len
+            plain.free()
+            assets[idx].unpacked_off = uoff
+            assets[idx].unpacked_len = ulen
+          } else {
+            cps.free(); fail = base::ERR_DAMAGED; break
+          }
+        }
+        let rec2 = assets[idx]
+        if rec2.unpacked_len > 0 && rec2.unpacked_off + rec2.unpacked_len <= unpacked_pool.len {
+          let fb = unpacked_pool.as_slice()[rec2.unpacked_off..(rec2.unpacked_off + rec2.unpacked_len)]
+          let font = fbase::font_open(fb, 0)
+          if font.err != 0 {
+            cps.free(); fail = base::ERR_DAMAGED; break
+          }
+          draw_text_font(inout data, w, h, fb, font, cps.as_slice(), tx, ty, size, cr, cg, cb, ca, max_w, line_h, max_lines, align)
+        } else {
+          let font = fbase::font_open(raw, 0)
+          if font.err != 0 {
+            cps.free(); fail = base::ERR_DAMAGED; break
+          }
+          draw_text_font(inout data, w, h, raw, font, cps.as_slice(), tx, ty, size, cr, cg, cb, ca, max_w, line_h, max_lines, align)
+        }
+      } else {
+        draw_text_builtin(inout data, w, h, cps.as_slice(), tx, ty, size, cr, cg, cb, ca, max_w, line_h, max_lines, align)
+      }
+      cps.free()
+    } else {
+      fail = base::ERR_ARGUMENT
+    }
+    oi = oi + 1
+  }
+
+  if fail != base::ERR_OK {
+    data.free()
+    return base::img_err(fail)
+  }
+  base::Image { err: base::ERR_OK, w: w, h: h, data: data }
+}

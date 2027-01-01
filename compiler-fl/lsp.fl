@@ -1,0 +1,860 @@
+// compiler-fl/lsp.fl — `mote lsp` Language Server Protocol server over stdio.
+
+use "std/fs.fl"
+use "std/io.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "why.fl" as wy
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "toks.fl" as tk
+use "api_json.fl" as aj
+use "api_desc.fl" as ad
+use "index.fl" as ix
+use "ty_core.fl" as tc
+use "build_types.fl" as bt
+use "build.fl" as bd
+use "build_load.fl" as bl
+use "lsp_extra.fl" as lx
+
+@cfg(windows)
+use "win.fl" as wn
+
+@cfg(windows)
+fn lsp_posix_poll(_fds: u64, _nfds: u64, timeout_ms: i32) -> i32 with { Fs } {
+  provide { Ffi } { return wn::stdin_waits(timeout_ms) }
+}
+
+@cfg("!windows")
+@link_name("poll")
+extern "C" fn lsp_posix_poll(fds: u64, nfds: u64, timeout_ms: i32) -> i32 with { Fs }
+
+// Wait up to `timeout_ms` for stdin (fd 0) to become readable or EOF.
+// Returns > 0 if ready, 0 on timeout, < 0 on error.
+fn stdin_wait_ready(timeout_ms: i32) -> i32 with { Alloc, Fs, Ffi } {
+  let mut pfd = BufU8::zeros(8)
+  // struct pollfd { int fd = 0; short events = POLLIN (1); short revents = 0; }
+  if pfd.len >= 8 { pfd[4] = 1 }
+  let rc = lsp_posix_poll(Ffi.buf_ptr(pfd), 1, timeout_ms)
+  pfd.free()
+  rc
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC framing + URI / UTF-16 position conversion
+// ---------------------------------------------------------------------------
+
+fn send_msg(body: Slice<u8>) with { Alloc, Fs, Ffi } {
+  let _ = write_lsp_frame(body)
+}
+
+fn answer(id_compact: Slice<u8>, result: Slice<u8>) with { Alloc, Fs, Ffi } {
+  let mut o = StrBuf::with_cap(id_compact.len + result.len + 40)
+  o.push_str("{\"jsonrpc\":\"2.0\",\"id\":"); o.push_str(id_compact)
+  o.push_str(",\"result\":"); o.push_str(result); o.push_byte(125)
+  send_msg(o.as_slice()); o.free()
+}
+
+fn hex_val(b: u8) -> i32 {
+  if b >= 48 && b <= 57 { return (b - 48) as i32 }
+  if b >= 65 && b <= 70 { return (b - 55) as i32 }
+  if b >= 97 && b <= 102 { return (b - 87) as i32 }
+  -1
+}
+
+pub fn path_of_uri(uri: Slice<u8>) -> StrBuf with { Alloc, Fs, Ffi } {
+  let rest = if str_starts_with(uri, "file://") && uri.len >= 7 { uri[7..uri.len] } else { uri }
+  let mut out = StrBuf::with_cap(rest.len)
+  let mut i: usize = 0
+  while i < rest.len {
+    if rest[i] == 37 && i + 2 < rest.len {
+      let h1 = hex_val(rest[i + 1])
+      let h2 = hex_val(rest[i + 2])
+      if h1 >= 0 && h2 >= 0 {
+        out.push_byte(((h1 * 16) + h2) as u8)
+        i = i + 3
+        continue
+      }
+    }
+    out.push_byte(rest[i])
+    i = i + 1
+  }
+  // (`file:///C:/app` names `C:/app`.)
+  let all = out.as_slice()
+  let drive = wy::ON_WINDOWS && all.len > 2 && all[0] == 47 && all[2] == 58
+  let real = wy::whole_path(if drive && all.len > 1 { all[1..all.len] } else { all }); out.free()
+  real
+}
+
+fn hex_char(v: u8) -> u8 {
+  if v < 10 { 48 + v } else { 55 + v }
+}
+
+pub fn uri_of_path(path: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(path.len + 16)
+  o.push_str("file://")
+  if path.len > 1 && path[1] == 58 { o.push_byte(47) }  // a drive
+  let mut i: usize = 0
+  while i < path.len {
+    let b = path[i]
+    let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+      || b == 47 || b == 45 || b == 46 || b == 95 || b == 126
+    if ok { o.push_byte(b) }
+    else {
+      o.push_byte(37)
+      o.push_byte(hex_char((b >> 4) & 15))
+      o.push_byte(hex_char(b & 15))
+    }
+    i = i + 1
+  }
+  o
+}
+
+fn is_dialect(text: Slice<u8>) -> bool {
+  let mut st: usize = 0
+  let mut i: usize = 0
+  while i <= text.len {
+    if i >= text.len || text[i] == 10 {
+      if st <= i && i <= text.len {
+        let ln = text[st..i]
+        if str_starts_with(ln, "part ") || str_starts_with(ln, "host ") { return true }
+      }
+      st = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn card_lookup(word: Slice<u8>) -> StrBuf with { Alloc } { lx::card_lookup(word) }
+
+// ---------------------------------------------------------------------------
+// Server & Program state
+// ---------------------------------------------------------------------------
+
+linear struct SaidDiag {
+  diag: dg::DiagList,
+  is_warn: Buf<bool>,
+}
+impl SaidDiag {
+  fn drop(move self) with { Alloc } { self.diag.drop(); self.is_warn.free() }
+}
+
+linear struct LspProgram {
+  entry: StrBuf,
+  index: ix::Index,
+  seen_read: Buf<tc::PosStr>,
+  seen_decl: Buf<tc::SeenDecl>,
+  said: SaidDiag,
+}
+impl LspProgram {
+  fn drop(move self) with { Alloc } {
+    self.entry.free(); self.index.drop()
+    self.seen_read.free(); self.seen_decl.free(); self.said.drop()
+  }
+}
+
+linear struct LspServer {
+  cache: bd::BuildCache,
+  open: Buf<bt::UnsavedFile>,
+  progs: Buf<LspProgram>,
+  told: Buf<StrBuf>,
+}
+impl LspServer {
+  fn drop(move self) with { Alloc } {
+    self.cache.drop(); self.open.free(); self.progs.free(); self.told.free()
+  }
+}
+
+fn srv_text(s: LspServer, path: Slice<u8>) -> StrBuf with { Alloc, Fs, Ffi } {
+  let mut i: usize = 0
+  while i < s.open.len {
+    if dg::slice_eq(s.open[i].path.as_slice(), path) { return mc::sb_of(s.open[i].text.as_slice()) }
+    i = i + 1
+  }
+  match read_file(path) {
+    Ok(b) => { let r = mc::sb_of(b.as_slice()); b.free(); r }
+    Err(_) => StrBuf::new(),
+  }
+}
+
+fn srv_set_open(inout s: LspServer, path: Slice<u8>, text: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < s.open.len {
+    if dg::slice_eq(s.open[i].path.as_slice(), path) {
+      s.open[i].text.clear(); s.open[i].text.push_str(text); return
+    }
+    i = i + 1
+  }
+  s.open.push(bt::UnsavedFile { path: mc::sb_of(path), text: mc::sb_of(text) })
+}
+
+fn srv_remove_open(inout s: LspServer, path: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < s.open.len {
+    if dg::slice_eq(s.open[i].path.as_slice(), path) {
+      let mut j = i + 1
+      while j < s.open.len {
+        let p = mc::sb_of(s.open[j].path.as_slice()); let t = mc::sb_of(s.open[j].text.as_slice())
+        if j - 1 < s.open.len {
+          s.open[j - 1].path.clear(); s.open[j - 1].path.push_str(p.as_slice())
+          s.open[j - 1].text.clear(); s.open[j - 1].text.push_str(t.as_slice())
+        }
+        p.free(); t.free(); j = j + 1
+      }
+      match s.open.pop() { Some(x) => x.drop(), None => {} }
+      return
+    }
+    i = i + 1
+  }
+}
+
+fn append_said(inout dst: SaidDiag, src: dg::DiagList, warn: bool) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.items.len {
+    let r = src.items[i]
+    let idx = if r.has_fix {
+      dg::diags_push_fix(inout dst.diag, r.line, r.col, dg::diags_slice(src, r.id), dg::diags_slice(src, r.msg), dg::diags_slice(src, r.fix))
+    } else {
+      dg::diags_push(inout dst.diag, r.line, r.col, dg::diags_slice(src, r.id), dg::diags_slice(src, r.msg))
+    }
+    let f = dg::diags_slice(src, r.file)
+    if f.len > 0 { dg::diags_set_file(inout dst.diag, idx, f) }
+    if r.end_line != 0 || r.end_col != 0 { dg::diags_set_end(inout dst.diag, idx, r.end_line, r.end_col) }
+    dst.is_warn.push(warn)
+    i = i + 1
+  }
+}
+
+fn srv_read_program(s: LspServer, entry: Slice<u8>) -> LspProgram with { Alloc, Fs, Ffi, Env } {
+  let mut said = SaidDiag { diag: dg::diags_new(), is_warn: Buf<bool>::new() }
+  let mut sources = Buf<StrBuf>::new()
+  let mut seen_read = Buf<tc::PosStr>::new()
+  let mut seen_decl = Buf<tc::SeenDecl>::new()
+  let txt = srv_text(s, entry)
+  if !is_dialect(txt.as_slice()) {
+    let out = bd::compile_for_lsp(s.cache, entry, s.open.as_slice())
+    if out.ok { append_said(inout said, out.warnings, true) }
+    else { append_said(inout said, out.errs, false) }
+    let mut i: usize = 0
+    while i < out.sources.len && i < out.read_n { sources.push(mc::sb_of(out.sources[i].as_slice())); i = i + 1 }
+    i = 0
+    while i < out.seen_read.len {
+      seen_read.push(tc::PosStr { line: out.seen_read[i].line, col: out.seen_read[i].col, val: mc::sb_of(out.seen_read[i].val.as_slice()) })
+      i = i + 1
+    }
+    i = 0
+    while i < out.seen_decl.len {
+      seen_decl.push(tc::SeenDecl { line: out.seen_decl[i].line, name: mc::sb_of(out.seen_decl[i].name.as_slice()), ty: mc::sb_of(out.seen_decl[i].ty.as_slice()) })
+      i = i + 1
+    }
+    out.drop()
+  }
+  txt.free()
+  if sources.len == 0 { sources.push(mc::sb_of(entry)) }
+  let mut inputs = Buf<ix::FileInput>::with_cap(sources.len)
+  let mut i: usize = 0
+  while i < sources.len {
+    // (By its real path, as the editor names it: `pages/../shell.mote` is `shell.mote`.)
+    let real = wy::whole_path(sources[i].as_slice())
+    let text = srv_text(s, real.as_slice())
+    inputs.push(ix::FileInput { path: real, text: text })
+    i = i + 1
+  }
+  sources.free()
+  let index = ix::index_new(inputs.as_slice())
+  inputs.free()
+  LspProgram { entry: mc::sb_of(entry), index: index, seen_read: seen_read, seen_decl: seen_decl, said: said }
+}
+
+fn srv_program_for(inout s: LspServer, path: Slice<u8>) -> usize with { Alloc, Fs, Ffi, Env } {
+  // (A file of two programs is answered from the one read last.)
+  let mut i: usize = s.progs.len
+  while i > 0 {
+    i = i - 1
+    if i < s.progs.len && (ix::index_find_file(s.progs[i].index, path) >= 0 || dg::slice_eq(s.progs[i].entry.as_slice(), path)) {
+      return i
+    }
+  }
+  // Walk up to 6 parents looking for `app.mote` that includes `path`
+  let mut dir = mc::sb_of(path_parent(path))
+  let mut step: usize = 0
+  while step < 6 && dir.len() > 0 {
+    let app = path_join(dir.as_slice(), "app.mote")
+    if exists(app.as_slice()) && !dg::slice_eq(app.as_slice(), path) {
+      let prog = srv_read_program(s, app.as_slice())
+      if ix::index_find_file(prog.index, path) >= 0 {
+        let idx = s.progs.len
+        s.progs.push(move prog)
+        app.free(); dir.free()
+        return idx
+      }
+      prog.drop()
+    }
+    app.free()
+    let mt = path_join(dir.as_slice(), "mote.toml")
+    let gt = path_join(dir.as_slice(), ".git")
+    let stop = exists(mt.as_slice()) || exists(gt.as_slice())
+    mt.free(); gt.free()
+    if stop { break }
+    let par = path_parent(dir.as_slice())
+    if par.len == 0 || dg::slice_eq(par, dir.as_slice()) { break }
+    let p2 = mc::sb_of(par); dir.clear(); dir.push_str(p2.as_slice()); p2.free()
+    step = step + 1
+  }
+  dir.free()
+  let idx = s.progs.len
+  s.progs.push(srv_read_program(s, path))
+  idx
+}
+
+linear struct FileDiags { path: StrBuf, items: Buf<StrBuf> }
+impl FileDiags { fn drop(move self) with { Alloc } { self.path.free(); self.items.free() } }
+
+fn fd_find_or_add(inout list: Buf<FileDiags>, path: Slice<u8>) -> usize with { Alloc } {
+  let mut i: usize = 0
+  while i < list.len { if dg::slice_eq(list[i].path.as_slice(), path) { return i }; i = i + 1 }
+  let idx = list.len
+  list.push(FileDiags { path: mc::sb_of(path), items: Buf<StrBuf>::new() })
+  idx
+}
+
+fn collect_prog_diags(prog: LspProgram, s: LspServer, inout by_file: Buf<FileDiags>) with { Alloc, Fs, Ffi } {
+  let n_d = prog.said.diag.items.len
+  let mut di: usize = 0
+  while di < n_d {
+    let r = prog.said.diag.items[di]
+    let fpath = wy::whole_path(dg::diags_slice(prog.said.diag, r.file))
+    let txt = srv_text(s, fpath.as_slice())
+    let mut len: u32 = 1
+    if r.end_line == r.line && r.end_col > r.col { len = r.end_col - r.col }
+    else {
+      let ixf = ix::ix_file_new("", txt.as_slice())
+      let ti = ix::file_tok_at(ixf, r.line, r.col)
+      if ti >= 0 {
+        let tu = ti as usize
+        if tu < ixf.scan.toks.len {
+          let t = ixf.scan.toks[tu]
+          let dcol = if r.col > t.col { r.col - t.col } else { 0 }
+          let rem = if t.char_len > dcol { t.char_len - dcol } else { 1 }
+          len = if rem > 0 { rem } else { 1 }
+        }
+      }
+      ixf.drop()
+    }
+    let mut msg = mc::sb_of(dg::diags_slice(prog.said.diag, r.msg))
+    if r.has_fix { msg.push_str("\nFix: "); msg.push_str(dg::diags_slice(prog.said.diag, r.fix)) }
+    let is_w = if di < prog.said.is_warn.len { prog.said.is_warn[di] } else { false }
+    let mut item = StrBuf::new()
+    item.push_str("{\"range\":"); lx::push_range(inout item, txt.as_slice(), r.line, r.col, len)
+    item.push_str(",\"severity\":"); item.push_u64(if is_w { 2 } else { 1 })
+    item.push_str(",\"code\":"); dg::push_json_strict(inout item, dg::diags_slice(prog.said.diag, r.id))
+    item.push_str(",\"source\":\"mote\",\"message\":"); dg::push_json_strict(inout item, msg.as_slice()); item.push_byte(125)
+    let fi = fd_find_or_add(inout by_file, fpath.as_slice())
+    if fi < by_file.len { by_file[fi].items.push(move item) } else { item.free() }
+    msg.free(); txt.free(); fpath.free()
+    di = di + 1
+  }
+}
+
+fn srv_check_all(inout s: LspServer) with { Alloc, Fs, Ffi, Env } {
+  s.progs.clear()
+  let mut by_file = Buf<FileDiags>::new()
+  let mut done = Buf<StrBuf>::new()
+  let mut open_paths = Buf<StrBuf>::with_cap(s.open.len)
+  let mut i: usize = 0
+  while i < s.open.len { open_paths.push(mc::sb_of(s.open[i].path.as_slice())); i = i + 1 }
+
+  i = 0
+  while i < open_paths.len {
+    let p = open_paths[i].as_slice()
+    let pidx = srv_program_for(inout s, p)
+    let _ = fd_find_or_add(inout by_file, p)
+    if pidx < s.progs.len {
+      let ent = s.progs[pidx].entry.as_slice()
+      if !mc::strbuf_has(done.as_slice(), ent) {
+        done.push(mc::sb_of(ent))
+        collect_prog_diags(s.progs[pidx], s, inout by_file)
+      }
+    }
+    i = i + 1
+  }
+  open_paths.free(); done.free()
+
+  i = 0
+  while i < s.told.len { let _ = fd_find_or_add(inout by_file, s.told[i].as_slice()); i = i + 1 }
+  s.told.clear()
+
+  i = 0
+  while i < by_file.len {
+    let uri = uri_of_path(by_file[i].path.as_slice())
+    let joined = mc::strbuf_join(by_file[i].items.as_slice(), ",")
+    let mut note = StrBuf::new()
+    note.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    dg::push_json_strict(inout note, uri.as_slice())
+    note.push_str(",\"diagnostics\":["); note.push_str(joined.as_slice()); note.push_str("]}}")
+    send_msg(note.as_slice())
+    if by_file[i].items.len > 0 { s.told.push(mc::sb_of(by_file[i].path.as_slice())) }
+    note.free(); joined.free(); uri.free()
+    i = i + 1
+  }
+  by_file.free()
+}
+
+// ---------------------------------------------------------------------------
+// Query answers: hover, definition, references, symbols, completion, tokens
+// ---------------------------------------------------------------------------
+
+fn file_tok_info(f: ix::IxFile, tu: usize, inout tok_out: tk::ScanTok, inout dotted_out: bool) -> bool {
+  if tu >= f.scan.toks.len { return false }
+  tok_out = f.scan.toks[tu]
+  dotted_out = false
+  if tu > 0 {
+    let pm1 = tu - 1
+    if pm1 < f.scan.toks.len {
+      let pw = tk::scan_text(f.scan, f.scan.toks[pm1])
+      dotted_out = dg::slice_eq(pw, ".") || dg::slice_eq(pw, "?.")
+    }
+  }
+  true
+}
+
+fn file_tok_name(f: ix::IxFile, tok: tk::ScanTok) -> Slice<u8> {
+  tk::scan_text(f.scan, tok)
+}
+
+fn answer_hover(p: LspProgram, path: Slice<u8>, line: u32, col: u32) -> StrBuf with { Alloc } {
+  let fi = ix::index_find_file(p.index, path)
+  if fi < 0 { return mc::sb_of("null") }
+  let fu = fi as usize
+  if fu >= p.index.files.len { return mc::sb_of("null") }
+  let ti = ix::file_tok_at(p.index.files[fu], line, col)
+  if ti < 0 { return mc::sb_of("null") }
+  let tu = ti as usize
+  let mut tok = tk::ScanTok { k: 0, line: 0, col: 0, char_len: 0, off: 0, byte_len: 0, depth: 0, first: false }
+  let mut dotted = false
+  if !file_tok_info(p.index.files[fu], tu, inout tok, inout dotted) { return mc::sb_of("null") }
+  if tok.k != tk::K_ID { return mc::sb_of("null") }
+  let tname = file_tok_name(p.index.files[fu], tok)
+  let di = ix::index_resolve_seen(p.index, fu, tu, p.seen_read.as_slice())
+
+  let mut md = StrBuf::new()
+  if di >= 0 {
+    let du = di as usize
+    if du < p.index.decls.len {
+      let d_kind = p.index.decls[du].kind
+      let d_file = p.index.decls[du].file
+      let d_line = p.index.decls[du].line
+      md.push_str("```mote\n"); md.push_str(p.index.decls[du].detail.as_slice()); md.push_str("\n```\n")
+      let mut ty_s = lx::seen_type_at(p.seen_read.as_slice(), fu, tok.line, tok.col)
+      if ty_s.len == 0 { ty_s = lx::seen_decl_type(p.seen_decl.as_slice(), d_file, d_line, p.index.decls[du].name.as_slice()) }
+      if ty_s.len > 0 && !dg::slice_eq(ty_s, "json")
+        && d_kind != ix::KIND_SHAPE && d_kind != ix::KIND_MODEL && d_kind != ix::KIND_COMPONENT
+      {
+        let mut needle = StrBuf::new()
+        needle.push_str(p.index.decls[du].name.as_slice()); needle.push_str(": ")
+        let has_colon = str_contains(p.index.decls[du].detail.as_slice(), needle.as_slice())
+        needle.free()
+        if !has_colon {
+          md.push_str("```mote\n"); md.push_str(p.index.decls[du].name.as_slice()); md.push_str(": "); md.push_str(ty_s); md.push_str("\n```\n")
+        }
+      }
+      if p.index.decls[du].doc.len() > 0 { md.push_byte(10); md.push_str(p.index.decls[du].doc.as_slice()); md.push_byte(10) }
+      let short = if d_file < p.index.files.len { path_file_name(p.index.files[d_file].path.as_slice()) } else { "" }
+      md.push_str("\n*")
+      if p.index.decls[du].said.len() > 0 { md.push_str(p.index.decls[du].said.as_slice()); md.push_byte(32) }
+      md.push_str(ix::kind_word(d_kind))
+      if p.index.decls[du].of.len() > 0 { md.push_str(" of `"); md.push_str(p.index.decls[du].of.as_slice()); md.push_byte(96) }
+      md.push_str(" · "); md.push_str(short); md.push_byte(58); md.push_u64(d_line as u64); md.push_byte(42)
+    }
+  } else {
+    let ty_s = lx::seen_type_at(p.seen_read.as_slice(), fu, tok.line, tok.col)
+    if ty_s.len > 0 {
+      md.push_str("```mote\n"); md.push_str(tname); md.push_str(": "); md.push_str(ty_s); md.push_str("\n```\n")
+    }
+    if !dotted {
+      let cl = lx::card_lookup(tname)
+      if cl.len() > 0 {
+        md.push_str("```text\n"); md.push_str(cl.as_slice()); md.push_str("\n```\n*Mote's own · `mote card`*")
+      }
+      cl.free()
+    }
+  }
+  if md.len() == 0 { md.free(); return mc::sb_of("null") }
+  let mut o = StrBuf::new()
+  o.push_str("{\"contents\":{\"kind\":\"markdown\",\"value\":"); dg::push_json_strict(inout o, md.as_slice())
+  o.push_str("},\"range\":"); lx::push_range(inout o, p.index.files[fu].text.as_slice(), tok.line, tok.col, tok.char_len)
+  o.push_byte(125); md.free()
+  o
+}
+
+fn answer_prepare_rename(p: LspProgram, path: Slice<u8>, line: u32, col: u32) -> StrBuf with { Alloc, Fs, Ffi } {
+  let fi = ix::index_find_file(p.index, path)
+  if fi < 0 { return mc::sb_of("null") }
+  let fu = fi as usize
+  if fu >= p.index.files.len { return mc::sb_of("null") }
+  let ti = ix::file_tok_at(p.index.files[fu], line, col)
+  if ti < 0 { return mc::sb_of("null") }
+  let tu = ti as usize
+  let mut tok = tk::ScanTok { k: 0, line: 0, col: 0, char_len: 0, off: 0, byte_len: 0, depth: 0, first: false }
+  let mut dotted = false
+  if !file_tok_info(p.index.files[fu], tu, inout tok, inout dotted) { return mc::sb_of("null") }
+  let di = ix::index_resolve_seen(p.index, fu, tu, p.seen_read.as_slice())
+  if di < 0 { return mc::sb_of("null") }
+  let du = di as usize
+  if du >= p.index.decls.len { return mc::sb_of("null") }
+  let df = p.index.decls[du].file
+  if df >= p.index.files.len || !exists(p.index.files[df].path.as_slice()) { return mc::sb_of("null") }
+  let mut o = StrBuf::new()
+  lx::push_range(inout o, p.index.files[fu].text.as_slice(), tok.line, tok.col, tok.char_len)
+  o
+}
+
+fn push_location(inout o: StrBuf, p: LspProgram, fi: usize, line: u32, col: u32, len: u32) with { Alloc } {
+  if fi >= p.index.files.len { o.push_str("null"); return }
+  let uri = uri_of_path(p.index.files[fi].path.as_slice())
+  o.push_str("{\"uri\":"); dg::push_json_strict(inout o, uri.as_slice())
+  o.push_str(",\"range\":"); lx::push_range(inout o, p.index.files[fi].text.as_slice(), line, col, len)
+  o.push_byte(125); uri.free()
+}
+
+fn answer_definition(p: LspProgram, path: Slice<u8>, line: u32, col: u32) -> StrBuf with { Alloc, Fs, Ffi } {
+  let fi = ix::index_find_file(p.index, path)
+  if fi < 0 { return mc::sb_of("null") }
+  let fu = fi as usize
+  if fu >= p.index.files.len { return mc::sb_of("null") }
+  let ti = ix::file_tok_at(p.index.files[fu], line, col)
+  if ti < 0 { return mc::sb_of("null") }
+  let di = ix::index_resolve_seen(p.index, fu, ti as usize, p.seen_read.as_slice())
+  if di < 0 { return mc::sb_of("null") }
+  let du = di as usize
+  if du >= p.index.decls.len { return mc::sb_of("null") }
+  let df = p.index.decls[du].file
+  if df >= p.index.files.len || !exists(p.index.files[df].path.as_slice()) { return mc::sb_of("null") }
+  let mut o = StrBuf::new()
+  push_location(inout o, p, df, p.index.decls[du].line, p.index.decls[du].col, lx::utf8_char_count(p.index.decls[du].name.as_slice()))
+  o
+}
+
+fn answer_refs(p: LspProgram, path: Slice<u8>, line: u32, col: u32, is_refs: bool) -> StrBuf with { Alloc } {
+  let fi = ix::index_find_file(p.index, path)
+  if fi < 0 { return mc::sb_of("[]") }
+  let fu = fi as usize
+  if fu >= p.index.files.len { return mc::sb_of("[]") }
+  let ti = ix::file_tok_at(p.index.files[fu], line, col)
+  if ti < 0 { return mc::sb_of("[]") }
+  let di = ix::index_resolve_seen(p.index, fu, ti as usize, p.seen_read.as_slice())
+  if di < 0 { return mc::sb_of("[]") }
+  let hits = ix::index_uses_seen(p.index, di as usize, p.seen_read.as_slice())
+  let mut o = StrBuf::new(); o.push_byte(91)
+  let mut first = true
+  let mut i: usize = 0
+  while i < hits.len {
+    if is_refs || hits[i].file == fu {
+      if !first { o.push_byte(44) }
+      first = false
+      if is_refs { push_location(inout o, p, hits[i].file, hits[i].line, hits[i].col, hits[i].len) }
+      else {
+        let hf = hits[i].file
+        if hf < p.index.files.len {
+          o.push_str("{\"range\":"); lx::push_range(inout o, p.index.files[hf].text.as_slice(), hits[i].line, hits[i].col, hits[i].len); o.push_byte(125)
+        }
+      }
+    }
+    i = i + 1
+  }
+  o.push_byte(93); hits.free()
+  o
+}
+
+fn answer_rename(p: LspProgram, path: Slice<u8>, line: u32, col: u32, new_name: Slice<u8>) -> StrBuf with { Alloc } {
+  let fi = ix::index_find_file(p.index, path)
+  if fi < 0 { return mc::sb_of("{\"changes\":{}}") }
+  let fu = fi as usize
+  if fu >= p.index.files.len { return mc::sb_of("{\"changes\":{}}") }
+  let ti = ix::file_tok_at(p.index.files[fu], line, col)
+  if ti < 0 { return mc::sb_of("{\"changes\":{}}") }
+  let di = ix::index_resolve_seen(p.index, fu, ti as usize, p.seen_read.as_slice())
+  if di < 0 { return mc::sb_of("{\"changes\":{}}") }
+  let hits = ix::index_uses_seen(p.index, di as usize, p.seen_read.as_slice())
+  let mut by_f = Buf<FileDiags>::new()
+  let mut i: usize = 0
+  while i < hits.len {
+    let hf = hits[i].file
+    if hf < p.index.files.len {
+      let mut ed = StrBuf::new()
+      ed.push_str("{\"range\":"); lx::push_range(inout ed, p.index.files[hf].text.as_slice(), hits[i].line, hits[i].col, hits[i].len)
+      ed.push_str(",\"newText\":"); dg::push_json_strict(inout ed, new_name); ed.push_byte(125)
+      let idx = fd_find_or_add(inout by_f, p.index.files[hf].path.as_slice())
+      if idx < by_f.len { by_f[idx].items.push(move ed) } else { ed.free() }
+    }
+    i = i + 1
+  }
+  hits.free()
+  let mut o = StrBuf::new(); o.push_str("{\"changes\":{")
+  i = 0
+  while i < by_f.len {
+    if i > 0 { o.push_byte(44) }
+    let uri = uri_of_path(by_f[i].path.as_slice())
+    let ej = mc::strbuf_join(by_f[i].items.as_slice(), ",")
+    dg::push_json_strict(inout o, uri.as_slice()); o.push_str(":["); o.push_str(ej.as_slice()); o.push_byte(93)
+    uri.free(); ej.free()
+    i = i + 1
+  }
+  o.push_str("}}"); by_f.free()
+  o
+}
+
+fn symbol_kind_code(k: u8) -> u32 {
+  if k == ix::KIND_FN || k == ix::KIND_ACTION || k == ix::KIND_RULE || k == ix::KIND_TEST { return 12 }
+  if k == ix::KIND_COMPONENT { return 5 }
+  if k == ix::KIND_SHAPE || k == ix::KIND_MODEL { return 23 }
+  if k == ix::KIND_FIELD { return 8 }
+  if k == ix::KIND_PART { return 2 }
+  13
+}
+
+fn push_symbol_rec(p: LspProgram, fu: usize, di: usize, all: Slice<usize>, inout o: StrBuf, depth: usize) with { Alloc } {
+  if depth > 16 || di >= p.index.decls.len || fu >= p.index.files.len { return }
+  let d_line = p.index.decls[di].line
+  let d_end = if p.index.decls[di].end > d_line { p.index.decls[di].end } else { d_line }
+  let mut det = StrBuf::new()
+  if p.index.decls[di].said.len() > 0 { det.push_str(p.index.decls[di].said.as_slice()); det.push_byte(32) }
+  det.push_str(ix::kind_word(p.index.decls[di].kind))
+  let last_ln = lx::nth_line_text(p.index.files[fu].text.as_slice(), d_end)
+  o.push_str("{\"name\":"); dg::push_json_strict(inout o, p.index.decls[di].name.as_slice())
+  o.push_str(",\"detail\":"); dg::push_json_strict(inout o, det.as_slice()); det.free()
+  o.push_str(",\"kind\":"); o.push_u64(symbol_kind_code(p.index.decls[di].kind) as u64)
+  o.push_str(",\"range\":{\"start\":{\"line\":"); o.push_u64((if d_line > 0 { d_line - 1 } else { 0 }) as u64)
+  o.push_str(",\"character\":0},\"end\":{\"line\":"); o.push_u64((if d_end > 0 { d_end - 1 } else { 0 }) as u64)
+  o.push_str(",\"character\":"); o.push_u64(lx::utf8_char_count(last_ln) as u64); o.push_str("}},\"selectionRange\":")
+  lx::push_range(inout o, p.index.files[fu].text.as_slice(), d_line, p.index.decls[di].col, lx::utf8_char_count(p.index.decls[di].name.as_slice()))
+  o.push_str(",\"children\":[")
+  let mut first = true
+  let mut i: usize = 0
+  while i < all.len {
+    let ki = all[i]
+    if ki != di && ki < p.index.decls.len && p.index.decls[ki].line > d_line && p.index.decls[ki].line <= d_end {
+      let mut shadowed = false
+      let mut j: usize = 0
+      while j < all.len {
+        let oi = all[j]
+        if oi < p.index.decls.len && p.index.decls[oi].line > d_line && p.index.decls[oi].line < p.index.decls[ki].line
+          && p.index.decls[oi].end >= p.index.decls[ki].line && p.index.decls[oi].end <= d_end
+        { shadowed = true; break }
+        j = j + 1
+      }
+      if !shadowed {
+        if !first { o.push_byte(44) }
+        first = false
+        push_symbol_rec(p, fu, ki, all, inout o, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+  o.push_str("]}")
+}
+
+fn answer_symbols(p: LspProgram, path: Slice<u8>) -> StrBuf with { Alloc } {
+  let fi = ix::index_find_file(p.index, path)
+  if fi < 0 { return mc::sb_of("[]") }
+  let fu = fi as usize
+  if fu >= p.index.files.len { return mc::sb_of("[]") }
+  let mut all = Buf<usize>::new()
+  let mut i: usize = 0
+  while i < p.index.decls.len {
+    if p.index.decls[i].file == fu && p.index.decls[i].kind != ix::KIND_PARAM && p.index.decls[i].kind != ix::KIND_LET {
+      all.push(i)
+    }
+    i = i + 1
+  }
+  let mut o = StrBuf::new(); o.push_byte(91)
+  let mut first = true
+  i = 0
+  while i < all.len {
+    let di = all[i]
+    if di < p.index.decls.len {
+      let mut nested = false
+      let mut j: usize = 0
+      while j < all.len {
+        let oi = all[j]
+        if oi < p.index.decls.len && p.index.decls[oi].line < p.index.decls[di].line && p.index.decls[oi].end >= p.index.decls[di].line {
+          nested = true; break
+        }
+        j = j + 1
+      }
+      if !nested {
+        if !first { o.push_byte(44) }
+        first = false
+        push_symbol_rec(p, fu, di, all.as_slice(), inout o, 0)
+      }
+    }
+    i = i + 1
+  }
+  o.push_byte(93); all.free()
+  o
+}
+
+fn capabilities_json() -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"inlayHintProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"function\",\"variable\",\"parameter\",\"property\",\"type\",\"class\",\"string\",\"number\",\"comment\",\"namespace\",\"method\",\"enumMember\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"async\",\"modification\",\"static\"]},\"full\":true}},\"serverInfo\":{\"name\":\"mote\",\"version\":")
+  dg::push_json_strict(inout o, ad::MOTE_VERSION)
+  o.push_str("}}")
+  o
+}
+
+fn j_u32(d: aj::JsonDoc, node: u32) -> u32 {
+  let s = aj::j_num_val(d, node)
+  let pr = str_parse_u64(s)
+  if pr.ok { pr.val as u32 } else { 0 }
+}
+
+pub fn serve() -> i32 with { Alloc, Fs, Env, Ffi } {
+  let mut s = LspServer {
+    cache: bd::build_cache_init(),
+    open: Buf<bt::UnsavedFile>::new(),
+    progs: Buf<LspProgram>::new(),
+    told: Buf<StrBuf>::new(),
+  }
+  defer { s.drop() }
+
+  let mut stale = false
+  while true {
+    if stale {
+      let ready = stdin_wait_ready(250)
+      if ready == 0 {
+        stale = false
+        srv_check_all(inout s)
+        continue
+      }
+    }
+    let mut frame_bytes = BufU8::new()
+    let mut got_frame = false
+    match read_lsp_frame() {
+      Ok(opt) => {
+        match opt {
+          Some(b) => { frame_bytes.extend_slice(b.as_slice()); b.free(); got_frame = true }
+          None => {}
+        }
+      }
+      Err(_) => {}
+    }
+    if !got_frame { frame_bytes.free(); break }
+    let doc = aj::parse(frame_bytes.as_slice())
+    frame_bytes.free()
+    if !doc.ok { doc.drop(); continue }
+    let root = doc.root
+
+    let method_n = aj::j_get(doc, root, "method")
+    let method = mc::sb_of(aj::j_str_val(doc, method_n))
+    let id_n = aj::j_get(doc, root, "id")
+    let has_id = !aj::j_is_null(doc, id_n)
+    let id_s = if has_id { aj::j_compact(doc, id_n) } else { StrBuf::new() }
+    let params_n = aj::j_get(doc, root, "params")
+    let td_n = aj::j_get(doc, params_n, "textDocument")
+    let path = path_of_uri(aj::j_str_val(doc, aj::j_get(doc, td_n, "uri")))
+
+    let m = method.as_slice()
+    if has_id && str_starts_with(m, "textDocument/") && stale {
+      stale = false
+      srv_check_all(inout s)
+    }
+
+    let pos_n = aj::j_get(doc, params_n, "position")
+    let line0 = j_u32(doc, aj::j_get(doc, pos_n, "line"))
+    let ch0 = j_u32(doc, aj::j_get(doc, pos_n, "character"))
+
+    if dg::slice_eq(m, "initialize") {
+      let caps = capabilities_json(); answer(id_s.as_slice(), caps.as_slice()); caps.free()
+    } else if dg::slice_eq(m, "shutdown") {
+      answer(id_s.as_slice(), "null")
+    } else if dg::slice_eq(m, "exit") {
+      path.free(); id_s.free(); method.free(); doc.drop(); break
+    } else if dg::slice_eq(m, "textDocument/didOpen") {
+      srv_set_open(inout s, path.as_slice(), aj::j_str_val(doc, aj::j_get(doc, td_n, "text")))
+      stale = true
+    } else if dg::slice_eq(m, "textDocument/didChange") {
+      let chs = aj::j_get(doc, params_n, "contentChanges")
+      let n_ch = aj::j_arr_len(doc, chs)
+      if n_ch > 0 {
+        let last = aj::j_arr_at(doc, chs, n_ch - 1)
+        srv_set_open(inout s, path.as_slice(), aj::j_str_val(doc, aj::j_get(doc, last, "text")))
+        stale = true
+      }
+    } else if dg::slice_eq(m, "textDocument/didSave") {
+      stale = true
+    } else if dg::slice_eq(m, "textDocument/didClose") {
+      srv_remove_open(inout s, path.as_slice())
+      stale = true
+    } else if dg::slice_eq(m, "textDocument/hover") {
+      let txt = srv_text(s, path.as_slice())
+      let col = lx::in_col(txt.as_slice(), line0, ch0); txt.free()
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len { answer_hover(s.progs[pidx], path.as_slice(), line0 + 1, col) } else { mc::sb_of("null") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/definition") {
+      let txt = srv_text(s, path.as_slice())
+      let col = lx::in_col(txt.as_slice(), line0, ch0); txt.free()
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len { answer_definition(s.progs[pidx], path.as_slice(), line0 + 1, col) } else { mc::sb_of("null") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/references") || dg::slice_eq(m, "textDocument/documentHighlight") {
+      let txt = srv_text(s, path.as_slice())
+      let col = lx::in_col(txt.as_slice(), line0, ch0); txt.free()
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len { answer_refs(s.progs[pidx], path.as_slice(), line0 + 1, col, str_ends_with(m, "references")) } else { mc::sb_of("[]") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/prepareRename") {
+      let txt = srv_text(s, path.as_slice())
+      let col = lx::in_col(txt.as_slice(), line0, ch0); txt.free()
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len { answer_prepare_rename(s.progs[pidx], path.as_slice(), line0 + 1, col) } else { mc::sb_of("null") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/rename") {
+      let txt = srv_text(s, path.as_slice())
+      let col = lx::in_col(txt.as_slice(), line0, ch0); txt.free()
+      let new_nm = aj::j_str_val(doc, aj::j_get(doc, params_n, "newName"))
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len { answer_rename(s.progs[pidx], path.as_slice(), line0 + 1, col, new_nm) } else { mc::sb_of("{\"changes\":{}}") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/documentSymbol") {
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len { answer_symbols(s.progs[pidx], path.as_slice()) } else { mc::sb_of("[]") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/completion") {
+      let txt = srv_text(s, path.as_slice())
+      let col = lx::in_col(txt.as_slice(), line0, ch0); txt.free()
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len {
+        lx::answer_completion(s.progs[pidx].index, s.progs[pidx].seen_read.as_slice(), s.progs[pidx].seen_decl.as_slice(), path.as_slice(), line0 + 1, col)
+      } else { mc::sb_of("[]") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/semanticTokens/full") {
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len {
+        lx::answer_tokens(s.progs[pidx].index, s.progs[pidx].seen_read.as_slice(), path.as_slice())
+      } else { mc::sb_of("{\"data\":[]}") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if dg::slice_eq(m, "textDocument/inlayHint") {
+      let rng_n = aj::j_get(doc, params_n, "range")
+      let from_l = j_u32(doc, aj::j_get(doc, aj::j_get(doc, rng_n, "start"), "line")) + 1
+      let to_l = j_u32(doc, aj::j_get(doc, aj::j_get(doc, rng_n, "end"), "line")) + 1
+      let pidx = srv_program_for(inout s, path.as_slice())
+      let r = if pidx < s.progs.len {
+        lx::answer_hints(s.progs[pidx].index, s.progs[pidx].seen_decl.as_slice(), path.as_slice(), from_l, to_l)
+      } else { mc::sb_of("[]") }
+      answer(id_s.as_slice(), r.as_slice()); r.free()
+    } else if has_id && m.len > 0 {
+      let mut er = StrBuf::new()
+      er.push_str("{\"jsonrpc\":\"2.0\",\"id\":"); er.push_str(id_s.as_slice())
+      er.push_str(",\"error\":{\"code\":-32601,\"message\":\"mote lsp does not answer ")
+      let mut mi: usize = 0
+      while mi < m.len { if m[mi] != 34 { er.push_byte(m[mi]) }; mi = mi + 1 }
+      er.push_str("\"}}")
+      send_msg(er.as_slice()); er.free()
+    }
+
+    path.free(); id_s.free(); method.free(); doc.drop()
+  }
+  0
+}

@@ -11,7 +11,7 @@
 //
 //   --docs DIR      the Markdown (default: the folder above this one)
 //   --out DIR       where to write (default: public/ beside this file)
-//   --mote BIN      the compiler (default: $MOTE_BIN, else compiler/target/debug/mote)
+//   --mote BIN      the compiler (default: $MOTE_BIN, else build/mote)
 //   --no-examples   do not compile the whole-program examples (quick; no Run buttons)
 //
 // What it writes: pages.json (every page: path, title, section, headings and
@@ -38,7 +38,7 @@ const docsDir = path.resolve(opt("--docs", path.join(here, "..")));
 const repoDir = path.resolve(docsDir, "..");
 const outDir = path.resolve(opt("--out", path.join(here, "public")));
 const cacheDir = path.join(here, ".cache");
-const moteBin = path.resolve(opt("--mote", process.env.MOTE_BIN || path.join(here, "../../compiler/target/debug/mote")));
+const moteBin = path.resolve(opt("--mote", process.env.MOTE_BIN || path.join(here, "../../build/mote")));
 const ownPages = path.join(here, "pages"); // the site's own pages (how to read it)
 const WHOLE = /^\s*\/\/\s*docs:\s*whole\b/; // a block that starts with this line is a whole program
 const SKIP = new Set(["plans", "site", "node_modules"]);
@@ -87,7 +87,7 @@ if (flag("--finish")) {
       title: p.path === "" ? "Mote" : p.title,
       summary:
         p.path === ""
-          ? "One file holds the pages, the back end, the data and sign-in; one zero-dependency Rust compiler."
+          ? "One file holds the pages, the back end, the data and sign-in; one compiler with no dependencies."
           : p.blurb || "",
       urlPath: p.path === "" ? hostLabel : `${hostLabel}/${p.path}`,
     }));
@@ -781,7 +781,7 @@ if (haveMote) {
   compiler.build = sha(bin).slice(0, 8);
   compiler.date = fs.statSync(moteBin).mtime.toISOString();
   try {
-    compiler.version = (read(path.join(repoDir, "compiler/Cargo.toml")).match(/^version\s*=\s*"([^"]+)"/m) ?? [])[1] ?? "";
+    compiler.version = (read(path.join(repoDir, "compiler-fl/api_desc.fl")).match(/\bMOTE_VERSION\b[^"\n]*"([^"]+)"/) ?? [])[1] ?? "";
   } catch {}
 }
 if (examples.length > 0 && !flag("--no-examples")) {

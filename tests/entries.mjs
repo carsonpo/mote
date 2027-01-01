@@ -342,12 +342,12 @@ const CORE_RUNTIME = new Set([
 // Compiler files that only some programs go through, and words in a test's name or its program
 // that say it does. A compiler file not here touches every entry.
 const COMPILER_PARTS = {
-  "lsp.rs": ["lsp"], "editor.rs": ["lsp", "syntax"], "openapi.rs": ["openapi", "api_described"], "policy.rs": ["policy"],
-  "perf.rs": ["perf"], "agents.rs": ["agent"], "wasm.rs": ["wasm"], "share.rs": ["share"], "listen.rs": ["listen", "mail_server", "mail_deliver", "sockets"],
-  "pwa.rs": ["pwa", "update_ask", "sw_push", "newest", "offline", "atlas"], "sw.rs": ["pwa", "update_ask", "sw_push", "newest", "offline", "atlas"],
-  "usage.rs": ["e2", "usage"], "dev.rs": [], "icons.rs": ["icon", "kit"],
+  "lsp.fl": ["lsp"], "lsp_extra.fl": ["lsp"], "editor.fl": ["lsp", "syntax"], "editor_embed.fl": ["lsp", "syntax"], "openapi.fl": ["openapi", "api_described"], "policy.fl": ["policy"],
+  "perf.fl": ["perf"], "agents.fl": ["agent"], "agents_survey.fl": ["agent"], "wasm.fl": ["wasm"], "wasm_expr.fl": ["wasm"], "wasm_stmt.fl": ["wasm"], "wasm_types.fl": ["wasm"], "share.fl": ["share"], "listen.fl": ["listen", "mail_server", "mail_deliver", "sockets"],
+  "pwa.fl": ["pwa", "update_ask", "sw_push", "newest", "offline", "atlas"], "sw.fl": ["pwa", "update_ask", "sw_push", "newest", "offline", "atlas"],
+  "usage.fl": ["e2", "usage"], "dev.fl": [], "dev_http.fl": [], "icons.fl": ["icon", "kit"],
 };
-const always = (f) => /^(docs\/|CHANGELOG|README|LICENSE|\.git|bench\/|tools\/(?!drive))/.test(f) || /^compiler\/src\/tests[_.]/.test(f);
+const always = (f) => /^(docs\/|CHANGELOG|README|LICENSE|\.git|bench\/|tools\/(?!drive))/.test(f) || /^tests\/(programs\.|battery_cases\/)/.test(f);
 
 // Which entries a set of changed files touches, and why: entry name -> reasons.
 export function affected(ref, to) {
@@ -436,7 +436,7 @@ export function affected(ref, to) {
       if (["sqlite"].includes(m[1]) || !byWord([m[1]], f)) every(f);
       continue;
     }
-    if ((m = /^compiler\/src\/([a-z0-9_]+\.rs)$/.exec(f)) && COMPILER_PARTS[m[1]]) {
+    if ((m = /^compiler-fl\/([a-z0-9_]+\.fl)$/.exec(f)) && COMPILER_PARTS[m[1]]) {
       byWord(COMPILER_PARTS[m[1]], f);
       continue;
     }
@@ -448,7 +448,7 @@ export function affected(ref, to) {
       byWord([`extensions/${m[1]}\\b`], f);
       continue;
     }
-    if (/^(compiler|runtime|batteries|icons|tools\/drive)\//.test(f)) {
+    if (/^(compiler-fl|runtime|batteries|icons|tools\/drive)\//.test(f)) {
       every(f);
       continue;
     }

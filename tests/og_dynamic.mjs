@@ -6,7 +6,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
-const mote = process.env.MOTE_BIN || join(root, "compiler/target/debug/mote");
+const mote = process.env.MOTE_BIN || join(root, "build/mote");
 const entry = join(root, "tests/og_dynamic/app.mote");
 const outDir = join(root, "tests/out/og_dynamic");
 

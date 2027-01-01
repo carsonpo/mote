@@ -22,7 +22,7 @@ row gap=12 padding=24 align-items=center
 A line of markup is `tag text? name=value…`, and its children are the lines
 indented under it. There is one syntax for attributes, styles and events:
 `name=value`. The compiler knows which is which from the name
-(`compiler/src/tables.rs`):
+(`compiler-fl/tables.fl`):
 
 - an event (`press`, `input`, …) becomes a listener ([events.md](events.md));
 - an HTML attribute (`id`, `href`, `placeholder`, `aria-*`, `data-*`, …) is
@@ -34,7 +34,7 @@ A name that is none of these is refused (`H041`), so a typo cannot ship.
 What can never change becomes HTML text at build time. A page with nothing
 dynamic on it ships no JavaScript at all. The rest becomes JavaScript that
 builds the nodes once and binds each dynamic value to the state it reads
-(`view.rs`, `Gen::el`): when `n` changes, only the text node that shows `n`
+(`view.fl`, `v_el`): when `n` changes, only the text node that shows `n`
 is touched. There is no virtual DOM and nothing is re-rendered
 ([reactivity.md](reactivity.md)).
 
@@ -371,7 +371,7 @@ row gap=8 padding=16
 - (A state, a fn or a parameter called `title` or `badge` is the page's
   own, as with any of the language's names.)
 
-Source: `compiler/src/view.rs` (`root`), `compiler/src/emit.rs` (`Css::render`),
+Source: `compiler-fl/view_widgets.fl` (`v_root`), `compiler-fl/emit_css.fl` (`css_render`),
 `runtime/page/screen.mote` (part `RO`), `runtime/page/media.mote` (part
 `TTL`). Recorded in `tests/expect/real_zone_lang_page.txt` and
 `tests/expect/real_media_page.txt`.
@@ -504,7 +504,7 @@ column gap=8 padding=16
 - **`share()`** opens the share sheet with the page:
   [data.md](data.md#share).
 
-Source: `compiler/src/share.rs`, `runtime/server/share.mote` (part `SHP`),
+Source: `compiler-fl/share.fl`, `runtime/server/share.mote` (part `SHP`),
 `runtime/page/routes.mote` (part `RTH`). Recorded in
 `tests/expect/real_share.txt`.
 
@@ -623,7 +623,7 @@ By their own names: `class` `for` `id` `href` `type` `placeholder`
 `open` `download` (alone, or with the name to save under:
 `download="report.pdf"`) `loading` `start` (the number an `ol` begins at)
 `lang` `dir` `spellcheck` `inputmode` `enterkeyhint` `autocapitalize`
-`autocorrect` `aria-*` `data-*` and the rest of `tables.rs`'s `HTML_ATTRS`.
+`autocorrect` `aria-*` `data-*` and the rest of `tables.fl`'s `HTML_ATTRS`.
 What a browser fetches and when: `preload=none` (or `metadata`, `auto`) on
 `audio` and `video`, `loading=lazy` `decoding=async` `fetchpriority=low` on
 a picture, `crossorigin` and `referrerpolicy`. `translate="no"` (or
@@ -1340,7 +1340,7 @@ above that reads the address finds it: for an `#id` or a filter, not for a
 secret.
 
 Source: `runtime/page/routes.mote` (parts `RTF`, `RTT`), `TAKE_FRAGMENT` in
-`compiler/src/build.rs`. Run: `tests/all.sh real_fragment` (two origins).
+`compiler-fl/build.fl`. Run: `tests/all.sh real_fragment` (two origins).
 
 ### Unsaved work
 
@@ -1463,7 +1463,7 @@ column gap=8 padding=16
 
 Underneath, a component is a function called once per use. Each prop is
 handed over as a getter, so a binding inside the component follows whatever
-state the caller's expression read (`view.rs`, `Gen::instance`).
+state the caller's expression read (`view.fl`, `v_instance`).
 
 A page's own component takes the place of a kit component of the same
 name, inside the kit's own components too: a page that declares `Button`
@@ -1649,17 +1649,17 @@ draw it ([media.md](media.md#mental-model)).
 
 | What | Where |
 |---|---|
-| Tags, attributes, style properties, units, roles, habits | `compiler/src/tables.rs` |
-| Parsing a markup line, pseudo lines, `match`, `for`, `route` | `compiler/src/parse.rs`: `node`, `children`, `attr_value` |
-| Static HTML and atomic classes | `compiler/src/view.rs`: `prep`, `html_el`; `compiler/src/emit.rs`: `Css` |
-| Bindings, events, components | `compiler/src/view.rs`: `el`, `instance` |
+| Tags, attributes, style properties, units, roles, habits | `compiler-fl/tables.fl` |
+| Parsing a markup line, pseudo lines, `match`, `for`, `route` | `compiler-fl/parse_node.fl`: `parse_node`, `parse_children`, `parse_attr_value` |
+| Static HTML and atomic classes | `compiler-fl/view_prep.fl`: `v_prep`, `v_html_el`; `compiler-fl/emit_css.fl`: `Css` |
+| Bindings, events, components | `compiler-fl/view.fl`: `v_el`, `v_instance` |
 | `if`, `for`, effects | `runtime/page/core.mote` |
 | `for … virtual`, `seen=` | `runtime/page/virtual.mote` (parts `VR`, `VLS`, `SEEN`) |
 | Nodes, attributes, fields | `runtime/page/dom.mote` |
-| Routes | `runtime/page/routes.mote`, `compiler/src/split.rs` (route-level code splitting) |
+| Routes | `runtime/page/routes.mote`, `compiler-fl/split_plan.fl` (route-level code splitting) |
 | `screen`, `scheme`, print, the whole screen | `runtime/page/screen.mote`: parts `SC`, `SCP`, `SCF` |
-| `root`, `in root[…]`, `still`, less motion | `compiler/src/view.rs` (`root`), `compiler/src/parse.rs` (`root_cond`), `compiler/src/emit.rs` (`Css::render`), `runtime/page/screen.mote` (part `RO`) |
+| `root`, `in root[…]`, `still`, less motion | `compiler-fl/view_widgets.fl` (`v_root`), `compiler-fl/parse_node.fl` (`check_root_cond`), `compiler-fl/emit_css.fl` (`css_render`), `runtime/page/screen.mote` (part `RO`) |
 | Dialogs, popovers, tips, `close()` | `runtime/page/popover.mote` (parts `DG`, `PO`, `CL`) |
-| Assets | `compiler/src/assets.rs` |
-| Icons | `compiler/src/icons.rs`, `icons/lucide.txt` |
+| Assets | `compiler-fl/assets.fl` |
+| Icons | `compiler-fl/icons.fl`, `icons/lucide.txt` |
 | Recorded behaviour | `tests/pages/kitchen`, `tests/pages/pages`, `tests/el`, `tests/kit.real.mjs` |

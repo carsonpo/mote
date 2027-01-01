@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Writes names.rs: the characters that glyph names stand for, for reading
+"""Writes names.bin: the characters that glyph names stand for, for reading
 the text of a PDF whose simple fonts name their glyphs (an `Encoding` with
 `Differences`) and give no ToUnicode map. Names follow PostScript's
 custom: a letter and its accent's name (`Aacute`, `scaron`), Greek letters
 by name, and a list of the rest. `uniXXXX` and `uXXXXX` are read by the
 battery itself. Run with Python 3 (its `unicodedata`, nothing else):
 
-    python3 batteries/pdf/glyphs.py > batteries/pdf/names.rs"""
+    python3 batteries/pdf/glyphs.py
+
+The file, little-endian: a u32, how many names there are; for each, in order,
+a u16 (where it starts among the names), a byte (its length), a byte of 0 and
+a u32 (its character); then the names, one after another (enc.fl reads it)."""
+import os
+import struct
 import unicodedata
 
 names = {}
@@ -118,8 +124,11 @@ rest = {
 for n, v in rest.items():
     names.setdefault(n, v)
 pairs = sorted(names.items())
-print("// Made by glyphs.py: do not edit. Glyph names, sorted, and the character each stands for.")
-print(f"pub static NAMES: [(&str, u32); {len(pairs)}] = [")
+index, text = b"", b""
 for n, v in pairs:
-    print(f"    ({n!r}, 0x{v:04x}),".replace("'", '"'))
-print("];")
+    index += struct.pack("<HBBI", len(text), len(n), 0, v)
+    text += n.encode("ascii")
+out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "names.bin")
+with open(out, "wb") as f:
+    f.write(struct.pack("<I", len(pairs)) + index + text)
+print(f"names.bin: {len(pairs)} names, {4 + len(index) + len(text)} bytes")

@@ -1,0 +1,2048 @@
+// JPEG. Reads baseline and progressive, 8-bit, Huffman-coded files, grey or YCbCr (or RGB), with
+// any sampling factors and restart intervals, at 1/8, 1/4, 1/2 or 1 of the size. Writes baseline
+// YCbCr with Huffman tables made for the picture.
+//
+// The loops that run for each bit, coefficient or pixel read and write by address. What they are
+// given is checked first by whoever calls them: a table, 64 coefficients, a block's place in a plane.
+
+use "./base.fl" as base
+use "./ops.fl" as ops
+use "./tiff_ifd.fl" as tifd
+use "pkg:rt/flate/core.fl" as fl
+
+pub fn is(d: Slice<u8>) -> bool {
+  d.len >= 2 && d[0] == 0xff && d[1] == 0xd8
+}
+
+/// Where the `k`th coefficient of a block sits in its 8 by 8 grid.
+const ZIG: [64]u32 = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+@inline
+fn rd(at: usize) -> u32 with { Unsafe } { __mem_load_u32(at, 0) }
+
+@inline
+fn rd_i(at: usize) -> i32 with { Unsafe } { __mem_load_u32(at, 0) as i32 }
+
+@inline
+fn wr(at: usize, v: i32) with { Unsafe } { __mem_store_u32(at, 0, v as u32) }
+
+@inline
+fn wr8(at: usize, v: i32) with { Unsafe } { __mem_store_u8(at, 0, (if v < 0 { 0 } else if v > 255 { 255 } else { v }) as u8) }
+
+@inline
+fn rd8(at: usize) -> u32 with { Unsafe } { __mem_load_u8(at, 0) as u32 }
+
+@inline
+fn held(v: i32, most: i32) -> i32 { if v > most { most } else if v < -most { -most } else { v } }
+
+// ---- Huffman codes ----
+
+// A table is 804 numbers: for the next 9 bits, `length << 8 | value` for codes that short (512);
+// for each length, one past its largest code, left-aligned in 16 bits (18); for each length, what
+// to add to a code to find its value (17); the values (256). There are 8: 4 for DC, 4 for AC.
+const TABLE: usize = 804
+const TO_MAX: usize = 2048
+const TO_DELTA: usize = 2120
+const TO_VALS: usize = 2188
+
+fn huff_load(inout bank: Buf<u32>, slot: usize, counts: Slice<u8>, vals: Slice<u8>) -> u32 {
+  let t = slot * TABLE
+  if t + TABLE > bank.len || t > bank.len || counts.len < 16 { return base::ERR_DAMAGED }
+  let mut i: usize = 0
+  while i < TABLE && t + i < bank.len {
+    bank[t + i] = if i >= 512 && i < 530 { 0xffffffff } else { 0 }
+    i = i + 1
+  }
+  i = 0
+  while i < vals.len && i < 256 {
+    let at = t + 547 + i
+    if at < bank.len { bank[at] = vals[i] as u32 }
+    i = i + 1
+  }
+  let mut code: u32 = 0
+  let mut k: usize = 0
+  let mut len: usize = 1
+  while len <= 16 {
+    let da = t + 530 + len
+    if da < bank.len { bank[da] = (k as u32) - code }
+    let n = if len - 1 < counts.len { counts[len - 1] as usize } else { 0 }
+    let mut j: usize = 0
+    while j < n {
+      if len <= 9 {
+        let mut f = (code as usize) << ((9 - len) as u32)
+        let end = f + (1 << ((9 - len) as u32))
+        if end > 512 { return base::ERR_DAMAGED }
+        let e = ((len as u32) << 8) | (if k < vals.len { vals[k] as u32 } else { 0 })
+        while f < end {
+          if t + f < bank.len { bank[t + f] = e }
+          f = f + 1
+        }
+      }
+      code = code + 1
+      k = k + 1
+      j = j + 1
+    }
+    if code > (1 << (len as u32)) { return base::ERR_DAMAGED }
+    let ma = t + 512 + len
+    if ma < bank.len { bank[ma] = code << ((16 - len) as u32) }
+    code = code << 1
+    len = len + 1
+  }
+  base::ERR_OK
+}
+
+// The entropy-coded bits of a scan, most significant first. A marker ends them; past it, and past
+// the end of the file, the bits are zeros. (`marker`: the one that ended the data, or 0, and where
+// its 0xFF is.) Whoever reads them has `acc` and `n` to itself meanwhile.
+struct Bits {
+  at: usize,
+  acc: u32,
+  n: u32,
+  marker: u32,
+  marker_at: usize,
+  err: u32,
+  /// Blocks to come that say nothing of this band.
+  eobrun: u32,
+}
+
+// How many bits there are when `n` have been filled up: 25 to 32.
+@inline
+fn filled(n: u32) -> u32 { 25 + ((n - 25) & 7) }
+
+@noinline
+fn fill(d: Slice<u8>, inout b: Bits, acc_in: u32, n_in: u32) -> u32 {
+  let mut acc = acc_in
+  let mut n = n_in
+  let mut at = b.at
+  while n <= 24 {
+    let mut byte: u32 = 0
+    if b.marker == 0 && at < d.len {
+      byte = d[at] as u32
+      at = at + 1
+      if byte == 0xff {
+        let start = at - 1
+        let mut c: u32 = if at < d.len { d[at] as u32 } else { 0xd9 }
+        at = at + 1
+        while c == 0xff {
+          c = if at < d.len { d[at] as u32 } else { 0xd9 }
+          at = at + 1
+        }
+        if c != 0 {
+          b.marker = c
+          b.marker_at = start
+          byte = 0
+        }
+      }
+    }
+    acc = acc | (byte << (24 - n))
+    n = n + 8
+  }
+  b.at = at
+  acc
+}
+
+// A code of more than 9 bits: `length << 8 | value`, or 0 if there is none.
+@noinline
+fn long_code(table: usize, acc: u32) -> u32 with { Unsafe } {
+  let top = acc >> 16
+  let mut len: usize = 10
+  while len <= 16 && top >= rd(table + TO_MAX + len * 4) { len = len + 1 }
+  if len > 16 { return 0 }
+  let i = ((acc >> ((32 - len) as u32)) as i32) + rd_i(table + TO_DELTA + len * 4)
+  if i < 0 || i >= 256 { return 0 }
+  ((len as u32) << 8) | rd(table + TO_VALS + (i as usize) * 4)
+}
+
+@inline
+fn code_at(table: usize, acc: u32) -> u32 with { Unsafe } {
+  let e = rd(table + ((acc >> 23) as usize) * 4)
+  if e != 0 { e } else { long_code(table, acc) }
+}
+
+// `size` bits, 1 to 16, as the signed value JPEG stores in them.
+@inline
+fn signed(v: u32, size: u32) -> i32 {
+  if v < (1 << (size - 1)) { (v as i32) - (1 << size) + 1 } else { v as i32 }
+}
+
+fn failed(inout b: Bits) -> i32 {
+  b.err = base::ERR_DAMAGED
+  0
+}
+
+// A DC coefficient: what it adds to the one before.
+fn dc_step(d: Slice<u8>, inout b: Bits, table: usize) -> i32 with { Unsafe } {
+  let mut acc = b.acc
+  let mut n = b.n
+  if n < 16 {
+    acc = fill(d, inout b, acc, n)
+    n = filled(n)
+  }
+  let e = code_at(table, acc)
+  let t = e & 255
+  if e == 0 || t > 16 { return failed(inout b) }
+  acc = acc << (e >> 8)
+  n = n - (e >> 8)
+  let mut v: i32 = 0
+  if t > 0 {
+    if n < t {
+      acc = fill(d, inout b, acc, n)
+      n = filled(n)
+    }
+    v = signed(acc >> (32 - t), t)
+    acc = acc << t
+    n = n - t
+  }
+  b.acc = acc
+  b.n = n
+  v
+}
+
+// A baseline block's 63 others, into `data`, which is zeros. Whether there was one.
+fn ac_block(d: Slice<u8>, inout b: Bits, table: usize, quant: usize, zig: usize, data: usize) -> bool with { Unsafe } {
+  let mut acc = b.acc
+  let mut n = b.n
+  let mut some = false
+  let mut k: usize = 1
+  while k < 64 {
+    if n < 16 {
+      acc = fill(d, inout b, acc, n)
+      n = filled(n)
+    }
+    let e = code_at(table, acc)
+    if e == 0 { let _ = failed(inout b); return some }
+    acc = acc << (e >> 8)
+    n = n - (e >> 8)
+    let size = e & 15
+    if size == 0 {
+      if (e & 255) != 0xf0 { break }
+      k = k + 16
+    } else {
+      k = k + (((e >> 4) & 15) as usize)
+      if k > 63 { let _ = failed(inout b); return some }
+      if n < size {
+        acc = fill(d, inout b, acc, n)
+        n = filled(n)
+      }
+      wr(data + (rd(zig + k * 4) as usize) * 4, signed(acc >> (32 - size), size) * rd_i(quant + k * 4))
+      acc = acc << size
+      n = n - size
+      some = true
+      k = k + 1
+    }
+  }
+  b.acc = acc
+  b.n = n
+  some
+}
+
+// ---- progressive ----
+
+// A progressive block's coefficients, `block` (16 bits each) and `said` (64 bits, one for each that
+// is more than zero, if any is not kept), and `kept`: where the `k`th is among them, or 255.
+
+@inline
+fn coef(block: usize, i: u32) -> i32 with { Unsafe, Ffi } {
+  ((Ffi.read_u16((block + (i as usize) * 2) as u64)) as i16) as i32
+}
+
+@inline
+fn set_coef(block: usize, i: u32, v: i32) with { Unsafe, Ffi } {
+  Ffi.write_u16((block + (i as usize) * 2) as u64, v as u16)
+}
+
+// The first pass over a band.
+fn ac_first(d: Slice<u8>, inout b: Bits, table: usize, kept: usize, block: usize, said: usize, ss: usize, se: usize, al: u32) with { Unsafe, Ffi } {
+  if b.eobrun > 0 {
+    b.eobrun = b.eobrun - 1
+    return
+  }
+  let mut acc = b.acc
+  let mut n = b.n
+  let mut bits: u64 = 0
+  let mut k = ss
+  while k <= se {
+    if n < 16 {
+      acc = fill(d, inout b, acc, n)
+      n = filled(n)
+    }
+    let e = code_at(table, acc)
+    if e == 0 { let _ = failed(inout b); return }
+    acc = acc << (e >> 8)
+    n = n - (e >> 8)
+    let run = (e >> 4) & 15
+    let size = e & 15
+    if size == 0 {
+      if run < 15 {
+        let mut more: u32 = 0
+        if run > 0 {
+          if n < run {
+            acc = fill(d, inout b, acc, n)
+            n = filled(n)
+          }
+          more = acc >> (32 - run)
+          acc = acc << run
+          n = n - run
+        }
+        b.eobrun = (1 << run) - 1 + more
+        break
+      }
+      k = k + 16
+    } else {
+      k = k + (run as usize)
+      if k > 63 { let _ = failed(inout b); return }
+      if n < size {
+        acc = fill(d, inout b, acc, n)
+        n = filled(n)
+      }
+      let v = signed(acc >> (32 - size), size) << al
+      acc = acc << size
+      n = n - size
+      let at = rd(kept + k * 4)
+      if at < 64 { set_coef(block, at, v) }
+      bits = bits | (1 << (k as u32))
+      k = k + 1
+    }
+  }
+  if said != 0 && bits != 0 { __mem_store_u64(said, 0, __mem_load_u64(said, 0) | bits) }
+  b.acc = acc
+  b.n = n
+}
+
+// A refining pass: one more bit for every coefficient already non-zero, and new ones of 1 or -1.
+// (One that is not kept has its bit read all the same.)
+fn ac_refine(d: Slice<u8>, inout b: Bits, table: usize, kept: usize, block: usize, said: usize, ss: usize, se: usize, al: u32) with { Unsafe, Ffi } {
+  let mut acc = b.acc
+  let mut n = b.n
+  let mut bits: u64 = if said != 0 { __mem_load_u64(said, 0) } else { 0 }
+  let bit: i32 = 1 << al
+  let mut k = ss
+  // (The rest of the block is refinement only.)
+  let mut rest = b.eobrun > 0
+  if rest { b.eobrun = b.eobrun - 1 }
+  while k <= se {
+    let mut run: u32 = 64
+    let mut new: i32 = 0
+    if !rest {
+      if n < 16 {
+        acc = fill(d, inout b, acc, n)
+        n = filled(n)
+      }
+      let e = code_at(table, acc)
+      if e == 0 { let _ = failed(inout b); return }
+      acc = acc << (e >> 8)
+      n = n - (e >> 8)
+      run = (e >> 4) & 15
+      let size = e & 15
+      if size == 0 {
+        if run < 15 {
+          let mut more: u32 = 0
+          if run > 0 {
+            if n < run {
+              acc = fill(d, inout b, acc, n)
+              n = filled(n)
+            }
+            more = acc >> (32 - run)
+            acc = acc << run
+            n = n - run
+          }
+          b.eobrun = (1 << run) - 1 + more
+          run = 64
+        }
+      } else if size == 1 {
+        if n < 1 {
+          acc = fill(d, inout b, acc, n)
+          n = filled(n)
+        }
+        new = if (acc >> 31) == 1 { bit } else { -bit }
+        acc = acc << 1
+        n = n - 1
+      } else {
+        let _ = failed(inout b)
+        return
+      }
+    }
+    while k <= se {
+      let at = rd(kept + k * 4)
+      let v = if at < 64 { coef(block, at) } else { 0 }
+      let here = if at < 64 { v != 0 } else { ((bits >> (k as u32)) & 1) == 1 }
+      k = k + 1
+      if here {
+        if n < 1 {
+          acc = fill(d, inout b, acc, n)
+          n = filled(n)
+        }
+        if (acc >> 31) == 1 && at < 64 && (v & bit) == 0 { set_coef(block, at, if v > 0 { v + bit } else { v - bit }) }
+        acc = acc << 1
+        n = n - 1
+      } else if run == 0 {
+        if at < 64 { set_coef(block, at, new) }
+        if new != 0 { bits = bits | (1 << ((k - 1) as u32)) }
+        break
+      } else {
+        run = run - 1
+      }
+    }
+  }
+  if said != 0 { __mem_store_u64(said, 0, bits) }
+  b.acc = acc
+  b.n = n
+}
+
+// ---- the inverse DCT (after libjpeg's `jidctint`) ----
+
+// 64 numbers at `d` to 8 by 8 samples at `out`, rows `stride` apart. (`v`: room for 64 more.)
+fn idct(d: usize, out: usize, stride: usize, v: usize) with { Unsafe } {
+  let mut at: usize = 0
+  while at < 32 {
+    let a = d + at
+    let o = v + at
+    let r1 = rd_i(a + 32)
+    let r2 = rd_i(a + 64)
+    let r3 = rd_i(a + 96)
+    let r4 = rd_i(a + 128)
+    let r5 = rd_i(a + 160)
+    let r6 = rd_i(a + 192)
+    let r7 = rd_i(a + 224)
+    let s0 = held(rd_i(a), 4095)
+    if (r1 | r2 | r3 | r4 | r5 | r6 | r7) == 0 {
+      // (What the sums below come to.)
+      let k = s0 * 4
+      wr(o, k); wr(o + 32, k); wr(o + 64, k); wr(o + 96, k)
+      wr(o + 128, k); wr(o + 160, k); wr(o + 192, k); wr(o + 224, k)
+      at = at + 4
+      continue
+    }
+    // (Clamped so that no file, however damaged, overflows the sums.)
+    let s1 = held(r1, 4095)
+    let s2 = held(r2, 4095)
+    let s3 = held(r3, 4095)
+    let s4 = held(r4, 4095)
+    let s5 = held(r5, 4095)
+    let s6 = held(r6, 4095)
+    let s7 = held(r7, 4095)
+    let p1 = (s2 + s6) * 2217
+    let e2 = p1 - s6 * 7568
+    let e3 = p1 + s2 * 3135
+    let e0 = ((s0 + s4) << 12) + 512
+    let e1 = ((s0 - s4) << 12) + 512
+    let x0 = e0 + e3
+    let x1 = e1 + e2
+    let x2 = e1 - e2
+    let x3 = e0 - e3
+    let q3 = s7 + s3
+    let q4 = s5 + s1
+    let q5 = (q3 + q4) * 4816
+    let k1 = q5 - (s7 + s1) * 3686
+    let k2 = q5 - (s5 + s3) * 10498
+    let k3 = q3 * -8035
+    let k4 = q4 * -1598
+    let y0 = s1 * 6149 + k1 + k4
+    let y1 = s3 * 12586 + k2 + k3
+    let y2 = s5 * 8410 + k2 + k4
+    let y3 = s7 * 1223 + k1 + k3
+    wr(o, (x0 + y0) >> 10); wr(o + 224, (x0 - y0) >> 10)
+    wr(o + 32, (x1 + y1) >> 10); wr(o + 192, (x1 - y1) >> 10)
+    wr(o + 64, (x2 + y2) >> 10); wr(o + 160, (x2 - y2) >> 10)
+    wr(o + 96, (x3 + y3) >> 10); wr(o + 128, (x3 - y3) >> 10)
+    at = at + 4
+  }
+  let mut r: usize = 0
+  while r < 8 {
+    let a = v + r * 32
+    let o = out + r * stride
+    let s0 = held(rd_i(a), 32767)
+    let s1 = held(rd_i(a + 4), 32767)
+    let s2 = held(rd_i(a + 8), 32767)
+    let s3 = held(rd_i(a + 12), 32767)
+    let s4 = held(rd_i(a + 16), 32767)
+    let s5 = held(rd_i(a + 20), 32767)
+    let s6 = held(rd_i(a + 24), 32767)
+    let s7 = held(rd_i(a + 28), 32767)
+    // Back to 8 bits, and from -128..127 to 0..255.
+    let p1 = (s2 + s6) * 2217
+    let e2 = p1 - s6 * 7568
+    let e3 = p1 + s2 * 3135
+    let e0 = ((s0 + s4) << 12) + 16842752
+    let e1 = ((s0 - s4) << 12) + 16842752
+    let x0 = e0 + e3
+    let x1 = e1 + e2
+    let x2 = e1 - e2
+    let x3 = e0 - e3
+    let q3 = s7 + s3
+    let q4 = s5 + s1
+    let q5 = (q3 + q4) * 4816
+    let k1 = q5 - (s7 + s1) * 3686
+    let k2 = q5 - (s5 + s3) * 10498
+    let k3 = q3 * -8035
+    let k4 = q4 * -1598
+    let y0 = s1 * 6149 + k1 + k4
+    let y1 = s3 * 12586 + k2 + k3
+    let y2 = s5 * 8410 + k2 + k4
+    let y3 = s7 * 1223 + k1 + k3
+    wr8(o, (x0 + y0) >> 17); wr8(o + 7, (x0 - y0) >> 17)
+    wr8(o + 1, (x1 + y1) >> 17); wr8(o + 6, (x1 - y1) >> 17)
+    wr8(o + 2, (x2 + y2) >> 17); wr8(o + 5, (x2 - y2) >> 17)
+    wr8(o + 3, (x3 + y3) >> 17); wr8(o + 4, (x3 - y3) >> 17)
+    r = r + 1
+  }
+}
+
+// The same when only the first number is not zero.
+fn idct_flat(first: i32, out: usize, stride: usize) with { Unsafe } {
+  let v = byte(((held(first, 4095) << 14) + 16842752) >> 17) as u64
+  let all = v * 0x0101010101010101
+  let mut r: usize = 0
+  while r < 8 {
+    __mem_store_u64(out + r * stride, 0, all)
+    r = r + 1
+  }
+}
+
+// The same at half, a quarter or an eighth of the size: the block's `n` by `n` lowest frequencies
+// (`n` is 4, 2 or 1) as that many samples.
+fn idct_small(n: usize, d: usize, out: usize, stride: usize, v: usize) with { Unsafe } {
+  let first = held(rd_i(d), 4095) + 4 + (128 << 3)
+  if n == 1 {
+    wr8(out, first >> 3)
+    return
+  }
+  if n == 2 {
+    let b = held(rd_i(d + 4), 4095)
+    let e = held(rd_i(d + 32), 4095)
+    let f = held(rd_i(d + 36), 4095)
+    wr8(out, (first + b + e + f) >> 3)
+    wr8(out + 1, (first - b + e - f) >> 3)
+    wr8(out + stride, (first + b - e - f) >> 3)
+    wr8(out + stride + 1, (first - b - e + f) >> 3)
+    return
+  }
+  let mut x: usize = 0
+  while x < 16 {
+    let s0 = held(rd_i(d + x), 4095)
+    let s1 = held(rd_i(d + 32 + x), 4095)
+    let s2 = held(rd_i(d + 64 + x), 4095)
+    let s3 = held(rd_i(d + 96 + x), 4095)
+    let p = (s0 + s2) << 12
+    let q = (s0 - s2) << 12
+    let t = s1 * 5352 + s3 * 2217
+    let u = s1 * 2217 - s3 * 5352
+    wr(v + x, held((p + t + 512) >> 10, 32767))
+    wr(v + 16 + x, held((q + u + 512) >> 10, 32767))
+    wr(v + 32 + x, held((q - u + 512) >> 10, 32767))
+    wr(v + 48 + x, held((p - t + 512) >> 10, 32767))
+    x = x + 4
+  }
+  let round: i32 = 65536 + (128 << 17)
+  let mut y: usize = 0
+  while y < 4 {
+    let s = v + y * 16
+    let o = out + y * stride
+    let p = ((rd_i(s) + rd_i(s + 8)) << 12) + round
+    let q = ((rd_i(s) - rd_i(s + 8)) << 12) + round
+    let t = rd_i(s + 4) * 5352 + rd_i(s + 12) * 2217
+    let u = rd_i(s + 4) * 2217 - rd_i(s + 12) * 5352
+    wr8(o, (p + t) >> 17)
+    wr8(o + 1, (q + u) >> 17)
+    wr8(o + 2, (q - u) >> 17)
+    wr8(o + 3, (p - t) >> 17)
+    y = y + 1
+  }
+}
+
+// ---- the components ----
+
+struct Comp {
+  id: u8,
+  h: usize,
+  v: usize,
+  tq: usize,
+  /// A block's side in samples: 8, or fewer when the picture is made smaller as it is read.
+  n: usize,
+  /// How many samples it has across and down to the fullest component's `hmax` and `vmax` (`h`
+  /// and `v`, but for one whose blocks are shrunk less than the others').
+  across: usize,
+  down: usize,
+  /// Blocks across and down that hold picture, for a scan of this component alone.
+  bw: usize,
+  bh: usize,
+  /// Blocks across in the plane, which is padded to whole MCUs; and samples.
+  pw: usize,
+  stride: usize,
+  /// The row of samples its plane begins with.
+  base: usize,
+  /// Progressive: where its coefficients begin among all, and its blocks' `said`.
+  coefs: usize,
+  said: usize,
+  pred: i32,
+}
+
+fn no_comp() -> Comp {
+  Comp { id: 0, h: 1, v: 1, tq: 0, n: 8, across: 1, down: 1, bw: 0, bh: 0, pw: 0, stride: 0, base: 0, coefs: 0, said: 0, pred: 0 }
+}
+
+linear struct File {
+  w: usize,
+  h: usize,
+  hmax: usize,
+  vmax: usize,
+  progressive: bool,
+  restart: usize,
+  turn: u8,
+  has_adobe: bool,
+  adobe: u8,
+  /// Samples a block's side is read as, of 8.
+  scale: usize,
+  count: usize,
+  c: [3]Comp,
+  /// The rows of samples that have been read and are still wanted.
+  p0: Buf<u8>,
+  p1: Buf<u8>,
+  p2: Buf<u8>,
+  /// Progressive: every block's `n` by `n` lowest coefficients, kept until the last scan, and
+  /// (where those are not all of them) which of its 64 have been said to be more than zero.
+  coefs: Buf<i16>,
+  said: Buf<u64>,
+  quant: Buf<u32>,
+  bank: Buf<u32>,
+  known: [8]bool,
+  /// 64 coefficients; 64 sums on the way; and `kept`, for each component.
+  work: Buf<u32>,
+  icc: Buf<IccPart>,
+  b: Bits,
+  /// Units until the next restart marker.
+  left: usize,
+}
+
+impl File {
+  fn drop(move self) with { Alloc } {
+    self.p0.free(); self.p1.free(); self.p2.free()
+    self.coefs.free(); self.said.free(); self.quant.free(); self.bank.free(); self.work.free(); self.icc.free()
+  }
+}
+
+fn file_new() -> File with { Alloc } {
+  let mut quant = Buf<u32>::new()
+  quant.resize(256, 0)
+  let mut bank = Buf<u32>::new()
+  bank.resize(8 * TABLE, 0)
+  let mut work = Buf<u32>::new()
+  work.resize(128 + 192, 0)
+  File {
+    w: 0, h: 0, hmax: 1, vmax: 1, progressive: false, restart: 0, turn: 1, has_adobe: false, adobe: 0, scale: 8,
+    count: 0, c: [no_comp(), no_comp(), no_comp()],
+    p0: Buf<u8>::new(), p1: Buf<u8>::new(), p2: Buf<u8>::new(),
+    coefs: Buf<i16>::new(), said: Buf<u64>::new(), quant: quant, bank: bank,
+    known: [false, false, false, false, false, false, false, false],
+    work: work, icc: Buf<IccPart>::new(),
+    b: Bits { at: 0, acc: 0, n: 0, marker: 0, marker_at: 0, err: 0, eobrun: 0 },
+    left: 0,
+  }
+}
+
+fn plane_len(f: File, i: usize) -> usize {
+  if i == 0 { f.p0.len } else if i == 1 { f.p1.len } else { f.p2.len }
+}
+
+fn plane_at(f: File, i: usize) -> usize with { Ffi } {
+  (if i == 0 { Ffi.slice_ptr(f.p0.as_slice()) } else if i == 1 { Ffi.slice_ptr(f.p1.as_slice()) } else { Ffi.slice_ptr(f.p2.as_slice()) }) as usize
+}
+
+// Rows of samples there are of component `i`.
+fn plane_rows(f: File, i: usize) -> usize {
+  if i >= 3 { return 0 }
+  let s = f.c[i].stride
+  let s = if s > 0 { s } else { 1 }
+  if s > 0 { plane_len(f, i) / s } else { 0 }
+}
+
+fn plane_size(inout f: File, i: usize, n: usize) with { Alloc } {
+  if i == 0 { f.p0.resize(n, 0) } else if i == 1 { f.p1.resize(n, 0) } else { f.p2.resize(n, 0) }
+}
+
+// Room for `rows` more rows of samples, all zero.
+fn grow(inout f: File, i: usize, rows: usize) with { Alloc } {
+  if i < 3 { plane_size(inout f, i, plane_len(f, i) + rows * f.c[i].stride) }
+}
+
+// The first `rows` rows of samples go.
+fn drain(inout f: File, i: usize, rows: usize) with { Alloc, Unsafe, Ffi } {
+  if i >= 3 || rows == 0 { return }
+  let gone = rows * f.c[i].stride
+  let len = plane_len(f, i)
+  if gone > len { return }
+  let mut to = plane_at(f, i)
+  let mut from = to + gone
+  let end = to + len
+  while from + 8 <= end {
+    __mem_store_u64(to, 0, __mem_load_u64(from, 0))
+    to = to + 8
+    from = from + 8
+  }
+  while from < end {
+    __mem_store_u8(to, 0, __mem_load_u8(from, 0))
+    to = to + 1
+    from = from + 1
+  }
+  plane_size(inout f, i, len - gone)
+  f.c[i].base = f.c[i].base + rows
+}
+
+// ---- samples to pixels ----
+
+// The samples of every component to rows of pixels, as soon as all that a row needs has been read.
+// Each component is brought to the full size (smaller ones stretched, sample centres aligned, as
+// libjpeg's "fancy upsampling" does), then the three to RGB.
+linear struct Rows {
+  sink: ops::Sink,
+  w: usize,
+  h: usize,
+  rgb: bool,
+  /// Each component's row, stretched, one after another; and the pixels.
+  rows: Buf<u8>,
+  line: Buf<u8>,
+  /// For each component, for each x: the left sample's index and, in 16ths, the right one's weight.
+  xs: Buf<u32>,
+  /// Two rows of samples made one.
+  mix: Buf<u32>,
+  /// The next row.
+  y: usize,
+}
+
+impl Rows {
+  fn drop(move self) with { Alloc } {
+    self.sink.drop()
+    self.rows.free(); self.line.free(); self.xs.free(); self.mix.free()
+  }
+}
+
+fn less(a: usize, b: usize) -> usize { if a > b { a - b } else { 0 } }
+
+// Where the rows of the picture, read at `scale` eighths, go.
+fn begin(f: File, how: base::How, turn: u8) -> Rows with { Alloc } {
+  let rgb = f.count == 3 && ((f.has_adobe && f.adobe == 0) || (f.c[0].id == 82 && f.c[1].id == 71 && f.c[2].id == 66))
+  let w = base::div_ceil(f.w * f.scale, 8)
+  let h = base::div_ceil(f.h * f.scale, 8)
+  let sink = ops::sink_scaled(w, h, (f.w as f32) * (f.scale as f32) / 8.0, (f.h as f32) * (f.scale as f32) / 8.0, f.w, f.h, false, how.fit, base::how_turn(how, turn))
+  let mut xs = Buf<u32>::with_cap(w * f.count)
+  let mut i: usize = 0
+  while i < f.count && i < 3 && f.hmax > 0 {
+    let across = f.c[i].across
+    let twice = 2 * f.hmax
+    let most = less(base::div_ceil(w * across, f.hmax), 1) * 16
+    let mut x: usize = 0
+    while x < w && twice > 0 {
+      // (x + 1/2) * across / hmax - 1/2, in 16ths, kept inside the samples.
+      xs.push(base::min_usize(less(((2 * x + 1) * across * 16) / twice, 8), most) as u32)
+      x = x + 1
+    }
+    i = i + 1
+  }
+  let mut mix = Buf<u32>::new()
+  mix.resize(w + 1, 0)
+  Rows { sink: sink, w: w, h: h, rgb: rgb, rows: base::bytes_zero(w * f.count), line: base::bytes_zero(w * 4), xs: xs, mix: mix, y: 0 }
+}
+
+struct Above {
+  y0: usize,
+  y1: usize,
+  fy: u32,
+}
+
+// The first row of component `i` that row `y` draws on, the one after it, and its weight in 16ths.
+fn above(f: File, h: usize, i: usize, y: usize) -> Above {
+  if i >= 3 || f.vmax == 0 || (f.c[i].across == f.hmax && f.c[i].down == f.vmax) { return Above { y0: y, y1: y, fy: 0 } }
+  let down = f.c[i].down
+  let twice = 2 * f.vmax
+  if twice == 0 { return Above { y0: y, y1: y, fy: 0 } }
+  let last = less(base::div_ceil(h * down, f.vmax), 1)
+  let p = base::min_usize(less(((2 * y + 1) * down * 16) / twice, 8), last * 16)
+  Above { y0: p / 16, y1: base::min_usize(p / 16 + 1, last), fy: (p % 16) as u32 }
+}
+
+// Every row that can be made of what has been read; then the samples no later row needs go.
+fn advance(inout rs: Rows, inout im: base::Image, inout f: File) with { Alloc, Unsafe, Ffi } {
+  while rs.y < rs.h {
+    let mut i: usize = 0
+    while i < f.count && i < 3 {
+      if above(f, rs.h, i, rs.y).y1 - f.c[i].base >= plane_rows(f, i) { break }
+      i = i + 1
+    }
+    if i < f.count { break }
+    one_row(inout rs, f)
+    ops::sink_row(inout rs.sink, inout im, rs.line.as_slice())
+    rs.y = rs.y + 1
+  }
+  let mut i: usize = 0
+  while i < f.count && i < 3 {
+    let from = f.c[i].base
+    let first = if rs.y < rs.h { above(f, rs.h, i, rs.y).y0 } else { from }
+    drain(inout f, i, base::min_usize(first - from, plane_rows(f, i)))
+    i = i + 1
+  }
+}
+
+fn copy(from_in: usize, to_in: usize, n: usize) with { Unsafe } {
+  let mut from = from_in
+  let mut to = to_in
+  let end = from + n
+  while from + 8 <= end {
+    __mem_store_u64(to, 0, __mem_load_u64(from, 0))
+    from = from + 8
+    to = to + 8
+  }
+  while from < end {
+    __mem_store_u8(to, 0, __mem_load_u8(from, 0))
+    from = from + 1
+    to = to + 1
+  }
+}
+
+// `w` samples at `out`, stretched from the `cw` of two rows: each a blend of four.
+fn stretch(top: usize, bottom: usize, fy: u32, cw: usize, w: usize, xs: usize, mix: usize, out: usize) with { Unsafe } {
+  let mut i: usize = 0
+  while i < cw {
+    __mem_store_u32(mix + i * 4, 0, rd8(top + i) * (16 - fy) + rd8(bottom + i) * fy)
+    i = i + 1
+  }
+  // (Past the last one, the last one again.)
+  __mem_store_u32(mix + cw * 4, 0, rd(mix + cw * 4 - 4))
+  let mut x: usize = 0
+  while x < w {
+    let p = rd(xs + x * 4)
+    let m = mix + ((p >> 4) as usize) * 4
+    let fx = p & 15
+    __mem_store_u8(out + x, 0, ((rd(m) * (16 - fx) + rd(m + 4) * fx + 128) >> 8) as u8)
+    x = x + 1
+  }
+}
+
+fn grey_line(g: usize, w: usize, out: usize) with { Unsafe } {
+  let mut x: usize = 0
+  while x < w {
+    __mem_store_u32(out + x * 4, 0, rd8(g + x) * 0x010101 | 0xff000000)
+    x = x + 1
+  }
+}
+
+fn rgb_line(r: usize, g: usize, b: usize, w: usize, out: usize) with { Unsafe } {
+  let mut x: usize = 0
+  while x < w {
+    __mem_store_u32(out + x * 4, 0, rd8(r + x) | (rd8(g + x) << 8) | (rd8(b + x) << 16) | 0xff000000)
+    x = x + 1
+  }
+}
+
+@inline
+fn byte(v: i32) -> u32 { if v < 0 { 0 } else if v > 255 { 255 } else { v as u32 } }
+
+fn ycc_line(yy: usize, bb: usize, rr: usize, w: usize, out: usize) with { Unsafe } {
+  let mut x: usize = 0
+  while x < w {
+    let l = rd8(yy + x) as i32
+    let cb = (rd8(bb + x) as i32) - 128
+    let cr = (rd8(rr + x) as i32) - 128
+    let r = byte(l + ((91881 * cr + 32768) >> 16))
+    let g = byte(l - ((22554 * cb + 46802 * cr + 32768) >> 16))
+    let b = byte(l + ((116130 * cb + 32768) >> 16))
+    __mem_store_u32(out + x * 4, 0, r | (g << 8) | (b << 16) | 0xff000000)
+    x = x + 1
+  }
+}
+
+fn one_row(inout rs: Rows, f: File) with { Unsafe, Ffi } {
+  let w = rs.w
+  if rs.rows.len < w * f.count || rs.xs.len < w * f.count || rs.line.len < w * 4 || rs.mix.len <= w { return }
+  let rows = Ffi.slice_ptr(rs.rows.as_slice()) as usize
+  let xs = Ffi.slice_ptr(rs.xs.as_slice()) as usize
+  let mut i: usize = 0
+  while i < f.count && i < 3 {
+    let c = f.c[i]
+    let a = above(f, rs.h, i, rs.y)
+    let top = plane_at(f, i) + (a.y0 - c.base) * c.stride
+    let have = plane_rows(f, i)
+    if a.y0 < c.base || a.y1 - c.base >= have { return }
+    if c.across == f.hmax && c.down == f.vmax {
+      if w <= c.stride { copy(top, rows + i * w, w) }
+    } else {
+      let cw = base::div_ceil(w * c.across, f.hmax)
+      if cw > 0 && cw <= w && cw <= c.stride {
+        stretch(top, plane_at(f, i) + (a.y1 - c.base) * c.stride, a.fy, cw, w, xs + i * w * 4, Ffi.slice_ptr(rs.mix.as_slice()) as usize, rows + i * w)
+      }
+    }
+    i = i + 1
+  }
+  let line = Ffi.slice_ptr(rs.line.as_slice()) as usize
+  if f.count == 1 { grey_line(rows, w, line) }
+  else if rs.rgb { rgb_line(rows, rows + w, rows + 2 * w, w, line) }
+  else { ycc_line(rows, rows + w, rows + 2 * w, w, line) }
+}
+
+struct IccPart {
+  seq: u8,
+  off: usize,
+  len: usize,
+}
+
+fn join_icc(d: Slice<u8>, parts: Slice<IccPart>, inout meta: base::Meta) with { Alloc } {
+  if parts.len == 0 { return }
+  let mut whole = Buf<u8>::new()
+  defer { whole.free() }
+  let mut n: usize = 0
+  while n <= 255 {
+    let mut i: usize = 0
+    while i < parts.len {
+      let pt = parts[i]
+      if (pt.seq as usize) == n && pt.off + pt.len <= d.len {
+        whole.extend_slice(d[pt.off..(pt.off + pt.len)])
+      }
+      i = i + 1
+    }
+    n = n + 1
+  }
+  base::meta_set_icc(inout meta, whole.as_slice())
+}
+
+// -----------------------------------------------------------------------------
+// Public info / size / decode
+
+pub struct JpegInfo {
+  pub err: u32,
+  pub w: usize,
+  pub h: usize,
+  pub has_exif: bool,
+  pub exif_off: usize,
+  pub exif_len: usize,
+}
+
+pub fn info(d: Slice<u8>, inout meta: base::Meta) -> JpegInfo with { Alloc } {
+  let mut icc_parts = Buf<IccPart>::new()
+  defer { icc_parts.free() }
+  let mut has_size = false
+  let mut w: usize = 0
+  let mut h: usize = 0
+  let mut has_exif = false
+  let mut exif_off: usize = 0
+  let mut exif_len: usize = 0
+  let mut at: usize = 2
+  while !has_size {
+    while at + 1 < d.len && !(d[at] == 0xff && d[at + 1] != 0 && d[at + 1] != 0xff) {
+      at = at + 1
+    }
+    if at + 1 >= d.len {
+      return JpegInfo { err: base::ERR_SHORT, w: 0, h: 0, has_exif: false, exif_off: 0, exif_len: 0 }
+    }
+    let m = d[at + 1]
+    at = at + 2
+    if (m >= 0xd0 && m <= 0xd9) || m == 0x01 { continue }
+    let mut slen: usize = 0
+    match base::rd_u16_be(d, at) {
+      Option::Some(v) => { slen = v as usize },
+      Option::None => { return JpegInfo { err: base::ERR_SHORT, w: 0, h: 0, has_exif: false, exif_off: 0, exif_len: 0 } },
+    }
+    if slen < 2 || at + slen > d.len {
+      return JpegInfo { err: base::ERR_SHORT, w: 0, h: 0, has_exif: false, exif_off: 0, exif_len: 0 }
+    }
+    let b_off = at + 2
+    let b_len = slen - 2
+    let b_end = b_off + b_len
+    if b_off > d.len || b_end < b_off || b_end > d.len {
+      return JpegInfo { err: base::ERR_SHORT, w: 0, h: 0, has_exif: false, exif_off: 0, exif_len: 0 }
+    }
+    let body = d[b_off..b_end]
+    at = at + slen
+    let is_sof = (m >= 0xc0 && m <= 0xc3) || (m >= 0xc5 && m <= 0xc7) || (m >= 0xc9 && m <= 0xcb) || (m >= 0xcd && m <= 0xcf)
+    if is_sof && body.len >= 5 {
+      h = ((body[1] as usize) << 8) | (body[2] as usize)
+      w = ((body[3] as usize) << 8) | (body[4] as usize)
+      has_size = true
+    } else if m == 0xe1 && body.len >= 6 && base::starts_with(body, "Exif") && body[4] == 0 && body[5] == 0 {
+      has_exif = true
+      exif_off = b_off + 6
+      exif_len = b_len - 6
+      let ee = exif_off + exif_len
+      if exif_off <= d.len && ee >= exif_off && ee <= d.len {
+        let turn = tifd::orientation(d[exif_off..ee])
+        meta.turn = if turn == 0 { 1 } else { turn }
+      }
+    } else if m == 0xe2 && body.len > 14 && base::starts_with(body, "ICC_PROFILE") && body[11] == 0 {
+      icc_parts.push(IccPart { seq: body[12], off: b_off + 14, len: b_len - 14 })
+    } else if m == 0xda {
+      return JpegInfo { err: base::ERR_DAMAGED, w: 0, h: 0, has_exif: false, exif_off: 0, exif_len: 0 }
+    }
+  }
+  join_icc(d, icc_parts.as_slice(), inout meta)
+  JpegInfo { err: base::ERR_OK, w: w, h: h, has_exif: has_exif, exif_off: exif_off, exif_len: exif_len }
+}
+
+pub fn size_pixels(d: Slice<u8>) -> usize with { Alloc } {
+  if !is(d) { return 0 }
+  let mut m = base::meta_new()
+  let ji = info(d, inout m)
+  if ji.err != base::ERR_OK { return 0 }
+  ji.w * ji.h
+}
+
+fn turn_of(turn: u8, other: u8) -> u8 {
+  if turn <= 1 { other } else { turn }
+}
+
+// ---- a scan ----
+
+struct Scan {
+  n: usize,
+  /// Which components, and which tables each uses.
+  ci: [3]usize,
+  td: [3]usize,
+  ta: [3]usize,
+  ss: usize,
+  se: usize,
+  ah: u32,
+  al: u32,
+  /// A scan of one component walks its own blocks; a scan of several walks MCUs, each holding
+  /// h by v blocks of each.
+  units: usize,
+  across: usize,
+}
+
+// Whether every table the scan reads with is there.
+fn tables_known(f: File, s: Scan) -> bool {
+  let mut i: usize = 0
+  while i < s.n && i < 3 {
+    let td = s.td[i]
+    let ta = s.ta[i] | 4
+    let dc = f.known[td & 7]
+    let ac = f.known[ta & 7]
+    if f.progressive {
+      if s.ss == 0 { if s.ah == 0 && !dc { return false } } else if !ac { return false }
+    } else if !dc || !ac {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+struct Places {
+  bank: usize,
+  quant: usize,
+  zig: usize,
+  data: usize,
+  sums: usize,
+}
+
+fn places(f: File) -> Places with { Ffi } {
+  let work = Ffi.slice_ptr(f.work.as_slice()) as usize
+  Places {
+    bank: Ffi.slice_ptr(f.bank.as_slice()) as usize,
+    quant: Ffi.slice_ptr(f.quant.as_slice()) as usize,
+    zig: Ffi.slice_ptr(ZIG) as usize,
+    data: work,
+    sums: work + 256,
+  }
+}
+
+// The block of component `i` at `bx`, `by`, read and put in its plane.
+fn base_block(d: Slice<u8>, inout f: File, p: Places, i: usize, td: usize, ta: usize, bx: usize, y: usize, plane: usize, len: usize) with { Unsafe, Ffi } {
+  if i >= 3 { return }
+  let c = f.c[i]
+  let q = p.quant + (c.tq & 3) * 256
+  let pred = c.pred + dc_step(d, inout f.b, p.bank + (td & 3) * TABLE * 4)
+  if f.b.err != 0 { return }
+  f.c[i].pred = pred
+  let some = ac_block(d, inout f.b, p.bank + (4 + (ta & 3)) * TABLE * 4, q, p.zig, p.data)
+  if f.b.err != 0 { return }
+  let first = pred * rd_i(q)
+  let at = (y - c.base) * c.stride + bx * c.n
+  if y >= c.base && at + (c.n - 1) * c.stride + c.n <= len {
+    if c.n == 8 && !some {
+      idct_flat(first, plane + at, c.stride)
+    } else {
+      wr(p.data, first)
+      if c.n == 8 { idct(p.data, plane + at, c.stride, p.sums) } else { idct_small(c.n, p.data, plane + at, c.stride, p.sums) }
+    }
+  }
+  if some { zeros(p.data) }
+}
+
+fn zeros(at: usize) with { Unsafe } {
+  let mut k: usize = 0
+  while k < 256 {
+    __mem_store_u64(at + k, 0, 0)
+    __mem_store_u64(at + k + 8, 0, 0)
+    __mem_store_u64(at + k + 16, 0, 0)
+    __mem_store_u64(at + k + 24, 0, 0)
+    k = k + 32
+  }
+}
+
+// The same of a progressive file: what this scan says of the block's coefficients.
+fn more_block(d: Slice<u8>, inout f: File, p: Places, s: Scan, i: usize, td: usize, ta: usize, bi: usize) with { Unsafe, Ffi } {
+  if i >= 3 { return }
+  let c = f.c[i]
+  let nn = c.n * c.n
+  let at = c.coefs + bi * nn
+  if at + nn > f.coefs.len { return }
+  let block = (Ffi.slice_ptr(f.coefs.as_slice()) as usize) + at * 2
+  if s.ss == 0 {
+    // DC: the first scan has the value, later ones a bit each.
+    if s.ah == 0 {
+      let pred = c.pred + dc_step(d, inout f.b, p.bank + (td & 3) * TABLE * 4)
+      if f.b.err != 0 { return }
+      f.c[i].pred = pred
+      set_coef(block, 0, pred << s.al)
+      return
+    }
+    if f.b.n < 1 {
+      let acc = f.b.acc
+      let n = f.b.n
+      f.b.acc = fill(d, inout f.b, acc, n)
+      f.b.n = filled(n)
+    }
+    if (f.b.acc >> 31) == 1 { set_coef(block, 0, coef(block, 0) | (1 << s.al)) }
+    f.b.acc = f.b.acc << 1
+    f.b.n = f.b.n - 1
+    return
+  }
+  let table = p.bank + (4 + (ta & 3)) * TABLE * 4
+  let kept = p.data + 512 + i * 256
+  let said = if c.n < 8 && c.said + bi < f.said.len { (Ffi.slice_ptr(f.said.as_slice()) as usize) + (c.said + bi) * 8 } else { 0 }
+  if s.ah == 0 {
+    ac_first(d, inout f.b, table, kept, block, said, s.ss, s.se, s.al)
+  } else {
+    ac_refine(d, inout f.b, table, kept, block, said, s.ss, s.se, s.al)
+  }
+}
+
+// Units `u0` to `u1` of a scan. False at damage (`f.b.err`), or when it breaks off where it should
+// have begun again.
+fn scan_part(d: Slice<u8>, inout f: File, s: Scan, u0: usize, u1: usize) -> bool with { Unsafe, Ffi } {
+  let p = places(f)
+  let plane: [3]usize = [plane_at(f, 0), plane_at(f, 1), plane_at(f, 2)]
+  let len: [3]usize = [f.p0.len, f.p1.len, f.p2.len]
+  if s.across == 0 { return true }
+  let mut ux = u0 % s.across
+  let mut uy = u0 / s.across
+  let mut u = u0
+  while u < u1 {
+    let mut j: usize = 0
+    while j < s.n && j < 3 {
+      let i = s.ci[j]
+      if i < 3 {
+        let bh = if s.n == 1 { 1 } else { f.c[i].h }
+        let bv = if s.n == 1 { 1 } else { f.c[i].v }
+        let mut by = uy * bv
+        let end = by + bv
+        while by < end {
+          let mut bx = ux * bh
+          let last = bx + bh
+          while bx < last {
+            if f.progressive {
+              more_block(d, inout f, p, s, i, s.td[j], s.ta[j], by * f.c[i].pw + bx)
+            } else {
+              base_block(d, inout f, p, i, s.td[j], s.ta[j], bx, by * f.c[i].n, plane[i], len[i])
+            }
+            if f.b.err != 0 { return false }
+            bx = bx + 1
+          }
+          by = by + 1
+        }
+      }
+      j = j + 1
+    }
+    // A restart marker every `restart` units: the bits start on a byte again and the predictions
+    // from zero.
+    if f.restart > 0 {
+      f.left = f.left - 1
+      if f.left == 0 && u + 1 < s.units {
+        let _ = fill(d, inout f.b, 0, 0)
+        if f.b.marker < 0xd0 || f.b.marker > 0xd7 { return false }
+        f.b.marker = 0
+        f.b.acc = 0
+        f.b.n = 0
+        f.b.eobrun = 0
+        f.c[0].pred = 0
+        f.c[1].pred = 0
+        f.c[2].pred = 0
+        f.left = f.restart
+      }
+    }
+    u = u + 1
+    ux = ux + 1
+    if ux == s.across {
+      ux = 0
+      uy = uy + 1
+    }
+  }
+  true
+}
+
+// ---- the file's segments ----
+
+fn quant_tables(b: Slice<u8>, inout quant: Buf<u32>) -> u32 {
+  let mut at: usize = 0
+  while at < b.len {
+    let wide = (b[at] >> 4) != 0
+    let t = (b[at] & 15) as usize
+    let n: usize = if wide { 128 } else { 64 }
+    if t > 3 || b.len - at < 1 + n { return base::ERR_DAMAGED }
+    let mut k: usize = 0
+    while k < 64 {
+      let i = if wide { at + 1 + 2 * k } else { at + 1 + k }
+      let q = t * 64 + k
+      if i < b.len && i + 1 <= b.len && q < quant.len {
+        quant[q] = if wide { ((b[i] as u32) << 8) | (if i + 1 < b.len { b[i + 1] as u32 } else { 0 }) } else { b[i] as u32 }
+      }
+      k = k + 1
+    }
+    at = at + 1 + n
+  }
+  base::ERR_OK
+}
+
+fn code_tables(b: Slice<u8>, inout f: File) -> u32 {
+  let mut at: usize = 0
+  while at < b.len {
+    if b.len - at < 17 { return base::ERR_DAMAGED }
+    let class = (b[at] >> 4) as usize
+    let t = (b[at] & 15) as usize
+    let mut n: usize = 0
+    let mut i: usize = at + 1
+    while i < at + 17 && i < b.len {
+      n = n + (b[i] as usize)
+      i = i + 1
+    }
+    let mid = at + 17
+    let end = mid + n
+    if t > 3 || class > 1 || n > 256 || mid > b.len || end < mid || end > b.len || at + 1 > mid { return base::ERR_DAMAGED }
+    let slot = (class * 4 + t) & 7
+    let err = huff_load(inout f.bank, slot, b[at + 1..mid], b[mid..end])
+    if err != base::ERR_OK { return err }
+    f.known[slot] = true
+    at = end
+  }
+  base::ERR_OK
+}
+
+// The size, and each component's part in it.
+fn frame(b: Slice<u8>, inout f: File, progressive: bool, fit: usize) -> u32 with { Alloc, Ffi } {
+  if b.len < 6 || f.count > 0 { return base::ERR_DAMAGED }
+  if b[0] != 8 { return base::ERR_UNSUPPORTED }
+  f.progressive = progressive
+  f.h = ((b[1] as usize) << 8) | (b[2] as usize)
+  f.w = ((b[3] as usize) << 8) | (b[4] as usize)
+  let err = base::sized(f.w, f.h)
+  if err != base::ERR_OK { return err }
+  let n = b[5] as usize
+  if n == 4 { return base::ERR_UNSUPPORTED }
+  if (n != 1 && n != 3) || b.len < 6 + 3 * n { return base::ERR_DAMAGED }
+  let mut i: usize = 0
+  while i < n && i < 3 {
+    let o = 6 + 3 * i
+    if o < b.len && o + 1 < b.len && o + 2 < b.len {
+      let ch = (b[o + 1] >> 4) as usize
+      let cv = (b[o + 1] & 15) as usize
+      let tq = b[o + 2] as usize
+      if ch < 1 || ch > 4 || cv < 1 || cv > 4 || tq > 3 { return base::ERR_DAMAGED }
+      f.c[i].id = b[o]
+      f.c[i].h = ch
+      f.c[i].v = cv
+      f.c[i].tq = tq
+      f.hmax = base::max_usize(f.hmax, ch)
+      f.vmax = base::max_usize(f.vmax, cv)
+    }
+    i = i + 1
+  }
+  f.count = n
+  if fit > 0 {
+    while f.scale > 1 && base::max_usize(f.w, f.h) * f.scale / 2 >= fit * 8 { f.scale = f.scale / 2 }
+  }
+  let mx = base::div_ceil(f.w, 8 * f.hmax)
+  let my = base::div_ceil(f.h, 8 * f.vmax)
+  let mut coefs: usize = 0
+  let mut said: usize = 0
+  i = 0
+  while i < n && i < 3 {
+    let mut c = f.c[i]
+    // A component with half the samples each way is shrunk half as much.
+    let more: usize = if f.hmax == 2 * c.h && f.vmax == 2 * c.v && f.scale < 8 { 2 } else { 1 }
+    c.n = f.scale * more
+    c.across = c.h * more
+    c.down = c.v * more
+    c.bw = base::div_ceil(base::div_ceil(f.w * c.h, f.hmax), 8)
+    c.bh = base::div_ceil(base::div_ceil(f.h * c.v, f.vmax), 8)
+    c.pw = mx * c.h
+    c.stride = c.pw * c.n
+    if progressive {
+      let blocks = c.pw * my * c.v
+      c.coefs = coefs
+      c.said = said
+      coefs = coefs + blocks * c.n * c.n
+      if c.n < 8 { said = said + blocks }
+    }
+    f.c[i] = c
+    let mut k: usize = 0
+    while k < 64 {
+      let at = ZIG[k] as usize
+      let w = 128 + i * 64 + k
+      if w < f.work.len { f.work[w] = if at / 8 < c.n && at % 8 < c.n { ((at / 8) * c.n + at % 8) as u32 } else { 255 } }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  f.coefs.resize(coefs, 0)
+  f.said.resize(said, 0)
+  base::ERR_OK
+}
+
+// What a scan's header says.
+fn scan_head(b: Slice<u8>, inout f: File, inout s: Scan) -> u32 {
+  if b.len == 0 { return base::ERR_DAMAGED }
+  let n = b[0] as usize
+  if f.count == 0 || n == 0 || n > f.count || n > 3 || b.len < 4 + 2 * n { return base::ERR_DAMAGED }
+  s.n = n
+  let mut j: usize = 0
+  while j < n && j < 3 {
+    let o = 1 + 2 * j
+    if o < b.len && o + 1 < b.len {
+      let mut i: usize = 0
+      while i < f.count && i < 3 && f.c[i].id != b[o] { i = i + 1 }
+      if i >= f.count { return base::ERR_DAMAGED }
+      s.ci[j] = i
+      s.td[j] = ((b[o + 1] >> 4) & 3) as usize
+      s.ta[j] = (b[o + 1] & 3) as usize
+    }
+    j = j + 1
+  }
+  let e = 1 + 2 * n
+  if e < b.len && e + 1 < b.len && e + 2 < b.len {
+    s.ss = b[e] as usize
+    s.se = b[e + 1] as usize
+    s.ah = (b[e + 2] >> 4) as u32
+    s.al = (b[e + 2] & 15) as u32
+  }
+  if f.progressive && (s.ss > s.se || s.se > 63 || (s.ss == 0 && s.se != 0) || (s.ss > 0 && n != 1) || s.al > 13) {
+    return base::ERR_DAMAGED
+  }
+  let one = s.ci[0]
+  if n == 1 && one < 3 {
+    s.units = f.c[one].bw * f.c[one].bh
+    s.across = f.c[one].bw
+  } else {
+    s.across = base::div_ceil(f.w, 8 * f.hmax)
+    s.units = s.across * base::div_ceil(f.h, 8 * f.vmax)
+  }
+  base::ERR_OK
+}
+
+fn scan_begin(inout f: File, at: usize) {
+  f.b = Bits { at: at, acc: 0, n: 0, marker: 0, marker_at: 0, err: 0, eobrun: 0 }
+  f.c[0].pred = 0
+  f.c[1].pred = 0
+  f.c[2].pred = 0
+  f.left = f.restart
+}
+
+// Everything in the file up to its end, or to a scan that holds all of it (`flows`), which is not
+// read yet.
+fn segments(d: Slice<u8>, inout f: File, fit: usize, inout s: Scan, inout flows: bool) -> u32 with { Alloc, Unsafe, Ffi } {
+  let mut at: usize = 2
+  while true {
+    // The next marker: 0xFF, then a byte that is neither 0x00 nor 0xFF.
+    while at < d.len && at + 1 < d.len && !(d[at] == 0xff && d[at + 1] != 0 && d[at + 1] != 0xff) { at = at + 1 }
+    if at + 1 >= d.len { break }
+    let m = d[at + 1]
+    at = at + 2
+    if m == 0xd9 { break }
+    if (m >= 0xd0 && m <= 0xd8) || m == 0x01 { continue }
+    if at >= d.len || at + 1 >= d.len { return base::ERR_SHORT }
+    let slen = ((d[at] as usize) << 8) | (d[at + 1] as usize)
+    let from = at + 2
+    let to = at + slen
+    if slen < 2 || from > to || to > d.len { return base::ERR_SHORT }
+    let b = d[from..to]
+    at = to
+    let mut err = base::ERR_OK
+    if m == 0xdb {
+      err = quant_tables(b, inout f.quant)
+    } else if m == 0xc4 {
+      err = code_tables(b, inout f)
+    } else if m >= 0xc0 && m <= 0xc2 {
+      err = frame(b, inout f, m == 0xc2, fit)
+    } else if m >= 0xc3 && m <= 0xcf {
+      err = base::ERR_UNSUPPORTED
+    } else if m == 0xdd {
+      if b.len < 2 { return base::ERR_DAMAGED }
+      f.restart = ((b[0] as usize) << 8) | (b[1] as usize)
+    } else if m == 0xe1 {
+      if b.len >= 6 && base::starts_with(b, "Exif") && b[4] == 0 && b[5] == 0 {
+        let turn = tifd::orientation(b[6..b.len])
+        if turn != 0 { f.turn = turn }
+      }
+    } else if m == 0xe2 {
+      if b.len > 14 && base::starts_with(b, "ICC_PROFILE") && b[11] == 0 {
+        f.icc.push(IccPart { seq: b[12], off: from + 14, len: b.len - 14 })
+      }
+    } else if m == 0xee {
+      if b.len >= 12 && base::starts_with(b, "Adobe") {
+        f.has_adobe = true
+        f.adobe = b[11]
+      }
+    } else if m == 0xda {
+      err = scan_head(b, inout f, inout s)
+      if err == base::ERR_OK {
+        scan_begin(inout f, at)
+        // One scan of everything: each row of it goes on as it is done. Else (a baseline file
+        // with a scan for each component) the planes are whole.
+        if !f.progressive && s.n == f.count && f.p0.len == 0 {
+          flows = true
+          return base::ERR_OK
+        }
+        if !f.progressive {
+          let my = base::div_ceil(f.h, 8 * f.vmax)
+          let mut i: usize = 0
+          while i < f.count && i < 3 {
+            if plane_len(f, i) == 0 { grow(inout f, i, my * f.c[i].v * f.c[i].n) }
+            i = i + 1
+          }
+        }
+        if !tables_known(f, s) { return base::ERR_DAMAGED }
+        let _ = scan_part(d, inout f, s, 0, s.units)
+        err = f.b.err
+        at = if f.b.marker != 0 { f.b.marker_at } else { f.b.at }
+      }
+    }
+    if err != base::ERR_OK { return err }
+  }
+  if f.count == 0 { base::ERR_SHORT } else { base::ERR_OK }
+}
+
+// The picture, a row of blocks at a time.
+fn pixels(d: Slice<u8>, inout f: File, s: Scan, flows: bool, inout rs: Rows, inout im: base::Image) -> u32 with { Alloc, Unsafe, Ffi } {
+  if flows {
+    if !tables_known(f, s) { return base::ERR_DAMAGED }
+    let mut u: usize = 0
+    while u < s.units && s.across > 0 {
+      advance(inout rs, inout im, inout f)
+      let mut i: usize = 0
+      while i < f.count && i < 3 {
+        grow(inout f, i, (if s.n == 1 { 1 } else { f.c[i].v }) * f.c[i].n)
+        i = i + 1
+      }
+      let on = scan_part(d, inout f, s, u, base::min_usize(u + s.across, s.units))
+      if f.b.err != base::ERR_OK { return f.b.err }
+      if !on { break }
+      u = u + s.across
+    }
+  }
+  // Progressive: the coefficients are all there now. And whatever rows the file stopped short of
+  // are there too, as zeros.
+  let mcus = base::div_ceil(f.h, 8 * f.vmax)
+  let mut v: usize = 0
+  while v < mcus {
+    advance(inout rs, inout im, inout f)
+    let mut i: usize = 0
+    while i < f.count && i < 3 {
+      let end = (v + 1) * f.c[i].v * f.c[i].n
+      let have = f.c[i].base + plane_rows(f, i)
+      if have < end {
+        grow(inout f, i, end - have)
+        if f.progressive {
+          let mut by = v * f.c[i].v
+          while by < (v + 1) * f.c[i].v {
+            settle_row(inout f, i, by)
+            by = by + 1
+          }
+        }
+      }
+      i = i + 1
+    }
+    v = v + 1
+  }
+  advance(inout rs, inout im, inout f)
+  base::ERR_OK
+}
+
+// A row of a progressive file's blocks, from coefficients to samples.
+fn settle_row(inout f: File, i: usize, by: usize) with { Unsafe, Ffi } {
+  if i >= 3 { return }
+  let c = f.c[i]
+  let p = places(f)
+  let nn = c.n * c.n
+  let from = c.coefs + by * c.pw * nn
+  let y = by * c.n
+  if from + c.pw * nn > f.coefs.len || y < c.base { return }
+  if (y - c.base + c.n) * c.stride > plane_len(f, i) { return }
+  let out = plane_at(f, i) + (y - c.base) * c.stride
+  let q = p.quant + (c.tq & 3) * 256
+  let kept = p.data + 512 + i * 256
+  let mut block = (Ffi.slice_ptr(f.coefs.as_slice()) as usize) + from * 2
+  let mut bx: usize = 0
+  while bx < c.pw {
+    let mut some = false
+    let mut k: usize = 1
+    while k < 256 / 4 {
+      let at = rd(kept + k * 4)
+      if at < 64 {
+        let v = coef(block, at)
+        if v != 0 {
+          some = true
+          wr(p.data + (rd(p.zig + k * 4) as usize) * 4, v * rd_i(q + k * 4))
+        }
+      }
+      k = k + 1
+    }
+    let first = coef(block, 0) * rd_i(q)
+    let to = out + bx * c.n
+    if c.n == 8 && !some {
+      idct_flat(first, to, c.stride)
+    } else {
+      wr(p.data, first)
+      if c.n == 8 { idct(p.data, to, c.stride, p.sums) } else { idct_small(c.n, p.data, to, c.stride, p.sums) }
+    }
+    if some { zeros(p.data) }
+    block = block + nn * 2
+    bx = bx + 1
+  }
+}
+
+/// The picture, with its Exif orientation and its colour profile in `meta`; `other` is the
+/// orientation of a file that gives none of its own. To `fit`, it is read at the smallest of 1/8,
+/// 1/4, 1/2 and 1 of its size that is no smaller than that, and resized from there. Baseline files
+/// whose one scan has every component (all but a few) are decoded and handed on a row of blocks at
+/// a time.
+pub fn decode_as(d: Slice<u8>, how: base::How, other: u8, inout meta: base::Meta) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let mut f = file_new()
+  let mut s = Scan { n: 0, ci: [0, 0, 0], td: [0, 0, 0], ta: [0, 0, 0], ss: 0, se: 0, ah: 0, al: 0, units: 0, across: 0 }
+  let mut flows = false
+  let mut err = segments(d, inout f, how.fit, inout s, inout flows)
+  if err != base::ERR_OK {
+    f.drop()
+    return base::img_err(err)
+  }
+  let mut rs = begin(f, how, turn_of(f.turn, other))
+  let mut im = ops::sink_image(rs.sink)
+  if im.err == base::ERR_OK {
+    err = pixels(d, inout f, s, flows, inout rs, inout im)
+    if err != base::ERR_OK { im.err = err }
+  }
+  if im.err == base::ERR_OK {
+    meta.turn = turn_of(f.turn, other)
+    join_icc(d, f.icc.as_slice(), inout meta)
+  }
+  rs.drop()
+  f.drop()
+  im
+}
+
+pub fn decode_with(d: Slice<u8>, inout meta: base::Meta) -> base::Image with { Alloc, Unsafe, Ffi } {
+  decode_as(d, base::how_stored(), 1, inout meta)
+}
+
+// ---- writing ----
+
+const LUMA: [64]u8 = [
+  16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+  14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+  18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+  49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+]
+const CHROMA: [64]u8 = [
+  17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+  24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+]
+const AAN: [8]f32 = [1.0, 1.3870398, 1.306563, 1.1758756, 1.0, 0.78569496, 0.5411961, 0.27589938]
+
+// The forward DCT of one block in place (the AAN method, as in libjpeg's `jfdctflt`). Each output
+// is scaled by `AAN[row] * AAN[col] * 8`. This is one dimension of it, down the columns, as many at
+// a time as a vector holds; `turned` makes the rows columns.
+fn fdct_down(inout d: Buf<f32>) {
+  let lanes = f32xN::lanes()
+  let r2 = f32xN::splat(0.70710677)
+  let ka = f32xN::splat(0.38268343)
+  let kb = f32xN::splat(0.5411961)
+  let kc = f32xN::splat(1.306563)
+  let mut c: usize = 0
+  while c < 8 {
+    let s = d.as_slice()
+    if c > s.len || c + 4 > s.len || c + 12 > s.len || c + 20 > s.len || c + 28 > s.len || c + 36 > s.len || c + 44 > s.len || c + 52 > s.len || c + 60 > s.len { return }
+    let v0 = f32xN::load(s, c)
+    let v1 = f32xN::load(s, c + 8)
+    let v2 = f32xN::load(s, c + 16)
+    let v3 = f32xN::load(s, c + 24)
+    let v4 = f32xN::load(s, c + 32)
+    let v5 = f32xN::load(s, c + 40)
+    let v6 = f32xN::load(s, c + 48)
+    let v7 = f32xN::load(s, c + 56)
+    let t0 = v0.add(v7)
+    let t7 = v0.sub(v7)
+    let t1 = v1.add(v6)
+    let t6 = v1.sub(v6)
+    let t2 = v2.add(v5)
+    let t5 = v2.sub(v5)
+    let t3 = v3.add(v4)
+    let t4 = v3.sub(v4)
+    let t10 = t0.add(t3)
+    let t13 = t0.sub(t3)
+    let t11 = t1.add(t2)
+    let t12 = t1.sub(t2)
+    let z1 = t12.add(t13).mul(r2)
+    let a = t4.add(t5)
+    let b = t5.add(t6)
+    let e = t6.add(t7)
+    let z5 = a.sub(e).mul(ka)
+    let z2 = kb.mul(a).add(z5)
+    let z4 = kc.mul(e).add(z5)
+    let z3 = b.mul(r2)
+    let z11 = t7.add(z3)
+    let z13 = t7.sub(z3)
+    if c > d.len || c + 4 > d.len || c + 12 > d.len || c + 20 > d.len || c + 28 > d.len || c + 36 > d.len || c + 44 > d.len || c + 52 > d.len || c + 60 > d.len { return }
+    t10.add(t11).store(d, c)
+    z11.add(z4).store(d, c + 8)
+    t13.add(z1).store(d, c + 16)
+    z13.sub(z2).store(d, c + 24)
+    t10.sub(t11).store(d, c + 32)
+    z13.add(z2).store(d, c + 40)
+    t13.sub(z1).store(d, c + 48)
+    z11.sub(z4).store(d, c + 56)
+    c = c + lanes
+  }
+}
+
+// `from` with its rows for columns, in `to`.
+fn turned(from: usize, to: usize) with { Unsafe } {
+  let mut r: usize = 0
+  while r < 8 {
+    let f = from + r * 32
+    let t = to + r * 4
+    let ab = __mem_load_u64(f, 0)
+    let cd = __mem_load_u64(f + 8, 0)
+    let ef = __mem_load_u64(f + 16, 0)
+    let gh = __mem_load_u64(f + 24, 0)
+    __mem_store_u32(t, 0, ab as u32)
+    __mem_store_u32(t + 32, 0, (ab >> 32) as u32)
+    __mem_store_u32(t + 64, 0, cd as u32)
+    __mem_store_u32(t + 96, 0, (cd >> 32) as u32)
+    __mem_store_u32(t + 128, 0, ef as u32)
+    __mem_store_u32(t + 160, 0, (ef >> 32) as u32)
+    __mem_store_u32(t + 192, 0, gh as u32)
+    __mem_store_u32(t + 224, 0, (gh >> 32) as u32)
+    r = r + 1
+  }
+}
+
+// How many bits `v` needs.
+@inline
+fn bits_of(v: i32) -> u32 { 32 - base::clz_u32(if v < 0 { (-v) as u32 } else { v as u32 }) }
+
+linear struct Blocks {
+  /// 64 numbers whose rows are the block's columns, and 64 the right way round.
+  side: Buf<f32>,
+  d: Buf<f32>,
+  /// What a coefficient is multiplied by to quantise it, where it stands in the block: two tables.
+  recip: Buf<f32>,
+  coefs: Buf<i16>,
+  /// How often each symbol comes. Tables: 0 DC luma, 1 AC luma, 2 DC chroma, 3 AC chroma.
+  freq: Buf<u32>,
+  /// How many blocks there are so far, and each one's last coefficient that is not zero.
+  n: usize,
+  last: Buf<u8>,
+  pred: [4]i32,
+}
+
+impl Blocks {
+  fn drop(move self) with { Alloc } {
+    self.side.free(); self.d.free(); self.recip.free(); self.coefs.free(); self.freq.free(); self.last.free()
+  }
+}
+
+// The block in `b.side`, of component `c`: its coefficients quantised, and its symbols counted.
+fn block_done(inout b: Blocks, c: usize) with { Unsafe, Ffi } {
+  fdct_down(inout b.side)
+  turned(Ffi.slice_ptr(b.side.as_slice()) as usize, Ffi.slice_ptr(b.d.as_slice()) as usize)
+  fdct_down(inout b.d)
+  let t: usize = if c == 0 { 0 } else { 64 }
+  let from = b.n * 64
+  quantise(b.d.as_slice(), b.recip.as_slice(), t, inout b.coefs, from)
+  let at = (Ffi.slice_ptr(b.coefs.as_slice()) as usize) + from * 2
+  if from + 64 > b.coefs.len || b.n >= b.last.len || b.freq.len < 1024 { return }
+  let freq = (Ffi.slice_ptr(b.freq.as_slice()) as usize) + t * 32
+  let dc = coef(at, 0)
+  let s = bits_of(dc - b.pred[c & 3])
+  b.pred[c & 3] = dc
+  let f0 = freq + (s as usize) * 4
+  __mem_store_u32(f0, 0, rd(f0) + 1)
+  b.last[b.n] = count(at, freq + 1024) as u8
+  b.n = b.n + 1
+}
+
+fn quantise(d: Slice<f32>, recip: Slice<f32>, t: usize, inout coefs: Buf<i16>, to: usize) {
+  let mut k: usize = 0
+  while k < 64 {
+    let z = ZIG[k] as usize
+    let r = t + z
+    let o = to + k
+    if z < d.len && r < recip.len && o < coefs.len {
+      let v = d[z] * recip[r]
+      coefs[o] = (v + (if v < 0.0 { -0.5 } else { 0.5 })) as i32 as i16
+    }
+    k = k + 1
+  }
+}
+
+// The last of a block's coefficients that is not zero, or 0; those after the first are counted.
+fn count(at: usize, freq: usize) -> usize with { Unsafe, Ffi } {
+  let mut end: usize = 64
+  while end > 4 && __mem_load_u64(at + end * 2 - 8, 0) == 0 { end = end - 4 }
+  let mut last: usize = 0
+  let mut run: usize = 0
+  let mut k: usize = 1
+  while k < end {
+    let v = coef(at, k as u32)
+    if v == 0 {
+      run = run + 1
+    } else {
+      while run > 15 {
+        __mem_store_u32(freq + 960, 0, rd(freq + 960) + 1)
+        run = run - 16
+      }
+      let f = freq + ((run << 4) | (bits_of(v) as usize)) * 4
+      __mem_store_u32(f, 0, rd(f) + 1)
+      run = 0
+      last = k
+    }
+    k = k + 1
+  }
+  if last < 63 { __mem_store_u32(freq, 0, rd(freq) + 1) }
+  last
+}
+
+// A Huffman table for the 256 of `freq` from `at` on, as its segment of the file; and each value's
+// `code << 8 | length` to `codes`. No code is all ones, which JPEG forbids: a stand-in symbol takes
+// a code and is then left out.
+fn table(freq: Slice<u32>, at: usize, inout seg: Buf<u8>, inout codes: Buf<u32>) with { Alloc } {
+  let mut f = Buf<u32>::with_cap(257)
+  let end = at + 256
+  if at <= end && end <= freq.len { f.extend_slice(freq[at..end]) }
+  f.push(1)
+  let lens = fl::lengths(f.as_slice(), 16)
+  f.free()
+  let mut vals = Buf<u8>::new()
+  let mut code: u32 = 0
+  let mut len: usize = 1
+  while len <= 16 {
+    let mut n: u8 = 0
+    let mut s: usize = 0
+    while s < 256 {
+      if s < lens.len && (lens[s] as usize) == len {
+        n = n + 1
+        vals.push(s as u8)
+        if at + s < codes.len { codes[at + s] = (code << 8) | (len as u32) }
+        code = code + 1
+      }
+      s = s + 1
+    }
+    seg.push(n)
+    code = code << 1
+    len = len + 1
+  }
+  seg.extend_slice(vals.as_slice())
+  vals.free()
+  lens.free()
+}
+
+fn segment(inout out: Buf<u8>, marker: u8, body: Slice<u8>) with { Alloc } {
+  out.push(0xff)
+  out.push(marker)
+  base::push_u16_be(inout out, (body.len + 2) as u16)
+  out.extend_slice(body)
+}
+
+// Bits on their way to `at`, where there is room.
+struct Out {
+  at: usize,
+  acc: u64,
+  n: u32,
+}
+
+// Every whole byte of them, and a zero after each that is 0xFF.
+@noinline
+fn flush(inout o: Out) with { Unsafe } {
+  let mut at = o.at
+  let mut n = o.n
+  while n >= 8 {
+    n = n - 8
+    let v = ((o.acc >> n) & 255) as u8
+    __mem_store_u8(at, 0, v)
+    at = at + 1
+    if v == 0xff {
+      __mem_store_u8(at, 0, 0)
+      at = at + 1
+    }
+  }
+  o.n = n
+  o.at = at
+}
+
+// A code, then the `size` bits that go with it: 32 bits or fewer. (There are 31 or fewer left.)
+@inline
+fn put(inout o: Out, code: u32, v: i32, size: u32) with { Unsafe } {
+  let low = ((if v < 0 { v - 1 } else { v }) as u32) & ((1 << size) - 1)
+  let len = code & 255
+  o.acc = (((o.acc << (len as u64)) | ((code >> 8) as u64)) << (size as u64)) | (low as u64)
+  o.n = o.n + len + size
+  if o.n >= 32 { flush(inout o) }
+}
+
+// A block's symbols: `dc` and `ac` are its tables. (At most 416 bytes and 3 more.)
+fn write_block(inout o: Out, block: usize, last: usize, pred: i32, dc: usize, ac: usize) with { Unsafe, Ffi } {
+  let first = coef(block, 0) - pred
+  let s = bits_of(first)
+  put(inout o, rd(dc + (s as usize) * 4), first, s)
+  let mut run: usize = 0
+  let mut k: usize = 1
+  while k <= last {
+    let v = coef(block, k as u32)
+    if v == 0 {
+      run = run + 1
+    } else {
+      while run > 15 {
+        put(inout o, rd(ac + 960), 0, 0)
+        run = run - 16
+      }
+      let size = bits_of(v)
+      put(inout o, rd(ac + ((run << 4) | (size as usize)) * 4), v, size)
+      run = 0
+    }
+    k = k + 1
+  }
+  if last < 63 { put(inout o, rd(ac), 0, 0) }
+}
+
+// A square of the picture, `mcu` a side, in light and two colours. Transparent pixels are laid over
+// white; what is past the edge is as the edge is.
+fn square(im: base::Image, x0: usize, y0: usize, mcu: usize, inout l: [256]f32, inout cb: [256]f32, inout cr: [256]f32) {
+  if im.h == 0 || im.w == 0 { return }
+  let mut y: usize = 0
+  while y < mcu {
+    let row = base::min_usize(y0 + y, im.h - 1) * im.w
+    let mut x: usize = 0
+    while x < mcu {
+      let at = (row + base::min_usize(x0 + x, im.w - 1)) * 4
+      if at <= im.data.len && at + 4 <= im.data.len {
+        let v = im.data.load_u32_le(at)
+        let mut r = (v & 255) as f32
+        let mut g = ((v >> 8) & 255) as f32
+        let mut b = ((v >> 16) & 255) as f32
+        if (v >> 24) != 255 {
+          let a = ((v >> 24) as f32) / 255.0
+          r = 255.0 + (r - 255.0) * a
+          g = 255.0 + (g - 255.0) * a
+          b = 255.0 + (b - 255.0) * a
+        }
+        let i = (y * mcu + x) & 255
+        l[i] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+        cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b
+        cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b
+      }
+      x = x + 1
+    }
+    y = y + 1
+  }
+}
+
+// The 8 by 8 of `from` at `at`, its rows as columns.
+fn take(from: [256]f32, at: usize, wide: usize, inout side: Buf<f32>) {
+  let mut y: usize = 0
+  while y < 8 {
+    let mut x: usize = 0
+    while x < 8 {
+      let o = x * 8 + y
+      if o < side.len { side[o] = from[(at + y * wide + x) & 255] }
+      x = x + 1
+    }
+    y = y + 1
+  }
+}
+
+// The same of all of `from`, at half the size.
+fn take_half(from: [256]f32, inout side: Buf<f32>) {
+  let mut y: usize = 0
+  while y < 8 {
+    let mut x: usize = 0
+    while x < 8 {
+      let o = x * 8 + y
+      let i = y * 32 + x * 2
+      if o < side.len { side[o] = (from[i & 255] + from[(i + 1) & 255] + from[(i + 16) & 255] + from[(i + 17) & 255]) / 4.0 }
+      x = x + 1
+    }
+    y = y + 1
+  }
+}
+
+const ZEROS: [256]f32 = [0.0; 256]
+
+/// Baseline YCbCr at `quality` 1..=100; colour at half resolution below 90, full from there up;
+/// with a colour profile in APP2 segments, if there is one.
+pub fn encode_with(im: base::Image, quality_in: u32, has_icc: bool, icc: Slice<u8>, inout out: Buf<u8>) -> u32 with { Alloc, Unsafe, Ffi } {
+  let quality = if quality_in < 1 { 1 } else if quality_in > 100 { 100 } else { quality_in }
+  let scale: u32 = if quality < 50 && quality > 0 { 5000 / quality } else { 200 - 2 * quality }
+  let sub: usize = if quality < 90 { 2 } else { 1 }
+  let mcu = 8 * sub
+  let mx = base::div_ceil(im.w, mcu)
+  let my = base::div_ceil(im.h, mcu)
+  let blocks = mx * my * (sub * sub + 2)
+  let mut b = Blocks {
+    side: Buf<f32>::new(), d: Buf<f32>::new(), recip: Buf<f32>::new(), coefs: Buf<i16>::new(), freq: Buf<u32>::new(),
+    n: 0, last: base::bytes_zero(blocks), pred: [0, 0, 0, 0],
+  }
+  defer { b.drop() }
+  b.side.resize(64, 0.0)
+  b.d.resize(64, 0.0)
+  b.recip.resize(128, 0.0)
+  b.coefs.resize(blocks * 64, 0)
+  b.freq.resize(1024, 0)
+  // (In zigzag order, as the file has them.)
+  let mut quant = base::bytes_zero(128)
+  defer { quant.free() }
+  let mut k: usize = 0
+  while k < 128 {
+    let at = (ZIG[k & 63] & 63) as usize
+    let from = if k < 64 { LUMA[at & 63] } else { CHROMA[at & 63] }
+    let q = ((from as u32) * scale + 50) / 100
+    let q = if q < 1 { 1 } else if q > 255 { 255 } else { q }
+    if k < quant.len { quant[k] = q as u8 }
+    let r = (k & 64) + at
+    if r < b.recip.len { b.recip[r] = 1.0 / ((q as f32) * AAN[(at / 8) & 7] * AAN[at & 7] * 8.0) }
+    k = k + 1
+  }
+
+  // Pass one: every block's quantised coefficients, in zigzag order, and what symbols they need.
+  let mut l = ZEROS
+  let mut cb = ZEROS
+  let mut cr = ZEROS
+  let mut v: usize = 0
+  while v < my {
+    let mut u: usize = 0
+    while u < mx {
+      square(im, u * mcu, v * mcu, mcu, inout l, inout cb, inout cr)
+      if sub == 1 {
+        take(l, 0, 8, inout b.side); block_done(inout b, 0)
+        take(cb, 0, 8, inout b.side); block_done(inout b, 1)
+        take(cr, 0, 8, inout b.side); block_done(inout b, 2)
+      } else {
+        take(l, 0, 16, inout b.side); block_done(inout b, 0)
+        take(l, 8, 16, inout b.side); block_done(inout b, 0)
+        take(l, 128, 16, inout b.side); block_done(inout b, 0)
+        take(l, 136, 16, inout b.side); block_done(inout b, 0)
+        take_half(cb, inout b.side); block_done(inout b, 1)
+        take_half(cr, inout b.side); block_done(inout b, 2)
+      }
+      u = u + 1
+    }
+    v = v + 1
+  }
+
+  let mut seg = Buf<u8>::new()
+  defer { seg.free() }
+  out.push(0xff)
+  out.push(0xd8)
+  let jfif: [14]u8 = [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]
+  let mut i: usize = 0
+  while i < 14 { seg.push(jfif[i]); i = i + 1 }
+  segment(inout out, 0xe0, seg.as_slice())
+  if has_icc && icc.len > 0 {
+    // In pieces that fit a segment, each saying which it is and of how many.
+    let n = base::div_ceil(icc.len, 65519)
+    i = 0
+    while i < n {
+      let from = i * 65519
+      let to = base::min_usize(from + 65519, icc.len)
+      seg.clear()
+      seg.extend_slice("ICC_PROFILE")
+      seg.push(0)
+      seg.push((i + 1) as u8)
+      seg.push(n as u8)
+      if from <= to && to <= icc.len { seg.extend_slice(icc[from..to]) }
+      segment(inout out, 0xe2, seg.as_slice())
+      i = i + 1
+    }
+  }
+  i = 0
+  while i < 2 {
+    seg.clear()
+    seg.push(i as u8)
+    let from = i * 64
+    let to = from + 64
+    if from <= to && to <= quant.len { seg.extend_slice(quant.as_slice()[from..to]) }
+    segment(inout out, 0xdb, seg.as_slice())
+    i = i + 1
+  }
+  let s = ((sub << 4) | sub) as u8
+  let head: [15]u8 = [8, (im.h >> 8) as u8, im.h as u8, (im.w >> 8) as u8, im.w as u8, 3, 1, s, 0, 2, 0x11, 1, 3, 0x11, 1]
+  seg.clear()
+  i = 0
+  while i < 15 { seg.push(head[i]); i = i + 1 }
+  segment(inout out, 0xc0, seg.as_slice())
+  let mut codes = Buf<u32>::new()
+  defer { codes.free() }
+  codes.resize(1024, 0)
+  i = 0
+  while i < 4 {
+    seg.clear()
+    seg.push((((i % 2) << 4) | (i / 2)) as u8)
+    table(b.freq.as_slice(), i * 256, inout seg, inout codes)
+    segment(inout out, 0xc4, seg.as_slice())
+    i = i + 1
+  }
+  let start: [10]u8 = [3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]
+  seg.clear()
+  i = 0
+  while i < 10 { seg.push(start[i]); i = i + 1 }
+  segment(inout out, 0xda, seg.as_slice())
+
+  // Pass two: the symbols, written.
+  let tables = Ffi.slice_ptr(codes.as_slice()) as usize
+  let mut o = Out { at: 0, acc: 0, n: 0 }
+  let mut pred: [4]i32 = [0, 0, 0, 0]
+  let per = sub * sub + 2
+  let mut len = out.len
+  out.resize(len + blocks * 24 + 1024, 0)
+  let mut nth: usize = 0
+  i = 0
+  while i < b.n && i < b.last.len && i * 64 + 64 <= b.coefs.len {
+    if len + 1024 > out.len { out.resize(out.len * 2 + 1024, 0) }
+    let c = if nth + 3 > per { nth + 3 - per } else { 0 }
+    let block = (Ffi.slice_ptr(b.coefs.as_slice()) as usize) + i * 128
+    let t = tables + (if c == 0 { 0 } else { 2048 })
+    let begin_at = Ffi.slice_ptr(out.as_slice()) as usize
+    o.at = begin_at + len
+    write_block(inout o, block, b.last[i] as usize, pred[c & 3], t, t + 1024)
+    pred[c & 3] = coef(block, 0)
+    len = o.at - begin_at
+    nth = if nth + 1 == per { 0 } else { nth + 1 }
+    i = i + 1
+  }
+  if len + 1024 > out.len { out.resize(len + 1024, 0) }
+  let begin_at = Ffi.slice_ptr(out.as_slice()) as usize
+  o.at = begin_at + len
+  flush(inout o)
+  // Whatever is left of the last byte is filled with ones.
+  if o.n > 0 {
+    let pad = 8 - o.n
+    o.acc = (o.acc << (pad as u64)) | ((1 << (pad as u64)) - 1)
+    o.n = 8
+    flush(inout o)
+  }
+  out.resize(o.at - begin_at, 0)
+  out.push(0xff)
+  out.push(0xd9)
+  base::ERR_OK
+}

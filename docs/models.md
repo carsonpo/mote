@@ -2160,24 +2160,24 @@ Audit hidden` leaves one out ([agents.md](agents.md)).
 
 | What | Where |
 |---|---|
-| The declaration, hooks, `atomic` | `compiler/src/parse.rs`: `Parser::model`, `body`, `stmt`; `ast.rs`: `Model`, `Stmt::Atomic` |
-| What a declaration means, rules to data, the tables, `schema.lock`, the plan | `compiler/src/model.rs`: `read`, `rule`, `data`, `create`, `plan`, `Lock` |
-| The operations' types, filters, rows, options | `compiler/src/types.rs`: `Checker::model_call`, `model_filter`, `model_row`, `model_options`, `models` |
-| The calls written out: the engine, or a call to the back end | `compiler/src/emit.rs`: `Gen::model_call`, `model_checks`, `Stmt::Atomic` |
-| A write shown at once, `confirmed`, `pending(row)` | `compiler/src/emit.rs`: `at_once`, `shows_at_once`, the `Else` beside a write; `parse.rs` (`confirmed` before a call, and as a model's line); `model.rs`: `page_data`; `types.rs` (`H126`); `build.rs` (`MWS`, `writes=`); `runtime/page/writes.mote`: part `MW`; `runtime/page/rpc.mote`: `LVR`, `RPC`; `runtime/page/actions.mote`: `PD` ([internals.md](internals.md#a-write-shown-at-once)) |
-| The schema in the page and in `server/main.js`; the lock read and kept | `compiler/src/build.rs`: `finish`, `keep_lock` |
+| The declaration, hooks, `atomic` | `compiler-fl/parse_model.fl`, `parse.fl`, `parse_expr.fl`: `parse_model_in`, `parse_body`, `parse_stmt`; `ast.fl` |
+| What a declaration means, rules to data, the tables, `schema.lock`, the plan | `compiler-fl/model.fl`, `model_rules.fl`, `model_sql.fl`, `model_lock.fl`, `model_diff.fl`: `read_models`, `create_sql`, `Lock`, `plan_migration` |
+| The operations' types, filters, rows, options | `compiler-fl/ty_model.fl`, `ty_model_q.fl`: `model_call`, `model_filter`, `model_row`, `model_options` |
+| The calls written out: the engine, or a call to the back end | `compiler-fl/emit_ns_sys.fl`, `emit_expr.fl`: `emit_model_call`, `g_model_checks` |
+| A write shown at once, `confirmed`, `pending(row)` | `compiler-fl/emit_gen.fl`: `g_at_once`, `g_shows_at_once`, the `Else` beside a write; `parse.fl` (`confirmed` before a call, and as a model's line); `model_sql.fl`: `page_data`; `ty_expr.fl` (`H126`); `build_page.fl` (`MWS`), `build_prep.fl` (`writes=`); `runtime/page/writes.mote`: part `MW`; `runtime/page/rpc.mote`: `LVR`, `RPC`; `runtime/page/actions.mote`: `PD` ([internals.md](internals.md#a-write-shown-at-once)) |
+| The schema in the page and in `server/main.js`; the lock read and kept | `compiler-fl/build.fl`: `finish`; `build_types.fl`: `keep_lock` |
 | The engine: an operation to SQL, rules, checks, turns | `runtime/shared/model.mote`: parts `MD`, `MDM`, `MDK` |
 | The page's side: its SQLite, resources that follow, the other windows | `runtime/page/model.mote`: part `MX` (`modelDone`, `modelHear`); `runtime/page/storage.mote`: part `SQ` (`take`, `rest`, `begin`, `end`) |
 | The back end's side: who is asking, hooks, `live` values, the door | `runtime/server/model.mote`: parts `MX`, `MDD`; `runtime/server/serve.mote`: `VAL` (`x`, `f`, `e`) |
 | A kept read brought up to date by rows | `runtime/server/model.mote`: `modelTell`, `rowsPlan`, `rowFor`, `rowsSend`; `runtime/page/rpc.mote`: part `LVR` (`rowsApply`); `runtime/shared/model.mote`: `MDM` (`rowMatches`, `valueOrder`) |
 | Reads beside a block: the reading connection, one snapshot a read | `runtime/server/model.mote`: `modelOpen` (the pragmas), `modelApart`, `modelRun`; `runtime/shared/model.mote`: `modelOp`, `act` (`env.aside`) |
-| `T.take` | `runtime/shared/model.mote`: `act`, `rowsFor`; `compiler/src/types.rs`: `Checker::model_call` |
-| `caller.page` | `compiler/src/parse.rs` (a hook's last parameter); `runtime/shared/model.mote`: `addRow`, `changeRow`, `removeRow` (`page` on each change); `runtime/server/model.mote`: `modelDone` |
-| A model with a component's name, on the back end | `compiler/src/emit.rs`: `find_server`, `Gen::model_recv` |
-| Rules that name fields | `compiler/src/model.rs`: `read` (`changes`); `runtime/shared/model.mote`: `changeSql` |
+| `T.take` | `runtime/shared/model.mote`: `act`, `rowsFor`; `compiler-fl/ty_model.fl`: `model_call` |
+| `caller.page` | `compiler-fl/parse.fl` (a hook's last parameter); `runtime/shared/model.mote`: `addRow`, `changeRow`, `removeRow` (`page` on each change); `runtime/server/model.mote`: `modelDone` |
+| A model with a component's name, on the back end | `compiler-fl/emit_off.fl`, `emit_gen.fl`: `find_server`, `g_model_recv` |
+| Rules that name fields | `compiler-fl/model.fl`: `read_models` (`changes`); `runtime/shared/model.mote`: `changeSql` |
 | Files: kept, taken by a row, served, swept | `runtime/server/files.mote`: part `FILE`; `runtime/page/rpc.mote`: part `FUP`; `runtime/shared/model.mote`: `withUrls`, `addRow`, `changeRow`, `removeRow` |
-| Hidden fields left out of what a `server fn` returns | `compiler/src/types.rs`: `hide_plan`; `runtime/server/serve.mote`: `shown` (`SHW`) |
-| Full-text search | `compiler/src/model.rs`: `read` (`fulltext`), `fulltext_sql`, `plan`; `compiler/src/types.rs`: `Checker::model_call`, `search_options`, `hiding`; `runtime/shared/model.mote`: part `MDQ` (what is typed, made into what the index is asked), `searched`, `searchCounted`, `searchRank`, `searchFrom`; `runtime/server/model.mote`: `modelDoor` |
-| A `private` field | `compiler/src/model.rs`: `read`, `table` (`priv`); `runtime/shared/model.mote`: `fromRow`, `shownRow`, `filterSql`, `orderOf`, `follow`; `runtime/server/serve.mote`: `shown` (`?name`) |
-| `mote migrate` | `compiler/src/main.rs` |
-| Recorded behaviour | `tests/models`, `tests/tabs` (two windows at once), `tests/models_server`, `tests/backend3` (with `tests/backend3.real.mjs`: what someone hostile is told), `tests/engine_scale` (with `tests/engine_scale.real.mjs`: several callers at once), `tests/fulltext_server` (search, with `tests/fulltext_server.real.mjs`), `examples/slick`; `compiler/src/tests_model.rs`, `tests_engine_more.rs`, `tests_fulltext.rs` |
+| Hidden fields left out of what a `server fn` returns | `compiler-fl/ty_hide.fl`: `c_hide_plan`; `runtime/server/serve.mote`: `shown` (`SHW`) |
+| Full-text search | `compiler-fl/model.fl`, `model_sql.fl`: `read_models` (`fulltext`), `fulltext_sql`, `plan`; `compiler-fl/ty_model.fl`, `ty_model_q.fl`, `ty_hide.fl`: `model_call`, `search_options`, `c_hide_plan`; `runtime/shared/model.mote`: part `MDQ` (what is typed, made into what the index is asked), `searched`, `searchCounted`, `searchRank`, `searchFrom`; `runtime/server/model.mote`: `modelDoor` |
+| A `private` field | `compiler-fl/model.fl`: `read_models` (`priv`); `runtime/shared/model.mote`: `fromRow`, `shownRow`, `filterSql`, `orderOf`, `follow`; `runtime/server/serve.mote`: `shown` (`?name`) |
+| `mote migrate` | `compiler-fl/main.fl` |
+| Recorded behaviour | `tests/models`, `tests/tabs` (two windows at once), `tests/models_server`, `tests/backend3` (with `tests/backend3.real.mjs`: what someone hostile is told), `tests/engine_scale` (with `tests/engine_scale.real.mjs`: several callers at once), `tests/fulltext_server` (search, with `tests/fulltext_server.real.mjs`), `examples/slick`; `tests/programs.mjs` |

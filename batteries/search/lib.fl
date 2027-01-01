@@ -1,0 +1,1608 @@
+// Search battery:
+// BM25F ranking over multiple segments, prefix/phrase/field queries, merge, marks.
+//
+// Exports (via pkg:rt/rt.fl + this module):
+//   reset(), alloc(n), out_ptr(), out_len()
+//   index(data: Slice<u8>) -> u32
+//   check(ptr: usize, len: usize) -> u32
+//   count(ptr: usize, len: usize) -> u32
+//   query(table: usize, n: usize, rm: Slice<u8>, q: Slice<u8>, opts: Slice<u8>) -> u32
+//   join(table: usize, n: usize, rm: Slice<u8>) -> u32
+//   mark(t: Slice<u8>, q: Slice<u8>, f: Slice<u8>, prefix: u32) -> u32
+//   top() -> usize
+//   back_to(at: usize)
+
+use "pkg:rt/num.fl"
+use "pkg:rt/rt.fl"
+use "./text.fl" as text
+use "./seg.fl" as seg
+
+const K1: f64 = 1.2
+const B_PARAM: f64 = 0.75
+const LN_2: f64 = 0.693147180559945309417232121458176568
+
+fn ln_f64(x: f64) -> f64 {
+  let bits = f64_to_bits(x)
+  let e = (((bits >> 52) & 0x7ff) as i64) - 1023
+  let m = f64_from_bits((bits & 0x000fffffffffffff) | 0x3ff0000000000000)
+  let y = (m - 1.0) / (m + 1.0)
+  let y2 = y * y
+  let mut term = y
+  let mut sum: f64 = 0.0
+  let mut k: f64 = 1.0
+  while k < 40.0 {
+    sum = sum + term / k
+    term = term * y2
+    k = k + 2.0
+  }
+  (e as f64) * LN_2 + 2.0 * sum
+}
+
+// ---- Options, removed IDs, segment table, field union ----
+
+linear struct Options {
+  ok: bool,
+  limit: usize,
+  prefix: bool,
+  all: bool,
+  w_data: Buf<u8>,
+  w_off: Buf<usize>,
+  w_len: Buf<usize>,
+  w_val: Buf<f64>,
+}
+
+impl Options {
+  fn drop(move self) with { Alloc } {
+    self.w_data.free()
+    self.w_off.free()
+    self.w_len.free()
+    self.w_val.free()
+  }
+}
+
+fn s_u8(d: Slice<u8>, at: usize) -> u8 {
+  if at < d.len { return d[at] }
+  0
+}
+
+fn s_u32(d: Slice<u8>, at: usize) -> u32 {
+  if at <= d.len && at + 4 <= d.len { return d.load_u32_le(at) }
+  0
+}
+
+fn q_term(q: text::Query, idx: usize) -> text::QTerm {
+  if idx < q.terms.len { return q.terms[idx] }
+  text::QTerm { off: 0, len: 0, place: 0 }
+}
+
+fn parse_options(d: Slice<u8>) -> Options with { Alloc } {
+  let mut w_data = Buf<u8>::new()
+  let mut w_off = Buf<usize>::new()
+  let mut w_len = Buf<usize>::new()
+  let mut w_val = Buf<f64>::new()
+  if d.len < 7 {
+    return Options { ok: false, limit: 0, prefix: false, all: false, w_data: w_data, w_off: w_off, w_len: w_len, w_val: w_val }
+  }
+  let limit = s_u32(d, 0) as usize
+  let prefix = s_u8(d, 4) != 0
+  let all = s_u8(d, 5) != 0
+  let nw = s_u8(d, 6) as usize
+  let mut at: usize = 7
+  let mut i: usize = 0
+  while i < nw {
+    if at >= d.len {
+      return Options { ok: false, limit: 0, prefix: false, all: false, w_data: w_data, w_off: w_off, w_len: w_len, w_val: w_val }
+    }
+    let l = d[at] as usize
+    if at + 9 + l > d.len {
+      return Options { ok: false, limit: 0, prefix: false, all: false, w_data: w_data, w_off: w_off, w_len: w_len, w_val: w_val }
+    }
+    let off = w_data.len
+    let mut k: usize = 0
+    while k < l {
+      let idx = at + 1 + k
+      if idx < d.len { w_data.push(d[idx]) }
+      k = k + 1
+    }
+    let f_at = at + 1 + l
+    let lo = s_u32(d, f_at) as u64
+    let hi = s_u32(d, f_at + 4) as u64
+    let w = f64_from_bits((lo & 0xffffffff) | ((hi & 0xffffffff) << 32))
+    w_off.push(off)
+    w_len.push(l)
+    w_val.push(w)
+    at = at + 9 + l
+    i = i + 1
+  }
+  Options { ok: true, limit: limit, prefix: prefix, all: all, w_data: w_data, w_off: w_off, w_len: w_len, w_val: w_val }
+}
+
+fn read_segments(table: usize, n: usize) -> Option<Buf<seg::Seg>> with { Alloc, Ffi } {
+  let mut out = Buf<seg::Seg>::with_cap(n)
+  let base = table as u64
+  let mut i: usize = 0
+  while i < n {
+    let ptr = (Ffi.read_u32(base + ((i * 8) as u64)) & 0xffffffff) as u64
+    let slen = (Ffi.read_u32(base + ((i * 8 + 4) as u64)) & 0xffffffff) as usize
+    let s = seg::seg_read_mem(ptr, slen)
+    if !s.ok {
+      out.free()
+      return Option::None
+    }
+    out.push(s)
+    i = i + 1
+  }
+  Option::Some(out)
+}
+
+struct RmSpan {
+  off: usize,
+  len: usize,
+}
+
+fn cmp_slice_span(d: Slice<u8>, a: RmSpan, b: RmSpan) -> i32 {
+  let n = if a.len < b.len { a.len } else { b.len }
+  let mut i: usize = 0
+  while i < n {
+    let ai = a.off + i
+    let bi = b.off + i
+    if ai >= d.len || bi >= d.len { break }
+    if d[ai] < d[bi] { return -1 }
+    if d[ai] > d[bi] { return 1 }
+    i = i + 1
+  }
+  if a.len < b.len { return -1 }
+  if a.len > b.len { return 1 }
+  0
+}
+
+fn parse_removed(d: Slice<u8>) -> Buf<RmSpan> with { Alloc } {
+  let mut out = Buf<RmSpan>::new()
+  if d.len < 4 { return out }
+  let n = s_u32(d, 0) as usize
+  let mut at: usize = 4
+  let mut i: usize = 0
+  while i < n {
+    if at + 4 > d.len { break }
+    let l = s_u32(d, at) as usize
+    if at + 4 + l > d.len { break }
+    out.push(RmSpan { off: at + 4, len: l })
+    at = at + 4 + l
+    i = i + 1
+  }
+  // Sort ascending (mergesort)
+  let m = out.len
+  if m > 1 {
+    let mut tmp = Buf<RmSpan>::with_cap(m)
+    i = 0
+    while i < m { tmp.push(out[i]); i = i + 1 }
+    let mut width: usize = 1
+    while width < m {
+      let mut left: usize = 0
+      while left < m {
+        let mid = if left + width < m { left + width } else { m }
+        let right = if left + 2 * width < m { left + 2 * width } else { m }
+        let mut a = left
+        let mut b = mid
+        let mut o = left
+        while a < mid && b < right && a < out.len && b < out.len && o < tmp.len {
+          if cmp_slice_span(d, out[a], out[b]) <= 0 {
+            tmp[o] = out[a]; a = a + 1
+          } else {
+            tmp[o] = out[b]; b = b + 1
+          }
+          o = o + 1
+        }
+        while a < mid && a < out.len && o < tmp.len { tmp[o] = out[a]; a = a + 1; o = o + 1 }
+        while b < right && b < out.len && o < tmp.len { tmp[o] = out[b]; b = b + 1; o = o + 1 }
+        left = left + 2 * width
+      }
+      i = 0
+      while i < m && i < tmp.len && i < out.len { out[i] = tmp[i]; i = i + 1 }
+      width = width * 2
+    }
+    tmp.free()
+  }
+  out
+}
+
+fn removed_has(rm_data: Slice<u8>, rm: Slice<RmSpan>, id: seg::MemSpan) -> bool with { Ffi } {
+  let mut lo: usize = 0
+  let mut hi = rm.len
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if mid >= rm.len { break }
+    let r = rm[mid]
+    let c = seg::cmp_mem_slice(id, rm_data, r.off, r.len)
+    if c > 0 { lo = mid + 1 }
+    else if c < 0 { hi = mid }
+    else { return true }
+  }
+  false
+}
+
+fn is_gone(segs: Slice<seg::Seg>, si: usize, doc: usize, rm_data: Slice<u8>, rm: Slice<RmSpan>) -> bool with { Ffi } {
+  if si >= segs.len { return true }
+  let id = seg::seg_id(segs[si], doc)
+  if removed_has(rm_data, rm, id) { return true }
+  let mut j = si + 1
+  while j < segs.len {
+    if seg::seg_has_id(segs[j], id) { return true }
+    j = j + 1
+  }
+  false
+}
+
+linear struct FieldUnion {
+  n_data: Buf<u8>,
+  n_off: Buf<usize>,
+  n_len: Buf<usize>,
+  n_tot: Buf<u64>,
+  // Flat seg-to-global field map: seg_map[si * 8 + fi]
+  seg_map: Buf<usize>,
+}
+
+impl FieldUnion {
+  fn drop(move self) with { Alloc } {
+    self.n_data.free()
+    self.n_off.free()
+    self.n_len.free()
+    self.n_tot.free()
+    self.seg_map.free()
+  }
+}
+
+fn build_field_union(segs: Slice<seg::Seg>) -> FieldUnion with { Alloc, Ffi } {
+  let mut n_data = Buf<u8>::new()
+  let mut n_off = Buf<usize>::new()
+  let mut n_len = Buf<usize>::new()
+  let mut n_tot = Buf<u64>::new()
+  let mut seg_map = Buf<usize>::zeros(segs.len * 8)
+  let mut tmp = Buf<u8>::new()
+  defer { tmp.free() }
+  let mut si: usize = 0
+  while si < segs.len {
+    let s = segs[si]
+    let mut at = s.fields_off
+    let mut fi: usize = 0
+    while fi < s.f {
+      if at >= s.len { break }
+      let nl = seg::seg_u8(s, at) as usize
+      tmp.clear()
+      let mut k: usize = 0
+      while k < nl {
+        tmp.push(seg::seg_u8(s, at + 1 + k))
+        k = k + 1
+      }
+      let total = seg::seg_u64(s, at + 1 + nl)
+      at = at + 9 + nl
+      let mut found: i32 = -1
+      let mut gi: usize = 0
+      while gi < n_off.len && gi < n_len.len {
+        if text::slice_eq(n_data.as_slice(), n_off[gi], n_len[gi], tmp.as_slice(), 0, tmp.len) {
+          found = gi as i32
+          break
+        }
+        gi = gi + 1
+      }
+      let gidx: usize = if found >= 0 {
+        found as usize
+      } else {
+        let off = n_data.len
+        n_data.extend_slice(tmp.as_slice())
+        n_off.push(off)
+        n_len.push(tmp.len)
+        n_tot.push(0)
+        n_off.len - 1
+      }
+      if gidx < n_tot.len { n_tot[gidx] = n_tot[gidx] + total }
+      let midx = si * 8 + fi
+      if midx < seg_map.len { seg_map[midx] = gidx }
+      fi = fi + 1
+    }
+    si = si + 1
+  }
+  FieldUnion { n_data: n_data, n_off: n_off, n_len: n_len, n_tot: n_tot, seg_map: seg_map }
+}
+
+// ---- Matching & Scoring (BM25F) ----
+
+fn sort_u32(inout arr: Buf<u32>) with { Alloc } {
+  let n = arr.len
+  if n <= 1 { return }
+  let mut tmp = Buf<u32>::zeros(n)
+  let mut width: usize = 1
+  while width < n {
+    let mut left: usize = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + 2 * width < n { left + 2 * width } else { n }
+      let mut a = left
+      let mut b = mid
+      let mut o = left
+      while a < mid && b < right && a < arr.len && b < arr.len && o < tmp.len {
+        if arr[a] <= arr[b] { tmp[o] = arr[a]; a = a + 1 }
+        else { tmp[o] = arr[b]; b = b + 1 }
+        o = o + 1
+      }
+      while a < mid && a < arr.len && o < tmp.len { tmp[o] = arr[a]; a = a + 1; o = o + 1 }
+      while b < right && b < arr.len && o < tmp.len { tmp[o] = arr[b]; b = b + 1; o = o + 1 }
+      left = left + 2 * width
+    }
+    let mut i: usize = 0
+    while i < n && i < tmp.len && i < arr.len { arr[i] = tmp[i]; i = i + 1 }
+    width = width * 2
+  }
+  tmp.free()
+}
+
+/// Rust's `binary_search(..).is_ok()`, step for step (what is searched may be out of order, in a
+/// broken segment).
+fn bsearch_u32(arr: Slice<u32>, start: usize, len: usize, want: u32) -> bool {
+  if len == 0 { return false }
+  let mut size = len
+  let mut base = start
+  while size > 1 {
+    let half = size / 2
+    let mid = base + half
+    if mid < arr.len && arr[mid] <= want { base = mid }
+    size = size - half
+  }
+  base < arr.len && arr[base] == want
+}
+
+struct DocScore {
+  doc: u32,
+  g: f64,
+}
+
+fn apply_doc_tf(
+  s: seg::Seg,
+  base: usize,
+  doc: u32,
+  tf: [8]u32,
+  nf: usize,
+  w: [8]f64,
+  bl: [8]f64,
+  direct: bool,
+  direct_idf: f64,
+  inout score: Buf<f64>,
+  inout hits: Buf<u8>,
+  inout found: Buf<DocScore>,
+) with { Alloc, Ffi } {
+  let mut t: f64 = 0.0
+  let mut i: usize = 0
+  while i < nf && i < 8 {
+    if tf[i] != 0 {
+      let norm = if bl[i] > 0.0 { 1.0 - B_PARAM + bl[i] * (seg::seg_length(s, doc as usize, i) as f64) } else { 1.0 }
+      t = t + w[i] * (tf[i] as f64) / norm
+    }
+    i = i + 1
+  }
+  let g = t * (K1 + 1.0) / (t + K1)
+  let d = base + (doc as usize)
+  if direct {
+    if d < score.len { score[d] = score[d] + direct_idf * g }
+    if d < hits.len && hits[d] < 255 { hits[d] = hits[d] + 1 }
+  } else {
+    found.push(DocScore { doc: d as u32, g: g })
+  }
+}
+
+fn match_clause_seg(
+  s: seg::Seg,
+  si: usize,
+  base: usize,
+  c: text::Clause,
+  q: text::Query,
+  fu: FieldUnion,
+  w: [8]f64,
+  bl: [8]f64,
+  direct: bool,
+  direct_idf: f64,
+  inout scratch: Buf<u32>,
+  inout score: Buf<f64>,
+  inout hits: Buf<u8>,
+  inout found: Buf<DocScore>,
+) with { Alloc, Ffi } {
+  let nf = if s.f < 8 { s.f } else { 8 }
+  let mut keep = [true; 8]
+  if c.has_field {
+    let mut i: usize = 0
+    while i < nf && i < 8 {
+      let midx = si * 8 + i
+      let g = if midx < fu.seg_map.len { fu.seg_map[midx] } else { 0 }
+      if g < fu.n_off.len && g < fu.n_len.len {
+        keep[i] = text::slice_eq(fu.n_data.as_slice(), fu.n_off[g], fu.n_len[g], q.data.as_slice(), c.field_off, c.field_len)
+      } else {
+        keep[i] = false
+      }
+      i = i + 1
+    }
+  }
+  let mut tf = [0 as u32; 8]
+  if c.what == text::WHAT_WORD {
+    if c.term_start >= q.terms.len { return }
+    let wt = q_term(q, c.term_start)
+    if let Option::Some(tidx) = seg::seg_find(s, q.data.as_slice(), wt.off, wt.len) {
+      let mut cur = seg::seg_cursor(s, tidx)
+      while seg::cursor_next(inout cur) {
+        let mut any = false
+        let mut i: usize = 0
+        while i < nf && i < 8 {
+          tf[i] = if keep[i] { seg::cursor_tf(cur, i) } else { 0 }
+          if tf[i] > 0 { any = true }
+          i = i + 1
+        }
+        cur.positions_read = true
+        if any {
+          apply_doc_tf(s, base, cur.doc, tf, nf, w, bl, direct, direct_idf, inout score, inout hits, inout found)
+        }
+      }
+    }
+    return
+  }
+  if c.what == text::WHAT_PREFIX {
+    if c.term_start >= q.terms.len { return }
+    let pt = q_term(q, c.term_start)
+    let rng = seg::seg_starting(s, q.data.as_slice(), pt.off, pt.len)
+    if rng.a == rng.b { return }
+    if rng.b - rng.a == 1 {
+      let mut cur = seg::seg_cursor(s, rng.a)
+      while seg::cursor_next(inout cur) {
+        let mut any = false
+        let mut i: usize = 0
+        while i < nf && i < 8 {
+          tf[i] = if keep[i] { seg::cursor_tf(cur, i) } else { 0 }
+          if tf[i] > 0 { any = true }
+          i = i + 1
+        }
+        cur.positions_read = true
+        if any {
+          apply_doc_tf(s, base, cur.doc, tf, nf, w, bl, direct, direct_idf, inout score, inout hits, inout found)
+        }
+      }
+      return
+    }
+    let need = s.n * s.f
+    scratch.clear()
+    scratch.resize(need, 0)
+    let mut seen = Buf<u32>::new()
+    defer { seen.free() }
+    let mut ti = rng.a
+    while ti < rng.b {
+      let mut cur = seg::seg_cursor(s, ti)
+      while seg::cursor_next(inout cur) {
+        cur.positions_read = true
+        let dbase = (cur.doc as usize) * s.f
+        let mut fresh = true
+        let mut i: usize = 0
+        while i < s.f {
+          let idx = dbase + i
+          if idx < scratch.len && scratch[idx] != 0 { fresh = false }
+          i = i + 1
+        }
+        let mut any = false
+        i = 0
+        while i < nf && i < 8 {
+          let ctf = seg::cursor_tf(cur, i)
+          if keep[i] && ctf > 0 {
+            let idx = dbase + i
+            if idx < scratch.len {
+              scratch[idx] = scratch[idx] + ctf
+              any = true
+            }
+          }
+          i = i + 1
+        }
+        if fresh && any { seen.push(cur.doc) }
+      }
+      ti = ti + 1
+    }
+    sort_u32(inout seen)
+    let mut si_d: usize = 0
+    while si_d < seen.len {
+      let doc = seen[si_d]
+      let dbase = (doc as usize) * s.f
+      let mut i: usize = 0
+      while i < nf && i < 8 {
+        let idx = dbase + i
+        tf[i] = if idx < scratch.len { scratch[idx] } else { 0 }
+        i = i + 1
+      }
+      apply_doc_tf(s, base, doc, tf, nf, w, bl, direct, direct_idf, inout score, inout hits, inout found)
+      si_d = si_d + 1
+    }
+    return
+  }
+
+  // Phrase
+  let nw = c.term_count
+  if nw == 0 { return }
+  let mut curs = Buf<seg::Cursor>::with_cap(nw)
+  defer { curs.free() }
+  let mut wi: usize = 0
+  while wi < nw {
+    let tidx_q = c.term_start + wi
+    if tidx_q >= q.terms.len { return }
+    let wt = q.terms[tidx_q]
+    if let Option::Some(ti) = seg::seg_find(s, q.data.as_slice(), wt.off, wt.len) {
+      curs.push(seg::seg_cursor(s, ti))
+    } else {
+      return
+    }
+    wi = wi + 1
+  }
+  let mut all_pos = Buf<u32>::new()
+  let mut pos_off = Buf<usize>::zeros(nw * 8)
+  let mut pos_len = Buf<usize>::zeros(nw * 8)
+  let mut one_pos = Buf<u32>::new()
+  defer {
+    all_pos.free()
+    pos_off.free()
+    pos_len.free()
+    one_pos.free()
+  }
+  let mut doc: u32 = 0
+  let mut done = false
+  while !done {
+    let mut k: usize = 0
+    while k < curs.len {
+      let mut cur = curs[k]
+      let ok = seg::cursor_to(inout cur, doc)
+      curs[k] = cur
+      if !ok {
+        done = true
+        break
+      }
+      if cur.doc > doc {
+        doc = cur.doc
+        k = 0
+        continue
+      }
+      k = k + 1
+    }
+    if done { break }
+    let mut i: usize = 0
+    while i < 8 { tf[i] = 0; i = i + 1 }
+    let mut both: u8 = 0xff
+    k = 0
+    while k < curs.len {
+      both = both & curs[k].mask
+      k = k + 1
+    }
+    let mut any = false
+    if both != 0 {
+      all_pos.clear()
+      k = 0
+      while k < curs.len {
+        let mut cur = curs[k]
+        let mut loff = [0 as usize; 8]
+        let mut llen = [0 as usize; 8]
+        seg::cursor_positions(inout cur, inout one_pos, inout loff, inout llen)
+        curs[k] = cur
+        let base_p = all_pos.len
+        let mut pi: usize = 0
+        while pi < one_pos.len { all_pos.push(one_pos[pi]); pi = pi + 1 }
+        let mut fi: usize = 0
+        while fi < 8 {
+          let idx = k * 8 + fi
+          if idx < pos_off.len && idx < pos_len.len {
+            pos_off[idx] = base_p + loff[fi]
+            pos_len[idx] = llen[fi]
+          }
+          fi = fi + 1
+        }
+        k = k + 1
+      }
+      let base_q = q_term(q, c.term_start).place
+      let mut fi: usize = 0
+      while fi < nf && fi < 8 {
+        if (both & ((1 as u8) << (fi as u8))) != 0 && keep[fi] {
+          let o0 = if fi < pos_off.len { pos_off[fi] } else { 0 }
+          let l0 = if fi < pos_len.len { pos_len[fi] } else { 0 }
+          let mut count: u32 = 0
+          let mut pi: usize = 0
+          while pi < l0 {
+            let p_idx = o0 + pi
+            let p = if p_idx < all_pos.len { all_pos[p_idx] } else { 0 }
+            let mut ok_all = true
+            let mut wk: usize = 1
+            while wk < nw {
+              let qt_idx = c.term_start + wk
+              let q_place = if qt_idx < q.terms.len { q.terms[qt_idx].place } else { 0 }
+              let want = (p as i64) + ((q_place as i64) - (base_q as i64))
+              let oi = wk * 8 + fi
+              let ok_o = if oi < pos_off.len { pos_off[oi] } else { 0 }
+              let ok_l = if oi < pos_len.len { pos_len[oi] } else { 0 }
+              if want < 0 || !bsearch_u32(all_pos.as_slice(), ok_o, ok_l, want as u32) {
+                ok_all = false
+                break
+              }
+              wk = wk + 1
+            }
+            if ok_all { count = count + 1 }
+            pi = pi + 1
+          }
+          tf[fi] = count
+          if count > 0 { any = true }
+        }
+        fi = fi + 1
+      }
+    }
+    if any {
+      apply_doc_tf(s, base, doc, tf, nf, w, bl, direct, direct_idf, inout score, inout hits, inout found)
+    }
+    doc = doc + 1
+  }
+}
+
+fn where_in_seg(
+  s: seg::Seg,
+  si: usize,
+  c: text::Clause,
+  q: text::Query,
+  doc: u32,
+  fu: FieldUnion,
+  inout f0: Buf<u32>,
+  inout f1: Buf<u32>,
+  inout f2: Buf<u32>,
+  inout f3: Buf<u32>,
+  inout f4: Buf<u32>,
+  inout f5: Buf<u32>,
+  inout f6: Buf<u32>,
+  inout f7: Buf<u32>,
+) with { Alloc, Ffi } {
+  let nf = if s.f < 8 { s.f } else { 8 }
+  let mut keep = [true; 8]
+  if c.has_field {
+    let mut i: usize = 0
+    while i < nf && i < 8 {
+      let midx = si * 8 + i
+      let g = if midx < fu.seg_map.len { fu.seg_map[midx] } else { 0 }
+      if g < fu.n_off.len && g < fu.n_len.len {
+        keep[i] = text::slice_eq(fu.n_data.as_slice(), fu.n_off[g], fu.n_len[g], q.data.as_slice(), c.field_off, c.field_len)
+      } else {
+        keep[i] = false
+      }
+      i = i + 1
+    }
+  }
+  let mut one_pos = Buf<u32>::new()
+  defer { one_pos.free() }
+  let mut loff = [0 as usize; 8]
+  let mut llen = [0 as usize; 8]
+
+  if c.what == text::WHAT_WORD {
+    if c.term_start >= q.terms.len { return }
+    let wt = q_term(q, c.term_start)
+    if let Option::Some(tidx) = seg::seg_find(s, q.data.as_slice(), wt.off, wt.len) {
+      let mut cur = seg::seg_cursor(s, tidx)
+      if seg::cursor_to(inout cur, doc) && cur.doc == doc {
+        seg::cursor_positions(inout cur, inout one_pos, inout loff, inout llen)
+        let mut fi: usize = 0
+        while fi < nf && fi < 8 {
+          if keep[fi] {
+            let mut k: usize = 0
+            while k < llen[fi] {
+              let idx = loff[fi] + k
+              if idx < one_pos.len {
+                let pv = one_pos[idx]
+                if fi == 0 { f0.push(pv) }
+                else if fi == 1 { f1.push(pv) }
+                else if fi == 2 { f2.push(pv) }
+                else if fi == 3 { f3.push(pv) }
+                else if fi == 4 { f4.push(pv) }
+                else if fi == 5 { f5.push(pv) }
+                else if fi == 6 { f6.push(pv) }
+                else { f7.push(pv) }
+              }
+              k = k + 1
+            }
+          }
+          fi = fi + 1
+        }
+      }
+    }
+    return
+  }
+
+  if c.what == text::WHAT_PREFIX {
+    if c.term_start >= q.terms.len { return }
+    let pt = q_term(q, c.term_start)
+    let rng = seg::seg_starting(s, q.data.as_slice(), pt.off, pt.len)
+    let mut ti = rng.a
+    while ti < rng.b {
+      let mut cur = seg::seg_cursor(s, ti)
+      if seg::cursor_to(inout cur, doc) && cur.doc == doc {
+        seg::cursor_positions(inout cur, inout one_pos, inout loff, inout llen)
+        let mut fi: usize = 0
+        while fi < nf && fi < 8 {
+          if keep[fi] {
+            let mut k: usize = 0
+            while k < llen[fi] {
+              let idx = loff[fi] + k
+              if idx < one_pos.len {
+                let pv = one_pos[idx]
+                if fi == 0 { f0.push(pv) }
+                else if fi == 1 { f1.push(pv) }
+                else if fi == 2 { f2.push(pv) }
+                else if fi == 3 { f3.push(pv) }
+                else if fi == 4 { f4.push(pv) }
+                else if fi == 5 { f5.push(pv) }
+                else if fi == 6 { f6.push(pv) }
+                else { f7.push(pv) }
+              }
+              k = k + 1
+            }
+          }
+          fi = fi + 1
+        }
+      }
+      ti = ti + 1
+    }
+    return
+  }
+
+  // Phrase
+  let nw = c.term_count
+  if nw == 0 { return }
+  let mut all_pos = Buf<u32>::new()
+  let mut pos_off = Buf<usize>::zeros(nw * 8)
+  let mut pos_len = Buf<usize>::zeros(nw * 8)
+  defer {
+    all_pos.free()
+    pos_off.free()
+    pos_len.free()
+  }
+  let mut wi: usize = 0
+  while wi < nw {
+    let tidx_q = c.term_start + wi
+    if tidx_q >= q.terms.len { return }
+    let wt = q.terms[tidx_q]
+    if let Option::Some(ti) = seg::seg_find(s, q.data.as_slice(), wt.off, wt.len) {
+      let mut cur = seg::seg_cursor(s, ti)
+      if !(seg::cursor_to(inout cur, doc) && cur.doc == doc) { return }
+      seg::cursor_positions(inout cur, inout one_pos, inout loff, inout llen)
+      let base_p = all_pos.len
+      let mut pi: usize = 0
+      while pi < one_pos.len { all_pos.push(one_pos[pi]); pi = pi + 1 }
+      let mut fi: usize = 0
+      while fi < 8 {
+        let idx = wi * 8 + fi
+        if idx < pos_off.len && idx < pos_len.len {
+          pos_off[idx] = base_p + loff[fi]
+          pos_len[idx] = llen[fi]
+        }
+        fi = fi + 1
+      }
+    } else {
+      return
+    }
+    wi = wi + 1
+  }
+  let base_q = q_term(q, c.term_start).place
+  let mut fi: usize = 0
+  while fi < nf && fi < 8 {
+    if keep[fi] {
+      let o0 = if fi < pos_off.len { pos_off[fi] } else { 0 }
+      let l0 = if fi < pos_len.len { pos_len[fi] } else { 0 }
+      let mut pi: usize = 0
+      while pi < l0 {
+        let p_idx = o0 + pi
+        let p = if p_idx < all_pos.len { all_pos[p_idx] } else { 0 }
+        let mut whole = true
+        let mut wk: usize = 1
+        while wk < nw {
+          let qt_idx = c.term_start + wk
+          let q_place = if qt_idx < q.terms.len { q.terms[qt_idx].place } else { 0 }
+          let want = (p as i64) + ((q_place as i64) - (base_q as i64))
+          let oi = wk * 8 + fi
+          let ok_o = if oi < pos_off.len { pos_off[oi] } else { 0 }
+          let ok_l = if oi < pos_len.len { pos_len[oi] } else { 0 }
+          if want < 0 || !bsearch_u32(all_pos.as_slice(), ok_o, ok_l, want as u32) {
+            whole = false
+            break
+          }
+          wk = wk + 1
+        }
+        if whole {
+          let mut wk2: usize = 0
+          while wk2 < nw {
+            let qt_idx = c.term_start + wk2
+            let q_place = if qt_idx < q.terms.len { q.terms[qt_idx].place } else { 0 }
+            let pv = ((p as i64) + ((q_place as i64) - (base_q as i64))) as u32
+            if fi == 0 { f0.push(pv) }
+            else if fi == 1 { f1.push(pv) }
+            else if fi == 2 { f2.push(pv) }
+            else if fi == 3 { f3.push(pv) }
+            else if fi == 4 { f4.push(pv) }
+            else if fi == 5 { f5.push(pv) }
+            else if fi == 6 { f6.push(pv) }
+            else { f7.push(pv) }
+            wk2 = wk2 + 1
+          }
+        }
+        pi = pi + 1
+      }
+    }
+    fi = fi + 1
+  }
+}
+
+struct BestHit {
+  score: f64,
+  doc: u32,
+}
+
+fn seg_of_doc(base: Slice<usize>, d: usize) -> usize {
+  let mut lo: usize = 0
+  let mut hi = base.len
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if mid < base.len && base[mid] <= d {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if lo > 0 { return lo - 1 }
+  0
+}
+
+fn push_f64_le(inout o: Buf<u8>, v: f64) with { Alloc } {
+  let bits = f64_to_bits(v)
+  seg::push_u32_le(inout o, (bits & 0xffffffff) as u32)
+  seg::push_u32_le(inout o, ((bits >> 32) & 0xffffffff) as u32)
+}
+
+fn emit_field_matches(inout o: Buf<u8>, inout lst: Buf<u32>, name_data: Slice<u8>, name_off: usize, name_len: usize) with { Alloc } {
+  if lst.len == 0 { return }
+  sort_u32(inout lst)
+  // Dedup
+  let mut w: usize = 1
+  let mut i: usize = 1
+  while i < lst.len {
+    let wm = w - 1
+    if wm < lst.len && lst[i] != lst[wm] {
+      if w < lst.len { lst[w] = lst[i] }
+      w = w + 1
+    }
+    i = i + 1
+  }
+  while lst.len > w { let _ = lst.pop() }
+  let nl = if name_len > 255 { 255 } else { name_len }
+  o.push(nl as u8)
+  i = 0
+  while i < nl {
+    let idx = name_off + i
+    if idx < name_data.len { o.push(name_data[idx]) }
+    i = i + 1
+  }
+  seg::push_u32_le(inout o, lst.len as u32)
+  i = 0
+  while i < lst.len {
+    seg::push_u32_le(inout o, lst[i])
+    i = i + 1
+  }
+}
+
+fn run_find(segs: Slice<seg::Seg>, rm_data: Slice<u8>, rm: Slice<RmSpan>, query_bytes: Slice<u8>, o: Options) -> Buf<u8> with { Alloc, Ffi } {
+  let fu = build_field_union(segs)
+  defer { fu.drop() }
+  let q = text::parse_query(query_bytes, fu.n_data.as_slice(), fu.n_off.as_slice(), fu.n_len.as_slice(), o.prefix)
+  defer { q.drop() }
+
+  let mut base = Buf<usize>::with_cap(segs.len)
+  let mut total_n: usize = 0
+  let mut si: usize = 0
+  while si < segs.len {
+    base.push(total_n)
+    total_n = seg::low32(total_n + segs[si].n)
+    si = si + 1
+  }
+  defer { base.free() }
+
+  let nf_all = fu.n_off.len
+  let mut avg = Buf<f64>::with_cap(nf_all)
+  let mut weight = Buf<f64>::with_cap(nf_all)
+  defer {
+    avg.free()
+    weight.free()
+  }
+  let mut gi: usize = 0
+  while gi < nf_all && gi < fu.n_tot.len && gi < fu.n_len.len {
+    avg.push(if total_n == 0 { 0.0 } else { (fu.n_tot[gi] as f64) / (total_n as f64) })
+    let mut wv: f64 = 1.0
+    let mut wi: usize = 0
+    while wi < o.w_off.len && wi < o.w_len.len && wi < o.w_val.len {
+      if text::slice_eq(o.w_data.as_slice(), o.w_off[wi], o.w_len[wi], fu.n_data.as_slice(), fu.n_off[gi], fu.n_len[gi]) {
+        wv = o.w_val[wi]
+        break
+      }
+      wi = wi + 1
+    }
+    weight.push(wv)
+    gi = gi + 1
+  }
+
+  let mut score = Buf<f64>::zeros(room(total_n * 8) / 8)
+  let mut hits = Buf<u8>::zeros(if o.all { total_n } else { 0 })
+  let mut scratch = Buf<u32>::new()
+  let mut found = Buf<DocScore>::new()
+  defer {
+    score.free()
+    hits.free()
+    scratch.free()
+    found.free()
+  }
+
+  let mut ci: usize = 0
+  while ci < q.clauses.len {
+    let c = q.clauses[ci]
+    found.clear()
+    let direct = c.what == text::WHAT_WORD && !c.has_field
+    let mut direct_idf: f64 = 0.0
+    if direct && c.term_start < q.terms.len {
+      let wt = q_term(q, c.term_start)
+      let mut ddf: usize = 0
+      si = 0
+      while si < segs.len {
+        if let Option::Some(ti) = seg::seg_find(segs[si], q.data.as_slice(), wt.off, wt.len) {
+          ddf = ddf + (seg::seg_cursor(segs[si], ti).left as usize)
+        }
+        si = si + 1
+      }
+      direct_idf = ln_f64(1.0 + ((total_n as f64) - (ddf as f64) + 0.5) / ((ddf as f64) + 0.5))
+    }
+
+    si = 0
+    while si < segs.len && si < base.len {
+      let s = segs[si]
+      let mut fw = [0.0; 8]
+      let mut fbl = [0.0; 8]
+      let nf = if s.f < 8 { s.f } else { 8 }
+      let mut fi: usize = 0
+      while fi < nf && fi < 8 {
+        let midx = si * 8 + fi
+        let g = if midx < fu.seg_map.len { fu.seg_map[midx] } else { 0 }
+        if g < weight.len { fw[fi] = weight[g] }
+        if g < avg.len && avg[g] > 0.0 { fbl[fi] = B_PARAM / avg[g] }
+        fi = fi + 1
+      }
+      match_clause_seg(s, si, base[si], c, q, fu, fw, fbl, direct, direct_idf, inout scratch, inout score, inout hits, inout found)
+      si = si + 1
+    }
+
+    if !direct {
+      let df = found.len
+      let idf = ln_f64(1.0 + ((total_n as f64) - (df as f64) + 0.5) / ((df as f64) + 0.5))
+      let mut fi: usize = 0
+      while fi < found.len {
+        let d = found[fi].doc as usize
+        if d < score.len { score[d] = score[d] + idf * found[fi].g }
+        if d < hits.len && hits[d] < 255 { hits[d] = hits[d] + 1 }
+        fi = fi + 1
+      }
+    }
+    ci = ci + 1
+  }
+
+  let need: u8 = if q.clauses.len > 255 { 255 } else { q.clauses.len as u8 }
+  let mut best = Buf<BestHit>::new()
+  let mut dead = Buf<u32>::new()
+  defer {
+    best.free()
+    dead.free()
+  }
+  while o.limit > 0 {
+    best.clear()
+    let mut d: usize = 0
+    while d < score.len {
+      let sc = score[d]
+      // (A score that is no number, which weights can make, is not left out by either test.)
+      if !(sc <= 0.0) && (!o.all || (d < hits.len && hits[d] >= need)) {
+        let last = best.len - 1
+        let last_ok = best.len != o.limit || (last < best.len && !(sc <= best[last].score))
+        if last_ok && (dead.len == 0 || !bsearch_u32(dead.as_slice(), 0, dead.len, d as u32)) {
+          // Its place: after every one as good or better, looked for as Rust's `partition_point` does.
+          let mut at: usize = 0
+          if best.len > 0 {
+            let mut size = best.len
+            while size > 1 {
+              let half = size / 2
+              let mid = at + half
+              if mid < best.len && best[mid].score >= sc { at = mid }
+              size = size - half
+            }
+            if at < best.len && best[at].score >= sc { at = at + 1 }
+          }
+          best.push(BestHit { score: sc, doc: d as u32 })
+          let mut k = best.len - 1
+          while k > at {
+            let km = k - 1
+            if k < best.len && km < best.len { best[k] = best[km] }
+            k = km
+          }
+          if at < best.len { best[at] = BestHit { score: sc, doc: d as u32 } }
+          if best.len > o.limit { let _ = best.pop() }
+        }
+      }
+      d = d + 1
+    }
+    let before = dead.len
+    let mut bi: usize = 0
+    while bi < best.len {
+      let bd = best[bi].doc as usize
+      let s_idx = seg_of_doc(base.as_slice(), bd)
+      if s_idx < base.len && is_gone(segs, s_idx, bd - base[s_idx], rm_data, rm) {
+        dead.push(best[bi].doc)
+      }
+      bi = bi + 1
+    }
+    if dead.len == before { break }
+    sort_u32(inout dead)
+  }
+
+  let mut out = Buf<u8>::new()
+  seg::push_u32_le(inout out, best.len as u32)
+  let mut f0 = Buf<u32>::new()
+  let mut f1 = Buf<u32>::new()
+  let mut f2 = Buf<u32>::new()
+  let mut f3 = Buf<u32>::new()
+  let mut f4 = Buf<u32>::new()
+  let mut f5 = Buf<u32>::new()
+  let mut f6 = Buf<u32>::new()
+  let mut f7 = Buf<u32>::new()
+  defer {
+    f0.free(); f1.free(); f2.free(); f3.free()
+    f4.free(); f5.free(); f6.free(); f7.free()
+  }
+
+  let mut bi: usize = 0
+  while bi < best.len {
+    let sc = best[bi].score
+    let d = best[bi].doc as usize
+    let s_idx = seg_of_doc(base.as_slice(), d)
+    if s_idx < segs.len && s_idx < base.len {
+      let s = segs[s_idx]
+      let doc = (d - base[s_idx]) as u32
+      let id = seg::seg_id(s, doc as usize)
+      push_f64_le(inout out, sc)
+      seg::push_u16_le(inout out, id.len as u32)
+      let mut ik: usize = 0
+      while ik < id.len {
+        out.push(Ffi.read_u8(id.base + (ik as u64)))
+        ik = ik + 1
+      }
+      f0.clear(); f1.clear(); f2.clear(); f3.clear()
+      f4.clear(); f5.clear(); f6.clear(); f7.clear()
+      ci = 0
+      while ci < q.clauses.len {
+        where_in_seg(s, s_idx, q.clauses[ci], q, doc, fu, inout f0, inout f1, inout f2, inout f3, inout f4, inout f5, inout f6, inout f7)
+        ci = ci + 1
+      }
+      let mut had: u8 = 0
+      if s.f > 0 && f0.len > 0 { had = had + 1 }
+      if s.f > 1 && f1.len > 0 { had = had + 1 }
+      if s.f > 2 && f2.len > 0 { had = had + 1 }
+      if s.f > 3 && f3.len > 0 { had = had + 1 }
+      if s.f > 4 && f4.len > 0 { had = had + 1 }
+      if s.f > 5 && f5.len > 0 { had = had + 1 }
+      if s.f > 6 && f6.len > 0 { had = had + 1 }
+      if s.f > 7 && f7.len > 0 { had = had + 1 }
+      out.push(had)
+      let mut fi: usize = 0
+      while fi < s.f && fi < 8 {
+        let midx = s_idx * 8 + fi
+        let g = if midx < fu.seg_map.len { fu.seg_map[midx] } else { 0 }
+        let noff = if g < fu.n_off.len { fu.n_off[g] } else { 0 }
+        let nlen = if g < fu.n_len.len { fu.n_len[g] } else { 0 }
+        if fi == 0 { emit_field_matches(inout out, inout f0, fu.n_data.as_slice(), noff, nlen) }
+        else if fi == 1 { emit_field_matches(inout out, inout f1, fu.n_data.as_slice(), noff, nlen) }
+        else if fi == 2 { emit_field_matches(inout out, inout f2, fu.n_data.as_slice(), noff, nlen) }
+        else if fi == 3 { emit_field_matches(inout out, inout f3, fu.n_data.as_slice(), noff, nlen) }
+        else if fi == 4 { emit_field_matches(inout out, inout f4, fu.n_data.as_slice(), noff, nlen) }
+        else if fi == 5 { emit_field_matches(inout out, inout f5, fu.n_data.as_slice(), noff, nlen) }
+        else if fi == 6 { emit_field_matches(inout out, inout f6, fu.n_data.as_slice(), noff, nlen) }
+        else { emit_field_matches(inout out, inout f7, fu.n_data.as_slice(), noff, nlen) }
+        fi = fi + 1
+      }
+    }
+    bi = bi + 1
+  }
+  out
+}
+
+// ---- Segment merge ----
+
+fn run_merge(segs: Slice<seg::Seg>, rm_data: Slice<u8>, rm: Slice<RmSpan>) -> Option<Buf<u8>> with { Alloc, Ffi } {
+  let fu = build_field_union(segs)
+  defer { fu.drop() }
+  let f = fu.n_off.len
+  if f > seg::MOST_FIELDS { return Option::None }
+
+  let mut renum_off = Buf<usize>::with_cap(segs.len)
+  // (Made whole: a list that grows past 1 GiB is more than the allocator gives.)
+  let mut claimed: usize = 0
+  let mut ci: usize = 0
+  while ci < segs.len { claimed = claimed + segs[ci].n; ci = ci + 1 }
+  let mut renum = Buf<u32>::with_cap(room(claimed * 4) / 4)
+  let mut id_data = Buf<u8>::new()
+  let mut id_off = Buf<usize>::new()
+  let mut id_len = Buf<usize>::new()
+  let mut lengths = Buf<u16>::new()
+  let mut totals = Buf<u64>::zeros(f)
+  defer {
+    renum_off.free()
+    renum.free()
+    id_data.free()
+    id_off.free()
+    id_len.free()
+    lengths.free()
+    totals.free()
+  }
+
+  let mut si: usize = 0
+  while si < segs.len {
+    let s = segs[si]
+    let r0 = renum.len
+    renum_off.push(r0)
+    // (All at once: a broken segment that says it has more documents than memory holds stops here.)
+    renum.resize(r0 + s.n, 0xffffffff)
+    let mut d: usize = 0
+    while d < s.n {
+      if !is_gone(segs, si, d, rm_data, rm) {
+        if r0 + d < renum.len { renum[r0 + d] = id_off.len as u32 }
+        let id = seg::seg_id(s, d)
+        let ioff = id_data.len
+        let mut ik: usize = 0
+        while ik < id.len {
+          id_data.push(Ffi.read_u8(id.base + (ik as u64)))
+          ik = ik + 1
+        }
+        id_off.push(ioff)
+        id_len.push(id.len)
+        let mut ls = [0 as u16; 8]
+        let mut fi: usize = 0
+        while fi < s.f && fi < 8 {
+          let midx = si * 8 + fi
+          let g = if midx < fu.seg_map.len { fu.seg_map[midx] } else { 0 }
+          if g < 8 { ls[g] = seg::seg_length(s, d, fi) as u16 }
+          fi = fi + 1
+        }
+        let mut gi: usize = 0
+        while gi < f && gi < 8 {
+          lengths.push(ls[gi])
+          if gi < totals.len { totals[gi] = totals[gi] + (ls[gi] as u64) }
+          gi = gi + 1
+        }
+      }
+      d = d + 1
+    }
+    si = si + 1
+  }
+
+  // Per-segment field order sorted by global field index: (g_idx, local_idx)
+  let mut ord_g = Buf<usize>::zeros(segs.len * 8)
+  let mut ord_l = Buf<usize>::zeros(segs.len * 8)
+  defer {
+    ord_g.free()
+    ord_l.free()
+  }
+  si = 0
+  while si < segs.len {
+    let nf = if segs[si].f < 8 { segs[si].f } else { 8 }
+    let mut fi: usize = 0
+    while fi < nf {
+      let midx = si * 8 + fi
+      if midx < ord_g.len && midx < ord_l.len && midx < fu.seg_map.len {
+        ord_g[midx] = fu.seg_map[midx]
+        ord_l[midx] = fi
+      }
+      fi = fi + 1
+    }
+    // Insertion sort per segment (at most 8 elements)
+    fi = 1
+    while fi < nf {
+      let idx_k = si * 8 + fi
+      let kg = if idx_k < ord_g.len { ord_g[idx_k] } else { 0 }
+      let kl = if idx_k < ord_l.len { ord_l[idx_k] } else { 0 }
+      let mut j = fi
+      while j > 0 {
+        let jm = si * 8 + (j - 1)
+        let jc = si * 8 + j
+        if jm < ord_g.len && jc < ord_g.len && jm < ord_l.len && jc < ord_l.len && ord_g[jm] > kg {
+          ord_g[jc] = ord_g[jm]
+          ord_l[jc] = ord_l[jm]
+          j = j - 1
+        } else {
+          break
+        }
+      }
+      let jd = si * 8 + j
+      if jd < ord_g.len && jd < ord_l.len {
+        ord_g[jd] = kg
+        ord_l[jd] = kl
+      }
+      fi = fi + 1
+    }
+    si = si + 1
+  }
+
+  let mut next_t = Buf<usize>::zeros(segs.len)
+  let mut t_data = Buf<u8>::new()
+  let mut t_off = Buf<usize>::new()
+  let mut t_len = Buf<usize>::new()
+  let mut p_data = Buf<u8>::new()
+  let mut p_off = Buf<usize>::new()
+  let mut p_len = Buf<usize>::new()
+  let mut occs = Buf<seg::Occ>::new()
+  let mut one_pos = Buf<u32>::new()
+  let mut docs = Buf<u8>::new()
+  let mut poss = Buf<u8>::new()
+  defer {
+    docs.free()
+    poss.free()
+    next_t.free()
+    t_data.free()
+    t_off.free()
+    t_len.free()
+    p_data.free()
+    p_off.free()
+    p_len.free()
+    occs.free()
+    one_pos.free()
+  }
+
+  let mut loff = [0 as usize; 8]
+  let mut llen = [0 as usize; 8]
+  while true {
+    let mut has_least = false
+    let mut least = seg::MemSpan { base: 0, len: 0 }
+    si = 0
+    while si < segs.len && si < next_t.len {
+      if next_t[si] < segs[si].t {
+        let tm = seg::seg_term(segs[si], next_t[si])
+        if !has_least || seg::cmp_mem_mem(tm, least) < 0 {
+          has_least = true
+          least = tm
+        }
+      }
+      si = si + 1
+    }
+    if !has_least { break }
+    occs.clear()
+    si = 0
+    while si < segs.len && si < next_t.len && si < renum_off.len {
+      let s = segs[si]
+      if next_t[si] < s.t && seg::cmp_mem_mem(seg::seg_term(s, next_t[si]), least) == 0 {
+        let mut cur = seg::seg_cursor(s, next_t[si])
+        let rbase = renum_off[si]
+        let nf = if s.f < 8 { s.f } else { 8 }
+        while seg::cursor_next(inout cur) {
+          let ridx = rbase + (cur.doc as usize)
+          let nd = if (cur.doc as usize) < s.n && ridx < renum.len { renum[ridx] } else { 0xffffffff }
+          if nd != 0xffffffff {
+            seg::cursor_positions(inout cur, inout one_pos, inout loff, inout llen)
+            let mut oi: usize = 0
+            while oi < nf {
+              let oidx = si * 8 + oi
+              let g_f = if oidx < ord_g.len { ord_g[oidx] } else { 0 }
+              let l_f = if oidx < ord_l.len { ord_l[oidx] } else { 0 }
+              if l_f < 8 {
+                let po = loff[l_f]
+                let pl = llen[l_f]
+                let mut pk: usize = 0
+                while pk < pl {
+                  let pidx = po + pk
+                  if pidx < one_pos.len {
+                    occs.push(seg::Occ { doc: nd, field: g_f as u8, pos: one_pos[pidx] })
+                  }
+                  pk = pk + 1
+                }
+              }
+              oi = oi + 1
+            }
+          }
+        }
+        next_t[si] = next_t[si] + 1
+      }
+      si = si + 1
+    }
+    if occs.len > 0 {
+      let toff = t_data.len
+      let mut k: usize = 0
+      while k < least.len {
+        t_data.push(Ffi.read_u8(least.base + (k as u64)))
+        k = k + 1
+      }
+      t_off.push(toff)
+      t_len.push(least.len)
+      let po = p_data.len
+      seg::encode_record(occs.as_slice(), 0, occs.len, inout docs, inout poss, inout p_data)
+      p_off.push(po)
+      p_len.push(p_data.len - po)
+    }
+  }
+
+  Option::Some(seg::write_segment(
+    id_data.as_slice(),
+    id_off.as_slice(),
+    id_len.as_slice(),
+    fu.n_data.as_slice(),
+    fu.n_off.as_slice(),
+    fu.n_len.as_slice(),
+    totals.as_slice(),
+    lengths.as_slice(),
+    t_data.as_slice(),
+    t_off.as_slice(),
+    t_len.as_slice(),
+    p_data.as_slice(),
+    p_off.as_slice(),
+    p_len.as_slice(),
+  ))
+}
+
+// ---- Marks (highlight spans in UTF-16 units) ----
+
+struct MarkSpan {
+  a: u32,
+  b: u32,
+}
+
+fn slice_starts_with(a: Slice<u8>, a_off: usize, a_len: usize, p: Slice<u8>, p_off: usize, p_len: usize) -> bool {
+  if a_len < p_len { return false }
+  let mut i: usize = 0
+  while i < p_len {
+    let ai = a_off + i
+    let pi = p_off + i
+    if ai >= a.len || pi >= p.len || a[ai] != p[pi] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn run_marks(txt: Slice<u8>, q_bytes: Slice<u8>, field: Slice<u8>, prefix: bool) -> Buf<u8> with { Alloc } {
+  let mut f_off = Buf<usize>::new()
+  let mut f_len = Buf<usize>::new()
+  defer { f_off.free(); f_len.free() }
+  if field.len > 0 {
+    f_off.push(0)
+    f_len.push(field.len)
+  }
+  let q = text::parse_query(q_bytes, field, f_off.as_slice(), f_len.as_slice(), prefix)
+  let ts = text::tokenize(txt)
+  let mut spans = Buf<MarkSpan>::new()
+  let mut got = Buf<MarkSpan>::new()
+  defer {
+    q.drop()
+    ts.drop()
+    spans.free()
+    got.free()
+  }
+
+  let mut ci: usize = 0
+  while ci < q.clauses.len {
+    let c = q.clauses[ci]
+    let fld_ok = !c.has_field || text::slice_eq(q.data.as_slice(), c.field_off, c.field_len, field, 0, field.len)
+    if fld_ok {
+      if c.what == text::WHAT_WORD && c.term_start < q.terms.len {
+        let wt = q_term(q, c.term_start)
+        let mut ti: usize = 0
+        while ti < ts.toks.len {
+          let tk = ts.toks[ti]
+          if text::slice_eq(ts.data.as_slice(), tk.off, tk.len, q.data.as_slice(), wt.off, wt.len) {
+            spans.push(MarkSpan { a: tk.from_u16, b: tk.to_u16 })
+          }
+          ti = ti + 1
+        }
+      } else if c.what == text::WHAT_PREFIX && c.term_start < q.terms.len {
+        let pt = q_term(q, c.term_start)
+        let mut ti: usize = 0
+        while ti < ts.toks.len {
+          let tk = ts.toks[ti]
+          if slice_starts_with(ts.data.as_slice(), tk.off, tk.len, q.data.as_slice(), pt.off, pt.len) {
+            spans.push(MarkSpan { a: tk.from_u16, b: tk.to_u16 })
+          }
+          ti = ti + 1
+        }
+      } else if c.what == text::WHAT_PHRASE && c.term_count > 0 && c.term_start < q.terms.len {
+        let w0 = q_term(q, c.term_start)
+        let base_q = w0.place
+        let mut ti: usize = 0
+        while ti < ts.toks.len {
+          let tk = ts.toks[ti]
+          if text::slice_eq(ts.data.as_slice(), tk.off, tk.len, q.data.as_slice(), w0.off, w0.len) {
+            got.clear()
+            got.push(MarkSpan { a: tk.from_u16, b: tk.to_u16 })
+            let mut whole = true
+            let mut wk: usize = 1
+            while wk < c.term_count {
+              let qi = c.term_start + wk
+              if qi >= q.terms.len { whole = false; break }
+              let wt = q.terms[qi]
+              let want = tk.pos + (wt.place - base_q)
+              let mut matched = false
+              let mut tj = ti
+              while tj < ts.toks.len {
+                if ts.toks[tj].pos == want {
+                  let tj_tok = ts.toks[tj]
+                  got.push(MarkSpan { a: tj_tok.from_u16, b: tj_tok.to_u16 })
+                  matched = text::slice_eq(ts.data.as_slice(), tj_tok.off, tj_tok.len, q.data.as_slice(), wt.off, wt.len)
+                  break
+                }
+                tj = tj + 1
+              }
+              if !matched { whole = false; break }
+              wk = wk + 1
+            }
+            if whole {
+              let mut gi: usize = 0
+              while gi < got.len { spans.push(got[gi]); gi = gi + 1 }
+            }
+          }
+          ti = ti + 1
+        }
+      }
+    }
+    ci = ci + 1
+  }
+
+  // Sort spans by (a, b)
+  let mut i: usize = 1
+  while i < spans.len {
+    let key = spans[i]
+    let mut j = i
+    while j > 0 {
+      let jm = j - 1
+      if jm < spans.len && j < spans.len && (spans[jm].a > key.a || (spans[jm].a == key.a && spans[jm].b > key.b)) {
+        spans[j] = spans[jm]
+        j = jm
+      } else {
+        break
+      }
+    }
+    if j < spans.len { spans[j] = key }
+    i = i + 1
+  }
+
+  let mut joined = Buf<MarkSpan>::new()
+  defer { joined.free() }
+  i = 0
+  while i < spans.len {
+    let sp = spans[i]
+    if joined.len > 0 {
+      let li = joined.len - 1
+      if li < joined.len && sp.a <= joined[li].b {
+        let nb = if sp.b > joined[li].b { sp.b } else { joined[li].b }
+        joined[li] = MarkSpan { a: joined[li].a, b: nb }
+        i = i + 1
+        continue
+      }
+    }
+    joined.push(sp)
+    i = i + 1
+  }
+
+  let mut out = Buf<u8>::new()
+  seg::push_u32_le(inout out, joined.len as u32)
+  i = 0
+  while i < joined.len {
+    seg::push_u32_le(inout out, joined[i].a)
+    seg::push_u32_le(inout out, joined[i].b)
+    i = i + 1
+  }
+  out
+}
+
+// ---- WASM Exports ----
+
+@export
+pub fn index(data: Slice<u8>) -> u32 with { Alloc, Ffi } {
+  if let Option::Some(out) = seg::build_segment(data) {
+    rt_give(move out)
+    return 0
+  }
+  1
+}
+
+@export("check")
+pub fn check_seg(ptr: usize, len: usize) -> u32 with { Ffi } {
+  let s = seg::seg_read_mem(ptr as u64, len)
+  if s.ok { return 0 }
+  2
+}
+
+@export
+pub fn count(ptr: usize, len: usize) -> u32 with { Ffi } {
+  let s = seg::seg_read_mem(ptr as u64, len)
+  if s.ok { return s.n as u32 }
+  0
+}
+
+@export
+pub fn query(table: usize, n: usize, rm: Slice<u8>, q: Slice<u8>, opts: Slice<u8>) -> u32 with { Alloc, Ffi } {
+  if let Option::Some(segs) = read_segments(table, n) {
+    defer { segs.free() }
+    let o = parse_options(opts)
+    if !o.ok {
+      o.drop()
+      return 3
+    }
+    let q_slice = if text::is_valid_utf8(q) { q } else { "" }
+    let removed = parse_removed(rm)
+    let out = run_find(segs.as_slice(), rm, removed.as_slice(), q_slice, o)
+    removed.free()
+    o.drop()
+    rt_give(move out)
+    return 0
+  }
+  2
+}
+
+@export
+pub fn join(table: usize, n: usize, rm: Slice<u8>) -> u32 with { Alloc, Ffi } {
+  if let Option::Some(segs) = read_segments(table, n) {
+    defer { segs.free() }
+    let removed = parse_removed(rm)
+    let res = run_merge(segs.as_slice(), rm, removed.as_slice())
+    removed.free()
+    if let Option::Some(out) = res {
+      rt_give(move out)
+      return 0
+    }
+    return 4
+  }
+  2
+}
+
+@export
+pub fn mark(t: Slice<u8>, q: Slice<u8>, f: Slice<u8>, prefix: u32) -> u32 with { Alloc, Ffi } {
+  let ts = if text::is_valid_utf8(t) { t } else { "" }
+  let qs = if text::is_valid_utf8(q) { q } else { "" }
+  let out = run_marks(ts, qs, f, prefix != 0)
+  rt_give(move out)
+  0
+}
+
+/// Where memory that is handed out next begins, as `back_to` reads it: what is given before it is kept.
+@export
+pub fn top() -> usize with { Ffi } { rt_top() }
+
+/// Frees everything given since `at` (what `top` said, or a block), keeping what was before.
+@export
+pub fn back_to(at: usize) with { Alloc, Ffi } { rt_back_to(at) }
+
+test "search tokenize unicode fold and cjk" {
+  provide { Alloc } {
+    // "Ünïcödé ß 東京都" -> "unicode", "ss", "東京", "京都", "都"
+    let s: Slice<u8> = "Ünïcödé ß 東京都"
+    let ts = text::tokenize(s)
+    check ts.toks.len == 5
+    if ts.toks.len >= 5 {
+      check ts.toks[0].len == 7 // "unicode"
+      check ts.toks[1].len == 2 // "ss"
+      check ts.toks[2].kind == text::KIND_PAIR
+      check ts.toks[3].kind == text::KIND_PAIR
+      check ts.toks[4].kind == text::KIND_LAST
+    }
+    ts.drop()
+  }
+}
+
+test "search marks phrase and prefix" {
+  provide { Alloc } {
+    let doc: Slice<u8> = "The quick brown fox jumps"
+    let q: Slice<u8> = "\"quick brown\" jump"
+    let empty: Slice<u8> = ""
+    let out = run_marks(doc, q, empty, true)
+    check out.len >= 4
+    if out.len >= 4 {
+      let os = out.as_slice()
+      let cnt = s_u32(os, 0)
+      check cnt == 3 // "quick", "brown", "jumps"
+    }
+    out.free()
+  }
+}

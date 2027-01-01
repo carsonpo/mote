@@ -1,0 +1,849 @@
+// compiler-fl/cli_build.fl — Core CLI subcommands: build, build --lib, run,
+// test, check (--perf/--strict/--access/--disk), and migrate.
+
+use "std/string.fl"
+use "std/fs.fl"
+use "std/env.fl"
+use "std/process.fl"
+use "std/hash.fl"
+use "flate.fl" as fl
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "guard.fl" as gd
+use "ops.fl" as ops
+use "policy.fl" as pol
+use "perf.fl" as pf
+use "c3.fl" as c3
+use "api_json.fl" as aj
+use "api_out.fl" as ao
+use "desktop.fl" as dk
+use "access_types.fl" as at
+use "access_survey.fl" as asv
+use "access_text.fl" as axt
+use "access.fl" as acc
+use "editor_embed.fl" as ee
+use "build_types.fl" as bt
+use "build.fl" as bd
+use "cli_ops.fl" as co
+use "why.fl" as wy
+
+pub linear struct BuildCliOpts {
+  pub out: StrBuf,
+  pub single: bool,
+  pub api: bool,
+  pub json: bool,
+  pub desktop: bool,
+  pub standalone: bool,
+  pub has_remote: bool,
+  pub remote: StrBuf,
+  pub has_target: bool,
+  pub target: StrBuf,
+  pub dmg: bool,
+  pub has_sign: bool,
+  pub sign: StrBuf,
+  pub has_notarize: bool,
+  pub notarize: StrBuf,
+}
+
+impl BuildCliOpts {
+  pub fn drop(move self) with { Alloc } {
+    self.out.free(); self.remote.free(); self.target.free()
+    self.sign.free(); self.notarize.free()
+  }
+}
+
+fn write_file_checked(path: Slice<u8>, bytes: Slice<u8>) -> bool with { Alloc, Fs, Ffi } {
+  let parent = path_parent(path)
+  let made = if parent.len > 0 { mkdir_all(parent) } else { Ok(true) }
+  let failed = match made {
+    Ok(_) => match write_file(path, bytes) { Ok(_) => 0, Err(e) => e },
+    // (A file where one of the folders above should be: that it is no folder.)
+    Err(e) => if e == 17 && !exists(parent) { 20 } else { e },
+  }
+  if failed == 0 { return true }
+  let m = wy::why_of("mote: can't write ", path, failed)
+  co::eprintln_out(m.as_slice()); m.free()
+  false
+}
+
+// ---------------------------------------------------------------------------
+// `mote build --lib`
+// ---------------------------------------------------------------------------
+
+pub fn run_build_lib(entry: Slice<u8>, out: Slice<u8>, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile_lib(entry)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, as_json) }
+  let ext = path_extension(out)
+  let target = if dg::slice_eq(ext, "js") || dg::slice_eq(ext, "mjs") {
+    StrBuf::from_slice(out)
+  } else {
+    path_join(out, "lib.js")
+  }
+  defer { target.free() }
+  if !write_file_checked(target.as_slice(), o.js.as_slice()) { return 1 }
+  let mut names = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < o.exports.len { names.push(StrBuf::from_slice(o.exports[i].name.as_slice())); i = i + 1 }
+  let joined = co::join_strbufs(names.as_slice(), ", ")
+  names.free()
+  let mut ln = StrBuf::new()
+  ln.push_str(target.as_slice()); ln.push_str("  "); ln.push_u64(o.js.len() as u64)
+  ln.push_str(" bytes ("); ln.push_u64(o.exports.len as u64); ln.push_str(" exported fn")
+  if o.exports.len != 1 { ln.push_byte(115) }
+  ln.push_str(": "); ln.push_str(joined.as_slice()); ln.push_byte(41)
+  co::println_out(ln.as_slice()); ln.free(); joined.free()
+  0
+}
+
+// ---------------------------------------------------------------------------
+// `mote run [entry] [--fn name] [--args ...]`
+// ---------------------------------------------------------------------------
+
+fn push_export_params(e: bt::LibExport, inout out: StrBuf) with { Alloc } {
+  let mut pi: usize = 0
+  while pi < e.params.len {
+    if pi > 0 { out.push_byte(44) }
+    dg::push_json_str(inout out, e.params[pi].as_slice())
+    pi = pi + 1
+  }
+}
+
+pub fn run_headless(entry: Slice<u8>, has_fn: bool, fn_arg: Slice<u8>, has_args: bool, args_arg: Slice<u8>, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile_lib(entry)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, as_json) }
+  let fn_name = if has_fn { fn_arg } else { "main" }
+  let mut found: i64 = -1
+  let mut i: usize = 0
+  while i < o.exports.len {
+    if dg::slice_eq(o.exports[i].name.as_slice(), fn_name) { found = i as i64; break }
+    i = i + 1
+  }
+  if found < 0 {
+    let mut avail = Buf<StrBuf>::new()
+    i = 0
+    while i < o.exports.len { avail.push(StrBuf::from_slice(o.exports[i].name.as_slice())); i = i + 1 }
+    let joined = if avail.len == 0 { StrBuf::from_slice("none") } else { co::join_strbufs(avail.as_slice(), ", ") }
+    avail.free()
+    let mut m = StrBuf::new()
+    m.push_str("mote: `"); m.push_str(fn_name); m.push_str("` is not a top-level fn of ")
+    m.push_str(entry); m.push_str(" (available: "); m.push_str(joined.as_slice()); m.push_byte(41)
+    co::eprintln_out(m.as_slice()); m.free(); joined.free()
+    return 1
+  }
+  let fi = found as usize
+  let mut params_json = StrBuf::new()
+  if fi < o.exports.len {
+    push_export_params(o.exports[fi], inout params_json)
+  }
+  let mut args_spec = StrBuf::new()
+  if has_args { dg::push_json_str(inout args_spec, args_arg) } else { args_spec.push_str("null") }
+
+  let mut runner = StrBuf::with_cap(512)
+  runner.push_str("import { readFileSync, existsSync } from \"node:fs\";\nimport { ")
+  runner.push_str(fn_name)
+  runner.push_str(" as _fn } from \"./lib.mjs\";\nconst params = [")
+  runner.push_str(params_json.as_slice())
+  runner.push_str("];\nconst spec = ")
+  runner.push_str(args_spec.as_slice())
+  runner.push_str(";\nlet callArgs = [];\nif (spec !== null) {\n  const raw = spec === \"-\" ? readFileSync(0, \"utf8\") : (existsSync(spec) ? readFileSync(spec, \"utf8\") : spec);\n  const parsed = JSON.parse(raw);\n  if (Array.isArray(parsed)) callArgs = parsed;\n  else if (parsed && typeof parsed === \"object\" && ((params.length > 1) || (params.length === 1 && Object.keys(parsed).length === 1 && Object.prototype.hasOwnProperty.call(parsed, params[0])))) callArgs = params.map(p => parsed[p]);\n  else callArgs = [parsed];\n}\nconst res = await _fn(...callArgs);\nif (res !== undefined) process.stdout.write(JSON.stringify(res) + \"\\n\");\n")
+  params_json.free(); args_spec.free()
+  defer { runner.free() }
+
+  let td = temp_dir()
+  let mut sub = StrBuf::new(); sub.push_str("mote-run-"); sub.push_u64(current_pid() as u64)
+  let dir = path_join(td.as_slice(), sub.as_slice())
+  td.free(); sub.free()
+  let lib_path = path_join(dir.as_slice(), "lib.mjs")
+  let runner_path = path_join(dir.as_slice(), "run.mjs")
+  defer { let _ = remove_dir_all(dir.as_slice()); dir.free(); lib_path.free(); runner_path.free() }
+
+  if !write_file_checked(lib_path.as_slice(), o.js.as_slice()) { return 1 }
+  if !write_file_checked(runner_path.as_slice(), runner.as_slice()) { return 1 }
+
+  let mut cmd = Command::new("bun")
+  cmd.arg(runner_path.as_slice())
+  let st = wy::status_of(cmd, "bun")
+  cmd.drop()
+  match st {
+    Ok(code) => code,
+    Err(e) => { let m = wy::why_of("mote: can't run bun", "", e); co::eprintln_out(m.as_slice()); m.free(); 1 }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `mote build`
+// ---------------------------------------------------------------------------
+
+pub fn run_build(entry: Slice<u8>, opts: BuildCliOpts) -> i32 with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  let mode = if opts.single { bt::MODE_SINGLE } else { bt::MODE_PWA }
+  let o = bd::compile(entry, mode)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, opts.json) }
+
+  match bt::keep_lock(o) {
+    Ok(_) => {}
+    Err(e) => {
+      let mut m = StrBuf::new(); m.push_str("mote: "); m.push_str(e.as_slice())
+      co::eprintln_out(m.as_slice()); m.free(); e.free()
+      return 1
+    }
+  }
+
+  let warned = gd::warned(o.warnings)
+  let mut wi: usize = 0
+  while wi < warned.len { co::eprintln_out(warned[wi].as_slice()); wi = wi + 1 }
+  warned.free()
+
+  if opts.api && !o.has_server {
+    let mut m = StrBuf::new(); m.push_str("mote: --api: "); m.push_str(entry); m.push_str(" has no back end to describe")
+    co::eprintln_out(m.as_slice()); m.free()
+  }
+
+  let out = opts.out.as_slice()
+  let mut all = Buf<bt::FileBytes>::with_cap(o.files.len + 1)
+  defer { all.free() }
+  let mut idx_bytes = BufU8::with_cap(o.html.len())
+  idx_bytes.extend_slice(o.html.as_slice())
+  all.push(bt::FileBytes { name: StrBuf::from_slice("index.html"), bytes: idx_bytes })
+  let mut fi: usize = 0
+  while fi < o.files.len {
+    let mut bc = BufU8::with_cap(o.files[fi].bytes.len)
+    bc.extend_slice(o.files[fi].bytes.as_slice())
+    all.push(bt::FileBytes { name: StrBuf::from_slice(o.files[fi].name.as_slice()), bytes: bc })
+    fi = fi + 1
+  }
+
+  let mut total: usize = 0
+  fi = 0
+  while fi < all.len {
+    let fpath = path_join(out, all[fi].name.as_slice())
+    let ok = write_file_checked(fpath.as_slice(), all[fi].bytes.as_slice())
+    fpath.free()
+    if !ok { return 1 }
+    total = total + all[fi].bytes.len
+    fi = fi + 1
+  }
+
+  let idx_file = path_join(out, "index.html")
+  let mut ln = StrBuf::new()
+  ln.push_str(idx_file.as_slice()); ln.push_str("  "); ln.push_u64(o.html.len() as u64)
+  ln.push_str(" bytes ("); ln.push_u64(o.js_len as u64); ln.push_str(" of JavaScript)")
+  co::println_out(ln.as_slice()); ln.free(); idx_file.free()
+
+  let mut ei: usize = 0
+  while ei < o.edge.len {
+    let mut el = StrBuf::new(); el.push_str("  outside what is checked: "); el.push_str(o.edge[ei].as_slice())
+    co::println_out(el.as_slice()); el.free()
+    ei = ei + 1
+  }
+
+  if all.len > 1 {
+    let mut names = Buf<StrBuf>::new()
+    fi = 1
+    while fi < all.len { names.push(StrBuf::from_slice(all[fi].name.as_slice())); fi = fi + 1 }
+    let joined = co::join_strbufs(names.as_slice(), ", ")
+    names.free()
+    let mut al = StrBuf::new()
+    al.push_str(out); al.push_str("  "); al.push_u64(total as u64)
+    al.push_str(" bytes in all, with "); al.push_str(joined.as_slice())
+    co::println_out(al.as_slice()); al.free(); joined.free()
+  }
+
+  // Server output
+  if o.has_server {
+    let srv_dir = path_join(out, "server")
+    let main_p = path_join(srv_dir.as_slice(), "main.js")
+    if !write_file_checked(main_p.as_slice(), o.server_js.as_slice()) { srv_dir.free(); main_p.free(); return 1 }
+
+    let smap_p = path_join(srv_dir.as_slice(), "main.js.map")
+    if o.has_server_map {
+      if !write_file_checked(smap_p.as_slice(), o.server_map.as_slice()) { smap_p.free(); srv_dir.free(); main_p.free(); return 1 }
+    } else { let _ = remove_file(smap_p.as_slice()) }
+    smap_p.free()
+
+    let pmap_p = path_join(srv_dir.as_slice(), "page.map")
+    if o.has_page_map {
+      if !write_file_checked(pmap_p.as_slice(), o.page_map.as_slice()) { pmap_p.free(); srv_dir.free(); main_p.free(); return 1 }
+    } else { let _ = remove_file(pmap_p.as_slice()) }
+    pmap_p.free()
+
+    let answers = if o.server_calls.len == 0 { StrBuf::from_slice("its models") } else { co::join_strbufs(o.server_calls.as_slice(), ", ") }
+    let mut sl = StrBuf::new()
+    sl.push_str(main_p.as_slice()); sl.push_str("  "); sl.push_u64(o.server_js.len() as u64)
+    sl.push_str(" bytes: the back end, answering "); sl.push_str(answers.as_slice())
+    co::println_out(sl.as_slice()); sl.free(); answers.free()
+
+    let api_p = path_join(srv_dir.as_slice(), "api.json")
+    let api_text = if o.has_api { o.api_json.as_slice() } else { "" }
+    if !write_file_checked(api_p.as_slice(), api_text) { api_p.free(); srv_dir.free(); main_p.free(); return 1 }
+    api_p.free()
+
+    let mut desc_names = StrBuf::from_slice("api.json")
+    if opts.api {
+      let doc = aj::parse(api_text)
+      if !doc.ok {
+        let mut em = StrBuf::new(); em.push_str("mote: its own api.json does not read: "); em.push_str(doc.err.as_slice())
+        co::eprintln_out(em.as_slice()); em.free(); doc.drop(); desc_names.free(); srv_dir.free(); main_p.free()
+        return 1
+      }
+      let oa = ao::openapi(doc)
+      let ct = ao::client_ts(doc)
+      doc.drop()
+      let oa_p = path_join(srv_dir.as_slice(), "openapi.json")
+      let ct_p = path_join(srv_dir.as_slice(), "client.ts")
+      let ok1 = write_file_checked(oa_p.as_slice(), oa.as_slice())
+      let ok2 = if ok1 { write_file_checked(ct_p.as_slice(), ct.as_slice()) } else { false }
+      oa.free(); ct.free(); oa_p.free(); ct_p.free()
+      if !ok2 { desc_names.free(); srv_dir.free(); main_p.free(); return 1 }
+      desc_names.push_str(", openapi.json, client.ts")
+    }
+    let mut dl = StrBuf::new()
+    dl.push_str("  described in: "); dl.push_str(desc_names.as_slice()); dl.push_str(" (beside it, and never served)")
+    co::println_out(dl.as_slice()); dl.free(); desc_names.free()
+
+    if o.server_kept.len > 0 {
+      let kj = co::join_strbufs(o.server_kept.as_slice(), ", ")
+      let mut kl = StrBuf::new(); kl.push_str("  only on the back end, not in the page: "); kl.push_str(kj.as_slice())
+      co::println_out(kl.as_slice()); kl.free(); kj.free()
+    }
+    let mut rl = StrBuf::new(); rl.push_str("  run it with: bun "); rl.push_str(main_p.as_slice()); rl.push_str(" --port 4870")
+    co::println_out(rl.as_slice()); rl.free()
+    srv_dir.free(); main_p.free()
+
+    // Dockerfile, .env.example, .gz files
+    let df_p = path_join(out, "Dockerfile")
+    let df = ops::dockerfile()
+    let df_ok = write_file_checked(df_p.as_slice(), df.as_slice())
+    df.free()
+    if !df_ok { df_p.free(); return 1 }
+
+    let env_p = path_join(out, ".env.example")
+    let env_txt = ops::env_example_with(o.env, o.secrets, o.server_js.as_slice())
+    let env_ok = write_file_checked(env_p.as_slice(), env_txt.as_slice())
+    env_txt.free()
+    if !env_ok { df_p.free(); env_p.free(); return 1 }
+
+    let mut zipped: u64 = 0
+    fi = 0
+    while fi < all.len {
+      let mut gzn = StrBuf::new(); gzn.push_str(all[fi].name.as_slice()); gzn.push_str(".gz")
+      let gzp = path_join(out, gzn.as_slice())
+      gzn.free()
+      if ops::zips(all[fi].name.as_slice(), all[fi].bytes.len) {
+        let gz = fl::gzip(all[fi].bytes.as_slice(), 9)
+        let ok = write_file_checked(gzp.as_slice(), gz.as_slice())
+        gz.free()
+        if !ok { gzp.free(); df_p.free(); env_p.free(); return 1 }
+        zipped = zipped + 1
+      } else {
+        let _ = remove_file(gzp.as_slice())
+      }
+      gzp.free()
+      fi = fi + 1
+    }
+    let mut ol = StrBuf::new()
+    ol.push_str("  for whoever runs it: "); ol.push_str(df_p.as_slice()); ol.push_str(" and "); ol.push_str(env_p.as_slice())
+    ol.push_str(" ("); ol.push_u64(o.env.len as u64); ol.push_str(" setting(s) of the program's own); ")
+    ol.push_u64(zipped); ol.push_str(" file(s) also as .gz")
+    co::println_out(ol.as_slice()); ol.free(); df_p.free(); env_p.free()
+
+    if o.secrets.len > 0 {
+      let mut sn = Buf<StrBuf>::new()
+      let mut si: usize = 0
+      while si < o.secrets.len { sn.push(StrBuf::from_slice(o.secrets[si].key.as_slice())); si = si + 1 }
+      let sj = co::join_strbufs(sn.as_slice(), ", ")
+      sn.free()
+      let mut sl2 = StrBuf::new(); sl2.push_str("  it does not start without its secrets: "); sl2.push_str(sj.as_slice())
+      co::println_out(sl2.as_slice()); sl2.free(); sj.free()
+    }
+  }
+
+  // Desktop local host
+  if o.has_desktop_host {
+    let dp = path_join(out, "desktop/host.js")
+    if !write_file_checked(dp.as_slice(), o.desktop_js.as_slice()) { dp.free(); return 1 }
+    if o.has_desktop_map {
+      let dmp = path_join(out, "desktop/host.js.map")
+      let _ = write_file(dmp.as_slice(), o.desktop_map.as_slice())
+      dmp.free()
+    }
+    let answers = if o.desktop_calls.len == 0 { StrBuf::from_slice("lifecycle hooks") } else { co::join_strbufs(o.desktop_calls.as_slice(), ", ") }
+    let mut dl = StrBuf::new()
+    dl.push_str(dp.as_slice()); dl.push_str("  "); dl.push_u64(o.desktop_js.len() as u64)
+    dl.push_str(" bytes: the desktop local host, answering "); dl.push_str(answers.as_slice())
+    co::println_out(dl.as_slice()); dl.free(); answers.free(); dp.free()
+  }
+
+  // Native desktop packaging
+  if opts.desktop {
+    let mut wfs = Buf<dk::WebFile>::with_cap(all.len)
+    fi = 0
+    while fi < all.len {
+      let mut bc = BufU8::with_cap(all[fi].bytes.len)
+      bc.extend_slice(all[fi].bytes.as_slice())
+      wfs.push(dk::WebFile { name: StrBuf::from_slice(all[fi].name.as_slice()), bytes: bc })
+      fi = fi + 1
+    }
+    let popts = dk::PackageOpts {
+      has_target: opts.has_target, target: StrBuf::from_slice(opts.target.as_slice()),
+      has_remote: opts.has_remote, remote: StrBuf::from_slice(opts.remote.as_slice()),
+      standalone: opts.standalone, dmg: opts.dmg,
+      has_sign: opts.has_sign, sign: StrBuf::from_slice(opts.sign.as_slice()),
+      has_notarize: opts.has_notarize, notarize: StrBuf::from_slice(opts.notarize.as_slice()),
+    }
+    let hbundle = dk::HostBundle {
+      has_host: o.has_desktop_host,
+      host_js: StrBuf::from_slice(o.desktop_js.as_slice()),
+      has_map: o.has_desktop_map,
+      host_map: StrBuf::from_slice(o.desktop_map.as_slice()),
+    }
+    let pres = dk::package_desktop(entry, out, o.title.as_slice(), wfs.as_slice(), hbundle, popts)
+    hbundle.drop()
+    wfs.free()
+    popts.drop()
+    if !pres.ok {
+      let mut em = StrBuf::new(); em.push_str("mote: --desktop failed: "); em.push_str(pres.err.as_slice())
+      co::eprintln_out(em.as_slice()); em.free(); pres.drop()
+      return 1
+    }
+    let mut bl = StrBuf::new(); bl.push_str(pres.path.as_slice()); bl.push_str("  native desktop bundle")
+    co::println_out(bl.as_slice()); bl.free()
+    let mut ni: usize = 0
+    while ni < pres.notes.len {
+      let mut nl = StrBuf::new(); nl.push_str("  "); nl.push_str(pres.notes[ni].as_slice())
+      co::println_out(nl.as_slice()); nl.free()
+      ni = ni + 1
+    }
+    pres.drop()
+  }
+
+  // Drawn pages (ahead-of-time static rendering)
+  let sidx = path_join(out, "server/index.html")
+  let _ = remove_file(sidx.as_slice())
+  sidx.free()
+  if o.drawn.len > 0 {
+    let mut di: usize = 0
+    while di < o.drawn.len {
+      let p = o.drawn[di].as_slice()
+      if !dg::slice_eq(p, "/") {
+        let mut tr = p
+        while tr.len > 0 && tr[0] == 47 { tr = tr[1..tr.len] }
+        let sub = path_join(out, tr)
+        let f1 = path_join(sub.as_slice(), "index.html")
+        let f2 = path_join(sub.as_slice(), "index.html.gz")
+        let _ = remove_file(f2.as_slice())
+        let _ = remove_file(f1.as_slice())
+        sub.free(); f1.free(); f2.free()
+      }
+      di = di + 1
+    }
+    match co::draw_pages(out, o.drawn.as_slice()) {
+      Ok(n) => {
+        let dj = co::join_strbufs(o.drawn.as_slice(), ", ")
+        let mut dl = StrBuf::new()
+        dl.push_str("  drawn for a host that only serves files: "); dl.push_u64(n as u64)
+        dl.push_str(" of "); dl.push_u64(o.drawn.len as u64); dl.push_str(" page(s) (")
+        dl.push_str(dj.as_slice()); dl.push_str("); the page to draw from is kept as server/index.html")
+        co::println_out(dl.as_slice()); dl.free(); dj.free()
+      }
+      Err(why) => {
+        let mut em = StrBuf::new()
+        em.push_str("mote: the pages were not written drawn ("); em.push_str(why.as_slice())
+        em.push_str("); the back end still draws them when it runs")
+        co::eprintln_out(em.as_slice()); em.free(); why.free()
+      }
+    }
+  }
+
+  // `build.txt` and build hash
+  if !opts.single {
+    let mut names = Buf<StrBuf>::new()
+    fi = 0
+    while fi < all.len { names.push(StrBuf::from_slice(all[fi].name.as_slice())); fi = fi + 1 }
+    let mut di: usize = 0
+    while di < o.drawn.len {
+      let p = o.drawn[di].as_slice()
+      if !dg::slice_eq(p, "/") {
+        let mut tr = p
+        while tr.len > 0 && tr[0] == 47 { tr = tr[1..tr.len] }
+        while tr.len > 0 {
+          let last = tr.len - 1
+          if last < tr.len && tr[last] == 47 { tr = tr[0..last] } else { break }
+        }
+        let mut nm = StrBuf::new(); nm.push_str(tr); nm.push_str("/index.html")
+        names.push(move nm)
+      }
+      di = di + 1
+    }
+    let mut listed = Buf<pol::BuiltFile>::new()
+    let mut ni: usize = 0
+    while ni < names.len {
+      let nm = names[ni].as_slice()
+      if pol::listed(nm) {
+        let fp = path_join(out, nm)
+        match read_file(fp.as_slice()) {
+          Ok(b) => { listed.push(pol::BuiltFile { path: StrBuf::from_slice(nm), bytes: b }) }
+          Err(_) => {}
+        }
+        fp.free()
+      }
+      ni = ni + 1
+    }
+    names.free()
+
+    // Update `_headers` with style hashes from drawn pages
+    let hp = path_join(out, pol::HEADERS_FILE)
+    match read_file(hp.as_slice()) {
+      Ok(wb) => {
+        let mut now = StrBuf::from_slice(wb.as_slice())
+        let mut li: usize = 0
+        while li < listed.len {
+          if str_ends_with(listed[li].path.as_slice(), ".html") {
+            let next = pol::with_styles_of(now.as_slice(), listed[li].bytes.as_slice())
+            now.clear(); now.push_str(next.as_slice()); next.free()
+          }
+          li = li + 1
+        }
+        if !dg::slice_eq(now.as_slice(), wb.as_slice()) {
+          let _ = write_file(hp.as_slice(), now.as_slice())
+        }
+        now.free(); wb.free()
+      }
+      Err(_) => {}
+    }
+    hp.free()
+
+    let list = pol::build_list(listed)
+    listed.free()
+    let bfp = path_join(out, pol::BUILD_FILE)
+    let b_ok = write_file_checked(bfp.as_slice(), list.as_slice())
+    if !b_ok { bfp.free(); list.free(); return 1 }
+    let bh = pol::build_hash(list.as_slice())
+    let mut bl = StrBuf::new()
+    bl.push_str(bfp.as_slice()); bl.push_str("  the build's hash: "); bl.push_str(bh.as_slice())
+    co::println_out(bl.as_slice()); bl.free(); bh.free(); bfp.free(); list.free()
+  } else {
+    let bh = sha256_hex(o.html.as_slice())
+    let mut bl = StrBuf::new()
+    bl.push_str("the build's hash (the page's own SHA-256): "); bl.push_str(bh.as_slice())
+    co::println_out(bl.as_slice()); bl.free(); bh.free()
+  }
+
+  // Models summary
+  if o.models.present {
+    if o.models.table.len > 0 {
+      let mut ml = StrBuf::new()
+      ml.push_str("models (schema "); ml.push_u64(o.models.version as u64); ml.push_str("), and what the page may do:")
+      co::println_out(ml.as_slice()); ml.free()
+      let mut ti: usize = 0
+      while ti < o.models.table.len {
+        let mut tl = StrBuf::new(); tl.push_str("  "); tl.push_str(o.models.table[ti].as_slice())
+        co::println_out(tl.as_slice()); tl.free()
+        ti = ti + 1
+      }
+    }
+    if o.models.pending.len > 0 {
+      let mut pl = StrBuf::new()
+      pl.push_str("  schema.lock: "); pl.push_u64(o.models.pending.len as u64)
+      pl.push_str(" new statement(s) for the data to follow (`mote migrate --plan` shows them)")
+      co::println_out(pl.as_slice()); pl.free()
+    }
+  }
+  0
+}
+
+// ---------------------------------------------------------------------------
+// `mote migrate`
+// ---------------------------------------------------------------------------
+
+pub fn run_migrate(entry: Slice<u8>, drops: Slice<StrBuf>, plan: bool, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile_with(entry, bt::MODE_SINGLE, drops)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, as_json) }
+  if !o.models.present {
+    let mut ln = StrBuf::new(); ln.push_str(entry); ln.push_str(": no models, nothing to do")
+    co::println_out(ln.as_slice()); ln.free()
+    return 0
+  }
+  if o.models.pending.len == 0 {
+    let mut ln = StrBuf::new()
+    ln.push_str("schema "); ln.push_u64(o.models.version as u64)
+    ln.push_str(": the lock is what the source says; nothing to run")
+    co::println_out(ln.as_slice()); ln.free()
+  } else {
+    let mut ln = StrBuf::new()
+    ln.push_str("schema "); ln.push_u64(o.models.version as u64); ln.push_str(": ")
+    ln.push_str(if plan { "what a database would run" } else { "what a database will run" })
+    co::println_out(ln.as_slice()); ln.free()
+    let mut i: usize = 0
+    while i < o.models.pending.len {
+      let mut sl = StrBuf::new()
+      sl.push_str("  "); sl.push_str(if o.models.pending[i].is_local { "browser " } else { "back end" })
+      sl.push_str("  "); sl.push_str(o.models.pending[i].sql.as_slice()); sl.push_byte(59)
+      co::println_out(sl.as_slice()); sl.free()
+      i = i + 1
+    }
+  }
+  if plan { return 0 }
+  match bt::keep_lock(o) {
+    Ok(_) => {
+      if o.models.has_lock {
+        co::println_out("wrote schema.lock: the back end applies it when it next starts, a page when it next opens")
+      }
+      0
+    }
+    Err(e) => {
+      let mut m = StrBuf::new(); m.push_str("mote: "); m.push_str(e.as_slice())
+      co::eprintln_out(m.as_slice()); m.free(); e.free()
+      1
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `mote check` (`--disk`, `--access`, `--perf`, `--strict`, default)
+// ---------------------------------------------------------------------------
+
+fn build_access_program(o: bt::BuildOutput) -> at::Program with { Alloc } {
+  let mut needs = Buf<StrBuf>::new()
+  let mut only = Buf<StrBuf>::new()
+  let mut parts = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < o.prog_needs.len { needs.push(StrBuf::from_slice(o.prog_needs[i].as_slice())); i = i + 1 }
+  i = 0
+  while i < o.prog_only.len { only.push(StrBuf::from_slice(o.prog_only[i].as_slice())); i = i + 1 }
+  i = 0
+  while i < o.prog_parts.len { parts.push(StrBuf::from_slice(o.prog_parts[i].as_slice())); i = i + 1 }
+  at::Program { body_id: o.prog_body, kit: o.prog_kit, needs: needs, only: only, parts: parts }
+}
+
+pub fn run_check_disk(entry: Slice<u8>, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile(entry, bt::MODE_SINGLE)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, as_json) }
+  if !o.has_program {
+    let mut ln = StrBuf::new(); ln.push_str(entry); ln.push_str(": no back end, so nothing kept on its disk")
+    co::println_out(ln.as_slice()); ln.free()
+    return 0
+  }
+  let mut a = ast::ast_clone(o.prog_ast)
+  let prog = build_access_program(o)
+  let rep = asv::survey(inout a, prog, o.models.schema, o.sources.as_slice(), entry)
+  prog.drop(); a.drop()
+  let text = if as_json { acc::disk_json(rep) } else { acc::disk_text(rep) }
+  co::print_out(text.as_slice())
+  text.free(); rep.drop()
+  0
+}
+
+pub fn run_check_access(entry: Slice<u8>, has_name: bool, access_name: Slice<u8>, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile(entry, bt::MODE_SINGLE)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, as_json) }
+  if !as_json && !has_name {
+    let mut ei: usize = 0
+    while ei < o.edge.len {
+      let mut ln = StrBuf::new(); ln.push_str("outside what is checked: "); ln.push_str(o.edge[ei].as_slice())
+      co::println_out(ln.as_slice()); ln.free()
+      ei = ei + 1
+    }
+  }
+  if !o.has_program {
+    let mut ln = StrBuf::new()
+    ln.push_str(entry)
+    ln.push_str(": no back end, so nothing outside the page to ask: no model kept there, no `server fn`, no route")
+    co::println_out(ln.as_slice()); ln.free()
+    return 0
+  }
+  let mut a = ast::ast_clone(o.prog_ast)
+  let prog = build_access_program(o)
+  let rep = asv::survey(inout a, prog, o.models.schema, o.sources.as_slice(), entry)
+  prog.drop(); a.drop()
+  if has_name && !axt::report_has(rep, access_name) {
+    let mut m = StrBuf::new()
+    m.push_str("mote: --access "); m.push_str(access_name)
+    m.push_str(": the back end has no model and no call of that name")
+    co::eprintln_out(m.as_slice()); m.free(); rep.drop()
+    return 2
+  }
+  let only = if has_name { access_name } else { "" }
+  let text = if as_json { acc::report_json(rep, only) } else { axt::report_text(rep, only) }
+  co::print_out(text.as_slice())
+  text.free(); rep.drop()
+  0
+}
+
+pub fn run_check(entry: Slice<u8>, perf: bool, strict: bool, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile(entry, bt::MODE_SINGLE)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, as_json) }
+  if perf {
+    let pp = pf::perf_path(entry)
+    let mut perf_txt = StrBuf::new()
+    match read_file(pp.as_slice()) {
+      Ok(b) => { perf_txt.push_str(b.as_slice()); b.free() }
+      Err(_) => {}
+    }
+    pp.free()
+    let calls = pf::parse_perf(perf_txt.as_slice())
+    perf_txt.free()
+    let text = pf::format_report(o.notes, o.placed_off, o.placed_kept, calls, as_json)
+    calls.free()
+    co::print_out(text.as_slice()); text.free()
+    return 0
+  }
+  if strict && o.warnings.items.len > 0 {
+    return co::report_errs(o.warnings, as_json)
+  }
+  if as_json {
+    let mut out = StrBuf::new(); out.push_byte(91)
+    let mut i: usize = 0
+    while i < o.warnings.items.len {
+      if i > 0 { out.push_byte(44) }
+      let wj = dg::diag_json_warning(o.warnings, i)
+      out.push_str(wj.as_slice()); wj.free()
+      i = i + 1
+    }
+    out.push_byte(93)
+    co::println_out(out.as_slice()); out.free()
+  } else {
+    let mut i: usize = 0
+    while i < o.warnings.items.len {
+      let s = dg::diag_shown(o.warnings, i, true)
+      co::eprintln_out(s.as_slice()); s.free()
+      i = i + 1
+    }
+    i = 0
+    while i < o.edge.len {
+      let mut el = StrBuf::new(); el.push_str("mote: outside what is checked: "); el.push_str(o.edge[i].as_slice())
+      co::eprintln_out(el.as_slice()); el.free()
+      i = i + 1
+    }
+    if o.warnings.items.len > 0 {
+      let n = o.warnings.items.len
+      let mut wl = StrBuf::new()
+      wl.push_str("mote: "); wl.push_u64(n as u64); wl.push_str(" warning")
+      if n != 1 { wl.push_byte(115) }
+      wl.push_str(": nothing is refused yet (`mote check --strict` refuses them)")
+      co::eprintln_out(wl.as_slice()); wl.free()
+    }
+  }
+  0
+}
+
+// ---------------------------------------------------------------------------
+// `mote test`
+// ---------------------------------------------------------------------------
+
+linear struct SavedEnv {
+  key: StrBuf,
+  has: bool,
+  val: StrBuf,
+}
+
+impl SavedEnv {
+  fn drop(move self) with { Alloc } { self.key.free(); self.val.free() }
+}
+
+fn save_and_unset(inout saved: Buf<SavedEnv>, key: Slice<u8>) with { Alloc, Env, Ffi } {
+  match env_get(key) {
+    Some(v) => { saved.push(SavedEnv { key: StrBuf::from_slice(key), has: true, val: v }) }
+    None => { saved.push(SavedEnv { key: StrBuf::from_slice(key), has: false, val: StrBuf::new() }) }
+  }
+  env_remove(key)
+}
+
+fn restore_envs(saved: Slice<SavedEnv>) with { Alloc, Env, Ffi } {
+  let mut i: usize = 0
+  while i < saved.len {
+    if saved[i].has { env_set(saved[i].key.as_slice(), saved[i].val.as_slice()) }
+    else { env_remove(saved[i].key.as_slice()) }
+    i = i + 1
+  }
+}
+
+pub fn run_test(entry: Slice<u8>, filters: Slice<StrBuf>, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile(entry, bt::MODE_TEST)
+  defer { o.drop() }
+  if !o.ok { return co::report_errs(o.errs, as_json) }
+  if !o.has_server {
+    co::println_out("no tests: write `test \"what is so\"` and lines under it")
+    return 0
+  }
+  let td = temp_dir()
+  let mut sub = StrBuf::new(); sub.push_str("mote-test-"); sub.push_u64(current_pid() as u64)
+  let dir = path_join(td.as_slice(), sub.as_slice())
+  td.free(); sub.free()
+  let main_p = path_join(dir.as_slice(), "server/main.js")
+  defer { let _ = remove_dir_all(dir.as_slice()); dir.free(); main_p.free() }
+
+  if !write_file_checked(main_p.as_slice(), o.server_js.as_slice()) { return 1 }
+
+  let mut bun = Command::new("bun")
+  bun.arg(main_p.as_slice())
+  let mut fi: usize = 0
+  while fi < filters.len { bun.arg(filters[fi].as_slice()); fi = fi + 1 }
+
+  if str_contains(o.server_js.as_slice(), c3::PAGE_MARK) {
+    let page = bd::compile(entry, bt::MODE_PWA)
+    if !page.ok {
+      let rc = co::report_errs(page.errs, as_json)
+      page.drop(); bun.drop()
+      return rc
+    }
+    let idx_p = path_join(dir.as_slice(), "index.html")
+    let ok0 = write_file_checked(idx_p.as_slice(), page.html.as_slice())
+    idx_p.free()
+    if !ok0 { page.drop(); bun.drop(); return 1 }
+    let mut pi: usize = 0
+    while pi < page.files.len {
+      let fp = path_join(dir.as_slice(), page.files[pi].name.as_slice())
+      let ok = write_file_checked(fp.as_slice(), page.files[pi].bytes.as_slice())
+      fp.free()
+      if !ok { page.drop(); bun.drop(); return 1 }
+      pi = pi + 1
+    }
+    page.drop()
+    let drv_p = path_join(dir.as_slice(), "server/mote-drive.mjs")
+    let ok_d = write_file_checked(drv_p.as_slice(), ee::drive_mjs())
+    if !ok_d { drv_p.free(); bun.drop(); return 1 }
+    bun.env("MOTE_DRIVE", drv_p.as_slice())
+    drv_p.free()
+  }
+
+  if as_json { bun.arg("--json") }
+  let data_p = path_join(dir.as_slice(), "data")
+  bun.env("MOTE_DATA", data_p.as_slice())
+  data_p.free()
+
+  let mut saved = Buf<SavedEnv>::new()
+  save_and_unset(inout saved, "MOTE_SQL")
+  save_and_unset(inout saved, "MOTE_BACKUP")
+  save_and_unset(inout saved, "MOTE_ACCOUNTS")
+  save_and_unset(inout saved, "MOTE_JOBS")
+  save_and_unset(inout saved, "MOTE_DEV")
+  save_and_unset(inout saved, "MOTE_COOKIE_DOMAIN")
+
+  match env_get("MOTE_LOG") { Some(v) => v.free(), None => { bun.env("MOTE_LOG", "off") } }
+  match env_get("MOTE_PEER_SECRET") {
+    Some(v) => v.free(),
+    None => { bun.env("MOTE_PEER_SECRET", "0123456789abcdef0123456789abcdef01234567") }
+  }
+
+  let st = wy::status_of(bun, "bun")
+  bun.drop()
+  restore_envs(saved.as_slice())
+  saved.free()
+
+  match st {
+    Ok(code) => if code == 0 { 0 } else { 1 },
+    Err(e) => {
+      let m = wy::why_of("mote: tests are run by Bun, and `bun` could not be started", "", e)
+      co::eprintln_out(m.as_slice()); m.free()
+      2
+    }
+  }
+}

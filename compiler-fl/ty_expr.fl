@@ -1,0 +1,1726 @@
+// compiler-fl/ty_expr.fl — Expression inference, fitting, method/bin/call checking, and statement checker.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb_voc
+use "c3.fl" as c3
+use "js.fl" as jsm
+use "listen.fl" as ls
+use "routes.fl" as rt
+use "usage.fl" as ug
+use "words.fl" as wd
+use "model_core.fl" as mc
+use "model_expr.fl" as me
+use "model.fl" as md
+use "model_sql.fl" as msql
+use "stream.fl" as stm
+use "ty_arena.fl" as ta
+use "ty_builtins.fl" as tb1
+use "ty_builtins2.fl" as tb2
+use "ty_core.fl" as tc
+use "ty_sub.fl" as tsub
+use "ty_hide.fl" as thide
+use "ty_schema.fl" as ts
+use "ty_outside.fl" as tout
+use "ty_keys.fl" as tkey
+use "ty_files.fl" as tfl
+use "ty_pdf.fl" as tpdf
+use "ty_sockets.fl" as tsok
+use "ty_io.fl" as tio
+use "ty_c3.fl" as tc3
+use "ty_e3.fl" as te3
+use "ty_model_q.fl" as tmq
+use "ty_model.fl" as tmd
+use "ty_stream.fl" as tstm
+use "ty_builtin_calls.fl" as tbc
+use "ty_calls.fl" as tcalls
+use "ty_helpers.fl" as th
+
+pub struct UnderRes {
+  pub ty: u32,
+  pub sure: bool,
+}
+
+pub fn under_expr(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  oid: u32, safe: bool,
+) -> UnderRes with { Alloc } {
+  let t = infer_raw(inout c, a, schema, has_words, wt, oid, -1)
+  if ta::ty_kind(c.ta, t) == ta::TK_FAIL {
+    let inn = ta::ty_inner(c.ta, t)
+    if safe {
+      if !th::fns_mark_throws(inout c) {
+        tc::c_err(inout c, tc::c_at(c, a, oid), "H081",
+          "`?` passes a failure to the action or fn it is in, and this is in neither", "write `else fallback`")
+      }
+      let ik = ta::ty_kind(c.ta, inn)
+      let sure = ik != ta::TK_OPT && ik != ta::TK_NONE && ik != ta::TK_UNKNOWN
+      return UnderRes { ty: inn, sure: sure }
+    }
+    if c.expecting > 0 { return UnderRes { ty: inn, sure: false } }
+    let et = tb2::expr_text(a, oid)
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(et.as_slice()); msg.push_str("` can fail")
+    tc::c_err(inout c, tc::c_at(c, a, oid), "H081", msg.as_slice(),
+      "add `else fallback`, or `?` to pass the failure to the action or fn this is in")
+    msg.free(); et.free()
+    return UnderRes { ty: inn, sure: false }
+  }
+  UnderRes { ty: t, sure: false }
+}
+
+pub fn infer_expr(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  eid: u32, want: i64,
+) -> u32 with { Alloc } {
+  let t = infer_raw(inout c, a, schema, has_words, wt, eid, want)
+  if ta::ty_kind(c.ta, t) == ta::TK_FAIL {
+    let inn = ta::ty_inner(c.ta, t)
+    if c.expecting > 0 {
+      tc::c_set_expr_ty(inout c, eid, inn)
+      return inn
+    }
+    let was_inline = c.inline_else
+    c.inline_else = false
+    let et = tb2::expr_text(a, eid)
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(et.as_slice()); msg.push_str("` can fail")
+    let fix = if was_inline {
+      "the `else` on this line is the `if`'s, not the call's: put the call, with its own `else fallback` (or `?`), on a line of its own under the `if`"
+    } else {
+      "add `else fallback`, or `?` to pass the failure to the action or fn this is in"
+    }
+    tc::c_err(inout c, tc::c_at(c, a, eid), "H081", msg.as_slice(), fix)
+    msg.free(); et.free()
+    tc::c_set_expr_ty(inout c, eid, inn)
+    return inn
+  }
+  t
+}
+
+pub fn fit_expr(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  eid: u32, want: u32, what: Slice<u8>,
+) -> u32 with { Alloc } {
+  let p = tc::c_here(c, a, eid)
+  let inner = ta::ty_strip(c.ta, want)
+  let eu = eid as usize
+  if eu < a.exprs.len {
+    let ex = a.exprs[eu]
+    if ex.kind == ast::EX_OBJECT && th::obj_all_named(a, ex.list) {
+      let wf = tc::c_fields(c, inner)
+      if wf.ok {
+        let fl = ex.list
+        let mut i: usize = 0
+        while i < fl.len as usize {
+          let fi = (fl.off as usize) + i
+          if fi < a.obj_fields.len {
+            let k = ast::ast_slice(a, a.obj_fields[fi].key)
+            let vid = a.obj_fields[fi].val
+            let mut found_ty: i64 = -1
+            let mut j: usize = 0
+            while j < wf.fs.len {
+              let rf = wf.fs[j]
+              if dg::slice_eq(ta::ta_str(c.ta, rf.name_off, rf.name_len), k) { found_ty = rf.ty as i64; break }
+              j = j + 1
+            }
+            if found_ty >= 0 {
+              let mut kw = StrBuf::new(); kw.push_byte(96); kw.push_str(k); kw.push_byte(96)
+              let _ = fit_expr(inout c, a, schema, has_words, wt, vid, found_ty as u32, kw.as_slice())
+              kw.free()
+            } else {
+              let mut cands = Buf<StrBuf>::with_cap(wf.fs.len)
+              let mut ci: usize = 0
+              while ci < wf.fs.len {
+                let rf = wf.fs[ci]
+                cands.push(mc::sb_of(ta::ta_str(c.ta, rf.name_off, rf.name_len)))
+                ci = ci + 1
+              }
+              let nw = mc::near_word(k, cands.as_slice())
+              let sh = ta::ty_show(c.ta, inner)
+              let mut msg = StrBuf::new(); msg.push_str(sh.as_slice()); msg.push_str(" has no field `"); msg.push_str(k); msg.push_byte(96)
+              tc::c_err(inout c, tc::c_here(c, a, vid), "H063", msg.as_slice(), nw.as_slice())
+              msg.free(); sh.free(); nw.free(); cands.free()
+              let _ = infer_expr(inout c, a, schema, has_words, wt, vid, -1)
+            }
+          }
+          i = i + 1
+        }
+        let mut missing = Buf<StrBuf>::new()
+        let mut mi: usize = 0
+        while mi < wf.fs.len {
+          let rf = wf.fs[mi]
+          let rk = ta::ty_kind(c.ta, rf.ty)
+          if rk != ta::TK_OPT && rk != ta::TK_UNKNOWN && rk != ta::TK_NONE {
+            let kn = mc::sb_of(ta::ta_str(c.ta, rf.name_off, rf.name_len))
+            if !th::obj_has_key(a, fl, kn.as_slice()) { missing.push(move kn) } else { kn.free() }
+          }
+          mi = mi + 1
+        }
+        if missing.len > 0 {
+          let j = mc::strbuf_join(missing.as_slice(), "`, `")
+          let sh = ta::ty_show(c.ta, inner)
+          let mut msg = StrBuf::new()
+          msg.push_str(what); msg.push_str(" is "); msg.push_str(sh.as_slice())
+          msg.push_str(", and this is missing `"); msg.push_str(j.as_slice()); msg.push_byte(96)
+          tc::c_err(inout c, p, "H067", msg.as_slice(), "")
+          msg.free(); sh.free(); j.free()
+        }
+        missing.free(); wf.drop()
+        tc::c_set_expr_ty(inout c, eid, want)
+        return want
+      }
+      wf.drop()
+    } else if ex.kind == ast::EX_ARRAY && ta::ty_kind(c.ta, inner) == ta::TK_ARRAY {
+      let el_ty = ta::ty_inner(c.ta, inner)
+      let xs = ex.list
+      let mut i: usize = 0
+      while i < xs.len as usize {
+        let xid = ast::ast_id_at(a, xs, i)
+        let xu = xid as usize
+        if xu < a.exprs.len && a.exprs[xu].kind == ast::EX_SPREAD {
+          let _ = fit_expr(inout c, a, schema, has_words, wt, a.exprs[xu].a, inner, "a spread list")
+        } else {
+          let _ = fit_expr(inout c, a, schema, has_words, wt, xid, el_ty, "a list item")
+        }
+        i = i + 1
+      }
+      tc::c_set_expr_ty(inout c, eid, want)
+      return want
+    }
+  }
+  let got = infer_expr(inout c, a, schema, has_words, wt, eid, want as i64)
+  if !tc::c_fits(c, got, want) {
+    let mut fix = StrBuf::new(); defer { fix.free() }
+    let gk = ta::ty_kind(c.ta, got)
+    let wk = ta::ty_kind(c.ta, want)
+    if gk == ta::TK_OPT && tc::c_fits(c, ta::ty_inner(c.ta, got), want) {
+      fix.clear(); fix.push_str("it may be none: write `?? default`, or check `!= none` first")
+    } else if gk == ta::TK_NUM && wk == ta::TK_STR { fix.clear(); fix.push_str("write it in a template: `${…}`") }
+    else if gk == ta::TK_STR && wk == ta::TK_NUM { fix.clear(); fix.push_str("convert it: `Number(…)`")}
+    let sw = ta::ty_show(c.ta, want)
+    let sg = ta::ty_show(c.ta, got)
+    let mut msg = StrBuf::new()
+    msg.push_str(what); msg.push_str(" is "); msg.push_str(sw.as_slice()); msg.push_str(", not "); msg.push_str(sg.as_slice())
+    tc::c_err(inout c, p, "H067", msg.as_slice(), fix.as_slice())
+    msg.free(); sw.free(); sg.free()
+  }
+  got
+}
+
+pub fn infer_each(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  args: ast::ListRef,
+) with { Alloc } {
+  let mut i: usize = 0
+  while i < args.len as usize {
+    let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, i), -1)
+    i = i + 1
+  }
+}
+
+/// A call of a word with a meaning only where it stands: `inc(1)` in a change, `after(t)` in a filter.
+fn is_word_here(c: tc::Checker, a: ast::AstArena, eid: u32, row: bool) -> bool {
+  let u = eid as usize
+  if u >= a.exprs.len || a.exprs[u].kind != ast::EX_CALL { return false }
+  let cu = a.exprs[u].a as usize
+  if cu >= a.exprs.len || a.exprs[cu].kind != ast::EX_ID { return false }
+  let w = ast::ast_slice(a, a.exprs[cu].text)
+  (if row { dg::slice_eq(w, "inc") } else { mc::is_filter_word(w) }) && !th::has_var(c, w)
+}
+
+/// A filter (or a row, or the changes to one) of a model's operation.
+fn infer_named(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  eid: u32, row: bool,
+) with { Alloc } {
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind != ast::EX_OBJECT || !tc3::obj_all_named(a, e.list) {
+    let _ = infer_expr(inout c, a, schema, has_words, wt, eid, -1)
+    return
+  }
+  tc::c_pos_in(inout c, eid)
+  let mut i: usize = 0
+  while i < e.list.len as usize {
+    let fi = (e.list.off as usize) + i
+    if fi < a.obj_fields.len {
+      let v = a.obj_fields[fi].val
+      let vu = v as usize
+      if is_word_here(c, a, v, row) {
+        if vu < a.exprs.len {
+          tc::c_pos_in(inout c, v)
+          infer_each(inout c, a, schema, has_words, wt, a.exprs[vu].list)
+          tc::c_set_expr_ty(inout c, v, ta::TY_UNKNOWN)
+        }
+      } else if !row && vu < a.exprs.len && a.exprs[vu].kind == ast::EX_ARRAY && dg::slice_eq(ast::ast_slice(a, a.obj_fields[fi].key), "any") {
+        let alts = a.exprs[vu].list
+        let mut k: usize = 0
+        while k < alts.len as usize { infer_named(inout c, a, schema, has_words, wt, ast::ast_id_at(a, alts, k), row); k = k + 1 }
+      } else { let _ = infer_expr(inout c, a, schema, has_words, wt, v, -1) }
+    }
+    i = i + 1
+  }
+  tc::c_set_expr_ty(inout c, eid, ta::TY_UNKNOWN)
+}
+
+fn infer_model_args(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  mi: usize, as_me: bool, m: Slice<u8>, args: ast::ListRef,
+) with { Alloc } {
+  let n = args.len as usize
+  let group = mc::is_model_group(m) || (dg::slice_eq(m, "count") && n > 1)
+  // (Refused before a word of what it is given has a place: all is looked at as in any call.)
+  if mi < schema.models.len {
+    let door = !schema.models[mi].is_local && (!c.server || as_me)
+    let least: usize = if dg::slice_eq(m, "count") || dg::slice_eq(m, "one") || dg::slice_eq(m, "has") || dg::slice_eq(m, "find") { 0 }
+      else if mc::is_model_group(m) || dg::slice_eq(m, "set") || dg::slice_eq(m, "setAll") || dg::slice_eq(m, "take") { 2 }
+      else { 1 }
+    let most: usize = if mc::is_model_group(m) || dg::slice_eq(m, "search") || dg::slice_eq(m, "take") { 3 }
+      else if dg::slice_eq(m, "count") || dg::slice_eq(m, "find") || dg::slice_eq(m, "searchCount") || dg::slice_eq(m, "set")
+        || dg::slice_eq(m, "setAll") || dg::slice_eq(m, "put") { 2 }
+      else { 1 }
+    if (!mc::is_model_read(m) && !mc::is_model_write(m))
+      || (schema.models[mi].is_readonly && mc::is_model_write(m))
+      || (mc::is_model_search(m) && schema.models[mi].fulltext.len == 0)
+      || (group && door && !as_me) || n < least || n > most || th::list_has_spread(a, args)
+    {
+      infer_each(inout c, a, schema, has_words, wt, args)
+      return
+    }
+  }
+  let search = dg::slice_eq(m, "search") || dg::slice_eq(m, "searchCount")
+  let filter: usize = if search { 1 }
+    else if dg::slice_eq(m, "find") || dg::slice_eq(m, "one") || dg::slice_eq(m, "count") || dg::slice_eq(m, "has")
+      || dg::slice_eq(m, "sum") || dg::slice_eq(m, "min") || dg::slice_eq(m, "max")
+      || dg::slice_eq(m, "setAll") || dg::slice_eq(m, "take") || dg::slice_eq(m, "del") { 0 }
+    else { 99 }
+  let put = dg::slice_eq(m, "put")
+  let many = dg::slice_eq(m, "addAll")
+  let row: usize = if put || dg::slice_eq(m, "add") { 0 }
+    else if dg::slice_eq(m, "set") || dg::slice_eq(m, "setAll") || dg::slice_eq(m, "take") { 1 }
+    else { 99 }
+  let mut i: usize = 0
+  while i < args.len as usize {
+    let x = ast::ast_id_at(a, args, i)
+    let xu = x as usize
+    if group && i > 0 {
+      // (The field it takes is named, not read; of its options, `order` and `limit` are values.)
+      if i + 1 == n && (n == 3 || dg::slice_eq(m, "count")) && xu < a.exprs.len && a.exprs[xu].kind == ast::EX_OBJECT {
+        let fl = a.exprs[xu].list
+        let mut k: usize = 0
+        while k < fl.len as usize {
+          let fu = (fl.off as usize) + k
+          if fu < a.obj_fields.len {
+            let key = ast::ast_slice(a, a.obj_fields[fu].key)
+            let v = a.obj_fields[fu].val
+            if dg::slice_eq(key, "limit") || dg::slice_eq(key, "order") { let _ = infer_expr(inout c, a, schema, has_words, wt, v, -1) }
+            else { tc::c_pos_in(inout c, v); tc::c_set_expr_ty(inout c, v, ta::TY_UNKNOWN) }
+          }
+          k = k + 1
+        }
+      } else { tc::c_pos_in(inout c, x); tc::c_set_expr_ty(inout c, x, ta::TY_UNKNOWN) }
+    }
+    else if i == filter { infer_named(inout c, a, schema, has_words, wt, x, false) }
+    else if i == row || (put && i == 1) { infer_named(inout c, a, schema, has_words, wt, x, true) }
+    else if many && i == 0 && xu < a.exprs.len && a.exprs[xu].kind == ast::EX_ARRAY && !th::list_has_spread(a, a.exprs[xu].list) {
+      let xs = a.exprs[xu].list
+      let mut k: usize = 0
+      while k < xs.len as usize { infer_named(inout c, a, schema, has_words, wt, ast::ast_id_at(a, xs, k), true); k = k + 1 }
+    } else { let _ = infer_expr(inout c, a, schema, has_words, wt, x, -1) }
+    i = i + 1
+  }
+}
+
+pub fn check_args(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  name: Slice<u8>, params: Slice<u32>, args: ast::ListRef, p: dg::Pos,
+) with { Alloc } {
+  if th::list_has_spread(a, args) {
+    infer_each(inout c, a, schema, has_words, wt, args)
+    return
+  }
+  let argc = args.len as usize
+  let mut fewer = argc < params.len
+  if fewer {
+    let mut k = argc
+    while k < params.len {
+      let pk = ta::ty_kind(c.ta, params[k])
+      if pk != ta::TK_OPT && pk != ta::TK_NONE && pk != ta::TK_UNKNOWN { fewer = false; break }
+      k = k + 1
+    }
+  }
+  if argc != params.len && !fewer {
+    let n = params.len
+    let mut must: usize = 0
+    let mut k: usize = 0
+    while k < n {
+      let pk = ta::ty_kind(c.ta, params[k])
+      if pk != ta::TK_OPT && pk != ta::TK_NONE && pk != ta::TK_UNKNOWN { must = k + 1 }
+      k = k + 1
+    }
+    let mut msg = StrBuf::new()
+    if must < n && argc < must {
+      msg.push_byte(96); msg.push_str(name); msg.push_str("` takes "); msg.push_u64(must as u64)
+      msg.push_str(" to "); msg.push_u64(n as u64); msg.push_str(" arguments, not "); msg.push_u64(argc as u64)
+    } else {
+      msg.push_byte(96); msg.push_str(name); msg.push_str("` takes "); msg.push_u64(n as u64)
+      msg.push_str(" argument"); if n != 1 { msg.push_byte(115) }
+      msg.push_str(", not "); msg.push_u64(argc as u64)
+    }
+    let fix = if must < n {
+      "the parameters at the end that may be none (`T?`) may be left out; the others are given in order"
+    } else { "" }
+    tc::c_err(inout c, p, "H064", msg.as_slice(), fix)
+    msg.free()
+  }
+  let mut i: usize = 0
+  while i < argc {
+    let aid = ast::ast_id_at(a, args, i)
+    if i < params.len {
+      let mut wt2 = StrBuf::new()
+      wt2.push_str("argument "); wt2.push_u64((i + 1) as u64); wt2.push_str(" of `"); wt2.push_str(name); wt2.push_byte(96)
+      let _ = fit_expr(inout c, a, schema, has_words, wt, aid, params[i], wt2.as_slice())
+      wt2.free()
+    } else {
+      let _ = infer_expr(inout c, a, schema, has_words, wt, aid, -1)
+    }
+    i = i + 1
+  }
+}
+
+pub fn check_callback(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  args: ast::ListRef, idx: usize, params: Slice<u32>,
+) -> u32 with { Alloc } {
+  if idx >= args.len as usize { return ta::TY_UNKNOWN }
+  let want = ta::ty_fn(inout c.ta, params, ta::TY_UNKNOWN)
+  let t = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, idx), want as i64)
+  if ta::ty_kind(c.ta, t) == ta::TK_FN { ta::ty_inner(c.ta, t) } else { ta::TY_UNKNOWN }
+}
+
+
+pub fn check_array_method(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  el: u32, m: Slice<u8>, args: ast::ListRef, p: dg::Pos,
+) -> u32 with { Alloc } {
+  let list_t = ta::ty_array(inout c.ta, el)
+  let argc = args.len as usize
+  if dg::slice_eq(m, "push") || dg::slice_eq(m, "unshift") {
+    let mut i: usize = 0
+    while i < argc {
+      let aid = ast::ast_id_at(a, args, i)
+      let au = aid as usize
+      if au < a.exprs.len && a.exprs[au].kind == ast::EX_SPREAD {
+        let _ = fit_expr(inout c, a, schema, has_words, wt, a.exprs[au].a, list_t, "a spread list")
+      } else {
+        let _ = fit_expr(inout c, a, schema, has_words, wt, aid, el, "a list item")
+      }
+      i = i + 1
+    }
+    return ta::TY_NUM
+  }
+  if dg::slice_eq(m, "pop") || dg::slice_eq(m, "shift") { return ta::ty_opt(inout c.ta, el) }
+  if dg::slice_eq(m, "at") { infer_each(inout c, a, schema, has_words, wt, args); return ta::ty_opt(inout c.ta, el) }
+  if dg::slice_eq(m, "filter") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(ta::TY_NUM)
+    let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return list_t
+  }
+  if dg::slice_eq(m, "map") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(ta::TY_NUM)
+    let r = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return ta::ty_array(inout c.ta, r)
+  }
+  if dg::slice_eq(m, "flatMap") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(ta::TY_NUM)
+    let r = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    if ta::ty_kind(c.ta, r) == ta::TK_ARRAY { return r }
+    return ta::ty_array(inout c.ta, r)
+  }
+  if dg::slice_eq(m, "forEach") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(ta::TY_NUM)
+    let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return ta::TY_NONE
+  }
+  if dg::slice_eq(m, "find") || dg::slice_eq(m, "findLast") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(ta::TY_NUM)
+    let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return ta::ty_opt(inout c.ta, el)
+  }
+  if dg::slice_eq(m, "findIndex") || dg::slice_eq(m, "findLastIndex") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(ta::TY_NUM)
+    let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return ta::TY_NUM
+  }
+  if dg::slice_eq(m, "some") || dg::slice_eq(m, "every") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(ta::TY_NUM)
+    let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return ta::TY_BOOL
+  }
+  if dg::slice_eq(m, "indexOf") || dg::slice_eq(m, "lastIndexOf") {
+    infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_NUM
+  }
+  if dg::slice_eq(m, "includes") {
+    if argc > 0 { let _ = fit_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), el, "what `includes` looks for") }
+    return ta::TY_BOOL
+  }
+  if dg::slice_eq(m, "remove") {
+    if argc > 0 { let _ = fit_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), el, "what `remove` takes out") }
+    return ta::TY_NONE
+  }
+  if dg::slice_eq(m, "join") || dg::slice_eq(m, "toString") {
+    infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_STR
+  }
+  if dg::slice_eq(m, "isEmpty") { return ta::TY_BOOL }
+  if dg::slice_eq(m, "sort") || dg::slice_eq(m, "toSorted") {
+    let mut ps = Buf<u32>::with_cap(2); ps.push(el); ps.push(el)
+    let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return list_t
+  }
+  if dg::slice_eq(m, "slice") || dg::slice_eq(m, "toReversed") || dg::slice_eq(m, "reverse")
+    || dg::slice_eq(m, "toSpliced") || dg::slice_eq(m, "splice") || dg::slice_eq(m, "fill")
+    || dg::slice_eq(m, "concat") || dg::slice_eq(m, "with")
+  {
+    infer_each(inout c, a, schema, has_words, wt, args); return list_t
+  }
+  if dg::slice_eq(m, "flat") {
+    if ta::ty_kind(c.ta, el) == ta::TK_ARRAY { return el }
+    return list_t
+  }
+  if dg::slice_eq(m, "reduce") || dg::slice_eq(m, "reduceRight") {
+    let init = if argc > 1 { infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 1), -1) } else { el }
+    let mut ps = Buf<u32>::with_cap(3); ps.push(init); ps.push(el); ps.push(ta::TY_NUM)
+    let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+    return init
+  }
+  if dg::slice_eq(m, "keys") || dg::slice_eq(m, "entries") || dg::slice_eq(m, "values") { return ta::TY_UNKNOWN }
+  if dg::slice_eq(m, "length") { return th::check_length_called(inout c, p) }
+  infer_each(inout c, a, schema, has_words, wt, args)
+  tsub::c_no_member(inout c, list_t, m, p, true)
+}
+
+pub fn check_method(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  base: u32, m: Slice<u8>, args: ast::ListRef, p: dg::Pos,
+) -> u32 with { Alloc } {
+  let bk = ta::ty_kind(c.ta, base)
+  let argc = args.len as usize
+  if bk == ta::TK_UNKNOWN { infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_UNKNOWN }
+  if bk == ta::TK_ARRAY { return check_array_method(inout c, a, schema, has_words, wt, ta::ty_inner(c.ta, base), m, args, p) }
+  if bk == ta::TK_STR {
+    infer_each(inout c, a, schema, has_words, wt, args)
+    if dg::slice_eq(m, "split") { return ta::ty_array(inout c.ta, ta::TY_STR) }
+    if dg::slice_eq(m, "includes") || dg::slice_eq(m, "startsWith") || dg::slice_eq(m, "endsWith") || dg::slice_eq(m, "isEmpty") {
+      return ta::TY_BOOL
+    }
+    if dg::slice_eq(m, "indexOf") || dg::slice_eq(m, "lastIndexOf") || dg::slice_eq(m, "charCodeAt")
+      || dg::slice_eq(m, "codePointAt") || dg::slice_eq(m, "localeCompare") { return ta::TY_NUM }
+    if dg::slice_eq(m, "at") { return ta::ty_opt(inout c.ta, ta::TY_STR) }
+    if dg::slice_eq(m, "match") || dg::slice_eq(m, "matchAll") { return ta::TY_UNKNOWN }
+    if dg::slice_eq(m, "length") { return th::check_length_called(inout c, p) }
+    if tb2::is_str_method(m) { return ta::TY_STR }
+    return tsub::c_no_member(inout c, base, m, p, true)
+  }
+  if bk == ta::TK_TYPED_ARRAY {
+    if dg::slice_eq(m, "set") {
+      if argc > 0 {
+        let a0 = ast::ast_id_at(a, args, 0)
+        let t = infer_expr(inout c, a, schema, has_words, wt, a0, -1)
+        let tk = ta::ty_kind(c.ta, t)
+        let mut ok = tk == ta::TK_TYPED_ARRAY || tk == ta::TK_BYTES || tk == ta::TK_UNKNOWN
+        if tk == ta::TK_ARRAY {
+          let ek = ta::ty_kind(c.ta, ta::ty_inner(c.ta, t))
+          ok = ek == ta::TK_NUM || ek == ta::TK_UNKNOWN
+        }
+        if !ok {
+          let sh = ta::ty_show(c.ta, t)
+          let mut msg = StrBuf::new(); msg.push_str("`set` writes numbers from a list or typed array, and this is "); msg.push_str(sh.as_slice())
+          tc::c_err(inout c, tc::c_at(c, a, a0), "H064", msg.as_slice(), "xs.set(other, at); one element is `xs[i] = v`")
+          msg.free(); sh.free()
+        }
+      } else { tc::c_err(inout c, p, "H064", "`set` takes a list of numbers to copy in", "xs.set(other, at)") }
+      if argc > 1 { let _ = fit_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 1), ta::TY_NUM, "where `set` writes") }
+      return ta::TY_NONE
+    }
+    if dg::slice_eq(m, "fill") || dg::slice_eq(m, "copyWithin") {
+      let mut wt2 = StrBuf::new(); wt2.push_str("what `"); wt2.push_str(m); wt2.push_str("` takes")
+      let lim = if argc < 3 { argc } else { 3 }
+      let mut i: usize = 0
+      while i < lim { let _ = fit_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, i), ta::TY_NUM, wt2.as_slice()); i = i + 1 }
+      wt2.free()
+      return base
+    }
+    if dg::slice_eq(m, "slice") || dg::slice_eq(m, "subarray") || dg::slice_eq(m, "reverse") || dg::slice_eq(m, "toReversed") {
+      infer_each(inout c, a, schema, has_words, wt, args); return base
+    }
+    if dg::slice_eq(m, "sort") || dg::slice_eq(m, "toSorted") {
+      if argc > 0 {
+        let mut ps = Buf<u32>::with_cap(2); ps.push(ta::TY_NUM); ps.push(ta::TY_NUM)
+        let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+      }
+      return base
+    }
+    if dg::slice_eq(m, "at") { infer_each(inout c, a, schema, has_words, wt, args); return ta::ty_opt(inout c.ta, ta::TY_NUM) }
+    if dg::slice_eq(m, "indexOf") || dg::slice_eq(m, "lastIndexOf") { infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_NUM }
+    if dg::slice_eq(m, "includes") { infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_BOOL }
+    if dg::slice_eq(m, "every") || dg::slice_eq(m, "some") {
+      let mut ps = Buf<u32>::with_cap(2); ps.push(ta::TY_NUM); ps.push(ta::TY_NUM)
+      let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+      return ta::TY_BOOL
+    }
+    if dg::slice_eq(m, "find") {
+      let mut ps = Buf<u32>::with_cap(2); ps.push(ta::TY_NUM); ps.push(ta::TY_NUM)
+      let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+      return ta::ty_opt(inout c.ta, ta::TY_NUM)
+    }
+    if dg::slice_eq(m, "findIndex") {
+      let mut ps = Buf<u32>::with_cap(2); ps.push(ta::TY_NUM); ps.push(ta::TY_NUM)
+      let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+      return ta::TY_NUM
+    }
+    if dg::slice_eq(m, "forEach") {
+      let mut ps = Buf<u32>::with_cap(2); ps.push(ta::TY_NUM); ps.push(ta::TY_NUM)
+      let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+      return ta::TY_NONE
+    }
+    if dg::slice_eq(m, "map") || dg::slice_eq(m, "filter") {
+      let mut ps = Buf<u32>::with_cap(2); ps.push(ta::TY_NUM); ps.push(ta::TY_NUM)
+      let _ = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+      return base
+    }
+    if dg::slice_eq(m, "reduce") {
+      let acc = if argc > 1 { infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 1), -1) } else { ta::TY_NUM }
+      let mut ps = Buf<u32>::with_cap(3); ps.push(acc); ps.push(ta::TY_NUM); ps.push(ta::TY_NUM)
+      let r = check_callback(inout c, a, schema, has_words, wt, args, 0, ps.as_slice()); ps.free()
+      return if ta::ty_kind(c.ta, r) == ta::TK_UNKNOWN { acc } else { r }
+    }
+    if dg::slice_eq(m, "join") { infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_STR }
+    if dg::slice_eq(m, "toArray") { infer_each(inout c, a, schema, has_words, wt, args); return ta::ty_array(inout c.ta, ta::TY_NUM) }
+    if dg::slice_eq(m, "length") { return th::check_length_called(inout c, p) }
+    infer_each(inout c, a, schema, has_words, wt, args)
+    return tsub::c_no_member(inout c, base, m, p, true)
+  }
+  if bk == ta::TK_BYTES {
+    infer_each(inout c, a, schema, has_words, wt, args)
+    tc::c_again(inout c, a, args)
+    if dg::slice_eq(m, "set") {
+      if argc > 0 {
+        let a0 = ast::ast_id_at(a, args, 0)
+        let t = tc::c_expr_ty(c, a0)
+        let tk = ta::ty_kind(c.ta, t)
+        let mut ok = tk == ta::TK_BYTES || tk == ta::TK_UNKNOWN
+        if tk == ta::TK_ARRAY {
+          let ek = ta::ty_kind(c.ta, ta::ty_inner(c.ta, t))
+          ok = ek == ta::TK_NUM || ek == ta::TK_UNKNOWN
+        }
+        if !ok {
+          let sh = ta::ty_show(c.ta, t)
+          let mut msg = StrBuf::new(); msg.push_str("`set` writes bytes or a list of numbers, and this is "); msg.push_str(sh.as_slice())
+          tc::c_err(inout c, tc::c_at(c, a, a0), "H064", msg.as_slice(), "b.set(other, at); one byte is `b[i] = v`")
+          msg.free(); sh.free()
+        }
+      } else { tc::c_err(inout c, p, "H064", "`set` takes the bytes to write and where", "b.set(other, at)") }
+      if argc > 1 { let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, 1), ta::TY_NUM, "where `set` writes") }
+      return ta::TY_NONE
+    }
+    if dg::slice_eq(m, "fill") {
+      let lim = if argc < 3 { argc } else { 3 }
+      let mut i: usize = 0
+      while i < lim { let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, i), ta::TY_NUM, "what `fill` takes"); i = i + 1 }
+      return ta::TY_BYTES
+    }
+    if dg::slice_eq(m, "read") || dg::slice_eq(m, "write") {
+      let is_read = dg::slice_eq(m, "read")
+      let fix = if is_read { "b.read(at, \"u32\")" } else { "b.write(at, \"u32\", v)" }
+      let need: usize = if is_read { 2 } else { 3 }
+      if argc != need {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(m); msg.push_str("` takes where, the kind of number")
+        if !is_read { msg.push_str(" and the number") }
+        tc::c_err(inout c, p, "H064", msg.as_slice(), fix); msg.free()
+      }
+      if argc > 0 {
+        let mut wt2 = StrBuf::new(); wt2.push_str("where `"); wt2.push_str(m); wt2.push_str("` looks")
+        let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, 0), ta::TY_NUM, wt2.as_slice()); wt2.free()
+      }
+      if argc > 1 {
+        let a1 = ast::ast_id_at(a, args, 1)
+        let u1 = a1 as usize
+        let ok = u1 < a.exprs.len && a.exprs[u1].kind == ast::EX_STR && tb2::is_bytes_kind(ast::ast_slice(a, a.exprs[u1].text))
+        if !ok {
+          tc::c_err(inout c, tc::c_at(c, a, a1), "H064", "this is not a kind of number bytes hold",
+            "written out: i8 u16 i16 u32 i32 f32 f64 (little-endian), or u16be … for big-endian")
+        }
+      }
+      if argc > 2 { let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, 2), ta::TY_NUM, "the number `write` writes") }
+      return if is_read { ta::TY_NUM } else { ta::TY_NONE }
+    }
+    if dg::slice_eq(m, "text") && argc > 0 {
+      let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, 0), ta::TY_STR, "the character set `text` reads them in")
+      return ta::ty_fail(inout c.ta, ta::TY_STR)
+    }
+    if dg::slice_eq(m, "text") || dg::slice_eq(m, "hex") || dg::slice_eq(m, "base64")
+      || dg::slice_eq(m, "base32") || dg::slice_eq(m, "base64url") || dg::slice_eq(m, "url") { return ta::TY_STR }
+    if dg::slice_eq(m, "dot") {
+      if argc == 1 { let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, 0), ta::TY_BYTES, "what `dot` multiplies by") }
+      else { tc::c_err(inout c, p, "H064", "`dot` takes the other vector's bytes", "a.dot(b): both of 32-bit floats, of one length") }
+      return ta::TY_NUM
+    }
+    if dg::slice_eq(m, "slice") || dg::slice_eq(m, "subarray") { return ta::TY_BYTES }
+    if dg::slice_eq(m, "at") { return ta::ty_opt(inout c.ta, ta::TY_NUM) }
+    if dg::slice_eq(m, "indexOf") || dg::slice_eq(m, "lastIndexOf") { return ta::TY_NUM }
+    if dg::slice_eq(m, "includes") { return ta::TY_BOOL }
+    if dg::slice_eq(m, "length") { return th::check_length_called(inout c, p) }
+    return tsub::c_no_member(inout c, base, m, p, true)
+  }
+  if bk == ta::TK_NUM {
+    infer_each(inout c, a, schema, has_words, wt, args)
+    if dg::slice_eq(m, "toFixed") || dg::slice_eq(m, "toString") || dg::slice_eq(m, "toPrecision")
+      || dg::slice_eq(m, "toExponential") || dg::slice_eq(m, "toLocaleString") { return ta::TY_STR }
+    return tsub::c_no_member(inout c, base, m, p, true)
+  }
+  if bk == ta::TK_REC || bk == ta::TK_SHAPE {
+    let fr = tc::c_fields(c, base)
+    let mut found: i64 = -1
+    if fr.ok {
+      let mut i: usize = 0
+      while i < fr.fs.len {
+        let rf = fr.fs[i]
+        if dg::slice_eq(ta::ta_str(c.ta, rf.name_off, rf.name_len), m) { found = rf.ty as i64; break }
+        i = i + 1
+      }
+    }
+    fr.drop()
+    if found >= 0 {
+      let ft = found as u32
+      let fk = ta::ty_kind(c.ta, ft)
+      if fk == ta::TK_FN {
+        let mut ps = Buf<u32>::new()
+        let nu = ft as usize
+        let mut ret_t = ta::TY_UNKNOWN
+        if nu < c.ta.nodes.len {
+          let fn_n = c.ta.nodes[nu]
+          ret_t = fn_n.inner
+          let mut k: usize = 0
+          while k < fn_n.len as usize {
+            let fi = (fn_n.off as usize) + k
+            if fi < c.ta.fn_params.len { ps.push(c.ta.fn_params[fi]) }
+            k = k + 1
+          }
+        }
+        check_args(inout c, a, schema, has_words, wt, m, ps.as_slice(), args, p)
+        ps.free()
+        return ret_t
+      }
+      if fk == ta::TK_UNKNOWN { infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_UNKNOWN }
+      let sh = ta::ty_show(c.ta, ft)
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(m); msg.push_str("` is "); msg.push_str(sh.as_slice()); msg.push_str(", not a function")
+      tc::c_err(inout c, p, "H064", msg.as_slice(), ""); msg.free(); sh.free()
+      return ta::TY_UNKNOWN
+    }
+    infer_each(inout c, a, schema, has_words, wt, args)
+    return tsub::c_no_member(inout c, base, m, p, true)
+  }
+  infer_each(inout c, a, schema, has_words, wt, args)
+  if dg::slice_eq(m, "toString") { return ta::TY_STR }
+  tsub::c_no_member(inout c, base, m, p, true)
+}
+
+pub fn check_bin(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  op: Slice<u8>, aid: u32, bid: u32,
+) -> u32 with { Alloc } {
+  let p = tc::c_here(c, a, aid)
+  if dg::slice_eq(op, "&&") {
+    let ta = infer_expr(inout c, a, schema, has_words, wt, aid, -1)
+    let np = th::narrow_d(c, a, aid, 0)
+    tc::c_push(inout c); tc::c_narrow_here(inout c, np.th.as_slice())
+    let tb = infer_expr(inout c, a, schema, has_words, wt, bid, -1)
+    tc::c_pop(inout c); np.drop()
+    return if ta == ta::TY_BOOL && tb == ta::TY_BOOL { ta::TY_BOOL } else { ta::TY_UNKNOWN }
+  }
+  if dg::slice_eq(op, "||") {
+    let ta = infer_expr(inout c, a, schema, has_words, wt, aid, -1)
+    let np = th::narrow_d(c, a, aid, 0)
+    tc::c_push(inout c); tc::c_narrow_here(inout c, np.el.as_slice())
+    let tb = infer_expr(inout c, a, schema, has_words, wt, bid, -1)
+    tc::c_pop(inout c); np.drop()
+    return tsub::c_join(inout c, ta::ty_strip(c.ta, ta), tb)
+  }
+  if dg::slice_eq(op, "??") {
+    let ta = ta::ty_strip(c.ta, infer_expr(inout c, a, schema, has_words, wt, aid, -1))
+    let tb = infer_expr(inout c, a, schema, has_words, wt, bid, ta as i64)
+    return if ta::ty_kind(c.ta, ta) == ta::TK_NONE { tb } else { tsub::c_join(inout c, ta, tb) }
+  }
+  if dg::slice_eq(op, "+") {
+    let ta = infer_expr(inout c, a, schema, has_words, wt, aid, -1)
+    let tb = infer_expr(inout c, a, schema, has_words, wt, bid, -1)
+    let ka = ta::ty_kind(c.ta, ta); let kb = ta::ty_kind(c.ta, tb)
+    let a_texty = ka == ta::TK_STR || ka == ta::TK_NUM || ka == ta::TK_BOOL || ka == ta::TK_UNKNOWN
+    let b_texty = kb == ta::TK_STR || kb == ta::TK_NUM || kb == ta::TK_BOOL || kb == ta::TK_UNKNOWN
+    if ka == ta::TK_NUM && kb == ta::TK_NUM { return ta::TY_NUM }
+    if (ka == ta::TK_STR && b_texty) || (kb == ta::TK_STR && a_texty) { return ta::TY_STR }
+    if (ka == ta::TK_UNKNOWN && b_texty) || (kb == ta::TK_UNKNOWN && a_texty) { return ta::TY_UNKNOWN }
+    let sa = ta::ty_show(c.ta, ta); let sb = ta::ty_show(c.ta, tb)
+    let mut msg = StrBuf::new()
+    msg.push_str("`+` needs numbers or strings, not "); msg.push_str(sa.as_slice()); msg.push_str(" and "); msg.push_str(sb.as_slice())
+    let fix = if ka == ta::TK_OPT || kb == ta::TK_OPT { "one side may be none: write `?? default`" } else { "" }
+    tc::c_err(inout c, p, "H065", msg.as_slice(), fix)
+    msg.free(); sa.free(); sb.free()
+    return ta::TY_UNKNOWN
+  }
+  if dg::slice_eq(op, "-") || dg::slice_eq(op, "*") || dg::slice_eq(op, "/") || dg::slice_eq(op, "%")
+    || dg::slice_eq(op, "|") || dg::slice_eq(op, "^") || dg::slice_eq(op, "&")
+    || dg::slice_eq(op, "<<") || dg::slice_eq(op, ">>") || dg::slice_eq(op, ">>>")
+  {
+    let mut k: usize = 0
+    while k < 2 {
+      let xid = if k == 0 { aid } else { bid }
+      let t = infer_expr(inout c, a, schema, has_words, wt, xid, -1)
+      let tk = ta::ty_kind(c.ta, t)
+      if tk != ta::TK_NUM && tk != ta::TK_UNKNOWN {
+        let sh = ta::ty_show(c.ta, t)
+        let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(op); msg.push_str("` needs numbers, not "); msg.push_str(sh.as_slice())
+        let fix = if tk == ta::TK_STR { "convert it: `Number(…)`" }
+          else if tk == ta::TK_OPT { "it may be none: write `?? default`" } else { "" }
+        tc::c_err(inout c, tc::c_at(c, a, xid), "H065", msg.as_slice(), fix)
+        msg.free(); sh.free()
+      }
+      k = k + 1
+    }
+    return ta::TY_NUM
+  }
+  if dg::slice_eq(op, "<") || dg::slice_eq(op, "<=") || dg::slice_eq(op, ">") || dg::slice_eq(op, ">=") {
+    let ta = infer_expr(inout c, a, schema, has_words, wt, aid, -1)
+    let tb = infer_expr(inout c, a, schema, has_words, wt, bid, -1)
+    let ka = ta::ty_kind(c.ta, ta); let kb = ta::ty_kind(c.ta, tb)
+    let ok = (ka == ta::TK_NUM && kb == ta::TK_NUM) || (ka == ta::TK_STR && kb == ta::TK_STR)
+      || ka == ta::TK_UNKNOWN || kb == ta::TK_UNKNOWN
+    if !ok {
+      let sa = ta::ty_show(c.ta, ta); let sb = ta::ty_show(c.ta, tb)
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(op); msg.push_str("` can't order "); msg.push_str(sa.as_slice()); msg.push_str(" and "); msg.push_str(sb.as_slice())
+      tc::c_err(inout c, p, "H065", msg.as_slice(), ""); msg.free(); sa.free(); sb.free()
+    }
+    return ta::TY_BOOL
+  }
+  let ta = infer_expr(inout c, a, schema, has_words, wt, aid, -1)
+  let tb = infer_expr(inout c, a, schema, has_words, wt, bid, -1)
+  let sa = ta::ty_strip(c.ta, ta); let sb = ta::ty_strip(c.ta, tb)
+  let nones = ta::ty_kind(c.ta, ta) == ta::TK_NONE || ta::ty_kind(c.ta, tb) == ta::TK_NONE
+  if !nones && !tc::c_fits(c, sa, sb) && !tc::c_fits(c, sb, sa) {
+    let always = if dg::slice_eq(op, "==") { "false" } else { "true" }
+    let sta = ta::ty_show(c.ta, ta); let stb = ta::ty_show(c.ta, tb)
+    let mut msg = StrBuf::new()
+    msg.push_byte(96); msg.push_str(op); msg.push_str("` between "); msg.push_str(sta.as_slice())
+    msg.push_str(" and "); msg.push_str(stb.as_slice()); msg.push_str(" is always "); msg.push_str(always)
+    tc::c_err(inout c, p, "H066", msg.as_slice(), ""); msg.free(); sta.free(); stb.free()
+  }
+  ta::TY_BOOL
+}
+
+pub fn preinfer_c3_if_needed(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  callee: u32, args: ast::ListRef,
+) -> bool with { Alloc } {
+  let cu = callee as usize
+  if cu >= a.exprs.len { return false }
+  let ce = a.exprs[cu]
+  if ce.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, ce.text)
+    if !th::has_var(c, n) {
+      if dg::slice_eq(n, "expect$") {
+        c.expecting = c.expecting + 1
+        if args.len > 0 { let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), ta::TY_BOOL as i64) }
+        c.expecting = c.expecting - 1
+        return true
+      }
+      if dg::slice_eq(n, "fails$") {
+        if args.len > 0 { let _ = infer_raw(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), -1) }
+        let mut i: usize = 1
+        while i < args.len as usize {
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, i), -1)
+          i = i + 1
+        }
+        return true
+      }
+      // (What these are given is read as it is written, and never worked out.)
+      if dg::slice_eq(n, "given$env") || dg::slice_eq(n, "run$jobs") || dg::slice_eq(n, "trusted$") { return true }
+      if dg::slice_eq(n, "as$") || dg::slice_eq(n, "clock$") || dg::slice_eq(n, "given$")
+        || (c.testing && (dg::slice_eq(n, "queued") || dg::slice_eq(n, "sent")))
+      {
+        infer_each(inout c, a, schema, has_words, wt, args)
+        return true
+      }
+    }
+    return false
+  }
+  if ce.kind == ast::EX_MEMBER {
+    let ou = ce.a as usize
+    if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID {
+      let on = ast::ast_slice(a, a.exprs[ou].text)
+      let is_job = mc::strbuf_has(c.jobs.as_slice(), on) && ta::ty_kind(c.ta, tc::c_lookup(c, on).declared) == ta::TK_FN
+      if is_job || (dg::slice_eq(on, "page") && c.testing && !th::has_var(c, on))
+        || (dg::slice_eq(on, "jobs") && !th::has_var(c, on))
+      {
+        infer_each(inout c, a, schema, has_words, wt, args)
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn check_call(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  call_eid: u32, callee: u32, args: ast::ListRef,
+) -> u32 with { Alloc } {
+  let live_top = c.live_top
+  c.live_top = false
+  let p = tc::c_here(c, a, call_eid)
+  let argc = args.len as usize
+
+  // 1. c3 (`expect$`, `fails$`, `job fn`, `jobs.*`, `page.*`, ...)
+  let _ = preinfer_c3_if_needed(inout c, a, schema, has_words, wt, callee, args)
+  let c3r = tc3::c3_call(inout c, a, call_eid, callee, args)
+  if c3r >= 0 { return c3r as u32 }
+
+  // 2. e3 (`models.*`, `app.*`, `auth.{list,sessions}`)
+  let cu = callee as usize
+  if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+    let o = a.exprs[cu].a
+    let m = ast::ast_slice(a, a.exprs[cu].text)
+    let ofr = te3::e3_of(c, a, o)
+    let is_e3 = ofr.ok || th::is_free_id(c, a, o, "models") || th::is_free_id(c, a, o, "app")
+      || (th::is_free_id(c, a, o, "auth") && (dg::slice_eq(m, "list") || dg::slice_eq(m, "sessions")))
+    if is_e3 {
+      if ofr.ok { infer_each(inout c, a, schema, has_words, wt, ofr.args) }
+      infer_each(inout c, a, schema, has_words, wt, args)
+      let e3r = te3::e3_call(inout c, a, call_eid, callee, args)
+      if e3r >= 0 { return e3r as u32 }
+    }
+  }
+
+  // 3. outside (`webhook.*`, `check`, `schema`, `lock$`, `net.{pace,breaker,health}`)
+  let mut is_out = false
+  if cu < a.exprs.len {
+    if a.exprs[cu].kind == ast::EX_ID {
+      let n = ast::ast_slice(a, a.exprs[cu].text)
+      if !th::has_var(c, n) && (dg::slice_eq(n, "check") || dg::slice_eq(n, "schema") || dg::slice_eq(n, "lock$")) { is_out = true }
+    } else if a.exprs[cu].kind == ast::EX_MEMBER {
+      let o = a.exprs[cu].a
+      let m = ast::ast_slice(a, a.exprs[cu].text)
+      if th::is_free_id(c, a, o, "webhook") { is_out = true }
+      else if th::is_free_id(c, a, o, "net") && (dg::slice_eq(m, "pace") || dg::slice_eq(m, "breaker") || dg::slice_eq(m, "health")) {
+        is_out = true
+      }
+    }
+  }
+  if is_out {
+    // (A shape's name is no value: `check(value, Shape, options)`, `schema(Shape, options)`.)
+    let mut named = args.len as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_ID {
+      let cn = ast::ast_slice(a, a.exprs[cu].text)
+      if dg::slice_eq(cn, "check") { named = 1 } else if dg::slice_eq(cn, "schema") { named = 0 }
+    }
+    let most = named + 2
+    let mut i: usize = 0
+    while i < args.len as usize {
+      // (Its options are not looked at where the shape is none.)
+      if i == named + 1 && args.len as usize <= most {
+        let said = c.errs.items.len
+        let r = tout::resolve_shape_expr(inout c, a, ast::ast_id_at(a, args, named), 0)
+        let none = r < 0 || c.errs.items.len > said
+        dg::diags_truncate(inout c.errs, said)
+        if none { break }
+      }
+      if i != named || args.len as usize > most || args.len as usize <= named {
+        let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, i), -1)
+      }
+      i = i + 1
+    }
+    let or = tout::outside_call(inout c, a, call_eid, callee, args)
+    if or >= 0 { return or as u32 }
+  }
+
+  // 4. pdf (`pdf.*`)
+  if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER && th::is_free_id(c, a, a.exprs[cu].a, "pdf") {
+    infer_each(inout c, a, schema, has_words, wt, args)
+    let pr = tpdf::pdf_call(inout c, a, call_eid, callee, args)
+    if pr >= 0 { return pr as u32 }
+  }
+
+  // 5. Free identifier calls
+  if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_ID {
+    let n = ast::ast_slice(a, a.exprs[cu].text)
+    if !th::has_var(c, n) {
+      if dg::slice_eq(n, "track") {
+        infer_each(inout c, a, schema, has_words, wt, args)
+        return tio::track_call(inout c, a, args, p)
+      }
+      if dg::slice_eq(n, "t") {
+        infer_each(inout c, a, schema, has_words, wt, args)
+        return tio::words_say(inout c, a, wt, args, p)
+      }
+      if dg::slice_eq(n, "detach") {
+        let mut ok = false
+        if argc == 1 {
+          let a0 = ast::ast_id_at(a, args, 0)
+          let u0 = a0 as usize
+          if u0 < a.exprs.len && a.exprs[u0].kind == ast::EX_CALL {
+            let fcu = a.exprs[u0].a as usize
+            if fcu < a.exprs.len && a.exprs[fcu].kind == ast::EX_ID {
+              let v = tc::c_lookup(c, ast::ast_slice(a, a.exprs[fcu].text))
+              if v.found && ta::ty_kind(c.ta, v.declared) == ta::TK_FN { ok = true }
+            }
+          }
+          if ok { let _ = infer_raw(inout c, a, schema, has_words, wt, a0, -1) }
+        }
+        if !ok {
+          infer_each(inout c, a, schema, has_words, wt, args)
+          tc::c_err(inout c, p, "H064", "`detach` takes a call of a fn, which then goes on by itself",
+            "`detach index(repo)`: the fn's name and its arguments")
+        }
+        return ta::TY_NONE
+      }
+      if dg::slice_eq(n, "confirmed") && argc == 1 {
+        let a0 = ast::ast_id_at(a, args, 0)
+        let mut inner = a0
+        let mut depth: usize = 0
+        while depth < 16 {
+          let iu = inner as usize
+          if iu < a.exprs.len && a.exprs[iu].kind == ast::EX_TRY { inner = a.exprs[iu].a; depth = depth + 1 }
+          else { break }
+        }
+        let mut model_i: i64 = -1
+        let iu = inner as usize
+        if iu < a.exprs.len && a.exprs[iu].kind == ast::EX_CALL {
+          let icu = a.exprs[iu].a as usize
+          if icu < a.exprs.len && a.exprs[icu].kind == ast::EX_MEMBER && mc::is_model_write(ast::ast_slice(a, a.exprs[icu].text)) {
+            let mr = tmq::model_recv(inout c, a, schema, a.exprs[icu].a)
+            if mr.found { model_i = mr.model_idx as i64 }
+          }
+        }
+        let fix = "`confirmed Order.add(row)?`: before `add`, `set`, `del` (or `addAll`, `setAll`, `take`) of a `model`"
+        if model_i < 0 {
+          tc::c_err(inout c, p, "H126",
+            "`confirmed` stands before a write of a model: the write then waits for the back end before it shows", fix)
+        } else {
+          let mu = model_i as usize
+          if mu < schema.models.len {
+            if schema.models[mu].is_local {
+              let mut msg = StrBuf::new()
+              msg.push_str("`confirmed` before a write of `"); msg.push_str(schema.models[mu].name.as_slice())
+              msg.push_str("`, a `local model`: it is kept in this browser, and there is nothing to wait for")
+              tc::c_err(inout c, p, "H126", msg.as_slice(), "take the word away"); msg.free()
+            } else if c.server {
+              tc::c_err(inout c, p, "H126",
+                "`confirmed` is the page's word: on the back end a write has happened when its line is passed", "take the word away")
+            }
+          }
+        }
+        return infer_raw(inout c, a, schema, has_words, wt, a0, -1)
+      }
+      infer_each(inout c, a, schema, has_words, wt, args)
+      tc::c_again(inout c, a, args)
+      return tbc::builtin_id_call(inout c, a, n, args, p)
+    }
+  }
+
+  // 6. Member calls
+  if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+    let recv = a.exprs[cu].a
+    let m = ast::ast_slice(a, a.exprs[cu].text)
+    let safe = a.exprs[cu].bval
+
+    // 6a. Streams (`Events.append(...)`, `Event.trend(...)`)
+    let sidx = tstm::stream_recv(c, a, schema, recv)
+    if sidx >= 0 {
+      infer_each(inout c, a, schema, has_words, wt, args)
+      return tstm::stream_call(inout c, a, schema, sidx as usize, m, args, p)
+    }
+
+    // 6b. Models (`Message.find(...)`, `Message.as(me).find(...)`)
+    let mrecv = tmq::model_recv(inout c, a, schema, recv)
+    if mrecv.found {
+      infer_model_args(inout c, a, schema, has_words, wt, mrecv.model_idx, mrecv.as_me, m, args)
+      return tmd::model_call(inout c, a, schema, mrecv.model_idx, m, args, p, mrecv.as_me, live_top)
+    }
+
+    // 6c. Nested crypto (`crypto.aes.*`, `crypto.cert.chain`, `crypto.jwt.*`)
+    let ru = recv as usize
+    if ru < a.exprs.len && a.exprs[ru].kind == ast::EX_MEMBER && th::is_free_id(c, a, a.exprs[ru].a, "crypto") {
+      let grp = ast::ast_slice(a, a.exprs[ru].text)
+      if tkey::is_crypto_group(grp) {
+        infer_each(inout c, a, schema, has_words, wt, args)
+        return tkey::keys_call(inout c, a, grp, m, args, p)
+      }
+      if dg::slice_eq(grp, "cert") || dg::slice_eq(grp, "jwt") {
+        infer_each(inout c, a, schema, has_words, wt, args)
+        let cr = tbc::crypto_nested_call(inout c, a, grp, m, args, p)
+        if cr >= 0 { return cr as u32 }
+      }
+    }
+
+    // 6d. Global namespaces (`net.*`, `fs.*`, `auth.*`, `re.*`, `img.*`, `paint.*`, ...)
+    if ru < a.exprs.len && a.exprs[ru].kind == ast::EX_ID {
+      let g = ast::ast_slice(a, a.exprs[ru].text)
+      if !th::has_var(c, g) {
+        // Contextual callback inference for `re.replace`, `desktop.on`, `fs.watch`, `net.{send,stream}`
+        if dg::slice_eq(g, "re") && dg::slice_eq(m, "replace") && argc >= 3 {
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), -1)
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 1), -1)
+          let a2 = ast::ast_id_at(a, args, 2)
+          let a2u = a2 as usize
+          if a2u < a.exprs.len && a.exprs[a2u].kind == ast::EX_LAMBDA {
+            let found_t = tio::re_replace_match_type(inout c.ta, a, args)
+            let mut ps = Buf<u32>::with_cap(1); ps.push(found_t)
+            let fn_t = ta::ty_fn(inout c.ta, ps.as_slice(), ta::TY_STR); ps.free()
+            let _ = infer_expr(inout c, a, schema, has_words, wt, a2, fn_t as i64)
+          } else {
+            let _ = infer_expr(inout c, a, schema, has_words, wt, a2, -1)
+          }
+          let mut ri: usize = 3
+          while ri < argc { let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, ri), -1); ri = ri + 1 }
+        } else if dg::slice_eq(g, "desktop") && dg::slice_eq(m, "on") && argc >= 2 {
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), -1)
+          let mut ps = Buf<u32>::with_cap(1); ps.push(ta::TY_UNKNOWN)
+          let fn_t = ta::ty_fn(inout c.ta, ps.as_slice(), ta::TY_NONE); ps.free()
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 1), fn_t as i64)
+          let mut ri: usize = 2
+          while ri < argc { let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, ri), -1); ri = ri + 1 }
+        } else if dg::slice_eq(g, "fs") && dg::slice_eq(m, "watch") && argc >= 2 {
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), -1)
+          let mut eb = ta::rb_new(); ta::rb_push(inout c.ta, inout eb, "kind", ta::TY_STR); ta::rb_push(inout c.ta, inout eb, "path", ta::TY_STR)
+          let ev_t = ta::rb_finish(inout c.ta, move eb)
+          let mut ps = Buf<u32>::with_cap(1); ps.push(ev_t)
+          let fn_t = ta::ty_fn(inout c.ta, ps.as_slice(), ta::TY_NONE); ps.free()
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 1), fn_t as i64)
+          let mut ri: usize = 2
+          while ri < argc { let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, ri), -1); ri = ri + 1 }
+        } else if dg::slice_eq(g, "net") && (dg::slice_eq(m, "send") || dg::slice_eq(m, "stream")) && argc >= 3 {
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 0), -1)
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 1), -1)
+          let opt_t = tb1::t_net_options(inout c.ta, dg::slice_eq(m, "send"))
+          let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, 2), opt_t as i64)
+          let mut ri: usize = 3
+          while ri < argc { let _ = infer_expr(inout c, a, schema, has_words, wt, ast::ast_id_at(a, args, ri), -1); ri = ri + 1 }
+        } else {
+          infer_each(inout c, a, schema, has_words, wt, args)
+        }
+        tc::c_again(inout c, a, args)
+        return tcalls::ns_call(inout c, a, has_words, wt, g, m, args, p)
+      }
+    }
+
+    // 6e. Receiver method / handle method
+    let ur = under_expr(inout c, a, schema, has_words, wt, recv, safe)
+    let base = tsub::c_deopt(inout c, a, ur.ty, safe, recv, p)
+    let h = ta::handle_of(c.ta, base)
+    if h.len > 0 && !dg::slice_eq(h, "peer") {
+      infer_each(inout c, a, schema, has_words, wt, args)
+      if !dg::slice_eq(h, "call") { tc::c_again(inout c, a, args) }
+      let r = tcalls::handle_method_call(inout c, a, recv, base, m, args, p)
+      return if safe && !ur.sure { ta::ty_opt(inout c.ta, r) } else { r }
+    }
+    let r = check_method(inout c, a, schema, has_words, wt, base, m, args, p)
+    return if safe && !ur.sure { ta::ty_opt(inout c.ta, r) } else { r }
+  }
+
+  // 7. Function value call
+  let ft = infer_expr(inout c, a, schema, has_words, wt, callee, -1)
+  let fk = ta::ty_kind(c.ta, ft)
+  if fk == ta::TK_FN {
+    let mut ps = Buf<u32>::new()
+    let nu = ft as usize
+    let mut ret_t = ta::TY_UNKNOWN
+    if nu < c.ta.nodes.len {
+      let fn_n = c.ta.nodes[nu]
+      ret_t = fn_n.inner
+      let mut k: usize = 0
+      while k < fn_n.len as usize {
+        let fi = (fn_n.off as usize) + k
+        if fi < c.ta.fn_params.len { ps.push(c.ta.fn_params[fi]) }
+        k = k + 1
+      }
+    }
+    let cn = tb2::expr_text(a, callee)
+    check_args(inout c, a, schema, has_words, wt, cn.as_slice(), ps.as_slice(), args, p)
+    cn.free(); ps.free()
+    return ret_t
+  }
+  if fk == ta::TK_UNKNOWN { infer_each(inout c, a, schema, has_words, wt, args); return ta::TY_UNKNOWN }
+  let cn = tb2::expr_text(a, callee)
+  let sh = ta::ty_show(c.ta, ft)
+  let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(cn.as_slice()); msg.push_str("` is "); msg.push_str(sh.as_slice()); msg.push_str(", not a function")
+  tc::c_err(inout c, p, "H064", msg.as_slice(), ""); msg.free(); cn.free(); sh.free()
+  infer_each(inout c, a, schema, has_words, wt, args)
+  ta::TY_UNKNOWN
+}
+
+pub fn infer_raw(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  eid: u32, want: i64,
+) -> u32 with { Alloc } {
+  let eu = eid as usize
+  if eid == ast::NO_ID || eu >= a.exprs.len { return ta::TY_UNKNOWN }
+  let e = a.exprs[eu]
+  let mut res = ta::TY_UNKNOWN
+  tc::c_pos_in(inout c, eid)
+
+  if e.kind == ast::EX_NUM { res = ta::TY_NUM }
+  else if e.kind == ast::EX_STR || e.kind == ast::EX_COLOR || e.kind == ast::EX_DIM || e.kind == ast::EX_BARE { res = ta::TY_STR }
+  else if e.kind == ast::EX_BOOL { res = ta::TY_BOOL }
+  else if e.kind == ast::EX_NONE { res = ta::TY_NONE }
+  else if e.kind == ast::EX_RAW || e.kind == ast::EX_BLOCK { res = ta::TY_UNKNOWN }
+  else if e.kind == ast::EX_TPL {
+    let tl = e.list
+    let mut i: usize = 0
+    while i < tl.len as usize {
+      let ti = (tl.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        let cid = a.tpl_elems[ti].expr
+        let t = infer_expr(inout c, a, schema, has_words, wt, cid, -1)
+        tsub::c_showable(inout c, a, cid, t, "a template")
+      }
+      i = i + 1
+    }
+    res = ta::TY_STR
+  } else if e.kind == ast::EX_ID {
+    c.pos = dg::pos_new(e.pos_line, e.pos_col)
+    let v = tc::c_lookup(c, ast::ast_slice(a, e.text))
+    res = if v.found { v.now } else { ta::TY_UNKNOWN }
+    if c.record_seen && res != ta::TY_UNKNOWN {
+      let ts = ta::ty_show(c.ta, res)
+      tc::c_record_read(inout c, dg::pos_new(e.pos_line, e.pos_col), ts.as_slice())
+      ts.free()
+    }
+  } else if e.kind == ast::EX_MEMBER {
+    let o = e.a
+    let name = ast::ast_slice(a, e.text)
+    let safe = e.bval
+    let p = tc::c_here(c, a, eid)
+    let ou = o as usize
+    if th::is_free_id(c, a, o, "route") {
+      if c.server && (dg::slice_eq(name, "path") || dg::slice_eq(name, "url") || dg::slice_eq(name, "fragment")) {
+        let mut msg = StrBuf::new(); msg.push_str("`route."); msg.push_str(name); msg.push_str("` is the page's: a `server fn` has none")
+        tc::c_err(inout c, p, "H092", msg.as_slice(),
+          "the back end has `route.origin` (where the caller reached it); pass the rest as an argument")
+        msg.free()
+      } else if !dg::slice_eq(name, "path") && !dg::slice_eq(name, "url") && !dg::slice_eq(name, "origin") && !dg::slice_eq(name, "fragment") {
+        let mut msg = StrBuf::new(); msg.push_str("route has no field `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H063", msg.as_slice(),
+          "route has path, url, origin, fragment, link(path), query(name), setQuery({name: value}), setFragment(text) and takeFragment()")
+        msg.free()
+      }
+      res = ta::TY_STR
+    } else if (th::is_failure_field(name) || dg::slice_eq(name, "log")) && ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID
+      && mc::strbuf_has(c.fail_vars.as_slice(), ast::ast_slice(a, a.exprs[ou].text))
+    {
+      res = if dg::slice_eq(name, "data") { ta::TY_UNKNOWN }
+        else if dg::slice_eq(name, "at") { ta::ty_opt(inout c.ta, ta::TY_STR) }
+        else { ta::TY_STR }
+    } else if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_CALL && th::is_free_id(c, a, a.exprs[ou].a, "failure") {
+      let _ = infer_expr(inout c, a, schema, has_words, wt, o, -1)
+      if !th::is_failure_field(name) {
+        let mut msg = StrBuf::new(); msg.push_str("a failure has no `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H124", msg.as_slice(), tb2::FAILURE_HAS); msg.free()
+      }
+      res = if dg::slice_eq(name, "data") { ta::TY_UNKNOWN } else { ta::ty_opt(inout c.ta, ta::TY_STR) }
+    } else if th::is_free_id(c, a, o, "cam") {
+      if !dg::slice_eq(name, "error") {
+        let mut msg = StrBuf::new(); msg.push_str("cam has no `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H063", msg.as_slice(), "cam has shot() and `cam.error`"); msg.free()
+      }
+      res = ta::ty_opt(inout c.ta, ta::TY_STR)
+    } else if dg::slice_eq(name, "acting") && th::is_free_id(c, a, o, "auth") {
+      if c.server {
+        tc::c_err(inout c, p, "H092", "`auth.acting` is the page's: what it shows of an acting",
+          "on the back end, `auth.actor()` is who is really calling (none when nobody is acting), and `auth.me()` who they act as")
+      }
+      let mut pb = ta::rb_new(); ta::rb_push(inout c.ta, inout pb, "id", ta::TY_STR); ta::rb_push(inout c.ta, inout pb, "email", ta::TY_STR)
+      let per = ta::rb_finish(inout c.ta, move pb)
+      let mut rb = ta::rb_new()
+      ta::rb_push(inout c.ta, inout rb, "as", per); ta::rb_push(inout c.ta, inout rb, "by", per)
+      ta::rb_push(inout c.ta, inout rb, "look", ta::TY_BOOL); ta::rb_push(inout c.ta, inout rb, "until", ta::TY_NUM)
+      res = ta::ty_opt(inout c.ta, ta::rb_finish(inout c.ta, move rb))
+    } else if dg::slice_eq(name, "online") && th::is_free_id(c, a, o, "net") {
+      if c.server { tc::c_err(inout c, p, "H092", "`net.online` is the page's: whether it can reach the back end", "it is the page's to ask: read it there") }
+      res = ta::TY_BOOL
+    } else if dg::slice_eq(name, "desktop") && th::is_free_id(c, a, o, "app") {
+      res = ta::TY_BOOL
+    } else if th::is_free_id(c, a, o, "desktop") {
+      if dg::slice_eq(name, "platform") { res = ta::TY_STR }
+      else {
+        let mut msg = StrBuf::new(); msg.push_str("desktop has no `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H063", msg.as_slice(),
+          "desktop has platform, openFile(), openFolder(), saveFile(), setTitle(t), setBadge(t), reveal(path), openExternal(url)")
+        msg.free(); res = ta::TY_UNKNOWN
+      }
+    } else if th::is_free_id(c, a, o, "screen") {
+      if dg::slice_eq(name, "phone") || dg::slice_eq(name, "tablet") || dg::slice_eq(name, "desktop")
+        || dg::slice_eq(name, "dark") || dg::slice_eq(name, "full") || dg::slice_eq(name, "visible")
+        || dg::slice_eq(name, "focused") || dg::slice_eq(name, "still") || dg::slice_eq(name, "filesOver")
+      { res = ta::TY_BOOL }
+      else if dg::slice_eq(name, "width") || dg::slice_eq(name, "height") || dg::slice_eq(name, "keyboard") { res = ta::TY_NUM }
+      else if dg::slice_eq(name, "scheme") || dg::slice_eq(name, "lang") { res = ta::TY_STR }
+      else if dg::slice_eq(name, "langs") { res = ta::ty_array(inout c.ta, ta::TY_STR) }
+      else {
+        let mut msg = StrBuf::new(); msg.push_str("screen has no `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H063", msg.as_slice(),
+          "screen has phone, tablet, desktop, dark, still, width, height, keyboard, scheme, lang, langs, full, visible, focused, filesOver, and idle(ms)")
+        msg.free(); res = ta::TY_UNKNOWN
+      }
+    } else if has_words && th::is_free_id(c, a, o, "words") {
+      if dg::slice_eq(name, "lang") { res = ta::TY_STR }
+      else if dg::slice_eq(name, "langs") { res = ta::ty_array(inout c.ta, ta::TY_STR) }
+      else {
+        let mut msg = StrBuf::new(); msg.push_str("words has no `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H063", msg.as_slice(), "words has lang (shown now), langs (those the app has) and choose(lang)")
+        msg.free(); res = ta::TY_UNKNOWN
+      }
+    } else if th::is_free_id(c, a, o, "keys") {
+      if !dg::slice_eq(name, "shift") && !dg::slice_eq(name, "alt") && !dg::slice_eq(name, "ctrl")
+        && !dg::slice_eq(name, "meta") && !dg::slice_eq(name, "mod")
+      {
+        let mut msg = StrBuf::new(); msg.push_str("keys has no `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H063", msg.as_slice(), "keys has shift, alt, ctrl, meta, and mod (⌘ on Apple's machines, Ctrl elsewhere)")
+        msg.free()
+      }
+      res = ta::TY_BOOL
+    } else if dg::slice_eq(name, "progress") && th::is_free_id(c, a, o, "files") {
+      res = ta::TY_NUM
+    } else if th::is_free_id(c, a, o, "sound") {
+      if dg::slice_eq(name, "ready") { res = ta::TY_BOOL }
+      else if dg::slice_eq(name, "error") { res = ta::ty_opt(inout c.ta, ta::TY_STR) }
+      else {
+        let mut msg = StrBuf::new(); msg.push_str("sound has no `"); msg.push_str(name); msg.push_byte(96)
+        tc::c_err(inout c, p, "H063", msg.as_slice(), tb2::SOUND_HAS); msg.free(); res = ta::TY_UNKNOWN
+      }
+    } else if th::is_free_id(c, a, o, "vid") {
+      if dg::slice_eq(name, "levels") { res = tb1::t_levels(inout c.ta) }
+      else {
+        if !dg::slice_eq(name, "progress") {
+          let mut msg = StrBuf::new(); msg.push_str("vid has no `"); msg.push_str(name); msg.push_byte(96)
+          tc::c_err(inout c, p, "H063", msg.as_slice(), "vid has open, frame, strip, wave, export, close, `vid.progress` and `vid.levels`")
+          msg.free()
+        }
+        res = ta::TY_NUM
+      }
+    } else {
+      let ur = under_expr(inout c, a, schema, has_words, wt, o, safe)
+      let base = tsub::c_deopt(inout c, a, ur.ty, safe, o, p)
+      let r = tsub::c_member(inout c, base, name, p)
+      res = if safe && !ur.sure { ta::ty_opt(inout c.ta, r) } else { r }
+    }
+  } else if e.kind == ast::EX_INDEX {
+    let p = tc::c_here(c, a, eid)
+    let t = infer_expr(inout c, a, schema, has_words, wt, e.a, -1)
+    let _ = infer_expr(inout c, a, schema, has_words, wt, e.b, -1)
+    let b = tsub::c_deopt(inout c, a, t, false, e.a, p)
+    let bk = ta::ty_kind(c.ta, b)
+    res = if bk == ta::TK_ARRAY { ta::ty_inner(c.ta, b) }
+      else if bk == ta::TK_STR { ta::TY_STR }
+      else if bk == ta::TK_BYTES || bk == ta::TK_TYPED_ARRAY { ta::TY_NUM }
+      else { ta::TY_UNKNOWN }
+  } else if e.kind == ast::EX_CALL {
+    res = check_call(inout c, a, schema, has_words, wt, eid, e.a, e.list)
+  } else if e.kind == ast::EX_LAMBDA {
+    let mut pt = Buf<u32>::new()
+    if want >= 0 {
+      let ws = ta::ty_strip(c.ta, want as u32)
+      if ta::ty_kind(c.ta, ws) == ta::TK_FN {
+        let nu = ws as usize
+        if nu < c.ta.nodes.len {
+          let fn_n = c.ta.nodes[nu]
+          let mut k: usize = 0
+          while k < fn_n.len as usize {
+            let fi = (fn_n.off as usize) + k
+            if fi < c.ta.fn_params.len { pt.push(c.ta.fn_params[fi]) }
+            k = k + 1
+          }
+        }
+      }
+    }
+    let has_wret = e.b != ast::NO_ID
+    let wret = if has_wret { tsub::c_resolve(inout c, a, e.b) } else { ta::TY_UNKNOWN }
+    tc::c_push(inout c)
+    let mut types = Buf<u32>::new()
+    let mut own = Buf<StrBuf>::new()
+    let pl = e.list
+    let mut i: usize = 0
+    while i < pl.len as usize {
+      let pi = (pl.off as usize) + i
+      if pi < a.params.len {
+        let pr = a.params[pi]
+        let pn = ast::ast_slice(a, pr.name)
+        let t = if pr.ty != ast::NO_ID { tsub::c_resolve(inout c, a, pr.ty) }
+          else if i < pt.len { pt[i] } else { ta::TY_UNKNOWN }
+        tc::c_bind(inout c, pn, t)
+        types.push(t)
+        own.push(mc::sb_of(pn))
+      }
+      i = i + 1
+    }
+    pt.free()
+    let bu = e.a as usize
+    let mut ret_t = ta::TY_UNKNOWN
+    if bu < a.exprs.len && a.exprs[bu].kind == ast::EX_BLOCK {
+      th::fns_push_frame(inout c, has_wret, wret)
+      check_block_of(inout c, a, schema, has_words, wt, a.exprs[bu].list, move own)
+      let fr = th::fns_pop_frame(inout c, false)
+      let out = if has_wret { wret } else if fr.has_any { fr.inferred } else { ta::TY_NONE }
+      ret_t = if fr.throws { ta::ty_fail(inout c.ta, out) } else { out }
+    } else {
+      own.free()
+      ret_t = if has_wret { fit_expr(inout c, a, schema, has_words, wt, e.a, wret, "the value this function returns") }
+        else { infer_expr(inout c, a, schema, has_words, wt, e.a, -1) }
+    }
+    tc::c_pop(inout c)
+    res = ta::ty_fn(inout c.ta, types.as_slice(), ret_t)
+    types.free()
+  } else if e.kind == ast::EX_UNARY {
+    let op = ast::ast_slice(a, e.text)
+    let t = infer_expr(inout c, a, schema, has_words, wt, e.a, -1)
+    if dg::slice_eq(op, "-") || dg::slice_eq(op, "~") {
+      let tk = ta::ty_kind(c.ta, t)
+      if tk != ta::TK_NUM && tk != ta::TK_UNKNOWN {
+        let sh = ta::ty_show(c.ta, t)
+        let mut msg = StrBuf::new(); msg.push_str("`-` needs a number, not "); msg.push_str(sh.as_slice())
+        tc::c_err(inout c, tc::c_at(c, a, e.a), "H065", msg.as_slice(), ""); msg.free(); sh.free()
+      }
+      res = ta::TY_NUM
+    } else { res = ta::TY_BOOL }
+  } else if e.kind == ast::EX_BIN {
+    res = check_bin(inout c, a, schema, has_words, wt, ast::ast_slice(a, e.text), e.a, e.b)
+  } else if e.kind == ast::EX_COND {
+    let _ = infer_expr(inout c, a, schema, has_words, wt, e.a, -1)
+    let np = th::narrow_d(c, a, e.a, 0)
+    tc::c_push(inout c); tc::c_narrow_here(inout c, np.th.as_slice())
+    let ta = infer_expr(inout c, a, schema, has_words, wt, e.b, want)
+    tc::c_pop(inout c)
+    tc::c_push(inout c); tc::c_narrow_here(inout c, np.el.as_slice())
+    let tb = infer_expr(inout c, a, schema, has_words, wt, e.c, want)
+    tc::c_pop(inout c); np.drop()
+    res = tsub::c_join(inout c, ta, tb)
+  } else if e.kind == ast::EX_ARRAY {
+    let mut el_want: i64 = -1
+    if want >= 0 {
+      let ws = ta::ty_strip(c.ta, want as u32)
+      if ta::ty_kind(c.ta, ws) == ta::TK_ARRAY { el_want = ta::ty_inner(c.ta, ws) as i64 }
+    }
+    let xs = e.list
+    let mut has_el = false
+    let mut el_t = ta::TY_UNKNOWN
+    let mut i: usize = 0
+    while i < xs.len as usize {
+      let xid = ast::ast_id_at(a, xs, i)
+      let xu = xid as usize
+      let mut t = ta::TY_UNKNOWN
+      if xu < a.exprs.len && a.exprs[xu].kind == ast::EX_SPREAD {
+        let st = infer_expr(inout c, a, schema, has_words, wt, a.exprs[xu].a, -1)
+        t = if ta::ty_kind(c.ta, st) == ta::TK_ARRAY { ta::ty_inner(c.ta, st) } else { ta::TY_UNKNOWN }
+      } else {
+        t = infer_expr(inout c, a, schema, has_words, wt, xid, el_want)
+      }
+      if has_el { el_t = tsub::c_join(inout c, el_t, t) } else { el_t = t; has_el = true }
+      i = i + 1
+    }
+    let final_el = if has_el { el_t } else if el_want >= 0 { el_want as u32 } else { ta::TY_UNKNOWN }
+    res = ta::ty_array(inout c.ta, final_el)
+  } else if e.kind == ast::EX_OBJECT {
+    let wf = if want >= 0 { tc::c_fields(c, ta::ty_strip(c.ta, want as u32)) }
+      else { tc::FieldsRes { ok: false, fs: Buf<ta::TyRecField>::new() } }
+    let mut rb = ta::rb_new()
+    let mut open = false
+    let fl = e.list
+    let mut i: usize = 0
+    while i < fl.len as usize {
+      let fi = (fl.off as usize) + i
+      if fi < a.obj_fields.len {
+        let k = ast::ast_slice(a, a.obj_fields[fi].key)
+        let vid = a.obj_fields[fi].val
+        let mut fw: i64 = -1
+        if wf.ok {
+          let mut j: usize = 0
+          while j < wf.fs.len {
+            let rf = wf.fs[j]
+            if dg::slice_eq(ta::ta_str(c.ta, rf.name_off, rf.name_len), k) { fw = rf.ty as i64; break }
+            j = j + 1
+          }
+        }
+        let t = infer_expr(inout c, a, schema, has_words, wt, vid, fw)
+        if k.len == 0 { open = true }
+        ta::rb_push(inout c.ta, inout rb, k, t)
+      }
+      i = i + 1
+    }
+    wf.drop()
+    if open { rb.drop(); res = ta::TY_UNKNOWN }
+    else { res = ta::rb_finish(inout c.ta, move rb) }
+  } else if e.kind == ast::EX_SPREAD {
+    res = infer_expr(inout c, a, schema, has_words, wt, e.a, -1)
+  } else if e.kind == ast::EX_ELSE {
+    let rt = infer_raw(inout c, a, schema, has_words, wt, e.a, want)
+    let rk = ta::ty_kind(c.ta, rt)
+    let mut inner = rt
+    if rk == ta::TK_FAIL { inner = ta::ty_inner(c.ta, rt) }
+    else if rk != ta::TK_UNKNOWN {
+      if !tc::c_outside(c, a, e.a) {
+        tc::c_err(inout c, tc::c_at(c, a, e.a), "H080", "`else` is for a value that can fail, and this cannot", "")
+      }
+    }
+    let bu = e.b as usize
+    let mut tb = ta::TY_UNKNOWN
+    let mut lam_p0 = StrBuf::new()
+    let mut is_lam = false
+    let mut check_body = e.b
+    if bu < a.exprs.len && a.exprs[bu].kind == ast::EX_LAMBDA {
+      is_lam = true
+      check_body = a.exprs[bu].a
+      let pl = a.exprs[bu].list
+      let held = c.fail_vars.len
+      if pl.len > 0 {
+        let pi = pl.off as usize
+        if pi < a.params.len {
+          let pn = ast::ast_slice(a, a.params[pi].name)
+          lam_p0.push_str(pn)
+          c.fail_vars.push(mc::sb_of(pn))
+        }
+      }
+      let mut ps = Buf<u32>::with_cap(1); ps.push(ta::TY_STR)
+      let fn_w = ta::ty_fn(inout c.ta, ps.as_slice(), ta::TY_UNKNOWN); ps.free()
+      let lt = infer_expr(inout c, a, schema, has_words, wt, e.b, fn_w as i64)
+      while c.fail_vars.len > held {
+        match c.fail_vars.pop() { Some(s) => s.free(), None => {} }
+      }
+      tb = if ta::ty_kind(c.ta, lt) == ta::TK_FN { ta::ty_inner(c.ta, lt) } else { ta::TY_UNKNOWN }
+    } else {
+      tb = infer_expr(inout c, a, schema, has_words, wt, e.b, inner as i64)
+    }
+    let mut gives_nothing = false
+    let cbu = check_body as usize
+    if cbu < a.exprs.len && a.exprs[cbu].kind == ast::EX_TRY {
+      let tu = a.exprs[cbu].a as usize
+      if tu < a.exprs.len {
+        if a.exprs[tu].kind == ast::EX_CALL {
+          let fcu = a.exprs[tu].a as usize
+          if fcu < a.exprs.len && a.exprs[fcu].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[fcu].text), "fail") {
+            gives_nothing = true
+          }
+        } else if is_lam && lam_p0.len() > 0 && a.exprs[tu].kind == ast::EX_ID
+          && dg::slice_eq(ast::ast_slice(a, a.exprs[tu].text), lam_p0.as_slice())
+        {
+          gives_nothing = true
+        }
+      }
+    }
+    lam_p0.free()
+    res = if gives_nothing { inner } else { tsub::c_join(inout c, inner, tb) }
+  } else if e.kind == ast::EX_TYPED {
+    let t = tsub::c_resolve(inout c, a, e.b)
+    let _ = fit_expr(inout c, a, schema, has_words, wt, e.a, t, "this value")
+    res = t
+  } else if e.kind == ast::EX_TRY {
+    let au = e.a as usize
+    let is_fv = au < a.exprs.len && a.exprs[au].kind == ast::EX_ID
+      && mc::strbuf_has(c.fail_vars.as_slice(), ast::ast_slice(a, a.exprs[au].text))
+    if is_fv {
+      if !th::fns_mark_throws(inout c) {
+        tc::c_err(inout c, tc::c_at(c, a, e.a), "H081",
+          "`?` passes a failure to the action or fn it is in, and this is in neither", "write `else fallback`")
+      }
+      res = ta::TY_UNKNOWN
+    } else {
+      let t = infer_raw(inout c, a, schema, has_words, wt, e.a, want)
+      if !th::fns_mark_throws(inout c) {
+        tc::c_err(inout c, tc::c_at(c, a, e.a), "H081",
+          "`?` passes a failure to the action or fn it is in, and this is in neither", "write `else fallback`")
+      }
+      let tk = ta::ty_kind(c.ta, t)
+      if tk == ta::TK_FAIL { res = ta::ty_inner(c.ta, t) }
+      else if tk == ta::TK_UNKNOWN { res = ta::TY_UNKNOWN }
+      else {
+        if !tc::c_outside(c, a, e.a) {
+          tc::c_err(inout c, tc::c_at(c, a, e.a), "H080", "`?` is for a value that can fail, and this cannot", "")
+        }
+        res = t
+      }
+    }
+  }
+  tc::c_set_expr_ty(inout c, eid, res)
+  res
+}
+
+// ---------------------------------------------------------------------------
+// Statements (`block`, `stmt`, `leaves`, `elem`)
+// ---------------------------------------------------------------------------
+
+
+pub fn check_block_of(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  ss: ast::ListRef, move own: Buf<StrBuf>,
+) with { Alloc } {
+  tc::c_push(inout c)
+  c.lets.push(mc::StrVec { items: own })
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    check_stmt(inout c, a, schema, has_words, wt, ast::ast_id_at(a, ss, i))
+    i = i + 1
+  }
+  match c.lets.pop() { Some(sv) => sv.drop(), None => {} }
+  tc::c_pop(inout c)
+}
+
+pub fn check_block(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  ss: ast::ListRef,
+) with { Alloc } {
+  let empty = Buf<StrBuf>::new()
+  check_block_of(inout c, a, schema, has_words, wt, ss, move empty)
+}
+
+pub fn check_stmt(
+  inout c: tc::Checker, a: ast::AstArena, schema: mc::Schema, has_words: bool, wt: wd::WordsTable,
+  sid: u32,
+) with { Alloc } {
+  let su = sid as usize
+  if su >= a.stmts.len { return }
+  let st = a.stmts[su]
+  let p = dg::pos_new(st.pos_line, st.pos_col)
+  if st.kind == ast::ST_LET {
+    c.pos = p
+    let n = ast::ast_slice(a, st.name)
+    if th::lets_top_contains(c, n) {
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(n); msg.push_str("` is declared twice in this block")
+      let mut fix = StrBuf::new(); fix.push_str("to change it write `"); fix.push_str(n); fix.push_str(" = …`, with no `let`; or give the second another name")
+      tc::c_err(inout c, p, "H022", msg.as_slice(), fix.as_slice()); msg.free(); fix.free()
+    }
+    let raw_t = infer_expr(inout c, a, schema, has_words, wt, st.expr1, -1)
+    let t = if ta::ty_kind(c.ta, raw_t) == ta::TK_NONE { ta::TY_UNKNOWN } else { raw_t }
+    // (Said where it is declared. What is told of next is where what it was given ended, as in Rust.)
+    let after = c.pos
+    c.pos = p
+    tc::c_bind(inout c, n, t)
+    c.pos = after
+    th::lets_top_push(inout c, n)
+  } else if st.kind == ast::ST_ASSIGN {
+    c.pos = p
+    let op = ast::ast_slice(a, st.name)
+    let tu = st.expr1 as usize
+    let mut is_id = false
+    let mut id_name = StrBuf::new(); defer { id_name.free() }
+    let mut tt = ta::TY_UNKNOWN
+    if tu < a.exprs.len && a.exprs[tu].kind == ast::EX_ID {
+      is_id = true
+      id_name.clear(); id_name.push_str(ast::ast_slice(a, a.exprs[tu].text))
+      let v = tc::c_lookup(c, id_name.as_slice())
+      tt = if v.found { v.declared } else { ta::TY_UNKNOWN }
+    } else {
+      tt = infer_expr(inout c, a, schema, has_words, wt, st.expr1, -1)
+    }
+    if dg::slice_eq(op, "=") {
+      let et = tb2::expr_text(a, st.expr1)
+      let mut wt2 = StrBuf::new(); wt2.push_byte(96); wt2.push_str(et.as_slice()); wt2.push_byte(96)
+      let got = fit_expr(inout c, a, schema, has_words, wt, st.expr2, tt, wt2.as_slice())
+      wt2.free(); et.free()
+      if is_id {
+        let gk = ta::ty_kind(c.ta, got)
+        let now = if gk == ta::TK_NONE || gk == ta::TK_OPT || gk == ta::TK_UNKNOWN { tt } else { ta::ty_strip(c.ta, tt) }
+        let mut ns = Buf<tc::NarrowEntry>::with_cap(1)
+        ns.push(tc::NarrowEntry { name: mc::sb_of(id_name.as_slice()), ty: now })
+        tc::c_narrow_here(inout c, ns.as_slice())
+        ns.free()
+      }
+    } else {
+      let vt = infer_expr(inout c, a, schema, has_words, wt, st.expr2, -1)
+      let tk = ta::ty_kind(c.ta, tt); let vk = ta::ty_kind(c.ta, vt)
+      let ok = tk == ta::TK_UNKNOWN || vk == ta::TK_UNKNOWN
+        || (tk == ta::TK_NUM && vk == ta::TK_NUM)
+        || (tk == ta::TK_STR && (vk == ta::TK_STR || vk == ta::TK_NUM) && dg::slice_eq(op, "+="))
+      if !ok {
+        let st_t = ta::ty_show(c.ta, tt); let sv_t = ta::ty_show(c.ta, vt)
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(op); msg.push_str("` can't change "); msg.push_str(st_t.as_slice())
+        msg.push_str(" by "); msg.push_str(sv_t.as_slice())
+        tc::c_err(inout c, tc::c_at(c, a, st.expr1), "H065", msg.as_slice(), ""); msg.free(); st_t.free(); sv_t.free()
+      }
+    }
+  } else if st.kind == ast::ST_EXPR {
+    c.pos = p
+    let _ = infer_expr(inout c, a, schema, has_words, wt, st.expr1, -1)
+  } else if st.kind == ast::ST_IF {
+    let _ = infer_expr(inout c, a, schema, has_words, wt, st.expr1, -1)
+    let np = th::narrow_d(c, a, st.expr1, 0)
+    let mut is_inline = false
+    if st.has_else && st.body1.len == 1 {
+      let s0u = ast::ast_id_at(a, st.body1, 0) as usize
+      if s0u < a.stmts.len && a.stmts[s0u].kind == ast::ST_EXPR {
+        let e0u = a.stmts[s0u].expr1 as usize
+        if e0u < a.exprs.len && (a.exprs[e0u].kind == ast::EX_CALL || a.exprs[e0u].kind == ast::EX_TYPED) {
+          is_inline = true
+        }
+      }
+    }
+    c.inline_else = is_inline
+    tc::c_push(inout c); tc::c_narrow_here(inout c, np.th.as_slice())
+    check_block(inout c, a, schema, has_words, wt, st.body1)
+    tc::c_pop(inout c)
+    c.inline_else = false
+    if st.has_else {
+      tc::c_push(inout c); tc::c_narrow_here(inout c, np.el.as_slice())
+      check_block(inout c, a, schema, has_words, wt, st.body2)
+      tc::c_pop(inout c)
+    }
+    if th::block_leaves(a, st.body1, 0) { tc::c_narrow_here(inout c, np.el.as_slice()) }
+    if st.has_else && th::block_leaves(a, st.body2, 0) { tc::c_narrow_here(inout c, np.th.as_slice()) }
+    np.drop()
+  } else if st.kind == ast::ST_FOR {
+    let t = infer_expr(inout c, a, schema, has_words, wt, st.expr1, -1)
+    let sk = ta::ty_kind(c.ta, ta::ty_strip(c.ta, t))
+    if sk == ta::TK_ARRAY || sk == ta::TK_TYPED_ARRAY || sk == ta::TK_BYTES {
+      tc::c_add_pos(inout c.index_fors, p)
+    }
+    let et = th::check_elem(inout c, a, t, st.expr1)
+    let v = ast::ast_slice(a, st.name)
+    tc::c_push(inout c)
+    tc::c_bind(inout c, v, et)
+    let mut own = Buf<StrBuf>::with_cap(1); own.push(mc::sb_of(v))
+    check_block_of(inout c, a, schema, has_words, wt, st.body1, move own)
+    tc::c_pop(inout c)
+  } else if st.kind == ast::ST_WHILE {
+    let _ = infer_expr(inout c, a, schema, has_words, wt, st.expr1, -1)
+    let np = th::narrow_d(c, a, st.expr1, 0)
+    tc::c_push(inout c); tc::c_narrow_here(inout c, np.th.as_slice())
+    check_block(inout c, a, schema, has_words, wt, st.body1)
+    tc::c_pop(inout c); np.drop()
+  } else if st.kind == ast::ST_RETURN {
+    let decl_i = th::fns_last_declared(c)
+    let has_w = decl_i >= 0
+    let mut w = if has_w { decl_i as u32 } else { ta::TY_UNKNOWN }
+    if has_w && ta::ty_kind(c.ta, w) == ta::TK_FAIL { w = ta::ty_inner(c.ta, w) }
+    let mut t = ta::TY_NONE
+    if st.expr1 != ast::NO_ID {
+      if has_w {
+        let _ = fit_expr(inout c, a, schema, has_words, wt, st.expr1, w, "the return value")
+        t = w
+      } else {
+        t = infer_expr(inout c, a, schema, has_words, wt, st.expr1, -1)
+      }
+    }
+    th::fns_push_return(inout c, t)
+  } else if st.kind == ast::ST_ATOMIC {
+    c.pos = p
+    if c.fns.len == 0 {
+      tc::c_err(inout c, p, "H114",
+        "`atomic` is several model operations as one, where something can wait",
+        "put it in an action, a `server fn`, a task or a handler")
+    }
+    check_block(inout c, a, schema, has_words, wt, st.body1)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Markup, handlers, components, shells (`part`, `nodes`, `el`, `handler`, `payload`, `shell`)
+// ---------------------------------------------------------------------------

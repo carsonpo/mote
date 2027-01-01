@@ -43,7 +43,7 @@ column gap=8 padding=16
 
 The compiler knows every action, field, route and back-end call by name. It
 writes that knowledge into what it builds, in three forms that say the same
-thing (`compiler/src/agents.rs`):
+thing (`compiler-fl/agents.fl`):
 
 1. **On the controls**: each element with a handler or a binding carries
    `data-mote="name"`.
@@ -329,8 +329,8 @@ Without it, for an agent that has only a page and `fetch`:
 
 | What | Where |
 |---|---|
-| All of it | `compiler/src/agents.rs`: `survey` (what the program says), `mark` and `name_of` (`data-mote`), `read` (`agents.mote`), `describe` (the block and `llms.txt`) |
-| Where it joins the build | `compiler/src/build.rs`: `finish` |
+| All of it | `compiler-fl/agents_survey.fl`, `agents.fl`: `survey` (what the program says), `mark` and `name_of` (`data-mote`), `read_notes_file` (`agents.mote`), `describe` (the block and `llms.txt`) |
+| Where it joins the build | `compiler-fl/build.fl`: `finish` |
 | `mote` in the page | `runtime/page/agent.mote` (part `AG`): the text, finding a thing, doing a thing, at rest, the clock |
 | The driver | `tools/drive/mote-drive.mjs`, written out by `mote drive` |
 

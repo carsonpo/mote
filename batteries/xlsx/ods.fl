@@ -1,0 +1,607 @@
+// OpenDocument spreadsheet (.ods) reader.
+
+use "pkg:rt/num.fl"
+use "pkg:rt/chars.fl" as ch
+use "./dec.fl" as dec
+use "./json.fl" as json
+use "./pkg.fl" as pkg
+use "./xml.fl" as xml
+
+pub const MODE_LIST:   u8 = 0
+pub const MODE_VALUES: u8 = 1
+pub const MODE_SHOWN:  u8 = 2
+pub const MODE_CELLS:  u8 = 3
+
+pub fn col_name(c_in: u32, inout out: Buf<u8>) with { Alloc } {
+  let mut c = c_in
+  let mut b = [0 as u8; 4]
+  let mut n: usize = 0
+  while c > 0 && n < 4 {
+    let r = (c - 1) % 26
+    b[n] = (65 + r) as u8
+    n = n + 1
+    c = (c - 1) / 26
+  }
+  while n > 0 {
+    n = n - 1
+    if n < 4 { out.push(b[n]) }
+  }
+}
+
+fn parse_u64_slice(s: Slice<u8>) -> u64 {
+  let mut v: u64 = 0
+  let mut i: usize = 0
+  while i < s.len {
+    if !dec::is_digit(s[i]) { return 0 }
+    let dig = (s[i] - 48) as u64
+    // (Too great for 64 bits is no number.)
+    if v > (0xffffffffffffffff - dig) / 10 { return 0 }
+    v = v * 10 + dig
+    i = i + 1
+  }
+  v
+}
+
+fn parse_duration(v: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < v.len && v[i] == 45 { i = i + 1 }
+  while i < v.len && v[i] == 80 { i = i + 1 }
+  let mut h: u64 = 0
+  let mut m: u64 = 0
+  let mut s_buf = Buf<u8>::new()
+  let mut n_buf = Buf<u8>::new()
+  defer { s_buf.free(); n_buf.free() }
+  while i < v.len {
+    let c = v[i]
+    if dec::is_digit(c) || c == 46 {
+      n_buf.push(c)
+    } else if c == 68 {
+      h = h + parse_u64_slice(n_buf.as_slice()) * 24
+      n_buf.clear()
+    } else if c == 72 {
+      h = h + parse_u64_slice(n_buf.as_slice())
+      n_buf.clear()
+    } else if c == 77 {
+      m = parse_u64_slice(n_buf.as_slice())
+      n_buf.clear()
+    } else if c == 83 {
+      s_buf.clear()
+      s_buf.extend_slice(n_buf.as_slice())
+      n_buf.clear()
+    } else {
+      n_buf.clear()
+    }
+    i = i + 1
+  }
+  let mut dot = s_buf.len
+  i = 0
+  while i < s_buf.len {
+    if s_buf[i] == 46 { dot = i; break }
+    i = i + 1
+  }
+  let whole_s = if dot <= s_buf.len { parse_u64_slice(s_buf.as_slice()[0..dot]) } else { 0 }
+  dec::push_u64_pad(inout out, h, 2)
+  out.push(58)
+  dec::push_u64_pad(inout out, m, 2)
+  out.push(58)
+  dec::push_u64_pad(inout out, whole_s, 2)
+  if dot + 1 < s_buf.len {
+    let mut pe = s_buf.len
+    while pe > dot + 1 {
+      let pm = pe - 1
+      if pm < s_buf.len && s_buf[pm] == 48 { pe = pm } else { break }
+    }
+    let plen = pe - (dot + 1)
+    if plen > 0 {
+      out.push(46)
+      let take = if plen < 3 { plen } else { 3 }
+      let mut k: usize = 0
+      while k < take {
+        let idx = dot + 1 + k
+        if idx < s_buf.len { out.push(s_buf[idx]) }
+        k = k + 1
+      }
+    }
+  }
+}
+
+fn read_paragraph(d: Slice<u8>, inout r: xml::XmlReader, inout out: Buf<u8>) with { Alloc } {
+  let mut depth: usize = 1
+  while depth > 0 {
+    let ev = xml::reader_next(d, inout r)
+    if ev.kind == xml::EV_EOF { return }
+    if ev.kind == xml::EV_OPEN {
+      if xml::ev_name_eq(d, ev, "s") {
+        let cnt = match xml::attr_num(d, ev.attrs_off, ev.attrs_len, "c") { Option::Some(v) => v, Option::None => 1 }
+        let lim = if cnt > 1000 { 1000 } else { cnt }
+        let mut k: u32 = 0
+        while k < lim { out.push(32); k = k + 1 }
+      } else if xml::ev_name_eq(d, ev, "tab") {
+        out.push(9)
+      } else if xml::ev_name_eq(d, ev, "line-break") {
+        out.push(10)
+      }
+      if !ev.empty {
+        if xml::ev_name_eq(d, ev, "annotation") {
+          xml::reader_skip(d, inout r)
+        } else {
+          depth = depth + 1
+        }
+      }
+    } else if ev.kind == xml::EV_CLOSE {
+      depth = depth - 1
+    } else if ev.kind == xml::EV_TEXT {
+      xml::unescape(d, ev.name_off, ev.name_len, inout out, false)
+    } else if ev.kind == xml::EV_RAW {
+      xml::put_text(d, ev.name_off, ev.name_off + ev.name_len, inout out)
+    }
+  }
+}
+
+// Does `s` end with a character a sheet's name may have?
+fn ends_in_name(s: Slice<u8>) -> bool {
+  let mut at = s.len
+  while at > 0 {
+    at = at - 1
+    if at < s.len && (s[at] & 0xc0) != 0x80 { break }
+  }
+  if at >= s.len { return false }
+  let c = ch::char_at(s, at).cp
+  ch::is_alphanumeric(c) || c == 95 || c == 39 || c == 36
+}
+
+fn translate_of_formula(f: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let mut quoted = false
+  let mut in_ref = false
+  let mut i: usize = 0
+  while i < f.len {
+    let c = f[i]
+    if c == 34 {
+      quoted = !quoted
+      out.push(c)
+    } else if c == 91 && !quoted {
+      in_ref = true
+    } else if c == 93 && !quoted && in_ref {
+      in_ref = false
+    } else if c == 46 && in_ref {
+      if ends_in_name(out.as_slice()) { out.push(33) }
+    } else {
+      out.push(c)
+    }
+    i = i + 1
+  }
+}
+
+struct OdsCell {
+  kind: u8,
+  val_off: usize,
+  val_len: usize,
+  txt_off: usize,
+  txt_len: usize,
+  has_f: bool,
+  f_off: usize,
+  f_len: usize,
+  repeat: u32,
+}
+
+fn slice_eq_b(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn read_ods_cell(d: Slice<u8>, inout r: xml::XmlReader, attrs_off: usize, attrs_len: usize, empty: bool, repeat: u32, inout pool: Buf<u8>) -> OdsCell with { Alloc } {
+  let mut kind: u8 = 95 // '_'
+  let mut val = Buf<u8>::new()
+  let mut txt = Buf<u8>::new()
+  let mut f_buf = Buf<u8>::new()
+  let mut has_f = false
+  defer { val.free(); txt.free(); f_buf.free() }
+
+  if let Option::Some(ty) = xml::attr_text(d, attrs_off, attrs_len, "value-type") {
+    let ts = ty.as_slice()
+    if slice_eq_b(ts, "float") || slice_eq_b(ts, "percentage") || slice_eq_b(ts, "currency") {
+      kind = 110 // 'n'
+      if let Option::Some(v) = xml::attr_text(d, attrs_off, attrs_len, "value") {
+        val.extend_slice(v.as_slice()); v.free()
+      }
+    } else if slice_eq_b(ts, "date") {
+      kind = 100 // 'd'
+      if let Option::Some(v) = xml::attr_text(d, attrs_off, attrs_len, "date-value") {
+        let vs = v.as_slice()
+        let suf: Slice<u8> = "T00:00:00"
+        if vs.len >= suf.len {
+          let cut = vs.len - suf.len
+          if cut <= vs.len && slice_eq_b(vs[cut..vs.len], suf) {
+            val.extend_slice(vs[0..cut])
+          } else {
+            val.extend_slice(vs)
+          }
+        } else {
+          val.extend_slice(vs)
+        }
+        v.free()
+      }
+    } else if slice_eq_b(ts, "time") {
+      kind = 116 // 't'
+      if let Option::Some(v) = xml::attr_text(d, attrs_off, attrs_len, "time-value") {
+        parse_duration(v.as_slice(), inout val)
+        v.free()
+      } else {
+        parse_duration("", inout val)
+      }
+    } else if slice_eq_b(ts, "boolean") {
+      kind = 98 // 'b'
+      if let Option::Some(v) = xml::attr_text(d, attrs_off, attrs_len, "boolean-value") {
+        val.extend_slice(v.as_slice()); v.free()
+      }
+    } else if slice_eq_b(ts, "string") {
+      kind = 115 // 's'
+    }
+    ty.free()
+  }
+
+  if let Option::Some(f) = xml::attr_text(d, attrs_off, attrs_len, "formula") {
+    let fs = f.as_slice()
+    let mut start: usize = 0
+    let mut i: usize = 0
+    let mut found_ce = false
+    while i + 1 < fs.len {
+      if fs[i] == 58 && fs[i + 1] == 61 {
+        start = i + 2
+        found_ce = true
+        break
+      }
+      i = i + 1
+    }
+    if !found_ce {
+      while start < fs.len && fs[start] == 61 { start = start + 1 }
+    }
+    if start <= fs.len {
+      translate_of_formula(fs[start..fs.len], inout f_buf)
+      has_f = true
+    }
+    f.free()
+  }
+
+  if !empty {
+    let mut depth: usize = 1
+    let mut first = true
+    while depth > 0 {
+      let ev = xml::reader_next(d, inout r)
+      if ev.kind == xml::EV_EOF { break }
+      if ev.kind == xml::EV_OPEN {
+        if !ev.empty {
+          if xml::ev_name_eq(d, ev, "p") {
+            if !first { txt.push(10) }
+            first = false
+            read_paragraph(d, inout r, inout txt)
+          } else if xml::ev_name_eq(d, ev, "annotation") {
+            xml::reader_skip(d, inout r)
+          } else {
+            depth = depth + 1
+          }
+        }
+      } else if ev.kind == xml::EV_CLOSE {
+        depth = depth - 1
+      }
+    }
+  }
+
+  if kind == 115 && txt.len == 0 {
+    if let Option::Some(sv) = xml::attr_text(d, attrs_off, attrs_len, "string-value") {
+      txt.extend_slice(sv.as_slice()); sv.free()
+    }
+  }
+  if kind == 95 && txt.len > 0 {
+    let is_err = has_f && (txt[0] == 35 || (txt.len >= 4 && txt[0] == 69 && txt[1] == 114 && txt[2] == 114 && txt[3] == 58))
+    kind = if is_err { 101 } else { 115 }
+  }
+
+  let vo = pool.len; pool.extend_slice(val.as_slice()); let vl = val.len
+  let to = pool.len; pool.extend_slice(txt.as_slice()); let tl = txt.len
+  let fo = pool.len; pool.extend_slice(f_buf.as_slice()); let fl = f_buf.len
+  OdsCell { kind: kind, val_off: vo, val_len: vl, txt_off: to, txt_len: tl, has_f: has_f, f_off: fo, f_len: fl, repeat: repeat }
+}
+
+fn write_ods_val(c: OdsCell, pool: Slice<u8>, inout out: Buf<u8>) with { Alloc } {
+  let vs = if c.val_off <= pool.len && c.val_off + c.val_len <= pool.len { pool[c.val_off..c.val_off + c.val_len] } else { "" }
+  let ts = if c.txt_off <= pool.len && c.txt_off + c.txt_len <= pool.len { pool[c.txt_off..c.txt_off + c.txt_len] } else { "" }
+  if c.kind == 110 {
+    if !dec::json_text(vs, inout out) { dec::push_str(inout out, "null") }
+  } else if c.kind == 98 {
+    dec::push_str(inout out, if slice_eq_b(vs, "true") { "true" } else { "false" })
+  } else if c.kind == 100 || c.kind == 116 {
+    json::write_str(vs, inout out)
+  } else if c.kind == 115 || c.kind == 101 {
+    json::write_str(ts, inout out)
+  } else {
+    dec::push_str(inout out, "null")
+  }
+}
+
+fn write_ods_cell(c: OdsCell, pool: Slice<u8>, mode: u8, inout out: Buf<u8>) with { Alloc } {
+  let ts = if c.txt_off <= pool.len && c.txt_off + c.txt_len <= pool.len { pool[c.txt_off..c.txt_off + c.txt_len] } else { "" }
+  if mode == MODE_SHOWN {
+    json::write_str(ts, inout out)
+    return
+  }
+  if mode == MODE_CELLS {
+    let kstr: Slice<u8> = if c.kind == 110 { "number" }
+      else if c.kind == 100 || c.kind == 116 { "date" }
+      else if c.kind == 115 { "text" }
+      else if c.kind == 98 { "bool" }
+      else if c.kind == 101 { "error" }
+      else { "blank" }
+    dec::push_str(inout out, "{\"kind\":\"")
+    dec::push_str(inout out, kstr)
+    dec::push_str(inout out, "\",\"value\":")
+    write_ods_val(c, pool, inout out)
+    dec::push_str(inout out, ",\"text\":")
+    json::write_str(ts, inout out)
+    dec::push_str(inout out, ",\"format\":\"\"")
+    if c.has_f {
+      let fs = if c.f_off <= pool.len && c.f_off + c.f_len <= pool.len { pool[c.f_off..c.f_off + c.f_len] } else { "" }
+      dec::push_str(inout out, ",\"formula\":")
+      json::write_str(fs, inout out)
+    }
+    out.push(125)
+    return
+  }
+  write_ods_val(c, pool, inout out)
+}
+
+fn write_ods_blank(mode: u8, inout out: Buf<u8>) with { Alloc } {
+  if mode == MODE_CELLS {
+    dec::push_str(inout out, "{\"kind\":\"blank\",\"value\":null,\"text\":\"\",\"format\":\"\"}")
+  } else if mode == MODE_SHOWN {
+    dec::push_str(inout out, "\"\"")
+  } else {
+    dec::push_str(inout out, "null")
+  }
+}
+
+struct OdsSpan {
+  col: u32,
+  sc: u32,
+  sr: u32,
+}
+
+fn read_ods_sheet(d: Slice<u8>, inout r: xml::XmlReader, mode: u8, inout out: Buf<u8>) with { Alloc } {
+  dec::push_str(inout out, ",\"rows\":[")
+  let mut row_no: u32 = 0
+  let mut written_rows: u32 = 0
+  let mut merged = Buf<u8>::new()
+  let mut m_off = Buf<usize>::new()
+  let mut m_len = Buf<usize>::new()
+  let mut cells = Buf<OdsCell>::new()
+  let mut pool = Buf<u8>::new()
+  let mut spans = Buf<OdsSpan>::new()
+  defer {
+    merged.free(); m_off.free(); m_len.free()
+    cells.free(); pool.free(); spans.free()
+  }
+  let mut max_c: u32 = 0
+  let mut depth: usize = 1
+  while depth > 0 {
+    let ev = xml::reader_next(d, inout r)
+    if ev.kind == xml::EV_EOF { break }
+    if ev.kind == xml::EV_OPEN {
+      if xml::ev_name_eq(d, ev, "table-row") {
+        let mut times = match xml::attr_num(d, ev.attrs_off, ev.attrs_len, "number-rows-repeated") { Option::Some(v) => v, Option::None => 1 }
+        if times == 0 { times = 1 }
+        cells.clear()
+        pool.clear()
+        spans.clear()
+        let mut col_sum: u32 = 0
+        if !ev.empty {
+          let mut rd: usize = 1
+          while rd > 0 {
+            let cev = xml::reader_next(d, inout r)
+            if cev.kind == xml::EV_EOF { break }
+            if cev.kind == xml::EV_OPEN {
+              if xml::ev_name_eq(d, cev, "table-cell") || xml::ev_name_eq(d, cev, "covered-table-cell") {
+                let mut rep = match xml::attr_num(d, cev.attrs_off, cev.attrs_len, "number-columns-repeated") { Option::Some(v) => v, Option::None => 1 }
+                if rep == 0 { rep = 1 }
+                let c = read_ods_cell(d, inout r, cev.attrs_off, cev.attrs_len, cev.empty, rep, inout pool)
+                let sc = match xml::attr_num(d, cev.attrs_off, cev.attrs_len, "number-columns-spanned") { Option::Some(v) => v, Option::None => 1 }
+                let sr = match xml::attr_num(d, cev.attrs_off, cev.attrs_len, "number-rows-spanned") { Option::Some(v) => v, Option::None => 1 }
+                if sc > 1 || sr > 1 {
+                  spans.push(OdsSpan { col: col_sum + 1, sc: sc, sr: sr })
+                }
+                col_sum = col_sum + rep
+                cells.push(c)
+              } else if !cev.empty {
+                rd = rd + 1
+              }
+            } else if cev.kind == xml::EV_CLOSE {
+              rd = rd - 1
+            }
+          }
+        }
+        while cells.len > 0 {
+          let li = cells.len - 1
+          if li < cells.len && cells[li].kind == 95 {
+            let _ = cells.pop()
+          } else {
+            break
+          }
+        }
+        if cells.len > 0 {
+          while written_rows < row_no {
+            if written_rows > 0 { out.push(44) }
+            dec::push_str(inout out, "[]")
+            written_rows = written_rows + 1
+          }
+          let max_rows: u32 = 1048576
+          let avail = if row_no < max_rows { max_rows - row_no } else { 0 }
+          let rep_lim = if times < avail { times } else { avail }
+          let mut k: u32 = 0
+          while k < rep_lim {
+            let mut si: usize = 0
+            while si < spans.len {
+              let sp = spans[si]
+              let mo = merged.len
+              col_name(sp.col, inout merged)
+              dec::push_u64(inout merged, (row_no + k + 1) as u64)
+              merged.push(58)
+              col_name(sp.col + sp.sc - 1, inout merged)
+              dec::push_u64(inout merged, (row_no + k + sp.sr) as u64)
+              m_off.push(mo)
+              m_len.push(merged.len - mo)
+              si = si + 1
+            }
+            if written_rows > 0 { out.push(44) }
+            out.push(91)
+            let mut col: u32 = 0
+            let max_cols: u32 = 16384
+            let mut ci: usize = 0
+            while ci < cells.len {
+              let c = cells[ci]
+              let cav = if col < max_cols { max_cols - col } else { 0 }
+              let nrep = if c.repeat < cav { c.repeat } else { cav }
+              let mut j: u32 = 0
+              while j < nrep {
+                if col > 0 { out.push(44) }
+                if c.kind == 95 { write_ods_blank(mode, inout out) }
+                else { write_ods_cell(c, pool.as_slice(), mode, inout out) }
+                col = col + 1
+                j = j + 1
+              }
+              ci = ci + 1
+            }
+            if col > max_c { max_c = col }
+            out.push(93)
+            written_rows = written_rows + 1
+            k = k + 1
+          }
+        }
+        let n_rn = (row_no as u64) + (times as u64)
+        row_no = if n_rn > 0xffffffff { 0xffffffff } else { n_rn as u32 }
+      } else if !ev.empty {
+        depth = depth + 1
+      }
+    } else if ev.kind == xml::EV_CLOSE {
+      depth = depth - 1
+    }
+  }
+  dec::push_str(inout out, "],\"range\":")
+  let mut rng = Buf<u8>::new()
+  if written_rows > 0 {
+    dec::push_str(inout rng, "A1:")
+    col_name(if max_c > 0 { max_c } else { 1 }, inout rng)
+    dec::push_u64(inout rng, written_rows as u64)
+  }
+  json::write_str(rng.as_slice(), inout out)
+  rng.free()
+  dec::push_str(inout out, ",\"merged\":[")
+  let mut mi: usize = 0
+  while mi < m_off.len && mi < m_len.len {
+    if mi > 0 { out.push(44) }
+    let mo = m_off[mi]
+    let ml = m_len[mi]
+    if mo <= merged.len && mo + ml <= merged.len {
+      json::write_str(merged.as_slice()[mo..mo + ml], inout out)
+    }
+    mi = mi + 1
+  }
+  dec::push_str(inout out, "],\"hiddenRows\":[],\"hiddenCols\":[],\"links\":[]")
+}
+
+pub linear struct OdsRes {
+  pub err: u32,
+  pub out: Buf<u8>,
+}
+
+impl OdsRes {
+  pub fn drop(move self) with { Alloc } {
+    self.out.free()
+  }
+}
+
+pub fn read_ods(zip: Slice<u8>, p: pkg::Package, opts: json::JDoc, mode: u8) -> OdsRes with { Alloc } {
+  let pr = pkg::pkg_part(zip, p, "content.xml")
+  if pr.err != pkg::ERR_OK {
+    let e = pr.err; pr.drop()
+    return OdsRes { err: e, out: Buf<u8>::new() }
+  }
+  if !pr.found {
+    pr.drop()
+    return OdsRes { err: pkg::ERR_NOT_WORKBOOK, out: Buf<u8>::new() }
+  }
+  defer { pr.drop() }
+  let want_idx = json::obj_get(opts, 0, "sheet")
+  let want_node = json::node_at(opts, want_idx)
+  let want_str = json::str_slice(opts, want_idx)
+
+  let mut out = Buf<u8>::new()
+  dec::push_str(inout out, "{\"date1904\":false,\"ignored\":[")
+  let mut ig_cnt: usize = 0
+  if pkg::pkg_has_prefix(p, "Object ", false) {
+    json::write_str("charts", inout out); ig_cnt = ig_cnt + 1
+  }
+  if pkg::pkg_has_prefix(p, "Pictures/", false) {
+    if ig_cnt > 0 { out.push(44) }
+    json::write_str("images", inout out); ig_cnt = ig_cnt + 1
+  }
+  if pkg::pkg_has_prefix(p, "Basic/", false) || pkg::pkg_has_prefix(p, "Scripts/", false) {
+    if ig_cnt > 0 { out.push(44) }
+    json::write_str("macros", inout out)
+  }
+  dec::push_str(inout out, "],\"sheets\":[")
+
+  let d = pr.data.as_slice()
+  let mut r = xml::reader_new(d)
+  let mut index: usize = 0
+  let mut written: usize = 0
+  let mut first_shown = false
+  let mut found = false
+  while true {
+    let ev = xml::reader_next(d, inout r)
+    if ev.kind == xml::EV_EOF { break }
+    if ev.kind != xml::EV_OPEN || !xml::ev_name_eq(d, ev, "table") { continue }
+    let mut name = Buf<u8>::new()
+    if let Option::Some(nm) = xml::attr_text(d, ev.attrs_off, ev.attrs_len, "name") {
+      name.extend_slice(nm.as_slice()); nm.free()
+    }
+    let this = index
+    index = index + 1
+    let mut take = false
+    if mode == MODE_LIST { take = true }
+    else if want_node.kind == json::J_STR { take = slice_eq_b(name.as_slice(), want_str) }
+    else if want_node.kind == json::J_NUM { take = sat_usize(want_node.nval) == this }
+    else if mode == MODE_CELLS { take = true }
+    else { take = !first_shown }
+
+    if !take || ev.empty {
+      if !ev.empty { xml::reader_skip(d, inout r) }
+      name.free()
+      continue
+    }
+    first_shown = true
+    found = true
+    if written > 0 { out.push(44) }
+    written = written + 1
+    dec::push_str(inout out, "{\"name\":")
+    json::write_str(name.as_slice(), inout out)
+    name.free()
+    dec::push_str(inout out, ",\"hidden\":false")
+    if mode == MODE_LIST {
+      dec::push_str(inout out, ",\"range\":\"\"}")
+      xml::reader_skip(d, inout r)
+      continue
+    }
+    read_ods_sheet(d, inout r, mode, inout out)
+    out.push(125)
+  }
+  if !found && mode != MODE_LIST && want_node.kind != json::J_NULL {
+    out.free()
+    return OdsRes { err: pkg::ERR_NO_SHEET, out: Buf<u8>::new() }
+  }
+  dec::push_str(inout out, "]}")
+  OdsRes { err: pkg::ERR_OK, out: out }
+}

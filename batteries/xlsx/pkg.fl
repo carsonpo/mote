@@ -1,0 +1,489 @@
+// Lazy ZIP package reader + ZIP writer for xlsx/ods (over flate/core.fl), and the packing that write.fl uses.
+
+use "pkg:rt/flate/core.fl" as fl
+use "pkg:rt/chars.fl" as ch
+use "./dec.fl" as dec
+
+pub const ERR_OK: u32 = 0
+pub const ERR_DAMAGED: u32 = 1
+pub const ERR_MEMORY: u32 = 3
+pub const ERR_OLD_BINARY: u32 = 4
+pub const ERR_ENCRYPTED: u32 = 5
+pub const ERR_NOT_WORKBOOK: u32 = 6
+pub const ERR_BINARY: u32 = 7
+pub const ERR_ODS: u32 = 8
+pub const ERR_UNSUPPORTED: u32 = 9
+pub const ERR_CHECKSUM: u32 = 10
+pub const ERR_NO_SHEET: u32 = 11
+pub const ERR_BAD_INPUT: u32 = 12
+pub const ERR_TOO_LARGE: u32 = 13
+pub const ERR_LONG_TEXT: u32 = 14
+pub const ERR_BAD_MERGE: u32 = 15
+
+pub struct ZipEntry {
+  pub name_off: usize,
+  pub name_len: usize,
+  pub method: u16,
+  pub flags: u16,
+  pub crc: u32,
+  pub packed: usize,
+  pub size: usize,
+  pub local: usize,
+}
+
+pub linear struct Package {
+  pub err: u32,
+  pub entries: Buf<ZipEntry>,
+  pub names: Buf<u8>,
+}
+
+impl Package {
+  pub fn drop(move self) with { Alloc } {
+    self.entries.free()
+    self.names.free()
+  }
+}
+
+pub linear struct PartRes {
+  pub err: u32,
+  pub found: bool,
+  pub data: Buf<u8>,
+}
+
+impl PartRes {
+  pub fn drop(move self) with { Alloc } {
+    self.data.free()
+  }
+}
+
+fn u16_le(d: Slice<u8>, at: usize) -> Option<usize> {
+  let i1 = at + 1
+  if at < d.len && i1 < d.len {
+    return Option::Some((d[at] as usize) | ((d[i1] as usize) << 8))
+  }
+  Option::None
+}
+
+fn u32_le(d: Slice<u8>, at: usize) -> Option<usize> {
+  if at <= d.len && at + 4 <= d.len {
+    return Option::Some(d.load_u32_le(at) as usize)
+  }
+  Option::None
+}
+
+fn has_utf16_ascii(d: Slice<u8>, what: Slice<u8>) -> bool {
+  let need = what.len * 2
+  if need == 0 || d.len < need { return false }
+  let mut i: usize = 0
+  while i + need <= d.len {
+    let mut ok = true
+    let mut k: usize = 0
+    while k < what.len {
+      let i0 = i + k * 2
+      let i1 = i0 + 1
+      if i0 >= d.len || i1 >= d.len || d[i0] != what[k] || d[i1] != 0 {
+        ok = false
+        break
+      }
+      k = k + 1
+    }
+    if ok { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn pkg_err(code: u32) -> Package with { Alloc } {
+  Package { err: code, entries: Buf<ZipEntry>::new(), names: Buf<u8>::new() }
+}
+
+pub fn pkg_open(zip: Slice<u8>) -> Package with { Alloc } {
+  if zip.len >= 8
+    && zip[0] == 0xd0 && zip[1] == 0xcf && zip[2] == 0x11 && zip[3] == 0xe0
+    && zip[4] == 0xa1 && zip[5] == 0xb1 && zip[6] == 0x1a && zip[7] == 0xe1
+  {
+    if has_utf16_ascii(zip, "EncryptedPackage") { return pkg_err(ERR_ENCRYPTED) }
+    return pkg_err(ERR_OLD_BINARY)
+  }
+  if zip.len < 22 { return pkg_err(ERR_DAMAGED) }
+  let floor = if zip.len > 22 + 0xffff { zip.len - (22 + 0xffff) } else { 0 }
+  let mut end_found = false
+  let mut end_pos: usize = 0
+  let mut i = zip.len - 22
+  while true {
+    let i1 = i + 1
+    let i2 = i + 2
+    let i3 = i + 3
+    if i < zip.len && i1 < zip.len && i2 < zip.len && i3 < zip.len
+      && zip[i] == 80 && zip[i1] == 75 && zip[i2] == 5 && zip[i3] == 6
+    {
+      end_found = true
+      end_pos = i
+      break
+    }
+    if i <= floor { break }
+    i = i - 1
+  }
+  if !end_found { return pkg_err(ERR_DAMAGED) }
+  let mut count: usize = 0
+  if let Option::Some(c) = u16_le(zip, end_pos + 10) { count = c } else { return pkg_err(ERR_DAMAGED) }
+  let mut at: usize = 0
+  if let Option::Some(a) = u32_le(zip, end_pos + 16) { at = a } else { return pkg_err(ERR_DAMAGED) }
+  if count == 0xffff || at == 0xffffffff { return pkg_err(ERR_UNSUPPORTED) }
+
+  let mut entries = Buf<ZipEntry>::with_cap(count)
+  let mut names = Buf<u8>::new()
+  let mut ci: usize = 0
+  while ci < count {
+    if at >= zip.len || at + 1 >= zip.len || at + 2 >= zip.len || at + 3 >= zip.len || at + 46 > zip.len || zip[at] != 80 || zip[at + 1] != 75 || zip[at + 2] != 1 || zip[at + 3] != 2 {
+      entries.free(); names.free()
+      return pkg_err(ERR_DAMAGED)
+    }
+    let flags = match u16_le(zip, at + 8) { Option::Some(v) => v as u16, Option::None => 0 }
+    let method = match u16_le(zip, at + 10) { Option::Some(v) => v as u16, Option::None => 0 }
+    let crc = match u32_le(zip, at + 16) { Option::Some(v) => v as u32, Option::None => 0 }
+    let packed = match u32_le(zip, at + 20) { Option::Some(v) => v, Option::None => 0 }
+    let size = match u32_le(zip, at + 24) { Option::Some(v) => v, Option::None => 0 }
+    let nl = match u16_le(zip, at + 28) { Option::Some(v) => v, Option::None => 0 }
+    let xl = match u16_le(zip, at + 30) { Option::Some(v) => v, Option::None => 0 }
+    let cl = match u16_le(zip, at + 32) { Option::Some(v) => v, Option::None => 0 }
+    let local = match u32_le(zip, at + 42) { Option::Some(v) => v, Option::None => 0 }
+    if at + 46 + nl > zip.len {
+      entries.free(); names.free()
+      return pkg_err(ERR_DAMAGED)
+    }
+    let noff = names.len
+    let nb = at + 46
+    let ne = nb + nl
+    if nb <= ne && ne <= zip.len { ch::push_lossy(inout names, zip[nb..ne]) }
+    at = at + 46 + nl + xl + cl
+    entries.push(ZipEntry {
+      name_off: noff,
+      name_len: names.len - noff,
+      method: method,
+      flags: flags,
+      crc: crc,
+      packed: packed,
+      size: size,
+      local: local,
+    })
+    ci = ci + 1
+  }
+  Package { err: ERR_OK, entries: entries, names: names }
+}
+
+fn eq_part_name(names: Slice<u8>, off: usize, len: usize, want: Slice<u8>) -> bool {
+  let mut ws: usize = 0
+  while ws < want.len && want[ws] == 47 { ws = ws + 1 }
+  let wl = want.len - ws
+  if len != wl { return false }
+  let mut i: usize = 0
+  while i < len {
+    let ai = off + i
+    let bi = ws + i
+    if ai >= names.len || bi >= want.len { return false }
+    let mut a = names[ai]
+    let mut b = want[bi]
+    if a == 92 { a = 47 }
+    if a >= 65 && a <= 90 { a = a + 32 }
+    if b >= 65 && b <= 90 { b = b + 32 }
+    if a != b { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn pkg_find(p: Package, name: Slice<u8>) -> i32 {
+  let mut i: usize = 0
+  while i < p.entries.len {
+    let e = p.entries[i]
+    if eq_part_name(p.names.as_slice(), e.name_off, e.name_len, name) {
+      return i as i32
+    }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn pkg_has(p: Package, name: Slice<u8>) -> bool {
+  pkg_find(p, name) >= 0
+}
+
+pub fn pkg_has_prefix(p: Package, prefix: Slice<u8>, ci: bool) -> bool {
+  let mut i: usize = 0
+  while i < p.entries.len {
+    let e = p.entries[i]
+    if e.name_len >= prefix.len {
+      let mut ok = true
+      let mut k: usize = 0
+      while k < prefix.len {
+        let idx = e.name_off + k
+        if idx >= p.names.len { ok = false; break }
+        let mut a = p.names[idx]
+        let mut b = prefix[k]
+        if ci {
+          if a >= 65 && a <= 90 { a = a + 32 }
+          if b >= 65 && b <= 90 { b = b + 32 }
+        }
+        if a != b { ok = false; break }
+        k = k + 1
+      }
+      if ok { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn pkg_part(zip: Slice<u8>, p: Package, name: Slice<u8>) -> PartRes with { Alloc } {
+  let idx = pkg_find(p, name)
+  if idx < 0 {
+    return PartRes { err: ERR_OK, found: false, data: Buf<u8>::new() }
+  }
+  let u = idx as usize
+  if u >= p.entries.len {
+    return PartRes { err: ERR_OK, found: false, data: Buf<u8>::new() }
+  }
+  let e = p.entries[u]
+  if (e.flags & 1) != 0 || e.packed == 0xffffffff || e.size == 0xffffffff {
+    return PartRes { err: ERR_UNSUPPORTED, found: false, data: Buf<u8>::new() }
+  }
+  let loc = e.local
+  let loc1 = loc + 1
+  let loc2 = loc + 2
+  let loc3 = loc + 3
+  if loc > zip.len || zip.len - loc < 30
+    || loc >= zip.len || loc1 >= zip.len || loc2 >= zip.len || loc3 >= zip.len
+    || zip[loc] != 80 || zip[loc1] != 75 || zip[loc2] != 3 || zip[loc3] != 4
+  {
+    return PartRes { err: ERR_DAMAGED, found: false, data: Buf<u8>::new() }
+  }
+  let lnl = match u16_le(zip, loc + 26) { Option::Some(v) => v, Option::None => 0 }
+  let lxl = match u16_le(zip, loc + 28) { Option::Some(v) => v, Option::None => 0 }
+  let from = loc + 30 + lnl + lxl
+  let body_end = from + e.packed
+  if from > zip.len || e.packed > zip.len - from || body_end > zip.len || from > body_end {
+    return PartRes { err: ERR_DAMAGED, found: false, data: Buf<u8>::new() }
+  }
+  let body = zip[from..body_end]
+  // (More than there can be a block of.)
+  if e.size > 0x7fffffff { return PartRes { err: ERR_MEMORY, found: false, data: Buf<u8>::new() } }
+  let mut out = Buf<u8>::new()
+  if e.method == 0 {
+    out.extend_slice(body)
+  } else if e.method == 8 {
+    let mut e: u32 = fl::OK
+    let _used = fl::inflate_into(body, inout out, inout e)
+    if e != fl::OK {
+      out.free()
+      return PartRes { err: if e == fl::MEMORY { ERR_MEMORY } else if e == fl::CHECKSUM { ERR_CHECKSUM } else { ERR_DAMAGED }, found: false, data: Buf<u8>::new() }
+    }
+  } else {
+    out.free()
+    return PartRes { err: ERR_UNSUPPORTED, found: false, data: Buf<u8>::new() }
+  }
+  if out.len != e.size || fl::crc32(out.as_slice()) != e.crc {
+    out.free()
+    return PartRes { err: ERR_CHECKSUM, found: false, data: Buf<u8>::new() }
+  }
+  PartRes { err: ERR_OK, found: true, data: out }
+}
+
+pub fn resolve_path(from_part: Slice<u8>, target: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::new()
+  if target.len > 0 && target[0] == 47 {
+    out.extend_slice(target[1..target.len])
+    return out
+  }
+  let mut p_off = Buf<usize>::new()
+  let mut p_len = Buf<usize>::new()
+  let mut p_src = Buf<u8>::new()
+  defer { p_off.free(); p_len.free(); p_src.free() }
+  // Split from_part on '/', drop last segment
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i < from_part.len {
+    if from_part[i] == 47 {
+      let off = p_src.len
+      p_src.extend_slice(from_part[start..i])
+      p_off.push(off)
+      p_len.push(i - start)
+      start = i + 1
+    }
+    i = i + 1
+  }
+  // Apply target segments
+  start = 0
+  i = 0
+  while i <= target.len {
+    let at_end = i == target.len
+    if at_end || (i < target.len && target[i] == 47) {
+      let seg_len = i - start
+      if seg_len == 2 && start + 1 < target.len && target[start] == 46 && target[start + 1] == 46 {
+        if p_off.len > 0 {
+          let _ = p_off.pop()
+          let _ = p_len.pop()
+        }
+      } else if seg_len == 0 || (seg_len == 1 && start < target.len && target[start] == 46) {
+        // skip
+      } else if start <= i && i <= target.len {
+        let off = p_src.len
+        p_src.extend_slice(target[start..i])
+        p_off.push(off)
+        p_len.push(seg_len)
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < p_off.len && i < p_len.len {
+    if i > 0 { out.push(47) }
+    let mut k: usize = 0
+    while k < p_len[i] {
+      let idx = p_off[i] + k
+      if idx < p_src.len { out.push(p_src[idx]) }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn rels_of(part: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::new()
+  let mut last_slash: i32 = -1
+  let mut i: usize = 0
+  while i < part.len {
+    if part[i] == 47 { last_slash = i as i32 }
+    i = i + 1
+  }
+  if last_slash >= 0 {
+    let ls = last_slash as usize
+    if ls < part.len {
+      out.extend_slice(part[0..ls])
+      dec::push_str(inout out, "/_rels/")
+      out.extend_slice(part[ls + 1..part.len])
+      dec::push_str(inout out, ".rels")
+    }
+  } else {
+    dec::push_str(inout out, "_rels/")
+    out.extend_slice(part)
+    dec::push_str(inout out, ".rels")
+  }
+  out
+}
+
+// ---- ZIP writer (for xlsx write::pack) ----
+
+fn push_u16_le(inout o: Buf<u8>, v: u32) with { Alloc } {
+  o.push((v & 0xff) as u8)
+  o.push(((v >> 8) & 0xff) as u8)
+}
+
+fn push_u32_le(inout o: Buf<u8>, v: u32) with { Alloc } {
+  o.push((v & 0xff) as u8)
+  o.push(((v >> 8) & 0xff) as u8)
+  o.push(((v >> 16) & 0xff) as u8)
+  o.push(((v >> 24) & 0xff) as u8)
+}
+
+struct CdRec {
+  name_off: usize,
+  name_len: usize,
+  method: u32,
+  crc: u32,
+  packed: u32,
+  size: u32,
+  local: u32,
+}
+
+pub fn pack_zip(
+  names: Slice<u8>,
+  n_off: Slice<usize>,
+  n_len: Slice<usize>,
+  blobs: Slice<u8>,
+  b_off: Slice<usize>,
+  b_len: Slice<usize>,
+  dos_time: u32,
+) -> Buf<u8> with { Alloc } {
+  let mut out = Buf<u8>::new()
+  let mut cds = Buf<CdRec>::with_cap(n_off.len)
+  defer { cds.free() }
+  let time_part = dos_time & 0xffff
+  let date_part = (dos_time >> 16) & 0xffff
+  let mut i: usize = 0
+  while i < n_off.len && i < n_len.len && i < b_off.len && i < b_len.len {
+    let no = n_off[i]
+    let nl = n_len[i]
+    let bo = b_off[i]
+    let bl = b_len[i]
+    let local = out.len as u32
+    let data = if bo <= blobs.len && bo + bl <= blobs.len { blobs[bo..bo + bl] } else { "" }
+    let crc = fl::crc32(data)
+    let comp = fl::deflate(data, 6)
+    let use_deflate = comp.len < bl
+    let method: u32 = if use_deflate { 8 } else { 0 }
+    let packed: u32 = if use_deflate { comp.len as u32 } else { bl as u32 }
+
+    // Local file header
+    push_u32_le(inout out, 0x04034b50)
+    push_u16_le(inout out, 20)
+    push_u16_le(inout out, 0x0800) // UTF-8
+    push_u16_le(inout out, method)
+    push_u16_le(inout out, time_part)
+    push_u16_le(inout out, date_part)
+    push_u32_le(inout out, crc)
+    push_u32_le(inout out, packed)
+    push_u32_le(inout out, bl as u32)
+    push_u16_le(inout out, nl as u32)
+    push_u16_le(inout out, 0)
+    if no <= names.len && no + nl <= names.len {
+      out.extend_slice(names[no..no + nl])
+    }
+    if use_deflate {
+      out.extend_slice(comp.as_slice())
+    } else {
+      out.extend_slice(data)
+    }
+    comp.free()
+    cds.push(CdRec { name_off: no, name_len: nl, method: method, crc: crc, packed: packed, size: bl as u32, local: local })
+    i = i + 1
+  }
+  let cd_start = out.len as u32
+  i = 0
+  while i < cds.len {
+    let c = cds[i]
+    push_u32_le(inout out, 0x02014b50)
+    push_u16_le(inout out, 20)
+    push_u16_le(inout out, 20)
+    push_u16_le(inout out, 0x0800)
+    push_u16_le(inout out, c.method)
+    push_u16_le(inout out, time_part)
+    push_u16_le(inout out, date_part)
+    push_u32_le(inout out, c.crc)
+    push_u32_le(inout out, c.packed)
+    push_u32_le(inout out, c.size)
+    push_u16_le(inout out, c.name_len as u32)
+    push_u16_le(inout out, 0)
+    push_u16_le(inout out, 0)
+    push_u16_le(inout out, 0)
+    push_u16_le(inout out, 0)
+    push_u32_le(inout out, 0)
+    push_u32_le(inout out, c.local)
+    if c.name_off <= names.len && c.name_off + c.name_len <= names.len {
+      out.extend_slice(names[c.name_off..c.name_off + c.name_len])
+    }
+    i = i + 1
+  }
+  let cd_size = (out.len as u32) - cd_start
+  push_u32_le(inout out, 0x06054b50)
+  push_u16_le(inout out, 0)
+  push_u16_le(inout out, 0)
+  push_u16_le(inout out, cds.len as u32)
+  push_u16_le(inout out, cds.len as u32)
+  push_u32_le(inout out, cd_size)
+  push_u32_le(inout out, cd_start)
+  push_u16_le(inout out, 0)
+  out
+}

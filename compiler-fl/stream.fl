@@ -1,0 +1,715 @@
+// compiler-fl/stream.fl — Event logs (`log`) and analytics facts (`fact`)
+// validation and runtime metadata (`STS({...})`), plus full `read_schema`
+// combining models and streams.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model.fl" as md
+use "model_sql.fl" as msql
+use "num.fl" as num
+
+pub const ON_LOG: u8 = 27
+
+pub fn is_log_op(op: Slice<u8>) -> bool {
+  dg::slice_eq(op, "append") || dg::slice_eq(op, "appendAll") || dg::slice_eq(op, "read")
+    || dg::slice_eq(op, "since") || dg::slice_eq(op, "last") || dg::slice_eq(op, "rewind")
+    || dg::slice_eq(op, "stats")
+}
+
+pub fn is_fact_op(op: Slice<u8>) -> bool {
+  dg::slice_eq(op, "add") || dg::slice_eq(op, "addAll") || dg::slice_eq(op, "trend")
+    || dg::slice_eq(op, "funnel") || dg::slice_eq(op, "retention") || dg::slice_eq(op, "paths")
+    || dg::slice_eq(op, "stickiness") || dg::slice_eq(op, "lifecycle") || dg::slice_eq(op, "frequency")
+    || dg::slice_eq(op, "people") || dg::slice_eq(op, "rows") || dg::slice_eq(op, "rollup")
+    || dg::slice_eq(op, "forget") || dg::slice_eq(op, "alias") || dg::slice_eq(op, "sql")
+    || dg::slice_eq(op, "dialect")
+}
+
+pub fn is_bucket(b: Slice<u8>) -> bool {
+  dg::slice_eq(b, "hour") || dg::slice_eq(b, "day") || dg::slice_eq(b, "week") || dg::slice_eq(b, "month")
+}
+
+fn default_field_ty(name: Slice<u8>) -> Slice<u8> {
+  if dg::slice_eq(name, "at") { return "time" }
+  if dg::slice_eq(name, "name") || dg::slice_eq(name, "who") || dg::slice_eq(name, "session") || dg::slice_eq(name, "app") { return "string" }
+  if dg::slice_eq(name, "props") { return "json" }
+  ""
+}
+
+fn make_default_field(inout a: ast::AstArena, name: Slice<u8>, ty_name: Slice<u8>, pos: dg::Pos) -> ast::ModelFieldRec with { Alloc } {
+  let mut def_e = ast::NO_ID
+  if dg::slice_eq(name, "at") {
+    let now_s = ast::ast_str(inout a, "now")
+    let mut en = ast::expr_simple(ast::EX_ID, now_s)
+    en.pos_line = pos.line; en.pos_col = pos.col
+    def_e = ast::ast_add_expr(inout a, en)
+  } else if dg::slice_eq(name, "props") {
+    def_e = ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_OBJECT, ast::str_empty()))
+  } else if !dg::slice_eq(name, "name") {
+    def_e = ast::ast_add_expr(inout a, ast::expr_simple(ast::EX_STR, ast::str_empty()))
+  }
+  let tn = ast::ast_str(inout a, ty_name)
+  let tid = ast::ast_add_ty(inout a, ast::TyNode {
+    kind: ast::TY_NAME, name: tn, pos_line: pos.line, pos_col: pos.col,
+    inner: ast::NO_ID, fields: ast::list_empty(),
+  })
+  ast::ModelFieldRec {
+    name: ast::ast_str(inout a, name),
+    ty: tid,
+    default_expr: def_e,
+    always: false, is_key: false, is_unique: false, hidden: false, is_private: false,
+    gone: 0, has_was: false, was: ast::str_empty(),
+    pos_line: pos.line, pos_col: pos.col,
+  }
+}
+
+fn push_f64_clean(inout o: StrBuf, v: f64) with { Alloc, Ffi } {
+  let iv = v as i64
+  if (iv as f64) == v && iv >= 0 {
+    o.push_u64(iv as u64)
+  } else {
+    num::push_f64(inout o, v)
+  }
+}
+
+fn refuse_stream_line(inout errs: dg::DiagList, pos: dg::Pos, dname: Slice<u8>, is_fact: bool, line: Slice<u8>, why: Slice<u8>) with { Alloc } {
+  let mut msg = StrBuf::new()
+  msg.push_str(line); msg.push_str(" is a model's, and `"); msg.push_str(dname)
+  msg.push_str("` is a "); msg.push_str(if is_fact { "fact" } else { "log" })
+  msg.push_str(": "); msg.push_str(why)
+  let fix = if is_fact {
+    "a fact has fields, `order`, `partition`, `keep` and `rollup` lines"
+  } else {
+    "a log has fields, `keep` and `capture` lines"
+  }
+  dg::err_at(inout errs, pos, "H201", msg.as_slice(), fix)
+  msg.free()
+}
+
+pub fn read_streams_into(inout a: ast::AstArena, body_id: u32, inout out: Buf<mc::StreamInfo>, inout errs: dg::DiagList) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let ilist = a.bodies[bi].items
+
+  let mut model_names = Buf<StrBuf>::new()
+  let mut shape_item_ids = Buf<u32>::new()
+  let mut i: usize = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i)
+    let iu = iid as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_MODEL {
+        let mi = it.ref1 as usize
+        if mi < a.models.len { model_names.push(mc::sb_of(ast::ast_slice(a, a.models[mi].name))) }
+      } else if it.kind == ast::IT_SHAPE {
+        shape_item_ids.push(iid)
+      }
+    }
+    i = i + 1
+  }
+
+  i = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid >= a.items.len || a.items[iid].kind != ast::IT_STREAM { i = i + 1; continue }
+    let it = a.items[iid]
+    let mid = it.ref1 as usize
+    let sid = it.ref2 as usize
+    if mid >= a.models.len || sid >= a.streams.len { i = i + 1; continue }
+    let d = a.models[mid]
+    let st = a.streams[sid]
+    let dname_sb = mc::sb_of(ast::ast_slice(a, d.name))
+    let dname = dname_sb.as_slice()
+    let dpos = dg::pos_new(d.pos_line, d.pos_col)
+    let what = if st.is_fact { "fact" } else { "log" }
+
+    let mut dup = mc::strbuf_has(model_names.as_slice(), dname)
+    if !dup {
+      let mut j: usize = 0
+      while j < out.len {
+        if dg::slice_eq(out[j].info.name.as_slice(), dname) { dup = true; break }
+        j = j + 1
+      }
+    }
+    if dup {
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(dname); msg.push_str("` is the name of two things: a ")
+      msg.push_str(what); msg.push_str(" and another model, log or fact")
+      dg::err_at(inout errs, dpos, "H212", msg.as_slice(), "give each its own name")
+      msg.free(); dname_sb.free()
+      i = i + 1; continue
+    }
+
+    if d.rules.len > 0 {
+      let ri = d.rules.off as usize
+      if ri < a.model_rules.len {
+        refuse_stream_line(inout errs, dg::pos_new(a.model_rules[ri].pos_line, a.model_rules[ri].pos_col), dname, st.is_fact,
+          "a rule", "no page reaches it; what a page may know of it is a `server fn`'s to answer")
+      }
+    }
+    if d.checks.len > 0 {
+      let ci = d.checks.off as usize
+      if ci < a.checks.len {
+        refuse_stream_line(inout errs, dg::pos_new(a.checks[ci].pos_line, a.checks[ci].pos_col), dname, st.is_fact,
+          "`check`", "a row is checked against the fields' types as it comes in")
+      }
+    }
+    if d.uniques.len > 0 {
+      let ui = d.uniques.off as usize
+      if ui < a.str_list_pos.len {
+        refuse_stream_line(inout errs, dg::pos_new(a.str_list_pos[ui].pos_line, a.str_list_pos[ui].pos_col), dname, st.is_fact,
+          "`unique`", "every row is kept as it comes; the id is what is not kept twice")
+      }
+    }
+    if d.fulltext.len > 0 {
+      let fi = d.fulltext.off as usize
+      if fi < a.str_list_pos.len {
+        refuse_stream_line(inout errs, dg::pos_new(a.str_list_pos[fi].pos_line, a.str_list_pos[fi].pos_col), dname, st.is_fact,
+          "a full-text index", "ask it by time and by name")
+      }
+    }
+    if d.confirmed.len > 0 {
+      let pi = d.confirmed.off as usize
+      if pi < a.pos_list.len {
+        refuse_stream_line(inout errs, a.pos_list[pi], dname, st.is_fact, "`confirmed`", "no page writes it")
+      }
+    }
+    if !st.is_fact && d.indexes.len > 0 {
+      let xi = d.indexes.off as usize
+      if xi < a.str_list_pos.len {
+        refuse_stream_line(inout errs, dg::pos_new(a.str_list_pos[xi].pos_line, a.str_list_pos[xi].pos_col), dname, st.is_fact,
+          "`index`", "a log is read in order, by offset or by time")
+      }
+    }
+
+    // Build synthetic ModelFieldRec list with defaults + declared fields
+    let mut fields = Buf<ast::ModelFieldRec>::new()
+    let mut def_i: usize = 0
+    while def_i < 6 {
+      let dn = if def_i == 0 { "at" } else if def_i == 1 { "name" } else if def_i == 2 { "who" }
+        else if def_i == 3 { "session" } else if def_i == 4 { "app" } else { "props" }
+      let dty = default_field_ty(dn)
+      let mut has_it = false
+      let mut k: usize = 0
+      while k < (d.fields.len as usize) {
+        let fi = (d.fields.off as usize) + k
+        if fi < a.model_fields.len && dg::slice_eq(ast::ast_slice(a, a.model_fields[fi].name), dn) {
+          has_it = true; break
+        }
+        k = k + 1
+      }
+      if !has_it {
+        fields.push(make_default_field(inout a, dn, dty, dpos))
+      }
+      def_i = def_i + 1
+    }
+    let mut fk: usize = 0
+    while fk < (d.fields.len as usize) {
+      let fi = (d.fields.off as usize) + fk
+      if fi >= a.model_fields.len { fk = fk + 1; continue }
+      let f = a.model_fields[fi]
+      let fname = ast::ast_slice(a, f.name)
+      let fpos = dg::pos_new(f.pos_line, f.pos_col)
+      if f.is_key || f.is_unique || f.hidden || f.is_private || f.always || f.gone != 0 {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(dname); msg.push_byte(46); msg.push_str(fname)
+        msg.push_str("`: a field of a "); msg.push_str(what)
+        msg.push_str(" is a value as it came, and takes no word after its type but `= default`")
+        dg::err_at(inout errs, fpos, "H201", msg.as_slice(), "take the word away; `id` (made for each row) is what tells rows apart")
+        msg.free()
+      }
+      let want = default_field_ty(fname)
+      if want.len > 0 {
+        let fti = f.ty as usize
+        let given = if f.ty != ast::NO_ID && fti < a.tys.len && a.tys[fti].kind == ast::TY_NAME {
+          ast::ast_slice(a, a.tys[fti].name)
+        } else { "" }
+        if !dg::slice_eq(given, want) {
+          let mut msg = StrBuf::new()
+          msg.push_byte(96); msg.push_str(dname); msg.push_byte(46); msg.push_str(fname)
+          msg.push_str("` is a field every "); msg.push_str(what); msg.push_str(" has, a `"); msg.push_str(want); msg.push_str("`: its type stays")
+          let mut fix = StrBuf::new()
+          fix.push_byte(96); fix.push_str(fname); fix.push_str(": "); fix.push_str(want); fix.push_str("`, or a field of another name")
+          dg::err_at(inout errs, fpos, "H213", msg.as_slice(), fix.as_slice())
+          msg.free(); fix.free()
+          fk = fk + 1; continue
+        }
+      }
+      let mut ref_off: u32 = 0
+      let mut ref_len: u32 = 0
+      let mut has_ref_name = false
+      let fti2 = f.ty as usize
+      if f.ty != ast::NO_ID && fti2 < a.tys.len {
+        if a.tys[fti2].kind == ast::TY_NAME {
+          has_ref_name = true; ref_off = a.tys[fti2].name.off; ref_len = a.tys[fti2].name.len
+        } else if a.tys[fti2].kind == ast::TY_OPT {
+          let inner_i = a.tys[fti2].inner as usize
+          if a.tys[fti2].inner != ast::NO_ID && inner_i < a.tys.len && a.tys[inner_i].kind == ast::TY_NAME {
+            has_ref_name = true; ref_off = a.tys[inner_i].name.off; ref_len = a.tys[inner_i].name.len
+          }
+        }
+      }
+      let ref_sr = ast::StrRef { off: ref_off, len: ref_len }
+      if has_ref_name && mc::strbuf_has(model_names.as_slice(), ast::ast_slice(a, ref_sr)) {
+        let mref = ast::ast_slice(a, ref_sr)
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(dname); msg.push_byte(46); msg.push_str(fname)
+        msg.push_str("` names the model `"); msg.push_str(mref); msg.push_str("`, and a ")
+        msg.push_str(what); msg.push_str(" keeps texts, numbers, yes-or-nos, times and json")
+        let mut fix = StrBuf::new()
+        fix.push_str("its key: `"); fix.push_str(fname); fix.push_str(": string`, and a row says the `")
+        fix.push_str(mref); fix.push_str("`'s id")
+        dg::err_at(inout errs, fpos, "H211", msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+        fk = fk + 1; continue
+      }
+      if dg::slice_eq(fname, "id") || dg::slice_eq(fname, "offset") {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(dname); msg.push_byte(46); msg.push_str(fname)
+        msg.push_str("` is made for each row: a "); msg.push_str(what); msg.push_str(" cannot declare it")
+        dg::err_at(inout errs, fpos, "H213", msg.as_slice(), "a field of another name")
+        msg.free()
+        fk = fk + 1; continue
+      }
+      fields.push(f)
+      fk = fk + 1
+    }
+
+    // Add synthetic ModelRec + BodyRec to arena and validate via `md::read_models`
+    let f_off = a.model_fields.len as u32
+    let mut fj: usize = 0
+    while fj < fields.len { a.model_fields.push(fields[fj]); fj = fj + 1 }
+    let f_len = fields.len as u32
+    fields.free()
+
+    let syn_mid = a.models.len as u32
+    a.models.push(ast::ModelRec {
+      name: d.name,
+      is_local: false,
+      has_was: false,
+      was: ast::str_empty(),
+      fields: ast::ListRef { off: f_off, len: f_len },
+      uniques: ast::list_empty(),
+      indexes: if st.is_fact { d.indexes } else { ast::list_empty() },
+      fulltext: ast::list_empty(),
+      checks: ast::list_empty(),
+      rules: ast::list_empty(),
+      dropped: ast::list_empty(),
+      confirmed: ast::list_empty(),
+      pos_line: d.pos_line,
+      pos_col: d.pos_col,
+    })
+    let syn_item = ast::ast_add_item(inout a, ast::ItemRec {
+      kind: ast::IT_MODEL, name: d.name, flag: false, ref1: syn_mid, ref2: ast::NO_ID,
+      list: ast::list_empty(), pos_line: d.pos_line, pos_col: d.pos_col,
+    })
+    let mut syn_items = Buf<u32>::with_cap(1 + shape_item_ids.len)
+    syn_items.push(syn_item)
+    let mut sj: usize = 0
+    while sj < shape_item_ids.len { syn_items.push(shape_item_ids[sj]); sj = sj + 1 }
+    let syn_items_lr = ast::ast_push_ids(inout a, syn_items.as_slice())
+    syn_items.free()
+    let syn_body_id = a.bodies.len as u32
+    a.bodies.push(ast::BodyRec {
+      items: syn_items_lr, view: ast::list_empty(), fills: ast::list_empty(), fn_places: ast::list_empty(),
+      packages: ast::list_empty(), pkg_names: ast::list_empty(), wanted: ast::list_empty(),
+      wasm: ast::list_empty(), scripts: ast::list_empty(), words: ast::list_empty(), spans: ast::list_empty(),
+    })
+
+    let syn_schema = md::read_models(inout a, syn_body_id, inout errs)
+    if syn_schema.models.len == 0 {
+      syn_schema.drop()
+      dname_sb.free()
+      i = i + 1; continue
+    }
+    let info = mc::model_info_clone(syn_schema.models[0])
+    syn_schema.drop()
+
+    // Check disallowed field kinds (ref, file, bytes)
+    let mut f_k: usize = 0
+    while f_k < info.fields.len {
+      let fti3 = info.fields[f_k].ty as usize
+      let is_bytes = info.fields[f_k].ty != ast::NO_ID && fti3 < a.tys.len
+        && a.tys[fti3].kind == ast::TY_NAME && dg::slice_eq(ast::ast_slice(a, a.tys[fti3].name), "bytes")
+      if info.fields[f_k].has_refm || info.fields[f_k].is_file || is_bytes || info.fields[f_k].kind == 121 {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(dname); msg.push_byte(46); msg.push_str(info.fields[f_k].name.as_slice())
+        msg.push_str("`: a "); msg.push_str(what); msg.push_str(" keeps texts, numbers, yes-or-nos, times and json")
+        dg::err_at(inout errs, info.fields[f_k].pos, "H211", msg.as_slice(),
+          "a reference is its key (`order: string`); a file is kept by the program's models, and a row here says its id")
+        msg.free()
+      }
+      f_k = f_k + 1
+    }
+
+    // `keep` & `capture`
+    if st.has_keep_days && st.keep_days < 1.0 {
+      dg::err_at(inout errs, dg::pos_new(st.keep_days_line, st.keep_days_col), "H200", "`keep` keeps a day at least", "`keep 1 day`, `keep 30 days`")
+    }
+    if st.has_keep_bytes && st.is_fact {
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(dname); msg.push_str("` is a fact, kept as long as `keep … days` says: how much is the log's to say")
+      dg::err_at(inout errs, dg::pos_new(st.keep_bytes_line, st.keep_bytes_col), "H200", msg.as_slice(), "`keep 400 days`")
+      msg.free()
+    }
+    if st.has_keep_bytes && st.keep_bytes < 1000000.0 {
+      dg::err_at(inout errs, dg::pos_new(st.keep_bytes_line, st.keep_bytes_col), "H200", "a log keeps a megabyte at least", "`keep 500 MB`, `keep 2 GB`")
+    }
+    if st.has_capture && st.is_fact {
+      let mut msg = StrBuf::new()
+      msg.push_str("`capture` takes events from outside into a log, and `"); msg.push_str(dname); msg.push_str("` is a fact")
+      dg::err_at(inout errs, dg::pos_new(st.capture_line, st.capture_col), "H204", msg.as_slice(),
+        "say `capture` in a `log`, and move its events here with a consumer: `server on Events(batch)`, then `Event.addAll(batch)`")
+      msg.free()
+    }
+
+    // `order` & `partition`
+    let mut own = Buf<StrBuf>::with_cap(info.fields.len)
+    let mut own_no_props = Buf<StrBuf>::new()
+    let mut own_no_props_id = Buf<StrBuf>::new()
+    let mut oi: usize = 0
+    while oi < info.fields.len {
+      let fnm = info.fields[oi].name.as_slice()
+      own.push(mc::sb_of(fnm))
+      if !dg::slice_eq(fnm, "props") {
+        own_no_props.push(mc::sb_of(fnm))
+        if !dg::slice_eq(fnm, "id") { own_no_props_id.push(mc::sb_of(fnm)) }
+      }
+      oi = oi + 1
+    }
+    if st.has_order {
+      let opos = dg::pos_new(st.order.pos_line, st.order.pos_col)
+      if !st.is_fact {
+        dg::err_at(inout errs, opos, "H202", "a log is kept in the order its rows came: `order` is a fact's", "take the line away")
+      }
+      let mut ok_i: usize = 0
+      while ok_i < (st.order.list.len as usize) {
+        let si = (st.order.list.off as usize) + ok_i
+        if si < a.str_list.len {
+          let on = ast::ast_slice(a, a.str_list[si])
+          if !mc::strbuf_has(own.as_slice(), on) || dg::slice_eq(on, "props") {
+            let have = mc::strbuf_join(own_no_props.as_slice(), ", ")
+            let mut msg = StrBuf::new()
+            msg.push_str("`order "); msg.push_str(on); msg.push_str("`: `"); msg.push_str(dname)
+            msg.push_str("` has no field `"); msg.push_str(on); msg.push_str("` to keep its rows in order by")
+            let mut fix = StrBuf::new(); fix.push_str("its fields: "); fix.push_str(have.as_slice())
+            dg::err_at(inout errs, opos, "H202", msg.as_slice(), fix.as_slice())
+            have.free(); msg.free(); fix.free()
+          }
+        }
+        ok_i = ok_i + 1
+      }
+    }
+    if st.has_partition {
+      let ppos = dg::pos_new(st.partition.pos_line, st.partition.pos_col)
+      let pw = ast::ast_slice(a, st.partition.s)
+      if !st.is_fact {
+        dg::err_at(inout errs, ppos, "H202", "a log is cut into segments by itself: `partition` is a fact's", "take the line away")
+      } else if !dg::slice_eq(pw, "month") && !dg::slice_eq(pw, "day") && !dg::slice_eq(pw, "none") {
+        let mut msg = StrBuf::new()
+        msg.push_str("`partition "); msg.push_str(pw); msg.push_str("`: a fact is partitioned by month, by day, or not at all")
+        dg::err_at(inout errs, ppos, "H202", msg.as_slice(), "`partition month` (unsaid), `partition day`, `partition none`")
+        msg.free()
+      }
+    }
+
+    // `rollup`
+    let mut r_i: usize = 0
+    while r_i < (st.rollups.len as usize) {
+      let ridx = (st.rollups.off as usize) + r_i
+      if ridx >= a.rollups.len { r_i = r_i + 1; continue }
+      let r = a.rollups[ridx]
+      let rpos = dg::pos_new(r.pos_line, r.pos_col)
+      let rname = ast::ast_slice(a, r.name)
+      if !st.is_fact {
+        dg::err_at(inout errs, rpos, "H203", "a rollup is a fact's: a log is read in order by its consumers",
+          "say the rollup in a `fact`, and move the log's events there with a consumer")
+        break
+      }
+      let mut prev_r: usize = 0
+      while prev_r < r_i {
+        let pidx = (st.rollups.off as usize) + prev_r
+        if pidx < a.rollups.len && dg::slice_eq(ast::ast_slice(a, a.rollups[pidx].name), rname) {
+          let mut msg = StrBuf::new()
+          msg.push_str("two rollups of `"); msg.push_str(dname); msg.push_str("` are called `"); msg.push_str(rname); msg.push_byte(96)
+          dg::err_at(inout errs, rpos, "H203", msg.as_slice(), "give each its own name")
+          msg.free(); break
+        }
+        prev_r = prev_r + 1
+      }
+      if r.measures.len == 0 {
+        let mut msg = StrBuf::new()
+        msg.push_str("`rollup "); msg.push_str(rname); msg.push_str("` counts nothing")
+        dg::err_at(inout errs, rpos, "H203", msg.as_slice(), "say what: `count`, `uniq(who)`, `sum(total)`, `min(ms)`, `max(ms)`")
+        msg.free()
+      }
+      let mut bi2: usize = 0
+      while bi2 < (r.by.len as usize) {
+        let si = (r.by.off as usize) + bi2
+        if si < a.str_list.len {
+          let bn = ast::ast_slice(a, a.str_list[si])
+          if !is_bucket(bn) && (!mc::strbuf_has(own.as_slice(), bn) || dg::slice_eq(bn, "props") || dg::slice_eq(bn, "id")) {
+            let have = mc::strbuf_join(own_no_props_id.as_slice(), ", ")
+            let mut msg = StrBuf::new()
+            msg.push_str("`rollup "); msg.push_str(rname); msg.push_str("` is by `"); msg.push_str(bn)
+            msg.push_str("`, and `"); msg.push_str(dname); msg.push_str("` has no such field")
+            let mut fix = StrBuf::new()
+            fix.push_str("a field ("); fix.push_str(have.as_slice()); fix.push_str(") or a bucket of its time: hour, day, week, month")
+            dg::err_at(inout errs, rpos, "H203", msg.as_slice(), fix.as_slice())
+            have.free(); msg.free(); fix.free()
+          }
+        }
+        bi2 = bi2 + 1
+      }
+      let mut mi2: usize = 0
+      while mi2 < (r.measures.len as usize) {
+        let mpos_i = (r.measures.off as usize) + mi2
+        if mpos_i < a.measures.len {
+          let ms = a.measures[mpos_i]
+          let mw = ast::ast_slice(a, ms.what)
+          let mf = ast::ast_slice(a, ms.field)
+          if !dg::slice_eq(mw, "count") {
+            let fidx = mc::model_field_idx(info, mf)
+            let mut is_num = false
+            let mut is_non_json = false
+            if fidx >= 0 {
+              let fu = fidx as usize
+              if fu < info.fields.len {
+                let fk = info.fields[fu].kind
+                is_num = fk == 110 || fk == 105
+                is_non_json = fk != 106
+              }
+            }
+            let ok = if dg::slice_eq(mw, "uniq") { is_non_json } else { is_num }
+            if !ok {
+              let mut msg = StrBuf::new()
+              if fidx < 0 {
+                msg.push_byte(96); msg.push_str(mw); msg.push_byte(40); msg.push_str(mf)
+                msg.push_str(")`: `"); msg.push_str(dname); msg.push_str("` has no field `"); msg.push_str(mf); msg.push_byte(96)
+              } else if dg::slice_eq(mw, "uniq") {
+                msg.push_str("`uniq("); msg.push_str(mf); msg.push_str(")`: `"); msg.push_str(mf)
+                msg.push_str("` is json, and different values of it are not counted")
+              } else {
+                msg.push_byte(96); msg.push_str(mw); msg.push_byte(40); msg.push_str(mf)
+                msg.push_str(")`: `"); msg.push_str(mf); msg.push_str("` is not a number")
+              }
+              dg::err_at(inout errs, rpos, "H203", msg.as_slice(),
+                "`count`, `uniq(field)`, and of a number `sum`, `min`, `max`, `avg`")
+              msg.free()
+            }
+          }
+        }
+        mi2 = mi2 + 1
+      }
+      r_i = r_i + 1
+    }
+
+    own.free(); own_no_props.free(); own_no_props_id.free()
+    let srec = mc::StreamInfo { decl: st, info: info, consumers: Buf<mc::ConsumerRec>::new() }
+    out.push(move srec)
+    dname_sb.free()
+    i = i + 1
+  }
+
+  // Consumers (`server on Events(batch) [as name]`)
+  i = 0
+  while i < (ilist.len as usize) {
+    let iid = ast::ast_id_at(a, ilist, i) as usize
+    if iid >= a.items.len || a.items[iid].kind != ast::IT_FUNC { i = i + 1; continue }
+    let fi = a.items[iid].ref1 as usize
+    if fi >= a.funcs.len || a.funcs[fi].thread != ON_LOG { i = i + 1; continue }
+    let fn_rec = a.funcs[fi]
+    let fname = ast::ast_slice(a, fn_rec.name)
+    let fpos = dg::pos_new(fn_rec.pos_line, fn_rec.pos_col)
+    // Split `onLog$LogName$consumer`
+    let mut s1: usize = 0
+    while s1 < fname.len && fname[s1] != 36 { s1 = s1 + 1 }
+    let p1 = if s1 < fname.len { s1 + 1 } else { fname.len }
+    let mut s2 = p1
+    while s2 < fname.len && fname[s2] != 36 { s2 = s2 + 1 }
+    let log_name = if p1 <= s2 && s2 <= fname.len { fname[p1..s2] } else { "" }
+    let p2 = if s2 < fname.len { s2 + 1 } else { fname.len }
+    let mut s3 = p2
+    while s3 < fname.len && fname[s3] != 36 { s3 = s3 + 1 }
+    let consumer = if p2 < s3 && s3 <= fname.len { fname[p2..s3] } else { "main" }
+
+    let mut sidx: i64 = -1
+    let mut j: usize = 0
+    while j < out.len {
+      if dg::slice_eq(out[j].info.name.as_slice(), log_name) { sidx = j as i64; break }
+      j = j + 1
+    }
+    if sidx < 0 {
+      let mut msg = StrBuf::new()
+      msg.push_str("`server on "); msg.push_str(log_name); msg.push_str("(batch)`: there is no log `"); msg.push_str(log_name); msg.push_byte(96)
+      dg::err_at(inout errs, fpos, "H205", msg.as_slice(), "declare it: `log Events`, and its fields")
+      msg.free()
+      i = i + 1; continue
+    }
+    let su = sidx as usize
+    if su >= out.len { i = i + 1; continue }
+    if out[su].decl.is_fact {
+      let mut msg = StrBuf::new()
+      msg.push_str("`server on "); msg.push_str(log_name); msg.push_str("(batch)` reads a log, and `")
+      msg.push_str(log_name); msg.push_str("` is a fact: it is asked, not read in order")
+      dg::err_at(inout errs, fpos, "H205", msg.as_slice(),
+        "a consumer reads a `log`: `server on Events(batch)`, and in it `Event.addAll(…)`")
+      msg.free()
+      i = i + 1; continue
+    }
+    if fn_rec.params.len != 1 {
+      let mut msg = StrBuf::new()
+      msg.push_str("`server on "); msg.push_str(log_name); msg.push_str("` is handed one value: the batch, a list of `")
+      msg.push_str(log_name); msg.push_str("` rows")
+      let mut fix = StrBuf::new()
+      fix.push_str("`server on "); fix.push_str(log_name); fix.push_str("(batch)`, or `server on ")
+      fix.push_str(log_name); fix.push_str("(batch) as warehouse`")
+      dg::err_at(inout errs, fpos, "H205", msg.as_slice(), fix.as_slice())
+      msg.free(); fix.free()
+    }
+    if stream_has_consumer(out[su], consumer) {
+      let mut msg = StrBuf::new()
+      msg.push_str("two consumers of `"); msg.push_str(log_name); msg.push_str("` are called `"); msg.push_str(consumer)
+      msg.push_str("`: each keeps its own place in the log")
+      let mut fix = StrBuf::new()
+      fix.push_str("name one: `server on "); fix.push_str(log_name); fix.push_str("(batch) as warehouse`")
+      dg::err_at(inout errs, fpos, "H205", msg.as_slice(), fix.as_slice())
+      msg.free(); fix.free()
+      i = i + 1; continue
+    }
+    let crec = mc::ConsumerRec { consumer: mc::sb_of(consumer), fn_name: mc::sb_of(fname) }
+    out[su].consumers.push(move crec)
+    i = i + 1
+  }
+
+  model_names.free()
+  shape_item_ids.free()
+}
+
+pub fn read_streams(inout a: ast::AstArena, body_id: u32, inout errs: dg::DiagList) -> Buf<mc::StreamInfo> with { Alloc } {
+  let mut out = Buf<mc::StreamInfo>::new()
+  read_streams_into(inout a, body_id, inout out, inout errs)
+  out
+}
+
+fn stream_has_consumer(s: mc::StreamInfo, consumer: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < s.consumers.len {
+    if dg::slice_eq(s.consumers[i].consumer.as_slice(), consumer) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn push_model_indexes_json(inout o: StrBuf, m: mc::ModelInfo) with { Alloc } {
+  let mut xi: usize = 0
+  while xi < m.indexes.len {
+    if xi > 0 { o.push_byte(44) }
+    push_strvec_json(inout o, m.indexes[xi])
+    xi = xi + 1
+  }
+}
+
+fn push_strvec_json(inout o: StrBuf, sv: mc::StrVec) with { Alloc } {
+  o.push_byte(91)
+  let mut k: usize = 0
+  while k < sv.items.len {
+    if k > 0 { o.push_byte(44) }
+    dg::push_json_str(inout o, sv.items[k].as_slice())
+    k = k + 1
+  }
+  o.push_byte(93)
+}
+
+/// Complete schema reader (models + logs + facts) — equivalent to Rust `model::read`.
+pub fn read_schema(inout a: ast::AstArena, body_id: u32, inout errs: dg::DiagList) -> mc::Schema with { Alloc } {
+  let mut schema = md::read_models(inout a, body_id, inout errs)
+  read_streams_into(inout a, body_id, inout schema.streams, inout errs)
+  schema
+}
+
+/// Runtime metadata for all logs and facts (`STS({...})`).
+pub fn stream_data(a: ast::AstArena, streams: Slice<mc::StreamInfo>) -> StrBuf with { Alloc, Ffi } {
+  let mut o = StrBuf::new()
+  o.push_byte(123)
+  let mut i: usize = 0
+  while i < streams.len {
+    if i > 0 { o.push_byte(44) }
+    let sname = streams[i].info.name.as_slice()
+    let mjs = msql::model_data(streams[i].info, "")
+    let ms = mjs.as_slice()
+    let lo = sname.len + 2
+    let hi = if ms.len > 0 { ms.len - 1 } else { 0 }
+    o.push_str(sname); o.push_str(":{")
+    if lo <= hi && hi <= ms.len { o.push_str(ms[lo..hi]) }
+    mjs.free()
+    let d = streams[i].decl
+    o.push_str(",fact:"); o.push_byte(if d.is_fact { 49 } else { 48 })
+    let days = if d.has_keep_days { d.keep_days } else if d.is_fact { 400.0 } else { 7.0 }
+    let bytes = if d.has_keep_bytes { d.keep_bytes } else { 0.0 }
+    o.push_str(",keep:["); push_f64_clean(inout o, days); o.push_byte(44); push_f64_clean(inout o, bytes); o.push_byte(93)
+    if d.has_capture { o.push_str(",capture:1") }
+    if d.is_fact {
+      o.push_str(",order:[")
+      if d.has_order {
+        let mut k: usize = 0
+        while k < (d.order.list.len as usize) {
+          if k > 0 { o.push_byte(44) }
+          let si = (d.order.list.off as usize) + k
+          if si < a.str_list.len { dg::push_json_str(inout o, ast::ast_slice(a, a.str_list[si])) }
+          k = k + 1
+        }
+      } else {
+        o.push_str("\"app\",\"name\",\"at\"")
+      }
+      o.push_str("],part:")
+      let part = if d.has_partition { ast::ast_slice(a, d.partition.s) } else { "month" }
+      dg::push_json_str(inout o, part)
+      o.push_str(",indexes:[")
+      push_model_indexes_json(inout o, streams[i].info)
+      o.push_str("],rollups:[")
+      let mut ri: usize = 0
+      while ri < (d.rollups.len as usize) {
+        if ri > 0 { o.push_byte(44) }
+        let ridx = (d.rollups.off as usize) + ri
+        if ridx < a.rollups.len {
+          let r = a.rollups[ridx]
+          o.push_str("{name:"); dg::push_json_str(inout o, ast::ast_slice(a, r.name))
+          o.push_str(",by:[")
+          let mut bi2: usize = 0
+          while bi2 < (r.by.len as usize) {
+            if bi2 > 0 { o.push_byte(44) }
+            let si = (r.by.off as usize) + bi2
+            if si < a.str_list.len { dg::push_json_str(inout o, ast::ast_slice(a, a.str_list[si])) }
+            bi2 = bi2 + 1
+          }
+          o.push_str("],m:[")
+          let mut mi2: usize = 0
+          while mi2 < (r.measures.len as usize) {
+            if mi2 > 0 { o.push_byte(44) }
+            let mpos = (r.measures.off as usize) + mi2
+            if mpos < a.measures.len {
+              let ms2 = a.measures[mpos]
+              o.push_byte(91)
+              dg::push_json_str(inout o, ast::ast_slice(a, ms2.what)); o.push_byte(44)
+              dg::push_json_str(inout o, ast::ast_slice(a, ms2.field)); o.push_byte(44)
+              dg::push_json_str(inout o, ast::ast_slice(a, ms2.name))
+              o.push_byte(93)
+            }
+            mi2 = mi2 + 1
+          }
+          o.push_str("]}")
+        }
+        ri = ri + 1
+      }
+      o.push_byte(93)
+    }
+    o.push_byte(125)
+    i = i + 1
+  }
+  o.push_byte(125)
+  o
+}

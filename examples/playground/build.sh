@@ -6,7 +6,7 @@
 #   MOTE_URL=https://playground.motelang.com examples/playground/build.sh --out DIR
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-mote="${MOTE_BIN:-$here/../../compiler/target/release/mote}"
+mote="${MOTE_BIN:-$here/../../build/mote}"
 out="$here/dist"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -15,9 +15,6 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ ! -x "$mote" ]; then
-  mote="$here/../../compiler/target/debug/mote"
-fi
 if [ ! -x "$mote" ]; then
   echo "build.sh: no compiler at $mote (build it, or set MOTE_BIN)" >&2
   exit 2

@@ -1,0 +1,440 @@
+// compiler-fl/words.fl — Internationalization (`words "en"` blocks, `t("key")`),
+// language-tag validation, placeholder checking, and runtime table emission.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+
+pub linear struct WordKey {
+  pub key: StrBuf,
+  pub names: Buf<StrBuf>,
+  pub counted: bool,
+}
+
+impl WordKey {
+  pub fn drop(move self) with { Alloc } {
+    self.key.free(); self.names.free()
+  }
+}
+
+pub linear struct WordsTable {
+  pub has_words: bool,
+  pub langs: Buf<StrBuf>,
+  pub keys: Buf<WordKey>,
+}
+
+impl WordsTable {
+  pub fn drop(move self) with { Alloc } {
+    self.langs.free(); self.keys.free()
+  }
+}
+
+pub fn words_table_empty() -> WordsTable with { Alloc } {
+  WordsTable { has_words: false, langs: Buf<StrBuf>::new(), keys: Buf<WordKey>::new() }
+}
+
+fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+fn is_alnum(b: u8) -> bool { is_alpha(b) || (b >= 48 && b <= 57) }
+
+pub fn language_tag(s: Slice<u8>) -> bool {
+  if s.len < 2 { return false }
+  let mut i: usize = 0
+  let mut part_idx: usize = 0
+  while i <= s.len {
+    let start = i
+    while i < s.len && s[i] != 45 { i = i + 1 }
+    let plen = i - start
+    if part_idx == 0 {
+      if plen < 2 || plen > 3 { return false }
+      let mut k = start
+      while k < i {
+        if !is_alpha(s[k]) { return false }
+        k = k + 1
+      }
+    } else {
+      if plen < 2 || plen > 8 { return false }
+      let mut k = start
+      while k < i {
+        if !is_alnum(s[k]) { return false }
+        k = k + 1
+      }
+    }
+    part_idx = part_idx + 1
+    if i >= s.len { break }
+    i = i + 1
+    if i == s.len { return false }
+  }
+  true
+}
+
+fn is_plural_form(f: Slice<u8>) -> bool {
+  dg::slice_eq(f, "zero") || dg::slice_eq(f, "one") || dg::slice_eq(f, "two")
+    || dg::slice_eq(f, "few") || dg::slice_eq(f, "many") || dg::slice_eq(f, "other")
+}
+
+fn buf_has_str(xs: Buf<StrBuf>, target: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < xs.len {
+    if dg::slice_eq(xs[i].as_slice(), target) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn buf_push_unique(inout xs: Buf<StrBuf>, val: Slice<u8>) with { Alloc } {
+  if !buf_has_str(xs, val) {
+    let mut s = StrBuf::with_cap(val.len)
+    s.push_str(val)
+    xs.push(move s)
+  }
+}
+
+/// Extract unique `{name}` placeholder names from `text`.
+pub fn collect_names(text: Slice<u8>, inout out: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < text.len {
+    if text[i] == 123 {
+      let start = i + 1
+      let mut j = start
+      while j < text.len && text[j] != 125 { j = j + 1 }
+      if j < text.len && j > start {
+        let nm = text[start..j]
+        if nm.len > 0 {
+          let c0 = nm[0]
+          let mut ok = is_alpha(c0) || c0 == 95
+          let mut k: usize = 1
+          while ok && k < nm.len {
+            if !is_alnum(nm[k]) && nm[k] != 95 { ok = false }
+            k = k + 1
+          }
+          if ok {
+            buf_push_unique(inout out, nm)
+            i = j + 1
+            continue
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn line_is_counted(a: ast::AstArena, wl: ast::WordLineRec) -> bool {
+  if wl.forms.len == 1 {
+    let fi = wl.forms.off as usize
+    if fi < a.word_forms.len && a.word_forms[fi].cat.len == 0 {
+      return false
+    }
+  }
+  true
+}
+
+fn collect_line_names(a: ast::AstArena, wl: ast::WordLineRec, counted: bool, inout out: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (wl.forms.len as usize) {
+    let fi = (wl.forms.off as usize) + i
+    if fi < a.word_forms.len {
+      collect_names(ast::ast_slice(a, a.word_forms[fi].text), inout out)
+    }
+    i = i + 1
+  }
+  if counted { buf_push_unique(inout out, "n") }
+}
+
+fn find_key_idx(table: WordsTable, key: Slice<u8>) -> usize {
+  let mut i: usize = 0
+  while i < table.keys.len {
+    if dg::slice_eq(table.keys[i].key.as_slice(), key) { return i }
+    i = i + 1
+  }
+  0xFFFF_FFFF_FFFF_FFFF
+}
+
+fn push_braced_names(inout dst: StrBuf, nms: Buf<StrBuf>) with { Alloc } {
+  let mut tj: usize = 0
+  while tj < nms.len {
+    if tj > 0 { dst.push_byte(32) }
+    dst.push_byte(123); dst.push_str(nms[tj].as_slice()); dst.push_byte(125)
+    tj = tj + 1
+  }
+}
+
+pub fn settle(a: ast::AstArena, body_id: u32, inout errs: dg::DiagList, inout warnings: dg::DiagList) -> WordsTable with { Alloc } {
+  let mut table = words_table_empty()
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return table }
+  let wlr = a.bodies[bi].words
+  if wlr.len == 0 { return table }
+  table.has_words = true
+
+  let mut has_first = false
+  let mut first_lang = StrBuf::new()
+
+  let mut wi: usize = 0
+  while wi < (wlr.len as usize) {
+    let widx = (wlr.off as usize) + wi
+    if widx >= a.words.len { break }
+    let w = a.words[widx]
+    let lang = ast::ast_slice(a, w.lang)
+    let wpos = dg::pos_new(w.pos_line, w.pos_col)
+    if !language_tag(lang) {
+      let mut msg = StrBuf::new()
+      msg.push_str("`words \""); msg.push_str(lang); msg.push_str("\"`: that is not a language tag")
+      dg::err_at(inout errs, wpos, "H249", msg.as_slice(), "words \"de\", words \"pt-BR\", words \"zh-Hant\": a language's two or three letters, then a region or script after a `-`")
+      msg.free()
+      wi = wi + 1; continue
+    }
+    if buf_has_str(table.langs, lang) {
+      let mut msg = StrBuf::new()
+      msg.push_str("`words \""); msg.push_str(lang); msg.push_str("\"` is said twice")
+      dg::err_at(inout errs, wpos, "H249", msg.as_slice(), "one `words` for each language: put its lines together")
+      msg.free()
+      wi = wi + 1; continue
+    }
+    buf_push_unique(inout table.langs, lang)
+
+    let mut seen = Buf<StrBuf>::new()
+    let mut li: usize = 0
+    while li < (w.lines.len as usize) {
+      let lidx = (w.lines.off as usize) + li
+      if lidx >= a.word_lines.len { break }
+      let l = a.word_lines[lidx]
+      let key = ast::ast_slice(a, l.key)
+      let lpos = dg::pos_new(l.pos_line, l.pos_col)
+      if buf_has_str(seen, key) {
+        let mut msg = StrBuf::new()
+        msg.push_byte(96); msg.push_str(key); msg.push_str("` is said twice in `words \""); msg.push_str(lang); msg.push_str("\"`")
+        dg::err_at(inout errs, lpos, "H249", msg.as_slice(), "say each key once")
+        msg.free()
+      } else {
+        buf_push_unique(inout seen, key)
+      }
+      let counted = line_is_counted(a, l)
+      if counted {
+        let fix = "a count's forms: {one: \"{n} item\", other: \"{n} items\"}; also zero (none at all), two, few, many, as the language has them"
+        let mut has_other = false
+        let mut fi: usize = 0
+        while fi < (l.forms.len as usize) {
+          let fidx = (l.forms.off as usize) + fi
+          if fidx < a.word_forms.len {
+            let wf = a.word_forms[fidx]
+            let form = ast::ast_slice(a, wf.cat)
+            let text = ast::ast_slice(a, wf.text)
+            if dg::slice_eq(form, "other") { has_other = true }
+            if !is_plural_form(form) {
+              let mut msg = StrBuf::new()
+              msg.push_byte(96); msg.push_str(form); msg.push_str("` is not a form of a count")
+              dg::err_at(inout errs, lpos, "H249", msg.as_slice(), fix)
+              msg.free()
+            }
+            if text.len == 1 && text[0] == 0 {
+              let mut msg = StrBuf::new()
+              msg.push_byte(96); msg.push_str(key); msg.push_str("`'s `"); msg.push_str(form); msg.push_str("` is a text written out")
+              dg::err_at(inout errs, lpos, "H249", msg.as_slice(), fix)
+              msg.free()
+            }
+          }
+          fi = fi + 1
+        }
+        if !has_other {
+          let mut msg = StrBuf::new()
+          msg.push_byte(96); msg.push_str(key); msg.push_str("` has forms for a count, and none for `other`")
+          dg::err_at(inout errs, lpos, "H249", msg.as_slice(), fix)
+          msg.free()
+        }
+      }
+      li = li + 1
+    }
+
+    if !has_first {
+      has_first = true
+      first_lang.push_str(lang)
+      let mut k: usize = 0
+      while k < (w.lines.len as usize) {
+        let lidx = (w.lines.off as usize) + k
+        if lidx < a.word_lines.len {
+          let l = a.word_lines[lidx]
+          let key = ast::ast_slice(a, l.key)
+          let counted = line_is_counted(a, l)
+          let mut nms = Buf<StrBuf>::new()
+          collect_line_names(a, l, counted, inout nms)
+          let mut ksb = StrBuf::with_cap(key.len); ksb.push_str(key)
+          let wk = WordKey { key: ksb, names: nms, counted: counted }
+          let existing = find_key_idx(table, key)
+          if existing >= table.keys.len {
+            table.keys.push(move wk)
+          } else {
+            wk.drop()
+          }
+        }
+        k = k + 1
+      }
+    } else {
+      let mut k: usize = 0
+      while k < (w.lines.len as usize) {
+        let lidx = (w.lines.off as usize) + k
+        if lidx < a.word_lines.len {
+          let l = a.word_lines[lidx]
+          let key = ast::ast_slice(a, l.key)
+          let lpos = dg::pos_new(l.pos_line, l.pos_col)
+          let ki = find_key_idx(table, key)
+          if ki >= table.keys.len {
+            let mut msg = StrBuf::new()
+            msg.push_str("`words \""); msg.push_str(lang); msg.push_str("\"` says `"); msg.push_str(key)
+            msg.push_str("`, which `words \""); msg.push_str(first_lang.as_slice()); msg.push_str("\"` does not")
+            let mut fix = StrBuf::new()
+            fix.push_str("a key of `words \""); fix.push_str(first_lang.as_slice())
+            fix.push_str("\"`, the language the words are written in; or say it there first")
+            dg::err_at(inout errs, lpos, "H250", msg.as_slice(), fix.as_slice())
+            msg.free(); fix.free()
+          } else {
+            let own_counted = line_is_counted(a, l)
+            if own_counted != table.keys[ki].counted {
+              let mut msg = StrBuf::new()
+              msg.push_byte(96); msg.push_str(key)
+              if table.keys[ki].counted {
+                msg.push_str("` has forms for a count in `words \"")
+              } else {
+                msg.push_str("` is one text in `words \"")
+              }
+              msg.push_str(first_lang.as_slice()); msg.push_str("\"`: here too")
+              dg::err_at(inout errs, lpos, "H250", msg.as_slice(), "{one: \"…\", other: \"…\"} in both, or a text in both")
+              msg.free()
+            }
+            let mut own_nms = Buf<StrBuf>::new()
+            collect_line_names(a, l, own_counted, inout own_nms)
+            let mut ni: usize = 0
+            while ni < own_nms.len {
+              let nm = own_nms[ni].as_slice()
+              if !buf_has_str(table.keys[ki].names, nm) {
+                let mut msg = StrBuf::new()
+                msg.push_byte(96); msg.push_str(key); msg.push_str("` in `words \""); msg.push_str(lang)
+                msg.push_str("\"` says `{"); msg.push_str(nm); msg.push_str("}`, which it is not given")
+                let mut fix = StrBuf::new()
+                fix.push_str("the names of `words \""); fix.push_str(first_lang.as_slice())
+                fix.push_str("\"`'s text: ")
+                push_braced_names(inout fix, table.keys[ki].names)
+                dg::err_at(inout errs, lpos, "H250", msg.as_slice(), fix.as_slice())
+                msg.free(); fix.free()
+              }
+              ni = ni + 1
+            }
+            own_nms.free()
+          }
+        }
+        k = k + 1
+      }
+      // Missing keys warning (H251)
+      let mut miss = StrBuf::new()
+      let mut miss_cnt: usize = 0
+      let mut ti: usize = 0
+      while ti < table.keys.len {
+        let tk = table.keys[ti].key.as_slice()
+        if !buf_has_str(seen, tk) {
+          if miss_cnt > 0 { miss.push_str(", ") }
+          miss.push_byte(96); miss.push_str(tk); miss.push_byte(96)
+          miss_cnt = miss_cnt + 1
+        }
+        ti = ti + 1
+      }
+      if miss_cnt > 0 {
+        let mut msg = StrBuf::new()
+        msg.push_str("`words \""); msg.push_str(lang); msg.push_str("\"` does not say ")
+        msg.push_str(miss.as_slice())
+        msg.push_str(": those are shown in `words \""); msg.push_str(first_lang.as_slice()); msg.push_str("\"`")
+        dg::err_at(inout warnings, wpos, "H251", msg.as_slice(), "say each in this language too")
+        msg.free()
+      }
+      miss.free()
+    }
+    seen.free()
+    wi = wi + 1
+  }
+  first_lang.free()
+  table
+}
+
+pub fn emit_init(a: ast::AstArena, body_id: u32) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(256)
+  o.push_str("WDI({")
+  let bi = body_id as usize
+  let mut langs = Buf<StrBuf>::new()
+  if bi < a.bodies.len {
+    let wlr = a.bodies[bi].words
+    let mut wi: usize = 0
+    while wi < (wlr.len as usize) {
+      let widx = (wlr.off as usize) + wi
+      if widx >= a.words.len { break }
+      let w = a.words[widx]
+      let lang = ast::ast_slice(a, w.lang)
+      if buf_has_str(langs, lang) { wi = wi + 1; continue }
+      if langs.len > 0 { o.push_byte(44) }
+      buf_push_unique(inout langs, lang)
+      dg::push_json_str(inout o, lang)
+      o.push_str(":{")
+      let mut li: usize = 0
+      while li < (w.lines.len as usize) {
+        let lidx = (w.lines.off as usize) + li
+        if lidx >= a.word_lines.len { break }
+        if li > 0 { o.push_byte(44) }
+        let l = a.word_lines[lidx]
+        dg::push_json_str(inout o, ast::ast_slice(a, l.key))
+        o.push_byte(58)
+        if !line_is_counted(a, l) {
+          let fi = l.forms.off as usize
+          if fi < a.word_forms.len {
+            dg::push_json_str(inout o, ast::ast_slice(a, a.word_forms[fi].text))
+          } else {
+            o.push_str("\"\"")
+          }
+        } else {
+          o.push_byte(123)
+          let mut fi: usize = 0
+          while fi < (l.forms.len as usize) {
+            let fidx = (l.forms.off as usize) + fi
+            if fidx < a.word_forms.len {
+              if fi > 0 { o.push_byte(44) }
+              dg::push_json_str(inout o, ast::ast_slice(a, a.word_forms[fidx].cat))
+              o.push_byte(58)
+              dg::push_json_str(inout o, ast::ast_slice(a, a.word_forms[fidx].text))
+            }
+            fi = fi + 1
+          }
+          o.push_byte(125)
+        }
+        li = li + 1
+      }
+      o.push_byte(125)
+      wi = wi + 1
+    }
+  }
+  o.push_str("},[")
+  let mut i: usize = 0
+  while i < langs.len {
+    if i > 0 { o.push_byte(44) }
+    dg::push_json_str(inout o, langs[i].as_slice())
+    i = i + 1
+  }
+  langs.free()
+  o.push_str("]);")
+  o
+}
+
+test "words_lang_tags_and_placeholders" {
+  provide { Alloc, Ffi } {
+    check language_tag("en")
+    check language_tag("pt-BR")
+    check language_tag("zh-Hant")
+    check language_tag("es-419")
+    check !language_tag("e")
+    check !language_tag("english")
+    check !language_tag("en-")
+
+    let mut nms = Buf<StrBuf>::new()
+    collect_names("Hello, {name}! You have {count} items ({name}).", inout nms)
+    check nms.len == 2
+    check dg::slice_eq(nms[0].as_slice(), "name")
+    check dg::slice_eq(nms[1].as_slice(), "count")
+    nms.free()
+  }
+}

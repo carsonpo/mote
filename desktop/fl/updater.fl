@@ -1,0 +1,937 @@
+// desktop/fl/updater.fl — Pure-Flint, zero-dependency Ed25519 + SHA-512 + SHA-256
+// desktop auto-updater.
+
+use "std/env.fl"
+use "std/fs.fl"
+use "std/hash.fl"
+use "std/string.fl"
+use "std/utf8.fl"
+use "./config.fl" as cfg
+use "./json.fl" as json
+@cfg("!windows")
+use "./proc.fl" as proc
+@cfg(windows)
+use "./proc_win.fl" as proc
+
+pub linear struct UpdateManifest {
+  pub ok: bool,
+  pub has_update: bool,
+  pub err_msg: StrBuf,
+  pub version: StrBuf,
+  pub url: StrBuf,
+  pub sha256_hex: StrBuf,
+  pub notes: StrBuf,
+}
+
+impl UpdateManifest {
+  pub fn drop(move self) with { Alloc } {
+    self.err_msg.free()
+    self.version.free()
+    self.url.free()
+    self.sha256_hex.free()
+    self.notes.free()
+  }
+}
+
+fn manifest_err(msg: Slice<u8>) -> UpdateManifest with { Alloc } {
+  UpdateManifest {
+    ok: false,
+    has_update: false,
+    err_msg: StrBuf::from_slice(msg),
+    version: StrBuf::new(),
+    url: StrBuf::new(),
+    sha256_hex: StrBuf::new(),
+    notes: StrBuf::new(),
+  }
+}
+
+fn manifest_none() -> UpdateManifest with { Alloc } {
+  UpdateManifest {
+    ok: true,
+    has_update: false,
+    err_msg: StrBuf::new(),
+    version: StrBuf::new(),
+    url: StrBuf::new(),
+    sha256_hex: StrBuf::new(),
+    notes: StrBuf::new(),
+  }
+}
+
+/// The keys are in the order in which the Rust shell writes them.
+pub fn manifest_to_json(version: Slice<u8>, url: Slice<u8>, sha: Slice<u8>, notes: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::from_slice("{\"notes\":")
+  json::push_str_json(inout o, notes)
+  o.push_str(",\"sha256\":")
+  json::push_str_json(inout o, sha)
+  o.push_str(",\"url\":")
+  json::push_str_json(inout o, url)
+  o.push_str(",\"version\":")
+  json::push_str_json(inout o, version)
+  o.push_byte(125)
+  o
+}
+
+// ---- Hex + Semver helpers ----
+
+fn hex_nibble(c: u8) -> i32 {
+  if c >= 48 && c <= 57 { return (c - 48) as i32 }
+  if c >= 97 && c <= 102 { return (c - 97 + 10) as i32 }
+  if c >= 65 && c <= 70 { return (c - 65 + 10) as i32 }
+  -1 as i32
+}
+
+pub fn decode_hex_32(s: Slice<u8>, inout out: [32]u8) -> bool {
+  let b = json::trim(s)
+  if b.len != 64 { return false }
+  let mut i: usize = 0
+  while i < 32 {
+    let hi = hex_nibble(b[2 * i])
+    let lo = hex_nibble(b[2 * i + 1])
+    if hi < 0 || lo < 0 { return false }
+    out[i] = ((hi << 4) | lo) as u8
+    i = i + 1
+  }
+  true
+}
+
+pub fn decode_hex_64(s: Slice<u8>, inout out: [64]u8) -> bool {
+  let b = json::trim(s)
+  if b.len != 128 { return false }
+  let mut i: usize = 0
+  while i < 64 {
+    let hi = hex_nibble(b[2 * i])
+    let lo = hex_nibble(b[2 * i + 1])
+    if hi < 0 || lo < 0 { return false }
+    out[i] = ((hi << 4) | lo) as u8
+    i = i + 1
+  }
+  true
+}
+
+struct Semver3 {
+  a: u64,
+  b: u64,
+  c: u64,
+}
+
+/// A part that is not a whole number counts as 0.
+fn semver_part(s: Slice<u8>) -> u64 {
+  match json::parse_u64(s) { Option::Some(v) => v, Option::None => 0 }
+}
+
+fn parse_semver(s_in: Slice<u8>) -> Semver3 {
+  let s = json::trim(s_in)
+  let mut i: usize = 0
+  while i < s.len && s[i] == 118 { i = i + 1 } // 'v'
+  let mut vals: [3]u64 = [0; 3]
+  let mut part: usize = 0
+  let mut start = i
+  while i <= s.len {
+    // A `-` starts the pre-release part, which is not compared.
+    let done = i == s.len || (i < s.len && s[i] == 45)
+    if done || (i < s.len && s[i] == 46) {
+      if part < 3 && start <= i && i <= s.len { vals[part] = semver_part(s[start..i]) }
+      part = part + 1
+      start = i + 1
+    }
+    if done { break }
+    i = i + 1
+  }
+  Semver3 { a: vals[0], b: vals[1], c: vals[2] }
+}
+
+pub fn is_newer_semver(candidate: Slice<u8>, current: Slice<u8>) -> bool {
+  let ca = parse_semver(candidate)
+  let cu = parse_semver(current)
+  if ca.a != cu.a { return ca.a > cu.a }
+  if ca.b != cu.b { return ca.b > cu.b }
+  ca.c > cu.c
+}
+
+fn to_ascii_lower_buf(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::with_cap(s.len)
+  let mut i: usize = 0
+  while i < s.len {
+    let mut c = s[i]
+    if c >= 65 && c <= 90 { c = c + 32 }
+    out.push_byte(c)
+    i = i + 1
+  }
+  out
+}
+
+// ---- Pure-Flint SHA-512 (FIPS 180-4) ----
+
+fn rotr64(x: u64, n: u64) -> u64 {
+  (x >> n) | (x << (64 - n))
+}
+
+fn sha512_k(i: usize) -> u64 {
+  let k: [80]u64 = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+  ]
+  if i < 80 { k[i] } else { 0 }
+}
+
+fn sha512_3(p0: Slice<u8>, p1: Slice<u8>, p2: Slice<u8>) -> [64]u8 with { Alloc } {
+  let mut h: [8]u64 = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+  ]
+  let mut padded = Buf<u8>::with_cap(p0.len + p1.len + p2.len + 144)
+  defer { padded.free() }
+  padded.extend_slice(p0)
+  padded.extend_slice(p1)
+  padded.extend_slice(p2)
+  let bit_len_lo: u64 = (padded.len as u64) * 8
+  let bit_len_hi: u64 = (padded.len as u64) >> 61
+  padded.push(0x80)
+  while (padded.len % 128) != 112 {
+    padded.push(0)
+  }
+  let mut s: usize = 0
+  while s < 8 {
+    padded.push(((bit_len_hi >> ((7 - s) * 8)) & 0xff) as u8)
+    s = s + 1
+  }
+  s = 0
+  while s < 8 {
+    padded.push(((bit_len_lo >> ((7 - s) * 8)) & 0xff) as u8)
+    s = s + 1
+  }
+
+  let mut off: usize = 0
+  while off + 128 <= padded.len {
+    let mut w: [80]u64 = [0; 80]
+    let mut i: usize = 0
+    while i < 16 {
+      let b = off + 8 * i
+      let mut word: u64 = 0
+      let mut k: usize = 0
+      while k < 8 {
+        let idx = b + k
+        if idx < padded.len {
+          word = (word << 8) | (padded[idx] as u64)
+        }
+        k = k + 1
+      }
+      w[i] = word
+      i = i + 1
+    }
+    i = 0
+    while i < 64 {
+      let w15 = w[i + 1]
+      let w2 = w[i + 14]
+      let s0 = rotr64(w15, 1) ^ rotr64(w15, 8) ^ (w15 >> 7)
+      let s1 = rotr64(w2, 19) ^ rotr64(w2, 61) ^ (w2 >> 6)
+      w[i + 16] = w[i].wrapping_add(s0).wrapping_add(w[i + 9]).wrapping_add(s1)
+      i = i + 1
+    }
+    let mut a = h[0]
+    let mut b = h[1]
+    let mut c = h[2]
+    let mut d = h[3]
+    let mut e = h[4]
+    let mut f = h[5]
+    let mut g = h[6]
+    let mut hh = h[7]
+    i = 0
+    while i < 80 {
+      let s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)
+      let ch = (e & f) ^ ((!e) & g)
+      let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(sha512_k(i)).wrapping_add(w[i])
+      let s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
+      let maj = (a & b) ^ (a & c) ^ (b & c)
+      let t2 = s0.wrapping_add(maj)
+      hh = g
+      g = f
+      f = e
+      e = d.wrapping_add(t1)
+      d = c
+      c = b
+      b = a
+      a = t1.wrapping_add(t2)
+      i = i + 1
+    }
+    h[0] = h[0].wrapping_add(a)
+    h[1] = h[1].wrapping_add(b)
+    h[2] = h[2].wrapping_add(c)
+    h[3] = h[3].wrapping_add(d)
+    h[4] = h[4].wrapping_add(e)
+    h[5] = h[5].wrapping_add(f)
+    h[6] = h[6].wrapping_add(g)
+    h[7] = h[7].wrapping_add(hh)
+    off = off + 128
+  }
+
+  let mut out: [64]u8 = [0; 64]
+  let mut i: usize = 0
+  while i < 8 {
+    let word = h[i]
+    let mut k: usize = 0
+    while k < 8 {
+      out[8 * i + k] = ((word >> ((7 - k) * 8)) & 0xff) as u8
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+// ---- RFC 8032 Ed25519 Verification (TweetNaCl 16-limb i64 gf25519) ----
+
+struct Gf {
+  v: [16]i64,
+}
+
+fn gf0() -> Gf { Gf { v: [0; 16] } }
+
+fn gf1() -> Gf {
+  let mut v: [16]i64 = [0; 16]
+  v[0] = 1
+  Gf { v: v }
+}
+
+fn gf2() -> Gf {
+  let mut v: [16]i64 = [0; 16]
+  v[0] = 2
+  Gf { v: v }
+}
+
+fn gf_d() -> Gf {
+  Gf { v: [0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203] }
+}
+
+fn gf_d2() -> Gf {
+  Gf { v: [0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406] }
+}
+
+fn gf_isqrt() -> Gf {
+  Gf { v: [0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83] }
+}
+
+fn gf_bx() -> Gf {
+  Gf { v: [0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169] }
+}
+
+fn gf_by() -> Gf {
+  Gf { v: [0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666] }
+}
+
+fn gf_add(a: Gf, b: Gf) -> Gf {
+  let mut o: [16]i64 = [0; 16]
+  let mut i: usize = 0
+  while i < 16 { o[i] = a.v[i] + b.v[i]; i = i + 1 }
+  Gf { v: o }
+}
+
+fn gf_sub(a: Gf, b: Gf) -> Gf {
+  let mut o: [16]i64 = [0; 16]
+  let mut i: usize = 0
+  while i < 16 { o[i] = a.v[i] - b.v[i]; i = i + 1 }
+  Gf { v: o }
+}
+
+fn gf_carry(inout o: Gf) {
+  let mut i: usize = 0
+  while i < 16 {
+    o.v[i] = o.v[i] + 65536
+    let c = o.v[i] >> 16
+    if i < 15 {
+      o.v[i + 1] = o.v[i + 1] + (c - 1)
+    } else {
+      o.v[0] = o.v[0] + (c - 1) * 38
+    }
+    o.v[i] = o.v[i] - (c << 16)
+    i = i + 1
+  }
+}
+
+fn gf_mul(a: Gf, b: Gf) -> Gf {
+  let mut t: [31]i64 = [0; 31]
+  let mut i: usize = 0
+  while i < 16 {
+    let mut j: usize = 0
+    while j < 16 {
+      let ij = i + j
+      if ij < 31 { t[ij] = t[ij] + a.v[i] * b.v[j] }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < 15 {
+    t[i] = t[i] + 38 * t[i + 16]
+    i = i + 1
+  }
+  let mut o = gf0()
+  i = 0
+  while i < 16 { o.v[i] = t[i]; i = i + 1 }
+  gf_carry(inout o)
+  gf_carry(inout o)
+  o
+}
+
+fn gf_sq(a: Gf) -> Gf { gf_mul(a, a) }
+
+fn gf_inv(inp: Gf) -> Gf {
+  let mut c = inp
+  let mut a: i32 = 253
+  while a >= 0 {
+    c = gf_sq(c)
+    if a != 2 && a != 4 { c = gf_mul(c, inp) }
+    a = a - 1
+  }
+  c
+}
+
+fn gf_pow2523(inp: Gf) -> Gf {
+  let mut c = inp
+  let mut a: i32 = 250
+  while a >= 0 {
+    c = gf_sq(c)
+    if a != 1 { c = gf_mul(c, inp) }
+    a = a - 1
+  }
+  c
+}
+
+fn gf_unpack(n: [32]u8) -> Gf {
+  let mut o: [16]i64 = [0; 16]
+  let mut i: usize = 0
+  while i < 16 {
+    o[i] = (n[2 * i] as i64) + ((n[2 * i + 1] as i64) << 8)
+    i = i + 1
+  }
+  o[15] = o[15] & 0x7fff
+  Gf { v: o }
+}
+
+fn gf_pack(n: Gf) -> [32]u8 {
+  let mut t = n
+  gf_carry(inout t)
+  gf_carry(inout t)
+  gf_carry(inout t)
+  let mut m: [16]i64 = [0; 16]
+  let mut rep: usize = 0
+  while rep < 2 {
+    m[0] = t.v[0] - 0xffed
+    let mut i: usize = 0
+    while i < 14 {
+      m[i + 1] = t.v[i + 1] - 0xffff - ((m[i] >> 16) & 1)
+      m[i] = m[i] & 0xffff
+      i = i + 1
+    }
+    m[15] = t.v[15] - 0x7fff - ((m[14] >> 16) & 1)
+    let b = (m[15] >> 16) & 1
+    m[14] = m[14] & 0xffff
+    let mask = 1 - b
+    i = 0
+    while i < 16 {
+      t.v[i] = t.v[i] ^ ((t.v[i] ^ m[i]) * mask)
+      i = i + 1
+    }
+    rep = rep + 1
+  }
+  let mut o: [32]u8 = [0; 32]
+  let mut i: usize = 0
+  while i < 16 {
+    o[2 * i] = (t.v[i] & 0xff) as u8
+    o[2 * i + 1] = ((t.v[i] >> 8) & 0xff) as u8
+    i = i + 1
+  }
+  o
+}
+
+fn bytes32_eq(a: [32]u8, b: [32]u8) -> bool {
+  let mut i: usize = 0
+  while i < 32 {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn gf_neq(a: Gf, b: Gf) -> bool { !bytes32_eq(gf_pack(a), gf_pack(b)) }
+
+fn gf_par(a: Gf) -> u8 { gf_pack(a)[0] & 1 }
+
+struct Pt {
+  x: Gf,
+  y: Gf,
+  z: Gf,
+  t: Gf,
+}
+
+fn pt_add(p: Pt, q: Pt) -> Pt {
+  let a = gf_mul(gf_sub(p.y, p.x), gf_sub(q.y, q.x))
+  let b = gf_mul(gf_add(p.x, p.y), gf_add(q.x, q.y))
+  let c = gf_mul(gf_mul(p.t, q.t), gf_d2())
+  let d = gf_mul(gf_mul(p.z, q.z), gf2())
+  let e = gf_sub(b, a)
+  let f = gf_sub(d, c)
+  let g = gf_add(d, c)
+  let h = gf_add(b, a)
+  Pt { x: gf_mul(e, f), y: gf_mul(h, g), z: gf_mul(g, f), t: gf_mul(e, h) }
+}
+
+fn pt_scalarmult(q: Pt, s: [32]u8) -> Pt {
+  let mut p = Pt { x: gf0(), y: gf1(), z: gf1(), t: gf0() }
+  let mut i: i32 = 255
+  while i >= 0 {
+    p = pt_add(p, p)
+    let iu = i as usize
+    let b = (s[(iu >> 3) & 31] >> ((iu & 7) as u8)) & 1
+    if b == 1 { p = pt_add(p, q) }
+    i = i - 1
+  }
+  p
+}
+
+fn pt_pack(p: Pt) -> [32]u8 {
+  let zi = gf_inv(p.z)
+  let tx = gf_mul(p.x, zi)
+  let ty = gf_mul(p.y, zi)
+  let mut r = gf_pack(ty)
+  r[31] = r[31] ^ (gf_par(tx) << 7)
+  r
+}
+
+fn pt_unpack_neg(p: [32]u8) -> Option<Pt> {
+  let y = gf_unpack(p)
+  let z = gf1()
+  let mut num = gf_sq(y)
+  let den = gf_add(gf_mul(num, gf_d()), gf1())
+  num = gf_sub(num, z)
+  let mut chk = gf_mul(den, gf_sq(den))
+  chk = gf_mul(gf_sq(chk), den)
+  let mut x = gf_mul(gf_pow2523(gf_mul(chk, num)), gf_mul(num, gf_mul(den, gf_sq(den))))
+  let vxx = gf_mul(gf_sq(x), den)
+  if gf_neq(vxx, num) { x = gf_mul(x, gf_isqrt()) }
+  if gf_neq(gf_mul(gf_sq(x), den), num) { return Option::None }
+  if gf_par(x) == (p[31] >> 7) { x = gf_sub(gf0(), x) }
+  let t = gf_mul(x, y)
+  Option::Some(Pt { x: x, y: y, z: z, t: t })
+}
+
+fn mod_l(x_in: [64]u8) -> [32]u8 {
+  let l: [32]i64 = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+  ]
+  let mut x: [64]i64 = [0; 64]
+  let mut i: usize = 0
+  while i < 64 { x[i] = x_in[i] as i64; i = i + 1 }
+
+  let mut ii: i32 = 63
+  while ii >= 32 {
+    let iu = (ii as usize) & 63
+    let mut carry: i64 = 0
+    let j0 = iu - 32
+    let j1 = iu - 12
+    let mut j: usize = j0
+    while j < j1 && j < 64 {
+      let li = j - j0
+      if li < 32 {
+        x[j] = x[j] + carry - 16 * x[iu] * l[li]
+        carry = (x[j] + 128) >> 8
+        x[j] = x[j] - (carry << 8)
+      }
+      j = j + 1
+    }
+    if j1 < 64 { x[j1] = x[j1] + carry }
+    x[iu] = 0
+    ii = ii - 1
+  }
+  let mut carry: i64 = 0
+  let mut j: usize = 0
+  while j < 32 {
+    x[j] = x[j] + carry - (x[31] >> 4) * l[j]
+    carry = x[j] >> 8
+    x[j] = x[j] & 255
+    j = j + 1
+  }
+  j = 0
+  while j < 32 {
+    x[j] = x[j] - carry * l[j]
+    j = j + 1
+  }
+  let mut r: [32]u8 = [0; 32]
+  i = 0
+  while i < 32 {
+    x[i + 1] = x[i + 1] + (x[i] >> 8)
+    r[i] = (x[i] & 255) as u8
+    i = i + 1
+  }
+  r
+}
+
+pub fn ed25519_verify(pk: [32]u8, msg: Slice<u8>, sig: [64]u8) -> bool with { Alloc } {
+  let l_bytes: [32]u8 = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+  ]
+  let mut s: [32]u8 = [0; 32]
+  let mut r_sig: [32]u8 = [0; 32]
+  let mut i: usize = 0
+  while i < 32 {
+    r_sig[i] = sig[i]
+    s[i] = sig[32 + i]
+    i = i + 1
+  }
+  let mut ge_l = true
+  let mut k: i32 = 31
+  while k >= 0 {
+    let ku = (k as usize) & 31
+    if s[ku] < l_bytes[ku] { ge_l = false; break }
+    if s[ku] > l_bytes[ku] { break }
+    k = k - 1
+  }
+  if ge_l { return false }
+
+  let neg_a = match pt_unpack_neg(pk) {
+    Some(p) => p,
+    None => { return false }
+  }
+  let mut r_buf = Buf<u8>::with_cap(32)
+  let mut pk_buf = Buf<u8>::with_cap(32)
+  defer { r_buf.free(); pk_buf.free() }
+  i = 0
+  while i < 32 { r_buf.push(r_sig[i]); pk_buf.push(pk[i]); i = i + 1 }
+  let h_full = sha512_3(r_buf.as_slice(), pk_buf.as_slice(), msg)
+  let h = mod_l(h_full)
+  let bx = gf_bx()
+  let by = gf_by()
+  let base = Pt { x: bx, y: by, z: gf1(), t: gf_mul(bx, by) }
+  let r_pt = pt_add(pt_scalarmult(base, s), pt_scalarmult(neg_a, h))
+  bytes32_eq(pt_pack(r_pt), r_sig)
+}
+
+// ---- Update Fetch, Verify, and Stage ----
+
+fn fetch_bytes(url: Slice<u8>) -> Result<Buf<u8>, StrBuf> with { Env, Fs, Ffi, Alloc } {
+  if !cfg::slice_starts_with(url, "https://")
+    && !cfg::slice_starts_with(url, "http://127.0.0.1:")
+    && !cfg::slice_starts_with(url, "http://localhost:")
+  {
+    return Err(StrBuf::from_slice("update URL must use https:// (or localhost for testing)"))
+  }
+  download(url)
+}
+
+@cfg("!windows")
+fn download(url: Slice<u8>) -> Result<Buf<u8>, StrBuf> with { Env, Fs, Ffi, Alloc } {
+  let mut cmd = proc::cmd("curl")
+  cmd.arg("-fsSL")
+  cmd.arg("--max-time")
+  cmd.arg("15")
+  cmd.arg(url)
+  let res = cmd.output()
+  cmd.free()
+  match res {
+    Ok(out) => {
+      if out.code != 0 {
+        let mut e = StrBuf::from_slice("update fetch failed: ")
+        let said = json::lossy(out.stderr.as_slice())
+        e.push_str(json::trim(said.as_slice()))
+        said.free()
+        out.free()
+        return Err(e)
+      }
+      let mut data = Buf<u8>::with_cap(out.stdout.len)
+      data.extend_slice(out.stdout.as_slice())
+      out.free()
+      Ok(data)
+    }
+    Err(e) => Err(proc::error_text("failed to fetch update URL: ", e)),
+  }
+}
+
+/// Adds text between the single quotes of PowerShell.
+fn push_ps(inout out: StrBuf, s: Slice<u8>) with { Alloc } {
+  out.push_byte(39)
+  let mut i: usize = 0
+  while i < s.len { if s[i] == 39 { out.push_byte(39) }; out.push_byte(s[i]); i = i + 1 }
+  out.push_byte(39)
+}
+
+@cfg(windows)
+fn download(url: Slice<u8>) -> Result<Buf<u8>, StrBuf> with { Env, Fs, Ffi, Alloc } {
+  let td = temp_dir()
+  let mut nm = StrBuf::from_slice("mote-dl-")
+  nm.push_i32(proc::own_pid()); nm.push_str(".bin")
+  let tmp = path_join(td.as_slice(), nm.as_slice())
+  td.free(); nm.free()
+  defer { tmp.free() }
+  let mut script = StrBuf::from_slice("Invoke-WebRequest -UseBasicParsing -Uri ")
+  push_ps(inout script, url); script.push_str(" -OutFile "); push_ps(inout script, tmp.as_slice())
+  let mut cmd = proc::cmd("powershell")
+  cmd.arg("-NoProfile"); cmd.arg("-Command"); cmd.arg(script.as_slice())
+  script.free()
+  let st = cmd.status()
+  cmd.free()
+  match st {
+    Ok(code) => { if code != 0 { return Err(StrBuf::from_slice("update fetch failed")) } }
+    Err(e) => { return Err(proc::error_text("failed to fetch update URL: ", e)) }
+  }
+  match read_file(tmp.as_slice()) {
+    Ok(b) => { let _ = remove_file(tmp.as_slice()); Ok(b) }
+    Err(e) => Err(proc::error_text("can't read downloaded update: ", if e < 0 { 0 - e } else { e }))
+  }
+}
+
+pub fn check_update(current_version: Slice<u8>, update_url: Slice<u8>, pubkey_hex: Slice<u8>) -> UpdateManifest with { Env, Fs, Ffi, Alloc } {
+  if json::trim(update_url).len == 0 {
+    return manifest_err("desktop auto-update is not configured (set update_url in mote.toml [desktop])")
+  }
+  let mut pk: [32]u8 = [0; 32]
+  if !decode_hex_32(pubkey_hex, inout pk) {
+    return manifest_err("invalid update_pubkey (expected 64 hex chars / 32-byte Ed25519 public key)")
+  }
+  let body_res = fetch_bytes(update_url)
+  let mut body = Buf<u8>::new()
+  defer { body.free() }
+  match body_res {
+    Ok(b) => { body.extend_slice(b.as_slice()); b.free() }
+    Err(e) => {
+      let r = manifest_err(e.as_slice())
+      e.free()
+      return r
+    }
+  }
+  if !is_valid_utf8(body.as_slice()) { return manifest_err("update manifest is not valid UTF-8") }
+  let doc = match json::parse(body.as_slice()) {
+    Ok(d) => d,
+    Err(e) => {
+      let mut m = StrBuf::from_slice("invalid update manifest JSON: ")
+      m.push_str(e.as_slice())
+      e.free()
+      let r = manifest_err(m.as_slice())
+      m.free()
+      return r
+    }
+  }
+  defer { doc.free() }
+  let root = doc.root()
+  let version = doc.str_or(root, "version", "")
+  let url = doc.str_or(root, "url", "")
+  let sha_raw = doc.str_or(root, "sha256", "")
+  let notes = doc.str_or(root, "notes", "")
+  let sig_raw = doc.str_or(root, "sig", "")
+
+  let sha_low = to_ascii_lower_buf(sha_raw)
+  let sig_low = to_ascii_lower_buf(sig_raw)
+  defer { sha_low.free(); sig_low.free() }
+
+  if version.len == 0 || url.len == 0 || sha_low.len() != 64 || sig_low.len() != 128 {
+    return manifest_err("update manifest is missing required fields (version, url, sha256, sig)")
+  }
+  let mut sig_bytes: [64]u8 = [0; 64]
+  if !decode_hex_64(sig_low.as_slice(), inout sig_bytes) {
+    return manifest_err("invalid hex signature in update manifest")
+  }
+  let mut msg = StrBuf::with_cap(version.len + url.len + sha_low.len() + notes.len + 4)
+  msg.push_str(version); msg.push_byte(10)
+  msg.push_str(url); msg.push_byte(10)
+  msg.push_str(sha_low.as_slice()); msg.push_byte(10)
+  msg.push_str(notes)
+  let ok_sig = ed25519_verify(pk, msg.as_slice(), sig_bytes)
+  msg.free()
+  if !ok_sig {
+    return manifest_err("update manifest Ed25519 signature verification failed")
+  }
+  if !is_newer_semver(version, current_version) {
+    return manifest_none()
+  }
+  UpdateManifest {
+    ok: true,
+    has_update: true,
+    err_msg: StrBuf::new(),
+    version: StrBuf::from_slice(version),
+    url: StrBuf::from_slice(url),
+    sha256_hex: StrBuf::from_slice(sha_low.as_slice()),
+    notes: StrBuf::from_slice(notes),
+  }
+}
+
+pub fn install_update(url: Slice<u8>, expected_sha: Slice<u8>) -> Result<bool, StrBuf> with { Env, Fs, Ffi, Alloc } {
+  if url.len == 0 {
+    return Err(StrBuf::from_slice("no verified update is pending; call desktop.checkUpdate() first"))
+  }
+  let bytes_res = fetch_bytes(url)
+  let mut bytes = Buf<u8>::new()
+  defer { bytes.free() }
+  match bytes_res {
+    Ok(b) => { bytes.extend_slice(b.as_slice()); b.free() }
+    Err(e) => { return Err(e) }
+  }
+  let got_hash = sha256_hex(bytes.as_slice())
+  defer { got_hash.free() }
+  if !cfg::slice_eq(got_hash.as_slice(), expected_sha) {
+    let mut e = StrBuf::from_slice("update download SHA-256 mismatch (expected ")
+    e.push_str(expected_sha); e.push_str(", got "); e.push_str(got_hash.as_slice()); e.push_byte(41)
+    return Err(e)
+  }
+  let td = temp_dir()
+  let mut sd_name = StrBuf::from_slice("mote-update-")
+  sd_name.push_i32(proc::own_pid())
+  let stage_dir = path_join(td.as_slice(), sd_name.as_slice())
+  td.free(); sd_name.free()
+  defer { stage_dir.free() }
+
+  let _ = remove_dir_all(stage_dir.as_slice())
+  match mkdir_all(stage_dir.as_slice()) {
+    Ok(_) => {}
+    Err(e) => { return Err(proc::error_text("can't create update staging dir: ", e)) }
+  }
+  let archive = path_join(stage_dir.as_slice(), "update.zip")
+  defer { archive.free() }
+  match write_file(archive.as_slice(), bytes.as_slice()) {
+    Ok(_) => {}
+    Err(e) => { return Err(proc::error_text("can't write update archive: ", e)) }
+  }
+
+  install_platform_bundle(stage_dir.as_slice(), archive.as_slice())
+}
+
+@cfg(macos)
+fn install_platform_bundle(stage_dir: Slice<u8>, archive: Slice<u8>) -> Result<bool, StrBuf> with { Env, Fs, Ffi, Alloc } {
+  let exe = match current_exe() {
+    Ok(p) => p,
+    Err(_) => { return Ok(true) }
+  }
+  defer { exe.free() }
+  let p1 = path_parent(exe.as_slice())
+  let p2 = path_parent(p1)
+  let app_bundle = path_parent(p2)
+  let is_app = cfg::slice_eq(path_extension(app_bundle), "app")
+  if !is_app { return Ok(true) }
+
+  let unpack = path_join(stage_dir, "unpacked")
+  defer { unpack.free() }
+  let _ = mkdir_all(unpack.as_slice())
+  let mut ditto = proc::cmd("ditto")
+  ditto.arg("-xk")
+  ditto.arg(archive)
+  ditto.arg(unpack.as_slice())
+  let st = ditto.status()
+  ditto.free()
+  match st {
+    Ok(code) => { if code != 0 { return Err(StrBuf::from_slice("extracting macOS update zip failed")) } }
+    Err(e) => { return Err(proc::error_text("failed to extract update zip: ", e)) }
+  }
+
+  let mut new_app = StrBuf::new()
+  defer { new_app.free() }
+  match read_dir(unpack.as_slice()) {
+    Ok(entries) => {
+      let mut i: usize = 0
+      while i < entries.len {
+        let name = entries[i].name.as_slice()
+        if cfg::slice_eq(path_extension(name), "app") {
+          let full = path_join(unpack.as_slice(), name)
+          new_app.push_str(full.as_slice())
+          full.free()
+          break
+        }
+        i = i + 1
+      }
+      entries.free()
+    }
+    Err(_) => {}
+  }
+  if new_app.len() == 0 {
+    return Err(StrBuf::from_slice("update archive does not contain a .app bundle"))
+  }
+
+  let mut script = StrBuf::from_slice("while kill -0 ")
+  script.push_i32(proc::own_pid())
+  script.push_str(" 2>/dev/null; do sleep 0.2; done; rm -rf \"$1\" && mv \"$2\" \"$1\" && open \"$1\"; rm -rf \"$3\"")
+  let mut sh = proc::cmd("/bin/sh")
+  sh.arg("-c")
+  sh.arg(script.as_slice())
+  sh.arg("--")
+  sh.arg(app_bundle)
+  sh.arg(new_app.as_slice())
+  sh.arg(stage_dir)
+  script.free()
+  sh.launch()
+  sh.free()
+  Ok(true)
+}
+
+@cfg("!macos")
+fn install_platform_bundle(_stage_dir: Slice<u8>, _archive: Slice<u8>) -> Result<bool, StrBuf> with { Env, Fs, Ffi, Alloc } {
+  Ok(true)
+}
+
+test "rfc8032_ed25519_and_semver" {
+  provide { Alloc } {
+    // RFC 8032 Section 7.1 TEST 1 (empty message)
+    let mut pk1: [32]u8 = [0; 32]
+    let mut sig1: [64]u8 = [0; 64]
+    check decode_hex_32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", inout pk1)
+    check decode_hex_64("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", inout sig1)
+    check ed25519_verify(pk1, "", sig1)
+    check !ed25519_verify(pk1, "x", sig1)
+
+    // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+    let mut pk2: [32]u8 = [0; 32]
+    let mut sig2: [64]u8 = [0; 64]
+    check decode_hex_32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", inout pk2)
+    check decode_hex_64("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00", inout sig2)
+    check ed25519_verify(pk2, "r", sig2)
+    sig2[0] = sig2[0] ^ 1
+    check !ed25519_verify(pk2, "r", sig2)
+
+    let h = sha256_hex("abc")
+    check cfg::slice_eq(h.as_slice(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    h.free()
+
+    check is_newer_semver("1.2.0", "1.1.9")
+    check !is_newer_semver("1.0.0", "1.0.0")
+    check !is_newer_semver("0.9.9", "1.0.0")
+    check is_newer_semver("vv2", "1.99.99")
+    check is_newer_semver(" 1.10.0-beta.2 ", "1.9.0")
+    check !is_newer_semver("1.0.0-rc1", "1.0.0")
+    check !is_newer_semver("1.2x.0", "1.1.0")
+    check is_newer_semver("1.0.0.9", "0.9") && !is_newer_semver("1.0.0.9", "1.0.0")
+  }
+}
+
+test "manifests: errors come before the network, and in the words of the Rust shell" {
+  provide { Alloc, Env, Ffi, Fs } {
+    let pk = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    let a = check_update("1.0.0", " \n", pk)
+    check !a.ok && cfg::slice_eq(a.err_msg.as_slice(), "desktop auto-update is not configured (set update_url in mote.toml [desktop])")
+    a.drop()
+    let b = check_update("1.0.0", "https://x.invalid/", "12")
+    check !b.ok && cfg::slice_eq(b.err_msg.as_slice(), "invalid update_pubkey (expected 64 hex chars / 32-byte Ed25519 public key)")
+    b.drop()
+    let c = check_update("1.0.0", "http://example.com/latest.json", pk)
+    check !c.ok && cfg::slice_eq(c.err_msg.as_slice(), "update URL must use https:// (or localhost for testing)")
+    c.drop()
+    let j = manifest_to_json("1.2.0", "https://x/<a>", "ab", "n")
+    check cfg::slice_eq(j.as_slice(), "{\"notes\":\"n\",\"sha256\":\"ab\",\"url\":\"https://x/\\u003ca>\",\"version\":\"1.2.0\"}")
+    j.free()
+  }
+}

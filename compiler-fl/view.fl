@@ -1,0 +1,2211 @@
+// compiler-fl/view.fl — Markup DOM emission (`v_frag`, `v_nodes`, `v_el`, `v_instance`)
+// and top-level/component declaration emission (`emit_items`, `emit_fns_and_comps`).
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "c3.fl" as c3
+use "js.fl" as jsm
+use "routes.fl" as rt
+use "srcmap.fl" as sm
+use "model_core.fl" as mc
+use "split_plan.fl" as sp
+use "wasm_types.fl" as wt
+use "ty_core.fl" as tc
+use "emit_scan.fl" as es
+use "emit_css.fl" as ec
+use "emit_gen.fl" as eg
+use "emit_expr.fl" as ex
+use "view_prep.fl" as vp
+use "view_widgets.fl" as vw
+
+// ---------------------------------------------------------------------------
+// AST helpers: `writes_in_place` & `draws_any`
+// ---------------------------------------------------------------------------
+
+fn expr_writes_in_place(a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+      let m = ast::ast_slice(a, a.exprs[cu].text)
+      if tb::is_mutating(m) || dg::slice_eq(m, "write") { return true }
+    }
+    if expr_writes_in_place(a, e.a, depth + 1) { return true }
+    let mut i: usize = 0
+    while i < e.list.len as usize { if expr_writes_in_place(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }; i = i + 1 }
+    return false
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code && expr_writes_in_place(a, a.tpl_elems[ti].expr, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA {
+    return expr_writes_in_place(a, e.a, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return expr_writes_in_place(a, e.a, depth + 1) || expr_writes_in_place(a, e.b, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return expr_writes_in_place(a, e.a, depth + 1) || expr_writes_in_place(a, e.b, depth + 1) || expr_writes_in_place(a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize { if expr_writes_in_place(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }; i = i + 1 }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && expr_writes_in_place(a, a.obj_fields[fi].val, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_BLOCK { return stmts_writes_in_place(a, e.list, depth + 1) }
+  false
+}
+
+fn stmts_writes_in_place(a: ast::AstArena, ss: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_ASSIGN {
+        let tu = s.expr1 as usize
+        if tu < a.exprs.len && (a.exprs[tu].kind == ast::EX_MEMBER || a.exprs[tu].kind == ast::EX_INDEX) { return true }
+        if expr_writes_in_place(a, s.expr1, depth + 1) || expr_writes_in_place(a, s.expr2, depth + 1) { return true }
+      } else if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        if expr_writes_in_place(a, s.expr1, depth + 1) { return true }
+      } else if s.kind == ast::ST_IF {
+        if expr_writes_in_place(a, s.expr1, depth + 1) || stmts_writes_in_place(a, s.body1, depth + 1) { return true }
+        if s.has_else && stmts_writes_in_place(a, s.body2, depth + 1) { return true }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        if expr_writes_in_place(a, s.expr1, depth + 1) || stmts_writes_in_place(a, s.body1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if stmts_writes_in_place(a, s.body1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn nodes_writes_in_place(a: ast::AstArena, ns: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          if expr_writes_in_place(a, el.text_expr, depth + 1) { return true }
+          let mut ai: usize = 0
+          while ai < el.attrs.len as usize {
+            let au = (el.attrs.off as usize) + ai
+            if au < a.attrs.len && expr_writes_in_place(a, a.attrs[au].val, depth + 1) { return true }
+            ai = ai + 1
+          }
+          if nodes_writes_in_place(a, el.children, depth + 1) { return true }
+        }
+      } else if n.kind == ast::ND_TASK {
+        if stmts_writes_in_place(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_TIMER || n.kind == ast::ND_WATCH {
+        if expr_writes_in_place(a, n.expr1, depth + 1) || stmts_writes_in_place(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_SHORTCUT || n.kind == ast::ND_LET {
+        if expr_writes_in_place(a, n.expr1, depth + 1) { return true }
+      } else if n.kind == ast::ND_ROUTE {
+        if nodes_writes_in_place(a, n.list1, depth + 1) { return true }
+      } else if n.kind == ast::ND_IF {
+        if expr_writes_in_place(a, n.expr1, depth + 1) || nodes_writes_in_place(a, n.list1, depth + 1) || nodes_writes_in_place(a, n.list2, depth + 1) { return true }
+      } else if n.kind == ast::ND_FOR {
+        if expr_writes_in_place(a, n.expr1, depth + 1) || nodes_writes_in_place(a, n.list1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn body_writes_in_place(a: ast::AstArena, body_id: u32, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  if nodes_writes_in_place(a, a.bodies[bi].view, depth + 1) { return true }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && stmts_writes_in_place(a, a.funcs[fu].body, depth + 1) { return true }
+      } else if it.kind == ast::IT_COMPONENT {
+        if body_writes_in_place(a, it.ref1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn nodes_draws(a: ast::AstArena, ns: ast::ListRef, tags: Slice<StrBuf>, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          if mc::strbuf_has(tags, ast::ast_slice(a, a.els[eu].tag)) { return true }
+          if nodes_draws(a, a.els[eu].children, tags, depth + 1) { return true }
+        }
+      } else if n.kind == ast::ND_ROUTE || n.kind == ast::ND_FOR {
+        if nodes_draws(a, n.list1, tags, depth + 1) { return true }
+      } else if n.kind == ast::ND_IF {
+        if nodes_draws(a, n.list1, tags, depth + 1) || nodes_draws(a, n.list2, tags, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn body_draws(a: ast::AstArena, body_id: u32, tags: Slice<StrBuf>, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  if nodes_draws(a, a.bodies[bi].view, tags, depth + 1) { return true }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+      if body_draws(a, a.items[iu].ref1, tags, depth + 1) { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn stmts_has_try(a: ast::AstArena, ss: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        if expr_has_try(a, s.expr1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ASSIGN {
+        if expr_has_try(a, s.expr1, depth + 1) || expr_has_try(a, s.expr2, depth + 1) { return true }
+      } else if s.kind == ast::ST_IF {
+        if expr_has_try(a, s.expr1, depth + 1) || stmts_has_try(a, s.body1, depth + 1) { return true }
+        if s.has_else && stmts_has_try(a, s.body2, depth + 1) { return true }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        if expr_has_try(a, s.expr1, depth + 1) || stmts_has_try(a, s.body1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if stmts_has_try(a, s.body1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn expr_has_try(a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_TRY { return true }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code && expr_has_try(a, a.tpl_elems[ti].expr, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED || e.kind == ast::EX_LAMBDA {
+    return expr_has_try(a, e.a, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return expr_has_try(a, e.a, depth + 1) || expr_has_try(a, e.b, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return expr_has_try(a, e.a, depth + 1) || expr_has_try(a, e.b, depth + 1) || expr_has_try(a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_CALL {
+    if expr_has_try(a, e.a, depth + 1) { return true }
+    let mut i: usize = 0
+    while i < e.list.len as usize { if expr_has_try(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }; i = i + 1 }
+    return false
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize { if expr_has_try(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }; i = i + 1 }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && expr_has_try(a, a.obj_fields[fi].val, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_BLOCK { return stmts_has_try(a, e.list, depth + 1) }
+  false
+}
+
+fn contains_sub(hay: Slice<u8>, needle: Slice<u8>) -> bool {
+  if needle.len == 0 { return true }
+  if needle.len > hay.len { return false }
+  let mut i: usize = 0
+  while i + needle.len <= hay.len {
+    let mut ok = true
+    let mut j: usize = 0
+    while j < needle.len {
+      let hj = i + j
+      if hj >= hay.len || hay[hj] != needle[j] { ok = false; break }
+      j = j + 1
+    }
+    if ok { return true }
+    i = i + 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Fragments & Nodes (`v_frag`, `v_nodes`)
+// ---------------------------------------------------------------------------
+
+pub fn v_frag(inout g: eg::Gen, a: ast::AstArena, ns: ast::ListRef) -> StrBuf with { Alloc, Fs, Ffi } {
+  eg::g_u(inout g, "F")
+  eg::g_push(inout g)
+  let mut s = StrBuf::from_slice("()=>{const f=F();")
+  v_nodes(inout g, a, ns, "f", inout s)
+  s.push_str("return f}")
+  eg::g_pop(inout g)
+  s
+}
+
+/// Where `text` stands in the program's own strings (the kit's have it), if `eid` is a lone word that is an attribute
+/// of a `text`; empty for anything else.
+fn bare_attr(g: eg::Gen, a: ast::AstArena, eid: u32) -> ast::StrRef with { Alloc } {
+  let u = eid as usize
+  if u >= a.exprs.len || a.exprs[u].kind != ast::EX_ID { return ast::str_empty() }
+  let n = ast::ast_slice(a, a.exprs[u].text)
+  if eg::g_lookup_kind(g, n) != eg::K_NONE { return ast::str_empty() }
+  if !dg::slice_eq(n, "glass") && !dg::slice_eq(n, "group") && !tb::is_html_attr("text", n) { return ast::str_empty() }
+  ast::str_text()
+}
+
+fn v_frag_with_text(inout g: eg::Gen, a: ast::AstArena, text_eid: u32, pos: dg::Pos, kids: ast::ListRef) -> StrBuf with { Alloc, Fs, Ffi } {
+  eg::g_u(inout g, "F")
+  eg::g_push(inout g)
+  let mut s = StrBuf::from_slice("()=>{const f=F();")
+  if text_eid != ast::NO_ID { sm::push_at(inout s, pos) }
+  let word = bare_attr(g, a, text_eid)
+  if word.len > 0 {
+    // (`Pill hidden`: a lone word that is an attribute, of the `text` it is given in.)
+    v_el(inout g, a, ast::ElRec {
+      tag: word, pos_line: pos.line, pos_col: pos.col, text_expr: text_eid,
+      attrs: ast::list_empty(), pseudo: ast::list_empty(), children: ast::list_empty(),
+    }, "f", inout s)
+  } else if text_eid != ast::NO_ID && !vp::v_unquoted(inout g, a, text_eid) {
+    // Emit synthetic `<text>` node without mutating AST
+    let sv = vp::v_sval(g, a, text_eid)
+    if sv.kind != vp::SV_NONE {
+      eg::g_u(inout g, "H")
+      let tstr = if sv.kind == vp::SV_BOOL { if sv.b { mc::sb_of("true") } else { mc::sb_of("false") } } else { mc::sb_of(sv.s.as_slice()) }
+      let et = vp::esc(tstr.as_slice(), false)
+      let mut h = StrBuf::new(); h.push_str("<span>"); h.push_str(et.as_slice()); h.push_str("</span>")
+      s.push_str("f.append(H("); dg::push_json_str(inout s, h.as_slice()); s.push_str("));")
+      h.free(); et.free(); tstr.free()
+    } else {
+      let v = eg::g_fresh(inout g); let tv = eg::g_fresh(inout g)
+      eg::g_u(inout g, "el"); eg::g_u(inout g, "tx"); eg::g_u(inout g, "T"); eg::g_u(inout g, "core")
+      g.pos = pos
+      let ej = ex::g_read(inout g, a, text_eid)
+      s.push_str("const "); s.push_str(v.as_slice()); s.push_str("=el(\"span\");const "); s.push_str(tv.as_slice())
+      s.push_str("=tx(\"\");"); s.push_str(v.as_slice()); s.push_str(".append("); s.push_str(tv.as_slice())
+      s.push_str(");E(()=>T("); s.push_str(tv.as_slice()); s.push_byte(44); s.push_str(ej.as_slice()); s.push_str("));f.append(")
+      s.push_str(v.as_slice()); s.push_str(");")
+      v.free(); tv.free(); ej.free()
+    }
+    sv.drop()
+  }
+  v_nodes(inout g, a, kids, "f", inout s)
+  s.push_str("return f}")
+  eg::g_pop(inout g)
+  s
+}
+
+fn clone_sbuf_list(xs: Slice<StrBuf>) -> Buf<StrBuf> with { Alloc } {
+  let mut o = Buf<StrBuf>::with_cap(xs.len)
+  let mut i: usize = 0
+  while i < xs.len { o.push(mc::sb_of(xs[i].as_slice())); i = i + 1 }
+  o
+}
+
+fn push_split_owned_items(a: ast::AstArena, split_items: Slice<u32>, owned: Slice<StrBuf>, inout dst: Buf<u32>) with { Alloc } {
+  let mut i: usize = 0
+  while i < split_items.len {
+    let iid = split_items[i]
+    let iu = iid as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && mc::strbuf_has(owned, ast::ast_slice(a, a.funcs[fu].name)) { dst.push(iid) }
+      } else if it.kind == ast::IT_COMPONENT {
+        if mc::strbuf_has(owned, ast::ast_slice(a, it.name)) { dst.push(iid) }
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn v_nodes(inout g: eg::Gen, a: ast::AstArena, ns: ast::ListRef, parent: Slice<u8>, inout out: StrBuf) with { Alloc, Fs, Ffi } {
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu >= a.nodes.len { i = i + 1; continue }
+    let n = a.nodes[nu]
+    if n.kind != ast::ND_START {
+      let eu_pos = n.expr1 as usize
+      let at_pos = if n.kind == ast::ND_EL && eu_pos < a.els.len {
+        dg::pos_new(a.els[eu_pos].pos_line, a.els[eu_pos].pos_col)
+      } else {
+        dg::pos_new(n.pos_line, n.pos_col)
+      }
+      sm::push_at(inout out, at_pos)
+    }
+
+    if n.kind == ast::ND_EL {
+      let eu = n.expr1 as usize
+      if eu < a.els.len { v_el(inout g, a, a.els[eu], parent, inout out) }
+    } else if n.kind == ast::ND_TASK {
+      let b = ex::g_handler_stmts(inout g, a, n.list1, dg::pos_new(n.pos_line, n.pos_col))
+      out.push_byte(123); out.push_str(b.as_slice()); out.push_byte(125); b.free()
+    } else if n.kind == ast::ND_TIMER {
+      let p = dg::pos_new(n.pos_line, n.pos_col)
+      g.pos = p; eg::g_u(inout g, "EV")
+      let ms = ex::g_read(inout g, a, n.expr1)
+      let b = ex::g_handler_stmts(inout g, a, n.list1, p)
+      out.push_str("EV("); out.push_u64(if n.flag { 1 } else { 0 }); out.push_byte(44); out.push_str(ms.as_slice())
+      out.push_str(",()=>{"); out.push_str(b.as_slice()); out.push_str("});")
+      ms.free(); b.free()
+    } else if n.kind == ast::ND_WATCH {
+      let w = ex::g_watch(inout g, a, n.expr1, n.list1, dg::pos_new(n.pos_line, n.pos_col))
+      out.push_str(w.as_slice()); w.free()
+    } else if n.kind == ast::ND_SHORTCUT {
+      eg::g_u(inout g, "KS")
+      let b = ex::g_handler(inout g, a, n.expr1, "", dg::pos_new(n.pos_line, n.pos_col))
+      out.push_str("KS("); out.push_str(parent); out.push_byte(44); dg::push_json_str(inout out, ast::ast_slice(a, n.name))
+      out.push_byte(44); out.push_u64(if n.flag { 1 } else { 0 }); out.push_str(",()=>{"); out.push_str(b.as_slice()); out.push_str("});")
+      b.free()
+    } else if n.kind == ast::ND_START {
+      out.push_byte(36); out.push_str(ast::ast_slice(a, n.name)); out.push_str("();")
+    } else if n.kind == ast::ND_LET {
+      g.pos = dg::pos_new(n.pos_line, n.pos_col)
+      let d = eg::g_derive_part(inout g)
+      let v = ex::g_read(inout g, a, n.expr1)
+      let vsl = v.as_slice()
+      let srcs = eg::g_srcs(g, a, n.expr1)
+      let nm = ast::ast_slice(a, n.name)
+      out.push_str("const $"); out.push_str(nm); out.push_byte(61); out.push_str(d); out.push_str("(()=>")
+      if vsl.len > 0 && vsl[0] == 123 { out.push_byte(40); out.push_str(vsl); out.push_byte(41) } else { out.push_str(vsl) }
+      out.push_str(");"); v.free()
+      eg::g_bind(inout g, nm, move eg::k_list(eg::K_DERIVE, move srcs))
+    } else if n.kind == ast::ND_ROUTE {
+      // Group emitted at first route
+      let mut prev_route = false
+      if i > 0 {
+        let pnu = ast::ast_id_at(a, ns, i - 1) as usize
+        if pnu < a.nodes.len && a.nodes[pnu].kind == ast::ND_ROUTE { prev_route = true }
+      }
+      if !prev_route {
+        eg::g_u(inout g, "RS"); eg::g_u(inout g, "F")
+        let mut arms = Buf<StrBuf>::new()
+        let mut heads = false
+        let mut ri = i
+        while ri < ns.len as usize {
+          let rnu = ast::ast_id_at(a, ns, ri) as usize
+          if rnu >= a.nodes.len || a.nodes[rnu].kind != ast::ND_ROUTE { break }
+          let rn = a.nodes[rnu]
+          let pat = ast::ast_slice(a, rn.name)
+          let rpos = dg::pos_new(rn.pos_line, rn.pos_col)
+          let mut head = StrBuf::new()
+          if rn.attrs.len > 0 {
+            heads = true
+            head.push_str(",{s:1")
+            let mut ai: usize = 0
+            while ai < rn.attrs.len as usize {
+              let au = (rn.attrs.off as usize) + ai
+              if au < a.attrs.len {
+                let anm = ast::ast_slice(a, a.attrs[au].name)
+                let vu = a.attrs[au].val as usize
+                if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_STR {
+                  if dg::slice_eq(anm, "title") { head.push_str(",t:"); dg::push_json_str(inout head, ast::ast_slice(a, a.exprs[vu].text)) }
+                  else if dg::slice_eq(anm, "description") { head.push_str(",d:"); dg::push_json_str(inout head, ast::ast_slice(a, a.exprs[vu].text)) }
+                }
+              }
+              ai = ai + 1
+            }
+            head.push_byte(125)
+          }
+          let shown = eg::g_usage_route(inout g, pat)
+          let ridx_i = sp::split_plan_by_pos(g.split_plan, rpos)
+          if ridx_i >= 0 {
+            let ridx = ridx_i as usize
+            if ridx < g.split_plan.routes.len {
+              let r_slug = mc::sb_of(g.split_plan.routes[ridx].slug.as_slice())
+              let r_home = g.split_plan.routes[ridx].is_home
+              let r_owned = clone_sbuf_list(g.split_plan.routes[ridx].owned_items.as_slice())
+              eg::g_u(inout g, "RSL")
+              let saved_used = clone_sbuf_list(g.used.as_slice())
+              g.used.clear()
+              let saved_in_comp = g.in_comp; g.in_comp = 0
+              let has_saved_sc = saved_in_comp > 0
+              let saved_sc = if has_saved_sc { eg::g_save_and_reset_top_scope(inout g) } else { eg::SavedScopes { scopes: Buf<eg::ScopeMap>::new(), serials: Buf<u32>::new() } }
+              let mut owned_ids = Buf<u32>::new()
+              push_split_owned_items(a, g.split_items.as_slice(), r_owned.as_slice(), inout owned_ids)
+              let mut owned_code = StrBuf::new()
+              emit_fns_and_comps_ids(inout g, a, owned_ids.as_slice(), false, inout owned_code)
+              owned_ids.free(); r_owned.free()
+              g.pos = rpos
+              eg::g_push(inout g)
+              let rps = rt::route_params(pat)
+              let mut p_js = StrBuf::new(); p_js.push_byte(123)
+              let mut pi: usize = 0
+              while pi < rps.len {
+                let pnm = rps[pi].as_slice()
+                eg::g_bind(inout g, pnm, move eg::k_simple(eg::K_LOCAL))
+                if pi > 0 { p_js.push_byte(44) }
+                p_js.push_str(pnm); p_js.push_str(":$"); p_js.push_str(pnm)
+                pi = pi + 1
+              }
+              p_js.push_byte(125); rps.free()
+              let mut body_js = StrBuf::new()
+              v_nodes(inout g, a, rn.list1, "f", inout body_js)
+              eg::g_pop(inout g)
+              if has_saved_sc { eg::g_restore_scopes(inout g, move saved_sc) } else { saved_sc.drop() }
+              g.in_comp = saved_in_comp
+              let chunk_used = clone_sbuf_list(g.used.as_slice())
+              g.used.clear()
+              let mut ui: usize = 0
+              while ui < saved_used.len { g.used.push(mc::sb_of(saved_used[ui].as_slice())); ui = ui + 1 }
+              saved_used.free()
+              let chunk_id = g.split_chunks.len
+              g.split_chunks.push(sp::ChunkDraft {
+                slug: r_slug, is_home: r_home, owned_code: owned_code,
+                params_js: p_js, shown_js: shown, body_js: body_js, used: chunk_used,
+              })
+              let mut arm = StrBuf::new()
+              arm.push_byte(91); dg::push_json_str(inout arm, pat); arm.push_str(",()=>RSL(\"__MOTE_CHUNK_")
+              arm.push_u64(chunk_id as u64); arm.push_str("__\",__M)")
+              if head.len() == 0 { arm.push_str(",0") } else { arm.push_str(head.as_slice()) }
+              arm.push_str(",1]"); arms.push(move arm)
+              head.free(); ri = ri + 1; continue
+            }
+          }
+          g.pos = rpos
+          eg::g_push(inout g)
+          let rps = rt::route_params(pat)
+          let mut p_js = StrBuf::new()
+          let mut pi: usize = 0
+          while pi < rps.len {
+            let pnm = rps[pi].as_slice()
+            eg::g_bind(inout g, pnm, move eg::k_simple(eg::K_LOCAL))
+            if pi > 0 { p_js.push_byte(44) }
+            p_js.push_str(pnm); p_js.push_str(":$"); p_js.push_str(pnm)
+            pi = pi + 1
+          }
+          rps.free()
+          let mut b = StrBuf::new()
+          v_nodes(inout g, a, rn.list1, "f", inout b)
+          eg::g_pop(inout g)
+          let mut arm = StrBuf::new()
+          arm.push_byte(91); dg::push_json_str(inout arm, pat); arm.push_str(",({"); arm.push_str(p_js.as_slice())
+          arm.push_str("})=>{"); arm.push_str(shown.as_slice()); arm.push_str("const f=F();"); arm.push_str(b.as_slice())
+          arm.push_str("return f}"); arm.push_str(head.as_slice()); arm.push_byte(93)
+          arms.push(move arm)
+          p_js.free(); b.free(); shown.free(); head.free()
+          ri = ri + 1
+        }
+        let aj = mc::strbuf_join(arms.as_slice(), ","); arms.free()
+        if heads {
+          eg::g_u(inout g, "RTH")
+          out.push_str("RS("); out.push_str(parent); out.push_str(",["); out.push_str(aj.as_slice()); out.push_str("],")
+          if g.app_head.len() == 0 { out.push_str("{}") } else { out.push_str(g.app_head.as_slice()) }
+          out.push_str(");")
+        } else {
+          out.push_str("RS("); out.push_str(parent); out.push_str(",["); out.push_str(aj.as_slice()); out.push_str("]);")
+        }
+        aj.free()
+      }
+    } else if n.kind == ast::ND_IF {
+      let mut is_try = false
+      let mut try_args = ast::list_empty()
+      let cu = n.expr1 as usize
+      if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_CALL {
+        let fu = a.exprs[cu].a as usize
+        if fu < a.exprs.len && a.exprs[fu].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[fu].text), "try$") {
+          is_try = true; try_args = a.exprs[cu].list
+        }
+      }
+      g.pos = dg::pos_new(n.pos_line, n.pos_col)
+      if is_try {
+        eg::g_u(inout g, "TRY")
+        let t = v_frag(inout g, a, n.list1)
+        let mut e = StrBuf::new()
+        if n.list2.len == 0 {
+          e.push_byte(48)
+        } else {
+          eg::g_u(inout g, "ER"); eg::g_u(inout g, "F"); eg::g_push(inout g)
+          let mut has_nm = false
+          let mut nm = StrBuf::new()
+          if try_args.len > 0 {
+            let a0 = ast::ast_id_at(a, try_args, 0) as usize
+            if a0 < a.exprs.len && a.exprs[a0].kind == ast::EX_STR && a.exprs[a0].text.len > 0 {
+              has_nm = true; nm.push_str(ast::ast_slice(a, a.exprs[a0].text))
+            }
+          }
+          e.push_str("(x,$again)=>{")
+          if has_nm {
+            eg::g_bind(inout g, nm.as_slice(), move eg::k_simple(eg::K_LOCAL))
+            g.fail_vars.push(eg::FailVar { name: mc::sb_of(nm.as_slice()), used_field: true })
+            e.push_str("const $"); e.push_str(nm.as_slice()); e.push_str("=ER(x),$"); e.push_str(nm.as_slice()); e.push_str("$f=x;")
+          }
+          eg::g_bind(inout g, "again", move eg::k_simple(eg::K_FUNC))
+          e.push_str("const f=F();")
+          v_nodes(inout g, a, n.list2, "f", inout e)
+          e.push_str("return f}")
+          if has_nm { match g.fail_vars.pop() { Some(fv) => fv.drop(), None => {} } }
+          nm.free(); eg::g_pop(inout g)
+        }
+        out.push_str("TRY("); out.push_str(parent); out.push_byte(44); out.push_str(t.as_slice()); out.push_byte(44)
+        out.push_str(e.as_slice()); out.push_byte(44); out.push_u64(if g.dev { 1 } else { 0 }); out.push_str(");")
+        t.free(); e.free()
+      } else {
+        eg::g_u(inout g, "I")
+        let c = ex::g_body(inout g, a, n.expr1)
+        let t = v_frag(inout g, a, n.list1)
+        let e = if n.list2.len == 0 { mc::sb_of("0") } else { v_frag(inout g, a, n.list2) }
+        out.push_str("I("); out.push_str(parent); out.push_str(",()=>"); out.push_str(c.as_slice())
+        out.push_byte(44); out.push_str(t.as_slice()); out.push_byte(44); out.push_str(e.as_slice()); out.push_str(");")
+        c.free(); t.free(); e.free()
+      }
+    } else if n.kind == ast::ND_FOR {
+      let fpos = dg::pos_new(n.pos_line, n.pos_col)
+      g.pos = fpos
+      let is_virt = n.virt_id != ast::NO_ID
+      eg::g_u(inout g, if is_virt { "VR" } else { "L" }); eg::g_u(inout g, "F")
+      let it_js = ex::g_read(inout g, a, n.expr1)
+      let srcs = eg::g_srcs(g, a, n.expr1)
+      let var = ast::ast_slice(a, n.name)
+      let ix = if n.name2.len > 0 { ast::ast_slice(a, n.name2) } else { "_i" }
+      let mut k_js = StrBuf::new()
+      if n.expr2 != ast::NO_ID {
+        eg::g_push(inout g)
+        let s1 = clone_sbuf_list(srcs.as_slice())
+        eg::g_bind(inout g, var, move eg::k_list(eg::K_LOCAL, move s1))
+        eg::g_bind(inout g, ix, move eg::k_simple(eg::K_LOCAL))
+        let kb = ex::g_body(inout g, a, n.expr2)
+        eg::g_pop(inout g)
+        k_js.push_str("($"); k_js.push_str(var); k_js.push_str(",$"); k_js.push_str(ix); k_js.push_str(")=>"); k_js.push_str(kb.as_slice())
+        kb.free()
+      } else { k_js.push_byte(48) }
+      eg::g_push(inout g)
+      let s2 = clone_sbuf_list(srcs.as_slice())
+      eg::g_bind(inout g, var, move eg::k_list(eg::K_ITEM, move s2))
+      eg::g_bind(inout g, ix, move eg::k_simple(eg::K_ITEM))
+      let mut rbody = StrBuf::new()
+      v_nodes(inout g, a, n.list1, "f", inout rbody)
+      eg::g_pop(inout g)
+      let mut row_js = StrBuf::new()
+      row_js.push_str("($"); row_js.push_str(var); row_js.push_str(",$"); row_js.push_str(ix)
+      row_js.push_str(")=>{const f=F();"); row_js.push_str(rbody.as_slice()); row_js.push_str("return f}")
+      rbody.free()
+      if !is_virt {
+        out.push_str("L("); out.push_str(parent); out.push_str(",()=>"); out.push_str(it_js.as_slice())
+        out.push_byte(44); out.push_str(k_js.as_slice()); out.push_byte(44); out.push_str(row_js.as_slice()); out.push_str(");")
+      } else {
+        let vu = n.virt_id as usize
+        let mut size_js = StrBuf::new()
+        let mut sticky_js = StrBuf::new()
+        let mut measured: u64 = 1
+        if vu < a.virtuals.len {
+          let vr = a.virtuals[vu]
+          if vr.size_expr != ast::NO_ID {
+            measured = 0
+            let sb = ex::g_body(inout g, a, vr.size_expr)
+            size_js.push_str("()=>"); size_js.push_str(sb.as_slice()); sb.free()
+          } else { size_js.push_byte(48) }
+          if vr.sticky_expr != ast::NO_ID {
+            eg::g_push(inout g)
+            let s3 = clone_sbuf_list(srcs.as_slice())
+            eg::g_bind(inout g, var, move eg::k_list(eg::K_LOCAL, move s3))
+            eg::g_bind(inout g, ix, move eg::k_simple(eg::K_LOCAL))
+            let stb = ex::g_body(inout g, a, vr.sticky_expr)
+            eg::g_pop(inout g)
+            sticky_js.push_str("($"); sticky_js.push_str(var); sticky_js.push_str(",$"); sticky_js.push_str(ix); sticky_js.push_str(")=>"); sticky_js.push_str(stb.as_slice())
+            stb.free()
+          } else { sticky_js.push_byte(48) }
+        } else { size_js.push_byte(48); sticky_js.push_byte(48) }
+        // Windowed live wrapping
+        let iu = n.expr1 as usize
+        if iu < a.exprs.len && a.exprs[iu].kind == ast::EX_ID {
+          let nm = ast::ast_slice(a, a.exprs[iu].text)
+          if mc::strbuf_has(g.windowed.as_slice(), nm) {
+            let kv = eg::g_lookup(g, nm)
+            let empty_der = kv.kind == eg::K_DERIVE && kv.list.len == 0
+            kv.drop()
+            if empty_der {
+              eg::g_u(inout g, "WV")
+              if !dg::slice_eq(k_js.as_slice(), "0") {
+                let mut wk = StrBuf::new()
+                wk.push_str("WVK($"); wk.push_str(nm); wk.push_byte(44); wk.push_str(k_js.as_slice())
+                wk.push_byte(44); wk.push_u64(measured); wk.push_byte(41)
+                k_js.clear(); k_js.push_str(wk.as_slice()); wk.free()
+              }
+              let mut wr = StrBuf::new()
+              wr.push_str("WVD($"); wr.push_str(nm); wr.push_byte(44); wr.push_str(row_js.as_slice()); wr.push_byte(41)
+              row_js.clear(); row_js.push_str(wr.as_slice()); wr.free()
+            }
+          }
+        }
+        let mut id_s = StrBuf::new(); id_s.push_u64(fpos.line as u64); id_s.push_byte(58); id_s.push_u64(fpos.col as u64)
+        out.push_str("VR("); out.push_str(parent); out.push_str(",()=>"); out.push_str(it_js.as_slice())
+        out.push_byte(44); out.push_str(k_js.as_slice()); out.push_byte(44); out.push_str(row_js.as_slice())
+        out.push_byte(44); out.push_str(size_js.as_slice()); out.push_byte(44); out.push_str(sticky_js.as_slice())
+        out.push_byte(44); dg::push_json_str(inout out, id_s.as_slice()); out.push_str(");")
+        id_s.free(); size_js.free(); sticky_js.free()
+      }
+      it_js.free(); srcs.free(); k_js.free(); row_js.free()
+    }
+    i = i + 1
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Element emission (`v_el`) and Component instance (`v_instance`)
+// ---------------------------------------------------------------------------
+
+fn find_dyn_eid(dyns: Slice<vp::Dyn>, name: Slice<u8>) -> u32 {
+  let idx = vw::find_reel_dyn(dyns, name)
+  if idx >= 0 {
+    let u = idx as usize
+    if u < dyns.len { return dyns[u].expr_id }
+  }
+  ast::NO_ID
+}
+
+fn v_el(inout g: eg::Gen, a: ast::AstArena, el: ast::ElRec, parent: Slice<u8>, inout out: StrBuf) with { Alloc, Fs, Ffi } {
+  let el_tag = ast::ast_slice(a, el.tag)
+  let el_pos = dg::pos_new(el.pos_line, el.pos_col)
+  if el_tag.len > 0 && el_tag[0] >= 65 && el_tag[0] <= 90 {
+    let re = mc::strbuf_has(g.re_gate.as_slice(), el_tag)
+    let cs = mc::strbuf_has(g.cs_gate.as_slice(), el_tag)
+    let was_open = g.re_open; g.re_open = false
+    if !was_open && (re || cs) {
+      eg::g_u(inout g, "I")
+      let here = if re && !cs { eg::g_u(inout g, "REQ"); "REQ" }
+        else if !re && cs { eg::g_u(inout g, "CSQ"); "CSQ" }
+        else { eg::g_u(inout g, "REQ"); eg::g_u(inout g, "CSQ"); "()=>REQ()&CSQ()" }
+      g.re_open = true
+      eg::g_u(inout g, "F"); eg::g_push(inout g)
+      let mut drawn = StrBuf::from_slice("()=>{const f=F();")
+      sm::push_at(inout drawn, el_pos)
+      v_el(inout g, a, el, "f", inout drawn)
+      drawn.push_str("return f}")
+      eg::g_pop(inout g)
+      g.re_open = false
+      out.push_str("I("); out.push_str(parent); out.push_byte(44); out.push_str(here); out.push_byte(44)
+      out.push_str(drawn.as_slice()); out.push_str(",0);")
+      drawn.free(); return
+    }
+    if mc::strbuf_has(g.re_warm.as_slice(), el_tag) { eg::g_u(inout g, "REQ"); out.push_str("REP();") }
+    if mc::strbuf_has(g.cs_warm.as_slice(), el_tag) { eg::g_u(inout g, "CSQ"); out.push_str("CSP();") }
+    v_instance(inout g, a, el, parent, inout out)
+    return
+  }
+  if dg::slice_eq(el_tag, "root") { vw::v_root(inout g, a, el, inout out); return }
+  if dg::slice_eq(el_tag, "slot") {
+    if g.in_comp == 0 {
+      eg::g_err(inout g, el_pos, "H048", "`slot` belongs inside a `component`: it is where the children go", "")
+    }
+    out.push_str(parent); out.push_str(".append(p._?.()??\"\");"); return
+  }
+
+  let errs_before = g.errs.items.len
+  let hr = vp::v_html_el(inout g, a, el, 0)
+  if hr.ok {
+    eg::g_u(inout g, "H")
+    out.push_str(parent); out.push_str(".append(H("); dg::push_json_str(inout out, hr.html.as_slice()); out.push_str("));")
+    hr.drop(); return
+  }
+  hr.drop()
+  while g.errs.items.len > errs_before { let _ = g.errs.items.pop() }
+
+  let p = vp::v_prep(inout g, a, el)
+  defer { p.drop() }
+  if !p.ok { return }
+
+  let v_sb = eg::g_fresh(inout g)
+  defer { v_sb.free() }
+  let v = v_sb.as_slice()
+  eg::g_u(inout g, "el")
+
+  if p.has_raw {
+    eg::g_u(inout g, "H")
+    let ot = vp::open_tag(p)
+    let mut h = StrBuf::with_cap(ot.len() + p.raw.len() + p.tag.len() + 4)
+    h.push_str(ot.as_slice()); h.push_str(p.raw.as_slice()); h.push_str("</"); h.push_str(p.tag.as_slice()); h.push_byte(62)
+    out.push_str("const "); out.push_str(v); out.push_str("=H("); dg::push_json_str(inout out, h.as_slice()); out.push_str(").firstChild;")
+    ot.free(); h.free()
+  } else {
+    let mut args = Buf<StrBuf>::with_cap(4)
+    let mut tq = StrBuf::new(); dg::push_json_str(inout tq, p.tag.as_slice()); args.push(move tq)
+    if p.class_str.len() == 0 { args.push(mc::sb_of("0")) }
+    else { let mut cq = StrBuf::new(); dg::push_json_str(inout cq, p.class_str.as_slice()); args.push(move cq) }
+    if p.attrs.len == 0 { args.push(mc::sb_of("0")) }
+    else {
+      let mut ao = StrBuf::new(); ao.push_byte(123)
+      let mut ai: usize = 0
+      while ai < p.attrs.len {
+        if ai > 0 { ao.push_byte(44) }
+        dg::push_json_str(inout ao, p.attrs[ai].key.as_slice()); ao.push_byte(58)
+        dg::push_json_str(inout ao, p.attrs[ai].val.as_slice())
+        ai = ai + 1
+      }
+      ao.push_byte(125); args.push(move ao)
+    }
+    if p.has_text { let mut txq = StrBuf::new(); dg::push_json_str(inout txq, p.text.as_slice()); args.push(move txq) }
+    else { args.push(mc::sb_of("0")) }
+    while args.len > 1 {
+      let last = args.len - 1
+      if last < args.len && dg::slice_eq(args[last].as_slice(), "0") {
+        match args.pop() { Some(x) => x.free(), None => {} }
+      } else { break }
+    }
+    let aj = mc::strbuf_join(args.as_slice(), ","); args.free()
+    out.push_str("const "); out.push_str(v); out.push_str("=el("); out.push_str(aj.as_slice()); out.push_str(");")
+    aj.free()
+  }
+
+  if p.dyn_text != ast::NO_ID {
+    g.pos = el_pos
+    let tv = eg::g_fresh(inout g)
+    let ej = ex::g_read(inout g, a, p.dyn_text)
+    eg::g_u(inout g, "tx"); eg::g_u(inout g, "T"); eg::g_u(inout g, "core")
+    out.push_str("const "); out.push_str(tv.as_slice()); out.push_str("=tx(\"\");"); out.push_str(v)
+    out.push_str(".append("); out.push_str(tv.as_slice()); out.push_str(");E(()=>T("); out.push_str(tv.as_slice())
+    out.push_byte(44); out.push_str(ej.as_slice()); out.push_str("));")
+    tv.free(); ej.free()
+  }
+
+  eg::g_push(inout g)
+  v_nodes(inout g, a, el.children, v, inout out)
+  eg::g_pop(inout g)
+
+  let drag = vw::collect_held_from_dyns(p.dyns.as_slice())
+  defer { drag.free() }
+  let ptag = p.tag.as_slice()
+
+  let mut di: usize = 0
+  while di < p.dyns.len {
+    eg::g_u(inout g, "core")
+    let dk = p.dyns[di].kind
+    let dnm = p.dyns[di].name.as_slice()
+    let deid = p.dyns[di].expr_id
+    let dpos = p.dyns[di].pos
+    if dk == vp::DYN_STYLE || dk == vp::DYN_VAR {
+      let prop = if dk == vp::DYN_VAR { p.dyns[di].prop.as_slice() } else { dnm }
+      g.pos = dpos
+      let ej = vp::v_read_style(inout g, a, deid, tb::takes_color(prop))
+      out.push_str("E(()=>{"); out.push_str(v); out.push_str(".style.setProperty(")
+      dg::push_json_str(inout out, dnm); out.push_byte(44)
+      if tb::unitless(prop) { out.push_str(ej.as_slice()) }
+      else { eg::g_u(inout g, "PX"); out.push_str("PX("); out.push_str(ej.as_slice()); out.push_byte(41) }
+      out.push_str(")});"); ej.free()
+    } else if dk == vp::DYN_ATTR {
+      g.pos = dpos
+      let val = ex::g_read(inout g, a, deid)
+      if dg::slice_eq(dnm, "class") {
+        let mut pre = StrBuf::new()
+        if p.class_str.len() > 0 { pre.push_str(p.class_str.as_slice()); pre.push_byte(32) }
+        out.push_str("E(()=>{"); out.push_str(v); out.push_str(".className="); dg::push_json_str(inout out, pre.as_slice())
+        out.push_str("+("); out.push_str(val.as_slice()); out.push_str("??\"\")});")
+        pre.free(); val.free()
+      } else if dg::slice_eq(el_tag, "popover") && dg::slice_eq(dnm, "open") {
+        eg::g_u(inout g, "PO")
+        out.push_str("E(()=>PS("); out.push_str(v); out.push_byte(44); out.push_str(val.as_slice()); out.push_str("));")
+        if eg::g_assignable(g, a, deid) {
+          eg::g_u(inout g, "O")
+          let b = ex::g_assign_handler(inout g, a, deid, "e.newState==\"open\"", dpos)
+          out.push_str("O("); out.push_str(v); out.push_str(",\"toggle\",e=>{"); out.push_str(b.as_slice()); out.push_str("});"); b.free()
+        }
+        val.free()
+      } else if dg::slice_eq(ptag, "dialog") && dg::slice_eq(dnm, "open") {
+        eg::g_u(inout g, "DG"); g.dialogs = true
+        out.push_str("E(()=>DG("); out.push_str(v); out.push_byte(44); out.push_str(val.as_slice()); out.push_str("));")
+        if eg::g_assignable(g, a, deid) {
+          let b = ex::g_assign_handler(inout g, a, deid, "false", dpos)
+          out.push_str("DGC("); out.push_str(v); out.push_str(",()=>{"); out.push_str(b.as_slice()); out.push_str("});"); b.free()
+        }
+        val.free()
+      } else {
+        eg::g_u(inout g, "A")
+        let mut aval = StrBuf::new()
+        if g.routed && dg::slice_eq(ptag, "a") && dg::slice_eq(dnm, "href") && vp::stays(a, el) {
+          if g.paths { eg::g_u(inout g, "RTP"); aval.push_str("RTPH("); aval.push_str(val.as_slice()); aval.push_byte(41) }
+          else { eg::g_u(inout g, "HR"); aval.push_str("HR("); aval.push_str(val.as_slice()); aval.push_byte(41) }
+        } else if dg::slice_eq(dnm, "spellcheck") {
+          aval.push_str("((v=>typeof v==\"boolean\"?String(v):v)("); aval.push_str(val.as_slice()); aval.push_str("))")
+        } else {
+          aval.push_str(val.as_slice())
+        }
+        out.push_str("E(()=>A("); out.push_str(v); out.push_byte(44); dg::push_json_str(inout out, dnm)
+        out.push_byte(44); out.push_str(aval.as_slice()); out.push_str("));")
+        let is_field = dg::slice_eq(ptag, "input") || dg::slice_eq(ptag, "textarea") || dg::slice_eq(ptag, "select")
+        if is_field && (dg::slice_eq(dnm, "value") || dg::slice_eq(dnm, "checked")) && eg::g_assignable(g, a, deid) {
+          eg::g_u(inout g, "O"); eg::g_u(inout g, "P"); eg::g_u(inout g, "CV")
+          let ev = if dg::slice_eq(dnm, "value") { "input" } else { "change" }
+          let mut rhs = StrBuf::new(); rhs.push_str("CV("); rhs.push_str(val.as_slice()); rhs.push_str(",P("); rhs.push_str(v); rhs.push_str("))")
+          let b = ex::g_assign_handler(inout g, a, deid, rhs.as_slice(), dpos)
+          out.push_str("O("); out.push_str(v); out.push_str(",\""); out.push_str(ev); out.push_str("\",()=>{"); out.push_str(b.as_slice()); out.push_str("});")
+          rhs.free(); b.free()
+        }
+        aval.free(); val.free()
+      }
+    } else if dk == vp::DYN_EVENT {
+      if vw::evs_has(drag.as_slice(), dnm) {
+        if drag.len > 0 && dg::slice_eq(drag[0].name.as_slice(), dnm) {
+          let code = vw::v_drags(inout g, a, v, drag.as_slice())
+          out.push_str(code.as_slice()); code.free()
+        }
+      } else {
+        let on = vp::Listen {
+          has_tag: true, tag: ptag,
+          widget: tb::widget_sec(el_tag).len > 0,
+          swipes: find_dyn_eid(p.dyns.as_slice(), "swipes"),
+          wheels: find_dyn_eid(p.dyns.as_slice(), "wheels"),
+          margin: find_dyn_eid(p.dyns.as_slice(), "seen-margin"),
+          free: vp::own_touch(a, el.attrs),
+          chords: find_dyn_eid(p.dyns.as_slice(), "keys"),
+          takes: find_dyn_eid(p.dyns.as_slice(), "takes"),
+          plain: el.children.len == 0 && (dg::slice_eq(ptag, "button") || dg::slice_eq(ptag, "a") || dg::slice_eq(ptag, "summary") || dg::slice_eq(ptag, "label")),
+        }
+        let code = vw::v_listen(inout g, a, v, dnm, deid, dpos, on)
+        out.push_str(code.as_slice()); code.free()
+      }
+    } else if dk == vp::DYN_REEL {
+      if dg::slice_eq(dnm, "ref") {
+        let b = ex::g_assign_handler(inout g, a, deid, v, dpos)
+        out.push_str(b.as_slice()); out.push_byte(59); b.free()
+      } else if dg::slice_eq(dnm, "drag") {
+        g.pos = dpos
+        let kind = find_dyn_eid(p.dyns.as_slice(), "kind")
+        let code = vw::v_carried(inout g, a, v, deid, kind)
+        out.push_str(code.as_slice()); code.free()
+      } else if dg::slice_eq(dnm, "icon") {
+        g.pos = dpos; eg::g_u(inout g, "IC"); g.icon_table = true
+        let nmj = ex::g_read(inout g, a, deid)
+        out.push_str("E(()=>IC("); out.push_str(v); out.push_byte(44); out.push_str(nmj.as_slice()); out.push_str("));")
+        nmj.free()
+      }
+    }
+    di = di + 1
+  }
+
+  // Special tags: reel, surface, camera, video of=, audio/video, widgets, canvas 3D/layers, glass, popover/tip
+  if dg::slice_eq(el_tag, "reel") { vw::v_reel(inout g, a, p, v, el_pos, inout out) }
+
+  if dg::slice_eq(el_tag, "surface") {
+    eg::g_u(inout g, "SF")
+    let draw_i = vw::find_reel_dyn(p.dyns.as_slice(), "draw")
+    let mut got_draw = false
+    if draw_i >= 0 {
+      let du = draw_i as usize
+      if du < p.dyns.len {
+        got_draw = true
+        g.pos = p.dyns[du].pos
+        let f = ex::g_body(inout g, a, p.dyns[du].expr_id)
+        let mut an = StrBuf::new()
+        let ani = vw::find_reel_dyn(p.dyns.as_slice(), "animate")
+        if ani >= 0 {
+          let au = ani as usize
+          if au < p.dyns.len {
+            g.pos = p.dyns[au].pos
+            let ab = ex::g_body(inout g, a, p.dyns[au].expr_id)
+            an.push_str("()=>"); an.push_str(ab.as_slice()); ab.free()
+          }
+        }
+        if an.len() == 0 { an.push_byte(48) }
+        let gl = vw::find_reel_dyn(p.dyns.as_slice(), "gl") >= 0
+        if gl { eg::g_u(inout g, "GLS") }
+        out.push_str(if gl { "GLS(" } else { "SF(" }); out.push_str(v); out.push_byte(44); out.push_str(f.as_slice())
+        out.push_byte(44); out.push_str(an.as_slice()); out.push_str(");")
+        f.free(); an.free()
+
+        let tyi = vw::find_reel_dyn(p.dyns.as_slice(), "typed")
+        let mut got_typed = false
+        if tyi >= 0 {
+          let tu = tyi as usize
+          if tu < p.dyns.len {
+            got_typed = true
+            let th = ex::g_handler(inout g, a, p.dyns[tu].expr_id, "w", p.dyns[tu].pos)
+            let mut comp = StrBuf::new()
+            let ci = vw::find_reel_dyn(p.dyns.as_slice(), "composing")
+            if ci >= 0 {
+              let cu = ci as usize
+              if cu < p.dyns.len {
+                let ch = ex::g_handler(inout g, a, p.dyns[cu].expr_id, "w", p.dyns[cu].pos)
+                comp.push_str("w=>{"); comp.push_str(ch.as_slice()); comp.push_byte(125); ch.free()
+              }
+            }
+            if comp.len() == 0 { comp.push_byte(48) }
+            let mut caret = StrBuf::new()
+            let cai = vw::find_reel_dyn(p.dyns.as_slice(), "caret")
+            if cai >= 0 {
+              let cau = cai as usize
+              if cau < p.dyns.len {
+                g.pos = p.dyns[cau].pos
+                let cb = ex::g_body(inout g, a, p.dyns[cau].expr_id)
+                caret.push_str("()=>("); caret.push_str(cb.as_slice()); caret.push_byte(41); cb.free()
+              }
+            }
+            if caret.len() == 0 { caret.push_byte(48) }
+            eg::g_u(inout g, "SFT")
+            out.push_str("SFT("); out.push_str(v); out.push_str(",w=>{"); out.push_str(th.as_slice()); out.push_str("},")
+            out.push_str(comp.as_slice()); out.push_byte(44); out.push_str(caret.as_slice()); out.push_str(");")
+            th.free(); comp.free(); caret.free()
+          }
+        }
+        if !got_typed {
+          let ci = vw::find_reel_dyn(p.dyns.as_slice(), "composing")
+          let cai = vw::find_reel_dyn(p.dyns.as_slice(), "caret")
+          let bad_i = if ci >= 0 { ci } else { cai }
+          if bad_i >= 0 {
+            let bu = bad_i as usize
+            if bu < p.dyns.len {
+              eg::g_err(inout g, p.dyns[bu].pos, "H098", "`composing` and `caret` go with `typed=`: the action handed what is typed on the surface",
+                "`surface draw=page typed=wrote`, with `action wrote(words: string)`")
+            }
+          }
+        }
+      }
+    }
+    if !got_draw {
+      eg::g_err(inout g, el_pos, "H098", "a `surface` needs `draw=`: the fn that draws it",
+        "`surface draw=paintIt`, with `fn paintIt(g: pen, size: {width: number, height: number, time: number})`")
+    }
+  }
+
+  if dg::slice_eq(el_tag, "camera") { vw::v_camera(inout g, a, p, v, inout out) }
+
+  if dg::slice_eq(el_tag, "video") {
+    let ofi = vw::find_reel_dyn(p.dyns.as_slice(), "of")
+    if ofi >= 0 {
+      let ou = ofi as usize
+      if ou < p.dyns.len {
+        g.pos = p.dyns[ou].pos; eg::g_u(inout g, "RTC"); g.rtc = true
+        let mut scr: u64 = 0
+        let sci = vw::find_reel_dyn(p.dyns.as_slice(), "screen")
+        if sci >= 0 {
+          let scu = sci as usize
+          if scu < p.dyns.len {
+            let eu = p.dyns[scu].expr_id as usize
+            if eu < a.exprs.len && a.exprs[eu].kind == ast::EX_BOOL && a.exprs[eu].bval { scr = 1 }
+          }
+        }
+        let r = ex::g_read(inout g, a, p.dyns[ou].expr_id)
+        out.push_str("RTCV("); out.push_str(v); out.push_str(",()=>"); out.push_str(r.as_slice())
+        out.push_byte(44); out.push_u64(scr); out.push_str(");"); r.free()
+      }
+    }
+  }
+  if dg::slice_eq(el_tag, "audio") || dg::slice_eq(el_tag, "video") { vw::v_media(inout g, a, p, v, inout out) }
+
+  // Widgets (`editor`, `richtext`, `terminal`, `flow`, `htmlframe`, `chart`)
+  let wsec = tb::widget_sec(el_tag)
+  if wsec.len > 0 {
+    eg::g_u(inout g, wsec)
+    if dg::slice_eq(wsec, "CH") {
+      eg::g_u(inout g, "FM"); eg::g_u(inout g, "TI"); eg::g_u(inout g, "U")
+      let mut ki: usize = 0
+      while ki < el.attrs.len as usize {
+        let au = (el.attrs.off as usize) + ki
+        if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), "kind") {
+          let vu = a.attrs[au].val as usize
+          if vu < a.exprs.len {
+            if a.exprs[vu].kind != ast::EX_STR || tb::chart_rare(ast::ast_slice(a, a.exprs[vu].text)) { g.chart_layouts = true }
+          }
+          break
+        }
+        ki = ki + 1
+      }
+    }
+    if dg::slice_eq(wsec, "HF") { eg::g_u(inout g, "HT"); g.off_used = true; eg::g_battery(inout g, "html") }
+    if dg::slice_eq(wsec, "ED") { eg::g_u(inout g, "SY"); g.off_used = true; eg::g_battery(inout g, "syntax") }
+    ec::css_add_role(inout g.css, "fg"); ec::css_add_role(inout g.css, "bg"); ec::css_add_role(inout g.css, "dim")
+    ec::css_add_role(inout g.css, "card"); ec::css_add_role(inout g.css, "line"); ec::css_add_role(inout g.css, "accent")
+    ec::css_add_role(inout g.css, "danger"); ec::css_add_role(inout g.css, "ok"); ec::css_add_role(inout g.css, "warn")
+    if dg::slice_eq(wsec, "RX") {
+      vw::v_richtext_said(inout g, a, el)
+      if vp::el_has_attr(a, el, "log") { eg::g_u(inout g, "RXL") }
+      eg::g_u(inout g, "HT"); g.off_used = true; eg::g_battery(inout g, "html")
+    }
+    let mut gets = Buf<StrBuf>::new()
+    let mut sets = Buf<StrBuf>::new()
+    let mut wi: usize = 0
+    while wi < p.dyns.len {
+      if p.dyns[wi].kind == vp::DYN_REEL {
+        let nm = p.dyns[wi].name.as_slice()
+        let eid = p.dyns[wi].expr_id
+        let dpos = p.dyns[wi].pos
+        g.pos = dpos
+        if tb::widget_prop(el_tag, nm) == 104 { // 'h'
+          let h = ex::g_handler(inout g, a, eid, "w", dpos)
+          let mut s = StrBuf::new(); s.push_str(nm); s.push_str(":w=>{"); s.push_str(h.as_slice()); s.push_byte(125)
+          h.free(); gets.push(move s)
+        } else {
+          // (A word alone that came first, `editor readonly`, has no value of its own: it is true.)
+          let gb = if eid == ast::NO_ID { mc::sb_of("true") } else { ex::g_body(inout g, a, eid) }
+          let mut s = StrBuf::new(); s.push_str(nm); s.push_str(":()=>"); s.push_str(gb.as_slice())
+          gb.free(); gets.push(move s)
+          if eg::g_assignable(g, a, eid) {
+            let b = ex::g_assign_handler(inout g, a, eid, "v", dpos)
+            let mut ss = StrBuf::new(); ss.push_str(nm); ss.push_str(":v=>{"); ss.push_str(b.as_slice()); ss.push_byte(125)
+            b.free(); sets.push(move ss)
+          }
+        }
+      }
+      wi = wi + 1
+    }
+    if dg::slice_eq(wsec, "HF") {
+      let mut has_link = false
+      let mut li: usize = 0
+      while li < p.dyns.len {
+        if p.dyns[li].kind == vp::DYN_EVENT && dg::slice_eq(p.dyns[li].name.as_slice(), "link") { has_link = true; break }
+        li = li + 1
+      }
+      if has_link { gets.push(mc::sb_of("linked:()=>1")) }
+    }
+    let gj = mc::strbuf_join(gets.as_slice(), ","); let sj = mc::strbuf_join(sets.as_slice(), ",")
+    out.push_str(wsec); out.push_byte(40); out.push_str(v); out.push_str(",{"); out.push_str(gj.as_slice())
+    out.push_str("},{"); out.push_str(sj.as_slice()); out.push_str("});")
+    gets.free(); sets.free(); gj.free(); sj.free()
+  }
+
+  // Canvas 3D (`boxes=` / `scene=`) and 2D layers (`layers=`)
+  if dg::slice_eq(el_tag, "canvas") && (vw::find_reel_dyn(p.dyns.as_slice(), "boxes") >= 0 || vw::find_reel_dyn(p.dyns.as_slice(), "scene") >= 0) {
+    eg::g_u(inout g, "BX")
+    let mut parts = Buf<StrBuf>::new()
+    let mut ci: usize = 0
+    while ci < 3 {
+      let key = if ci == 0 { "boxes" } else if ci == 1 { "view" } else { "tool" }
+      let mut idx = vw::find_reel_dyn(p.dyns.as_slice(), key)
+      if idx < 0 && ci == 0 { idx = vw::find_reel_dyn(p.dyns.as_slice(), "scene") }
+      let mut got = false
+      if idx >= 0 {
+        let u = idx as usize
+        if u < p.dyns.len {
+          got = true; g.pos = p.dyns[u].pos
+          let b = ex::g_body(inout g, a, p.dyns[u].expr_id)
+          let mut s = StrBuf::new(); s.push_str("()=>"); s.push_str(b.as_slice()); b.free(); parts.push(move s)
+        }
+      }
+      if !got { parts.push(mc::sb_of(if ci == 2 { "()=>\"orbit\"" } else { "()=>\"iso\"" })) }
+      ci = ci + 1
+    }
+    if vw::find_reel_dyn(p.dyns.as_slice(), "render") >= 0 {
+      eg::g_u(inout g, "BT")
+      let mut opts = Buf<StrBuf>::new()
+      let mut render = mc::sb_of("()=>\"plain\"")
+      let mut ri: usize = 0
+      while ri < 4 {
+        let rnm = if ri == 0 { "render" } else if ri == 1 { "samples" } else if ri == 2 { "sun" } else { "exposure" }
+        let idx = vw::find_reel_dyn(p.dyns.as_slice(), rnm)
+        if idx >= 0 {
+          let u = idx as usize
+          if u < p.dyns.len {
+            g.pos = p.dyns[u].pos
+            let rd = ex::g_body(inout g, a, p.dyns[u].expr_id)
+            if ri == 0 { render.clear(); render.push_str("()=>"); render.push_str(rd.as_slice()) }
+            else { let mut s = StrBuf::new(); s.push_str(rnm); s.push_byte(58); s.push_str(rd.as_slice()); opts.push(move s) }
+            rd.free()
+          }
+        }
+        ri = ri + 1
+      }
+      parts.push(move render)
+      let oj = mc::strbuf_join(opts.as_slice(), ","); opts.free()
+      let mut oo = StrBuf::new(); oo.push_str("()=>({"); oo.push_str(oj.as_slice()); oo.push_str("})"); oj.free()
+      parts.push(move oo); parts.push(mc::sb_of("BT"))
+    }
+    let cam_i = vw::find_reel_dyn(p.dyns.as_slice(), "camera")
+    if cam_i >= 0 {
+      let cu = cam_i as usize
+      if cu < p.dyns.len {
+        while parts.len < 6 { parts.push(mc::sb_of("0")) }
+        g.pos = p.dyns[cu].pos
+        let cb = ex::g_body(inout g, a, p.dyns[cu].expr_id)
+        let mut s = StrBuf::new(); s.push_str("()=>"); s.push_str(cb.as_slice()); cb.free(); parts.push(move s)
+      }
+    }
+    let pj = mc::strbuf_join(parts.as_slice(), ","); parts.free()
+    out.push_str("BX("); out.push_str(v); out.push_byte(44); out.push_str(pj.as_slice()); out.push_str(");"); pj.free()
+  }
+  if dg::slice_eq(el_tag, "canvas") && vw::find_reel_dyn(p.dyns.as_slice(), "layers") >= 0 {
+    eg::g_u(inout g, "PA")
+    let mut parts = Buf<StrBuf>::new()
+    let mut li: usize = 0
+    while li < 3 {
+      let key = if li == 0 { "layers" } else if li == 1 { "width" } else { "height" }
+      let idx = vw::find_reel_dyn(p.dyns.as_slice(), key)
+      let mut got = false
+      if idx >= 0 {
+        let u = idx as usize
+        if u < p.dyns.len {
+          got = true; g.pos = p.dyns[u].pos
+          let b = ex::g_body(inout g, a, p.dyns[u].expr_id)
+          let mut s = StrBuf::new(); s.push_str("()=>"); s.push_str(b.as_slice()); b.free(); parts.push(move s)
+        }
+      }
+      if !got { parts.push(mc::sb_of("()=>300")) }
+      li = li + 1
+    }
+    let pj = mc::strbuf_join(parts.as_slice(), ","); parts.free()
+    out.push_str("PV("); out.push_str(v); out.push_byte(44); out.push_str(pj.as_slice()); out.push_str(");"); pj.free()
+  }
+
+  if p.has_glass {
+    eg::g_u(inout g, "GL")
+    out.push_str("GL("); out.push_str(v); out.push_byte(44); out.push_str(p.glass.as_slice()); out.push_str(");")
+  }
+  out.push_str(parent); out.push_str(".append("); out.push_str(v); out.push_str(");")
+  if dg::slice_eq(el_tag, "popover") || dg::slice_eq(el_tag, "tip") {
+    eg::g_u(inout g, "PO")
+    out.push_str("PO("); out.push_str(v); out.push_byte(44); out.push_u64(if dg::slice_eq(el_tag, "tip") { 1 } else { 0 }); out.push_str(");")
+  }
+}
+
+fn find_non_prop_attr(a: ast::AstArena, attrs: ast::ListRef, params: Slice<StrBuf>, name: Slice<u8>) -> u32 {
+  let mut i: usize = 0
+  while i < attrs.len as usize {
+    let au = (attrs.off as usize) + i
+    if au < a.attrs.len {
+      let nm = ast::ast_slice(a, a.attrs[au].name)
+      if dg::slice_eq(nm, name) && !mc::strbuf_has(params, nm) { return a.attrs[au].val }
+    }
+    i = i + 1
+  }
+  ast::NO_ID
+}
+
+fn v_instance(inout g: eg::Gen, a: ast::AstArena, el: ast::ElRec, parent: Slice<u8>, inout out: StrBuf) with { Alloc, Fs, Ffi } {
+  let tag = ast::ast_slice(a, el.tag)
+  let el_pos = dg::pos_new(el.pos_line, el.pos_col)
+  let kv = eg::g_lookup(g, tag)
+  if kv.kind != eg::K_COMP {
+    kv.drop()
+    let mut msg = StrBuf::new(); msg.push_str("unknown component `"); msg.push_str(tag); msg.push_byte(96)
+    let mut fix = StrBuf::new(); fix.push_str("declare it: `component "); fix.push_str(tag); fix.push_byte(96)
+    eg::g_err(inout g, el_pos, "H044", msg.as_slice(), fix.as_slice()); msg.free(); fix.free()
+    return
+  }
+  let params = clone_sbuf_list(kv.list.as_slice())
+  kv.drop()
+  defer { params.free() }
+
+  let mut props = Buf<StrBuf>::new()
+  defer { props.free() }
+  let mut rest = StrBuf::new()
+  defer { rest.free() }
+  let drag = vw::collect_held_from_attrs(a, el.attrs, params.as_slice())
+  defer { drag.free() }
+
+  let mut ai: usize = 0
+  while ai < el.attrs.len as usize {
+    let au = (el.attrs.off as usize) + ai
+    if au >= a.attrs.len { ai = ai + 1; continue }
+    let ar = a.attrs[au]
+    let name = ast::ast_slice(a, ar.name)
+    let ap = dg::pos_new(ar.pos_line, ar.pos_col)
+    g.pos = ap
+    if !mc::strbuf_has(params.as_slice(), name) {
+      if vw::evs_has(drag.as_slice(), name) {
+        if drag.len > 0 && dg::slice_eq(drag[0].name.as_slice(), name) {
+          let code = vw::v_drags(inout g, a, "n", drag.as_slice())
+          rest.push_str(code.as_slice()); code.free()
+        }
+      } else if tb::event(name).len > 0 {
+        let on = vp::Listen {
+          has_tag: false, tag: "", widget: false,
+          swipes: find_non_prop_attr(a, el.attrs, params.as_slice(), "swipes"),
+          wheels: find_non_prop_attr(a, el.attrs, params.as_slice(), "wheels"),
+          margin: find_non_prop_attr(a, el.attrs, params.as_slice(), "seen-margin"),
+          free: vp::own_touch(a, el.attrs),
+          chords: find_non_prop_attr(a, el.attrs, params.as_slice(), "keys"),
+          takes: find_non_prop_attr(a, el.attrs, params.as_slice(), "takes"),
+          plain: false,
+        }
+        let code = vw::v_listen(inout g, a, "n", name, ar.val, ap, on)
+        rest.push_str(code.as_slice()); code.free()
+      } else if dg::slice_eq(name, "drag") {
+        let kind = find_non_prop_attr(a, el.attrs, params.as_slice(), "kind")
+        let code = vw::v_carried(inout g, a, "n", ar.val, kind)
+        rest.push_str(code.as_slice()); code.free()
+      } else if (dg::slice_eq(name, "kind") && find_non_prop_attr(a, el.attrs, params.as_slice(), "drag") != ast::NO_ID)
+        || (dg::slice_eq(name, "takes") && (find_non_prop_attr(a, el.attrs, params.as_slice(), "dropped") != ast::NO_ID || find_non_prop_attr(a, el.attrs, params.as_slice(), "over") != ast::NO_ID))
+        || (dg::slice_eq(name, "keys") && (find_non_prop_attr(a, el.attrs, params.as_slice(), "key") != ast::NO_ID || find_non_prop_attr(a, el.attrs, params.as_slice(), "keyup") != ast::NO_ID))
+        || (dg::slice_eq(name, "swipes") && find_non_prop_attr(a, el.attrs, params.as_slice(), "swipe") != ast::NO_ID)
+        || (dg::slice_eq(name, "wheels") && find_non_prop_attr(a, el.attrs, params.as_slice(), "wheel") != ast::NO_ID)
+        || (dg::slice_eq(name, "seen-margin") && find_non_prop_attr(a, el.attrs, params.as_slice(), "seen") != ast::NO_ID)
+      {
+        // read with companion attribute
+      } else if dg::slice_eq(name, "class") {
+        let sv = vp::v_sval(g, a, ar.val)
+        if sv.kind == vp::SV_STR || sv.kind == vp::SV_NUM {
+          let s = sv.s.as_slice()
+          let mut ws = Buf<StrBuf>::new()
+          let mut k: usize = 0
+          while k < s.len {
+            while k < s.len && (s[k] == 32 || s[k] == 9 || s[k] == 10 || s[k] == 13) { k = k + 1 }
+            let st = k
+            while k < s.len && s[k] != 32 && s[k] != 9 && s[k] != 10 && s[k] != 13 { k = k + 1 }
+            if st < k && k <= s.len { let mut q = StrBuf::new(); dg::push_json_str(inout q, s[st..k]); ws.push(move q) }
+          }
+          if ws.len > 0 {
+            let jn = mc::strbuf_join(ws.as_slice(), ",")
+            rest.push_str("n.classList.add("); rest.push_str(jn.as_slice()); rest.push_str(");"); jn.free()
+          }
+          ws.free()
+        } else if sv.kind == vp::SV_NONE {
+          eg::g_u(inout g, "core")
+          let r = ex::g_read(inout g, a, ar.val)
+          rest.push_str("{const c=n.className;E(()=>{n.className=c+\" \"+("); rest.push_str(r.as_slice()); rest.push_str("??\"\")})}")
+          r.free()
+        }
+        sv.drop()
+      } else if dg::slice_eq(name, "translate") && (tb::translate_attr(a, name, ar.val) || {
+        let vu = ar.val as usize
+        vu < a.exprs.len && (a.exprs[vu].kind == ast::EX_BOOL
+          || (a.exprs[vu].kind == ast::EX_ID && (dg::slice_eq(ast::ast_slice(a, a.exprs[vu].text), "yes") || dg::slice_eq(ast::ast_slice(a, a.exprs[vu].text), "no"))))
+      }) {
+        let vu = ar.val as usize
+        let mut tw = StrBuf::new()
+        if vu < a.exprs.len {
+          let ae = a.exprs[vu]
+          if ae.kind == ast::EX_BOOL { tw.push_str(if ae.bval { "yes" } else { "no" }) }
+          else if ae.kind == ast::EX_STR || ae.kind == ast::EX_ID {
+            let s = ast::ast_slice(a, ae.text)
+            if dg::slice_eq(s, "yes") || dg::slice_eq(s, "no") { tw.push_str(s) }
+          }
+        }
+        if tw.len() > 0 {
+          rest.push_str("n.setAttribute(\"translate\","); dg::push_json_str(inout rest, tw.as_slice()); rest.push_str(");")
+        }
+        tw.free()
+      } else if tb::is_html_attr("view", name) {
+        let sv = vp::v_sval(g, a, ar.val)
+        if sv.kind == vp::SV_BOOL && sv.b {
+          rest.push_str("n.setAttribute("); dg::push_json_str(inout rest, name); rest.push_str(",\"\");")
+        } else if sv.kind == vp::SV_STR || sv.kind == vp::SV_NUM {
+          rest.push_str("n.setAttribute("); dg::push_json_str(inout rest, name); rest.push_byte(44)
+          dg::push_json_str(inout rest, sv.s.as_slice()); rest.push_str(");")
+        } else if sv.kind == vp::SV_NONE {
+          eg::g_u(inout g, "A"); eg::g_u(inout g, "core")
+          let r = ex::g_read(inout g, a, ar.val)
+          rest.push_str("E(()=>A(n,"); dg::push_json_str(inout rest, name); rest.push_byte(44); rest.push_str(r.as_slice()); rest.push_str("));")
+          r.free()
+        }
+        sv.drop()
+      } else if tb::is_css(name) {
+        let vu = ar.val as usize
+        let sv = if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_NONE { vp::sv_str("none") } else { vp::v_style_word(g, a, ar.val) }
+        if sv.kind != vp::SV_NONE {
+          let val = vp::v_style_val(inout g, name, move sv)
+          rest.push_str("n.style.setProperty("); dg::push_json_str(inout rest, name); rest.push_byte(44)
+          dg::push_json_str(inout rest, val.as_slice()); rest.push_str(",\"important\");"); val.free()
+        } else {
+          sv.drop()
+          eg::g_u(inout g, "core")
+          let ej = vp::v_read_style(inout g, a, ar.val, tb::takes_color(name))
+          rest.push_str("E(()=>{n.style.setProperty("); dg::push_json_str(inout rest, name); rest.push_byte(44)
+          if tb::unitless(name) { rest.push_str(ej.as_slice()) }
+          else { eg::g_u(inout g, "PX"); rest.push_str("PX("); rest.push_str(ej.as_slice()); rest.push_byte(41) }
+          rest.push_str(",\"important\")});"); ej.free()
+        }
+      } else if dg::slice_eq(name, "swipes") {
+        eg::g_err(inout g, ap, "H181", vp::NO_SWIPE_MSG, vp::NO_SWIPE_FIX)
+      } else if dg::slice_eq(name, "wheels") {
+        eg::g_err(inout g, ap, "H195", vp::NO_WHEEL_MSG, vp::NO_WHEEL_FIX)
+      } else if dg::slice_eq(name, "seen-margin") {
+        eg::g_err(inout g, ap, "H219", vp::NO_SEEN_MSG, vp::NO_SEEN_FIX)
+      } else {
+        let pj = mc::strbuf_join(params.as_slice(), ", ")
+        let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(tag); msg.push_str("` has no prop `"); msg.push_str(name); msg.push_byte(96)
+        let mut fix = StrBuf::new(); fix.push_byte(96); fix.push_str(tag); fix.push_str("` takes: "); fix.push_str(pj.as_slice()); fix.push_str("; and any attribute, style or event, for its first element")
+        eg::g_err(inout g, ap, "H046", msg.as_slice(), fix.as_slice())
+        pj.free(); msg.free(); fix.free()
+      }
+      ai = ai + 1; continue
+    }
+
+    // Component prop
+    if tb::event(name).len > 0 {
+      let b = ex::g_handler(inout g, a, ar.val, "v", ap)
+      let mut s = StrBuf::new(); s.push_str(name); s.push_str(":()=>v=>{"); s.push_str(b.as_slice()); s.push_byte(125)
+      b.free(); props.push(move s)
+      ai = ai + 1; continue
+    }
+    let vu = ar.val as usize
+    let is_blk = vu < a.exprs.len && a.exprs[vu].kind == ast::EX_BLOCK
+    let sv = vp::v_sval(g, a, ar.val)
+    if !is_blk && sv.kind == vp::SV_NONE && eg::g_assignable(g, a, ar.val) {
+      let b = ex::g_assign_handler(inout g, a, ar.val, "v", ap)
+      let mut s = StrBuf::new(); s.push_str(name); s.push_str("$:v=>{"); s.push_str(b.as_slice()); s.push_byte(125)
+      b.free(); props.push(move s)
+    }
+    if mc::strbuf_has(g.writers.as_slice(), tag) && !is_blk && sv.kind == vp::SV_NONE {
+      let told = eg::g_tells(g, a, ar.val)
+      if told.len() > 0 {
+        let mut s = StrBuf::new(); s.push_str(name); s.push_str("$n:()=>{"); s.push_str(told.as_slice()); s.push_byte(125)
+        props.push(move s)
+      }
+      told.free()
+    }
+    let mut vj = StrBuf::new()
+    if is_blk {
+      let b = ex::g_handler(inout g, a, ar.val, "", ap)
+      vj.push_str("()=>{"); vj.push_str(b.as_slice()); vj.push_byte(125); b.free()
+    } else if sv.kind == vp::SV_STR {
+      dg::push_json_str(inout vj, sv.s.as_slice())
+    } else if sv.kind == vp::SV_NUM {
+      vj.push_str(sv.s.as_slice())
+    } else if sv.kind == vp::SV_BOOL {
+      vj.push_str(if sv.b { "true" } else { "false" })
+    } else {
+      let r = ex::g_read(inout g, a, ar.val); vj.push_str(r.as_slice()); r.free()
+    }
+    sv.drop()
+    let vsl = vj.as_slice()
+    let mut prop_s = StrBuf::new(); prop_s.push_str(name); prop_s.push_str(":()=>")
+    if vsl.len > 0 && vsl[0] == 123 { prop_s.push_byte(40); prop_s.push_str(vsl); prop_s.push_byte(41) } else { prop_s.push_str(vsl) }
+    vj.free(); props.push(move prop_s)
+    ai = ai + 1
+  }
+
+  if el.text_expr != ast::NO_ID || el.children.len > 0 {
+    let f = v_frag_with_text(inout g, a, el.text_expr, el_pos, el.children)
+    let mut s = StrBuf::new(); s.push_str("_:"); s.push_str(f.as_slice()); f.free(); props.push(move s)
+  }
+  if rest.len() > 0 {
+    let mut s = StrBuf::new(); s.push_str("$:n=>{"); s.push_str(rest.as_slice()); s.push_byte(125); props.push(move s)
+  }
+  let pj = mc::strbuf_join(props.as_slice(), ",")
+  out.push_str(parent); out.push_str(".append($"); out.push_str(tag); out.push_str("({"); out.push_str(pj.as_slice()); out.push_str("}));")
+  pj.free()
+}
+
+// ---------------------------------------------------------------------------
+// Top-level & component declarations (`emit_items`, `emit_fns_and_comps`)
+// ---------------------------------------------------------------------------
+
+fn g_tainted_has(g: eg::Gen, name: Slice<u8>, idx: usize) -> bool {
+  let mut i: usize = 0
+  while i < g.tainted_params.len {
+    if g.tainted_params[i].idx == idx && dg::slice_eq(g.tainted_params[i].name.as_slice(), name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn find_extern_part(a: ast::AstArena, body: ast::ListRef, which: Slice<u8>) -> u32 {
+  let mut i: usize = 0
+  while i < body.len as usize {
+    let su = ast::ast_id_at(a, body, i) as usize
+    if su < a.stmts.len && a.stmts[su].kind == ast::ST_LET && dg::slice_eq(ast::ast_slice(a, a.stmts[su].name), which) {
+      let eu = a.stmts[su].expr1 as usize
+      if eu < a.exprs.len && a.exprs[eu].kind == ast::EX_TYPED { return a.exprs[eu].a }
+      return a.stmts[su].expr1
+    }
+    i = i + 1
+  }
+  ast::NO_ID
+}
+
+fn clone_own_scope(w: es::Waiting, pos: dg::Pos) -> es::OwnScope with { Alloc } {
+  let idx = es::waiting_own_scope_idx(w, pos)
+  let mut fns = Buf<es::OwnFnEntry>::new()
+  if idx >= 0 {
+    let u = idx as usize
+    if u < w.own.len {
+      copy_own_entries(w.own[u], inout fns)
+    }
+  }
+  es::OwnScope { line: pos.line, col: pos.col, fns: fns }
+}
+
+fn copy_own_entries(sc: es::OwnScope, inout dst: Buf<es::OwnFnEntry>) with { Alloc } {
+  let mut i: usize = 0
+  while i < sc.fns.len {
+    dst.push(es::OwnFnEntry { name: mc::sb_of(sc.fns[i].name.as_slice()), waits: sc.fns[i].waits, is_action: sc.fns[i].is_action })
+    i = i + 1
+  }
+}
+
+fn cur_scope_has(g: eg::Gen, name: Slice<u8>) -> bool {
+  if g.scopes.len == 0 { return false }
+  let last = g.scopes.len - 1
+  if last < g.scopes.len { return eg::scope_map_find(g.scopes[last], name) >= 0 }
+  false
+}
+
+fn kv_lookup_val(xs: Slice<tc::KVStr>, key: Slice<u8>) -> Slice<u8> {
+  let i = tc::kv_find(xs, key)
+  if i >= 0 {
+    let u = i as usize
+    if u < xs.len { return xs[u].val.as_slice() }
+  }
+  ""
+}
+
+fn filter_limbo_errs(inout errs: dg::DiagList, from_idx: usize) with { Alloc } {
+  let mut kept = Buf<dg::DiagRec>::new()
+  let mut i = from_idx
+  while i < errs.items.len {
+    let id = dg::diags_slice(errs, errs.items[i].id)
+    if !dg::slice_eq(id, "H092") && !dg::slice_eq(id, "H122") && !dg::slice_eq(id, "H095") && !dg::slice_eq(id, "H114") {
+      kept.push(errs.items[i])
+    }
+    i = i + 1
+  }
+  while errs.items.len > from_idx { let _ = errs.items.pop() }
+  i = 0
+  while i < kept.len { errs.items.push(kept[i]); i = i + 1 }
+  kept.free()
+}
+
+fn el_is_boxless_form(a: ast::AstArena, el: ast::ElRec) -> bool {
+  if !dg::slice_eq(ast::ast_slice(a, el.tag), "form") { return false }
+  let mut i: usize = 0
+  while i < el.attrs.len as usize {
+    let au = (el.attrs.off as usize) + i
+    if au < a.attrs.len && dg::slice_eq(ast::ast_slice(a, a.attrs[au].name), "display") {
+      let vu = a.attrs[au].val as usize
+      if vu < a.exprs.len && (a.exprs[vu].kind == ast::EX_ID || a.exprs[vu].kind == ast::EX_BARE || a.exprs[vu].kind == ast::EX_STR)
+        && dg::slice_eq(ast::ast_slice(a, a.exprs[vu].text), "contents")
+      { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn first_el_in(a: ast::AstArena, ns: ast::ListRef) -> i64 {
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len && a.nodes[nu].kind == ast::ND_EL { return a.nodes[nu].expr1 as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn emit_items(inout g: eg::Gen, a: ast::AstArena, items: ast::ListRef, inout out: StrBuf) with { Alloc, Fs, Ffi } {
+  // Pass 1: register State, Func, Component, check duplicate names
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_DERIVE || it.kind == ast::IT_RESOURCE {
+        let nm = ast::ast_slice(a, it.name)
+        if cur_scope_has(g, nm) {
+          let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm); msg.push_str("` is declared twice")
+          eg::g_err(inout g, dg::pos_new(it.pos_line, it.pos_col), "H022", msg.as_slice(), ""); msg.free()
+        }
+      } else if it.kind == ast::IT_STATE {
+        let nm = ast::ast_slice(a, it.name)
+        let pos = dg::pos_new(it.pos_line, it.pos_col)
+        if cur_scope_has(g, nm) {
+          let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm); msg.push_str("` is declared twice")
+          eg::g_err(inout g, pos, "H022", msg.as_slice(), ""); msg.free()
+        }
+        let sc = if g.scopes.len > 0 { g.scopes.len - 1 } else { 0 }
+        eg::g_plain_here_set(inout g, sc, nm, eg::g_pos_in(g.plain.as_slice(), pos))
+        eg::g_bind(inout g, nm, move eg::k_simple(eg::K_STATE))
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len {
+          let f = a.funcs[fu]
+          let nm = ast::ast_slice(a, f.name)
+          let pos = dg::pos_new(f.pos_line, f.pos_col)
+          if cur_scope_has(g, nm) {
+            let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm); msg.push_str("` is declared twice")
+            eg::g_err(inout g, pos, "H022", msg.as_slice(), ""); msg.free()
+          }
+          let mut any_mut = false
+          let mut muts = Buf<bool>::with_cap(f.params.len as usize)
+          let mut pi: usize = 0
+          while pi < f.params.len as usize {
+            let pu = (f.params.off as usize) + pi
+            let m = pu < a.params.len && a.params[pu].is_mut
+            if m { any_mut = true }
+            muts.push(m); pi = pi + 1
+          }
+          if any_mut { g.fn_muts.push(eg::FnMutEntry { name: mc::sb_of(nm), muts: muts }) } else { muts.free() }
+          let sc = if g.scopes.len > 0 { g.scopes.len - 1 } else { 0 }
+          eg::g_plain_here_set(inout g, sc, nm, false)
+          eg::g_bind(inout g, nm, move eg::k_simple(eg::K_FUNC))
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        let nm = ast::ast_slice(a, it.name)
+        let pos = dg::pos_new(it.pos_line, it.pos_col)
+        if cur_scope_has(g, nm) {
+          let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm); msg.push_str("` is declared twice")
+          eg::g_err(inout g, pos, "H022", msg.as_slice(), ""); msg.free()
+        }
+        let sc = if g.scopes.len > 0 { g.scopes.len - 1 } else { 0 }
+        eg::g_plain_here_set(inout g, sc, nm, false)
+        if body_writes_in_place(a, it.ref1, 0) { let _ = es::strset_add(inout g.writers, nm) }
+        let mut cps = Buf<StrBuf>::with_cap(it.list.len as usize)
+        let mut pi: usize = 0
+        while pi < it.list.len as usize {
+          let pu = (it.list.off as usize) + pi
+          if pu < a.params.len { cps.push(mc::sb_of(ast::ast_slice(a, a.params[pu].name))) }
+          pi = pi + 1
+        }
+        eg::g_bind(inout g, nm, move eg::k_list(eg::K_COMP, move cps))
+      }
+    }
+    i = i + 1
+  }
+
+  // Propagate writers through component draws
+  let mut wguard: usize = 0
+  while wguard < 64 {
+    let before = g.writers.len
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_COMPONENT {
+        let nm = ast::ast_slice(a, a.items[iu].name)
+        if !mc::strbuf_has(g.writers.as_slice(), nm) && body_draws(a, a.items[iu].ref1, g.writers.as_slice(), 0) {
+          let _ = es::strset_add(inout g.writers, nm)
+        }
+      }
+      i = i + 1
+    }
+    if g.writers.len == before { break }
+    wguard = wguard + 1
+  }
+
+  // Pass 2: States
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_STATE {
+      let it = a.items[iu]
+      let nm = ast::ast_slice(a, it.name)
+      let pos = dg::pos_new(it.pos_line, it.pos_col)
+      g.pos = pos; sm::push_at(inout out, pos); eg::g_u(inout g, "core")
+      let v = ex::g_read(inout g, a, it.ref2)
+      if it.flag {
+        eg::g_u(inout g, "PG"); eg::g_u(inout g, "PW")
+        out.push_str("const $"); out.push_str(nm); out.push_str("=S(PG("); dg::push_json_str(inout out, nm)
+        out.push_byte(44); out.push_str(v.as_slice()); out.push_str("));E(()=>{PW("); dg::push_json_str(inout out, nm)
+        out.push_str(",$"); out.push_str(nm); out.push_str(".v)});")
+      } else {
+        out.push_str("const $"); out.push_str(nm); out.push_str("=S("); out.push_str(v.as_slice()); out.push_str(");")
+      }
+      if mc::strbuf_has(g.locals.as_slice(), nm) {
+        out.push_str("const $"); out.push_str(nm); out.push_str("$=$"); out.push_str(nm); out.push_byte(59)
+      }
+      v.free()
+    }
+    i = i + 1
+  }
+
+  // Pass 3: Derives & Resources (`live` and `resource`)
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_DERIVE {
+        let nm = ast::ast_slice(a, it.name)
+        let pos = dg::pos_new(it.pos_line, it.pos_col)
+        g.pos = pos; sm::push_at(inout out, pos)
+        let d = eg::g_derive_part(inout g)
+        let v = ex::g_read(inout g, a, it.ref1)
+        let vsl = v.as_slice()
+        let srcs = eg::g_srcs(g, a, it.ref1)
+        out.push_str("const $"); out.push_str(nm); out.push_byte(61); out.push_str(d); out.push_str("(()=>")
+        if vsl.len > 0 && vsl[0] == 123 { out.push_byte(40); out.push_str(vsl); out.push_byte(41) } else { out.push_str(vsl) }
+        out.push_str(");"); v.free()
+        eg::g_bind(inout g, nm, move eg::k_list(eg::K_DERIVE, move srcs))
+      } else if it.kind == ast::IT_RESOURCE && it.flag {
+        let nm = ast::ast_slice(a, it.name)
+        let pos = dg::pos_new(it.pos_line, it.pos_col)
+        g.pos = pos; sm::push_at(inout out, pos)
+        let eu = it.ref2 as usize
+        let mut main_eid = it.ref2
+        let mut fb_eid = ast::NO_ID
+        if eu < a.exprs.len && a.exprs[eu].kind == ast::EX_ELSE {
+          main_eid = a.exprs[eu].a
+          fb_eid = a.exprs[eu].b
+        }
+
+        let mut call_ok = false
+        let mut call_name = StrBuf::new()
+        let mut call_args = ast::list_empty()
+        let mut local_err = false
+        let mu = main_eid as usize
+        if mu < a.exprs.len && a.exprs[mu].kind == ast::EX_CALL {
+          let ce = a.exprs[mu]
+          let cu = ce.a as usize
+          if cu < a.exprs.len {
+            if a.exprs[cu].kind == ast::EX_ID {
+              let sn = ast::ast_slice(a, a.exprs[cu].text)
+              if mc::strbuf_has(g.server_fns.as_slice(), sn) {
+                call_ok = true; call_name.push_str(sn); call_args = ce.list
+              }
+            } else if a.exprs[cu].kind == ast::EX_MEMBER {
+              let op = ast::ast_slice(a, a.exprs[cu].text)
+              let mr = eg::g_model_recv(g, a, a.exprs[cu].a)
+              if mr.ok && !mr.as_me && mc::is_model_read(op) {
+                let mi = mc::schema_model_idx(g.schema, mr.name.as_slice())
+                let mut is_loc = false
+                if mi >= 0 {
+                  let mu2 = mi as usize
+                  if mu2 < g.schema.models.len { is_loc = g.schema.models[mu2].is_local }
+                }
+                if is_loc {
+                  let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(mr.name.as_slice()); msg.push_str("` is a `local model`: it needs no `live`")
+                  let mut fix = StrBuf::new(); fix.push_str("`resource "); fix.push_str(nm); fix.push_str(" = "); fix.push_str(mr.name.as_slice()); fix.push_byte(46); fix.push_str(op); fix.push_str("(…)` runs again when the page writes a row it could find")
+                  eg::g_err(inout g, pos, "H113", msg.as_slice(), fix.as_slice()); msg.free(); fix.free()
+                  local_err = true
+                } else {
+                  g.remote_models = true; eg::g_u(inout g, "LVR")
+                  if dg::slice_eq(op, "find") {
+                    let mut bounded = false
+                    if ce.list.len >= 2 {
+                      let a1u = ast::ast_id_at(a, ce.list, 1) as usize
+                      if a1u < a.exprs.len && a.exprs[a1u].kind == ast::EX_OBJECT {
+                        let fl = a.exprs[a1u].list
+                        let mut k: usize = 0
+                        while k < fl.len as usize {
+                          let fi = (fl.off as usize) + k
+                          if fi < a.obj_fields.len {
+                            let fk = ast::ast_slice(a, a.obj_fields[fi].key)
+                            if dg::slice_eq(fk, "limit") || dg::slice_eq(fk, "last") || dg::slice_eq(fk, "window") { bounded = true; break }
+                          }
+                          k = k + 1
+                        }
+                      } else { bounded = true }
+                    }
+                    if !bounded {
+                      let mut umsg = StrBuf::new(); umsg.push_byte(96); umsg.push_str(nm); umsg.push_str("` keeps `"); umsg.push_str(mr.name.as_slice()); umsg.push_str(".find(…)` with no `limit` or `last`")
+                      g.unbounded.push(eg::UnboundedEntry { pos: pos, msg: umsg })
+                    }
+                  }
+                  call_ok = true; call_name.push_str(mr.name.as_slice()); call_name.push_byte(46); call_name.push_str(op); call_args = ce.list
+                }
+              }
+              mr.drop()
+            }
+          }
+        }
+        if local_err { call_name.free(); i = i + 1; continue }
+        if !call_ok {
+          eg::g_err(inout g, pos, "H096", "a `live` value is a call to a `server live fn`, or a read of a model",
+            "`live msgs: Message[] = Message.find({room: id}) else []`, or `live msgs: Message[] = messages(room) else []`, with `server live fn messages(room: string): Message[]`")
+          call_name.free(); i = i + 1; continue
+        }
+        eg::g_u(inout g, "LV")
+        let is_nat = mc::strbuf_has(g.native_fns.as_slice(), call_name.as_slice())
+        if is_nat { g.native_live = true } else { g.live = true }
+        let mut is_win = false
+        if str_ends_with(call_name.as_slice(), ".find") && call_args.len >= 2 {
+          let a1u = ast::ast_id_at(a, call_args, 1) as usize
+          if a1u < a.exprs.len && a.exprs[a1u].kind == ast::EX_OBJECT {
+            let fl = a.exprs[a1u].list
+            let mut k: usize = 0
+            while k < fl.len as usize {
+              let fi = (fl.off as usize) + k
+              if fi < a.obj_fields.len && dg::slice_eq(ast::ast_slice(a, a.obj_fields[fi].key), "window") { is_win = true; break }
+              k = k + 1
+            }
+          }
+        }
+        let maker = if is_win { eg::g_u(inout g, "WV"); let _ = es::strset_add(inout g.windowed, nm); "WV" } else { "LV" }
+        let mut av = Buf<StrBuf>::with_cap(call_args.len as usize)
+        let mut ai: usize = 0
+        while ai < call_args.len as usize { av.push(ex::g_read(inout g, a, ast::ast_id_at(a, call_args, ai))); ai = ai + 1 }
+        let aj = mc::strbuf_join(av.as_slice(), ","); av.free()
+        let mut f_js = StrBuf::new()
+        if fb_eid != ast::NO_ID {
+          let fb = ex::g_body(inout g, a, fb_eid); f_js.push_str("()=>"); f_js.push_str(fb.as_slice()); fb.free()
+        } else { f_js.push_byte(48) }
+        let mut lv = StrBuf::new()
+        lv.push_str(maker); lv.push_str("(()=>["); dg::push_json_str(inout lv, call_name.as_slice())
+        if aj.len() > 0 { lv.push_byte(44); lv.push_str(aj.as_slice()) }
+        lv.push_str("],"); lv.push_str(f_js.as_slice())
+        if !is_win && is_nat { lv.push_str(",1") }
+        lv.push_byte(41)
+        out.push_str("const $"); out.push_str(nm); out.push_byte(61)
+        if g.tries && fb_eid == ast::NO_ID {
+          eg::g_u(inout g, "TRV"); eg::g_u(inout g, "FH")
+          out.push_str("TRV("); out.push_str(lv.as_slice()); out.push_byte(44); dg::push_json_str(inout out, call_name.as_slice()); out.push_byte(41)
+        } else { out.push_str(lv.as_slice()) }
+        out.push_byte(59)
+        lv.free(); aj.free(); f_js.free(); call_name.free()
+        eg::g_bind(inout g, nm, move eg::k_simple(eg::K_DERIVE))
+      } else if it.kind == ast::IT_RESOURCE {
+        let nm = ast::ast_slice(a, it.name)
+        let pos = dg::pos_new(it.pos_line, it.pos_col)
+        g.pos = pos; sm::push_at(inout out, pos); eg::g_u(inout g, "RC")
+        let eu = it.ref2 as usize
+        let mut main_eid = it.ref2
+        let mut fb_eid = ast::NO_ID
+        if eu < a.exprs.len && a.exprs[eu].kind == ast::EX_ELSE {
+          main_eid = a.exprs[eu].a
+          fb_eid = a.exprs[eu].b
+        }
+        let oc = g.can_await; let oa = g.awaited; let oo = g.can_off
+        g.can_await = true; g.awaited = false; g.can_off = true; g.tok = true
+        let m = ex::g_expr(inout g, a, main_eid)
+        g.tok = false; g.can_off = oo; g.can_await = oc; g.awaited = oa
+        let mut f_js = StrBuf::new()
+        if fb_eid != ast::NO_ID {
+          let fb = ex::g_body(inout g, a, fb_eid); f_js.push_str("()=>"); f_js.push_str(fb.as_slice()); fb.free()
+        } else { f_js.push_byte(48) }
+        out.push_str("const $"); out.push_str(nm); out.push_byte(61)
+        if g.tries && fb_eid == ast::NO_ID {
+          eg::g_u(inout g, "TRV")
+          out.push_str("TRV(RC(async function(){return "); out.push_str(m.as_slice()); out.push_str("},"); out.push_str(f_js.as_slice()); out.push_str("))")
+        } else {
+          out.push_str("RC(async function(){return "); out.push_str(m.as_slice()); out.push_str("},"); out.push_str(f_js.as_slice()); out.push_byte(41)
+        }
+        out.push_byte(59); m.free(); f_js.free()
+        eg::g_bind(inout g, nm, move eg::k_simple(eg::K_DERIVE))
+      }
+    }
+    i = i + 1
+  }
+
+  let skip_owned = !g.server_mode && g.scopes.len == 1 && g.split_plan.routes.len > 0
+  let mut ids = Buf<u32>::with_cap(items.len as usize)
+  i = 0
+  while i < items.len as usize { ids.push(ast::ast_id_at(a, items, i)); i = i + 1 }
+  emit_fns_and_comps_ids(inout g, a, ids.as_slice(), skip_owned, inout out)
+  ids.free()
+}
+
+pub fn emit_fns_and_comps_ids(inout g: eg::Gen, a: ast::AstArena, item_ids: Slice<u32>, skip_owned: bool, inout out: StrBuf) with { Alloc, Fs, Ffi } {
+  // Pre-bind every function in `item_ids` so forward and mutual calls resolve in any sub-generator
+  // (server, off-worker, desktop host, web worker, or `--lib`).
+  let mut bi: usize = 0
+  while bi < item_ids.len {
+    let iu = item_ids[bi] as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len {
+        let fnm = ast::ast_slice(a, a.funcs[fu].name)
+        if (!skip_owned || sp::split_plan_owned_by(g.split_plan, fnm) < 0)
+          && eg::g_lookup_kind(g, fnm) == eg::K_NONE
+        {
+          eg::g_bind(inout g, fnm, move eg::k_simple(eg::K_FUNC))
+        }
+      }
+    }
+    bi = bi + 1
+  }
+  let mut i: usize = 0
+  while i < item_ids.len {
+    let iu = item_ids[i] as usize
+    if iu >= a.items.len { i = i + 1; continue }
+    let it = a.items[iu]
+    if skip_owned {
+      if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && sp::split_plan_owned_by(g.split_plan, ast::ast_slice(a, a.funcs[fu].name)) >= 0 {
+          i = i + 1; continue
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        if sp::split_plan_owned_by(g.split_plan, ast::ast_slice(a, it.name)) >= 0 { i = i + 1; continue }
+      }
+    }
+
+    let mut unreached = false
+    if it.kind == ast::IT_FUNC && !g.server_mode && g.scopes.len == 1 {
+      let fu = it.ref1 as usize
+      if fu < a.funcs.len && a.funcs[fu].thread < 3 && mc::strbuf_has(g.limbo.as_slice(), ast::ast_slice(a, a.funcs[fu].name)) {
+        unreached = true
+      }
+    }
+    let out_before = out.len()
+    let errs_before = g.errs.items.len
+    let kept = if unreached { eg::g_kept(g) } else {
+      eg::Kept {
+        used: Buf<StrBuf>::new(), batteries: Buf<StrBuf>::new(), flags: [false; 14],
+        notify: Buf<StrBuf>::new(), icons: Buf<StrBuf>::new(), js_used: Buf<StrBuf>::new(),
+        page_writes: Buf<StrBuf>::new(), page_checks: Buf<StrBuf>::new(), windowed: Buf<StrBuf>::new(), unbounded_len: 0,
+      }
+    }
+
+    // C3 job fn / test skip
+    if it.kind == ast::IT_FUNC {
+      let fu = it.ref1 as usize
+      if fu < a.funcs.len {
+        let f = a.funcs[fu]
+        if f.thread == c3::JOB && g.server_mode {
+          eg::g_u(inout g, "JOB"); eg::g_u(inout g, "CLK")
+          let nm = ast::ast_slice(a, f.name)
+          let mut ps = StrBuf::new()
+          let mut pi: usize = 0
+          while pi < f.params.len as usize {
+            let pu = (f.params.off as usize) + pi
+            if pu < a.params.len {
+              if pi > 0 { ps.push_byte(44) }
+              ps.push_byte(36); ps.push_str(ast::ast_slice(a, a.params[pu].name))
+            }
+            pi = pi + 1
+          }
+          out.push_str("async function $"); out.push_str(nm); out.push_byte(40); out.push_str(ps.as_slice())
+          out.push_str("){return JOBQ("); dg::push_json_str(inout out, nm); out.push_str(",["); out.push_str(ps.as_slice())
+          out.push_str("])}$"); out.push_str(nm); out.push_str(".at=(w,...a)=>JOBQ("); dg::push_json_str(inout out, nm)
+          out.push_str(",a,w);$"); out.push_str(nm); out.push_str(".in=(m,...a)=>JOBQ("); dg::push_json_str(inout out, nm)
+          out.push_str(",a,NOW()+m);")
+          ps.free(); kept.drop(); i = i + 1; continue
+        }
+        if f.thread == c3::TEST && (!g.c3.test_mode || !g.server_mode) {
+          kept.drop(); i = i + 1; continue
+        }
+      }
+    }
+
+    g.unreached = unreached
+    if it.kind == ast::IT_FUNC {
+      let fu = it.ref1 as usize
+      if fu < a.funcs.len {
+        let mut f = a.funcs[fu]
+        let nm = ast::ast_slice(a, f.name)
+        // (In the service worker the push handler is written as a fn: it keeps no `pending` for a page.)
+        if g.sw && str_starts_with(nm, "on$push$received$") { f.is_pure = true }
+        let fpos = dg::pos_new(f.pos_line, f.pos_col)
+        sm::push_at(inout out, fpos)
+        let skip_fn = (!g.server_mode && !unreached && (f.thread >= 3 || mc::strbuf_has(g.server_only.as_slice(), nm)))
+          || (g.server_mode && !mc::strbuf_has(g.server_needs.as_slice(), nm))
+          || (str_starts_with(nm, "on$push$received$") && !g.sw)
+        if !skip_fn {
+          let jm = jsm::of_body(a, f.body)
+          if jm.ok {
+            let at_s = ast::ast_slice(a, jm.at)
+            let load_v = kv_lookup_val(g.js.load.as_slice(), at_s)
+            let load_sb = if load_v.len > 0 { mc::sb_of(load_v) } else { mc::sb_of("import(\"\")") }
+            let _ = es::strset_add(inout g.js.used, at_s)
+            eg::g_u(inout g, "XJ")
+            if !g.server_mode { eg::g_u(inout g, "XJB") }
+            let ty_v = kv_lookup_val(g.js_rets.as_slice(), nm)
+            let ty_sb = if ty_v.len > 0 { mc::sb_of(ty_v) } else { mc::sb_of("\"j\"") }
+            let shown = path_file_name(ast::ast_slice(a, jm.file))
+            let mut pnames = Buf<StrBuf>::with_cap(f.params.len as usize)
+            let mut pi: usize = 0
+            while pi < f.params.len as usize {
+              let pu = (f.params.off as usize) + pi
+              if pu < a.params.len { pnames.push(mc::sb_of(ast::ast_slice(a, a.params[pu].name))) }
+              pi = pi + 1
+            }
+            let st = jsm::emit_stub(nm, pnames, shown, load_sb.as_slice(), ty_sb.as_slice())
+            out.push_str(st.as_slice()); st.free(); pnames.free(); load_sb.free(); ty_sb.free()
+          } else if f.thread == ast::THREAD_EXTERN_SERVER {
+            g.pos = fpos
+            let oc = g.can_await; let oa = g.awaited
+            g.can_await = true; g.awaited = false; eg::g_push(inout g)
+            let mut pnames = Buf<StrBuf>::with_cap(f.params.len as usize)
+            let mut pi: usize = 0
+            while pi < f.params.len as usize {
+              let pu = (f.params.off as usize) + pi
+              if pu < a.params.len {
+                let pnm = ast::ast_slice(a, a.params[pu].name)
+                eg::g_bind(inout g, pnm, move eg::k_param(false))
+                pnames.push(mc::sb_of(pnm))
+              }
+              pi = pi + 1
+            }
+            let at_eid = find_extern_part(a, f.body, "at$")
+            let ms_eid = find_extern_part(a, f.body, "timeout$")
+            let mut given = StrBuf::new()
+            let atu = at_eid as usize
+            if at_eid != ast::NO_ID && atu < a.exprs.len && a.exprs[atu].kind == ast::EX_ID {
+              let gn = ast::ast_slice(a, a.exprs[atu].text)
+              if mc::strbuf_has(pnames.as_slice(), gn) { given.push_str(gn) }
+            }
+            let at_js = if at_eid != ast::NO_ID { ex::g_expr(inout g, a, at_eid) } else { mc::sb_of("\"\"") }
+            let ms_js = if ms_eid != ast::NO_ID { ex::g_expr(inout g, a, ms_eid) } else { mc::sb_of("0") }
+            eg::g_pop(inout g); g.can_await = oc; g.awaited = oa
+            eg::g_u(inout g, "PEER")
+            let mut ps = StrBuf::new(); let mut sent = StrBuf::new()
+            pi = 0
+            while pi < pnames.len {
+              let pnm = pnames[pi].as_slice()
+              if pi > 0 { ps.push_byte(44) }
+              ps.push_byte(36); ps.push_str(pnm)
+              if !(given.len() > 0 && dg::slice_eq(given.as_slice(), pnm)) {
+                if sent.len() > 0 { sent.push_byte(44) }
+                sent.push_byte(36); sent.push_str(pnm)
+              }
+              pi = pi + 1
+            }
+            let ret_v = kv_lookup_val(g.extern_rets.as_slice(), nm)
+            let ret_sb = if ret_v.len > 0 { mc::sb_of(ret_v) } else { mc::sb_of("\"j\"") }
+            out.push_str("async function $"); out.push_str(nm); out.push_byte(40); out.push_str(ps.as_slice())
+            out.push_str("){return PEER("); dg::push_json_str(inout out, nm); out.push_byte(44); out.push_str(at_js.as_slice())
+            out.push_str(",["); out.push_str(sent.as_slice()); out.push_str("],"); out.push_str(ret_sb.as_slice())
+            out.push_byte(44); out.push_str(ms_js.as_slice()); out.push_byte(44); out.push_u64(if f.has_req { 1 } else { 0 }); out.push_str(")}")
+            pnames.free(); given.free(); at_js.free(); ms_js.free(); ps.free(); sent.free(); ret_sb.free()
+          } else {
+            g.pos = fpos
+            let ow = g.write_ok; let op = g.pure; let oc = g.can_await; let oa = g.awaited; let oo = g.can_off
+            g.write_ok = !f.is_pure; g.pure = f.is_pure; g.can_await = true; g.awaited = false; g.can_off = !f.is_pure
+            g.newest = if g.server_mode || !g.any_newest { 0 } else if f.newest { 1 } else if f.is_pure { 2 } else { 0 }
+            g.tok = f.is_pure || g.newest == 1
+            if mc::strbuf_has(g.worker_fns.as_slice(), nm) { g.newest = 0; g.tok = false }
+            let me = eg::g_bid_serial(g, nm, eg::K_FUNC)
+            g.cur.writes.clear(); g.cur.param = false; g.cur.calls.clear()
+            eg::g_push(inout g)
+            let all_st = eg::g_all_states(g); let has_states = all_st.len > 0; all_st.free()
+            let mut pnames = Buf<StrBuf>::with_cap(f.params.len as usize)
+            let mut pi: usize = 0
+            while pi < f.params.len as usize {
+              let pu = (f.params.off as usize) + pi
+              if pu < a.params.len {
+                let pr = a.params[pu]
+                let pnm = ast::ast_slice(a, pr.name)
+                pnames.push(mc::sb_of(pnm))
+                if pr.is_mut { eg::g_bind(inout g, pnm, move eg::k_simple(eg::K_MUT_PARAM)) }
+                else if g.scopes.len == 2 { eg::g_bind(inout g, pnm, move eg::k_param(g_tainted_has(g, nm, pi))) }
+                else { eg::g_bind(inout g, pnm, move eg::k_param(has_states)) }
+              }
+              pi = pi + 1
+            }
+            let had_ca = g.has_cur_action; let old_ca = mc::sb_of(g.cur_action.as_slice()); let old_infn = g.in_fn
+            g.has_cur_action = false; g.cur_action.clear()
+            if !f.is_pure && !g.server_mode { g.has_cur_action = true; g.cur_action.push_str(nm) }
+            g.in_fn = f.is_pure
+            if f.thread == c3::TEST { g.c3.door = true; g.c3.in_test = true }
+            let raw_b = ex::g_stmts(inout g, a, f.body)
+            let mut b = StrBuf::new()
+            if contains_sub(raw_b.as_slice(), "U$.push(") && g.has_cur_action {
+              b.push_str("const U$=[];try{"); b.push_str(raw_b.as_slice()); b.push_str("}catch(x$){ASU(U$);throw x$}finally{ASD(U$)}")
+            } else { b.push_str(raw_b.as_slice()) }
+            raw_b.free()
+            if f.thread == c3::TEST { g.c3.door = false; g.c3.in_test = false }
+            g.has_cur_action = had_ca; g.cur_action.clear(); g.cur_action.push_str(old_ca.as_slice()); old_ca.free(); g.in_fn = old_infn
+            eg::g_pop(inout g)
+            if me.ok {
+              let mut mw = Buf<eg::Bid>::with_cap(g.cur.writes.len)
+              let mut wi: usize = 0
+              while wi < g.cur.writes.len { mw.push(eg::Bid { name: mc::sb_of(g.cur.writes[wi].name.as_slice()), serial: g.cur.writes[wi].serial }); wi = wi + 1 }
+              let mut mc_list = Buf<eg::CallSum>::with_cap(g.cur.calls.len)
+              wi = 0
+              while wi < g.cur.calls.len {
+                let on_c = clone_call_on(g.cur.calls[wi])
+                mc_list.push(eg::CallSum {
+                  callee: eg::Bid { name: mc::sb_of(g.cur.calls[wi].callee.name.as_slice()), serial: g.cur.calls[wi].callee.serial },
+                  on: on_c, handed: g.cur.calls[wi].handed,
+                })
+                wi = wi + 1
+              }
+              let mp = g.cur.param
+              g.cur.writes.clear(); g.cur.param = false; g.cur.calls.clear()
+              eg::g_record_sum(inout g, nm, me.serial, move eg::Summary { writes: mw, param: mp, calls: mc_list })
+            }
+            let waits = g.awaited; g.newest = 0; g.tok = false
+            if f.newest && !waits && !g.server_mode {
+              let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm)
+              msg.push_str("` waits for nothing: a run of it is over before the next can begin, and `newest` has nothing to call off")
+              eg::g_err(inout g, fpos, "H190", msg.as_slice(),
+                "drop the word; or, where the work is heavy, do it in a fn that runs in a worker (`off fn`), which the action waits for")
+              msg.free()
+            }
+            g.can_off = oo; g.write_ok = ow; g.pure = op; g.can_await = oc; g.awaited = oa
+
+            let mut ps = StrBuf::new()
+            pi = 0
+            while pi < pnames.len { if pi > 0 { ps.push_byte(44) }; ps.push_byte(36); ps.push_str(pnames[pi].as_slice()); pi = pi + 1 }
+            let fails = stmts_has_try(a, f.body, 0)
+
+            if !waits && !f.is_pure && fails && !g.server_mode {
+              eg::g_u(inout g, "AC")
+              let mut run = StrBuf::new(); run.push_str("ACS($"); run.push_str(nm); run.push_str(",()=>{"); run.push_str(b.as_slice()); run.push_str("})")
+              let mut arrow = StrBuf::new(); arrow.push_str("()=>"); arrow.push_str(run.as_slice())
+              let told = eg::g_usage_action(inout g, nm, true, arrow.as_slice())
+              out.push_str("function $"); out.push_str(nm); out.push_byte(40); out.push_str(ps.as_slice()); out.push_byte(41); out.push_byte(123)
+              if told.len() > 0 { out.push_str(told.as_slice()) } else { out.push_str("return "); out.push_str(run.as_slice()) }
+              out.push_byte(125); run.free(); arrow.free(); told.free()
+            } else if !waits {
+              let mut arrow = StrBuf::new(); arrow.push_str("()=>{"); arrow.push_str(b.as_slice()); arrow.push_byte(125)
+              let told = if f.is_pure { StrBuf::new() } else { eg::g_usage_action(inout g, nm, false, arrow.as_slice()) }
+              let wasm_pro = if f.is_pure { wt::entry_js(g.wasm_mod, nm, pnames.as_slice()) } else { StrBuf::new() }
+              out.push_str("function $"); out.push_str(nm); out.push_byte(40); out.push_str(ps.as_slice()); out.push_str("){")
+              out.push_str(wasm_pro.as_slice())
+              if told.len() > 0 { out.push_str(told.as_slice()) } else { out.push_str(b.as_slice()) }
+              out.push_byte(125); arrow.free(); told.free(); wasm_pro.free()
+            } else if f.is_pure {
+              out.push_str("async function $"); out.push_str(nm); out.push_byte(40); out.push_str(ps.as_slice()); out.push_str("){")
+              out.push_str(b.as_slice()); out.push_byte(125)
+            } else if f.newest && !g.server_mode {
+              eg::g_u(inout g, "NW")
+              let mut run = StrBuf::new(); run.push_str("NW($"); run.push_str(nm); run.push_str(",async function(){"); run.push_str(b.as_slice()); run.push_str("})")
+              let mut arrow = StrBuf::new(); arrow.push_str("()=>"); arrow.push_str(run.as_slice())
+              let told = eg::g_usage_action(inout g, nm, true, arrow.as_slice())
+              out.push_str("function $"); out.push_str(nm); out.push_byte(40); out.push_str(ps.as_slice()); out.push_str("){")
+              if told.len() > 0 { out.push_str(told.as_slice()) } else { out.push_str("return "); out.push_str(run.as_slice()) }
+              out.push_byte(125); run.free(); arrow.free(); told.free()
+            } else {
+              eg::g_u(inout g, "AC")
+              let mut run = StrBuf::new(); run.push_str("AC($"); run.push_str(nm); run.push_str(",async()=>{"); run.push_str(b.as_slice()); run.push_str("})")
+              let mut arrow = StrBuf::new(); arrow.push_str("()=>"); arrow.push_str(run.as_slice())
+              let told = eg::g_usage_action(inout g, nm, true, arrow.as_slice())
+              out.push_str("function $"); out.push_str(nm); out.push_byte(40); out.push_str(ps.as_slice()); out.push_str("){")
+              if told.len() > 0 { out.push_str(told.as_slice()) } else { out.push_str("return "); out.push_str(run.as_slice()) }
+              out.push_byte(125); run.free(); arrow.free(); told.free()
+            }
+            pnames.free(); ps.free(); b.free()
+
+            // `on ...` registration
+            if str_starts_with(nm, "on$rtc$message$") { eg::g_u(inout g, "RTC"); g.rtc = true; out.push_str("RTCH($"); out.push_str(nm); out.push_str(");") }
+            else if str_starts_with(nm, "on$rtc$answer$") { eg::g_u(inout g, "RTCA"); out.push_str("RTCA($"); out.push_str(nm); out.push_str(");") }
+            else if str_starts_with(nm, "on$app$update$") { eg::g_u(inout g, "APU"); out.push_str("APU($"); out.push_str(nm); out.push_str(");") }
+            else if str_starts_with(nm, "on$push$received$") {}
+            else if str_starts_with(nm, "on$app$handed$") { eg::g_u(inout g, "APH"); out.push_str("APH($"); out.push_str(nm); out.push_str(");") }
+            else if str_starts_with(nm, "on$notify$opened$") { eg::g_u(inout g, "NT"); eg::g_u(inout g, "NTO"); out.push_str("NTO($"); out.push_str(nm); out.push_str(");") }
+            else if str_starts_with(nm, "on$failure$") { eg::g_u(inout g, "FH"); out.push_str("FH($"); out.push_str(nm); out.push_str(");") }
+            else if str_starts_with(nm, "on$") && nm.len > 3 {
+              let ev = nm[3..nm.len]
+              eg::g_u(inout g, "LV"); g.on_events = true
+              if dg::slice_eq(ev, "notified") {
+                g.live = true; eg::g_u(inout g, "NTK")
+                out.push_str("ON("); dg::push_json_str(inout out, ev); out.push_str(",NTH($"); out.push_str(nm); out.push_str("));")
+              } else {
+                out.push_str("ON("); dg::push_json_str(inout out, ev); out.push_str(",$"); out.push_str(nm); out.push_str(");")
+              }
+            }
+          }
+        }
+      }
+    } else if it.kind == ast::IT_COMPONENT {
+      let nm = ast::ast_slice(a, it.name)
+      let cpos = dg::pos_new(it.pos_line, it.pos_col)
+      sm::push_at(inout out, cpos)
+      let built_in = g.kit != 0 && (cpos.line / ast::FILE_LINES) == g.kit
+      let old_wall = g.wall
+      let was_kit = g.in_kit; g.in_kit = built_in
+      if built_in { g.wall = g.scopes.len }
+      eg::g_push(inout g)
+      let mut pi: usize = 0
+      while pi < it.list.len as usize {
+        let pu = (it.list.off as usize) + pi
+        if pu < a.params.len { eg::g_bind(inout g, ast::ast_slice(a, a.params[pu].name), move eg::k_simple(eg::K_PROP)) }
+        pi = pi + 1
+      }
+      let bi = it.ref1 as usize
+      let mut s = StrBuf::new()
+      if bi < a.bodies.len {
+        let mut lets = Buf<StrBuf>::new()
+        vp::markup_lets(a, a.bodies[bi].view, inout lets, 0)
+        let outer_lets = clone_sbuf_list(g.markup_lets.as_slice())
+        g.markup_lets.clear()
+        let mut li: usize = 0
+        while li < lets.len { g.markup_lets.push(mc::sb_of(lets[li].as_slice())); li = li + 1 }
+        lets.free()
+        let was_decl = g.in_decls_of_comp; g.in_decls_of_comp = true
+        let own_sc = if built_in { clone_own_scope(g.kit_async, cpos) } else { clone_own_scope(g.async_fns, cpos) }
+        g.own_fns.push(move own_sc)
+        emit_items(inout g, a, a.bodies[bi].items, inout s)
+        eg::g_u(inout g, "F"); s.push_str("const f=F();")
+        g.in_comp = g.in_comp + 1
+        v_nodes(inout g, a, a.bodies[bi].view, "f", inout s)
+        g.in_comp = g.in_comp - 1
+        match g.own_fns.pop() { Some(x) => x.drop(), None => {} }
+        g.markup_lets.clear()
+        li = 0; while li < outer_lets.len { g.markup_lets.push(mc::sb_of(outer_lets[li].as_slice())); li = li + 1 }
+        outer_lets.free()
+        g.in_decls_of_comp = was_decl
+      } else {
+        // (A component of nothing gives an empty fragment.)
+        eg::g_u(inout g, "F"); s.push_str("const f=F();")
+      }
+      eg::g_pop(inout g); g.wall = old_wall; g.in_kit = was_kit
+
+      let mut inner = StrBuf::new()
+      if bi < a.bodies.len {
+        let mut at_i = first_el_in(a, a.bodies[bi].view)
+        let mut bguard: usize = 0
+        while at_i >= 0 && bguard < 16 {
+          let au = at_i as usize
+          if au >= a.els.len || !el_is_boxless_form(a, a.els[au]) { break }
+          inner.push_str("?.firstElementChild")
+          at_i = first_el_in(a, a.els[au].children)
+          bguard = bguard + 1
+        }
+      }
+      out.push_str("function $"); out.push_str(nm); out.push_str("(p){"); out.push_str(s.as_slice())
+      out.push_str("p.$&&f.firstElementChild&&p.$(")
+      if inner.len() == 0 { out.push_str("f.firstElementChild") }
+      else { out.push_str("(f.firstElementChild"); out.push_str(inner.as_slice()); out.push_str("??f.firstElementChild)") }
+      out.push_str(");return f}")
+      s.free(); inner.free()
+    }
+
+    g.unreached = false
+    if unreached {
+      // Truncate output back to out_before
+      let kept_out = mc::sb_of(if out_before <= out.len() { out.as_slice()[0..out_before] } else { out.as_slice() })
+      out.clear(); out.push_str(kept_out.as_slice()); kept_out.free()
+      eg::g_keep(inout g, move kept)
+      filter_limbo_errs(inout g.errs, errs_before)
+    } else {
+      kept.drop()
+    }
+    i = i + 1
+  }
+}
+
+fn clone_call_on(cs: eg::CallSum) -> Buf<eg::Bid> with { Alloc } {
+  let mut o = Buf<eg::Bid>::with_cap(cs.on.len)
+  let mut j: usize = 0
+  while j < cs.on.len { o.push(eg::Bid { name: mc::sb_of(cs.on[j].name.as_slice()), serial: cs.on[j].serial }); j = j + 1 }
+  o
+}

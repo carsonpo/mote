@@ -1,0 +1,692 @@
+// ML-KEM-768 (FIPS 203) over SHA-3 and SHAKE (FIPS 202) in Flint.
+//
+// Exports:
+//   buffer() -> usize
+//   pair()
+//   seal() -> u32
+//   open() -> u32
+//   heap() -> usize
+//   digest(kind: u32, len: usize, out: usize)
+//
+// Nothing here branches on a secret, indexes memory by one, or divides by one: reductions are a
+// multiplication and a shift (`red`, `csub`, and Compress), a message bit becomes a coefficient by
+// multiplication, and decapsulation compares the two ciphertexts whole and takes one of the two keys
+// with a mask. (SampleNTT's loop depends on what it reads, which is the public seed.)
+//
+// It allocates nothing but the room at `buffer()` and reads and writes its inputs and results where
+// they stand, by address: so what a page put at `heap()` is never touched.
+
+const KEM_ROOM: usize = 65536
+const KEM_BUF_SLOT: u64 = 80
+const KEM_HEAP_SLOT: u64 = 88
+
+const EK_LEN: usize = 1184
+const DK_LEN: usize = 2400
+const CT_LEN: usize = 1088
+const Q: u32 = 3329
+const DU: u32 = 10
+const DV: u32 = 4
+
+// ---- SHA-3 and SHAKE (FIPS 202) ----
+
+const ONES: u64 = 0xffffffffffffffff
+
+const RC: [24]u64 = [
+  0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+  0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+  0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+  0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+  0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+  0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+]
+
+@inline
+fn rotl(x: u64, n: u64) -> u64 { (x << n) | (x >> (64 - n)) }
+
+/// Keccak-f[1600]. The 25 words stand in variables of their own (a word is `a` with its place), and
+/// the turns and the shuffle (rho and pi) are done as the words of the next step are read.
+@noinline
+fn keccak(inout st: [25]u64) {
+  let mut a0 = st[0]
+  let mut a1 = st[1]
+  let mut a2 = st[2]
+  let mut a3 = st[3]
+  let mut a4 = st[4]
+  let mut a5 = st[5]
+  let mut a6 = st[6]
+  let mut a7 = st[7]
+  let mut a8 = st[8]
+  let mut a9 = st[9]
+  let mut a10 = st[10]
+  let mut a11 = st[11]
+  let mut a12 = st[12]
+  let mut a13 = st[13]
+  let mut a14 = st[14]
+  let mut a15 = st[15]
+  let mut a16 = st[16]
+  let mut a17 = st[17]
+  let mut a18 = st[18]
+  let mut a19 = st[19]
+  let mut a20 = st[20]
+  let mut a21 = st[21]
+  let mut a22 = st[22]
+  let mut a23 = st[23]
+  let mut a24 = st[24]
+  for r in 0..24 {
+    let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20
+    let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21
+    let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22
+    let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23
+    let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24
+    let d0 = c4 ^ rotl(c1, 1)
+    let d1 = c0 ^ rotl(c2, 1)
+    let d2 = c1 ^ rotl(c3, 1)
+    let d3 = c2 ^ rotl(c4, 1)
+    let d4 = c3 ^ rotl(c0, 1)
+    let b0 = a0 ^ d0
+    let b1 = rotl(a6 ^ d1, 44)
+    let b2 = rotl(a12 ^ d2, 43)
+    let b3 = rotl(a18 ^ d3, 21)
+    let b4 = rotl(a24 ^ d4, 14)
+    let b5 = rotl(a3 ^ d3, 28)
+    let b6 = rotl(a9 ^ d4, 20)
+    let b7 = rotl(a10 ^ d0, 3)
+    let b8 = rotl(a16 ^ d1, 45)
+    let b9 = rotl(a22 ^ d2, 61)
+    let b10 = rotl(a1 ^ d1, 1)
+    let b11 = rotl(a7 ^ d2, 6)
+    let b12 = rotl(a13 ^ d3, 25)
+    let b13 = rotl(a19 ^ d4, 8)
+    let b14 = rotl(a20 ^ d0, 18)
+    let b15 = rotl(a4 ^ d4, 27)
+    let b16 = rotl(a5 ^ d0, 36)
+    let b17 = rotl(a11 ^ d1, 10)
+    let b18 = rotl(a17 ^ d2, 15)
+    let b19 = rotl(a23 ^ d3, 56)
+    let b20 = rotl(a2 ^ d2, 62)
+    let b21 = rotl(a8 ^ d3, 55)
+    let b22 = rotl(a14 ^ d4, 39)
+    let b23 = rotl(a15 ^ d0, 41)
+    let b24 = rotl(a21 ^ d1, 2)
+    a0 = b0 ^ ((b1 ^ ONES) & b2) ^ RC[r]
+    a1 = b1 ^ ((b2 ^ ONES) & b3)
+    a2 = b2 ^ ((b3 ^ ONES) & b4)
+    a3 = b3 ^ ((b4 ^ ONES) & b0)
+    a4 = b4 ^ ((b0 ^ ONES) & b1)
+    a5 = b5 ^ ((b6 ^ ONES) & b7)
+    a6 = b6 ^ ((b7 ^ ONES) & b8)
+    a7 = b7 ^ ((b8 ^ ONES) & b9)
+    a8 = b8 ^ ((b9 ^ ONES) & b5)
+    a9 = b9 ^ ((b5 ^ ONES) & b6)
+    a10 = b10 ^ ((b11 ^ ONES) & b12)
+    a11 = b11 ^ ((b12 ^ ONES) & b13)
+    a12 = b12 ^ ((b13 ^ ONES) & b14)
+    a13 = b13 ^ ((b14 ^ ONES) & b10)
+    a14 = b14 ^ ((b10 ^ ONES) & b11)
+    a15 = b15 ^ ((b16 ^ ONES) & b17)
+    a16 = b16 ^ ((b17 ^ ONES) & b18)
+    a17 = b17 ^ ((b18 ^ ONES) & b19)
+    a18 = b18 ^ ((b19 ^ ONES) & b15)
+    a19 = b19 ^ ((b15 ^ ONES) & b16)
+    a20 = b20 ^ ((b21 ^ ONES) & b22)
+    a21 = b21 ^ ((b22 ^ ONES) & b23)
+    a22 = b22 ^ ((b23 ^ ONES) & b24)
+    a23 = b23 ^ ((b24 ^ ONES) & b20)
+    a24 = b24 ^ ((b20 ^ ONES) & b21)
+  }
+  st[0] = a0
+  st[1] = a1
+  st[2] = a2
+  st[3] = a3
+  st[4] = a4
+  st[5] = a5
+  st[6] = a6
+  st[7] = a7
+  st[8] = a8
+  st[9] = a9
+  st[10] = a10
+  st[11] = a11
+  st[12] = a12
+  st[13] = a13
+  st[14] = a14
+  st[15] = a15
+  st[16] = a16
+  st[17] = a17
+  st[18] = a18
+  st[19] = a19
+  st[20] = a20
+  st[21] = a21
+  st[22] = a22
+  st[23] = a23
+  st[24] = a24
+}
+
+/// `len` bytes at `from` into the sponge, of which `at` bytes are taken: gives how many are then.
+fn absorb(inout st: [25]u64, at0: usize, rate: usize, from: u64, len: usize) -> usize with { Ffi } {
+  let mut at = at0
+  let mut i: usize = 0
+  while i < len {
+    let w = at >> 3
+    if (at & 7) == 0 && len - i >= 8 {
+      if w < 25 { st[w] = st[w] ^ Ffi.read_u64(from + (i as u64)) }
+      at = at + 8
+      i = i + 8
+    } else {
+      if w < 25 { st[w] = st[w] ^ ((Ffi.read_u8(from + (i as u64)) as u64) << (8 * (at & 7))) }
+      at = at + 1
+      i = i + 1
+    }
+    if at == rate {
+      keccak(inout st)
+      at = 0
+    }
+  }
+  at
+}
+
+fn finish(inout st: [25]u64, at: usize, rate: usize, suffix: u64) {
+  let w = at >> 3
+  if w < 25 { st[w] = st[w] ^ (suffix << (8 * (at & 7))) }
+  let last = (rate - 1) >> 3
+  if last < 25 { st[last] = st[last] ^ 0x8000000000000000 }
+  keccak(inout st)
+}
+
+/// The first `len` bytes (what one turn of the sponge gives, at most) to `to`.
+fn give(st: [25]u64, to: u64, len: usize) with { Ffi } {
+  for i in 0..len {
+    let w = i >> 3
+    if w < 25 { Ffi.write_u8(to + (i as u64), ((st[w] >> (8 * (i & 7))) & 0xff) as u8) }
+  }
+}
+
+/// SHA3-256 (`rate` 136) or SHA3-512 (72) of two pieces end to end, into the first words of `st`.
+fn sha3(inout st: [25]u64, rate: usize, a: u64, a_len: usize, b: u64, b_len: usize) with { Ffi } {
+  for i in 0..25 { st[i] = 0 }
+  let mut at = absorb(inout st, 0, rate, a, a_len)
+  at = absorb(inout st, at, rate, b, b_len)
+  finish(inout st, at, rate, 0x06)
+}
+
+// ---- Arithmetic modulo q = 3329 ----
+
+/// `x - q` where `x >= q`, else `x`, for `x < 2q`: by a mask, not a branch.
+@inline
+fn csub(x: u32) -> u32 {
+  let d = (x as i32) - 3329
+  (d + ((d >> 31) & 3329)) as u32
+}
+
+/// `x mod q` for any `x`: Barrett's reduction (the quotient it gives is the true one or one less).
+@inline
+fn red(x: u32) -> u32 {
+  let t = (((x as u64) * 1290167) >> 32) as u32
+  csub(x - t * Q)
+}
+
+// 17^BitRev7(i) for the transform, and 17^(2 BitRev7(i) + 1) for the products of its pairs.
+const ZETAS: [128]u16 = [
+  1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+  296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+  289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+  2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+  17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+  1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+  1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+  2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154
+]
+
+const GAMMAS: [128]u16 = [
+  17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+  1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+  1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+  939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+  1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+  1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+  2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+  1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175
+]
+
+fn ntt(inout a: [256]u16) {
+  let mut i: usize = 1
+  let mut len: usize = 128
+  while len >= 2 {
+    let mut start: usize = 0
+    while start < 256 {
+      let zeta = ZETAS[i & 127] as u32
+      i = i + 1
+      for j in start..start + len {
+        let t = red(zeta * (a[(j + len) & 255] as u32))
+        let x = a[j & 255] as u32
+        a[(j + len) & 255] = csub(x + Q - t) as u16
+        a[j & 255] = csub(x + t) as u16
+      }
+      start = start + 2 * len
+    }
+    len = len >> 1
+  }
+}
+
+fn inv_ntt(inout a: [256]u16) {
+  let mut i: usize = 127
+  let mut len: usize = 2
+  while len <= 128 {
+    let mut start: usize = 0
+    while start < 256 {
+      let zeta = ZETAS[i & 127] as u32
+      i = i - 1
+      for j in start..start + len {
+        let t = a[j & 255] as u32
+        let x = a[(j + len) & 255] as u32
+        a[j & 255] = csub(t + x) as u16
+        a[(j + len) & 255] = red(zeta * (x + Q - t)) as u16
+      }
+      start = start + 2 * len
+    }
+    len = len << 1
+  }
+  for k in 0..256 { a[k] = red((a[k] as u32) * 3303) as u16 }
+}
+
+/// `acc += f * g`, all three in the transform's domain.
+fn mul_add(inout acc: [256]u16, f: [256]u16, g: [256]u16) {
+  for i in 0..128 {
+    let e = 2 * i
+    let a0 = f[e & 255] as u32
+    let a1 = f[(e + 1) & 255] as u32
+    let b0 = g[e & 255] as u32
+    let b1 = g[(e + 1) & 255] as u32
+    let c0 = red(a0 * b0 + red(a1 * b1) * (GAMMAS[i] as u32))
+    let c1 = red(a0 * b1 + a1 * b0)
+    acc[e & 255] = csub((acc[e & 255] as u32) + c0) as u16
+    acc[(e + 1) & 255] = csub((acc[(e + 1) & 255] as u32) + c1) as u16
+  }
+}
+
+fn poly_add(inout f: [256]u16, g: [256]u16) {
+  for i in 0..256 { f[i] = csub((f[i] as u32) + (g[i] as u32)) as u16 }
+}
+
+// ---- Sampling ----
+
+/// A polynomial of the matrix, from the public seed (32 bytes at `rho`), by rejection.
+fn sample_ntt(rho: u64, j: usize, i: usize, inout a: [256]u16) with { Ffi } {
+  let mut st: [25]u64 = [0; 25]
+  let _taken = absorb(inout st, 0, 168, rho, 32)
+  st[4] = (j as u64) | ((i as u64) << 8)
+  finish(inout st, 34, 168, 0x1f)
+  let mut n: usize = 0
+  while n < 256 {
+    // Each three words of the 21 that a turn gives hold sixteen numbers of 12 bits.
+    for g in 0..7 {
+      let x = st[3 * g]
+      let y = st[3 * g + 1]
+      let z = st[3 * g + 2]
+      for k in 0..16 {
+        let v = (if k < 5 { x >> (12 * k) } else if k == 5 { (x >> 60) | (y << 4) } else if k < 10 { y >> (12 * k - 64) } else if k == 10 { (y >> 56) | (z << 8) } else { z >> (12 * k - 128) }) & 0xfff
+        if v < 3329 && n < 256 {
+          a[n] = v as u16
+          n = n + 1
+        }
+      }
+    }
+    if n < 256 { keccak(inout st) }
+  }
+}
+
+/// A polynomial of small coefficients, from the secret seed (32 bytes at `seed`) and a number.
+fn sample_cbd(seed: u64, nonce: usize, inout f: [256]u16) with { Ffi } {
+  let mut st: [25]u64 = [0; 25]
+  let _taken = absorb(inout st, 0, 136, seed, 32)
+  st[4] = nonce as u64
+  finish(inout st, 33, 136, 0x1f)
+  for w in 0..16 {
+    let x = st[w]
+    // In each half byte: the two low bits' sum less the two high bits'.
+    let s = (x & 0x5555555555555555) + ((x >> 1) & 0x5555555555555555)
+    for k in 0..16 {
+      let nib = (s >> (4 * k)) as u32
+      f[(16 * w + k) & 255] = csub((nib & 3) + Q - ((nib >> 2) & 3)) as u16
+    }
+  }
+}
+
+// ---- Encoding and compression ----
+
+/// Each coefficient as `d` bits, the low ones first, from `to` on.
+@inline
+fn encode(f: [256]u16, d: u32, to: u64) with { Ffi } {
+  let mut acc: u32 = 0
+  let mut bits: u32 = 0
+  let mut o = to
+  for i in 0..256 {
+    acc = acc | ((f[i] as u32) << bits)
+    bits = bits + d
+    while bits >= 8 {
+      Ffi.write_u8(o, (acc & 0xff) as u8)
+      o = o + 1
+      acc = acc >> 8
+      bits = bits - 8
+    }
+  }
+}
+
+/// With 12 bits a value from q to 4095 is taken modulo q (by `csub`: a decapsulation key's are
+/// secret).
+@inline
+fn decode(from: u64, d: u32, inout f: [256]u16) with { Ffi } {
+  let mask: u32 = (1 << d) - 1
+  let mut acc: u32 = 0
+  let mut bits: u32 = 0
+  let mut p = from
+  for i in 0..256 {
+    while bits < d {
+      acc = acc | ((Ffi.read_u8(p) as u32) << bits)
+      p = p + 1
+      bits = bits + 8
+    }
+    let v = acc & mask
+    f[i] = if d == 12 { csub(v) as u16 } else { v as u16 }
+    acc = acc >> d
+    bits = bits - d
+  }
+}
+
+/// The nearest whole number to x 2^d / q, modulo 2^d.
+@inline
+fn compress_q(x: u16, d: u32) -> u16 {
+  let n: u32 = ((x as u32) << d) + 1664
+  let t = (((n as u64) * 1290167) >> 32) as u32
+  // (Barrett's quotient is the true one or one less: one more where what is left is q or over.)
+  let over = (((n - t * Q) as u64) + 0xffffffff - 3328) >> 32
+  ((t + (over as u32)) & ((1 << d) - 1)) as u16
+}
+
+@inline
+fn decompress_q(y: u16, d: u32) -> u16 { (((y as u32) * Q + (1 << (d - 1))) >> d) as u16 }
+
+// ---- K-PKE ----
+
+fn pke_keygen(d: u64, ek: u64, dk: u64) with { Ffi } {
+  let mut st: [25]u64 = [0; 25]
+  let _taken = absorb(inout st, 0, 72, d, 32)
+  st[4] = 3
+  finish(inout st, 33, 72, 0x06)
+  let mut seeds: [64]u8 = [0; 64]
+  let rho = Ffi.slice_ptr(seeds) as u64
+  give(st, rho, 64)
+  let sigma = rho + 32
+  let mut s0: [256]u16 = [0; 256]
+  let mut s1: [256]u16 = [0; 256]
+  let mut s2: [256]u16 = [0; 256]
+  sample_cbd(sigma, 0, inout s0)
+  sample_cbd(sigma, 1, inout s1)
+  sample_cbd(sigma, 2, inout s2)
+  ntt(inout s0)
+  ntt(inout s1)
+  ntt(inout s2)
+  let mut t: [256]u16 = [0; 256]
+  let mut a: [256]u16 = [0; 256]
+  for i in 0..3 {
+    sample_cbd(sigma, 3 + i, inout t)
+    ntt(inout t)
+    sample_ntt(rho, 0, i, inout a)
+    mul_add(inout t, a, s0)
+    sample_ntt(rho, 1, i, inout a)
+    mul_add(inout t, a, s1)
+    sample_ntt(rho, 2, i, inout a)
+    mul_add(inout t, a, s2)
+    encode(t, 12, ek + (384 * i) as u64)
+  }
+  copy(rho, ek + 1152, 32)
+  encode(s0, 12, dk)
+  encode(s1, 12, dk + 384)
+  encode(s2, 12, dk + 768)
+}
+
+fn copy(from: u64, to: u64, len: usize) with { Ffi } {
+  for i in 0..len { Ffi.write_u8(to + (i as u64), Ffi.read_u8(from + (i as u64))) }
+}
+
+/// The message (32 bytes at `m`) under the key at `ek`, with the 32 random bytes at `r`.
+fn pke_encrypt(ek: u64, m: u64, r: u64, ct: u64) with { Ffi } {
+  let rho = ek + 1152
+  let mut y0: [256]u16 = [0; 256]
+  let mut y1: [256]u16 = [0; 256]
+  let mut y2: [256]u16 = [0; 256]
+  sample_cbd(r, 0, inout y0)
+  sample_cbd(r, 1, inout y1)
+  sample_cbd(r, 2, inout y2)
+  ntt(inout y0)
+  ntt(inout y1)
+  ntt(inout y2)
+  let mut a: [256]u16 = [0; 256]
+  let mut u: [256]u16 = [0; 256]
+  for i in 0..3 {
+    for k in 0..256 { u[k] = 0 }
+    sample_ntt(rho, i, 0, inout a)
+    mul_add(inout u, a, y0)
+    sample_ntt(rho, i, 1, inout a)
+    mul_add(inout u, a, y1)
+    sample_ntt(rho, i, 2, inout a)
+    mul_add(inout u, a, y2)
+    inv_ntt(inout u)
+    sample_cbd(r, 3 + i, inout a)
+    poly_add(inout u, a)
+    for k in 0..256 { u[k] = compress_q(u[k], DU) }
+    encode(u, DU, ct + (320 * i) as u64)
+  }
+  let mut v: [256]u16 = [0; 256]
+  decode(ek, 12, inout a)
+  mul_add(inout v, a, y0)
+  decode(ek + 384, 12, inout a)
+  mul_add(inout v, a, y1)
+  decode(ek + 768, 12, inout a)
+  mul_add(inout v, a, y2)
+  inv_ntt(inout v)
+  sample_cbd(r, 6, inout a)
+  poly_add(inout v, a)
+  // (A bit of the message is 0 or 1665, by multiplication.)
+  decode(m, 1, inout a)
+  for k in 0..256 { v[k] = compress_q(csub((v[k] as u32) + (a[k] as u32) * 1665) as u16, DV) }
+  encode(v, DV, ct + 960)
+}
+
+fn pke_decrypt(dk: u64, ct: u64, m: u64) with { Ffi } {
+  let mut w: [256]u16 = [0; 256]
+  let mut u: [256]u16 = [0; 256]
+  let mut s: [256]u16 = [0; 256]
+  for j in 0..3 {
+    decode(ct + (320 * j) as u64, DU, inout u)
+    for k in 0..256 { u[k] = decompress_q(u[k], DU) }
+    ntt(inout u)
+    decode(dk + (384 * j) as u64, 12, inout s)
+    mul_add(inout w, s, u)
+  }
+  inv_ntt(inout w)
+  decode(ct + 960, DV, inout u)
+  for k in 0..256 { w[k] = compress_q(csub((decompress_q(u[k], DV) as u32) + Q - (w[k] as u32)) as u16, 1) }
+  encode(w, 1, m)
+}
+
+// ---- ML-KEM-768 ----
+
+/// Every coefficient written in an encapsulation key is under q.
+fn check_ek(ek: u64) -> bool with { Ffi } {
+  let mut bad: u32 = 0
+  for i in 0..384 {
+    let p = ek + (3 * i) as u64
+    let v = (Ffi.read_u8(p) as u32) | ((Ffi.read_u8(p + 1) as u32) << 8) | ((Ffi.read_u8(p + 2) as u32) << 16)
+    bad = bad | (((v & 0xfff) + 767) | ((v >> 12) + 767)) & 0x1000
+  }
+  bad == 0
+}
+
+/// The first four words of `st` are the 32 bytes at `at`.
+fn same32(st: [25]u64, at: u64) -> bool with { Ffi } {
+  ((st[0] ^ Ffi.read_u64(at)) | (st[1] ^ Ffi.read_u64(at + 8)) | (st[2] ^ Ffi.read_u64(at + 16)) | (st[3] ^ Ffi.read_u64(at + 24))) == 0
+}
+
+/// The seed (d then z, 64 bytes) at `seed`: the two keys are written at `ek` and `dk`.
+fn keygen(seed: u64, ek: u64, dk: u64) with { Ffi } {
+  pke_keygen(seed, ek, dk)
+  copy(ek, dk + 1152, EK_LEN)
+  let mut st: [25]u64 = [0; 25]
+  sha3(inout st, 136, ek, EK_LEN, 0, 0)
+  give(st, dk + 2336, 32)
+  copy(seed + 32, dk + 2368, 32)
+}
+
+/// False, and nothing written, for a key that fails its check.
+fn encaps(ek: u64, m: u64, ct: u64, ss: u64) -> bool with { Ffi } {
+  if !check_ek(ek) { return false }
+  let mut st: [25]u64 = [0; 25]
+  sha3(inout st, 136, ek, EK_LEN, 0, 0)
+  let mut g: [64]u8 = [0; 64]
+  let gp = Ffi.slice_ptr(g) as u64
+  give(st, gp, 32)
+  sha3(inout st, 72, m, 32, gp, 32)
+  give(st, gp, 64)
+  copy(gp, ss, 32)
+  pke_encrypt(ek, m, gp + 32, ct)
+  true
+}
+
+/// False, and nothing written, for a key that fails its check. A ciphertext that was not made for
+/// this key gives a key all the same (implicit rejection): one that nobody else can know, in the
+/// same time as the true one.
+fn decaps(dk: u64, ct: u64, ss: u64) -> bool with { Ffi } {
+  let ek = dk + 1152
+  let mut st: [25]u64 = [0; 25]
+  sha3(inout st, 136, ek, EK_LEN, 0, 0)
+  if !same32(st, dk + 2336) { return false }
+  let mut m: [32]u8 = [0; 32]
+  let mp = Ffi.slice_ptr(m) as u64
+  pke_decrypt(dk, ct, mp)
+  let mut g: [64]u8 = [0; 64]
+  let gp = Ffi.slice_ptr(g) as u64
+  sha3(inout st, 72, mp, 32, dk + 2336, 32)
+  give(st, gp, 64)
+  let mut bad: [25]u64 = [0; 25]
+  let mut at = absorb(inout bad, 0, 136, dk + 2368, 32)
+  at = absorb(inout bad, at, 136, ct, CT_LEN)
+  finish(inout bad, at, 136, 0x1f)
+  let mut again: [1088]u8 = [0; 1088]
+  let ap = Ffi.slice_ptr(again) as u64
+  pke_encrypt(ek, mp, gp + 32, ap)
+  let mut differ: u64 = 0
+  for i in 0..136 { differ = differ | (Ffi.read_u64(ct + (8 * i) as u64) ^ Ffi.read_u64(ap + (8 * i) as u64)) }
+  // All ones where the two are the same, 0 where they are not.
+  let mask = ((differ | (0 - differ)) >> 63) - 1
+  for i in 0..4 {
+    Ffi.write_u64(ss + (8 * i) as u64, (Ffi.read_u64(gp + (8 * i) as u64) & mask) | (bad[i] & (mask ^ ONES)))
+  }
+  true
+}
+
+// ---- The exports ----
+
+@export
+pub fn buffer() -> usize with { Alloc, Ffi } {
+  let cur = Ffi.read_u32(KEM_BUF_SLOT) as usize
+  if cur != 0 { return cur }
+  let ptr = __mem_alloc(KEM_ROOM)
+  Ffi.write_u32(KEM_BUF_SLOT, ptr as u32)
+  ptr
+}
+
+/// The seed (d then z, 64 bytes) at 0: the encapsulation key is written at 64 (1184 bytes) and
+/// the decapsulation key at 1248 (2400 bytes).
+@export
+pub fn pair() with { Alloc, Ffi } {
+  let base = buffer() as u64
+  keygen(base, base + 64, base + 1248)
+}
+
+/// The encapsulation key at 0 and the 32 random bytes at 1184: the ciphertext is written at
+/// 1216 (1088 bytes) and the shared key at 2304 (32 bytes). 0 for a key that fails its check.
+@export
+pub fn seal() -> u32 with { Alloc, Ffi } {
+  let base = buffer() as u64
+  if encaps(base, base + 1184, base + 1216, base + 2304) { 1 } else { 0 }
+}
+
+/// The decapsulation key at 0 and the ciphertext at 2400: the shared key is written at 3488
+/// (32 bytes). 0 for a key that fails its check.
+@export
+pub fn open() -> u32 with { Alloc, Ffi } {
+  let base = buffer() as u64
+  if decaps(base, base + 2400, base + 3488) { 1 } else { 0 }
+}
+
+/// Where what is hashed is written: past everything the module itself keeps. The page grows the
+/// memory to hold it and the hash after it.
+@export
+pub fn heap() -> usize with { Alloc, Ffi } {
+  let _room = buffer()
+  let cur = Ffi.read_u32(KEM_HEAP_SLOT) as usize
+  if cur != 0 { return cur }
+  let ptr = __mem_alloc(16)
+  Ffi.write_u32(KEM_HEAP_SLOT, ptr as u32)
+  ptr
+}
+
+/// A hash of the `len` bytes at `heap()`, `out` bytes of it written after them: `kind` 0 SHA3-256,
+/// 1 SHA3-512, 2 SHAKE128, 3 SHAKE256.
+@export
+pub fn digest(kind: u32, len: usize, out: usize) with { Alloc, Ffi } {
+  let base = heap() as u64
+  let rate: usize = if kind == 1 { 72 } else if kind == 2 { 168 } else { 136 }
+  let mut st: [25]u64 = [0; 25]
+  let at = absorb(inout st, 0, rate, base, len)
+  finish(inout st, at, rate, if kind < 2 { 0x06 } else { 0x1f })
+  let mut to = base + (len as u64)
+  let mut left = out
+  while left > rate {
+    give(st, to, rate)
+    keccak(inout st)
+    to = to + (rate as u64)
+    left = left - rate
+  }
+  give(st, to, left)
+}
+
+// (Every `x` up to 2^26, which is more than is ever reduced, and the last there are.)
+test "reductions and Compress are what division gives" {
+  let mut wrong: u32 = 0
+  for x in 0..67108864 { if red(x as u32) != (x as u32) % Q { wrong = wrong + 1 } }
+  for i in 0..65536 {
+    let x = 0xffffffff - (i as u32)
+    if red(x) != x % Q { wrong = wrong + 1 }
+  }
+  for x in 0..3329 {
+    for k in 0..5 {
+      let d: u32 = if k == 0 { 1 } else if k == 1 { 4 } else if k == 2 { 5 } else if k == 3 { 10 } else { 11 }
+      let n = ((x as u32) << d) + 1664
+      if (compress_q(x as u16, d) as u32) != ((n / Q) & ((1 << d) - 1)) { wrong = wrong + 1 }
+    }
+  }
+  check wrong == 0
+}
+
+test "a pair, a sealed key opened, and implicit rejection" {
+  provide { Ffi } {
+    let mut room: [8192]u8 = [0; 8192]
+    let b = Ffi.slice_ptr(room) as u64
+    for i in 0..64 { Ffi.write_u8(b + i as u64, i as u8) }
+    let ek = b + 64
+    let dk = b + 1248
+    let m = b + 3648
+    let ct = b + 3680
+    keygen(b, ek, dk)
+    for i in 0..32 { Ffi.write_u8(m + i as u64, (0xa0 + i) as u8) }
+    check encaps(ek, m, ct, b + 5000)
+    check decaps(dk, ct, b + 5032)
+    let mut diff: u64 = 0
+    for i in 0..4 { diff = diff | (Ffi.read_u64(b + 5000 + (8 * i) as u64) ^ Ffi.read_u64(b + 5032 + (8 * i) as u64)) }
+    check diff == 0
+    Ffi.write_u8(ct, Ffi.read_u8(ct) ^ 1)
+    check decaps(dk, ct, b + 5032)
+    check Ffi.read_u64(b + 5000) != Ffi.read_u64(b + 5032)
+  }
+}

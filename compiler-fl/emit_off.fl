@@ -1,0 +1,1314 @@
+// compiler-fl/emit_off.fl — Worker placement (`find_off`), back-end split (`find_server`),
+// and page caller attribution (`who_on_page`).
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "js.fl" as jsm
+use "model_core.fl" as mc
+use "emit_scan.fl" as es
+
+// ---------------------------------------------------------------------------
+// off_refusal & page_only_call
+// ---------------------------------------------------------------------------
+
+linear struct MsgFix {
+  msg: StrBuf,
+  fix: StrBuf,
+}
+
+impl MsgFix {
+  pub fn drop(move self) with { Alloc } { self.msg.free(); self.fix.free() }
+}
+
+fn has_dot(s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < s.len { if s[i] == 46 { return true }; i = i + 1 }
+  false
+}
+
+fn is_backend_thread(t: u8) -> bool {
+  (t >= 3 && t <= 10) || t == 13 || t == 14 || t == ast::SERVER_OFF
+    || (t >= ast::NATIVE_FN && t <= ast::NATIVE_STOP)
+}
+
+fn off_refusal(a: ast::AstArena, body_id: u32, name: Slice<u8>, shown: Slice<u8>, words: bool) -> MsgFix with { Alloc } {
+  let pass = "pass it in as a parameter"
+  let bi = body_id as usize
+  if bi < a.bodies.len {
+    let items = a.bodies[bi].items
+    let mut i: usize = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len {
+        let it = a.items[iu]
+        if it.kind == ast::IT_STATE && dg::slice_eq(ast::ast_slice(a, it.name), name) {
+          let mut m = StrBuf::new(); m.push_byte(96); m.push_str(name); m.push_str("` is state of the page's, which a worker has none of")
+          return MsgFix { msg: m, fix: mc::sb_of(pass) }
+        }
+        if it.kind == ast::IT_DERIVE && dg::slice_eq(ast::ast_slice(a, it.name), name) {
+          let mut m = StrBuf::new(); m.push_byte(96); m.push_str(name); m.push_str("` is a derive of the page's, which a worker has none of")
+          return MsgFix { msg: m, fix: mc::sb_of(pass) }
+        }
+        if it.kind == ast::IT_RESOURCE && dg::slice_eq(ast::ast_slice(a, it.name), name) {
+          let mut m = StrBuf::new(); m.push_byte(96); m.push_str(name); m.push_str("` is a resource of the page's, which a worker has none of")
+          return MsgFix { msg: m, fix: mc::sb_of(pass) }
+        }
+        if it.kind == ast::IT_FUNC {
+          let fu = it.ref1 as usize
+          if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), name) {
+            let f = a.funcs[fu]
+            if is_backend_thread(f.thread) {
+              let mut m = StrBuf::new(); m.push_byte(96); m.push_str(name); m.push_str("` is the back end's, and a worker does not call the back end")
+              return MsgFix { msg: m, fix: mc::sb_of("call it in the action, and hand the off fn what it answered") }
+            }
+            if !f.is_pure {
+              let mut m = StrBuf::new(); m.push_byte(96); m.push_str(name); m.push_str("` is an action, which changes the page")
+              return MsgFix { msg: m, fix: mc::sb_of("have the off fn give back what the action needs, and call the action with it on the page") }
+            }
+            break
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  let call = has_dot(shown)
+  if words && (dg::slice_eq(name, "fmt") || dg::slice_eq(name, "time")) {
+    return MsgFix {
+      msg: mc::sb_of("that call speaks the language of the app's words, which the page chooses"),
+      fix: mc::sb_of("call it on the page, in the action, with what the off fn gave back"),
+    }
+  }
+  if dg::slice_eq(name, "csv") || dg::slice_eq(name, "xlsx") || dg::slice_eq(name, "img")
+    || dg::slice_eq(name, "pdf") || dg::slice_eq(name, "scan") || dg::slice_eq(name, "syntax")
+    || dg::slice_eq(name, "font") || dg::slice_eq(name, "vid") || dg::slice_eq(name, "aud")
+    || dg::slice_eq(name, "gl")
+  {
+    return MsgFix {
+      msg: mc::sb_of("that call runs in the page's worker pool, which an off fn is not handed"),
+      fix: mc::sb_of("call it from the action (it already runs off the page) and hand the off fn what it gave"),
+    }
+  }
+  if dg::slice_eq(name, "sql") || dg::slice_eq(name, "proc") || dg::slice_eq(name, "tcp")
+    || dg::slice_eq(name, "ws") || dg::slice_eq(name, "jobs") || dg::slice_eq(name, "webhook")
+  {
+    return MsgFix {
+      msg: mc::sb_of("that call is the back end's"),
+      fix: mc::sb_of("call it in a `server fn`, and hand the off fn what it gave"),
+    }
+  }
+  if call {
+    return MsgFix {
+      msg: mc::sb_of("that call needs the page"),
+      fix: mc::sb_of("call it in the action, and hand the off fn what it gave"),
+    }
+  }
+  MsgFix { msg: mc::sb_of("a worker has nothing of that name"), fix: mc::sb_of(pass) }
+}
+
+fn page_only_call_expr(a: ast::AstArena, eid: u32, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return StrBuf::new() }
+  let u = eid as usize
+  if u >= a.exprs.len { return StrBuf::new() }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+      let m = ast::ast_slice(a, a.exprs[cu].text)
+      let ru = a.exprs[cu].a as usize
+      if ru < a.exprs.len && a.exprs[ru].kind == ast::EX_ID {
+        let ns = ast::ast_slice(a, a.exprs[ru].text)
+        if dg::slice_eq(ns, "fs") && (dg::slice_eq(m, "pick") || dg::slice_eq(m, "pickMany") || dg::slice_eq(m, "pickFolder") || dg::slice_eq(m, "save")) {
+          let mut s = StrBuf::new(); s.push_str(ns); s.push_byte(46); s.push_str(m)
+          return s
+        }
+      }
+    }
+    let r = page_only_call_expr(a, e.a, depth + 1)
+    if r.len() > 0 { return r }
+    r.free()
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let r2 = page_only_call_expr(a, ast::ast_id_at(a, e.list, i), depth + 1)
+      if r2.len() > 0 { return r2 }
+      r2.free()
+      i = i + 1
+    }
+    return StrBuf::new()
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        let r = page_only_call_expr(a, a.tpl_elems[ti].expr, depth + 1)
+        if r.len() > 0 { return r }
+        r.free()
+      }
+      i = i + 1
+    }
+    return StrBuf::new()
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD
+    || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    return page_only_call_expr(a, e.a, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    let r1 = page_only_call_expr(a, e.a, depth + 1)
+    if r1.len() > 0 { return r1 }
+    r1.free()
+    return page_only_call_expr(a, e.b, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    let r1 = page_only_call_expr(a, e.a, depth + 1)
+    if r1.len() > 0 { return r1 }
+    r1.free()
+    let r2 = page_only_call_expr(a, e.b, depth + 1)
+    if r2.len() > 0 { return r2 }
+    r2.free()
+    return page_only_call_expr(a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let r = page_only_call_expr(a, ast::ast_id_at(a, e.list, i), depth + 1)
+      if r.len() > 0 { return r }
+      r.free()
+      i = i + 1
+    }
+    return StrBuf::new()
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len {
+        let r = page_only_call_expr(a, a.obj_fields[fi].val, depth + 1)
+        if r.len() > 0 { return r }
+        r.free()
+      }
+      i = i + 1
+    }
+    return StrBuf::new()
+  }
+  if e.kind == ast::EX_BLOCK { return page_only_call_stmts(a, e.list, depth + 1) }
+  StrBuf::new()
+}
+
+fn page_only_call_stmts(a: ast::AstArena, ss: ast::ListRef, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 64 { return StrBuf::new() }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        let r = page_only_call_expr(a, s.expr1, depth + 1)
+        if r.len() > 0 { return r }
+        r.free()
+      } else if s.kind == ast::ST_ASSIGN {
+        let r1 = page_only_call_expr(a, s.expr1, depth + 1)
+        if r1.len() > 0 { return r1 }
+        r1.free()
+        let r2 = page_only_call_expr(a, s.expr2, depth + 1)
+        if r2.len() > 0 { return r2 }
+        r2.free()
+      } else if s.kind == ast::ST_IF {
+        let r1 = page_only_call_expr(a, s.expr1, depth + 1)
+        if r1.len() > 0 { return r1 }
+        r1.free()
+        let r2 = page_only_call_stmts(a, s.body1, depth + 1)
+        if r2.len() > 0 { return r2 }
+        r2.free()
+        if s.has_else {
+          let r3 = page_only_call_stmts(a, s.body2, depth + 1)
+          if r3.len() > 0 { return r3 }
+          r3.free()
+        }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        let r1 = page_only_call_expr(a, s.expr1, depth + 1)
+        if r1.len() > 0 { return r1 }
+        r1.free()
+        let r2 = page_only_call_stmts(a, s.body1, depth + 1)
+        if r2.len() > 0 { return r2 }
+        r2.free()
+      } else if s.kind == ast::ST_ATOMIC {
+        let r = page_only_call_stmts(a, s.body1, depth + 1)
+        if r.len() > 0 { return r }
+        r.free()
+      }
+    }
+    i = i + 1
+  }
+  StrBuf::new()
+}
+
+// ---------------------------------------------------------------------------
+// find_off
+// ---------------------------------------------------------------------------
+
+linear struct FreeAt {
+  name: StrBuf,
+  line: u32,
+  col: u32,
+  shown: StrBuf,
+}
+
+impl FreeAt {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.shown.free() }
+}
+
+linear struct OffFnInfo {
+  name: StrBuf,
+  free: Buf<StrBuf>,
+  has_loops: bool,
+  thread: u8,
+  pos_line: u32,
+  pos_col: u32,
+  holds: bool,
+  at: Buf<FreeAt>,
+}
+
+impl OffFnInfo {
+  pub fn drop(move self) with { Alloc } {
+    self.name.free(); self.free.free(); self.at.free()
+  }
+}
+
+fn free_at_has(xs: Slice<FreeAt>, name: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].name.as_slice(), name) { return true }; i = i + 1 }
+  false
+}
+
+fn free_at_find(xs: Slice<FreeAt>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].name.as_slice(), name) { return i as i64 }; i = i + 1 }
+  -1
+}
+
+fn free_at_add(inout xs: Buf<FreeAt>, name: Slice<u8>, line: u32, col: u32, shown: Slice<u8>) with { Alloc } {
+  if free_at_has(xs.as_slice(), name) { return }
+  xs.push(FreeAt { name: mc::sb_of(name), line: line, col: col, shown: mc::sb_of(shown) })
+}
+
+fn walk_off_expr(a: ast::AstArena, eid: u32, own: Slice<StrBuf>, inout free: Buf<StrBuf>, inout at: Buf<FreeAt>, depth: usize) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_MEMBER {
+    let ou = e.a as usize
+    if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID {
+      let n = ast::ast_slice(a, a.exprs[ou].text)
+      if !mc::strbuf_has(own, n) && !free_at_has(at.as_slice(), n) {
+        let mut sh = StrBuf::new(); sh.push_str(n); sh.push_byte(46); sh.push_str(ast::ast_slice(a, e.text))
+        free_at_add(inout at, n, a.exprs[ou].pos_line, a.exprs[ou].pos_col, sh.as_slice())
+        sh.free()
+      }
+    }
+    walk_off_expr(a, e.a, own, inout free, inout at, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if !mc::strbuf_has(own, n) {
+      let _ = es::strset_add(inout free, n)
+      free_at_add(inout at, n, e.pos_line, e.pos_col, n)
+    }
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        walk_off_expr(a, a.tpl_elems[ti].expr, own, inout free, inout at, depth + 1)
+      }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED
+    || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    walk_off_expr(a, e.a, own, inout free, inout at, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    walk_off_expr(a, e.a, own, inout free, inout at, depth + 1)
+    walk_off_expr(a, e.b, own, inout free, inout at, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_COND {
+    walk_off_expr(a, e.a, own, inout free, inout at, depth + 1)
+    walk_off_expr(a, e.b, own, inout free, inout at, depth + 1)
+    walk_off_expr(a, e.c, own, inout free, inout at, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_CALL {
+    walk_off_expr(a, e.a, own, inout free, inout at, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      walk_off_expr(a, ast::ast_id_at(a, e.list, i), own, inout free, inout at, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      walk_off_expr(a, ast::ast_id_at(a, e.list, i), own, inout free, inout at, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { walk_off_expr(a, a.obj_fields[fi].val, own, inout free, inout at, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_BLOCK { walk_off_stmts(a, e.list, own, inout free, inout at, depth + 1) }
+}
+
+fn walk_off_stmts(a: ast::AstArena, ss: ast::ListRef, own: Slice<StrBuf>, inout free: Buf<StrBuf>, inout at: Buf<FreeAt>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        walk_off_expr(a, s.expr1, own, inout free, inout at, depth + 1)
+      } else if s.kind == ast::ST_ASSIGN {
+        walk_off_expr(a, s.expr1, own, inout free, inout at, depth + 1)
+        walk_off_expr(a, s.expr2, own, inout free, inout at, depth + 1)
+      } else if s.kind == ast::ST_IF {
+        walk_off_expr(a, s.expr1, own, inout free, inout at, depth + 1)
+        walk_off_stmts(a, s.body1, own, inout free, inout at, depth + 1)
+        if s.has_else { walk_off_stmts(a, s.body2, own, inout free, inout at, depth + 1) }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        walk_off_expr(a, s.expr1, own, inout free, inout at, depth + 1)
+        walk_off_stmts(a, s.body1, own, inout free, inout at, depth + 1)
+      } else if s.kind == ast::ST_ATOMIC {
+        walk_off_stmts(a, s.body1, own, inout free, inout at, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn is_base_known(n: Slice<u8>) -> bool {
+  tb::is_global(n) || dg::slice_eq(n, "uid") || dg::slice_eq(n, "now") || dg::slice_eq(n, "log")
+    || dg::slice_eq(n, "asset") || dg::slice_eq(n, "toast") || dg::slice_eq(n, "copy")
+    || dg::slice_eq(n, "bytes") || dg::slice_eq(n, "focus") || dg::slice_eq(n, "scroll")
+    || dg::slice_eq(n, "fail") || dg::slice_eq(n, "env") || dg::slice_eq(n, "secret")
+    || dg::slice_eq(n, "changed") || dg::slice_eq(n, "emit") || dg::slice_eq(n, "emitTo")
+}
+
+fn is_pages_thread(t: u8) -> bool { t <= 2 || t == 11 || t == 12 }
+
+fn body_owns_name(a: ast::AstArena, body_id: u32, word: Slice<u8>) -> bool {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_STATE || it.kind == ast::IT_DERIVE || it.kind == ast::IT_RESOURCE {
+        if dg::slice_eq(ast::ast_slice(a, it.name), word) { return true }
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), word) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn body_has_reader_writer_shape(a: ast::AstArena, body_id: u32) -> bool {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_SHAPE {
+      let nm = ast::ast_slice(a, a.items[iu].name)
+      if dg::slice_eq(nm, "reader") || dg::slice_eq(nm, "writer") { return true }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn params_hold_file(a: ast::AstArena, params: ast::ListRef, rw_shape: bool) -> bool {
+  if rw_shape { return false }
+  let mut i: usize = 0
+  while i < params.len as usize {
+    let pi = (params.off as usize) + i
+    if pi < a.params.len && a.params[pi].ty != ast::NO_ID {
+      let tu = a.params[pi].ty as usize
+      if tu < a.tys.len && a.tys[tu].kind == ast::TY_NAME {
+        let tn = ast::ast_slice(a, a.tys[tu].name)
+        if dg::slice_eq(tn, "reader") || dg::slice_eq(tn, "writer") { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn find_fn_place(a: ast::AstArena, body_id: u32, name: Slice<u8>) -> u8 {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return 0 }
+  let fp = a.bodies[bi].fn_places
+  let mut i: usize = 0
+  while i < fp.len as usize {
+    let fi = (fp.off as usize) + i
+    if fi < a.fn_places.len && dg::slice_eq(ast::ast_slice(a, a.fn_places[fi].name), name) {
+      return a.fn_places[fi].place + 10
+    }
+    i = i + 1
+  }
+  0
+}
+
+fn info_all_free_ok(info: OffFnInfo, extra_known: Slice<StrBuf>, able: Slice<StrBuf>) -> bool {
+  let mut i: usize = 0
+  while i < info.free.len {
+    let n = info.free[i].as_slice()
+    if !is_base_known(n) && !mc::strbuf_has(extra_known, n) && !mc::strbuf_has(able, n) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn info_any_free_in(info: OffFnInfo, set: Slice<StrBuf>) -> bool {
+  let mut i: usize = 0
+  while i < info.free.len {
+    if mc::strbuf_has(set, info.free[i].as_slice()) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn info_collect_bad(info: OffFnInfo, extra_known: Slice<StrBuf>, able: Slice<StrBuf>) -> Buf<StrBuf> with { Alloc } {
+  let mut bad = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < info.free.len {
+    let n = info.free[i].as_slice()
+    if !is_base_known(n) && !mc::strbuf_has(extra_known, n) && !mc::strbuf_has(able, n) {
+      let _ = es::strset_add(inout bad, n)
+    }
+    i = i + 1
+  }
+  es::strbuf_sort(inout bad)
+  bad
+}
+
+fn info_copy_able_frees(info: OffFnInfo, able: Slice<StrBuf>, inout dst: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < info.free.len {
+    let n = info.free[i].as_slice()
+    if mc::strbuf_has(able, n) { let _ = es::strset_add(inout dst, n) }
+    i = i + 1
+  }
+}
+
+fn info_lookup_at(info: OffFnInfo, name: Slice<u8>, def_line: u32, inout shown: StrBuf) -> u32 with { Alloc } {
+  let ai = free_at_find(info.at.as_slice(), name)
+  if ai >= 0 {
+    let au = ai as usize
+    if au < info.at.len {
+      shown.push_str(info.at[au].shown.as_slice())
+      return info.at[au].line
+    }
+  }
+  shown.push_str(name)
+  def_line
+}
+
+fn strbuf_remove(inout xs: Buf<StrBuf>, target: Slice<u8>) with { Alloc } {
+  let mut i: usize = 0
+  while i < xs.len {
+    if dg::slice_eq(xs[i].as_slice(), target) {
+      let last = xs.len - 1
+      if i != last && last < xs.len {
+        let tmp = mc::sb_of(xs[last].as_slice())
+        xs[i].clear(); xs[i].push_str(tmp.as_slice())
+        tmp.free()
+      }
+      match xs.pop() { Some(v) => v.free(), None => {} }
+      return
+    }
+    i = i + 1
+  }
+}
+
+pub linear struct OffResult {
+  pub off: Buf<StrBuf>,
+  pub sent: Buf<StrBuf>,
+  pub kept: Buf<StrBuf>,
+}
+
+impl OffResult {
+  pub fn drop(move self) with { Alloc } {
+    self.off.free(); self.sent.free(); self.kept.free()
+  }
+}
+
+pub fn find_off(a: ast::AstArena, body_id: u32, back: Slice<StrBuf>, inout errs: dg::DiagList) -> OffResult with { Alloc } {
+  let mut out = OffResult { off: Buf<StrBuf>::new(), sent: Buf<StrBuf>::new(), kept: Buf<StrBuf>::new() }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return out }
+  let items = a.bodies[bi].items
+  let rw_shape = body_has_reader_writer_shape(a, body_id)
+  let words = a.bodies[bi].words.len > 0
+
+  let mut fs = Buf<OffFnInfo>::new()
+  defer { fs.free() }
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && a.funcs[fu].is_pure {
+        let f = a.funcs[fu]
+        let nm = ast::ast_slice(a, f.name)
+        let holds = params_hold_file(a, f.params, rw_shape)
+        if f.thread == 1 && holds {
+          let mut msg = StrBuf::new()
+          msg.push_byte(96); msg.push_str(nm)
+          msg.push_str("` runs in a worker, and is handed a reader or a writer, which stays where it was opened")
+          dg::err_at(inout errs, dg::pos_new(f.pos_line, f.pos_col), "H410", msg.as_slice(),
+            "hand it the file (a path, or a file picked unread) and open it there: fs.open(f)?")
+          msg.free()
+        }
+        let own = es::declared(a, f.params, f.body)
+        let mut free = Buf<StrBuf>::new()
+        let mut at = Buf<FreeAt>::new()
+        walk_off_stmts(a, f.body, own.as_slice(), inout free, inout at, 0)
+        own.free()
+        let th = if f.thread == 0 { find_fn_place(a, body_id, nm) } else { f.thread }
+        fs.push(OffFnInfo {
+          name: mc::sb_of(nm),
+          free: free,
+          has_loops: es::loops(a, f.body, 0),
+          thread: th,
+          pos_line: f.pos_line,
+          pos_col: f.pos_col,
+          holds: holds,
+          at: at,
+        })
+      }
+    }
+    i = i + 1
+  }
+
+  // Pass 1: able before crypto/files/worker_parts
+  let empty_extra = Buf<StrBuf>::new()
+  defer { empty_extra.free() }
+  let mut before_crypto = Buf<StrBuf>::new()
+  defer { before_crypto.free() }
+  i = 0
+  while i < fs.len {
+    if is_pages_thread(fs[i].thread) { let _ = es::strset_add(inout before_crypto, fs[i].name.as_slice()) }
+    i = i + 1
+  }
+  let mut guard: usize = 0
+  while guard < 256 {
+    let before = before_crypto.len
+    let mut fi: usize = 0
+    while fi < fs.len {
+      if !info_all_free_ok(fs[fi], empty_extra.as_slice(), before_crypto.as_slice()) {
+        strbuf_remove(inout before_crypto, fs[fi].name.as_slice())
+      }
+      fi = fi + 1
+    }
+    if before_crypto.len == before { break }
+    guard = guard + 1
+  }
+
+  // Pass 2: extra_known for explicit `off fn`
+  let mut extra = Buf<StrBuf>::new()
+  defer { extra.free() }
+  if !body_owns_name(a, body_id, "crypto") { let _ = es::strset_add(inout extra, "crypto") }
+  if !body_owns_name(a, body_id, "fs") { let _ = es::strset_add(inout extra, "fs") }
+  if !body_owns_name(a, body_id, "zip") { let _ = es::strset_add(inout extra, "zip") }
+  if !body_owns_name(a, body_id, "tar") { let _ = es::strset_add(inout extra, "tar") }
+  if !body_owns_name(a, body_id, "html") { let _ = es::strset_add(inout extra, "html") }
+  if !body_owns_name(a, body_id, "richtext") { let _ = es::strset_add(inout extra, "richtext") }
+  if !body_owns_name(a, body_id, "search") { let _ = es::strset_add(inout extra, "search") }
+  let mut pi: usize = 0
+  while pi < es::worker_part_count() {
+    let wns = es::worker_part_ns(pi)
+    if !body_owns_name(a, body_id, wns) && !(words && (dg::slice_eq(wns, "fmt") || dg::slice_eq(wns, "time"))) {
+      let _ = es::strset_add(inout extra, wns)
+    }
+    pi = pi + 1
+  }
+
+  let mut able = Buf<StrBuf>::new()
+  defer { able.free() }
+  i = 0
+  while i < fs.len {
+    if is_pages_thread(fs[i].thread) { let _ = es::strset_add(inout able, fs[i].name.as_slice()) }
+    i = i + 1
+  }
+  guard = 0
+  while guard < 256 {
+    let before = able.len
+    let mut fi: usize = 0
+    while fi < fs.len {
+      if !info_all_free_ok(fs[fi], extra.as_slice(), able.as_slice()) {
+        strbuf_remove(inout able, fs[fi].name.as_slice())
+      }
+      fi = fi + 1
+    }
+    if able.len == before { break }
+    guard = guard + 1
+  }
+
+  // Page-only calls inside `off fn` (H410)
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && a.funcs[fu].is_pure && a.funcs[fu].thread == 1 {
+        let f = a.funcs[fu]
+        let call = page_only_call_stmts(a, f.body, 0)
+        if call.len() > 0 {
+          let mut msg = StrBuf::new()
+          msg.push_byte(96); msg.push_str(ast::ast_slice(a, f.name))
+          msg.push_str("` runs in a worker, which has no window, and `")
+          msg.push_str(call.as_slice()); msg.push_str("` needs one")
+          dg::err_at(inout errs, dg::pos_new(f.pos_line, f.pos_col), "H410", msg.as_slice(),
+            "call it in an action of the page, and hand the off fn what it gave: a file picked unread goes to a worker as it is")
+          msg.free()
+        }
+        call.free()
+      }
+    }
+    i = i + 1
+  }
+
+  // Diagnose `off fn`s that cannot leave (H244 / H084)
+  i = 0
+  while i < fs.len {
+    if fs[i].thread == 1 && !mc::strbuf_has(able.as_slice(), fs[i].name.as_slice()) {
+      let bad = info_collect_bad(fs[i], extra.as_slice(), able.as_slice())
+      if bad.len > 0 {
+        let bad0 = bad[0].as_slice()
+        // Check extern js without `off`
+        let mut js_file = StrBuf::new()
+        let mut ii: usize = 0
+        while ii < items.len as usize {
+          let iu = ast::ast_id_at(a, items, ii) as usize
+          if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+            let fu = a.items[iu].ref1 as usize
+            if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), bad0) {
+              let jm = jsm::of_body(a, a.funcs[fu].body)
+              if jm.ok && !jm.off { js_file.push_str(ast::ast_slice(a, jm.file)) }
+              break
+            }
+          }
+          ii = ii + 1
+        }
+        if js_file.len() > 0 {
+          let mut msg = StrBuf::new()
+          msg.push_byte(96); msg.push_str(fs[i].name.as_slice()); msg.push_str("` runs in a worker, and `")
+          msg.push_str(bad0); msg.push_str("` is of `extern js \""); msg.push_str(js_file.as_slice()); msg.push_str("\"`, which runs on the page")
+          let mut fix = StrBuf::new()
+          fix.push_str("if the file touches no page (no `document`, no `window`), say so: `extern js \"")
+          fix.push_str(js_file.as_slice()); fix.push_str("\" off`; else make `"); fix.push_str(fs[i].name.as_slice()); fix.push_str("` a `main fn`")
+          dg::err_at(inout errs, dg::pos_new(fs[i].pos_line, fs[i].pos_col), "H244", msg.as_slice(), fix.as_slice())
+          msg.free(); fix.free(); js_file.free(); bad.free()
+          i = i + 1
+          continue
+        }
+        js_file.free()
+
+        // Follow call chain to the non-worker symbol
+        let mut path = StrBuf::new()
+        let mut cur_idx = i
+        let mut seen = Buf<StrBuf>::new()
+        seen.push(mc::sb_of(fs[i].name.as_slice()))
+        let mut last_name = StrBuf::new()
+        let mut last_shown = StrBuf::new()
+        let mut chain_steps: usize = 0
+        while chain_steps < 64 && cur_idx < fs.len {
+          let cbad = info_collect_bad(fs[cur_idx], extra.as_slice(), able.as_slice())
+          if cbad.len == 0 { cbad.free(); break }
+          let first = mc::sb_of(cbad[0].as_slice())
+          cbad.free()
+          let mut shown = StrBuf::new()
+          let p_line = info_lookup_at(fs[cur_idx], first.as_slice(), fs[cur_idx].pos_line, inout shown)
+          let mut a_fn = false
+          let mut k: usize = 0
+          while k < items.len as usize {
+            let iu = ast::ast_id_at(a, items, k) as usize
+            if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+              let fu = a.items[iu].ref1 as usize
+              if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), first.as_slice()) { a_fn = true; break }
+            }
+            k = k + 1
+          }
+          if path.len() > 0 { path.push_str(", which ") }
+          if a_fn || has_dot(shown.as_slice()) { path.push_str("calls `") } else { path.push_str("reads `") }
+          path.push_str(shown.as_slice()); path.push_str("` (line "); path.push_u64(p_line as u64); path.push_byte(41)
+
+          let mut next_idx: i64 = -1
+          k = 0
+          while k < fs.len {
+            if dg::slice_eq(fs[k].name.as_slice(), first.as_slice())
+              && is_pages_thread(fs[k].thread) && !mc::strbuf_has(seen.as_slice(), first.as_slice())
+            {
+              next_idx = k as i64; break
+            }
+            k = k + 1
+          }
+          if next_idx >= 0 {
+            seen.push(mc::sb_of(first.as_slice()))
+            cur_idx = next_idx as usize
+            first.free(); shown.free()
+          } else {
+            last_name.clear(); last_name.push_str(first.as_slice())
+            last_shown.clear(); last_shown.push_str(shown.as_slice())
+            first.free(); shown.free()
+            break
+          }
+          chain_steps = chain_steps + 1
+        }
+        seen.free()
+        let mf = if last_name.len() > 0 {
+          off_refusal(a, body_id, last_name.as_slice(), last_shown.as_slice(), words)
+        } else {
+          MsgFix { msg: mc::sb_of("it cannot be reached from a worker"), fix: mc::sb_of("pass it in as a parameter") }
+        }
+        let mut msg = StrBuf::new()
+        msg.push_str("`off fn "); msg.push_str(fs[i].name.as_slice()); msg.push_str("` ")
+        msg.push_str(path.as_slice()); msg.push_str(": "); msg.push_str(mf.msg.as_slice())
+        dg::err_at(inout errs, dg::pos_new(fs[i].pos_line, fs[i].pos_col), "H084", msg.as_slice(), mf.fix.as_slice())
+        msg.free(); mf.drop(); path.free(); last_name.free(); last_shown.free()
+      }
+      bad.free()
+    }
+    i = i + 1
+  }
+
+  // Heavy functions fixed point
+  let mut heavy = Buf<StrBuf>::new()
+  defer { heavy.free() }
+  i = 0
+  while i < fs.len {
+    if fs[i].has_loops || fs[i].thread == 1 || fs[i].thread == 11 || mc::strbuf_has(fs[i].free.as_slice(), fs[i].name.as_slice()) {
+      let _ = es::strset_add(inout heavy, fs[i].name.as_slice())
+    }
+    i = i + 1
+  }
+  guard = 0
+  while guard < 256 {
+    let before = heavy.len
+    i = 0
+    while i < fs.len {
+      if info_any_free_in(fs[i], heavy.as_slice()) {
+        let _ = es::strset_add(inout heavy, fs[i].name.as_slice())
+      }
+      i = i + 1
+    }
+    if heavy.len == before { break }
+    guard = guard + 1
+  }
+
+  // Partition leaves -> off / kept
+  let mut needed = Buf<StrBuf>::new()
+  defer { needed.free() }
+  i = 0
+  while i < fs.len {
+    let nm = fs[i].name.as_slice()
+    let th = fs[i].thread
+    let leaves = (mc::strbuf_has(before_crypto.as_slice(), nm) || (th == 1 && mc::strbuf_has(able.as_slice(), nm)))
+      && mc::strbuf_has(heavy.as_slice(), nm)
+      && !fs[i].holds
+      && (th < 3 || th == 11 || th == 12)
+      && !mc::strbuf_has(back, nm)
+    if leaves {
+      if th == 2 || th == 12 {
+        out.kept.push(mc::sb_of(nm))
+      } else {
+        let _ = es::strset_add(inout out.off, nm)
+        let _ = es::strset_add(inout needed, nm)
+      }
+    }
+    i = i + 1
+  }
+  guard = 0
+  while guard < 256 {
+    let before = needed.len
+    i = 0
+    while i < fs.len {
+      if mc::strbuf_has(needed.as_slice(), fs[i].name.as_slice()) {
+        info_copy_able_frees(fs[i], able.as_slice(), inout needed)
+      }
+      i = i + 1
+    }
+    if needed.len == before { break }
+    guard = guard + 1
+  }
+  i = 0
+  while i < fs.len {
+    if mc::strbuf_has(needed.as_slice(), fs[i].name.as_slice()) {
+      out.sent.push(mc::sb_of(fs[i].name.as_slice()))
+    }
+    i = i + 1
+  }
+  out
+}
+
+// ---------------------------------------------------------------------------
+// find_server & who_on_page
+// ---------------------------------------------------------------------------
+
+pub linear struct ServerSplit {
+  pub servers: Buf<StrBuf>,
+  pub only: Buf<StrBuf>,
+  pub needed: Buf<StrBuf>,
+  pub limbo: Buf<StrBuf>,
+}
+
+impl ServerSplit {
+  pub fn drop(move self) with { Alloc } {
+    self.servers.free(); self.only.free(); self.needed.free(); self.limbo.free()
+  }
+}
+
+fn comp_used_ids(a: ast::AstArena, body_id: u32, inout used: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  es::node_ids(a, a.bodies[bi].view, inout used, depth + 1)
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_STATE { es::collect_expr_ids(a, it.ref2, inout used, depth + 1) }
+      else if it.kind == ast::IT_DERIVE { es::collect_expr_ids(a, it.ref1, inout used, depth + 1) }
+      else if it.kind == ast::IT_RESOURCE { es::collect_expr_ids(a, it.ref2, inout used, depth + 1) }
+      else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len { es::collect_stmts_ids(a, a.funcs[fu].body, inout used, depth + 1) }
+      } else if it.kind == ast::IT_COMPONENT {
+        comp_used_ids(a, it.ref1, inout used, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn pos_in(xs: Slice<dg::Pos>, line: u32, col: u32) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i].line == line && xs[i].col == col { return true }; i = i + 1 }
+  false
+}
+
+fn walk_server_free_expr(a: ast::AstArena, eid: u32, own: Slice<StrBuf>, inout words: Buf<dg::Pos>, inout free: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_CALL {
+    if e.list.len == 1 {
+      let cu = e.a as usize
+      let a0 = ast::ast_id_at(a, e.list, 0) as usize
+      if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER && dg::slice_eq(ast::ast_slice(a, a.exprs[cu].text), "as")
+        && a0 < a.exprs.len && a.exprs[a0].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[a0].text), "me")
+      {
+        words.push(dg::pos_new(a.exprs[a0].pos_line, a.exprs[a0].pos_col))
+      }
+    }
+    walk_server_free_expr(a, e.a, own, inout words, inout free, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      walk_server_free_expr(a, ast::ast_id_at(a, e.list, i), own, inout words, inout free, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if !mc::strbuf_has(own, n) && !pos_in(words.as_slice(), e.pos_line, e.pos_col) {
+      let _ = es::strset_add(inout free, n)
+    }
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        walk_server_free_expr(a, a.tpl_elems[ti].expr, own, inout words, inout free, depth + 1)
+      }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD
+    || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    walk_server_free_expr(a, e.a, own, inout words, inout free, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    walk_server_free_expr(a, e.a, own, inout words, inout free, depth + 1)
+    walk_server_free_expr(a, e.b, own, inout words, inout free, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_COND {
+    walk_server_free_expr(a, e.a, own, inout words, inout free, depth + 1)
+    walk_server_free_expr(a, e.b, own, inout words, inout free, depth + 1)
+    walk_server_free_expr(a, e.c, own, inout words, inout free, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      walk_server_free_expr(a, ast::ast_id_at(a, e.list, i), own, inout words, inout free, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { walk_server_free_expr(a, a.obj_fields[fi].val, own, inout words, inout free, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_BLOCK { walk_server_free_stmts(a, e.list, own, inout words, inout free, depth + 1) }
+}
+
+fn walk_server_free_stmts(a: ast::AstArena, ss: ast::ListRef, own: Slice<StrBuf>, inout words: Buf<dg::Pos>, inout free: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        walk_server_free_expr(a, s.expr1, own, inout words, inout free, depth + 1)
+      } else if s.kind == ast::ST_ASSIGN {
+        walk_server_free_expr(a, s.expr1, own, inout words, inout free, depth + 1)
+        walk_server_free_expr(a, s.expr2, own, inout words, inout free, depth + 1)
+      } else if s.kind == ast::ST_IF {
+        walk_server_free_expr(a, s.expr1, own, inout words, inout free, depth + 1)
+        walk_server_free_stmts(a, s.body1, own, inout words, inout free, depth + 1)
+        if s.has_else { walk_server_free_stmts(a, s.body2, own, inout words, inout free, depth + 1) }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        walk_server_free_expr(a, s.expr1, own, inout words, inout free, depth + 1)
+        walk_server_free_stmts(a, s.body1, own, inout words, inout free, depth + 1)
+      } else if s.kind == ast::ST_ATOMIC {
+        walk_server_free_stmts(a, s.body1, own, inout words, inout free, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+linear struct FnFreeEntry {
+  name: StrBuf,
+  free: Buf<StrBuf>,
+}
+
+impl FnFreeEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.free.free() }
+}
+
+fn ff_find(xs: Slice<FnFreeEntry>, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].name.as_slice(), name) { return i as i64 }; i = i + 1 }
+  -1
+}
+
+fn ff_extend_plain(e: FnFreeEntry, plain: Slice<StrBuf>, inout dst: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < e.free.len {
+    let n = e.free[i].as_slice()
+    if mc::strbuf_has(plain, n) { let _ = es::strset_add(inout dst, n) }
+    i = i + 1
+  }
+}
+
+fn ff_extend_all(e: FnFreeEntry, inout dst: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < e.free.len { let _ = es::strset_add(inout dst, e.free[i].as_slice()); i = i + 1 }
+}
+
+fn ff_first_bad_page(e: FnFreeEntry, pages: Slice<StrBuf>, models: Slice<StrBuf>) -> StrBuf with { Alloc } {
+  let mut bad = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < e.free.len {
+    let n = e.free[i].as_slice()
+    if mc::strbuf_has(pages, n) && !mc::strbuf_has(models, n) { let _ = es::strset_add(inout bad, n) }
+    i = i + 1
+  }
+  es::strbuf_sort(inout bad)
+  let out = if bad.len > 0 { mc::sb_of(bad[0].as_slice()) } else { StrBuf::new() }
+  bad.free()
+  out
+}
+
+pub fn find_server(a: ast::AstArena, body_id: u32, inout errs: dg::DiagList) -> ServerSplit with { Alloc } {
+  let mut out = ServerSplit {
+    servers: Buf<StrBuf>::new(),
+    only: Buf<StrBuf>::new(),
+    needed: Buf<StrBuf>::new(),
+    limbo: Buf<StrBuf>::new(),
+  }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return out }
+  let items = a.bodies[bi].items
+
+  let mut frees = Buf<FnFreeEntry>::new()
+  defer { frees.free() }
+  let mut pages = Buf<StrBuf>::new()
+  defer { pages.free() }
+  let mut plain = Buf<StrBuf>::new()
+  defer { plain.free() }
+  let mut used = Buf<StrBuf>::new()
+  defer { used.free() }
+  let mut models = Buf<StrBuf>::new()
+  defer { models.free() }
+  let mut has_server_model = false
+
+  es::node_ids(a, a.bodies[bi].view, inout used, 0)
+
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_MODEL {
+        let mu = it.ref1 as usize
+        if mu < a.models.len {
+          let _ = es::strset_add(inout models, ast::ast_slice(a, a.models[mu].name))
+          if !a.models[mu].is_local { has_server_model = true }
+        }
+      } else if it.kind == ast::IT_STREAM {
+        has_server_model = true
+      } else if it.kind == ast::IT_DERIVE {
+        if !ast::is_constant(a, it.ref1, 0) {
+          let _ = es::strset_add(inout pages, ast::ast_slice(a, it.name))
+          es::collect_expr_ids(a, it.ref1, inout used, 0)
+        }
+      } else if it.kind == ast::IT_STATE || it.kind == ast::IT_RESOURCE {
+        let _ = es::strset_add(inout pages, ast::ast_slice(a, it.name))
+        es::collect_expr_ids(a, it.ref2, inout used, 0)
+      } else if it.kind == ast::IT_COMPONENT {
+        let _ = es::strset_add(inout pages, ast::ast_slice(a, it.name))
+        comp_used_ids(a, it.ref1, inout used, 0)
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len {
+          let f = a.funcs[fu]
+          let nm = ast::ast_slice(a, f.name)
+          let own = es::declared(a, f.params, f.body)
+          let mut words = Buf<dg::Pos>::new()
+          let mut free = Buf<StrBuf>::new()
+          walk_server_free_stmts(a, f.body, own.as_slice(), inout words, inout free, 0)
+          own.free(); words.free()
+          if f.thread >= 3 {
+            let _ = es::strset_add(inout out.servers, nm)
+          } else if f.is_pure {
+            let _ = es::strset_add(inout plain, nm)
+          } else {
+            let _ = es::strset_add(inout pages, nm)
+            let mut k: usize = 0
+            while k < free.len { let _ = es::strset_add(inout used, free[k].as_slice()); k = k + 1 }
+          }
+          frees.push(FnFreeEntry { name: mc::sb_of(nm), free: free })
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  if out.servers.len == 0 && !has_server_model { return out }
+
+  // Back end needed fixed point
+  i = 0
+  while i < out.servers.len { let _ = es::strset_add(inout out.needed, out.servers[i].as_slice()); i = i + 1 }
+  let mut guard: usize = 0
+  while guard < 256 {
+    let before = out.needed.len
+    let mut k: usize = 0
+    while k < out.needed.len {
+      let fi = ff_find(frees.as_slice(), out.needed[k].as_slice())
+      if fi >= 0 {
+        let fu = fi as usize
+        if fu < frees.len {
+          ff_extend_plain(frees[fu], plain.as_slice(), inout out.needed)
+        }
+      }
+      k = k + 1
+    }
+    if out.needed.len == before { break }
+    guard = guard + 1
+  }
+
+  // H090: back end may not read the page
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len {
+        let f = a.funcs[fu]
+        let nm = ast::ast_slice(a, f.name)
+        if mc::strbuf_has(out.needed.as_slice(), nm) {
+          let fi = ff_find(frees.as_slice(), nm)
+          if fi >= 0 {
+            let fiu = fi as usize
+            if fiu < frees.len {
+              let b = ff_first_bad_page(frees[fiu], pages.as_slice(), models.as_slice())
+              if b.len() > 0 {
+                let mut what = StrBuf::new()
+                if mc::strbuf_has(out.servers.as_slice(), nm) {
+                  what.push_str("a `server fn` runs on the back end, where the page's `")
+                  what.push_str(b.as_slice()); what.push_str("` is not")
+                } else {
+                  what.push_byte(96); what.push_str(nm)
+                  what.push_str("` is used by a `server fn`, so it runs on the back end, where the page's `")
+                  what.push_str(b.as_slice()); what.push_str("` is not")
+                }
+                dg::err_at(inout errs, dg::pos_new(f.pos_line, f.pos_col), "H090", what.as_slice(), "pass it in as a parameter")
+                what.free()
+              }
+              b.free()
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  // What the page reaches, fn by fn
+  guard = 0
+  while guard < 256 {
+    let before = used.len
+    let mut k: usize = 0
+    while k < plain.len {
+      if mc::strbuf_has(used.as_slice(), plain[k].as_slice()) {
+        let fi = ff_find(frees.as_slice(), plain[k].as_slice())
+        if fi >= 0 {
+          let fiu = fi as usize
+          if fiu < frees.len { ff_extend_all(frees[fiu], inout used) }
+        }
+      }
+      k = k + 1
+    }
+    if used.len == before { break }
+    guard = guard + 1
+  }
+
+  i = 0
+  while i < out.needed.len {
+    let n = mc::sb_of(out.needed[i].as_slice())
+    if !mc::strbuf_has(out.servers.as_slice(), n.as_slice()) && !mc::strbuf_has(used.as_slice(), n.as_slice()) {
+      let _ = es::strset_add(inout out.only, n.as_slice())
+    }
+    n.free()
+    i = i + 1
+  }
+  i = 0
+  while i < plain.len {
+    let n = plain[i].as_slice()
+    if !mc::strbuf_has(used.as_slice(), n) && !mc::strbuf_has(out.needed.as_slice(), n) {
+      let _ = es::strset_add(inout out.limbo, n)
+      let _ = es::strset_add(inout out.only, n)
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn who_on_page(a: ast::AstArena, body_id: u32, f: Slice<u8>) -> StrBuf with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return StrBuf::new() }
+  let mut ids = Buf<StrBuf>::new()
+  es::node_ids(a, a.bodies[bi].view, inout ids, 0)
+  let in_view = mc::strbuf_has(ids.as_slice(), f)
+  ids.free()
+  if in_view { return mc::sb_of("the page's markup") }
+
+  let items = a.bodies[bi].items
+  let mut by_fn = StrBuf::new()
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_STATE || it.kind == ast::IT_DERIVE || it.kind == ast::IT_RESOURCE {
+        let eid = if it.kind == ast::IT_DERIVE { it.ref1 } else { it.ref2 }
+        let mut eids = Buf<StrBuf>::new()
+        es::collect_expr_ids(a, eid, inout eids, 0)
+        let hit = mc::strbuf_has(eids.as_slice(), f)
+        eids.free()
+        if hit {
+          by_fn.free()
+          let mut s = StrBuf::new(); s.push_byte(96); s.push_str(ast::ast_slice(a, it.name)); s.push_byte(96)
+          return s
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        let mut cids = Buf<StrBuf>::new()
+        comp_used_ids(a, it.ref1, inout cids, 0)
+        let hit = mc::strbuf_has(cids.as_slice(), f)
+        cids.free()
+        if hit {
+          by_fn.free()
+          let mut s = StrBuf::new(); s.push_str("the component `"); s.push_str(ast::ast_slice(a, it.name)); s.push_byte(96)
+          return s
+        }
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && a.funcs[fu].thread < 3 {
+          let nm = ast::ast_slice(a, a.funcs[fu].name)
+          if !dg::slice_eq(nm, f) {
+            let mut sids = Buf<StrBuf>::new()
+            es::collect_stmts_ids(a, a.funcs[fu].body, inout sids, 0)
+            let hit = mc::strbuf_has(sids.as_slice(), f)
+            sids.free()
+            if hit {
+              if !a.funcs[fu].is_pure {
+                by_fn.free()
+                let mut s = StrBuf::new(); s.push_str("the action `"); s.push_str(nm); s.push_byte(96)
+                return s
+              }
+              if by_fn.len() == 0 {
+                by_fn.push_str("the fn `"); by_fn.push_str(nm); by_fn.push_str("`, which the page uses")
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  by_fn
+}

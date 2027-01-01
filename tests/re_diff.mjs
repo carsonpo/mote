@@ -1,6 +1,6 @@
 // `re` against JavaScript's RegExp on thousands of random patterns and texts:
 // Mote's runtime part RE (and INF) as the compiler ships it, over the engine's
-// wasm built here from batteries/re with rustc, beside what the runtime did
+// wasm (build/wasm/re.wasm), beside what the runtime did
 // before (the host's RegExp), call by call: test, find, all, at, from,
 // replace, split. Only patterns both engines run, and texts without
 // characters beyond U+FFFF unless the flags have "u" (without it JavaScript
@@ -22,21 +22,16 @@ const root = join(here, "..");
 const count = Number(process.argv[2] ?? 5000);
 let seed = Number(process.argv[3] ?? 12345);
 
-// The engine, built as compiler/build.rs builds it.
+// The engine, as ./build.sh leaves it.
 mkdirSync(join(here, "out"), { recursive: true });
-const wasm = join(here, "out", "re.wasm");
-execFileSync("rustc", [
-  "--target", "wasm32-unknown-unknown", "--crate-type", "cdylib", "--edition", "2021",
-  "-C", "opt-level=s", "-C", "lto=fat", "-C", "panic=abort", "-C", "strip=symbols", "-C", "debuginfo=0",
-  "-A", "dead_code", "--crate-name", "re", "-o", wasm, join(root, "batteries/re/lib.rs"),
-]);
+const wasm = join(root, "build/wasm/re.wasm");
 const REW = deflateRawSync(readFileSync(wasm), { level: 9 }).toString("base64");
 
 // The runtime's parts, as the compiler writes them.
-const mote = process.env.MOTE_BIN || join(root, "compiler/target/debug/mote");
+const mote = process.env.MOTE_BIN || join(root, "build/mote");
 const env = { ...process.env, MOTE_RUNTIME: join(root, "runtime") };
 const part = (name) => execFileSync(mote, ["runtime", name], { env }).toString();
-const RE = new Function("REW", `${part("INF")}\n${part("RE")}\nreturn RE;`)(REW);
+const RE = new Function("REW", `${part("INF")}\n${part("RE")}\n${part("REI")}\nreturn RE;`)(REW);
 
 // What the runtime did before: the host's RegExp.
 const old = (() => {

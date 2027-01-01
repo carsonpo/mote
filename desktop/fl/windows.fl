@@ -1,0 +1,623 @@
+// desktop/fl/windows.fl — Windows native shell backend using Win32 + WebView2, which is COM: an object is the
+// address of a table of functions. `WebView2Loader.dll` is loaded from
+// beside the program; the files of an app come from a server on 127.0.0.1 in this process.
+
+use "std/fs.fl"
+use "std/net.fl"
+use "std/string.fl"
+use "./config.fl" as cfg
+use "./host.fl" as host
+use "./json.fl" as json
+use "./proc_win.fl" as proc
+use "./updater.fl" as upd
+
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetModuleHandleW")
+extern "C" fn w_module(name: u64) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("LoadLibraryW")
+extern "C" fn w_load(name: u64) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "kernel32")
+@link_name("GetProcAddress")
+extern "C" fn w_proc(module: u64, name: u64) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "ole32")
+@link_name("CoInitializeEx")
+extern "C" fn w_com_init(reserved: u64, how: u32) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "ole32")
+@link_name("CoTaskMemFree")
+extern "C" fn w_com_free(p: u64) with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("RegisterClassExW")
+extern "C" fn w_class(wc: u64) -> u16 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("CreateWindowExW")
+extern "C" fn w_window(ex: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("ShowWindow")
+extern "C" fn w_show(hwnd: u64, how: i32) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("DefWindowProcW")
+extern "C" fn w_default(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("GetMessageW")
+extern "C" fn w_get_message(msg: u64, hwnd: u64, min: u32, max: u32) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("TranslateMessage")
+extern "C" fn w_translate(msg: u64) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("DispatchMessageW")
+extern "C" fn w_dispatch(msg: u64) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("PostQuitMessage")
+extern "C" fn w_quit(code: i32) with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("SetWindowTextW")
+extern "C" fn w_set_title(hwnd: u64, text: u64) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("GetClientRect")
+extern "C" fn w_client_rect(hwnd: u64, rect: u64) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("SetWindowLongPtrW")
+extern "C" fn w_set_long(hwnd: u64, which: i32, v: u64) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "user32")
+@link_name("GetWindowLongPtrW")
+extern "C" fn w_get_long(hwnd: u64, which: i32) -> u64 with { Ffi }
+@cfg(windows)
+@link(lib = "comdlg32")
+@link_name("GetOpenFileNameW")
+extern "C" fn w_open_name(ofn: u64) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "comdlg32")
+@link_name("GetSaveFileNameW")
+extern "C" fn w_save_name(ofn: u64) -> i32 with { Ffi }
+@cfg(windows)
+@link(lib = "shell32")
+@link_name("ShellExecuteW")
+extern "C" fn w_shell(hwnd: u64, op: u64, file: u64, params: u64, dir: u64, show: i32) -> u64 with { Ffi }
+
+// What the callbacks share (u64 cells of a zeroed block).
+const W_WINDOW: u64 = 0
+const W_CONTROLLER: u64 = 1
+const W_WEBVIEW: u64 = 2
+const W_HOST: u64 = 3
+const W_START: u64 = 4
+const W_BOOT: u64 = 5
+const W_VERSION: u64 = 6
+const W_UPDATE_URL: u64 = 7
+const W_UPDATE_PK: u64 = 8
+const W_PEND_URL: u64 = 9
+const W_PEND_SHA: u64 = 10
+
+const SW_SHOW: i32 = 5
+const GWLP_USERDATA: i32 = -21
+const E_NOINTERFACE: i32 = -2147467262
+
+// The places in the tables of WebView2's objects (WebView2.h; 0 to 2 are IUnknown's in each).
+const ADD_REF: u64 = 1
+const ENV_CREATE_CONTROLLER: u64 = 3
+const CTRL_PUT_BOUNDS: u64 = 6
+const CTRL_GET_WEBVIEW: u64 = 25
+const WV_NAVIGATE: u64 = 5
+const WV_ADD_SCRIPT: u64 = 27
+const WV_EXECUTE: u64 = 29
+const WV_ADD_MESSAGE: u64 = 34
+const ARGS_GET_STRING: u64 = 5
+
+/// The function at place `slot` in the table of the object at `this`.
+fn method(this: u64, slot: u64) -> u64 with { Ffi } { Ffi.read_u64(Ffi.read_u64(this) + slot * 8) }
+
+// ---- The handlers WebView2 calls: `{ table, state }`, kept for good ----
+
+/// Only what it is: IUnknown, or one of the three handlers.
+fn is_ours(iid: u64) -> bool with { Ffi } {
+  let a = Ffi.read_u64(iid)
+  let b = Ffi.read_u64(iid + 8)
+  // {00000000-0000-0000-C000-000000000046}
+  if a == 0 && b == 0x46000000000000C0 { return true }
+  // {4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D}, {6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}, {57213F19-00E6-49FA-8E07-898EA01ECBD2}
+  (a == 0x4BD2C9D84E8A3389 && b == 0x4DC16CEE4F12B5B6)
+    || (a == 0x4260C9B76C4819F3 && b == 0x8CF6E7BDF5C92781)
+    || (a == 0x49FA00E657213F19 && b == 0xD2CB1EA08E89078E)
+}
+
+@cfg(windows)
+extern "C" fn com_query(this: u64, iid: u64, out: u64) -> i32 {
+  provide { Ffi } {
+    if out == 0 { return E_NOINTERFACE }
+    if iid != 0 && is_ours(iid) { Ffi.write_u64(out, this); return 0 }
+    Ffi.write_u64(out, 0)
+    E_NOINTERFACE
+  }
+}
+
+@cfg(windows)
+extern "C" fn com_add_ref(this: u64) -> u32 { 2 }
+
+@cfg(windows)
+extern "C" fn com_release(this: u64) -> u32 { 1 }
+
+@cfg(windows)
+fn handler(invoke: u64, st: u64) -> u64 with { Ffi } {
+  let h = cfg::heap_alloc_bytes(48)
+  cfg::slot_set_u64(h, 0, h + 16)
+  cfg::slot_set_u64(h, 1, st)
+  cfg::slot_set_u64(h, 2, Ffi.fn_ptr(com_query))
+  cfg::slot_set_u64(h, 3, Ffi.fn_ptr(com_add_ref))
+  cfg::slot_set_u64(h, 4, Ffi.fn_ptr(com_release))
+  cfg::slot_set_u64(h, 5, invoke)
+  h
+}
+
+@cfg(windows)
+fn keep(this: u64) with { Ffi } {
+  let f = method(this, ADD_REF) as extern "C" fn(u64) -> u32
+  let _ = f(this)
+}
+
+/// Gives the page the whole inside of the window.
+@cfg(windows)
+fn fit(st: u64) with { Ffi, Alloc } {
+  let ctrl = cfg::slot_get_u64(st, W_CONTROLLER)
+  if ctrl == 0 { return }
+  let rc = Buf<u8>::zeros(16)
+  let _ = w_client_rect(cfg::slot_get_u64(st, W_WINDOW), Ffi.buf_ptr(rc))
+  // (The convention of Windows passes a RECT, as all of more than 8 bytes, by its address.)
+  let put = method(ctrl, CTRL_PUT_BOUNDS) as extern "C" fn(u64, u64) -> i32
+  let _ = put(ctrl, Ffi.buf_ptr(rc))
+  rc.free()
+}
+
+@cfg(windows)
+extern "C" fn on_environment(this: u64, hr: i32, env: u64) -> i32 {
+  provide { Ffi } {
+    if hr < 0 || env == 0 { return hr }
+    let st = cfg::slot_get_u64(this, 1)
+    let create = method(env, ENV_CREATE_CONTROLLER) as extern "C" fn(u64, u64, u64) -> i32
+    create(env, cfg::slot_get_u64(st, W_WINDOW), handler(Ffi.fn_ptr(on_controller), st))
+  }
+}
+
+@cfg(windows)
+extern "C" fn on_controller(this: u64, hr: i32, ctrl: u64) -> i32 {
+  provide { Alloc, Ffi } {
+    if hr < 0 || ctrl == 0 { return hr }
+    let st = cfg::slot_get_u64(this, 1)
+    cfg::slot_set_u64(st, W_CONTROLLER, ctrl)
+    keep(ctrl)
+    fit(st)
+    let cell = Buf<u8>::zeros(8)
+    let get = method(ctrl, CTRL_GET_WEBVIEW) as extern "C" fn(u64, u64) -> i32
+    let got = get(ctrl, Ffi.buf_ptr(cell))
+    let wv = Ffi.read_u64(Ffi.buf_ptr(cell))
+    Ffi.write_u64(Ffi.buf_ptr(cell), 0)
+    if got < 0 || wv == 0 { cell.free(); return 0 }
+    cfg::slot_set_u64(st, W_WEBVIEW, wv)
+    keep(wv)
+
+    let boot = cfg::slot_get_str(st, W_BOOT)
+    let bw = proc::wide(boot.as_slice())
+    boot.free()
+    let add_script = method(wv, WV_ADD_SCRIPT) as extern "C" fn(u64, u64, u64) -> i32
+    let _ = add_script(wv, Ffi.buf_ptr(bw), 0)
+    bw.free()
+
+    let add_message = method(wv, WV_ADD_MESSAGE) as extern "C" fn(u64, u64, u64) -> i32
+    let _ = add_message(wv, handler(Ffi.fn_ptr(on_message), st), Ffi.buf_ptr(cell))
+    cell.free()
+
+    let start = cfg::slot_get_str(st, W_START)
+    let sw = proc::wide(start.as_slice())
+    start.free()
+    let navigate = method(wv, WV_NAVIGATE) as extern "C" fn(u64, u64) -> i32
+    let _ = navigate(wv, Ffi.buf_ptr(sw))
+    sw.free()
+    0
+  }
+}
+
+@cfg(windows)
+extern "C" fn on_message(this: u64, sender: u64, args: u64) -> i32 {
+  provide { Alloc, Clock, Env, Fs, Ffi } {
+    if args == 0 { return 0 }
+    let st = cfg::slot_get_u64(this, 1)
+    let cell = Buf<u8>::zeros(8)
+    let get = method(args, ARGS_GET_STRING) as extern "C" fn(u64, u64) -> i32
+    let got = get(args, Ffi.buf_ptr(cell))
+    let p = Ffi.read_u64(Ffi.buf_ptr(cell))
+    cell.free()
+    if got < 0 || p == 0 { return 0 }
+    let raw = proc::narrow(p)
+    w_com_free(p)
+    defer { raw.free() }
+    let doc = match json::parse(raw.as_slice()) {
+      Ok(d) => d,
+      Err(e) => { e.free(); return 0 }
+    }
+    defer { doc.free() }
+    let root = doc.root()
+    let id = json::f64_to_u64(doc.f64_or(root, "id", 0.0))
+    let cmd = doc.str_or(root, "cmd", "")
+    let mut ok = true
+    let reply = command(st, doc, doc.get(root, "payload"), cmd, inout ok)
+    let wv = cfg::slot_get_u64(st, W_WEBVIEW)
+    if id != 0 && wv != 0 {
+      let js = cfg::reply_script(id, ok, reply.as_slice())
+      let jw = proc::wide(js.as_slice())
+      js.free()
+      let run_js = method(wv, WV_EXECUTE) as extern "C" fn(u64, u64, u64) -> i32
+      let _ = run_js(wv, Ffi.buf_ptr(jw), 0)
+      jw.free()
+    }
+    reply.free()
+    0
+  }
+}
+
+// ---- What a page asks for ----
+
+@cfg(windows)
+fn shell_open(win: u64, file: Slice<u8>, params: Slice<u8>) with { Ffi, Alloc } {
+  let op = proc::wide("open")
+  let f = proc::wide(file)
+  let a = proc::wide(params)
+  let _ = w_shell(win, Ffi.buf_ptr(op), Ffi.buf_ptr(f), if params.len > 0 { Ffi.buf_ptr(a) } else { 0 }, 0, SW_SHOW)
+  op.free(); f.free(); a.free()
+}
+
+/// OPENFILENAMEW (152 bytes).
+@cfg(windows)
+fn ask_name(win: u64, names: Buf<u8>, title: Buf<u8>, flags: u32, save: bool) -> bool with { Ffi, Alloc } {
+  let ofn = Buf<u8>::zeros(152)
+  let o = Ffi.buf_ptr(ofn)
+  Ffi.write_u32(o, 152)
+  Ffi.write_u64(o + 8, win)
+  Ffi.write_u64(o + 48, Ffi.buf_ptr(names))
+  Ffi.write_u32(o + 56, (names.len / 2) as u32)
+  Ffi.write_u64(o + 88, Ffi.buf_ptr(title))
+  Ffi.write_u32(o + 96, flags)
+  let chosen = if save { w_save_name(o) } else { w_open_name(o) }
+  ofn.free()
+  chosen != 0
+}
+
+@cfg(windows)
+fn command(st: u64, doc: json::JDoc, payload: u32, cmd: Slice<u8>, inout ok_out: bool) -> StrBuf with { Env, Fs, Ffi, Alloc } {
+  ok_out = true
+  let win = cfg::slot_get_u64(st, W_WINDOW)
+  if cfg::slice_eq(cmd, "setTitle") {
+    if let Some(t) = doc.get_str2(payload, "value", "title") {
+      let tw = proc::wide(t)
+      let _ = w_set_title(win, Ffi.buf_ptr(tw))
+      tw.free()
+    }
+    return StrBuf::from_slice("null")
+  }
+  if cfg::slice_eq(cmd, "setBadge") { return StrBuf::from_slice("null") }
+  if cfg::slice_eq(cmd, "openFile") {
+    let names = Buf<u8>::zeros(65536)
+    let title = proc::wide(doc.str_or(payload, "title", "Open File"))
+    // OFN_EXPLORER | OFN_FILEMUSTEXIST, and OFN_ALLOWMULTISELECT
+    let chosen = ask_name(win, names, title, 0x81000 | (if doc.flag(payload, "multiple") { 0x200 } else { 0 }), false)
+    title.free()
+    let mut out = StrBuf::from_slice("null")
+    if chosen {
+      // One is a path. More than one are their folder and then their names, each with a zero at its end.
+      out.clear()
+      out.push_byte(91)
+      let mut at = Ffi.buf_ptr(names)
+      let first = proc::narrow(at)
+      at = at + proc::wide_len(at) * 2 + 2
+      if proc::wide_len(at) == 0 { json::push_str_json(inout out, first.as_slice()) }
+      while proc::wide_len(at) > 0 {
+        let name = proc::narrow(at)
+        let mut full = StrBuf::from_slice(first.as_slice())
+        if !str_ends_with(first.as_slice(), "\\") { full.push_byte(92) }
+        full.push_str(name.as_slice())
+        if out.len() > 1 { out.push_byte(44) }
+        json::push_str_json(inout out, full.as_slice())
+        full.free(); name.free()
+        at = at + proc::wide_len(at) * 2 + 2
+      }
+      first.free()
+      out.push_byte(93)
+    }
+    names.free()
+    return out
+  }
+  if cfg::slice_eq(cmd, "saveFile") {
+    let mut names = Buf<u8>::zeros(8192)
+    if let Some(dn) = doc.get_str(payload, "defaultName") {
+      let dw = proc::wide(dn)
+      let mut i: usize = 0
+      while i < dw.len && i + 2 < names.len { names[i] = dw[i]; i = i + 1 }
+      dw.free()
+    }
+    let title = proc::wide(doc.str_or(payload, "title", "Save File"))
+    // OFN_EXPLORER | OFN_OVERWRITEPROMPT
+    let chosen = ask_name(win, names, title, 0x80002, true)
+    title.free()
+    let mut out = StrBuf::from_slice("null")
+    if chosen {
+      let name = proc::narrow(Ffi.buf_ptr(names))
+      out.clear()
+      json::push_str_json(inout out, name.as_slice())
+      name.free()
+    }
+    names.free()
+    return out
+  }
+  if cfg::slice_eq(cmd, "reveal") {
+    if let Some(p) = doc.get_str(payload, "path") {
+      let mut a = StrBuf::from_slice("/select,\"")
+      a.push_str(p); a.push_byte(34)
+      shell_open(win, "explorer.exe", a.as_slice())
+      a.free()
+    }
+    return StrBuf::from_slice("null")
+  }
+  if cfg::slice_eq(cmd, "openExternal") {
+    let url = match doc.get_str2(payload, "value", "url") { Some(s) => s, None => "" }
+    if !(cfg::is_web_url(url) || cfg::slice_starts_with(url, "mailto:")) {
+      ok_out = false
+      return json::json_str("desktop.openExternal only allows http://, https://, or mailto: URLs")
+    }
+    shell_open(win, url, "")
+    return StrBuf::from_slice("null")
+  }
+  if cfg::slice_eq(cmd, "checkUpdate") {
+    let ver = cfg::slot_get_str(st, W_VERSION)
+    let uurl = cfg::slot_get_str(st, W_UPDATE_URL)
+    let upk = cfg::slot_get_str(st, W_UPDATE_PK)
+    defer { ver.free(); uurl.free(); upk.free() }
+    let m = upd::check_update(ver.as_slice(), uurl.as_slice(), upk.as_slice())
+    if !m.ok {
+      ok_out = false
+      let out = json::json_str(m.err_msg.as_slice())
+      m.drop()
+      return out
+    }
+    if !m.has_update { m.drop(); return StrBuf::from_slice("null") }
+    cfg::slot_set_str(st, W_PEND_URL, m.url.as_slice())
+    cfg::slot_set_str(st, W_PEND_SHA, m.sha256_hex.as_slice())
+    let out = upd::manifest_to_json(m.version.as_slice(), m.url.as_slice(), m.sha256_hex.as_slice(), m.notes.as_slice())
+    m.drop()
+    return out
+  }
+  if cfg::slice_eq(cmd, "installUpdate") {
+    let purl = cfg::slot_get_str(st, W_PEND_URL)
+    let psha = cfg::slot_get_str(st, W_PEND_SHA)
+    defer { purl.free(); psha.free() }
+    match upd::install_update(purl.as_slice(), psha.as_slice()) {
+      Ok(b) => { return StrBuf::from_slice(if b { "true" } else { "false" }) }
+      Err(e) => {
+        ok_out = false
+        let out = json::json_str(e.as_slice())
+        e.free()
+        return out
+      }
+    }
+  }
+  ok_out = false
+  let mut msg = StrBuf::from_slice("desktop.")
+  msg.push_str(cmd); msg.push_str(" not supported on this platform yet")
+  let out = json::json_str(msg.as_slice())
+  msg.free()
+  out
+}
+
+// ---- The files of the app ----
+
+/// The path in the first line of a request (`GET /a?b HTTP/1.1`), without what follows `?`.
+fn asked_path(req: Slice<u8>) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < req.len && req[i] != 32 && req[i] != 10 { i = i + 1 }
+  while i < req.len && req[i] == 32 { i = i + 1 }
+  let from = i
+  while i < req.len && req[i] != 32 && req[i] != 13 && req[i] != 10 && req[i] != 63 { i = i + 1 }
+  if from < i && i <= req.len { req[from..i] } else { "/" }
+}
+
+/// `arg`: a block with the connection and the folder.
+@cfg(windows)
+extern "C" fn file_thread(arg: u64) -> u64 {
+  provide { Alloc, Fs, Net, Ffi } {
+    let fd = cfg::slot_get_u64(arg, 0) as i32
+    let dir = cfg::slot_get_str(arg, 1)
+    cfg::slot_clear_str(arg, 1)
+    cfg::heap_free(arg)
+    let mut req = Buf<u8>::with_cap(4096)
+    while req.len < 65536 && !cfg::slice_contains(req.as_slice(), "\r\n\r\n") {
+      match tcp_read_some(fd, inout req, 4096) {
+        Ok(n) => { if n == 0 { break } }
+        Err(_) => { break }
+      }
+    }
+    if req.len > 0 {
+      let r = cfg::resolve_web_asset(dir.as_slice(), asked_path(req.as_slice()))
+      let mut h = StrBuf::from_slice("HTTP/1.1 ")
+      h.push_str(if r.status == 200 { "200 OK" } else if r.status == 403 { "403 Forbidden" } else { "404 Not Found" })
+      h.push_str("\r\nContent-Type: "); h.push_str(r.mime.as_slice())
+      h.push_str("\r\nContent-Length: "); h.push_u64(r.body.len as u64)
+      h.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+      match tcp_write_all(fd, h.as_slice()) { Ok(_) => { let _ = tcp_write_all(fd, r.body.as_slice()) }, Err(_) => {} }
+      h.free(); r.drop()
+    }
+    let _ = tcp_close(fd)
+    req.free(); dir.free()
+    0
+  }
+}
+
+/// Takes connections, each answered on a thread of its own. `arg`: a block with what listens and the folder.
+@cfg(windows)
+extern "C" fn listen_thread(arg: u64) -> u64 {
+  provide { Alloc, Net, Ffi } {
+    let fd = cfg::slot_get_u64(arg, 0) as i32
+    let dir = cfg::slot_get_str(arg, 1)
+    while true {
+      match tcp_accept_fd(fd) {
+        Ok(c) => {
+          let b = cfg::heap_alloc_bytes(16)
+          cfg::slot_set_u64(b, 0, c as u64)
+          cfg::slot_set_str(b, 1, dir.as_slice())
+          if !proc::thread(file_thread, b) { cfg::slot_clear_str(b, 1); cfg::heap_free(b); let _ = tcp_close(c) }
+        }
+        Err(_) => { break }
+      }
+    }
+    dir.free()
+    0
+  }
+}
+
+@cfg(windows)
+fn serve_files(dir: Slice<u8>) -> Result<StrBuf, StrBuf> with { Net, Ffi, Alloc } {
+  match tcp_bind_loopback(0) {
+    Ok(b) => {
+      let arg = cfg::heap_alloc_bytes(16)
+      cfg::slot_set_u64(arg, 0, b.fd as u64)
+      cfg::slot_set_str(arg, 1, dir)
+      let _ = proc::thread(listen_thread, arg)
+      let mut u = StrBuf::from_slice("http://127.0.0.1:")
+      u.push_u64(b.port as u64); u.push_byte(47)
+      Ok(u)
+    }
+    Err(_) => Err(proc::error_text("mote-desktop: failed to bind loopback: ", proc::errno()))
+  }
+}
+
+// ---- The window ----
+
+@cfg(windows)
+fn stop_host(st: u64) with { Clock, Ffi, Alloc } {
+  let pid = cfg::slot_get_u64(st, W_HOST) as i32
+  cfg::slot_set_u64(st, W_HOST, 0)
+  if pid > 0 { host::host_shutdown_pid(pid) }
+}
+
+@cfg(windows)
+extern "C" fn window_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 {
+  provide { Alloc, Clock, Ffi } {
+    // WM_SIZE
+    if msg == 5 {
+      let st = w_get_long(hwnd, GWLP_USERDATA)
+      if st != 0 { fit(st) }
+      return 0
+    }
+    // WM_DESTROY
+    if msg == 2 {
+      let st = w_get_long(hwnd, GWLP_USERDATA)
+      if st != 0 { stop_host(st) }
+      w_quit(0)
+      return 0
+    }
+    w_default(hwnd, msg, w, l)
+  }
+}
+
+@cfg(windows)
+pub fn run(c: cfg::Config) -> Result<bool, StrBuf> with { Env, Fs, Net, Clock, Ffi, Alloc } {
+  let mut start = StrBuf::new()
+  defer { start.free() }
+  if c.has_dev_url { start.push_str(c.dev_url.as_slice()) }
+  else if c.has_web_dir {
+    match serve_files(c.web_dir.as_slice()) {
+      Ok(u) => { start.push_str(u.as_slice()); u.free() }
+      Err(e) => { return Err(e) }
+    }
+  } else { return Err(StrBuf::from_slice("mote-desktop: missing web directory or dev URL")) }
+
+  let _ = w_com_init(0, 2) // COINIT_APARTMENTTHREADED
+  // (Before there is a window: without WebView2 there is nothing to show in it.)
+  let ln = proc::wide("WebView2Loader.dll")
+  let loader = w_load(Ffi.buf_ptr(ln))
+  ln.free()
+  if loader == 0 {
+    return Err(StrBuf::from_slice("mote-desktop: WebView2Loader.dll not found beside the executable (install Microsoft Edge WebView2 Runtime)"))
+  }
+  let pn = cfg::cstr_from_slice("CreateCoreWebView2EnvironmentWithOptions")
+  let create_p = w_proc(loader, Ffi.buf_ptr(pn))
+  pn.free()
+  if create_p == 0 {
+    return Err(StrBuf::from_slice("mote-desktop: CreateCoreWebView2EnvironmentWithOptions missing in WebView2Loader.dll"))
+  }
+
+  let st = cfg::heap_alloc_bytes(128)
+  cfg::slot_set_u64(st, W_HOST, c.host_pid as u64)
+  cfg::slot_set_str(st, W_START, start.as_slice())
+  let boot = cfg::build_bootstrap_script(c, "windows", false)
+  cfg::slot_set_str(st, W_BOOT, boot.as_slice())
+  boot.free()
+  cfg::slot_set_str(st, W_VERSION, c.version.as_slice())
+  if c.has_update_url { cfg::slot_set_str(st, W_UPDATE_URL, c.update_url.as_slice()) }
+  if c.has_update_pubkey { cfg::slot_set_str(st, W_UPDATE_PK, c.update_pubkey.as_slice()) }
+
+  let inst = w_module(0)
+  let class = proc::wide("MoteDesktopWindow")
+  let title = proc::wide(c.title.as_slice())
+  // WNDCLASSEXW (80 bytes)
+  let wc = Buf<u8>::zeros(80)
+  let wp = Ffi.buf_ptr(wc)
+  Ffi.write_u32(wp, 80)
+  Ffi.write_u64(wp + 8, Ffi.fn_ptr(window_proc))
+  Ffi.write_u64(wp + 24, inst)
+  Ffi.write_u64(wp + 64, Ffi.buf_ptr(class))
+  let _ = w_class(wp)
+  // WS_OVERLAPPEDWINDOW | WS_VISIBLE, where Windows puts it (CW_USEDEFAULT)
+  let at: i32 = -2147483648
+  let hwnd = w_window(0, Ffi.buf_ptr(class), Ffi.buf_ptr(title), 0x10CF0000, at, at, json::f64_to_i32(c.width), json::f64_to_i32(c.height), 0, 0, inst, 0)
+  wc.free(); class.free(); title.free()
+  if hwnd == 0 { return Err(StrBuf::from_slice("mote-desktop: CreateWindowExW failed")) }
+  cfg::slot_set_u64(st, W_WINDOW, hwnd)
+  let _ = w_set_long(hwnd, GWLP_USERDATA, st)
+  let _ = w_show(hwnd, SW_SHOW)
+
+  let create = create_p as extern "C" fn(u64, u64, u64, u64) -> i32
+  let hr = create(0, 0, 0, handler(Ffi.fn_ptr(on_environment), st))
+  if hr < 0 {
+    stop_host(st)
+    let mut m = StrBuf::from_slice("mote-desktop: CreateCoreWebView2EnvironmentWithOptions failed (0x")
+    let hex: Slice<u8> = "0123456789abcdef"
+    let mut k: u32 = 32
+    while k > 0 {
+      k = k - 4
+      let d = (((hr as u32) >> k) & 15) as usize
+      if d < hex.len { m.push_byte(hex[d]) }
+    }
+    m.push_byte(41)
+    return Err(m)
+  }
+  // MSG (48 bytes)
+  let msg = Buf<u8>::zeros(48)
+  while w_get_message(Ffi.buf_ptr(msg), 0, 0, 0) > 0 {
+    let _ = w_translate(Ffi.buf_ptr(msg))
+    let _ = w_dispatch(Ffi.buf_ptr(msg))
+  }
+  msg.free()
+  stop_host(st)
+  Ok(true)
+}
+
+test "the path a request asks for" {
+  check cfg::slice_eq(asked_path("GET /a/b.js?v=1 HTTP/1.1\r\n"), "/a/b.js")
+  check cfg::slice_eq(asked_path("GET / HTTP/1.1\r\n"), "/")
+  check cfg::slice_eq(asked_path("GET\r\n"), "/")
+  check cfg::slice_eq(asked_path(""), "/")
+}

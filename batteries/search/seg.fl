@@ -1,0 +1,1055 @@
+// Search segment ("MSE1") builder, zero-copy linear-memory reader, cursor, and merger.
+
+use "pkg:rt/num.fl"
+use "./text.fl" as text
+
+pub const HEAD: usize = 48
+pub const MOST_FIELDS: usize = 8
+
+// ---- Little-endian & varint helpers ----
+
+pub fn push_u16_le(inout o: Buf<u8>, v: u32) with { Alloc } {
+  o.push((v & 0xff) as u8)
+  o.push(((v >> 8) & 0xff) as u8)
+}
+
+pub fn push_u32_le(inout o: Buf<u8>, v: u32) with { Alloc } {
+  o.push((v & 0xff) as u8)
+  o.push(((v >> 8) & 0xff) as u8)
+  o.push(((v >> 16) & 0xff) as u8)
+  o.push(((v >> 24) & 0xff) as u8)
+}
+
+pub fn push_u64_le(inout o: Buf<u8>, v: u64) with { Alloc } {
+  push_u32_le(inout o, (v & 0xffffffff) as u32)
+  push_u32_le(inout o, ((v >> 32) & 0xffffffff) as u32)
+}
+
+pub fn set_u32_le(inout o: Buf<u8>, at: usize, v: u32) {
+  let i1 = at + 1
+  let i2 = at + 2
+  let i3 = at + 3
+  if at < o.len && i1 < o.len && i2 < o.len && i3 < o.len {
+    o[at] = (v & 0xff) as u8
+    o[i1] = ((v >> 8) & 0xff) as u8
+    o[i2] = ((v >> 16) & 0xff) as u8
+    o[i3] = ((v >> 24) & 0xff) as u8
+  }
+}
+
+pub fn slice_u32_le(d: Slice<u8>, at: usize) -> Option<u32> {
+  if at <= d.len && at + 4 <= d.len {
+    return Option::Some(d.load_u32_le(at))
+  }
+  Option::None
+}
+
+@inline
+pub fn put_var(inout o: Buf<u8>, v: u32) with { Alloc } {
+  if v < 0x80 { o.push(v as u8) } else { put_long(inout o, v) }
+}
+
+fn put_long(inout o: Buf<u8>, v_in: u32) with { Alloc } {
+  let mut v = v_in & 0xffffffff
+  while v >= 0x80 {
+    o.push(((v & 0x7f) | 0x80) as u8)
+    v = v >> 7
+  }
+  o.push(v as u8)
+}
+
+// ---- Zero-copy linear-memory segment reader (via Ffi.read_u8/u16/u32) ----
+
+pub struct Seg {
+  pub ok: bool,
+  pub base: u64,
+  pub len: usize,
+  pub n: usize,
+  pub t: usize,
+  pub f: usize,
+  pub ids: usize,
+  pub id_text: usize,
+  pub lengths: usize,
+  pub sorted: usize,
+  pub dir: usize,
+  pub term_text: usize,
+  pub post: usize,
+  pub fields_off: usize,
+}
+
+// (A segment's numbers are 32 bits, and so is what is worked out from them: a place past the end
+// of that begins again, as it does in the module this was first written for.)
+@inline
+pub fn low32(at: usize) -> usize { at & 0xffffffff }
+
+@inline
+pub fn seg_u8(s: Seg, at_in: usize) -> u8 with { Ffi } {
+  let at = low32(at_in)
+  if at < s.len { return Ffi.read_u8(s.base + (at as u64)) }
+  0
+}
+
+@inline
+pub fn seg_u16(s: Seg, at_in: usize) -> u32 with { Ffi } {
+  let at = low32(at_in)
+  if at + 2 <= s.len { return Ffi.read_u16(s.base + (at as u64)) as u32 }
+  0
+}
+
+@inline
+pub fn seg_u32(s: Seg, at_in: usize) -> u32 with { Ffi } {
+  let at = low32(at_in)
+  if at + 4 <= s.len { return Ffi.read_u32(s.base + (at as u64)) }
+  0
+}
+
+pub fn seg_u64(s: Seg, at_in: usize) -> u64 with { Ffi } {
+  let at = low32(at_in)
+  if at + 8 <= s.len { return Ffi.read_u64(s.base + (at as u64)) }
+  0
+}
+
+pub fn seg_read_mem(base: u64, len: usize) -> Seg with { Ffi } {
+  let bad = Seg { ok: false, base: 0, len: 0, n: 0, t: 0, f: 0, ids: 0, id_text: 0, lengths: 0, sorted: 0, dir: 0, term_text: 0, post: 0, fields_off: 0 }
+  if len < HEAD { return bad }
+  // Magic "MSE1" = 0x3145534d little-endian
+  let magic = Ffi.read_u32(base)
+  if (magic & 0xffffffff) != 0x3145534d { return bad }
+  let n = (Ffi.read_u32(base + 4) & 0xffffffff) as usize
+  let t = (Ffi.read_u32(base + 8) & 0xffffffff) as usize
+  let f = (Ffi.read_u32(base + 12) & 0xffffffff) as usize
+  let ids = (Ffi.read_u32(base + 16) & 0xffffffff) as usize
+  let id_text = (Ffi.read_u32(base + 20) & 0xffffffff) as usize
+  let lengths = (Ffi.read_u32(base + 24) & 0xffffffff) as usize
+  let sorted = (Ffi.read_u32(base + 28) & 0xffffffff) as usize
+  let dir = (Ffi.read_u32(base + 32) & 0xffffffff) as usize
+  let term_text = (Ffi.read_u32(base + 36) & 0xffffffff) as usize
+  let post = (Ffi.read_u32(base + 40) & 0xffffffff) as usize
+  let fields_off = (Ffi.read_u32(base + 44) & 0xffffffff) as usize
+  if f > MOST_FIELDS { return bad }
+  if low32(ids + (n + 1) * 4) > len { return bad }
+  if low32(lengths + n * f * 2) > len { return bad }
+  if low32(sorted + n * 4) > len { return bad }
+  if low32(dir + (t + 1) * 4) > len { return bad }
+  if low32(post + t * 4) > len { return bad }
+  if fields_off > len { return bad }
+  if id_text > lengths || term_text > post { return bad }
+  let mut at = fields_off
+  let mut fi: usize = 0
+  while fi < f {
+    if at >= len { return bad }
+    let nl = Ffi.read_u8(base + (at as u64)) as usize
+    at = at + 9 + nl
+    fi = fi + 1
+  }
+  if at != len { return bad }
+  Seg { ok: true, base: base, len: len, n: n, t: t, f: f, ids: ids, id_text: id_text, lengths: lengths, sorted: sorted, dir: dir, term_text: term_text, post: post, fields_off: fields_off }
+}
+
+pub struct MemSpan {
+  pub base: u64,
+  pub len: usize,
+}
+
+pub fn seg_id(s: Seg, doc: usize) -> MemSpan with { Ffi } {
+  let a = low32(s.id_text + (seg_u32(s, s.ids + doc * 4) as usize))
+  let b = low32(s.id_text + (seg_u32(s, s.ids + doc * 4 + 4) as usize))
+  if b >= a && b <= s.len { return MemSpan { base: s.base + (a as u64), len: b - a } }
+  MemSpan { base: s.base, len: 0 }
+}
+
+pub fn seg_length(s: Seg, doc: usize, field: usize) -> u32 with { Ffi } {
+  seg_u16(s, s.lengths + (doc * s.f + field) * 2)
+}
+
+pub fn seg_term(s: Seg, i: usize) -> MemSpan with { Ffi } {
+  let a = low32(s.term_text + (seg_u32(s, s.dir + i * 4) as usize))
+  let b = low32(s.term_text + (seg_u32(s, s.dir + i * 4 + 4) as usize))
+  if b >= a && b <= s.len { return MemSpan { base: s.base + (a as u64), len: b - a } }
+  MemSpan { base: s.base, len: 0 }
+}
+
+pub fn cmp_mem_slice(a: MemSpan, b: Slice<u8>, b_off: usize, b_len: usize) -> i32 with { Ffi } {
+  let n = if a.len < b_len { a.len } else { b_len }
+  let mut i: usize = 0
+  while i < n {
+    let ca = Ffi.read_u8(a.base + (i as u64))
+    let bi = b_off + i
+    let cb = if bi < b.len { b[bi] } else { 0 }
+    if ca < cb { return -1 }
+    if ca > cb { return 1 }
+    i = i + 1
+  }
+  if a.len < b_len { return -1 }
+  if a.len > b_len { return 1 }
+  0
+}
+
+pub fn cmp_mem_mem(a: MemSpan, b: MemSpan) -> i32 with { Ffi } {
+  let n = if a.len < b.len { a.len } else { b.len }
+  let mut i: usize = 0
+  while i < n {
+    let ca = Ffi.read_u8(a.base + (i as u64))
+    let cb = Ffi.read_u8(b.base + (i as u64))
+    if ca < cb { return -1 }
+    if ca > cb { return 1 }
+    i = i + 1
+  }
+  if a.len < b.len { return -1 }
+  if a.len > b.len { return 1 }
+  0
+}
+
+pub fn mem_starts_with(a: MemSpan, p: Slice<u8>, p_off: usize, p_len: usize) -> bool with { Ffi } {
+  if a.len < p_len { return false }
+  let mut i: usize = 0
+  while i < p_len {
+    let ca = Ffi.read_u8(a.base + (i as u64))
+    let pi = p_off + i
+    let cb = if pi < p.len { p[pi] } else { 0 }
+    if ca != cb { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn seg_seek(s: Seg, t: Slice<u8>, t_off: usize, t_len: usize) -> usize with { Ffi } {
+  let mut lo: usize = 0
+  let mut hi = s.t
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if cmp_mem_slice(seg_term(s, mid), t, t_off, t_len) < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+pub fn seg_find(s: Seg, t: Slice<u8>, t_off: usize, t_len: usize) -> Option<usize> with { Ffi } {
+  let i = seg_seek(s, t, t_off, t_len)
+  if i < s.t && cmp_mem_slice(seg_term(s, i), t, t_off, t_len) == 0 {
+    return Option::Some(i)
+  }
+  Option::None
+}
+
+pub struct TermRange {
+  pub a: usize,
+  pub b: usize,
+}
+
+pub fn seg_starting(s: Seg, p: Slice<u8>, p_off: usize, p_len: usize) -> TermRange with { Ffi } {
+  let a = seg_seek(s, p, p_off, p_len)
+  let mut b = a
+  while b < s.t && mem_starts_with(seg_term(s, b), p, p_off, p_len) {
+    b = b + 1
+  }
+  TermRange { a: a, b: b }
+}
+
+pub fn seg_has_id(s: Seg, id: MemSpan) -> bool with { Ffi } {
+  let mut lo: usize = 0
+  let mut hi = s.n
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let d = seg_u32(s, s.sorted + mid * 4) as usize
+    let c = cmp_mem_mem(seg_id(s, d), id)
+    if c < 0 {
+      lo = mid + 1
+    } else if c > 0 {
+      hi = mid
+    } else {
+      return true
+    }
+  }
+  false
+}
+
+// ---- Cursor (postings walker) ----
+
+// TODO(flint): replace tf0..tf7 scalar fields with [8]u32 once [N]T struct fields land.
+pub struct Cursor {
+  pub base: u64,
+  pub seg_len: usize,
+  pub at: usize,
+  pub end: usize,
+  pub pos: usize,
+  pub left: u32,
+  pub doc: u32,
+  pub started: bool,
+  pub mask: u8,
+  pub tf0: u32,
+  pub tf1: u32,
+  pub tf2: u32,
+  pub tf3: u32,
+  pub tf4: u32,
+  pub tf5: u32,
+  pub tf6: u32,
+  pub tf7: u32,
+  pub positions_read: bool,
+  pub done: bool,
+  pub f: usize,
+}
+
+pub fn cursor_tf(c: Cursor, fi: usize) -> u32 {
+  match fi {
+    0 => c.tf0,
+    1 => c.tf1,
+    2 => c.tf2,
+    3 => c.tf3,
+    4 => c.tf4,
+    5 => c.tf5,
+    6 => c.tf6,
+    _ => c.tf7,
+  }
+}
+
+fn cursor_set_tf(inout c: Cursor, fi: usize, v: u32) {
+  if fi == 0 { c.tf0 = v }
+  else if fi == 1 { c.tf1 = v }
+  else if fi == 2 { c.tf2 = v }
+  else if fi == 3 { c.tf3 = v }
+  else if fi == 4 { c.tf4 = v }
+  else if fi == 5 { c.tf5 = v }
+  else if fi == 6 { c.tf6 = v }
+  else { c.tf7 = v }
+}
+
+struct VarRead {
+  val: u32,
+  at: usize,
+}
+
+fn read_var_mem(base: u64, seg_len: usize, at_in: usize) -> VarRead with { Ffi } {
+  let mut at = at_in
+  let mut v: u32 = 0
+  let mut shift: u32 = 0
+  while at < seg_len {
+    let b = Ffi.read_u8(base + (at as u64))
+    at = at + 1
+    v = v | (((b & 0x7f) as u32) << (shift & 31))
+    if b < 0x80 {
+      return VarRead { val: v, at: at }
+    }
+    shift = shift + 7
+  }
+  VarRead { val: v, at: at }
+}
+
+pub fn seg_cursor(s: Seg, term: usize) -> Cursor with { Ffi } {
+  let start_at = seg_u32(s, s.post + term * 4) as usize
+  let r1 = read_var_mem(s.base, s.len, start_at)
+  let r2 = read_var_mem(s.base, s.len, r1.at)
+  let df = r1.val
+  let dlen = r2.val as usize
+  let at = r2.at
+  let nf = if s.f < MOST_FIELDS { s.f } else { MOST_FIELDS }
+  Cursor {
+    base: s.base,
+    seg_len: s.len,
+    at: at,
+    end: low32(at + dlen),
+    pos: low32(at + dlen),
+    left: df,
+    doc: 0,
+    started: false,
+    mask: 0,
+    tf0: 0, tf1: 0, tf2: 0, tf3: 0, tf4: 0, tf5: 0, tf6: 0, tf7: 0,
+    positions_read: true,
+    done: false,
+    f: nf,
+  }
+}
+
+pub fn cursor_skip_positions(inout c: Cursor) with { Ffi } {
+  let mut count: u32 = c.tf0 + c.tf1 + c.tf2 + c.tf3 + c.tf4 + c.tf5 + c.tf6 + c.tf7
+  let base = c.base
+  let len = c.seg_len
+  let mut pos = c.pos
+  while count > 0 {
+    if pos >= len {
+      // (Past the end of a broken one there is nothing to read.)
+      pos = pos + (count as usize)
+      break
+    }
+    if count >= 8 && pos + 8 <= len && (Ffi.read_u64(base + (pos as u64)) & 0x8080808080808080) == 0 {
+      pos = pos + 8
+      count = count - 8
+      continue
+    }
+    while pos < len && Ffi.read_u8(base + (pos as u64)) >= 0x80 { pos = pos + 1 }
+    pos = pos + 1
+    count = count - 1
+  }
+  c.pos = pos
+  c.positions_read = true
+}
+
+pub fn cursor_next(inout c: Cursor) -> bool with { Ffi } {
+  if !c.positions_read {
+    cursor_skip_positions(inout c)
+  }
+  let mut at = c.at
+  if c.left == 0 || at >= c.end {
+    c.left = 0
+    c.done = true
+    return false
+  }
+  let base = c.base
+  let len = c.seg_len
+  c.left = c.left - 1
+  let mut delta: u32 = 0
+  let b0 = if at < len { Ffi.read_u8(base + (at as u64)) } else { 0 }
+  if b0 < 0x80 && at < len {
+    delta = b0 as u32
+    at = at + 1
+  } else {
+    let dr = read_var_mem(base, len, at)
+    delta = dr.val
+    at = dr.at
+  }
+  c.doc = if c.started { c.doc + delta } else { delta }
+  c.started = true
+  let b = if at < len { Ffi.read_u8(base + (at as u64)) } else { 0 }
+  at = at + 1
+  // (Only of the fields the segment has: what a broken one says of another stays said.)
+  let f = c.f
+  c.tf0 = 0
+  if f > 1 { c.tf1 = 0 }
+  if f > 2 {
+    c.tf2 = 0
+    if f > 3 { c.tf3 = 0 }
+    if f > 4 { c.tf4 = 0 }
+    if f > 5 { c.tf5 = 0 }
+    if f > 6 { c.tf6 = 0 }
+    if f > 7 { c.tf7 = 0 }
+  }
+  if b < 0x80 {
+    let fi = (b >> 4) as usize
+    c.mask = (1 as u8) << (fi as u8)
+    cursor_set_tf(inout c, fi & 7, (b & 15) as u32)
+  } else {
+    let mut m = b & 0x7f
+    if b == 0xff {
+      m = if at < len { Ffi.read_u8(base + (at as u64)) } else { 0 }
+      at = at + 1
+    }
+    c.mask = m
+    let mut fi: usize = 0
+    while m != 0 {
+      if (m & 1) != 0 {
+        let v0 = if at < len { Ffi.read_u8(base + (at as u64)) } else { 0x80 }
+        if v0 < 0x80 {
+          cursor_set_tf(inout c, fi, v0 as u32)
+          at = at + 1
+        } else {
+          let vr = read_var_mem(base, len, at)
+          at = vr.at
+          cursor_set_tf(inout c, fi, vr.val)
+        }
+      }
+      m = m >> 1
+      fi = fi + 1
+    }
+  }
+  c.at = at
+  c.positions_read = false
+  true
+}
+
+pub fn cursor_to(inout c: Cursor, doc: u32) -> bool with { Ffi } {
+  if c.done { return false }
+  if c.started && c.doc >= doc { return true }
+  while cursor_next(inout c) {
+    if c.doc >= doc { return true }
+  }
+  false
+}
+
+/// Reads a document's positions into `pos_out`, and where each field's are into `pos_off` and `pos_len`.
+pub fn cursor_positions(inout c: Cursor, inout pos_out: Buf<u32>, inout pos_off: [8]usize, inout pos_len: [8]usize) with { Alloc, Ffi } {
+  pos_out.clear()
+  if c.positions_read {
+    for fi in 0..8 { pos_off[fi] = 0; pos_len[fi] = 0 }
+    return
+  }
+  let base = c.base
+  let len = c.seg_len
+  let mut at = c.pos
+  for fi in 0..8 {
+    let from = pos_out.len
+    let tf = cursor_tf(c, fi)
+    pos_off[fi] = from
+    pos_len[fi] = tf as usize
+    if tf == 0 { continue }
+    // (A broken segment that says there are more than a list can hold: stop now, not when it is full.)
+    if from + (tf as usize) > 0x10000000 { let _ = room(0x80000000) }
+    let mut p: u32 = 0
+    let mut k: u32 = 0
+    while k < tf {
+      let b = if at < len { Ffi.read_u8(base + (at as u64)) } else { 0x80 }
+      if b < 0x80 {
+        p = p + (b as u32)
+        at = at + 1
+      } else {
+        let vr = read_var_mem(base, len, at)
+        at = vr.at
+        p = p + vr.val
+      }
+      pos_out.push(p)
+      k = k + 1
+    }
+  }
+  c.pos = at
+  c.positions_read = true
+}
+
+// ---- Segment building (record + write_segment + build) ----
+
+pub struct Occ {
+  pub doc: u32,
+  pub field: u8,
+  pub pos: u32,
+}
+
+/// A term's record from its occurrences, in order of document, field, position. (`docs` and `pos`
+/// are room for its two parts, kept from one record to the next.)
+pub fn encode_record(at: Slice<Occ>, start: usize, end: usize, inout docs: Buf<u8>, inout pos: Buf<u8>, inout out: Buf<u8>) with { Alloc } {
+  docs.clear()
+  pos.clear()
+  let mut df: u32 = 0
+  let mut i = start
+  let mut prev: u32 = 0
+  while i < end && i < at.len {
+    let d = at[i].doc
+    let mut j = i
+    while j < end && j < at.len && at[j].doc == d {
+      j = j + 1
+    }
+    df = df + 1
+    put_var(inout docs, d - prev)
+    prev = d
+    let mut mask: u8 = 0
+    let mut k = i
+    while k < j && k < at.len {
+      mask = mask | ((1 as u8) << at[k].field)
+      k = k + 1
+    }
+    let one = (mask != 0 && (mask & (mask - 1)) == 0)
+    let compact = one && (j - i) <= 15 && at[i].field < 7
+    if compact {
+      docs.push((at[i].field << 4) | ((j - i) as u8))
+    } else if (mask & 0x80) == 0 && mask != 0x7f {
+      docs.push(0x80 | mask)
+    } else {
+      docs.push(0xff)
+      docs.push(mask)
+    }
+    k = i
+    while k < j && k < at.len {
+      let fld = at[k].field
+      let mut m = k
+      let mut last: u32 = 0
+      while m < j && m < at.len && at[m].field == fld {
+        put_var(inout pos, at[m].pos - last)
+        last = at[m].pos
+        m = m + 1
+      }
+      if !compact {
+        put_var(inout docs, (m - k) as u32)
+      }
+      k = m
+    }
+    i = j
+  }
+  put_var(inout out, df)
+  put_var(inout out, docs.len as u32)
+  out.extend_slice(docs.as_slice())
+  out.extend_slice(pos.as_slice())
+}
+
+fn cmp_blob(blob: Slice<u8>, a_off: usize, a_len: usize, b_off: usize, b_len: usize) -> i32 {
+  let n = if a_len < b_len { a_len } else { b_len }
+  let mut i: usize = 0
+  while i < n {
+    let ai = a_off + i
+    let bi = b_off + i
+    if ai >= blob.len || bi >= blob.len { break }
+    let ca = blob[ai]
+    let cb = blob[bi]
+    if ca < cb { return -1 }
+    if ca > cb { return 1 }
+    i = i + 1
+  }
+  if a_len < b_len { return -1 }
+  if a_len > b_len { return 1 }
+  0
+}
+
+fn head_of(blob: Slice<u8>, off: usize, len: usize) -> u64 {
+  let mut v: u64 = 0
+  for k in 0..8 {
+    let i = off + k
+    v = (v << 8) | (if k < len && i < blob.len { blob[i] as u64 } else { 0 })
+  }
+  v
+}
+
+/// A term where the terms are put in order: its first eight bytes, as a number, and which it is.
+struct TermKey {
+  head: u64,
+  term: u32,
+}
+
+fn key_less(a: TermKey, b: TermKey, blob: Slice<u8>, off: Slice<usize>, len: Slice<usize>) -> bool {
+  if a.head != b.head { return a.head < b.head }
+  let i = a.term as usize
+  let j = b.term as usize
+  if i >= off.len || i >= len.len || j >= off.len || j >= len.len { return false }
+  cmp_blob(blob, off[i], len[i], off[j], len[j]) < 0
+}
+
+/// The terms' numbers in order of their bytes (no two are the same), by merging.
+fn sorted_terms(blob: Slice<u8>, off: Slice<usize>, len: Slice<usize>) -> Buf<TermKey> with { Alloc } {
+  let n = off.len
+  let mut arr = Buf<TermKey>::with_cap(n)
+  for i in 0..n {
+    if i < len.len { arr.push(TermKey { head: head_of(blob, off[i], len[i]), term: i as u32 }) }
+  }
+  let mut width: usize = 1
+  while width < n {
+    let mut tmp = Buf<TermKey>::with_cap(n)
+    let mut left: usize = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + 2 * width < n { left + 2 * width } else { n }
+      let mut a = left
+      let mut b = mid
+      while a < mid && b < right && a < arr.len && b < arr.len {
+        if key_less(arr[b], arr[a], blob, off, len) { tmp.push(arr[b]); b = b + 1 } else { tmp.push(arr[a]); a = a + 1 }
+      }
+      while a < mid && a < arr.len { tmp.push(arr[a]); a = a + 1 }
+      while b < right && b < arr.len { tmp.push(arr[b]); b = b + 1 }
+      left = right
+    }
+    arr.clear()
+    arr.extend_slice(tmp.as_slice())
+    tmp.free()
+    width = width * 2
+  }
+  arr
+}
+
+/// The words of all the documents while a segment is made: each term once, found by a hash.
+linear struct Terms {
+  blob: Buf<u8>,
+  off: Buf<usize>,
+  len: Buf<usize>,
+  hash: Buf<u32>,
+  count: Buf<u32>,
+  table: Buf<u32>, // a term's number and one, where its hash (or the next free place) says
+}
+
+impl Terms {
+  fn drop(move self) with { Alloc } {
+    self.blob.free()
+    self.off.free()
+    self.len.free()
+    self.hash.free()
+    self.count.free()
+    self.table.free()
+  }
+}
+
+fn word_hash(d: Slice<u8>) -> u32 {
+  let mut h: u64 = 0xcbf29ce484222325
+  for i in 0..d.len { h = (h ^ (d[i] as u64)) * 0x100000001b3 }
+  ((h ^ (h >> 32)) & 0xffffffff) as u32
+}
+
+fn terms_wider(inout t: Terms) with { Alloc } {
+  let size = t.table.len * 2
+  t.table.clear()
+  t.table.resize(size, 0)
+  for i in 0..t.hash.len {
+    let mut at = (t.hash[i] as usize) & (size - 1)
+    while at < t.table.len && t.table[at] != 0 { at = (at + 1) & (size - 1) }
+    if at < t.table.len { t.table[at] = (i as u32) + 1 }
+  }
+}
+
+/// The number of a term, which is counted once more.
+fn term_number(inout t: Terms, w: Slice<u8>) -> u32 with { Alloc } {
+  let h = word_hash(w)
+  let mask = t.table.len - 1
+  let mut at = (h as usize) & mask
+  while at < t.table.len && t.table[at] != 0 {
+    let i = (t.table[at] - 1) as usize
+    if i < t.hash.len && i < t.off.len && i < t.len.len && i < t.count.len && t.hash[i] == h && t.len[i] == w.len {
+      let o = t.off[i]
+      let e = o + w.len
+      if o <= e && e <= t.blob.len && same_bytes(t.blob.as_slice()[o..e], w) {
+        t.count[i] = t.count[i] + 1
+        return i as u32
+      }
+    }
+    at = (at + 1) & mask
+  }
+  let id = t.off.len as u32
+  t.off.push(t.blob.len)
+  t.len.push(w.len)
+  t.hash.push(h)
+  t.count.push(1)
+  t.blob.extend_slice(w)
+  if at < t.table.len { t.table[at] = id + 1 }
+  if t.off.len * 2 > t.table.len { terms_wider(inout t) }
+  id
+}
+
+fn same_bytes(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if i < b.len && a[i] != b[i] { return false }
+  }
+  true
+}
+
+pub fn sort_doc_ids(inout sorted: Buf<u32>, id_data: Slice<u8>, id_off: Slice<usize>, id_len: Slice<usize>) with { Alloc } {
+  let n = sorted.len
+  if n <= 1 { return }
+  let mut tmp = Buf<u32>::zeros(n)
+  let mut width: usize = 1
+  while width < n {
+    let mut left: usize = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + 2 * width < n { left + 2 * width } else { n }
+      let mut a = left
+      let mut b = mid
+      let mut out = left
+      while a < mid && b < right && a < sorted.len && b < sorted.len && out < tmp.len {
+        let da = sorted[a] as usize
+        let db = sorted[b] as usize
+        let mut take_a = true
+        if da < id_off.len && da < id_len.len && db < id_off.len && db < id_len.len {
+          let c = cmp_blob(id_data, id_off[da], id_len[da], id_off[db], id_len[db])
+          if c > 0 || (c == 0 && da > db) { take_a = false }
+        }
+        if take_a {
+          tmp[out] = sorted[a]
+          a = a + 1
+        } else {
+          tmp[out] = sorted[b]
+          b = b + 1
+        }
+        out = out + 1
+      }
+      while a < mid && a < sorted.len && out < tmp.len {
+        tmp[out] = sorted[a]
+        a = a + 1
+        out = out + 1
+      }
+      while b < right && b < sorted.len && out < tmp.len {
+        tmp[out] = sorted[b]
+        b = b + 1
+        out = out + 1
+      }
+      left = left + 2 * width
+    }
+    let mut i: usize = 0
+    while i < n && i < tmp.len && i < sorted.len {
+      sorted[i] = tmp[i]
+      i = i + 1
+    }
+    width = width * 2
+  }
+  tmp.free()
+}
+
+fn put_part(inout o: Buf<u8>, d: Slice<u8>, off: usize, len: usize) with { Alloc } {
+  let mut end = off + len
+  if end > d.len { end = d.len }
+  if off <= end && end <= d.len { o.extend_slice(d[off..end]) }
+}
+
+pub fn write_segment(
+  id_data: Slice<u8>,
+  id_off: Slice<usize>,
+  id_len: Slice<usize>,
+  f_data: Slice<u8>,
+  f_off: Slice<usize>,
+  f_len: Slice<usize>,
+  f_totals: Slice<u64>,
+  lengths: Slice<u16>,
+  t_data: Slice<u8>,
+  t_off: Slice<usize>,
+  t_len: Slice<usize>,
+  p_data: Slice<u8>,
+  p_off: Slice<usize>,
+  p_len: Slice<usize>,
+) -> Buf<u8> with { Alloc } {
+  let n = id_off.len
+  let f = f_off.len
+  let nt = t_off.len
+  let mut o = Buf<u8>::zeros(HEAD)
+  // "MSE1"
+  if o.len >= 4 {
+    o[0] = 77; o[1] = 83; o[2] = 69; o[3] = 49
+  }
+  set_u32_le(inout o, 4, n as u32)
+  set_u32_le(inout o, 8, nt as u32)
+  set_u32_le(inout o, 12, f as u32)
+
+  // Slot 0: ids
+  set_u32_le(inout o, 16, o.len as u32)
+  let mut off: u32 = 0
+  let mut i: usize = 0
+  while i < n && i < id_len.len {
+    push_u32_le(inout o, off)
+    off = off + (id_len[i] as u32)
+    i = i + 1
+  }
+  push_u32_le(inout o, off)
+
+  // Slot 1: id_text
+  set_u32_le(inout o, 20, o.len as u32)
+  i = 0
+  while i < n && i < id_off.len && i < id_len.len {
+    put_part(inout o, id_data, id_off[i], id_len[i])
+    i = i + 1
+  }
+
+  // Slot 2: lengths
+  set_u32_le(inout o, 24, o.len as u32)
+  i = 0
+  while i < lengths.len {
+    push_u16_le(inout o, lengths[i] as u32)
+    i = i + 1
+  }
+
+  // Slot 3: ids sorted
+  set_u32_le(inout o, 28, o.len as u32)
+  let mut sorted = Buf<u32>::with_cap(n)
+  i = 0
+  while i < n {
+    sorted.push(i as u32)
+    i = i + 1
+  }
+  sort_doc_ids(inout sorted, id_data, id_off, id_len)
+  i = 0
+  while i < sorted.len {
+    push_u32_le(inout o, sorted[i])
+    i = i + 1
+  }
+  sorted.free()
+
+  // Slot 4: term directory
+  set_u32_le(inout o, 32, o.len as u32)
+  off = 0
+  i = 0
+  while i < nt && i < t_len.len {
+    push_u32_le(inout o, off)
+    off = off + (t_len[i] as u32)
+    i = i + 1
+  }
+  push_u32_le(inout o, off)
+
+  // Slot 5: term text
+  set_u32_le(inout o, 36, o.len as u32)
+  i = 0
+  while i < nt && i < t_off.len && i < t_len.len {
+    put_part(inout o, t_data, t_off[i], t_len[i])
+    i = i + 1
+  }
+
+  // Slot 6: postings
+  set_u32_le(inout o, 40, o.len as u32)
+  let table = o.len
+  o.resize(table + nt * 4, 0)
+  i = 0
+  while i < nt && i < p_off.len && i < p_len.len {
+    set_u32_le(inout o, table + i * 4, o.len as u32)
+    put_part(inout o, p_data, p_off[i], p_len[i])
+    i = i + 1
+  }
+
+  // Slot 7: fields
+  set_u32_le(inout o, 44, o.len as u32)
+  i = 0
+  while i < f && i < f_off.len && i < f_len.len && i < f_totals.len {
+    let flen = if f_len[i] > 255 { 255 } else { f_len[i] }
+    o.push(flen as u8)
+    let mut k: usize = 0
+    while k < flen {
+      let idx = f_off[i] + k
+      if idx < f_data.len { o.push(f_data[idx]) }
+      k = k + 1
+    }
+    push_u64_le(inout o, f_totals[i])
+    i = i + 1
+  }
+  o
+}
+
+pub fn build_segment(data: Slice<u8>) -> Option<Buf<u8>> with { Alloc } {
+  let mut at: usize = 0
+  let mut f: usize = 0
+  if let Option::Some(fv) = slice_u32_le(data, at) { f = fv as usize } else { return Option::None }
+  at = at + 4
+  if f > MOST_FIELDS { return Option::None }
+
+  let mut f_off = Buf<usize>::with_cap(f)
+  let mut f_len = Buf<usize>::with_cap(f)
+  let mut f_totals = Buf<u64>::zeros(f)
+  let mut id_off = Buf<usize>::new()
+  let mut id_len = Buf<usize>::new()
+  let mut lengths = Buf<u16>::new()
+  // Every word in the order it was read: its term's number, and where it is.
+  let mut words = Buf<u32>::new()
+  let mut places = Buf<Occ>::new()
+  let mut terms = Terms { blob: Buf<u8>::new(), off: Buf<usize>::new(), len: Buf<usize>::new(), hash: Buf<u32>::new(), count: Buf<u32>::new(), table: Buf<u32>::zeros(1024) }
+  defer {
+    f_off.free()
+    f_len.free()
+    f_totals.free()
+    id_off.free()
+    id_len.free()
+    lengths.free()
+    words.free()
+    places.free()
+    terms.drop()
+  }
+
+  let mut fi: usize = 0
+  while fi < f {
+    let mut l: usize = 0
+    if let Option::Some(lv) = slice_u32_le(data, at) { l = lv as usize } else { return Option::None }
+    if at + 4 + l > data.len { return Option::None }
+    f_off.push(at + 4)
+    f_len.push(if l > 255 { 255 } else { l })
+    at = at + 4 + l
+    fi = fi + 1
+  }
+
+  let mut n: usize = 0
+  if let Option::Some(nv) = slice_u32_le(data, at) { n = nv as usize } else { return Option::None }
+  at = at + 4
+
+  let mut d: usize = 0
+  while d < n {
+    let mut il: usize = 0
+    if let Option::Some(lv) = slice_u32_le(data, at) { il = lv as usize } else { return Option::None }
+    if at + 4 + il > data.len { return Option::None }
+    id_off.push(at + 4)
+    id_len.push(il)
+    at = at + 4 + il
+
+    fi = 0
+    while fi < f {
+      let mut tl: usize = 0
+      if let Option::Some(lv) = slice_u32_le(data, at) { tl = lv as usize } else { return Option::None }
+      let t0 = at + 4
+      let t1 = t0 + tl
+      if t1 > data.len { return Option::None }
+      at = t1
+      if t0 <= t1 && t1 <= data.len {
+        let slice = data[t0..t1]
+        if !text::is_valid_utf8(slice) { return Option::None }
+        let ts = text::tokenize(slice)
+        let mut max_len: u32 = 0
+        let mut ti: usize = 0
+        while ti < ts.toks.len {
+          let tk = ts.toks[ti]
+          max_len = tk.pos + 1
+          let e = tk.off + tk.len
+          if tk.off <= e && e <= ts.data.len {
+            words.push(term_number(inout terms, ts.data.as_slice()[tk.off..e]))
+            places.push(Occ { doc: d as u32, field: fi as u8, pos: tk.pos })
+          }
+          ti = ti + 1
+        }
+        ts.drop()
+        let clamped: u16 = if max_len > 65535 { 65535 } else { max_len as u16 }
+        lengths.push(clamped)
+        if fi < f_totals.len {
+          f_totals[fi] = f_totals[fi] + (clamped as u64)
+        }
+      }
+      fi = fi + 1
+    }
+    d = d + 1
+  }
+
+  // Each term's places side by side, in the order they were read (which is that of document,
+  // field and position): where a term's begin is how many the terms before it have.
+  let nt = terms.off.len
+  let mut from = Buf<usize>::with_cap(nt + 1)
+  let mut sum: usize = 0
+  for i in 0..nt {
+    from.push(sum)
+    if i < terms.count.len { sum = sum + (terms.count[i] as usize) }
+  }
+  from.push(sum)
+  let mut occs = Buf<Occ>::new()
+  occs.resize(places.len, Occ { doc: 0, field: 0, pos: 0 })
+  for i in 0..words.len {
+    let w = words[i] as usize
+    if w < from.len && i < places.len {
+      let to = from[w]
+      if to < occs.len { occs[to] = places[i] }
+      from[w] = to + 1
+    }
+  }
+
+  let keys = sorted_terms(terms.blob.as_slice(), terms.off.as_slice(), terms.len.as_slice())
+  let mut t_off = Buf<usize>::with_cap(nt)
+  let mut t_len = Buf<usize>::with_cap(nt)
+  let mut p_data = Buf<u8>::with_cap(places.len * 3)
+  let mut p_off = Buf<usize>::with_cap(nt)
+  let mut p_len = Buf<usize>::with_cap(nt)
+  let mut docs = Buf<u8>::new()
+  let mut poss = Buf<u8>::new()
+  defer {
+    from.free()
+    occs.free()
+    keys.free()
+    t_off.free()
+    t_len.free()
+    p_data.free()
+    p_off.free()
+    p_len.free()
+    docs.free()
+    poss.free()
+  }
+  for i in 0..keys.len {
+    let t = keys[i].term as usize
+    if t < terms.off.len && t < terms.len.len && t < terms.count.len && t < from.len {
+      t_off.push(terms.off[t])
+      t_len.push(terms.len[t])
+      let po = p_data.len
+      let end = from[t] // (moved past the last by now)
+      encode_record(occs.as_slice(), end - (terms.count[t] as usize), end, inout docs, inout poss, inout p_data)
+      p_off.push(po)
+      p_len.push(p_data.len - po)
+    }
+  }
+
+  Option::Some(write_segment(
+    data,
+    id_off.as_slice(),
+    id_len.as_slice(),
+    data,
+    f_off.as_slice(),
+    f_len.as_slice(),
+    f_totals.as_slice(),
+    lengths.as_slice(),
+    terms.blob.as_slice(),
+    t_off.as_slice(),
+    t_len.as_slice(),
+    p_data.as_slice(),
+    p_off.as_slice(),
+    p_len.as_slice(),
+  ))
+}

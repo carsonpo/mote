@@ -1,0 +1,569 @@
+// desktop/fl/linux.fl — Linux native shell backend using GTK3 + WebKit2GTK via
+// dynamic Ffi.dlopen / Ffi.dlsym (zero external crates).
+
+use "std/fs.fl"
+use "std/string.fl"
+use "./config.fl" as cfg
+use "./host.fl" as host
+use "./json.fl" as json
+use "./proc.fl" as proc
+use "./updater.fl" as upd
+
+// State slot layout (u64 indices in calloc'd 256-byte table):
+const L_WINDOW: u64 = 0
+const L_WEBVIEW: u64 = 1
+const L_HOST_PID: u64 = 2
+const L_TITLE: u64 = 3
+const L_APP_ID: u64 = 4
+const L_VERSION: u64 = 5
+const L_WEB_DIR: u64 = 6
+const L_UPDATE_URL: u64 = 7
+const L_UPDATE_PK: u64 = 8
+const L_PEND_URL: u64 = 9
+const L_PEND_SHA: u64 = 10
+const L_FN_SET_TITLE: u64 = 11
+const L_FN_MAIN_QUIT: u64 = 12
+const L_FN_WK_EVAL: u64 = 13
+const L_FN_URI_GET: u64 = 14
+const L_FN_URI_FIN: u64 = 15
+const L_FN_MEM_STREAM: u64 = 16
+const L_FN_DLG_NEW: u64 = 17
+const L_FN_FC_MULTI: u64 = 18
+const L_FN_FC_NAME: u64 = 19
+const L_FN_FC_GET: u64 = 20
+const L_FN_FC_GETS: u64 = 21
+const L_FN_DLG_RUN: u64 = 22
+const L_FN_DESTROY: u64 = 23
+const L_FN_G_FREE: u64 = 24
+const L_FN_SLIST_FREE: u64 = 25
+const L_FN_JSC_STR: u64 = 26
+const L_FN_JS_VAL: u64 = 27
+
+/// The first library that loads. If none does, adds the error (once) to `why`.
+@cfg(linux)
+fn load_lib(a: Slice<u8>, b: Slice<u8>, inout why: StrBuf) -> u64 with { Ffi, Alloc } {
+  // RTLD_LAZY (1) | RTLD_GLOBAL (0x100)
+  let h1 = Ffi.dlopen(a, 0x101 as i32)
+  if h1 != 0 { return h1 }
+  if b.len > 0 {
+    let h2 = Ffi.dlopen(b, 0x101 as i32)
+    if h2 != 0 { return h2 }
+  }
+  if why.len() == 0 {
+    why.push_str("mote-desktop: could not load any of ")
+    why.push_str(a)
+    if b.len > 0 { why.push_str(", "); why.push_str(b) }
+    why.push_str(" (install libwebkit2gtk-4.1-0 / webkit2gtk)")
+  }
+  0
+}
+
+/// The address of a function. If the library does not have it, adds the error (once) to `why`:
+/// `run` must stop then, because a call through address 0 is a crash.
+@cfg(linux)
+fn need(lib: u64, name: Slice<u8>, inout why: StrBuf) -> u64 with { Ffi, Alloc } {
+  if lib == 0 { return 0 }
+  let p = Ffi.dlsym(lib, name)
+  if p == 0 && why.len() == 0 {
+    why.push_str("mote-desktop: missing symbol `")
+    why.push_str(name)
+    why.push_byte(96)
+  }
+  p
+}
+
+@cfg(linux)
+extern "C" fn linux_on_destroy(_widget: u64, st: u64) {
+  provide { Alloc, Clock, Ffi } {
+    let pid = cfg::slot_get_u64(st, L_HOST_PID) as i32
+    if pid > 0 {
+      cfg::slot_set_u64(st, L_HOST_PID, 0)
+      host::host_shutdown_pid(pid)
+    }
+    let quit_fn = cfg::slot_get_u64(st, L_FN_MAIN_QUIT)
+    if quit_fn != 0 {
+      let f = quit_fn as extern "C" fn()
+      f()
+    }
+  }
+}
+
+/// The path in a `mote://app/...` address, without what follows `?`. `/` for another address.
+fn scheme_path(uri: Slice<u8>) -> Slice<u8> {
+  if !cfg::slice_starts_with(uri, "mote://app") { return "/" }
+  let start: usize = 10
+  let mut end = start
+  while end < uri.len && uri[end] != 63 { end = end + 1 }
+  if start <= end && end <= uri.len { uri[start..end] } else { "/" }
+}
+
+@cfg(linux)
+extern "C" fn linux_on_uri_scheme(req: u64, st: u64) {
+  provide { Alloc, Fs, Ffi } {
+    if cfg::slot_get_u64(st, L_WEB_DIR) == 0 { return }
+    let web_dir = cfg::slot_get_str(st, L_WEB_DIR)
+    defer { web_dir.free() }
+    let get_uri_p = cfg::slot_get_u64(st, L_FN_URI_GET)
+    let fin_p = cfg::slot_get_u64(st, L_FN_URI_FIN)
+    let mem_p = cfg::slot_get_u64(st, L_FN_MEM_STREAM)
+    if get_uri_p == 0 || fin_p == 0 || mem_p == 0 { return }
+
+    let get_uri = get_uri_p as extern "C" fn(u64) -> u64
+    let uri_ptr = get_uri(req)
+    if uri_ptr == 0 { return }
+    let uri = cfg::read_cstr(uri_ptr)
+    defer { uri.free() }
+    let path = scheme_path(uri.as_slice())
+    let resp = cfg::resolve_web_asset(web_dir.as_slice(), path)
+    let blen = resp.body.len
+    let heap_buf = cfg::heap_dup_cstr(resp.body.as_slice())
+    let mime_c = cfg::cstr_from_slice(resp.mime.as_slice())
+    resp.drop()
+
+    let mk_stream = mem_p as extern "C" fn(u64, i64, u64) -> u64
+    let stream = mk_stream(heap_buf, blen as i64, 0)
+    let fin = fin_p as extern "C" fn(u64, u64, i64, u64)
+    fin(req, stream, blen as i64, Ffi.buf_ptr(mime_c))
+    mime_c.free()
+  }
+}
+
+@cfg(linux)
+fn linux_send_reply(st: u64, id: u64, ok: bool, json_body: Slice<u8>) with { Ffi, Alloc } {
+  let eval_p = cfg::slot_get_u64(st, L_FN_WK_EVAL)
+  let wv = cfg::slot_get_u64(st, L_WEBVIEW)
+  if eval_p == 0 || wv == 0 { return }
+  let js = cfg::reply_script(id, ok, json_body)
+  let jc = cfg::cstr_from_slice(js.as_slice())
+  js.free()
+  let eval = eval_p as extern "C" fn(u64, u64, u64, u64, u64)
+  eval(wv, Ffi.buf_ptr(jc), 0, 0, 0)
+  jc.free()
+}
+
+fn no_secret_tool(e: i32) -> StrBuf with { Ffi, Alloc } {
+  let t = proc::error_text("secret-tool failed: ", e)
+  let out = json::json_str(t.as_slice())
+  t.free()
+  out
+}
+
+@cfg(linux)
+fn linux_handle_cmd(st: u64, doc: json::JDoc, payload: u32, cmd: Slice<u8>, inout ok_out: bool) -> StrBuf with { Env, Fs, Ffi, Alloc } {
+  ok_out = true
+  let win = cfg::slot_get_u64(st, L_WINDOW)
+  let dlg_new_p = cfg::slot_get_u64(st, L_FN_DLG_NEW)
+  let dlg_run_p = cfg::slot_get_u64(st, L_FN_DLG_RUN)
+  let destroy_p = cfg::slot_get_u64(st, L_FN_DESTROY)
+  let g_free_p = cfg::slot_get_u64(st, L_FN_G_FREE)
+
+  if cfg::slice_eq(cmd, "setTitle") {
+    if let Some(t) = doc.get_str2(payload, "value", "title") {
+      if !proc::holds_nul(t) {
+        let tc = cfg::cstr_from_slice(t)
+        let f = cfg::slot_get_u64(st, L_FN_SET_TITLE) as extern "C" fn(u64, u64)
+        f(win, Ffi.buf_ptr(tc))
+        tc.free()
+      }
+    }
+    return StrBuf::from_slice("null")
+  }
+  if cfg::slice_eq(cmd, "setBadge") {
+    return StrBuf::from_slice("null")
+  }
+  if cfg::slice_eq(cmd, "openFile") {
+    let t = doc.str_or(payload, "title", "Open File")
+    let tc = cfg::cstr_from_slice(t)
+    let cc = cfg::cstr_from_slice("Cancel")
+    let oc = cfg::cstr_from_slice("Open")
+    let dlg_new = dlg_new_p as extern "C" fn(u64, u64, i32, u64, i32, u64, i32, u64) -> u64
+    let dlg = dlg_new(Ffi.buf_ptr(tc), win, 0 as i32, Ffi.buf_ptr(cc), -6 as i32, Ffi.buf_ptr(oc), -3 as i32, 0)
+    tc.free(); cc.free(); oc.free()
+    let multi = doc.flag(payload, "multiple")
+    let set_m_p = cfg::slot_get_u64(st, L_FN_FC_MULTI)
+    if set_m_p != 0 {
+      let set_m = set_m_p as extern "C" fn(u64, i32)
+      set_m(dlg, if multi { 1 as i32 } else { 0 as i32 })
+    }
+    let dlg_run = dlg_run_p as extern "C" fn(u64) -> i32
+    let resp = dlg_run(dlg)
+    let mut out = StrBuf::from_slice("null")
+    if resp == (-3 as i32) {
+      let gets_p = cfg::slot_get_u64(st, L_FN_FC_GETS)
+      let sfree_p = cfg::slot_get_u64(st, L_FN_SLIST_FREE)
+      {
+        let gets = gets_p as extern "C" fn(u64) -> u64
+        let list = gets(dlg)
+        out.clear()
+        out.push_byte(91)
+        let mut cur = list
+        while cur != 0 {
+          let dp = Ffi.read_u64(cur)
+          if dp != 0 {
+            let s = cfg::read_cstr(dp)
+            if out.len() > 1 { out.push_byte(44) }
+            json::push_str_json(inout out, s.as_slice())
+            s.free()
+            if g_free_p != 0 {
+              let gf = g_free_p as extern "C" fn(u64)
+              gf(dp)
+            }
+          }
+          cur = Ffi.read_u64(cur + 8)
+        }
+        if list != 0 && sfree_p != 0 {
+          let sf = sfree_p as extern "C" fn(u64)
+          sf(list)
+        }
+        out.push_byte(93)
+      }
+    }
+    let destroy = destroy_p as extern "C" fn(u64)
+    destroy(dlg)
+    return out
+  }
+  if cfg::slice_eq(cmd, "openFolder") {
+    let t = doc.str_or(payload, "title", "Open Folder")
+    let tc = cfg::cstr_from_slice(t)
+    let cc = cfg::cstr_from_slice("Cancel")
+    let oc = cfg::cstr_from_slice("Select")
+    let dlg_new = dlg_new_p as extern "C" fn(u64, u64, i32, u64, i32, u64, i32, u64) -> u64
+    let dlg = dlg_new(Ffi.buf_ptr(tc), win, 2 as i32, Ffi.buf_ptr(cc), -6 as i32, Ffi.buf_ptr(oc), -3 as i32, 0)
+    tc.free(); cc.free(); oc.free()
+    let dlg_run = dlg_run_p as extern "C" fn(u64) -> i32
+    let resp = dlg_run(dlg)
+    let mut out = StrBuf::from_slice("null")
+    if resp == (-3 as i32) {
+      let get_p = cfg::slot_get_u64(st, L_FN_FC_GET)
+      if get_p != 0 {
+        let get = get_p as extern "C" fn(u64) -> u64
+        let p = get(dlg)
+        if p != 0 {
+          let s = cfg::read_cstr(p)
+          out.clear()
+          json::push_str_json(inout out, s.as_slice())
+          s.free()
+          if g_free_p != 0 { let gf = g_free_p as extern "C" fn(u64); gf(p) }
+        }
+      }
+    }
+    let destroy = destroy_p as extern "C" fn(u64)
+    destroy(dlg)
+    return out
+  }
+  if cfg::slice_eq(cmd, "saveFile") {
+    let t = doc.str_or(payload, "title", "Save File")
+    let tc = cfg::cstr_from_slice(t)
+    let cc = cfg::cstr_from_slice("Cancel")
+    let sc = cfg::cstr_from_slice("Save")
+    let dlg_new = dlg_new_p as extern "C" fn(u64, u64, i32, u64, i32, u64, i32, u64) -> u64
+    let dlg = dlg_new(Ffi.buf_ptr(tc), win, 1 as i32, Ffi.buf_ptr(cc), -6 as i32, Ffi.buf_ptr(sc), -3 as i32, 0)
+    tc.free(); cc.free(); sc.free()
+    if let Some(dn) = doc.get_str(payload, "defaultName") {
+      let sn_p = cfg::slot_get_u64(st, L_FN_FC_NAME)
+      if !proc::holds_nul(dn) {
+        let dnc = cfg::cstr_from_slice(dn)
+        let sn = sn_p as extern "C" fn(u64, u64)
+        sn(dlg, Ffi.buf_ptr(dnc))
+        dnc.free()
+      }
+    }
+    let dlg_run = dlg_run_p as extern "C" fn(u64) -> i32
+    let resp = dlg_run(dlg)
+    let mut out = StrBuf::from_slice("null")
+    if resp == (-3 as i32) {
+      let get_p = cfg::slot_get_u64(st, L_FN_FC_GET)
+      if get_p != 0 {
+        let get = get_p as extern "C" fn(u64) -> u64
+        let p = get(dlg)
+        if p != 0 {
+          let s = cfg::read_cstr(p)
+          out.clear()
+          json::push_str_json(inout out, s.as_slice())
+          s.free()
+          if g_free_p != 0 { let gf = g_free_p as extern "C" fn(u64); gf(p) }
+        }
+      }
+    }
+    let destroy = destroy_p as extern "C" fn(u64)
+    destroy(dlg)
+    return out
+  }
+  if cfg::slice_eq(cmd, "reveal") {
+    if let Some(p) = doc.get_str2(payload, "value", "path") {
+      let mut c = proc::cmd("xdg-open")
+      c.arg(path_parent(p))
+      c.launch()
+      c.free()
+    }
+    return StrBuf::from_slice("null")
+  }
+  if cfg::slice_eq(cmd, "openExternal") {
+    let url = match doc.get_str2(payload, "value", "url") { Some(s) => s, None => "" }
+    if !(cfg::slice_starts_with(url, "https://") || cfg::slice_starts_with(url, "http://") || cfg::slice_starts_with(url, "mailto:")) {
+      ok_out = false
+      return json::json_str("desktop.openExternal only allows http://, https://, or mailto: URLs")
+    }
+    let mut c = proc::cmd("xdg-open")
+    c.arg(url)
+    c.launch()
+    c.free()
+    return StrBuf::from_slice("null")
+  }
+  if cfg::slice_eq(cmd, "secretGet") {
+    let key = doc.str_or(payload, "key", "")
+    let app_id = cfg::slot_get_str(st, L_APP_ID)
+    defer { app_id.free() }
+    let mut c = proc::cmd("secret-tool")
+    c.arg("lookup"); c.arg("service"); c.arg(app_id.as_slice()); c.arg("account"); c.arg(key)
+    let res = c.output()
+    c.free()
+    match res {
+      Ok(o) => {
+        if o.code != 0 { o.free(); return StrBuf::from_slice("null") }
+        let said = json::lossy(o.stdout.as_slice())
+        o.free()
+        let out = json::json_str(said.as_slice())
+        said.free()
+        return out
+      }
+      Err(e) => { ok_out = false; return no_secret_tool(e) }
+    }
+  }
+  if cfg::slice_eq(cmd, "secretSet") {
+    let key = doc.str_or(payload, "key", "")
+    let value = doc.str_or(payload, "value", "")
+    let title = cfg::slot_get_str(st, L_TITLE)
+    let app_id = cfg::slot_get_str(st, L_APP_ID)
+    defer { title.free(); app_id.free() }
+    let mut lbl = StrBuf::from_slice(title.as_slice())
+    lbl.push_str(" ("); lbl.push_str(key); lbl.push_byte(41)
+    let mut c = proc::cmd("secret-tool")
+    c.arg("store"); c.arg("--label"); c.arg(lbl.as_slice())
+    c.arg("service"); c.arg(app_id.as_slice()); c.arg("account"); c.arg(key)
+    lbl.free()
+    let res = c.status_with_input(value)
+    c.free()
+    match res {
+      Ok(code) => { return StrBuf::from_slice(if code == 0 { "true" } else { "false" }) }
+      Err(e) => { ok_out = false; return no_secret_tool(e) }
+    }
+  }
+  if cfg::slice_eq(cmd, "secretDel") {
+    let key = doc.str_or(payload, "key", "")
+    let app_id = cfg::slot_get_str(st, L_APP_ID)
+    defer { app_id.free() }
+    let mut c = proc::cmd("secret-tool")
+    c.arg("clear"); c.arg("service"); c.arg(app_id.as_slice()); c.arg("account"); c.arg(key)
+    let res = c.status()
+    c.free()
+    match res {
+      Ok(code) => { return StrBuf::from_slice(if code == 0 { "true" } else { "false" }) }
+      Err(e) => { ok_out = false; return no_secret_tool(e) }
+    }
+  }
+  if cfg::slice_eq(cmd, "checkUpdate") {
+    let ver = cfg::slot_get_str(st, L_VERSION)
+    let uurl = cfg::slot_get_str(st, L_UPDATE_URL)
+    let upk = cfg::slot_get_str(st, L_UPDATE_PK)
+    defer { ver.free(); uurl.free(); upk.free() }
+    let m = upd::check_update(ver.as_slice(), uurl.as_slice(), upk.as_slice())
+    if !m.ok {
+      ok_out = false
+      let out = json::json_str(m.err_msg.as_slice())
+      m.drop()
+      return out
+    }
+    if !m.has_update {
+      m.drop()
+      return StrBuf::from_slice("null")
+    }
+    cfg::slot_set_str(st, L_PEND_URL, m.url.as_slice())
+    cfg::slot_set_str(st, L_PEND_SHA, m.sha256_hex.as_slice())
+    let out = upd::manifest_to_json(m.version.as_slice(), m.url.as_slice(), m.sha256_hex.as_slice(), m.notes.as_slice())
+    m.drop()
+    return out
+  }
+  if cfg::slice_eq(cmd, "installUpdate") {
+    let purl = cfg::slot_get_str(st, L_PEND_URL)
+    let psha = cfg::slot_get_str(st, L_PEND_SHA)
+    defer { purl.free(); psha.free() }
+    match upd::install_update(purl.as_slice(), psha.as_slice()) {
+      Ok(b) => { return StrBuf::from_slice(if b { "true" } else { "false" }) }
+      Err(e) => {
+        ok_out = false
+        let out = json::json_str(e.as_slice())
+        e.free()
+        return out
+      }
+    }
+  }
+
+  ok_out = false
+  let mut msg = StrBuf::from_slice("unknown desktop command `")
+  msg.push_str(cmd); msg.push_byte(96)
+  let out = json::json_str(msg.as_slice())
+  msg.free()
+  out
+}
+
+@cfg(linux)
+extern "C" fn linux_on_script_message(_ucm: u64, js_result: u64, st: u64) {
+  provide { Alloc, Env, Fs, Ffi } {
+    let get_val_p = cfg::slot_get_u64(st, L_FN_JS_VAL)
+    let to_str_p = cfg::slot_get_u64(st, L_FN_JSC_STR)
+    let g_free_p = cfg::slot_get_u64(st, L_FN_G_FREE)
+    if get_val_p == 0 || to_str_p == 0 { return }
+    let get_val = get_val_p as extern "C" fn(u64) -> u64
+    let to_str = to_str_p as extern "C" fn(u64) -> u64
+    let jv = get_val(js_result)
+    if jv == 0 { return }
+    let sp = to_str(jv)
+    if sp == 0 { return }
+    let raw = cfg::read_cstr(sp)
+    if g_free_p != 0 {
+      let gf = g_free_p as extern "C" fn(u64)
+      gf(sp)
+    }
+    defer { raw.free() }
+
+    let doc = match json::parse(raw.as_slice()) {
+      Ok(d) => d,
+      Err(e) => { e.free(); return }
+    }
+    defer { doc.free() }
+    let root = doc.root()
+    let id = json::f64_to_u64(doc.f64_or(root, "id", 0.0))
+    let cmd = doc.str_or(root, "cmd", "")
+    let payload = doc.get(root, "payload")
+    let mut ok = true
+    let reply = linux_handle_cmd(st, doc, payload, cmd, inout ok)
+    if id != 0 {
+      linux_send_reply(st, id, ok, reply.as_slice())
+    }
+    reply.free()
+  }
+}
+
+@cfg(linux)
+pub fn run(c: cfg::Config) -> Result<bool, StrBuf> with { Env, Fs, Clock, Ffi, Alloc } {
+  let mut why = StrBuf::new()
+  let mut no_jsc = StrBuf::new()
+  let gtk = load_lib("libgtk-3.so.0", "", inout why)
+  let wk = load_lib("libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.so.0", inout why)
+  let gobj = load_lib("libgobject-2.0.so.0", "", inout why)
+  let gio = load_lib("libgio-2.0.so.0", "", inout why)
+  let glib = load_lib("libglib-2.0.so.0", "", inout why)
+  let jsc = load_lib("libjavascriptcoregtk-4.1.so.0", "libjavascriptcoregtk-4.0.so.0", inout no_jsc)
+  no_jsc.free()
+  if why.len() > 0 { return Err(why) }
+
+  let f_gtk_init = need(gtk, "gtk_init", inout why) as extern "C" fn(u64, u64)
+  let f_win_new = need(gtk, "gtk_window_new", inout why) as extern "C" fn(i32) -> u64
+  let p_set_title = need(gtk, "gtk_window_set_title", inout why)
+  let f_set_title = p_set_title as extern "C" fn(u64, u64)
+  let f_set_size = need(gtk, "gtk_window_set_default_size", inout why) as extern "C" fn(u64, i32, i32)
+  let f_container_add = need(gtk, "gtk_container_add", inout why) as extern "C" fn(u64, u64)
+  let f_show_all = need(gtk, "gtk_widget_show_all", inout why) as extern "C" fn(u64)
+  let f_gtk_main = need(gtk, "gtk_main", inout why) as extern "C" fn()
+  let p_main_quit = need(gtk, "gtk_main_quit", inout why)
+  let f_sig_conn = need(gobj, "g_signal_connect_data", inout why) as extern "C" fn(u64, u64, u64, u64, u64, i32) -> u64
+
+  let f_ctx_def = need(wk, "webkit_web_context_get_default", inout why) as extern "C" fn() -> u64
+  let f_reg_scheme = need(wk, "webkit_web_context_register_uri_scheme", inout why) as extern "C" fn(u64, u64, u64, u64, u64)
+  let f_ucm_new = need(wk, "webkit_user_content_manager_new", inout why) as extern "C" fn() -> u64
+  let f_ucm_add_script = need(wk, "webkit_user_content_manager_add_script", inout why) as extern "C" fn(u64, u64)
+  let f_ucm_reg_h = need(wk, "webkit_user_content_manager_register_script_message_handler", inout why) as extern "C" fn(u64, u64) -> i32
+  let f_script_new = need(wk, "webkit_user_script_new", inout why) as extern "C" fn(u64, i32, i32, u64, u64) -> u64
+  let f_wv_new = need(wk, "webkit_web_view_new_with_user_content_manager", inout why) as extern "C" fn(u64) -> u64
+  let f_wv_load = need(wk, "webkit_web_view_load_uri", inout why) as extern "C" fn(u64, u64)
+  let f_wv_settings = need(wk, "webkit_web_view_get_settings", inout why) as extern "C" fn(u64) -> u64
+  let f_set_dev = need(wk, "webkit_settings_set_enable_developer_extras", inout why) as extern "C" fn(u64, i32)
+
+  let st = cfg::heap_alloc_bytes(256)
+  cfg::slot_set_u64(st, L_HOST_PID, c.host_pid as u64)
+  cfg::slot_set_str(st, L_TITLE, c.title.as_slice())
+  cfg::slot_set_str(st, L_APP_ID, c.app_id.as_slice())
+  cfg::slot_set_str(st, L_VERSION, c.version.as_slice())
+  if c.has_web_dir { cfg::slot_set_str(st, L_WEB_DIR, c.web_dir.as_slice()) }
+  if c.has_update_url { cfg::slot_set_str(st, L_UPDATE_URL, c.update_url.as_slice()) }
+  if c.has_update_pubkey { cfg::slot_set_str(st, L_UPDATE_PK, c.update_pubkey.as_slice()) }
+  cfg::slot_set_u64(st, L_FN_SET_TITLE, p_set_title)
+  cfg::slot_set_u64(st, L_FN_MAIN_QUIT, p_main_quit)
+  cfg::slot_set_u64(st, L_FN_WK_EVAL, need(wk, "webkit_web_view_run_javascript", inout why))
+  cfg::slot_set_u64(st, L_FN_URI_GET, need(wk, "webkit_uri_scheme_request_get_uri", inout why))
+  cfg::slot_set_u64(st, L_FN_URI_FIN, need(wk, "webkit_uri_scheme_request_finish", inout why))
+  cfg::slot_set_u64(st, L_FN_MEM_STREAM, need(gio, "g_memory_input_stream_new_from_data", inout why))
+  cfg::slot_set_u64(st, L_FN_DLG_NEW, need(gtk, "gtk_file_chooser_dialog_new", inout why))
+  cfg::slot_set_u64(st, L_FN_FC_MULTI, need(gtk, "gtk_file_chooser_set_select_multiple", inout why))
+  cfg::slot_set_u64(st, L_FN_FC_NAME, need(gtk, "gtk_file_chooser_set_current_name", inout why))
+  cfg::slot_set_u64(st, L_FN_FC_GET, need(gtk, "gtk_file_chooser_get_filename", inout why))
+  cfg::slot_set_u64(st, L_FN_FC_GETS, need(gtk, "gtk_file_chooser_get_filenames", inout why))
+  cfg::slot_set_u64(st, L_FN_DLG_RUN, need(gtk, "gtk_dialog_run", inout why))
+  cfg::slot_set_u64(st, L_FN_DESTROY, need(gtk, "gtk_widget_destroy", inout why))
+  cfg::slot_set_u64(st, L_FN_G_FREE, need(glib, "g_free", inout why))
+  cfg::slot_set_u64(st, L_FN_SLIST_FREE, need(glib, "g_slist_free", inout why))
+  if jsc != 0 { cfg::slot_set_u64(st, L_FN_JSC_STR, Ffi.dlsym(jsc, "jsc_value_to_string")) }
+  cfg::slot_set_u64(st, L_FN_JS_VAL, Ffi.dlsym(wk, "webkit_javascript_result_get_js_value"))
+
+  if why.len() > 0 { return Err(why) }
+  why.free()
+  f_gtk_init(0, 0)
+
+  if c.has_web_dir {
+    let ctx = f_ctx_def()
+    let sc = cfg::cstr_from_slice("mote")
+    f_reg_scheme(ctx, Ffi.buf_ptr(sc), Ffi.fn_ptr(linux_on_uri_scheme), st, 0)
+    sc.free()
+  }
+
+  let ucm = f_ucm_new()
+  let boot = cfg::build_bootstrap_script(c, "linux", false)
+  let bc = cfg::cstr_from_slice(boot.as_slice())
+  boot.free()
+  let script = f_script_new(Ffi.buf_ptr(bc), 1 as i32, 0 as i32, 0, 0)
+  bc.free()
+  f_ucm_add_script(ucm, script)
+  let hname = cfg::cstr_from_slice("moteShell")
+  let _ = f_ucm_reg_h(ucm, Ffi.buf_ptr(hname))
+  hname.free()
+  let sig_msg = cfg::cstr_from_slice("script-message-received::moteShell")
+  let _ = f_sig_conn(ucm, Ffi.buf_ptr(sig_msg), Ffi.fn_ptr(linux_on_script_message), st, 0, 0 as i32)
+  sig_msg.free()
+
+  let window = f_win_new(0 as i32)
+  let tc = cfg::cstr_from_slice(if proc::holds_nul(c.title.as_slice()) { "Mote" } else { c.title.as_slice() })
+  f_set_title(window, Ffi.buf_ptr(tc))
+  tc.free()
+  f_set_size(window, json::f64_to_i32(c.width), json::f64_to_i32(c.height))
+  let sig_d = cfg::cstr_from_slice("destroy")
+  let _ = f_sig_conn(window, Ffi.buf_ptr(sig_d), Ffi.fn_ptr(linux_on_destroy), st, 0, 0 as i32)
+  sig_d.free()
+
+  let webview = f_wv_new(ucm)
+  if c.inspector {
+    let settings = f_wv_settings(webview)
+    f_set_dev(settings, 1 as i32)
+  }
+  f_container_add(window, webview)
+  cfg::slot_set_u64(st, L_WINDOW, window)
+  cfg::slot_set_u64(st, L_WEBVIEW, webview)
+
+  let start_url = if c.has_dev_url { c.dev_url.as_slice() } else { "mote://app/" }
+  let suc = cfg::cstr_from_slice(start_url)
+  f_wv_load(webview, Ffi.buf_ptr(suc))
+  suc.free()
+
+  f_show_all(window)
+  f_gtk_main()
+
+  let rem_pid = cfg::slot_get_u64(st, L_HOST_PID) as i32
+  if rem_pid > 0 { host::host_shutdown_pid(rem_pid) }
+  Ok(true)
+}
+
+test "the path in a mote:// address" {
+  check cfg::slice_eq(scheme_path("mote://app/a/b.js?v=1"), "/a/b.js")
+  check cfg::slice_eq(scheme_path("mote://app"), "")
+  check cfg::slice_eq(scheme_path("mote://other/x"), "/")
+}

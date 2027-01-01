@@ -2398,7 +2398,7 @@ climbed out of; a parameter can hold them. Used as a file's name it cannot
 leave the data folder or a `folder` (`fs` refuses a path with `..` in it, or
 one that starts with `/`); used in SQL it is a parameter. Check it anyway.
 
-Source: `compiler/src/routes.rs`, `runtime/server/serve.mote` (part `RTE`).
+Source: `compiler-fl/routes.fl`, `runtime/server/serve.mote` (part `RTE`).
 
 ### How much may be sent: body=
 
@@ -2582,7 +2582,7 @@ text "A store"
   (`MOTE_ORIGINS` lists other origins of the same app:
   [the open line, origins and frames](#the-open-line-origins-and-frames)).
 
-Source: `compiler/src/routes.rs` (`cors_plan`), `runtime/server/serve.mote`
+Source: `compiler-fl/routes.fl` (`cors_plan`), `runtime/server/serve.mote`
 (part `RTE`: `routeCors`). Run: `tests/all.sh real_routes_head`; and
 `tests/all.sh real_store`, a store of blocks that other origins read and
 write (`tests/store/app.mote`: a block made once, two `PUT`s at once of
@@ -2869,7 +2869,7 @@ Tested: each service's own published example (Standard Webhooks', Slack's,
 GitHub's, Twilio's) and the refusals in `tests/webhook/app.mote`, and the
 routes over HTTP with bodies that are not UTF-8 (`tests/all.sh
 real_webhook`). Source: `runtime/server/webhook.mote` (parts `WHK`, `WHO`),
-`compiler/src/types/outside.rs`.
+`compiler-fl/ty_outside.fl`.
 
 ## DNS records
 
@@ -5882,39 +5882,39 @@ For someone calling the back end from elsewhere, or debugging:
 
 | What | Where |
 |---|---|
-| Which fns are the back end's, which stay out of the page | `compiler/src/emit.rs`: `find_server` |
-| Building `server/main.js`, the type table | `compiler/src/build.rs`: `finish`, `wire` |
+| Which fns are the back end's, which stay out of the page | `compiler-fl/emit_off.fl`: `find_server` |
+| Building `server/main.js`, the type table | `compiler-fl/build.fl`: `finish`; `build_server.fl`: `fn_wire_params` |
 | The server, argument checks | `runtime/server/serve.mote`: parts `VAL`, `CTX`, `SRV` |
 | `server off fn` workers, `progress`/`cancelled`, `k:` keep-alives | `runtime/server/off.mote`: parts `SOFF`, `SOFFR` |
 | `sql`, `fs`, `fs.folder`, `env`, the data folder | `runtime/server/data.mote` |
 | `proc` | `runtime/server/proc.mote` |
 | Bytes across the door | `runtime/shared/bytes.mote`: part `WB`; `runtime/page/rpc.mote`: `RPC`; `runtime/server/serve.mote`: `VAL` (`y`), `SRV` |
 | Files | [models.md](models.md#in-the-source) |
-| `extern server fn`, `requires peer` | `compiler/src/parse.rs` (thread 10), `types.rs` (`H121`, `H094`), `emit.rs` (`PEER(…)`, `H122`); `runtime/server/peer.mote`: part `PEER` (signing, checking, the answer held against its type) |
-| `api.json`, `openapi.json`, `client.ts`, `--against` | `compiler/src/api.rs`; the types in it: `compiler/src/types.rs`, `api_type`; `--against` as a whole (the externs here, the models in `model.rs`, `against`): `compiler/src/main.rs`, `hold` |
-| `rule`, `requires` a test, `limit`, the warning for a fn that says nothing, `secret` leaving, `auth.as` guarded | `compiler/src/guard.rs` (`plan`, `expand`, `unguarded`, `secrets_leaving`, `acting_guarded`); `runtime/server/guard.mote`: parts `GRD`, `LIM` |
+| `extern server fn`, `requires peer` | `compiler-fl/parse.fl` (thread 10), `ty_decl.fl` (`H121`, `H094`), `view.fl` (`PEER(…)`), `emit_expr.fl` ( `H122`); `runtime/server/peer.mote`: part `PEER` (signing, checking, the answer held against its type) |
+| `api.json`, `openapi.json`, `client.ts`, `--against` | `compiler-fl/api_desc.fl`; the types in it: `compiler-fl/ty_arena.fl`, `api_type`; `--against` as a whole (the externs here, the models in `model_diff.fl`): `compiler-fl/cli_ops.fl`, `check_against` |
+| `rule`, `requires` a test, `limit`, the warning for a fn that says nothing, `secret` leaving, `auth.as` guarded | `compiler-fl/guard.fl` (`plan`, `unguarded`), `guard_checks.fl` (`secrets_leaving`, `acting_guarded`); `runtime/server/guard.mote`: parts `GRD`, `LIM` |
 | The caller's address, the origin check, the frame rule | `runtime/server/serve.mote`: part `CTX` (`addressOf`, `originOk`), `SRV` |
 | The open line's bounds | `runtime/server/live.mote` (`liveBounds`, `liveTooMuch`) |
 | `secret` | `runtime/server/data.mote`: part `SEC`; what the log hides: `runtime/server/log.mote` (`hide`, `masked`) |
 | Acting as someone | `runtime/server/auth.mote` (`actAs`, `actingOf`, `looking`, `never`); the engine's door: `runtime/shared/model.mote` (`act`); the banner: `runtime/page/acting.mote` |
-| `mote check --access` | `compiler/src/access.rs`: `survey` (a rule read: `who`; compared: `dnf`, `people`, `within`; `looks`), `text`, `json`; the program kept for it: `build.rs`, `Output.program` |
-| Routes | `compiler/src/routes.rs` (what is refused), `compiler/src/types.rs` (`request`, `response`), `runtime/server/serve.mote`: part `RTE` |
-| `server start`, `server every`, `server stop`, `detach` | `compiler/src/parse.rs` (thread 6, 7, 11; `detach`), `compiler/src/build.rs` (`BG(…)`), `runtime/server/serve.mote`: parts `DET`, `BG` |
-| `job fn`, `jobs.…`, `server on jobFailed`, `server at`, `migrate`, `test` | `compiler/src/c3.rs` (their `thread`s, `server at`'s grammar), `parse/c3.rs`, `types/c3.rs` (`H140`–`H143`), `emit/c3.rs`, `build.rs` (`JOBS(…)`, `AT(…)`, `MIG(…)`); `runtime/server/jobs.mote` (`JOB`), `at.mote` (`AT`), `migrate.mote` (`MIG`), `test.mote` (`TEST`) |
-| What waits inside `atomic` (`H144`), and in a `migrate` (`H145`) | `compiler/src/atomic.rs` |
-| The back end's one clock | `runtime/shared/clock.mote`: part `CLK` (`NOW`); `compiler/src/emit.rs` (`now()`), `emit/c3.rs` (`Date.now()`) |
-| A call answered once; a call sent again | `runtime/server/once.mote`: part `ANS`; `runtime/server/serve.mote` (`SRV`, around the fn); `runtime/server/model.mote`: `modelAnswered` (a write's id kept in its turn, `mote_answered`), `runtime/shared/model.mote`: `modelOp`; `runtime/page/rpc.mote`: part `RPC` (`callOnce`, the tries, `RPCT`); `compiler/src/build.rs` (`app … timeout=`); `compiler/src/api.rs` (`client.ts`) |
-| The log, the call's id, faults and `server on failure`, stopping | `runtime/server/log.mote`: parts `CID`, `LOG`, `STOP`; `compiler/src/parse.rs` (thread 10), `emit.rs` (`log.…`, `LOG`, `LOGP`) |
-| A failure's kind, `on failure` | `runtime/shared/failure.mote` (`FK`), `runtime/page/actions.mote` (`FH`, `AC`), `runtime/page/rpc.mote` (the kinds of a status); `compiler/src/types.rs` (`failure_whole`, `fail_vars`), `emit.rs` |
+| `mote check --access` | `compiler-fl/access_survey.fl`, `access_who.fl`, `access_dnf.fl`, `access_looks.fl`: `survey` (a rule read: `who_of`; compared: `dnf_of`, `dnf_people`, `dnf_within`; `compute_looks`), `text`, `json`; the program kept for it: `build.fl`, `BuildOutput` |
+| Routes | `compiler-fl/routes.fl` (what is refused), `compiler-fl/ty_builtins.fl` (`t_request`, `t_response`), `runtime/server/serve.mote`: part `RTE` |
+| `server start`, `server every`, `server stop`, `detach` | `compiler-fl/parse.fl` (thread 6, 7, 11; `detach`), `compiler-fl/build_server.fl` (`BG(…)`), `runtime/server/serve.mote`: parts `DET`, `BG` |
+| `job fn`, `jobs.…`, `server on jobFailed`, `server at`, `migrate`, `test` | `compiler-fl/c3.fl` (their `thread`s, `server at`'s grammar), `parse_items.fl`, `ty_c3.fl` (`H140`–`H143`), `emit_expr.fl`, `build_server.fl` (`JOBS(…)`, `AT(…)`, `MIG(…)`); `runtime/server/jobs.mote` (`JOB`), `at.mote` (`AT`), `migrate.mote` (`MIG`), `test.mote` (`TEST`) |
+| What waits inside `atomic` (`H144`), and in a `migrate` (`H145`) | `compiler-fl/atomic.fl` |
+| The back end's one clock | `runtime/shared/clock.mote`: part `CLK` (`NOW`); `compiler-fl/emit_expr.fl` (`now()`, `Date.now()`) |
+| A call answered once; a call sent again | `runtime/server/once.mote`: part `ANS`; `runtime/server/serve.mote` (`SRV`, around the fn); `runtime/server/model.mote`: `modelAnswered` (a write's id kept in its turn, `mote_answered`), `runtime/shared/model.mote`: `modelOp`; `runtime/page/rpc.mote`: part `RPC` (`callOnce`, the tries, `RPCT`); `compiler-fl/build.fl` (`app … timeout=`); `compiler-fl/api_desc.fl` (`client.ts`) |
+| The log, the call's id, faults and `server on failure`, stopping | `runtime/server/log.mote`: parts `CID`, `LOG`, `STOP`; `compiler-fl/parse.fl` (thread 10), `emit_expr.fl` (`log.…`, `LOG`, `LOGP`) |
+| A failure's kind, `on failure` | `runtime/shared/failure.mote` (`FK`), `runtime/page/actions.mote` (`FH`, `AC`), `runtime/page/rpc.mote` (the kinds of a status); `compiler-fl/ty_builtins.fl` (`t_failure_whole`), `emit_expr.fl` |
 | `/healthz`, `/readyz`, cache headers, gzip, ranges | `runtime/server/serve.mote`: part `SRV` (`sendFile`) |
 | The default time allowed outbound | `runtime/server/net.mote`: `netTimed`, `NETH` |
-| `Dockerfile`, `.env.example`, the `.gz` files | `compiler/src/ops.rs`, written in `main.rs` |
-| Which of a handle's calls wait (`repo.text(p)`, `run.line()`) | `compiler/src/types.rs`: `call_key`, `Waits`; read by `emit.rs` |
+| `Dockerfile`, `.env.example`, the `.gz` files | `compiler-fl/ops.fl`, written in `main.fl` |
+| Which of a handle's calls wait (`repo.text(p)`, `run.line()`) | `compiler-fl/ty_builtins2.fl`: `call_key`; `ty_core.fl`: `WaitEntry`; read by `emit_scan.fl` |
 | Accounts and sessions | `runtime/server/auth.mote` |
 | Live values and events, back end | `runtime/server/live.mote` |
 | Web Push, notifications | `runtime/server/push.mote` |
 | Calls: rooms, `server call`, ICE servers | `runtime/server/rtc.mote` ([calls.md](calls.md)) |
 | Calls, live values and events, page | `runtime/page/rpc.mote`: parts `RPC`, `LV` |
-| `mote dev` with a back end | `compiler/src/dev.rs`: `take`, `back`, `pass` |
+| `mote dev` with a back end | `compiler-fl/dev.fl`: `take`, `back`, `pass` |
 | Models: the engine, the door, rules, hooks | [models.md](models.md#in-the-source) |
 | Recorded behaviour | `tests/server_log`, `tests/failure_kinds`, `tests/stopping`, `tests/static_serve` (the log, failures, stopping, the built app served); `tests/backend3` (with `tests/backend3.real.mjs`: routes, files, bytes, asked by someone hostile), `tests/server`, `tests/live`, `tests/models_server`, `tests/tools` (with `tests/tools.real.mjs`), `tests/accounts` (with `tests/accounts.real.mjs`), `tests/peer_calls` (with `tests/peer_calls.real.mjs`: two back ends, and someone with no secret), `tests/api_described` (with `tests/api_described.real.mjs`: `api.json`, and the client called), `tests/rules`, `tests/limits`, `tests/acting_as` (rules and `requires`; limits, the address, the line, origins, secrets; acting as someone, with a browser), `tests/slick.real.mjs`, `examples/slick` |

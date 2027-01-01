@@ -316,10 +316,9 @@ A sheet is `{name, rows, columns?, widths?, header?, freeze?, filter?, merge?}`:
 
 What is written is the fewest parts a workbook needs (content types,
 relationships, the workbook, a sheet each, styles, shared strings,
-`docProps/app.xml`), zipped by Mote's own `zip`. Each part is checked to
-be well-formed, and the package to name every part's type and to reach
-every part from its relationships, in `compiler/src/tests_xlsx.rs` and
-by `xmllint` and Python's `zipfile` against what `tests/sheets` writes.
+`docProps/app.xml`), zipped by Mote's own `zip`. What is written
+is held to known answers in `tests/battery_cases/`, and was read by
+`xmllint` and Python's `zipfile` against what `tests/sheets` writes.
 Read back by this battery and by `unzip`. **Not yet opened in Excel,
 Numbers, LibreOffice or Google Sheets by a test.**
 
@@ -387,8 +386,8 @@ text (failure(upload) ?? said)
 
 | What | Where |
 |---|---|
-| Signatures and messages (`H280`, `H281`) | `compiler/src/types/sheets.rs` |
-| What each call compiles to | `compiler/src/emit/sheets.rs` |
+| Signatures and messages (`H280`, `H281`) | `compiler-fl/ty_files.fl` |
+| What each call compiles to | `compiler-fl/emit_ns_media.fl` |
 | CSV, typed rows, the driver of the battery | `runtime/shared/sheets.mote`: part `SH` |
-| Workbooks: the package, XML, dates and formats, reading, writing | `batteries/xlsx/` (`pkg.rs`, `xml.rs`, `numfmt.rs`, `read.rs`, `write.rs`) |
-| Tests | `compiler/src/tests_xlsx.rs` (workbooks made by hand and zipped by Mote's own zip); `tests/sheets` and `tests/expect/real_sheets.txt` (in Chrome and Bun) |
+| Workbooks: the package, XML, dates and formats, reading, writing | `batteries/xlsx/` (`pkg.fl`, `xml.fl`, `numfmt.fl`, `read.fl`, `write.fl`) |
+| Tests | `tests/battery_cases/text.mjs` (`xlsx`: workbooks made by hand); `tests/sheets` and `tests/expect/real_sheets.txt` (in Chrome and Bun) |

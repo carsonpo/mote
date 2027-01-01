@@ -1,0 +1,701 @@
+// compiler-fl/ty_io.fl — Regex, usage tracking, words/i18n, and fmt typecheckers.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "listen.fl" as ls
+use "usage.fl" as ug
+use "words.fl" as wd
+use "ty_arena.fl" as ta
+use "ty_builtins.fl" as tb1
+use "ty_builtins2.fl" as tb2
+use "ty_core.fl" as tc
+use "ty_sub.fl" as tsub
+use "ty_hide.fl" as thide
+use "../batteries/re/parse.fl" as rep
+use "../batteries/re/vm.fl" as revm
+use "ty_files.fl" as tfl
+use "ty_pdf.fl" as tpdf
+use "ty_sockets.fl" as tsok
+
+pub fn re_match_type(inout ta: ta::TyArena, has_names: bool, pr: rep::ParseRes) -> u32 with { Alloc } {
+  let named = if has_names {
+    let mut nb = ta::rb_new()
+    let mut i: usize = 0
+    while i < pr.name_off.len && i < pr.name_len.len {
+      let off = pr.name_off[i]
+      let ln = pr.name_len[i]
+      if off + ln <= pr.name_bytes.len {
+        let nm = pr.name_bytes.as_slice()[off..(off + ln)]
+        ta::rb_push(inout ta, inout nb, nm, ta::TY_STR)
+      }
+      i = i + 1
+    }
+    ta::rb_finish(inout ta, move nb)
+  } else { ta::TY_UNKNOWN }
+  let strs = ta::ty_array(inout ta, ta::TY_STR)
+  let mut rb = ta::rb_new()
+  ta::rb_push(inout ta, inout rb, "text", ta::TY_STR)
+  ta::rb_push(inout ta, inout rb, "at", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "end", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "groups", strs)
+  ta::rb_push(inout ta, inout rb, "group", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "named", named)
+  ta::rb_finish(inout ta, move rb)
+}
+
+pub fn re_match_type_unknown(inout ta: ta::TyArena) -> u32 with { Alloc } {
+  let strs = ta::ty_array(inout ta, ta::TY_STR)
+  let mut rb = ta::rb_new()
+  ta::rb_push(inout ta, inout rb, "text", ta::TY_STR)
+  ta::rb_push(inout ta, inout rb, "at", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "end", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "groups", strs)
+  ta::rb_push(inout ta, inout rb, "group", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "named", ta::TY_UNKNOWN)
+  ta::rb_finish(inout ta, move rb)
+}
+
+/// Computes the `match` type for `re.replace(text, pattern, lambda, flags?)` so `types.fl`
+/// can infer the callback lambda with parameter type `found`.
+pub fn re_replace_match_type(inout ta: ta::TyArena, a: ast::AstArena, args: ast::ListRef) -> u32 with { Alloc } {
+  let len = args.len as usize
+  if len < 2 { return re_match_type_unknown(inout ta) }
+  let pu = ast::ast_id_at(a, args, 1) as usize
+  if pu >= a.exprs.len || a.exprs[pu].kind != ast::EX_STR { return re_match_type_unknown(inout ta) }
+  let pat = ast::ast_slice(a, a.exprs[pu].text)
+  let mut fl_s = StrBuf::new()
+  if len >= 4 {
+    let fu = ast::ast_id_at(a, args, 3) as usize
+    if fu < a.exprs.len && a.exprs[fu].kind == ast::EX_STR { fl_s.push_str(ast::ast_slice(a, a.exprs[fu].text)) }
+    else { fl_s.free(); return re_match_type_unknown(inout ta) }
+  }
+  let pr = rep::parse_pattern(pat, fl_s.as_slice())
+  fl_s.free()
+  let res = if pr.ok { re_match_type(inout ta, true, pr) } else { re_match_type_unknown(inout ta) }
+  pr.drop()
+  res
+}
+
+pub fn re_pr_has_name(pr: rep::ParseRes, nm: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < pr.name_off.len && i < pr.name_len.len {
+    let off = pr.name_off[i]
+    let ln = pr.name_len[i]
+    if off + ln <= pr.name_bytes.len && dg::slice_eq(pr.name_bytes.as_slice()[off..(off + ln)], nm) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn re_check_template(inout c: tc::Checker, p: dg::Pos, with_s: Slice<u8>, pr: rep::ParseRes) with { Alloc } {
+  let groups = pr.caps as usize
+  let mut i: usize = 0
+  while i + 1 < with_s.len {
+    if with_s[i] != 36 { i = i + 1; continue }
+    let ni = i + 1
+    if ni >= with_s.len { break }
+    let d = with_s[ni]
+    if d == 36 || d == 38 || d == 96 || d == 39 { i = i + 2; continue }
+    if d == 48 {
+      tc::c_err(inout c, p, "H303", "`$0` is not the whole match", "write `$&` for the whole match, or `$$0` for the text")
+      return
+    }
+    if d >= 49 && d <= 57 {
+      let one = (d - 48) as usize
+      let mut handled = false
+      let n2 = i + 2
+      if n2 < with_s.len && with_s[n2] >= 48 && with_s[n2] <= 57 {
+        let two = one * 10 + ((with_s[n2] - 48) as usize)
+        if two >= 1 && two <= groups { i = i + 3; handled = true }
+      }
+      if !handled {
+        if one <= groups { i = i + 2 }
+        else {
+          let mut msg = StrBuf::new(); msg.push_str("`$"); msg.push_u64(one as u64); msg.push_str("` in the replacement names no group: the pattern has "); msg.push_u64(groups as u64)
+          tc::c_err(inout c, p, "H303", msg.as_slice(), "use a group the pattern has, or write `$$` for a dollar"); msg.free()
+          return
+        }
+      }
+      continue
+    }
+    if d == 60 {
+      let mut cl = i + 2
+      while cl < with_s.len && with_s[cl] != 62 { cl = cl + 1 }
+      if cl < with_s.len && i + 2 <= cl && re_pr_has_name(pr, with_s[(i + 2)..cl]) {
+        i = cl + 1; continue
+      }
+      if pr.name_off.len == 0 {
+        tc::c_err(inout c, p, "H303", "`$<…>` in the replacement names a group, and the pattern names none", "name a group in the pattern, `(?<year>\\d+)`, or write `$$<` for the text")
+      } else {
+        tc::c_err(inout c, p, "H303", "`$<…>` in the replacement names no group of the pattern", "use one of the pattern's names, `$<name>`")
+      }
+      return
+    }
+    i = i + 1
+  }
+}
+
+/// How many characters are in the first `at` bytes (`none` when `at` is inside one).
+fn chars_to(s: Slice<u8>, at: usize, none: usize) -> usize {
+  if at > s.len { return none }
+  if at < s.len && s[at] >= 128 && s[at] < 192 { return none }
+  let mut n: usize = 0
+  let mut i: usize = 0
+  while i < at && i < s.len { if s[i] < 128 || s[i] >= 192 { n = n + 1 }; i = i + 1 }
+  n
+}
+
+fn before(al: u32, ac: u32, bl: u32, bc: u32) -> bool { al < bl || (al == bl && ac < bc) }
+
+fn within(s: ast::SpanRec, o: ast::SpanRec) -> bool {
+  !before(s.start_line, s.start_col, o.start_line, o.start_col) && !before(o.end_line, o.end_col, s.end_line, s.end_col)
+}
+
+fn same_place(s: ast::SpanRec, o: ast::SpanRec) -> bool {
+  s.start_line == o.start_line && s.start_col == o.start_col && s.end_line == o.end_line && s.end_col == o.end_col
+}
+
+/// Where a wrong part (`at..end`) of the `k`-th argument of `re.<m>(…)` is on the screen: that part of a string
+/// written as it is read, the whole of another; with no place known, the call itself.
+fn re_place(a: ast::AstArena, p: dg::Pos, m: Slice<u8>, k: usize, value: Slice<u8>, at: usize, end: usize) -> ast::SpanRec with { Alloc } {
+  let mut none = ast::SpanRec { kind: ast::str_empty(), name: ast::str_empty(), start_line: p.line, start_col: p.col, end_line: 0, end_col: 0 }
+  // The callee, then the smallest call that begins where it does and goes on after it.
+  let mut callee = none
+  let mut call = none
+  let mut i: usize = 0
+  while i < a.spans.len {
+    let s = a.spans[i]
+    if s.start_line == p.line && s.start_col == p.col && dg::slice_eq(ast::ast_slice(a, s.kind), "member") && dg::slice_eq(ast::ast_slice(a, s.name), m)
+      && (callee.end_line == 0 || before(s.end_line, s.end_col, callee.end_line, callee.end_col)) { callee = s }
+    i = i + 1
+  }
+  if callee.end_line == 0 { return none }
+  i = 0
+  while i < a.spans.len {
+    let s = a.spans[i]
+    if s.start_line == p.line && s.start_col == p.col && dg::slice_eq(ast::ast_slice(a, s.kind), "call")
+      && before(callee.end_line, callee.end_col, s.end_line, s.end_col)
+      && (call.end_line == 0 || before(s.end_line, s.end_col, call.end_line, call.end_col)) { call = s }
+    i = i + 1
+  }
+  if call.end_line == 0 { return none }
+  let mut parts = Buf<ast::SpanRec>::new(); defer { parts.free() }
+  i = 0
+  while i < a.spans.len {
+    let s = a.spans[i]
+    if !before(s.start_line, s.start_col, callee.end_line, callee.end_col) && !before(call.end_line, call.end_col, s.end_line, s.end_col) { parts.push(s) }
+    i = i + 1
+  }
+  // The arguments are the parts inside no other part, in order: the `k`-th is after `k` others.
+  let mut args = Buf<ast::SpanRec>::new(); defer { args.free() }
+  i = 0
+  while i < parts.len {
+    let s = parts[i]
+    let mut outer = true
+    let mut j: usize = 0
+    while j < parts.len { if within(s, parts[j]) && !same_place(s, parts[j]) { outer = false }; j = j + 1 }
+    j = 0
+    while j < args.len { if same_place(s, args[j]) { outer = false }; j = j + 1 }
+    if outer { args.push(s) }
+    i = i + 1
+  }
+  i = 0
+  while i < args.len {
+    let s = args[i]
+    let mut n: usize = 0
+    let mut j: usize = 0
+    while j < args.len { if before(args[j].start_line, args[j].start_col, s.start_line, s.start_col) { n = n + 1 }; j = j + 1 }
+    if n == k {
+      let chars = chars_to(value, value.len, 0) as u32
+      let width = if s.end_col > s.start_col { s.end_col - s.start_col } else { 0 }
+      if s.start_line != s.end_line || (width != chars + 3 && width != chars + 2) { return s }
+      let from = s.start_col + (if width == chars + 3 { 2 } else { 1 })
+      let last = if end > at + 1 { end } else { at + 1 }
+      let x = from + (chars_to(value, at, 0) as u32)
+      let y = from + (chars_to(value, if last < value.len { last } else { value.len }, 0) as u32)
+      none.start_col = x; none.start_line = s.start_line; none.end_line = s.start_line
+      none.end_col = if y > x { y } else { x + 1 }
+      return none
+    }
+    i = i + 1
+  }
+  none
+}
+
+pub fn re_call(inout c: tc::Checker, a: ast::AstArena, p: dg::Pos, m: Slice<u8>, args: ast::ListRef) -> u32 with { Alloc } {
+  let mut at: usize = 1
+  let mut fat: usize = 2
+  let mut need: usize = 2
+  let mut max_a: usize = 3
+  let form_s: Slice<u8> = if dg::slice_eq(m, "test") { "re.test(text, pattern, flags?)" }
+    else if dg::slice_eq(m, "find") { "re.find(text, pattern, flags?)" }
+    else if dg::slice_eq(m, "all") { "re.all(text, pattern, flags?)" }
+    else if dg::slice_eq(m, "split") { "re.split(text, pattern, flags?)" }
+    else if dg::slice_eq(m, "at") { fat = 3; need = 3; max_a = 4; "re.at(text, pattern, i, flags?)" }
+    else if dg::slice_eq(m, "from") { fat = 3; need = 3; max_a = 4; "re.from(text, pattern, i, flags?)" }
+    else if dg::slice_eq(m, "replace") { fat = 3; need = 3; max_a = 4; "re.replace(text, pattern, \"with $1\" or (m => …), flags?)" }
+    else if dg::slice_eq(m, "check") { at = 0; fat = 1; need = 1; max_a = 2; "re.check(pattern, flags?)" }
+    else if dg::slice_eq(m, "escape") { at = 99; fat = 99; need = 1; max_a = 1; "re.escape(text)" }
+    else { "" }
+  if form_s.len == 0 {
+    let mut msg = StrBuf::new(); msg.push_str("re has no `"); msg.push_str(m); msg.push_byte(96)
+    tc::c_err(inout c, p, "H063", msg.as_slice(), "re has test, find, at, from, all, replace, split, escape, check"); msg.free()
+    return ta::TY_UNKNOWN
+  }
+  let len = args.len as usize
+  if len < need || len > max_a {
+    let mut lp: usize = 0
+    while lp < form_s.len && form_s[lp] != 40 { lp = lp + 1 }
+    let sig = if lp <= form_s.len { form_s[lp..form_s.len] } else { form_s }
+    let mut msg = StrBuf::new(); msg.push_str("`re."); msg.push_str(m); msg.push_str("` takes "); msg.push_str(sig)
+    tc::c_err(inout c, p, "H064", msg.as_slice(), form_s); msg.free()
+    return ta::TY_UNKNOWN
+  }
+  // Compile literal pattern if present (except re.check and re.escape)
+  let mut has_pr = false
+  let mut pat_str = StrBuf::new()
+  let mut flg_str = StrBuf::new()
+  if !dg::slice_eq(m, "check") && at < len {
+    let pu = ast::ast_id_at(a, args, at) as usize
+    if pu < a.exprs.len && a.exprs[pu].kind == ast::EX_STR {
+      let mut flg_ok = true
+      if fat < len {
+        let fu = ast::ast_id_at(a, args, fat) as usize
+        if fu < a.exprs.len && a.exprs[fu].kind == ast::EX_STR { flg_str.push_str(ast::ast_slice(a, a.exprs[fu].text)) }
+        else { flg_ok = false }
+      }
+      if flg_ok {
+        pat_str.push_str(ast::ast_slice(a, a.exprs[pu].text))
+        has_pr = true
+      }
+    }
+  }
+  let mut found_t = re_match_type_unknown(inout c.ta)
+  let mut pr_valid = false
+  if has_pr {
+    let pr = rep::parse_pattern(pat_str.as_slice(), flg_str.as_slice())
+    let big = if pr.ok { revm::too_big_at(pr) } else { -1 }
+    if big >= 0 {
+      // (Its place is the character it begins with.)
+      let b = big as usize
+      let ps = pat_str.as_slice()
+      let mut e = b + 1
+      while e < ps.len && ps[e] >= 128 && ps[e] < 192 { e = e + 1 }
+      let sp = re_place(a, p, m, at, ps, b, if b < ps.len { e } else { b })
+      let mut msg = StrBuf::from_slice("this pattern is wrong at its character "); msg.push_u64((chars_to(ps, b, b) + 1) as u64)
+      msg.push_str(": this pattern is too large to run (a repetition such as `{1000}` over a long part makes it so)")
+      let idx = c.errs.items.len
+      tc::c_err(inout c, dg::pos_new(sp.start_line, sp.start_col), "H300", msg.as_slice(), "repeat fewer times, or repeat with `*` or `+`")
+      dg::diags_set_end(inout c.errs, idx, sp.end_line, sp.end_col)
+      msg.free()
+    } else if pr.ok {
+      found_t = re_match_type(inout c.ta, true, pr)
+      pr_valid = true
+    } else {
+      let w_s = pr.err_what.as_slice()
+      let mut sep: usize = 0
+      let mut has_sep = false
+      while sep + 1 < w_s.len {
+        if w_s[sep] == 58 && w_s[sep + 1] == 32 { has_sep = true; break }
+        sep = sep + 1
+      }
+      let wrong = if has_sep && sep <= w_s.len { w_s[0..sep] } else { w_s }
+      let fix = if has_sep && sep + 2 <= w_s.len { w_s[(sep + 2)..w_s.len] } else { "" }
+      let mut msg = StrBuf::new()
+      let id = if pr.err_in_flags {
+        msg.push_str("the flags of this pattern are wrong: "); msg.push_str(wrong); "H302"
+      } else if pr.err_refused {
+        msg.push_str("this pattern asks for what `re` does not run: "); msg.push_str(wrong); "H301"
+      } else {
+        msg.push_str("this pattern is wrong at its character "); msg.push_u64((chars_to(pat_str.as_slice(), pr.err_at, pr.err_at) + 1) as u64); msg.push_str(": "); msg.push_str(wrong); "H300"
+      }
+      let sp = re_place(a, p, m, if pr.err_in_flags { fat } else { at }, if pr.err_in_flags { flg_str.as_slice() } else { pat_str.as_slice() }, pr.err_at, pr.err_end)
+      let idx = c.errs.items.len
+      tc::c_err(inout c, dg::pos_new(sp.start_line, sp.start_col), id, msg.as_slice(), fix)
+      dg::diags_set_end(inout c.errs, idx, sp.end_line, sp.end_col)
+      msg.free()
+    }
+    pr.drop()
+  }
+
+  let mut k: usize = 0
+  while k < len {
+    if !(k == 2 && dg::slice_eq(m, "replace")) {
+      let want = if k == 2 && (dg::slice_eq(m, "at") || dg::slice_eq(m, "from")) { ta::TY_NUM } else { ta::TY_STR }
+      let what = if k == at { "the pattern" } else if k == fat { "the flags" } else if k == 0 { "the text" } else { "where to look" }
+      let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, k), want, what)
+    }
+    k = k + 1
+  }
+
+  if dg::slice_eq(m, "test") { pat_str.free(); flg_str.free(); return ta::TY_BOOL }
+  if dg::slice_eq(m, "find") || dg::slice_eq(m, "at") || dg::slice_eq(m, "from") {
+    pat_str.free(); flg_str.free(); return ta::ty_opt(inout c.ta, found_t)
+  }
+  if dg::slice_eq(m, "all") { pat_str.free(); flg_str.free(); return ta::ty_array(inout c.ta, found_t) }
+  if dg::slice_eq(m, "split") { pat_str.free(); flg_str.free(); return ta::ty_array(inout c.ta, ta::TY_STR) }
+  if dg::slice_eq(m, "check") { pat_str.free(); flg_str.free(); return ta::ty_opt(inout c.ta, ta::TY_STR) }
+  if dg::slice_eq(m, "escape") { pat_str.free(); flg_str.free(); return ta::TY_STR }
+
+  // re.replace
+  let w_id = ast::ast_id_at(a, args, 2)
+  let wu = w_id as usize
+  if wu < a.exprs.len && a.exprs[wu].kind == ast::EX_LAMBDA {
+    let lt = tc::c_expr_ty(c, w_id)
+    if ta::ty_kind(c.ta, lt) == ta::TK_FN {
+      let rt = ta::ty_inner(c.ta, lt)
+      let rk = ta::ty_kind(c.ta, rt)
+      if rk != ta::TK_STR && rk != ta::TK_UNKNOWN {
+        let sh = ta::ty_show(c.ta, rt)
+        let mut msg = StrBuf::new(); msg.push_str("the fn `re.replace` takes gives "); msg.push_str(sh.as_slice()); msg.push_str(", and a match is replaced by a text")
+        tc::c_err(inout c, p, "H303", msg.as_slice(), "give back a string: m => m.text.toUpperCase()")
+        msg.free(); sh.free()
+      }
+    }
+  } else if wu < a.exprs.len && a.exprs[wu].kind == ast::EX_STR {
+    if pr_valid {
+      let pr = rep::parse_pattern(pat_str.as_slice(), flg_str.as_slice())
+      if pr.ok { re_check_template(inout c, p, ast::ast_slice(a, a.exprs[wu].text), pr) }
+      pr.drop()
+    }
+  } else {
+    let _ = tsub::c_fit_pre(inout c, a, w_id, ta::TY_STR, "what each match is replaced by")
+  }
+  pat_str.free(); flg_str.free()
+  ta::TY_STR
+}
+
+// ---------------------------------------------------------------------------
+// 6. Usage
+// ---------------------------------------------------------------------------
+
+pub const TRACK_FIX: Slice<u8> = "track(\"checkout\"), or track(\"checkout\", {plan: cart.plan, total: cart.total}): a name, and if wanted a flat record of texts, numbers and yes-or-nos"
+
+pub fn usage_block(inout c: tc::Checker, param_count: usize, pos: dg::Pos) -> Buf<u32> with { Alloc } {
+  if param_count != 1 {
+    tc::c_err(inout c, pos, "H152",
+      "`server on usage` is handed what was gathered: one value, a list of events",
+      "server on usage(batch), and in it: for e in batch, with e.name, e.kind, e.at, e.user, e.anon, e.session, e.route, e.ms, e.ok, e.failKind, e.props")
+  }
+  let mut out = Buf<u32>::with_cap(param_count)
+  let mut i: usize = 0
+  while i < param_count {
+    let ev = tb2::t_usage_event(inout c.ta)
+    out.push(ta::ty_array(inout c.ta, ev))
+    i = i + 1
+  }
+  out
+}
+
+pub fn track_call(inout c: tc::Checker, a: ast::AstArena, args: ast::ListRef, p: dg::Pos) -> u32 with { Alloc } {
+  let len = args.len as usize
+  if len == 0 || len > 2 {
+    tc::c_err(inout c, p, "H153", "`track` takes a name, and if wanted a record of properties", TRACK_FIX)
+    return ta::TY_NONE
+  }
+  let a0 = ast::ast_id_at(a, args, 0)
+  let _ = tsub::c_fit_pre(inout c, a, a0, ta::TY_STR, "what `track` is told happened")
+  let a0u = a0 as usize
+  if a0u < a.exprs.len && a.exprs[a0u].kind == ast::EX_STR {
+    let nm = ast::ast_slice(a, a.exprs[a0u].text)
+    if !ug::name_ok(nm) {
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm); msg.push_str("` is not a name `track` can keep")
+      tc::c_err(inout c, tc::c_at(c, a, a0), "H153", msg.as_slice(), "a letter first, then letters, digits, spaces and _ . - : (64 at most): track(\"checkout done\")")
+      msg.free()
+    }
+  }
+  if len < 2 { return ta::TY_NONE }
+  let a1 = ast::ast_id_at(a, args, 1)
+  let t = tc::c_expr_ty(c, a1)
+  if ta::ty_kind(c.ta, t) == ta::TK_UNKNOWN { return ta::TY_NONE }
+  let at = tc::c_at(c, a, a1)
+  let fr = tc::c_fields(c, t)
+  if !fr.ok {
+    fr.drop()
+    let sh = ta::ty_show(c.ta, t)
+    let mut msg = StrBuf::new(); msg.push_str("`track`'s properties are a record, and this is `"); msg.push_str(sh.as_slice()); msg.push_byte(96)
+    tc::c_err(inout c, at, "H153", msg.as_slice(), TRACK_FIX)
+    msg.free(); sh.free()
+    return ta::TY_NONE
+  }
+  if fr.fs.len > 12 {
+    let mut msg = StrBuf::new(); msg.push_str("`track` keeps 12 properties at most, and this has "); msg.push_u64(fr.fs.len as u64)
+    tc::c_err(inout c, at, "H153", msg.as_slice(), "say the few that are asked about: each is a column someone will break the numbers down by")
+    msg.free()
+  }
+  let mut i: usize = 0
+  while i < fr.fs.len {
+    let rf = fr.fs[i]
+    let nm = ta::ta_str(c.ta, rf.name_off, rf.name_len)
+    let inn = ta::ty_strip(c.ta, rf.ty)
+    let ik = ta::ty_kind(c.ta, inn)
+    if ik != ta::TK_STR && ik != ta::TK_NUM && ik != ta::TK_BOOL && ik != ta::TK_NONE && ik != ta::TK_UNKNOWN {
+      let sh = ta::ty_show(c.ta, rf.ty)
+      let mut msg = StrBuf::new(); msg.push_str("`track`'s property `"); msg.push_str(nm); msg.push_str("` is `"); msg.push_str(sh.as_slice()); msg.push_str("`: a property is a text, a number or a yes-or-no")
+      tc::c_err(inout c, at, "H153", msg.as_slice(), "say what is asked about: a list's length (`lines: cart.lines.length`), one field of a record (`plan: cart.plan.name`)")
+      msg.free(); sh.free()
+    } else {
+      let mut has_sp = false
+      let mut j: usize = 0
+      while j < nm.len { if nm[j] == 32 { has_sp = true; break }; j = j + 1 }
+      if !ug::name_ok(nm) || has_sp {
+        let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(nm); msg.push_str("` is not a property's name `track` can keep")
+        tc::c_err(inout c, at, "H153", msg.as_slice(), "a letter first, then letters, digits and _ . - : (64 at most)")
+        msg.free()
+      }
+    }
+    i = i + 1
+  }
+  fr.drop()
+  ta::TY_NONE
+}
+
+// ---------------------------------------------------------------------------
+// 7. Words `t(...)` & `fmt.*`
+// ---------------------------------------------------------------------------
+
+pub fn words_find_key(wt: wd::WordsTable, key: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < wt.keys.len { if dg::slice_eq(wt.keys[i].key.as_slice(), key) { return i as i64 }; i = i + 1 }
+  -1
+}
+
+pub fn check_word_key_args(inout c: tc::Checker, a: ast::AstArena, key: Slice<u8>, wk: wd::WordKey, vals_eid: u32, p: dg::Pos) with { Alloc } {
+  let mut given_names = Buf<StrBuf>::new()
+  let mut given_exprs = Buf<u32>::new()
+  if vals_eid != ast::NO_ID {
+    let vu = vals_eid as usize
+    let mut is_named_obj = vu < a.exprs.len && a.exprs[vu].kind == ast::EX_OBJECT
+    if is_named_obj && vu < a.exprs.len {
+      let fl = a.exprs[vu].list
+      let mut i: usize = 0
+      while i < fl.len as usize {
+        let fi = (fl.off as usize) + i
+        if fi < a.obj_fields.len && a.obj_fields[fi].key.len == 0 { is_named_obj = false; break }
+        i = i + 1
+      }
+      if is_named_obj {
+        i = 0
+        while i < fl.len as usize {
+          let fi = (fl.off as usize) + i
+          if fi < a.obj_fields.len {
+            given_names.push(mc::sb_of(ast::ast_slice(a, a.obj_fields[fi].key)))
+            given_exprs.push(a.obj_fields[fi].val)
+          }
+          i = i + 1
+        }
+      }
+    }
+    if !is_named_obj {
+      let t = ta::ty_strip(c.ta, tc::c_expr_ty(c, vals_eid))
+      let k = ta::ty_kind(c.ta, t)
+      if k != ta::TK_REC && k != ta::TK_SHAPE && k != ta::TK_UNKNOWN {
+        tc::c_err(inout c, p, "H248", "the values of `t` are a record: `{name: who, n: count}`", "")
+      }
+      given_names.free(); given_exprs.free()
+      return
+    }
+  }
+  let mut said = Buf<StrBuf>::with_cap(wk.names.len)
+  let mut i: usize = 0
+  while i < wk.names.len {
+    let mut s = StrBuf::new(); s.push_byte(123); s.push_str(wk.names[i].as_slice()); s.push_byte(125)
+    said.push(move s); i = i + 1
+  }
+  i = 0
+  while i < given_names.len && i < given_exprs.len {
+    let n = given_names[i].as_slice()
+    let ve = given_exprs[i]
+    if dg::slice_eq(n, "n") && wk.counted {
+      let _ = tsub::c_fit_pre(inout c, a, ve, ta::TY_NUM, "the count, `n`,")
+    } else {
+      tsub::c_showable(inout c, a, ve, tc::c_expr_ty(c, ve), "the words")
+    }
+    if !mc::strbuf_has(wk.names.as_slice(), n) {
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(key); msg.push_str("` has no `{"); msg.push_str(n); msg.push_str("}`")
+      let mut fix = StrBuf::new()
+      if said.len == 0 { fix.push_str("it is given nothing") }
+      else { let sj = mc::strbuf_join(said.as_slice(), " "); fix.push_str("it says "); fix.push_str(sj.as_slice()); sj.free() }
+      tc::c_err(inout c, p, "H248", msg.as_slice(), fix.as_slice()); msg.free(); fix.free()
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < wk.names.len {
+    let n = wk.names[i].as_slice()
+    if !mc::strbuf_has(given_names.as_slice(), n) {
+      let mut msg = StrBuf::new()
+      if dg::slice_eq(n, "n") && wk.counted {
+        msg.push_byte(96); msg.push_str(key); msg.push_str("` has forms for a count: give it `n`")
+      } else {
+        msg.push_byte(96); msg.push_str(key); msg.push_str("` says `{"); msg.push_str(n); msg.push_str("}`, and it is not given")
+      }
+      let mut fparts = Buf<StrBuf>::with_cap(wk.names.len)
+      let mut j: usize = 0
+      while j < wk.names.len {
+        let mut fp = StrBuf::new(); fp.push_str(wk.names[j].as_slice()); fp.push_str(": …"); fparts.push(move fp); j = j + 1
+      }
+      let fj = mc::strbuf_join(fparts.as_slice(), ", ")
+      let mut fix = StrBuf::new(); fix.push_str("t(\""); fix.push_str(key); fix.push_str("\", {"); fix.push_str(fj.as_slice()); fix.push_str("})")
+      tc::c_err(inout c, p, "H248", msg.as_slice(), fix.as_slice())
+      msg.free(); fix.free(); fj.free(); fparts.free()
+    }
+    i = i + 1
+  }
+  said.free(); given_names.free(); given_exprs.free()
+}
+
+pub fn words_say(inout c: tc::Checker, a: ast::AstArena, wt: wd::WordsTable, args: ast::ListRef, p: dg::Pos) -> u32 with { Alloc } {
+  if !wt.has_words {
+    tc::c_err(inout c, p, "H248", "`t(…)` says the app's own words, and it has none", "words \"en\"\n  hello = \"Hello, {name}!\"\nthen t(\"hello\", {name})")
+    return ta::TY_STR
+  }
+  if c.server {
+    tc::c_err(inout c, p, "H248", "`t(…)` is the page's: the language is the reader's, and a `server fn` has none", "say it on the page, or hand the words in from the page as an argument")
+  }
+  let len = args.len as usize
+  if len != 1 && len != 2 {
+    tc::c_err(inout c, p, "H248", "`t` takes a key written out, and the values of its text", "t(\"cart.items\", {n: count}): the key as it is written in `words`, then the values of its `{name}`s")
+    return ta::TY_STR
+  }
+  let a0 = ast::ast_id_at(a, args, 0)
+  let a0u = a0 as usize
+  if a0u >= a.exprs.len || a.exprs[a0u].kind != ast::EX_STR {
+    tc::c_err(inout c, p, "H248", "`t` takes a key written out, and the values of its text", "t(\"cart.items\", {n: count}): the key as it is written in `words`, then the values of its `{name}`s")
+    return ta::TY_STR
+  }
+  let key = ast::ast_slice(a, a.exprs[a0u].text)
+  let ki = words_find_key(wt, key)
+  if ki < 0 {
+    let mut knames = Buf<StrBuf>::with_cap(wt.keys.len)
+    let mut i: usize = 0
+    while i < wt.keys.len { knames.push(mc::sb_of(wt.keys[i].key.as_slice())); i = i + 1 }
+    let nf = tb2::near_fix(key, knames.as_slice())
+    knames.free()
+    let mut fix = StrBuf::new()
+    if nf.len() > 0 { fix.push_str(nf.as_slice()) }
+    else {
+      let first = if wt.langs.len > 0 { wt.langs[0].as_slice() } else { "" }
+      fix.push_str("say it in `words \""); fix.push_str(first); fix.push_str("\"` first: `"); fix.push_str(key); fix.push_str(" = \"…\"`")
+    }
+    nf.free()
+    let mut msg = StrBuf::new(); msg.push_str("the app's words have no `"); msg.push_str(key); msg.push_byte(96)
+    tc::c_err(inout c, p, "H248", msg.as_slice(), fix.as_slice())
+    msg.free(); fix.free()
+    return ta::TY_STR
+  }
+  let ku = ki as usize
+  let vals_eid = if len == 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID }
+  if ku < wt.keys.len { check_word_key_args(inout c, a, key, wt.keys[ku], vals_eid, p) }
+  ta::TY_STR
+}
+
+pub fn fmt_call(inout c: tc::Checker, a: ast::AstArena, m: Slice<u8>, args: ast::ListRef, p: dg::Pos) -> u32 with { Alloc } {
+  let os = ta::ty_opt(inout c.ta, ta::TY_STR)
+  let on = ta::ty_opt(inout c.ta, ta::TY_NUM)
+  let ob = ta::ty_opt(inout c.ta, ta::TY_BOOL)
+  let mut takes = Buf<u32>::new()
+  let mut fix = StrBuf::new(); defer { fix.free() }
+  let mut least: usize = 1
+  if dg::slice_eq(m, "number") {
+    let mut rb = ta::rb_new()
+    ta::rb_push(inout c.ta, inout rb, "lang", os); ta::rb_push(inout c.ta, inout rb, "digits", on)
+    ta::rb_push(inout c.ta, inout rb, "exact", on); ta::rb_push(inout c.ta, inout rb, "compact", ob); ta::rb_push(inout c.ta, inout rb, "grouping", ob)
+    takes.push(ta::TY_NUM); takes.push(ta::rb_finish(inout c.ta, move rb))
+    fix.clear(); fix.push_str("fmt.number(n, {lang: \"de\", digits: 2, compact: true})")
+  } else if dg::slice_eq(m, "currency") {
+    let mut rb = ta::rb_new()
+    ta::rb_push(inout c.ta, inout rb, "lang", os); ta::rb_push(inout c.ta, inout rb, "digits", on)
+    ta::rb_push(inout c.ta, inout rb, "exact", on); ta::rb_push(inout c.ta, inout rb, "compact", ob); ta::rb_push(inout c.ta, inout rb, "sign", os)
+    takes.push(ta::TY_NUM); takes.push(ta::TY_STR); takes.push(ta::rb_finish(inout c.ta, move rb))
+    least = 2; fix.clear(); fix.push_str("fmt.currency(n, \"EUR\", {lang: \"de\"})")
+  } else if dg::slice_eq(m, "percent") {
+    let mut rb = ta::rb_new()
+    ta::rb_push(inout c.ta, inout rb, "lang", os); ta::rb_push(inout c.ta, inout rb, "digits", on); ta::rb_push(inout c.ta, inout rb, "exact", on)
+    takes.push(ta::TY_NUM); takes.push(ta::rb_finish(inout c.ta, move rb))
+    fix.clear(); fix.push_str("fmt.percent(0.25, {digits: 1}): \"25%\"")
+  } else if dg::slice_eq(m, "list") {
+    let mut rb = ta::rb_new(); ta::rb_push(inout c.ta, inout rb, "lang", os); ta::rb_push(inout c.ta, inout rb, "type", os)
+    takes.push(ta::ty_array(inout c.ta, ta::TY_UNKNOWN)); takes.push(ta::rb_finish(inout c.ta, move rb))
+    fix.clear(); fix.push_str("fmt.list(names, {type: \"or\"})")
+  } else if dg::slice_eq(m, "plural") {
+    let mut fb = ta::rb_new()
+    ta::rb_push(inout c.ta, inout fb, "zero", os); ta::rb_push(inout c.ta, inout fb, "one", os)
+    ta::rb_push(inout c.ta, inout fb, "two", os); ta::rb_push(inout c.ta, inout fb, "few", os)
+    ta::rb_push(inout c.ta, inout fb, "many", os); ta::rb_push(inout c.ta, inout fb, "other", os)
+    let mut ob2 = ta::rb_new(); ta::rb_push(inout c.ta, inout ob2, "lang", os)
+    takes.push(ta::TY_NUM); takes.push(ta::rb_finish(inout c.ta, move fb)); takes.push(ta::rb_finish(inout c.ta, move ob2))
+    least = 2; fix.clear(); fix.push_str("fmt.plural(n, {one: \"{n} item\", other: \"{n} items\"})")
+  } else {
+    takes.free()
+    let mut msg = StrBuf::new(); msg.push_str("fmt has no `"); msg.push_str(m); msg.push_byte(96)
+    tc::c_err(inout c, p, "H252", msg.as_slice(), "fmt has number, currency, percent, list and plural (dates and times: time.date, time.clock, time.words)"); msg.free()
+    return ta::TY_STR
+  }
+  let len = args.len as usize
+  if len < least || len > takes.len {
+    let mut msg = StrBuf::new(); msg.push_str("`fmt."); msg.push_str(m); msg.push_str("` is written "); msg.push_str(fix.as_slice())
+    tc::c_err(inout c, p, "H252", msg.as_slice(), ""); msg.free()
+  }
+  let mut i: usize = 0
+  while i < len && i < takes.len {
+    let aid = ast::ast_id_at(a, args, i)
+    let mut wh = StrBuf::new()
+    if i == 0 && dg::slice_eq(m, "list") { wh.push_str("what `fmt.list` lists") }
+    else if i == 0 { wh.push_str("the number `fmt."); wh.push_str(m); wh.push_str("` writes") }
+    else if i == 1 && dg::slice_eq(m, "currency") { wh.push_str("the currency's code") }
+    else if i == 1 && dg::slice_eq(m, "plural") { wh.push_str("the words for each form of a count") }
+    else { wh.push_str("the options of `fmt."); wh.push_str(m); wh.push_byte(96) }
+    let _ = tsub::c_fit_pre(inout c, a, aid, takes[i], wh.as_slice()); wh.free()
+    let au = aid as usize
+    if au < a.exprs.len {
+      if i == 1 && dg::slice_eq(m, "currency") && a.exprs[au].kind == ast::EX_STR {
+        let code = ast::ast_slice(a, a.exprs[au].text)
+        let mut ok = code.len == 3
+        let mut ci: usize = 0
+        while ok && ci < 3 && ci < code.len {
+          let ch = code[ci]
+          if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) { ok = false }
+          ci = ci + 1
+        }
+        if !ok {
+          let mut msg = StrBuf::new(); msg.push_str("`\""); msg.push_str(code); msg.push_str("\"` is not a currency's code")
+          tc::c_err(inout c, p, "H252", msg.as_slice(), "three letters, as ISO 4217 has them: \"EUR\", \"USD\", \"JPY\""); msg.free()
+        }
+      } else if i == 1 && dg::slice_eq(m, "plural") && a.exprs[au].kind == ast::EX_OBJECT {
+        if tsok::obj_find_val(a, aid, "other") == ast::NO_ID {
+          tc::c_err(inout c, p, "H252", "a count's words need `other`: what every count the others do not take is", fix.as_slice())
+        }
+      } else if a.exprs[au].kind == ast::EX_OBJECT {
+        let fl = a.exprs[au].list
+        let mut fi_i: usize = 0
+        while fi_i < fl.len as usize {
+          let fi = (fl.off as usize) + fi_i
+          if fi < a.obj_fields.len {
+            let k = ast::ast_slice(a, a.obj_fields[fi].key)
+            let vu = a.obj_fields[fi].val as usize
+            if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_STR {
+              let sv = ast::ast_slice(a, a.exprs[vu].text)
+              if dg::slice_eq(k, "lang") && !wd::language_tag(sv) {
+                let mut msg = StrBuf::new(); msg.push_str("`lang: \""); msg.push_str(sv); msg.push_str("\"` is not a language tag")
+                tc::c_err(inout c, p, "H252", msg.as_slice(), "lang: \"de\", \"pt-BR\", \"zh-Hant\""); msg.free()
+              } else if dg::slice_eq(k, "type") && !dg::slice_eq(sv, "and") && !dg::slice_eq(sv, "or") && !dg::slice_eq(sv, "unit") {
+                let mut msg = StrBuf::new(); msg.push_str("`type: \""); msg.push_str(sv); msg.push_str("\"` is not a kind of list")
+                tc::c_err(inout c, p, "H252", msg.as_slice(), "type: \"and\" (unsaid), \"or\", or \"unit\" (3 ft, 7 in)"); msg.free()
+              } else if dg::slice_eq(k, "sign") && !dg::slice_eq(sv, "symbol") && !dg::slice_eq(sv, "code") && !dg::slice_eq(sv, "name") {
+                let mut msg = StrBuf::new(); msg.push_str("`sign: \""); msg.push_str(sv); msg.push_str("\"` is not a way to write a currency")
+                tc::c_err(inout c, p, "H252", msg.as_slice(), "sign: \"symbol\" (€, unsaid), \"code\" (EUR) or \"name\" (euros)"); msg.free()
+              }
+            }
+          }
+          fi_i = fi_i + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  takes.free()
+  ta::TY_STR
+}

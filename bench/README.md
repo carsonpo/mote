@@ -268,7 +268,7 @@ again after a change to `runtime/page/boxes.mote` or `pictures.mote`.
 
 ## Search that grows
 
-`MOTE_BIN=compiler/target/release/mote node bench/search/run.mjs` builds
+`MOTE_BIN=build/mote node bench/search/run.mjs` builds
 [app.mote](search/app.mote) and measures it twice in Chrome's headless shell (through
 `tests/real.mjs`): as a program uses it ([steps.mjs](search/steps.mjs): 40 segments of 12,500
 documents made in workers by `off fn segment`, opened as a searcher in the page's search worker,
@@ -320,6 +320,6 @@ about 25 ms slowed down, and adding it costs nothing but copying it. Memory is t
 210 bytes a document of fifty words, with every word's position kept (for phrases and for
 `matches`). **Not measured here:** real phones (Safari's and Android's engines, a phone's
 memory); queries of three words and more; a word in nearly every document; merging (`search.merge` of these 40 into one); the first query after opening,
-which finds its memory not yet grown. Run it again after a change to `batteries/search/lib.rs`
+which finds its memory not yet grown. Run it again after a change to `batteries/search/lib.fl`
 or part `SE`.
 

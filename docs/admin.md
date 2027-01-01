@@ -325,5 +325,5 @@ adminHello()                           requires signedIn: whether the caller is 
 | `extensions/admin/usage.mote` | The usage panel as a tab. |
 | `extensions/admin/tests.mote` | Its tests, run by `mote test` from `tests/admin_logic/`. |
 | `runtime/server/zz_admin.mote` | `models.list`, `models.of`, `auth.list`, `auth.sessions`, `app.info`, `app.access`. |
-| `compiler/src/types/e3.rs`, `emit/e3.rs` | Those words, checked and written. |
+| `compiler-fl/ty_e3.fl`, `emit_ns_sys.fl` | Those words, checked and written. |
 | `tests/admin/`, `tests/admin.real.mjs` | The panel in a browser: `tests/all.sh real_admin`. |

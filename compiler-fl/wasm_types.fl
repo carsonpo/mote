@@ -1,0 +1,788 @@
+// compiler-fl/wasm_types.fl — WebAssembly value types, binary bytecode builder,
+// module/group/fn structs, type conversion, and JS entry prologue helper.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+
+// ---- WASM value types ----
+pub const I32: u8 = 0x7f
+pub const I64: u8 = 0x7e
+pub const F32: u8 = 0x7d
+pub const F64: u8 = 0x7c
+pub const EXACT: i64 = 9007199254740992  // 1 << 53
+
+// ---- Host math imports (18 imports, indices 0..17) ----
+pub const IMPORT_COUNT: usize = 18
+pub const ALLOC: u32 = 18
+pub const LIST_NEW: u32 = 19
+pub const LIST_ROOM: u32 = 20
+pub const REM: u32 = 21
+pub const MARK: u32 = 22
+pub const RESET: u32 = 23
+pub const TO_INT: u32 = 24
+pub const PALLOC: u32 = 25
+pub const TYPED_NEW: u32 = 26
+pub const FIRST: u32 = 27
+
+pub fn import_name(i: usize) -> Slice<u8> {
+  if i == 0 { return "fmod" }
+  if i == 1 { return "pow" }
+  if i == 2 { return "atan2" }
+  if i == 3 { return "hypot" }
+  if i == 4 { return "sin" }
+  if i == 5 { return "cos" }
+  if i == 6 { return "tan" }
+  if i == 7 { return "asin" }
+  if i == 8 { return "acos" }
+  if i == 9 { return "atan" }
+  if i == 10 { return "exp" }
+  if i == 11 { return "log" }
+  if i == 12 { return "log2" }
+  if i == 13 { return "log10" }
+  if i == 14 { return "cbrt" }
+  if i == 15 { return "round" }
+  if i == 16 { return "sign" }
+  if i == 17 { return "random" }
+  ""
+}
+
+pub fn import_arity(i: usize) -> usize {
+  if i <= 3 { return 2 }
+  if i <= 16 { return 1 }
+  0
+}
+
+pub fn find_import(nm: Slice<u8>, argc: usize) -> i64 {
+  let mut i: usize = 0
+  while i < IMPORT_COUNT {
+    if dg::slice_eq(import_name(i), nm) && import_arity(i) == argc {
+      return i as i64
+    }
+    i = i + 1
+  }
+  -1
+}
+
+// ---- TypedKind codes (matching ast.fl / ty_arena.fl) ----
+pub const TK_F64: u8 = 0
+pub const TK_I32: u8 = 1
+pub const TK_F32: u8 = 2
+pub const TK_U32: u8 = 3
+
+pub fn typed_kind_from_name(n: Slice<u8>) -> i32 {
+  if dg::slice_eq(n, "f64") { return TK_F64 as i32 }
+  if dg::slice_eq(n, "i32") { return TK_I32 as i32 }
+  if dg::slice_eq(n, "f32") { return TK_F32 as i32 }
+  if dg::slice_eq(n, "u32") { return TK_U32 as i32 }
+  -1
+}
+
+pub fn typed_kind_name(k: u8) -> Slice<u8> {
+  if k == TK_F64 { return "f64" }
+  if k == TK_I32 { return "i32" }
+  if k == TK_F32 { return "f32" }
+  if k == TK_U32 { return "u32" }
+  "f64"
+}
+
+pub fn typed_elem_shift(k: u8) -> i32 {
+  if k == TK_F64 { 3 } else { 2 }
+}
+
+// ---- W type arena ----
+pub const WK_NUM: u8 = 0
+pub const WK_F32: u8 = 1
+pub const WK_INT: u8 = 2
+pub const WK_I32: u8 = 3
+pub const WK_U32: u8 = 4
+pub const WK_BOOL: u8 = 5
+pub const WK_SHAPE: u8 = 6
+pub const WK_LIST: u8 = 7
+pub const WK_TYPED: u8 = 8
+pub const WK_VOID: u8 = 9
+
+// Pre-interned scalar W type IDs
+pub const WT_NUM: u32 = 0
+pub const WT_F32: u32 = 1
+pub const WT_INT: u32 = 2
+pub const WT_I32: u32 = 3
+pub const WT_U32: u32 = 4
+pub const WT_BOOL: u32 = 5
+pub const WT_VOID: u32 = 6
+pub const WT_TYPED_F64: u32 = 7
+pub const WT_TYPED_I32: u32 = 8
+pub const WT_TYPED_F32: u32 = 9
+pub const WT_TYPED_U32: u32 = 10
+pub const WT_NONE: u32 = 4294967295
+
+pub struct WNode {
+  pub kind: u8,
+  pub sub: u8,      // TypedKind for WK_TYPED
+  pub inner: u32,   // element W id for WK_LIST
+  pub off: u32,     // shape name offset in WTypeArena.pool
+  pub len: u32,     // shape name len
+}
+
+pub linear struct WTypeArena {
+  pub nodes: Buf<WNode>,
+  pub pool: Buf<u8>,
+}
+
+impl WTypeArena {
+  pub fn drop(move self) with { Alloc } {
+    self.nodes.free()
+    self.pool.free()
+  }
+}
+
+pub fn wta_new() -> WTypeArena with { Alloc } {
+  let mut ns = Buf<WNode>::with_cap(32)
+  ns.push(WNode { kind: WK_NUM, sub: 0, inner: 0, off: 0, len: 0 })   // 0
+  ns.push(WNode { kind: WK_F32, sub: 0, inner: 0, off: 0, len: 0 })   // 1
+  ns.push(WNode { kind: WK_INT, sub: 0, inner: 0, off: 0, len: 0 })   // 2
+  ns.push(WNode { kind: WK_I32, sub: 0, inner: 0, off: 0, len: 0 })   // 3
+  ns.push(WNode { kind: WK_U32, sub: 0, inner: 0, off: 0, len: 0 })   // 4
+  ns.push(WNode { kind: WK_BOOL, sub: 0, inner: 0, off: 0, len: 0 })  // 5
+  ns.push(WNode { kind: WK_VOID, sub: 0, inner: 0, off: 0, len: 0 })  // 6
+  ns.push(WNode { kind: WK_TYPED, sub: TK_F64, inner: 0, off: 0, len: 0 }) // 7
+  ns.push(WNode { kind: WK_TYPED, sub: TK_I32, inner: 0, off: 0, len: 0 }) // 8
+  ns.push(WNode { kind: WK_TYPED, sub: TK_F32, inner: 0, off: 0, len: 0 }) // 9
+  ns.push(WNode { kind: WK_TYPED, sub: TK_U32, inner: 0, off: 0, len: 0 }) // 10
+  WTypeArena { nodes: ns, pool: Buf<u8>::new() }
+}
+
+pub fn wt_typed(k: u8) -> u32 {
+  if k == TK_F64 { return WT_TYPED_F64 }
+  if k == TK_I32 { return WT_TYPED_I32 }
+  if k == TK_F32 { return WT_TYPED_F32 }
+  WT_TYPED_U32
+}
+
+pub fn wt_typed_elem(k: u8) -> u32 {
+  if k == TK_F64 { return WT_NUM }
+  if k == TK_I32 { return WT_I32 }
+  if k == TK_F32 { return WT_F32 }
+  WT_U32
+}
+
+pub fn wt_kind(ta: WTypeArena, id: u32) -> u8 {
+  let u = id as usize
+  if u < ta.nodes.len { ta.nodes[u].kind } else { WK_VOID }
+}
+
+pub fn wt_sub(ta: WTypeArena, id: u32) -> u8 {
+  let u = id as usize
+  if u < ta.nodes.len { ta.nodes[u].sub } else { 0 }
+}
+
+pub fn wt_inner(ta: WTypeArena, id: u32) -> u32 {
+  let u = id as usize
+  if u < ta.nodes.len { ta.nodes[u].inner } else { WT_NUM }
+}
+
+pub fn wt_shape_name(ta: WTypeArena, id: u32) -> Slice<u8> {
+  let u = id as usize
+  if u >= ta.nodes.len { return "" }
+  let off = ta.nodes[u].off as usize
+  let end = off + (ta.nodes[u].len as usize)
+  let n = ta.pool.len
+  if off <= n && end >= off && end <= n { ta.pool.as_slice()[off..end] } else { "" }
+}
+
+pub fn wt_list(inout ta: WTypeArena, el: u32) -> u32 with { Alloc } {
+  let id = ta.nodes.len as u32
+  ta.nodes.push(WNode { kind: WK_LIST, sub: 0, inner: el, off: 0, len: 0 })
+  id
+}
+
+pub fn wt_shape(inout ta: WTypeArena, nm: Slice<u8>) -> u32 with { Alloc } {
+  let off = ta.pool.len as u32
+  ta.pool.extend_slice(nm)
+  let id = ta.nodes.len as u32
+  ta.nodes.push(WNode { kind: WK_SHAPE, sub: 0, inner: 0, off: off, len: nm.len as u32 })
+  id
+}
+
+pub fn wt_val(ta: WTypeArena, id: u32) -> u8 {
+  let k = wt_kind(ta, id)
+  if k == WK_NUM { return F64 }
+  if k == WK_F32 { return F32 }
+  if k == WK_INT { return I64 }
+  I32
+}
+
+pub fn wt_held(ta: WTypeArena, id: u32) -> bool {
+  let k = wt_kind(ta, id)
+  k == WK_SHAPE || k == WK_LIST || k == WK_TYPED
+}
+
+pub fn wt_eq(ta: WTypeArena, a: u32, b: u32, depth: usize) -> bool {
+  if a == b { return true }
+  if depth > 32 { return false }
+  let ka = wt_kind(ta, a)
+  let kb = wt_kind(ta, b)
+  if ka != kb { return false }
+  if ka == WK_TYPED { return wt_sub(ta, a) == wt_sub(ta, b) }
+  if ka == WK_SHAPE { return dg::slice_eq(wt_shape_name(ta, a), wt_shape_name(ta, b)) }
+  if ka == WK_LIST { return wt_eq(ta, wt_inner(ta, a), wt_inner(ta, b), depth + 1) }
+  true
+}
+
+// ---- LEB128 & WASM bytecode buffer ----
+pub fn leb(inout out: Buf<u8>, n_in: u64) with { Alloc } {
+  let mut n = n_in
+  while true {
+    let b = (n & 0x7f) as u8
+    n = n >> 7
+    if n == 0 { out.push(b); return }
+    out.push(b | 0x80)
+  }
+}
+
+pub fn sleb(inout out: Buf<u8>, n_in: i64) with { Alloc } {
+  let mut n = n_in
+  while true {
+    let b = (n & 0x7f) as u8
+    n = n >> 7
+    if (n == 0 && (b & 0x40) == 0) || (n == -1 && (b & 0x40) != 0) {
+      out.push(b); return
+    }
+    out.push(b | 0x80)
+  }
+}
+
+pub fn c_op(inout b: Buf<u8>, o: u8) with { Alloc } { b.push(o) }
+pub fn c_idx(inout b: Buf<u8>, o: u8, n: u32) with { Alloc } { b.push(o); leb(inout b, n as u64) }
+pub fn c_get(inout b: Buf<u8>, l: u32) with { Alloc } { c_idx(inout b, 0x20, l) }
+pub fn c_set(inout b: Buf<u8>, l: u32) with { Alloc } { c_idx(inout b, 0x21, l) }
+pub fn c_tee(inout b: Buf<u8>, l: u32) with { Alloc } { c_idx(inout b, 0x22, l) }
+pub fn c_call(inout b: Buf<u8>, f: u32) with { Alloc } { c_idx(inout b, 0x10, f) }
+pub fn c_i(inout b: Buf<u8>, n: i32) with { Alloc } { b.push(0x41); sleb(inout b, n as i64) }
+pub fn c_l(inout b: Buf<u8>, n: i64) with { Alloc } { b.push(0x42); sleb(inout b, n) }
+
+pub fn c_f(inout b: Buf<u8>, n: f64) with { Alloc } {
+  b.push(0x44)
+  let bits = f64_to_bits(n)
+  let mut k: u32 = 0
+  while k < 8 {
+    b.push(((bits >> (k * 8) as u64) & 0xff) as u8)
+    k = k + 1
+  }
+}
+
+pub fn c_f32(inout b: Buf<u8>, n: f32) with { Alloc } {
+  b.push(0x43)
+  let bits = f32_to_bits(n)
+  let mut k: u32 = 0
+  while k < 4 {
+    b.push(((bits >> (k * 8)) & 0xff) as u8)
+    k = k + 1
+  }
+}
+
+pub fn c_mem(inout b: Buf<u8>, o: u8, at: u32) with { Alloc } {
+  b.push(o)
+  let align: u8 = if o == 0x2b || o == 0x39 || o == 0x29 || o == 0x37 { 3 } else { 2 }
+  b.push(align)
+  leb(inout b, at as u64)
+}
+
+pub fn c_load_i(inout b: Buf<u8>, at: u32) with { Alloc } { c_mem(inout b, 0x28, at) }
+pub fn c_store_i(inout b: Buf<u8>, at: u32) with { Alloc } { c_mem(inout b, 0x36, at) }
+
+pub fn c_load(inout b: Buf<u8>, ta: WTypeArena, t: u32, at: u32) with { Alloc } {
+  let k = wt_kind(ta, t)
+  let op: u8 = if k == WK_NUM { 0x2b } else if k == WK_F32 { 0x2a } else if k == WK_INT { 0x29 } else { 0x28 }
+  c_mem(inout b, op, at)
+}
+
+pub fn c_store(inout b: Buf<u8>, ta: WTypeArena, t: u32, at: u32) with { Alloc } {
+  let k = wt_kind(ta, t)
+  let op: u8 = if k == WK_NUM { 0x39 } else if k == WK_F32 { 0x38 } else if k == WK_INT { 0x37 } else { 0x36 }
+  c_mem(inout b, op, at)
+}
+
+pub fn c_trap_if(inout b: Buf<u8>) with { Alloc } {
+  b.push(0x04); b.push(0x40); b.push(0x00); b.push(0x0b)
+}
+
+// ---- Fast-call & Module output types ----
+// FastParam kind: 0=Num, 1=I32, 2=U32, 3=Bool, 4=Typed(f64), 5=Typed(i32), 6=Typed(f32), 7=Typed(u32)
+pub const FP_NUM: u8 = 0
+pub const FP_I32: u8 = 1
+pub const FP_U32: u8 = 2
+pub const FP_BOOL: u8 = 3
+pub const FP_TF64: u8 = 4
+pub const FP_TI32: u8 = 5
+pub const FP_TF32: u8 = 6
+pub const FP_TU32: u8 = 7
+
+pub const FR_NUM: u8 = 0
+pub const FR_U32: u8 = 1
+pub const FR_BOOL: u8 = 2
+
+pub linear struct FastSig {
+  pub name: StrBuf,
+  pub index: usize,
+  pub params: Buf<u8>,
+  pub ret: u8,
+  pub scratch: bool,
+}
+
+impl FastSig {
+  pub fn drop(move self) with { Alloc } {
+    self.name.free()
+    self.params.free()
+  }
+}
+
+pub linear struct WasmModule {
+  pub has: bool,
+  pub bytes: Buf<u8>,
+  pub roots: Buf<StrBuf>,
+  pub fns: Buf<StrBuf>,
+  pub types: Buf<StrBuf>,
+  pub fast: Buf<FastSig>,
+}
+
+impl WasmModule {
+  pub fn drop(move self) with { Alloc } {
+    self.bytes.free()
+    self.roots.free()
+    self.fns.free()
+    self.types.free()
+    self.fast.free()
+  }
+}
+
+pub fn wasm_module_none() -> WasmModule with { Alloc } {
+  WasmModule {
+    has: false,
+    bytes: Buf<u8>::new(),
+    roots: Buf<StrBuf>::new(),
+    fns: Buf<StrBuf>::new(),
+    types: Buf<StrBuf>::new(),
+    fast: Buf<FastSig>::new(),
+  }
+}
+
+fn fast_sig_clone(fs: FastSig) -> FastSig with { Alloc } {
+  let mut ps = Buf<u8>::with_cap(fs.params.len)
+  let mut i: usize = 0
+  while i < fs.params.len { ps.push(fs.params[i]); i = i + 1 }
+  FastSig { name: mc::sb_of(fs.name.as_slice()), index: fs.index, params: ps, ret: fs.ret, scratch: fs.scratch }
+}
+
+pub fn wasm_mod_clone(m: WasmModule) -> WasmModule with { Alloc } {
+  let mut bs = Buf<u8>::with_cap(m.bytes.len)
+  let mut i: usize = 0
+  while i < m.bytes.len { bs.push(m.bytes[i]); i = i + 1 }
+  let mut rs = Buf<StrBuf>::with_cap(m.roots.len)
+  i = 0
+  while i < m.roots.len { rs.push(mc::sb_of(m.roots[i].as_slice())); i = i + 1 }
+  let mut fns = Buf<StrBuf>::with_cap(m.fns.len)
+  i = 0
+  while i < m.fns.len { fns.push(mc::sb_of(m.fns[i].as_slice())); i = i + 1 }
+  let mut ts = Buf<StrBuf>::with_cap(m.types.len)
+  i = 0
+  while i < m.types.len { ts.push(mc::sb_of(m.types[i].as_slice())); i = i + 1 }
+  let mut fa = Buf<FastSig>::with_cap(m.fast.len)
+  i = 0
+  while i < m.fast.len { fa.push(fast_sig_clone(m.fast[i])); i = i + 1 }
+  WasmModule { has: m.has, bytes: bs, roots: rs, fns: fns, types: ts, fast: fa }
+}
+
+// ---- Compiler internal structs ----
+pub linear struct WShapeField {
+  pub name: StrBuf,
+  pub ty: u32,
+}
+
+impl WShapeField {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct WShapeDef {
+  pub name: StrBuf,
+  pub fields: Buf<WShapeField>,
+}
+
+impl WShapeDef {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.fields.free() }
+}
+
+pub linear struct WSig {
+  pub name: StrBuf,
+  pub params: Buf<u32>,
+  pub muts: Buf<bool>,
+  pub ret: u32,
+  pub index: u32,
+}
+
+impl WSig {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.params.free(); self.muts.free() }
+}
+
+pub linear struct WholeParam {
+  pub fn_name: StrBuf,
+  pub idx: usize,
+}
+
+impl WholeParam {
+  pub fn drop(move self) with { Alloc } { self.fn_name.free() }
+}
+
+pub linear struct WGroup {
+  pub ta: WTypeArena,
+  pub shapes: Buf<WShapeDef>,
+  pub sigs: Buf<WSig>,
+  pub errs: dg::DiagList,
+  pub demoted: Buf<dg::Pos>,
+  pub whole: Buf<WholeParam>,
+  pub again: bool,
+}
+
+impl WGroup {
+  pub fn drop(move self) with { Alloc } {
+    self.ta.drop()
+    self.shapes.free()
+    self.sigs.free()
+    self.errs.drop()
+    self.demoted.free()
+    self.whole.free()
+  }
+}
+
+pub linear struct WVar {
+  pub name: StrBuf,
+  pub l: u32,
+  pub t: u32,
+  pub handed: bool,
+  pub has_decl: bool,
+  pub decl: dg::Pos,
+  pub pinned: bool,
+  pub has_param: bool,
+  pub param_idx: usize,
+  pub has_ta_cache: bool,
+  pub ta_data_l: u32,
+  pub ta_len_l: u32,
+}
+
+impl WVar {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub struct WVarCopy {
+  pub found: bool,
+  pub l: u32,
+  pub t: u32,
+  pub handed: bool,
+  pub has_decl: bool,
+  pub decl: dg::Pos,
+  pub pinned: bool,
+  pub has_param: bool,
+  pub param_idx: usize,
+  pub has_ta_cache: bool,
+  pub ta_data_l: u32,
+  pub ta_len_l: u32,
+}
+
+pub linear struct WScope {
+  pub vars: Buf<WVar>,
+}
+
+impl WScope {
+  pub fn drop(move self) with { Alloc } { self.vars.free() }
+}
+
+pub linear struct WFn {
+  pub code: Buf<u8>,
+  pub locals: Buf<u8>,
+  pub params: u32,
+  pub scopes: Buf<WScope>,
+  pub ret: u32,
+  pub open: Buf<u8>,
+  pub pos: dg::Pos,
+  pub name: StrBuf,
+  pub s0: u32,
+  pub s1: u32,
+  pub s2: u32,
+  pub s3: u32,
+}
+
+impl WFn {
+  pub fn drop(move self) with { Alloc } {
+    self.code.free()
+    self.locals.free()
+    self.scopes.free()
+    self.open.free()
+    self.name.free()
+  }
+}
+
+pub linear struct MadeFn {
+  pub params: Buf<u8>,
+  pub results: Buf<u8>,
+  pub locals: Buf<u8>,
+  pub code: Buf<u8>,
+}
+
+impl MadeFn {
+  pub fn drop(move self) with { Alloc } {
+    self.params.free()
+    self.results.free()
+    self.locals.free()
+    self.code.free()
+  }
+}
+
+// ---- Lookup & type helpers ----
+pub fn find_shape(shapes: Slice<WShapeDef>, nm: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < shapes.len {
+    if dg::slice_eq(shapes[i].name.as_slice(), nm) { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn find_sig(sigs: Slice<WSig>, nm: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < sigs.len {
+    if dg::slice_eq(sigs[i].name.as_slice(), nm) { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn has_demoted(xs: Slice<dg::Pos>, p: dg::Pos) -> bool {
+  let mut i: usize = 0
+  while i < xs.len {
+    if xs[i].line == p.line && xs[i].col == p.col { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn has_whole(xs: Slice<WholeParam>, nm: Slice<u8>, idx: usize) -> bool {
+  let mut i: usize = 0
+  while i < xs.len {
+    if xs[i].idx == idx && dg::slice_eq(xs[i].fn_name.as_slice(), nm) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn w_ty_from_ast(
+  inout ta: WTypeArena, a: ast::AstArena, tid: u32,
+  shapes: Slice<WShapeDef>, extra_shape: Slice<u8>, depth: usize,
+) -> u32 with { Alloc } {
+  if depth > 32 || tid == ast::NO_ID { return WT_NONE }
+  let u = tid as usize
+  if u >= a.tys.len { return WT_NONE }
+  let tn = a.tys[u]
+  if tn.kind == ast::TY_NAME {
+    let n = ast::ast_slice(a, tn.name)
+    if dg::slice_eq(n, "number") || dg::slice_eq(n, "f64") { return WT_NUM }
+    if dg::slice_eq(n, "f32") { return WT_F32 }
+    if dg::slice_eq(n, "int") { return WT_INT }
+    if dg::slice_eq(n, "i32") { return WT_I32 }
+    if dg::slice_eq(n, "u32") { return WT_U32 }
+    if dg::slice_eq(n, "bool") { return WT_BOOL }
+    if find_shape(shapes, n) >= 0 || (extra_shape.len > 0 && dg::slice_eq(n, extra_shape)) {
+      return wt_shape(inout ta, n)
+    }
+    return WT_NONE
+  }
+  if tn.kind == ast::TY_ARRAY {
+    let iu = tn.inner as usize
+    if tn.inner != ast::NO_ID && iu < a.tys.len && a.tys[iu].kind == ast::TY_NAME {
+      let tk = typed_kind_from_name(ast::ast_slice(a, a.tys[iu].name))
+      if tk >= 0 { return wt_typed(tk as u8) }
+    }
+    let inner = w_ty_from_ast(inout ta, a, tn.inner, shapes, extra_shape, depth + 1)
+    if inner == WT_NONE { return WT_NONE }
+    return wt_list(inout ta, inner)
+  }
+  WT_NONE
+}
+
+pub fn ty_written(a: ast::AstArena, tid: u32, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 32 || tid == ast::NO_ID { return mc::sb_of("no type") }
+  let u = tid as usize
+  if u >= a.tys.len { return mc::sb_of("this type") }
+  let tn = a.tys[u]
+  if tn.kind == ast::TY_NAME { return mc::sb_of(ast::ast_slice(a, tn.name)) }
+  if tn.kind == ast::TY_ARRAY {
+    let mut o = ty_written(a, tn.inner, depth + 1)
+    o.push_str("[]")
+    return o
+  }
+  if tn.kind == ast::TY_OPT {
+    let mut o = ty_written(a, tn.inner, depth + 1)
+    o.push_byte(63)
+    return o
+  }
+  if tn.kind == ast::TY_RECORD { return mc::sb_of("{…}") }
+  mc::sb_of("this type")
+}
+
+fn describe_shape_fields(
+  ta: WTypeArena, shapes: Slice<WShapeDef>, sd: WShapeDef, depth: usize, inout o: StrBuf,
+) with { Alloc } {
+  let mut i: usize = 0
+  while i < sd.fields.len {
+    if i > 0 { o.push_byte(44) }
+    let js_k = dg::json_str(sd.fields[i].name.as_slice())
+    let dt = described_type(ta, shapes, sd.fields[i].ty, false, depth + 1)
+    o.push_byte(91); o.push_str(js_k.as_slice()); o.push_byte(44); o.push_str(dt.as_slice()); o.push_byte(93)
+    js_k.free(); dt.free()
+    i = i + 1
+  }
+}
+
+pub fn described_type(ta: WTypeArena, shapes: Slice<WShapeDef>, t: u32, top: bool, depth: usize) -> StrBuf with { Alloc } {
+  if depth > 32 { return mc::sb_of("\"n\"") }
+  let k = wt_kind(ta, t)
+  if k == WK_NUM { return mc::sb_of("\"n\"") }
+  if k == WK_F32 { return mc::sb_of("\"f\"") }
+  if k == WK_INT { return if top { mc::sb_of("\"n\"") } else { mc::sb_of("\"i\"") } }
+  if k == WK_I32 { return mc::sb_of("\"i32\"") }
+  if k == WK_U32 { return mc::sb_of("\"u32\"") }
+  if k == WK_BOOL { return mc::sb_of("\"b\"") }
+  if k == WK_VOID { return mc::sb_of("\"v\"") }
+  if k == WK_TYPED {
+    let sub = wt_sub(ta, t)
+    if sub == TK_F64 { return mc::sb_of("\"f64\"") }
+    if sub == TK_I32 { return mc::sb_of("\"i32a\"") }
+    if sub == TK_F32 { return mc::sb_of("\"f32a\"") }
+    return mc::sb_of("\"u32a\"")
+  }
+  if k == WK_LIST {
+    let inner = described_type(ta, shapes, wt_inner(ta, t), false, depth + 1)
+    let mut o = StrBuf::new()
+    o.push_str("[\"l\","); o.push_str(inner.as_slice()); o.push_byte(93)
+    inner.free()
+    return o
+  }
+  if k == WK_SHAPE {
+    let sn = wt_shape_name(ta, t)
+    let si = find_shape(shapes, sn)
+    let mut o = StrBuf::new()
+    o.push_str("[\"s\",[")
+    if si >= 0 {
+      let su = si as usize
+      if su < shapes.len {
+        describe_shape_fields(ta, shapes, shapes[su], depth, inout o)
+      }
+    }
+    o.push_str("]]")
+    return o
+  }
+  mc::sb_of("\"n\"")
+}
+
+fn fast_sig_param(fs: FastSig, idx: usize) -> u8 {
+  if idx < fs.params.len { fs.params[idx] } else { FP_NUM }
+}
+
+/// Emit the JS prologue at the top of a `wasm fn`.
+pub fn entry_js(m: WasmModule, name: Slice<u8>, params: Slice<StrBuf>) -> StrBuf with { Alloc } {
+  if !m.has { return StrBuf::new() }
+  let mut root_idx: i64 = -1
+  let mut i: usize = 0
+  while i < m.roots.len {
+    if dg::slice_eq(m.roots[i].as_slice(), name) { root_idx = i as i64; break }
+    i = i + 1
+  }
+  if root_idx < 0 { return StrBuf::new() }
+
+  let mut ps_list = StrBuf::new()
+  i = 0
+  while i < params.len {
+    if i > 0 { ps_list.push_byte(44) }
+    ps_list.push_byte(36); ps_list.push_str(params[i].as_slice())
+    i = i + 1
+  }
+  let mut slow = StrBuf::new()
+  slow.push_str("const r=g.__motewe("); slow.push_u64(root_idx as u64)
+  slow.push_str(",["); slow.push_str(ps_list.as_slice()); slow.push_str("]);if(r!==g.__motewe)return r")
+  ps_list.free()
+
+  let mut fi: i64 = -1
+  i = 0
+  while i < m.fast.len {
+    if dg::slice_eq(m.fast[i].name.as_slice(), name) { fi = i as i64; break }
+    i = i + 1
+  }
+  if fi >= 0 {
+    let fu = fi as usize
+    if fu < m.fast.len && m.fast[fu].params.len == params.len {
+      let mut decls = StrBuf::new()
+      let mut checks = StrBuf::new()
+      let mut args = StrBuf::new()
+      let mut n_checks: usize = 0
+      let mut idx: usize = 0
+      while idx < params.len {
+        let p = params[idx].as_slice()
+        let pk = fast_sig_param(m.fast[fu], idx)
+        if idx > 0 { args.push_byte(44) }
+        if pk == FP_NUM { args.push_byte(43); args.push_byte(36); args.push_str(p) }
+        else if pk == FP_I32 { args.push_byte(36); args.push_str(p); args.push_str("|0") }
+        else if pk == FP_U32 { args.push_byte(36); args.push_str(p); args.push_str(">>>0") }
+        else if pk == FP_BOOL { args.push_byte(36); args.push_str(p); args.push_str("?1:0") }
+        else {
+          let kstr: Slice<u8> = if pk == FP_TF64 { "f64" } else if pk == FP_TI32 { "i32" } else if pk == FP_TF32 { "f32" } else { "u32" }
+          if n_checks > 0 { decls.push_byte(44); checks.push_str("&&") }
+          decls.push_str("_e"); decls.push_u64(idx as u64)
+          checks.push_str("(_e"); checks.push_u64(idx as u64); checks.push_str("=_wm.get($"); checks.push_str(p)
+          checks.push_str("))&&_e"); checks.push_u64(idx as u64); checks.push_str("[1]===\""); checks.push_str(kstr)
+          checks.push_str("\"&&$"); checks.push_str(p); checks.push_str(".buffer===_b")
+          args.push_str("_e"); args.push_u64(idx as u64); args.push_str("[0]")
+          n_checks = n_checks + 1
+        }
+        idx = idx + 1
+      }
+      let mut call_expr = StrBuf::new()
+      call_expr.push_str("_m.f"); call_expr.push_u64(m.fast[fu].index as u64)
+      call_expr.push_byte(40); call_expr.push_str(args.as_slice()); call_expr.push_byte(41)
+      args.free()
+
+      let mut ret_expr = StrBuf::new()
+      let rk = m.fast[fu].ret
+      if rk == FR_U32 { ret_expr.push_byte(40); ret_expr.push_str(call_expr.as_slice()); ret_expr.push_str(">>>0)") }
+      else if rk == FR_BOOL { ret_expr.push_str("!!"); ret_expr.push_str(call_expr.as_slice()) }
+      else { ret_expr.push_str(call_expr.as_slice()) }
+      call_expr.free()
+
+      let mut body = StrBuf::new()
+      if m.fast[fu].scratch {
+        body.push_str("const _t=_m.k();try{return "); body.push_str(ret_expr.as_slice())
+        body.push_str("}catch(e){if(!(e instanceof WebAssembly.RuntimeError))throw e}finally{_m.r(_t)}")
+      } else {
+        body.push_str("try{return "); body.push_str(ret_expr.as_slice())
+        body.push_str("}catch(e){if(!(e instanceof WebAssembly.RuntimeError))throw e}")
+      }
+      ret_expr.free()
+
+      let mut out = StrBuf::new()
+      if n_checks == 0 {
+        out.push_str("{const g=globalThis;if(g.__motew===undefined&&typeof WSL!=\"undefined\")WSL();const _m=g.__motew;if(_m){")
+        out.push_str(body.as_slice()); out.push_str("}}")
+      } else {
+        out.push_str("{const g=globalThis;if(g.__motew===undefined&&typeof WSL!=\"undefined\")WSL();const _m=g.__motew,_wm=g.__motewm;if(_m){const _b=_m.memory.buffer;let ")
+        out.push_str(decls.as_slice()); out.push_str(";if("); out.push_str(checks.as_slice()); out.push_str("){")
+        out.push_str(body.as_slice()); out.push_str("}else{"); out.push_str(slow.as_slice()); out.push_str("}}}")
+      }
+      decls.free(); checks.free(); body.free(); slow.free()
+      return out
+    }
+  }
+  let mut out = StrBuf::new()
+  out.push_str("{const g=globalThis;if(g.__motew===undefined&&typeof WSL!=\"undefined\")WSL();if(g.__motew){")
+  out.push_str(slow.as_slice()); out.push_str("}}")
+  slow.free()
+  out
+}

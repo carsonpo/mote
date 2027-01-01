@@ -7,7 +7,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../.."
-mote="${MOTE_BIN:-$root/compiler/target/debug/mote}"
+mote="${MOTE_BIN:-$root/build/mote}"
 chrome=${CHROME:-/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary}
 mkdir -p "$here/out"
 "$mote" build "$here/app.mote" --out "$here/out/app" --single >/dev/null || exit 1

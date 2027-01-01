@@ -1,0 +1,1403 @@
+// compiler-fl/emit_scan.fl — Static AST scanning for async/waiting calls,
+// declared/local names, loop detection, worker namespaces, and markup id collection.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "c3.fl" as c3
+use "js.fl" as jsm
+use "routes.fl" as rt
+use "model_core.fl" as mc
+use "ty_core.fl" as tc
+use "ty_builtins2.fl" as tb2
+use "ty_keys.fl" as tkey
+use "ty_pdf.fl" as tpdf
+
+// ---------------------------------------------------------------------------
+// Helpers: set/string utilities & e3/outside wait predicates
+// ---------------------------------------------------------------------------
+
+pub fn strset_add(inout xs: Buf<StrBuf>, s: Slice<u8>) -> bool with { Alloc } {
+  if mc::strbuf_has(xs.as_slice(), s) { return false }
+  xs.push(mc::sb_of(s))
+  true
+}
+
+pub fn strbuf_sort(inout xs: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 1
+  while i < xs.len {
+    let mut j = i
+    while j > 0 {
+      let jm1 = j - 1
+      if jm1 < xs.len && j < xs.len && tc::slice_cmp_tc(xs[j].as_slice(), xs[jm1].as_slice()) < 0 {
+        let a = mc::sb_of(xs[jm1].as_slice())
+        let b = mc::sb_of(xs[j].as_slice())
+        xs[jm1].clear(); xs[jm1].push_str(b.as_slice())
+        xs[j].clear(); xs[j].push_str(a.as_slice())
+        a.free(); b.free()
+        j = jm1
+      } else { break }
+    }
+    i = i + 1
+  }
+}
+
+pub fn wait_has(waits: Slice<tc::WaitEntry>, p: dg::Pos, links: u32) -> bool {
+  let mut i: usize = 0
+  while i < waits.len {
+    if waits[i].line == p.line && waits[i].col == p.col && waits[i].links == links { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn e3_waits(a: ast::AstArena, eid: u32, locals: Slice<StrBuf>, depth: usize) -> bool {
+  if depth > 32 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let ns = ast::ast_slice(a, e.text)
+    return (dg::slice_eq(ns, "models") || dg::slice_eq(ns, "app")) && !mc::strbuf_has(locals, ns)
+  }
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER {
+      let m = ast::ast_slice(a, a.exprs[cu].text)
+      if dg::slice_eq(m, "of") || dg::slice_eq(m, "as") {
+        return e3_waits(a, a.exprs[cu].a, locals, depth + 1)
+      }
+    }
+  }
+  false
+}
+
+pub fn outside_waits(a: ast::AstArena, eid: u32, locals: Slice<StrBuf>) -> bool {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let ns = ast::ast_slice(a, e.text)
+    return dg::slice_eq(ns, "webhook") && !mc::strbuf_has(locals, ns)
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Generic expression / statement walkers for scanning
+// ---------------------------------------------------------------------------
+
+fn expr_names_it(a: ast::AstArena, eid: u32, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID { return dg::slice_eq(ast::ast_slice(a, e.text), "it") }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        if expr_names_it(a, a.tpl_elems[ti].expr, depth + 1) { return true }
+      }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD
+    || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    return expr_names_it(a, e.a, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return expr_names_it(a, e.a, depth + 1) || expr_names_it(a, e.b, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return expr_names_it(a, e.a, depth + 1) || expr_names_it(a, e.b, depth + 1) || expr_names_it(a, e.c, depth + 1)
+  }
+  if e.kind == ast::EX_CALL {
+    if expr_names_it(a, e.a, depth + 1) { return true }
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      if expr_names_it(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      if expr_names_it(a, ast::ast_id_at(a, e.list, i), depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && expr_names_it(a, a.obj_fields[fi].val, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_BLOCK { return stmts_names_it(a, e.list, depth + 1) }
+  false
+}
+
+fn stmts_names_it(a: ast::AstArena, ss: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        if expr_names_it(a, s.expr1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ASSIGN {
+        if expr_names_it(a, s.expr1, depth + 1) || expr_names_it(a, s.expr2, depth + 1) { return true }
+      } else if s.kind == ast::ST_IF {
+        if expr_names_it(a, s.expr1, depth + 1) || stmts_names_it(a, s.body1, depth + 1) { return true }
+        if s.has_else && stmts_names_it(a, s.body2, depth + 1) { return true }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        if expr_names_it(a, s.expr1, depth + 1) || stmts_names_it(a, s.body1, depth + 1) { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if stmts_names_it(a, s.body1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn names_it(a: ast::AstArena, ss: ast::ListRef) -> bool {
+  stmts_names_it(a, ss, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Waiting: async functions & actions (top-level and per-component)
+// ---------------------------------------------------------------------------
+
+pub linear struct OwnFnEntry {
+  pub name: StrBuf,
+  pub waits: bool,
+  pub is_action: bool,
+}
+
+impl OwnFnEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct OwnScope {
+  pub line: u32,
+  pub col: u32,
+  pub fns: Buf<OwnFnEntry>,
+}
+
+impl OwnScope {
+  pub fn drop(move self) with { Alloc } { self.fns.free() }
+}
+
+pub linear struct Waiting {
+  pub top: Buf<StrBuf>,
+  pub own: Buf<OwnScope>,
+}
+
+impl Waiting {
+  pub fn drop(move self) with { Alloc } {
+    self.top.free()
+    self.own.free()
+  }
+}
+
+pub fn waiting_new() -> Waiting with { Alloc } {
+  Waiting { top: Buf<StrBuf>::new(), own: Buf<OwnScope>::new() }
+}
+
+pub fn waiting_top_has(w: Waiting, name: Slice<u8>) -> bool {
+  mc::strbuf_has(w.top.as_slice(), name)
+}
+
+pub struct OwnFnStatus {
+  pub found: bool,
+  pub waits: bool,
+  pub is_action: bool,
+}
+
+fn own_scope_lookup(sc: OwnScope, name: Slice<u8>) -> OwnFnStatus {
+  let mut i: usize = 0
+  while i < sc.fns.len {
+    if dg::slice_eq(sc.fns[i].name.as_slice(), name) {
+      return OwnFnStatus { found: true, waits: sc.fns[i].waits, is_action: sc.fns[i].is_action }
+    }
+    i = i + 1
+  }
+  OwnFnStatus { found: false, waits: false, is_action: false }
+}
+
+pub fn waiting_own_find(w: Waiting, pos: dg::Pos, name: Slice<u8>) -> OwnFnStatus {
+  let mut i: usize = 0
+  while i < w.own.len {
+    if w.own[i].line == pos.line && w.own[i].col == pos.col {
+      return own_scope_lookup(w.own[i], name)
+    }
+    i = i + 1
+  }
+  OwnFnStatus { found: false, waits: false, is_action: false }
+}
+
+pub fn waiting_own_scope_idx(w: Waiting, pos: dg::Pos) -> i64 {
+  let mut i: usize = 0
+  while i < w.own.len {
+    if w.own[i].line == pos.line && w.own[i].col == pos.col { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn any_newest(a: ast::AstArena, body_id: u32) -> bool {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && a.funcs[fu].newest { return true }
+      } else if it.kind == ast::IT_COMPONENT {
+        if any_newest(a, it.ref1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn find_actions(a: ast::AstArena, body_id: u32, inout out: Buf<StrBuf>) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && !a.funcs[fu].is_pure {
+        let _ = strset_add(inout out, ast::ast_slice(a, a.funcs[fu].name))
+      }
+    }
+    i = i + 1
+  }
+}
+
+// ---------------------------------------------------------------------------
+// declared / local_names / loops
+// ---------------------------------------------------------------------------
+
+fn decl_stmts(a: ast::AstArena, ss: ast::ListRef, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET {
+        let _ = strset_add(inout out, ast::ast_slice(a, s.name))
+      } else if s.kind == ast::ST_IF {
+        decl_stmts(a, s.body1, inout out, depth + 1)
+        if s.has_else { decl_stmts(a, s.body2, inout out, depth + 1) }
+      } else if s.kind == ast::ST_FOR {
+        let _ = strset_add(inout out, ast::ast_slice(a, s.name))
+        decl_stmts(a, s.body1, inout out, depth + 1)
+      } else if s.kind == ast::ST_WHILE || s.kind == ast::ST_ATOMIC {
+        decl_stmts(a, s.body1, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn walk_expr_lambdas(a: ast::AstArena, eid: u32, inout out: Buf<StrBuf>, include_blocks: bool, depth: usize) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_LAMBDA {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let pi = (e.list.off as usize) + i
+      if pi < a.params.len {
+        let _ = strset_add(inout out, ast::ast_slice(a, a.params[pi].name))
+      }
+      i = i + 1
+    }
+    walk_expr_lambdas(a, e.a, inout out, include_blocks, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_BLOCK {
+    if include_blocks { decl_stmts(a, e.list, inout out, depth + 1) }
+    walk_stmts_lambdas(a, e.list, inout out, include_blocks, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        walk_expr_lambdas(a, a.tpl_elems[ti].expr, inout out, include_blocks, depth + 1)
+      }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD
+    || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY
+  {
+    walk_expr_lambdas(a, e.a, inout out, include_blocks, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    walk_expr_lambdas(a, e.a, inout out, include_blocks, depth + 1)
+    walk_expr_lambdas(a, e.b, inout out, include_blocks, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_COND {
+    walk_expr_lambdas(a, e.a, inout out, include_blocks, depth + 1)
+    walk_expr_lambdas(a, e.b, inout out, include_blocks, depth + 1)
+    walk_expr_lambdas(a, e.c, inout out, include_blocks, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_CALL {
+    walk_expr_lambdas(a, e.a, inout out, include_blocks, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      walk_expr_lambdas(a, ast::ast_id_at(a, e.list, i), inout out, include_blocks, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      walk_expr_lambdas(a, ast::ast_id_at(a, e.list, i), inout out, include_blocks, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len {
+        walk_expr_lambdas(a, a.obj_fields[fi].val, inout out, include_blocks, depth + 1)
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn walk_stmts_lambdas(a: ast::AstArena, ss: ast::ListRef, inout out: Buf<StrBuf>, include_blocks: bool, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        walk_expr_lambdas(a, s.expr1, inout out, include_blocks, depth + 1)
+      } else if s.kind == ast::ST_ASSIGN {
+        walk_expr_lambdas(a, s.expr1, inout out, include_blocks, depth + 1)
+        walk_expr_lambdas(a, s.expr2, inout out, include_blocks, depth + 1)
+      } else if s.kind == ast::ST_IF {
+        walk_expr_lambdas(a, s.expr1, inout out, include_blocks, depth + 1)
+        walk_stmts_lambdas(a, s.body1, inout out, include_blocks, depth + 1)
+        if s.has_else { walk_stmts_lambdas(a, s.body2, inout out, include_blocks, depth + 1) }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        walk_expr_lambdas(a, s.expr1, inout out, include_blocks, depth + 1)
+        walk_stmts_lambdas(a, s.body1, inout out, include_blocks, depth + 1)
+      } else if s.kind == ast::ST_ATOMIC {
+        walk_stmts_lambdas(a, s.body1, inout out, include_blocks, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn declared(a: ast::AstArena, params: ast::ListRef, body: ast::ListRef) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < params.len as usize {
+    let pi = (params.off as usize) + i
+    if pi < a.params.len { let _ = strset_add(inout out, ast::ast_slice(a, a.params[pi].name)) }
+    i = i + 1
+  }
+  decl_stmts(a, body, inout out, 0)
+  walk_stmts_lambdas(a, body, inout out, false, 0)
+  out
+}
+
+fn local_nodes(a: ast::AstArena, ns: ast::ListRef, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          if el.text_expr != ast::NO_ID { walk_expr_lambdas(a, el.text_expr, inout out, true, depth + 1) }
+          let mut ai: usize = 0
+          while ai < el.attrs.len as usize {
+            let au = (el.attrs.off as usize) + ai
+            if au < a.attrs.len { walk_expr_lambdas(a, a.attrs[au].val, inout out, true, depth + 1) }
+            ai = ai + 1
+          }
+          let mut pi: usize = 0
+          while pi < el.pseudo.len as usize {
+            let pu = (el.pseudo.off as usize) + pi
+            if pu < a.pseudos.len {
+              let pa = a.pseudos[pu].attrs
+              let mut pai: usize = 0
+              while pai < pa.len as usize {
+                let pau = (pa.off as usize) + pai
+                if pau < a.attrs.len { walk_expr_lambdas(a, a.attrs[pau].val, inout out, true, depth + 1) }
+                pai = pai + 1
+              }
+            }
+            pi = pi + 1
+          }
+          local_nodes(a, el.children, inout out, depth + 1)
+        }
+      } else if n.kind == ast::ND_TASK {
+        decl_stmts(a, n.list1, inout out, depth + 1)
+        walk_stmts_lambdas(a, n.list1, inout out, true, depth + 1)
+      } else if n.kind == ast::ND_TIMER || n.kind == ast::ND_WATCH {
+        walk_expr_lambdas(a, n.expr1, inout out, true, depth + 1)
+        decl_stmts(a, n.list1, inout out, depth + 1)
+        walk_stmts_lambdas(a, n.list1, inout out, true, depth + 1)
+      } else if n.kind == ast::ND_SHORTCUT {
+        walk_expr_lambdas(a, n.expr1, inout out, true, depth + 1)
+      } else if n.kind == ast::ND_LET {
+        let _ = strset_add(inout out, ast::ast_slice(a, n.name))
+        walk_expr_lambdas(a, n.expr1, inout out, true, depth + 1)
+      } else if n.kind == ast::ND_ROUTE {
+        let rps = rt::route_params(ast::ast_slice(a, n.name))
+        let mut ri: usize = 0
+        while ri < rps.len { let _ = strset_add(inout out, rps[ri].as_slice()); ri = ri + 1 }
+        rps.free()
+        local_nodes(a, n.list1, inout out, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        walk_expr_lambdas(a, n.expr1, inout out, true, depth + 1)
+        local_nodes(a, n.list1, inout out, depth + 1)
+        local_nodes(a, n.list2, inout out, depth + 1)
+      } else if n.kind == ast::ND_FOR {
+        let _ = strset_add(inout out, ast::ast_slice(a, n.name))
+        if n.name2.len > 0 { let _ = strset_add(inout out, ast::ast_slice(a, n.name2)) }
+        walk_expr_lambdas(a, n.expr1, inout out, true, depth + 1)
+        if n.expr2 != ast::NO_ID { walk_expr_lambdas(a, n.expr2, inout out, true, depth + 1) }
+        if n.virt_id != ast::NO_ID {
+          let vu = n.virt_id as usize
+          if vu < a.virtuals.len {
+            let v = a.virtuals[vu]
+            if v.size_expr != ast::NO_ID { walk_expr_lambdas(a, v.size_expr, inout out, true, depth + 1) }
+            if v.sticky_expr != ast::NO_ID { walk_expr_lambdas(a, v.sticky_expr, inout out, true, depth + 1) }
+          }
+        }
+        local_nodes(a, n.list1, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn local_body(a: ast::AstArena, body_id: u32, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_STATE {
+        walk_expr_lambdas(a, it.ref2, inout out, true, depth + 1)
+      } else if it.kind == ast::IT_DERIVE {
+        walk_expr_lambdas(a, it.ref1, inout out, true, depth + 1)
+      } else if it.kind == ast::IT_RESOURCE {
+        walk_expr_lambdas(a, it.ref2, inout out, true, depth + 1)
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len {
+          let f = a.funcs[fu]
+          let mut pi: usize = 0
+          while pi < f.params.len as usize {
+            let pu = (f.params.off as usize) + pi
+            if pu < a.params.len { let _ = strset_add(inout out, ast::ast_slice(a, a.params[pu].name)) }
+            pi = pi + 1
+          }
+          decl_stmts(a, f.body, inout out, depth + 1)
+          walk_stmts_lambdas(a, f.body, inout out, true, depth + 1)
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        local_body(a, it.ref1, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+  local_nodes(a, a.bodies[bi].view, inout out, depth + 1)
+}
+
+pub fn local_names(a: ast::AstArena, body_id: u32) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  local_body(a, body_id, inout out, 0)
+  out
+}
+
+pub fn loops(a: ast::AstArena, ss: ast::ListRef, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE { return true }
+      if s.kind == ast::ST_IF {
+        if loops(a, s.body1, depth + 1) { return true }
+        if s.has_else && loops(a, s.body2, depth + 1) { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if loops(a, s.body1, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// find_async
+// ---------------------------------------------------------------------------
+
+struct AsyncFnRec {
+  sc_idx: usize,
+  func_idx: usize,
+}
+
+linear struct AsyncScope {
+  outer: usize,
+  pos_line: u32,
+  pos_col: u32,
+  names: Buf<StrBuf>,
+}
+
+impl AsyncScope {
+  pub fn drop(move self) with { Alloc } { self.names.free() }
+}
+
+linear struct ScopeNameKey {
+  sc_idx: usize,
+  name: StrBuf,
+}
+
+impl ScopeNameKey {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+fn snk_has(xs: Slice<ScopeNameKey>, sc_idx: usize, name: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < xs.len {
+    if xs[i].sc_idx == sc_idx && dg::slice_eq(xs[i].name.as_slice(), name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn snk_add(inout xs: Buf<ScopeNameKey>, sc_idx: usize, name: Slice<u8>) with { Alloc } {
+  if snk_has(xs.as_slice(), sc_idx, name) { return }
+  xs.push(ScopeNameKey { sc_idx: sc_idx, name: mc::sb_of(name) })
+}
+
+fn scope_has_name(sc: AsyncScope, name: Slice<u8>) -> bool {
+  mc::strbuf_has(sc.names.as_slice(), name)
+}
+
+fn async_whose(scopes: Slice<AsyncScope>, name: Slice<u8>, start_scope: usize) -> usize {
+  let mut sc = start_scope
+  let mut guard: usize = 0
+  while sc != 0 && sc < scopes.len && guard < 128 {
+    if scope_has_name(scopes[sc], name) { return sc }
+    sc = scopes[sc].outer
+    guard = guard + 1
+  }
+  0
+}
+
+fn collect_async_funcs(
+  a: ast::AstArena, body_id: u32, sc_idx: usize,
+  inout all: Buf<AsyncFnRec>, inout scopes: Buf<AsyncScope>, depth: usize,
+) with { Alloc } {
+  if depth > 64 { return }
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len {
+          if sc_idx < scopes.len {
+            let _ = strset_add(inout scopes[sc_idx].names, ast::ast_slice(a, a.funcs[fu].name))
+          }
+          all.push(AsyncFnRec { sc_idx: sc_idx, func_idx: fu })
+        }
+      } else if it.kind == ast::IT_COMPONENT {
+        let ns_idx = scopes.len
+        scopes.push(AsyncScope { outer: sc_idx, pos_line: it.pos_line, pos_col: it.pos_col, names: Buf<StrBuf>::new() })
+        collect_async_funcs(a, it.ref1, ns_idx, inout all, inout scopes, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn is_of_model(a: ast::AstArena, eid: u32, models: Slice<StrBuf>, locals: Slice<StrBuf>) -> bool {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let ns = ast::ast_slice(a, e.text)
+    return mc::strbuf_has(models, ns) && !mc::strbuf_has(locals, ns)
+  }
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER && dg::slice_eq(ast::ast_slice(a, a.exprs[cu].text), "as") {
+      let ou = a.exprs[cu].a as usize
+      if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID {
+        return mc::strbuf_has(models, ast::ast_slice(a, a.exprs[ou].text))
+      }
+    }
+  }
+  false
+}
+
+fn is_async_ns_member(ns: Slice<u8>, m: Slice<u8>) -> bool {
+  if dg::slice_eq(ns, "db") || dg::slice_eq(ns, "fs") || dg::slice_eq(ns, "zip")
+    || dg::slice_eq(ns, "img") || dg::slice_eq(ns, "proc") || dg::slice_eq(ns, "tar")
+    || dg::slice_eq(ns, "xlsx") || dg::slice_eq(ns, "ws") || dg::slice_eq(ns, "aud")
+    || dg::slice_eq(ns, "sql") || dg::slice_eq(ns, "search") || dg::slice_eq(ns, "html")
+    || dg::slice_eq(ns, "font") || dg::slice_eq(ns, "syntax") || dg::slice_eq(ns, "auth")
+    || dg::slice_eq(ns, "push") || dg::slice_eq(ns, "speech") || dg::slice_eq(ns, "mic")
+    || dg::slice_eq(ns, "clipboard")
+  { return true }
+  if dg::slice_eq(ns, "screen") { return dg::slice_eq(m, "awake") }
+  if dg::slice_eq(ns, "desktop") {
+    return dg::slice_eq(m, "openFile") || dg::slice_eq(m, "openFolder") || dg::slice_eq(m, "saveFile")
+      || dg::slice_eq(m, "secretGet") || dg::slice_eq(m, "secretSet") || dg::slice_eq(m, "secretDel")
+      || dg::slice_eq(m, "menu") || dg::slice_eq(m, "hotkey") || dg::slice_eq(m, "openWindow")
+      || dg::slice_eq(m, "webView") || dg::slice_eq(m, "checkUpdate") || dg::slice_eq(m, "installUpdate")
+  }
+  if dg::slice_eq(ns, "files") { return !dg::slice_eq(m, "sending") }
+  if dg::slice_eq(ns, "csv") { return !dg::slice_eq(m, "write") }
+  if dg::slice_eq(ns, "net") { return !dg::slice_eq(m, "public") }
+  if dg::slice_eq(ns, "tcp") { return !dg::slice_eq(m, "pools") }
+  if dg::slice_eq(ns, "crypto") {
+    return !dg::slice_eq(m, "random") && !dg::slice_eq(m, "randomBytes")
+      && !dg::slice_eq(m, "equal") && !dg::slice_eq(m, "crc32") && !dg::slice_eq(m, "reveal")
+  }
+  if dg::slice_eq(ns, "vid") { return !dg::slice_eq(m, "close") }
+  if dg::slice_eq(ns, "scan") { return dg::slice_eq(m, "read") }
+  if dg::slice_eq(ns, "pdf") { return !tpdf::is_pdf_part(m) }
+  if dg::slice_eq(ns, "notify") { return !dg::slice_eq(m, "allowed") && !dg::slice_eq(m, "kind") }
+  if dg::slice_eq(ns, "rtc") { return !dg::slice_eq(m, "rings") && !dg::slice_eq(m, "decline") }
+  if dg::slice_eq(ns, "cam") { return dg::slice_eq(m, "shot") }
+  if dg::slice_eq(ns, "time") { return dg::slice_eq(m, "sleep") }
+  false
+}
+
+linear struct AsyncCtx {
+  models: Buf<StrBuf>,
+  jobs: Buf<StrBuf>,
+  server_off: Buf<StrBuf>,
+  scopes: Buf<AsyncScope>,
+  set: Buf<ScopeNameKey>,
+  own_share: bool,
+}
+
+impl AsyncCtx {
+  pub fn drop(move self) with { Alloc } {
+    self.models.free(); self.jobs.free(); self.server_off.free()
+    self.scopes.free(); self.set.free()
+  }
+}
+
+fn check_async_expr(
+  a: ast::AstArena, eid: u32,
+  fn_scope: usize, fn_name: Slice<u8>, fn_pure: bool,
+  locals: Slice<StrBuf>, off: Slice<StrBuf>, waits: Slice<tc::WaitEntry>,
+  ctx: AsyncCtx, depth: usize,
+) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len {
+      let c = a.exprs[cu]
+      if c.kind == ast::EX_MEMBER {
+        let r = c.a
+        let m = ast::ast_slice(a, c.text)
+        if is_of_model(a, r, ctx.models.as_slice(), locals) { return true }
+        let ru = r as usize
+        if ru < a.exprs.len {
+          let re = a.exprs[ru]
+          if re.kind == ast::EX_ID {
+            let ns = ast::ast_slice(a, re.text)
+            if !mc::strbuf_has(locals, ns) {
+              if dg::slice_eq(ns, "jobs") || mc::strbuf_has(ctx.jobs.as_slice(), ns) { return true }
+              if is_async_ns_member(ns, m) { return true }
+            }
+          } else if re.kind == ast::EX_MEMBER {
+            let w = ast::ast_slice(a, re.text)
+            if dg::slice_eq(w, "jwt") || dg::slice_eq(w, "cert") || tkey::is_crypto_group(w) {
+              let tu = re.a as usize
+              if tu < a.exprs.len && a.exprs[tu].kind == ast::EX_ID {
+                let topn = ast::ast_slice(a, a.exprs[tu].text)
+                if dg::slice_eq(topn, "crypto") && !mc::strbuf_has(locals, topn) { return true }
+              }
+            }
+          }
+        }
+        if e3_waits(a, r, locals, 0) || outside_waits(a, r, locals) { return true }
+        let ck = tb2::call_key(a, r)
+        if ck.ok && wait_has(waits, ck.pos, ck.links) { return true }
+      } else if c.kind == ast::EX_ID {
+        let n = ast::ast_slice(a, c.text)
+        if !mc::strbuf_has(locals, n) {
+          let wh = async_whose(ctx.scopes.as_slice(), n, fn_scope)
+          if snk_has(ctx.set.as_slice(), wh, n) { return true }
+          if wh == 0 {
+            if (!fn_pure && mc::strbuf_has(off, n))
+              || (mc::strbuf_has(ctx.server_off.as_slice(), n) && !mc::strbuf_has(ctx.server_off.as_slice(), fn_name))
+              || dg::slice_eq(n, "wait") || dg::slice_eq(n, "lock$") || dg::slice_eq(n, "drawn")
+              || (dg::slice_eq(n, "share") && !ctx.own_share)
+            { return true }
+          }
+        }
+      }
+    }
+    if check_async_expr(a, e.a, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      if check_async_expr(a, ast::ast_id_at(a, e.list, i), fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        if check_async_expr(a, a.tpl_elems[ti].expr, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+      }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD
+    || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    return check_async_expr(a, e.a, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return check_async_expr(a, e.a, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+      || check_async_expr(a, e.b, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return check_async_expr(a, e.a, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+      || check_async_expr(a, e.b, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+      || check_async_expr(a, e.c, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      if check_async_expr(a, ast::ast_id_at(a, e.list, i), fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len {
+        if check_async_expr(a, a.obj_fields[fi].val, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+      }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_BLOCK {
+    return check_async_stmts(a, e.list, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+  }
+  false
+}
+
+fn check_async_stmts(
+  a: ast::AstArena, ss: ast::ListRef,
+  fn_scope: usize, fn_name: Slice<u8>, fn_pure: bool,
+  locals: Slice<StrBuf>, off: Slice<StrBuf>, waits: Slice<tc::WaitEntry>,
+  ctx: AsyncCtx, depth: usize,
+) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        if check_async_expr(a, s.expr1, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+      } else if s.kind == ast::ST_ASSIGN {
+        if check_async_expr(a, s.expr1, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+          || check_async_expr(a, s.expr2, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+        { return true }
+      } else if s.kind == ast::ST_IF {
+        if check_async_expr(a, s.expr1, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+          || check_async_stmts(a, s.body1, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+        { return true }
+        if s.has_else && check_async_stmts(a, s.body2, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        if check_async_expr(a, s.expr1, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+          || check_async_stmts(a, s.body1, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1)
+        { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if check_async_stmts(a, s.body1, fn_scope, fn_name, fn_pure, locals, off, waits, ctx, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn find_async(
+  a: ast::AstArena, body_id: u32, off: Slice<StrBuf>, waits: Slice<tc::WaitEntry>,
+  kit: u32, of_kit: bool,
+) -> Waiting with { Alloc } {
+  let mut res = waiting_new()
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return res }
+  let items = a.bodies[bi].items
+
+  let mut ctx = AsyncCtx {
+    models: Buf<StrBuf>::new(),
+    jobs: c3::jobs(a, body_id),
+    server_off: Buf<StrBuf>::new(),
+    scopes: Buf<AsyncScope>::new(),
+    set: Buf<ScopeNameKey>::new(),
+    own_share: false,
+  }
+  defer { ctx.drop() }
+
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_MODEL || it.kind == ast::IT_STREAM {
+        let mu = it.ref1 as usize
+        if mu < a.models.len { let _ = strset_add(inout ctx.models, ast::ast_slice(a, a.models[mu].name)) }
+      } else if it.kind == ast::IT_STATE || it.kind == ast::IT_DERIVE {
+        if dg::slice_eq(ast::ast_slice(a, it.name), "share") { ctx.own_share = true }
+      } else if it.kind == ast::IT_FUNC {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), "share") { ctx.own_share = true }
+      }
+    }
+    i = i + 1
+  }
+
+  let mut all = Buf<AsyncFnRec>::new()
+  defer { all.free() }
+  ctx.scopes.push(AsyncScope { outer: 0, pos_line: 0, pos_col: 0, names: Buf<StrBuf>::new() })
+
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len {
+      let it = a.items[iu]
+      if it.kind == ast::IT_FUNC && !of_kit {
+        let fu = it.ref1 as usize
+        if fu < a.funcs.len { all.push(AsyncFnRec { sc_idx: 0, func_idx: fu }) }
+      } else if it.kind == ast::IT_COMPONENT {
+        let is_kit_comp = kit != 0 && (it.pos_line / ast::FILE_LINES) == kit
+        if is_kit_comp == of_kit {
+          let ns_idx = ctx.scopes.len
+          ctx.scopes.push(AsyncScope { outer: 0, pos_line: it.pos_line, pos_col: it.pos_col, names: Buf<StrBuf>::new() })
+          collect_async_funcs(a, it.ref1, ns_idx, inout all, inout ctx.scopes, 0)
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  if !of_kit {
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+        let fu = a.items[iu].ref1 as usize
+        if fu < a.funcs.len {
+          let f = a.funcs[fu]
+          let nm = ast::ast_slice(a, f.name)
+          if f.thread == ast::THREAD_EXTERN_SERVER || f.thread == c3::JOB || jsm::of_body(a, f.body).ok {
+            snk_add(inout ctx.set, 0, nm)
+          }
+          if f.thread == ast::SERVER_OFF || f.thread == ast::NATIVE_OFF {
+            let _ = strset_add(inout ctx.server_off, nm)
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+
+  // Precompute locals for each function in `all`
+  let mut all_locals = Buf<mc::StrVec>::with_cap(all.len)
+  defer { all_locals.free() }
+  i = 0
+  while i < all.len {
+    let fu = all[i].func_idx
+    if fu < a.funcs.len {
+      let f = a.funcs[fu]
+      all_locals.push(mc::StrVec { items: declared(a, f.params, f.body) })
+    } else {
+      all_locals.push(mc::StrVec { items: Buf<StrBuf>::new() })
+    }
+    i = i + 1
+  }
+
+  // Fixed-point loop
+  let mut iter_guard: usize = 0
+  while iter_guard < 256 {
+    let before = ctx.set.len
+    let mut fi: usize = 0
+    while fi < all.len {
+      let rec = all[fi]
+      if rec.func_idx < a.funcs.len && fi < all_locals.len {
+        let f = a.funcs[rec.func_idx]
+        let nm = ast::ast_slice(a, f.name)
+        if !snk_has(ctx.set.as_slice(), rec.sc_idx, nm) {
+          let hit = check_async_stmts(
+            a, f.body, rec.sc_idx, nm, f.is_pure,
+            all_locals[fi].items.as_slice(), off, waits, ctx, 0,
+          )
+          if hit { snk_add(inout ctx.set, rec.sc_idx, nm) }
+        }
+      }
+      fi = fi + 1
+    }
+    if ctx.set.len == before { break }
+    iter_guard = iter_guard + 1
+  }
+
+  // Populate res.top and res.own
+  i = 0
+  while i < ctx.set.len {
+    if ctx.set[i].sc_idx == 0 { let _ = strset_add(inout res.top, ctx.set[i].name.as_slice()) }
+    i = i + 1
+  }
+  i = 0
+  while i < all.len {
+    let rec = all[i]
+    if rec.sc_idx != 0 && rec.sc_idx < ctx.scopes.len && rec.func_idx < a.funcs.len {
+      let f = a.funcs[rec.func_idx]
+      let nm = ast::ast_slice(a, f.name)
+      let sp = dg::pos_new(ctx.scopes[rec.sc_idx].pos_line, ctx.scopes[rec.sc_idx].pos_col)
+      let wflag = snk_has(ctx.set.as_slice(), rec.sc_idx, nm)
+      let idx = waiting_own_scope_idx(res, sp)
+      if idx >= 0 {
+        let u = idx as usize
+        if u < res.own.len {
+          res.own[u].fns.push(OwnFnEntry { name: mc::sb_of(nm), waits: wflag, is_action: !f.is_pure })
+        }
+      } else {
+        let mut fns = Buf<OwnFnEntry>::new()
+        fns.push(OwnFnEntry { name: mc::sb_of(nm), waits: wflag, is_action: !f.is_pure })
+        res.own.push(OwnScope { line: sp.line, col: sp.col, fns: fns })
+      }
+    }
+    i = i + 1
+  }
+  res
+}
+
+// ---------------------------------------------------------------------------
+// picked_how, worker_*, WORKER_PARTS, node_ids
+// ---------------------------------------------------------------------------
+
+pub fn picked_how(a: ast::AstArena, said: usize, how_id: u32) -> StrBuf with { Alloc } {
+  let mut out = StrBuf::new()
+  if how_id == ast::NO_ID { return out }
+  let hu = how_id as usize
+  if hu >= a.exprs.len || a.exprs[hu].kind != ast::EX_OBJECT { return out }
+  let fs = a.exprs[hu].list
+  let mut cam_mode: u8 = 0 // 0=none, 1="user", 2="environment"
+  let mut unread = false
+  let mut i: usize = 0
+  while i < fs.len as usize {
+    let fi = (fs.off as usize) + i
+    if fi < a.obj_fields.len {
+      let k = ast::ast_slice(a, a.obj_fields[fi].key)
+      let vu = a.obj_fields[fi].val as usize
+      if dg::slice_eq(k, "camera") {
+        if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_STR && dg::slice_eq(ast::ast_slice(a, a.exprs[vu].text), "front") {
+          cam_mode = 1
+        } else {
+          cam_mode = 2
+        }
+      } else if dg::slice_eq(k, "read") {
+        if vu < a.exprs.len && a.exprs[vu].kind == ast::EX_BOOL && !a.exprs[vu].bval {
+          unread = true
+        }
+      }
+    }
+    i = i + 1
+  }
+  if cam_mode == 0 && !unread { return out }
+  if said == 0 { out.push_str(",0") }
+  if cam_mode == 1 { out.push_str(",\"user\"") }
+  else if cam_mode == 2 { out.push_str(",\"environment\"") }
+  else { out.push_str(",0") }
+  if unread { out.push_str(",1") }
+  out
+}
+
+fn expr_reads_any(a: ast::AstArena, eid: u32, names: Slice<StrBuf>, own: Slice<StrBuf>, depth: usize) -> bool {
+  if depth > 64 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    return mc::strbuf_has(names, n) && !mc::strbuf_has(own, n)
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        if expr_reads_any(a, a.tpl_elems[ti].expr, names, own, depth + 1) { return true }
+      }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD
+    || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    return expr_reads_any(a, e.a, names, own, depth + 1)
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    return expr_reads_any(a, e.a, names, own, depth + 1) || expr_reads_any(a, e.b, names, own, depth + 1)
+  }
+  if e.kind == ast::EX_COND {
+    return expr_reads_any(a, e.a, names, own, depth + 1) || expr_reads_any(a, e.b, names, own, depth + 1) || expr_reads_any(a, e.c, names, own, depth + 1)
+  }
+  if e.kind == ast::EX_CALL {
+    if expr_reads_any(a, e.a, names, own, depth + 1) { return true }
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      if expr_reads_any(a, ast::ast_id_at(a, e.list, i), names, own, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      if expr_reads_any(a, ast::ast_id_at(a, e.list, i), names, own, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len && expr_reads_any(a, a.obj_fields[fi].val, names, own, depth + 1) { return true }
+      i = i + 1
+    }
+    return false
+  }
+  if e.kind == ast::EX_BLOCK { return stmts_reads_any(a, e.list, names, own, depth + 1) }
+  false
+}
+
+fn stmts_reads_any(a: ast::AstArena, ss: ast::ListRef, names: Slice<StrBuf>, own: Slice<StrBuf>, depth: usize) -> bool {
+  if depth > 64 { return false }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        if expr_reads_any(a, s.expr1, names, own, depth + 1) { return true }
+      } else if s.kind == ast::ST_ASSIGN {
+        if expr_reads_any(a, s.expr1, names, own, depth + 1) || expr_reads_any(a, s.expr2, names, own, depth + 1) { return true }
+      } else if s.kind == ast::ST_IF {
+        if expr_reads_any(a, s.expr1, names, own, depth + 1) || stmts_reads_any(a, s.body1, names, own, depth + 1) { return true }
+        if s.has_else && stmts_reads_any(a, s.body2, names, own, depth + 1) { return true }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        if expr_reads_any(a, s.expr1, names, own, depth + 1) || stmts_reads_any(a, s.body1, names, own, depth + 1) { return true }
+      } else if s.kind == ast::ST_ATOMIC {
+        if stmts_reads_any(a, s.body1, names, own, depth + 1) { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn worker_reads(a: ast::AstArena, body_id: u32, sent: Slice<StrBuf>, names: Slice<StrBuf>) -> bool with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return false }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && mc::strbuf_has(sent, ast::ast_slice(a, a.funcs[fu].name)) {
+        let own = declared(a, a.funcs[fu].params, a.funcs[fu].body)
+        let hit = stmts_reads_any(a, a.funcs[fu].body, names, own.as_slice(), 0)
+        own.free()
+        if hit { return true }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+pub fn worker_names(a: ast::AstArena, body_id: u32, sent: Slice<StrBuf>, word: Slice<u8>) -> bool with { Alloc } {
+  let mut ns = Buf<StrBuf>::with_cap(1)
+  ns.push(mc::sb_of(word))
+  let hit = worker_reads(a, body_id, sent, ns.as_slice())
+  ns.free()
+  hit
+}
+
+pub fn worker_html(a: ast::AstArena, body_id: u32, sent: Slice<StrBuf>) -> bool with { Alloc } {
+  worker_names(a, body_id, sent, "html")
+}
+
+pub fn worker_crypto(a: ast::AstArena, body_id: u32, sent: Slice<StrBuf>) -> bool with { Alloc } {
+  worker_names(a, body_id, sent, "crypto")
+}
+
+pub fn worker_part_count() -> usize { 6 }
+
+pub fn worker_part_ns(idx: usize) -> Slice<u8> {
+  if idx == 0 { return "re" }
+  if idx == 1 { return "url" }
+  if idx == 2 { return "xml" }
+  if idx == 3 { return "cbor" }
+  if idx == 4 { return "fmt" }
+  if idx == 5 { return "time" }
+  ""
+}
+
+pub fn worker_part_sec(idx: usize) -> Slice<u8> {
+  if idx == 0 { return "RE" }
+  if idx == 1 { return "UR" }
+  if idx == 2 { return "XM" }
+  if idx == 3 { return "CBOR" }
+  if idx == 4 { return "FM" }
+  if idx == 5 { return "TI" }
+  ""
+}
+
+pub fn worker_part_syms(idx: usize) -> Slice<u8> {
+  if idx == 0 { return "RE" }
+  if idx == 1 { return "UR" }
+  if idx == 2 { return "XM" }
+  if idx == 3 { return "CBR,CBE,CBD" }
+  if idx == 4 { return "FMN,FMC,FMP,FML,FMQ" }
+  if idx == 5 { return "TIC,TID,TIR,TIP,TIO,TIA,TIN,TIS,TIE,TSTP,TIG,TIZ,TIL,TIW" }
+  ""
+}
+
+// ---------------------------------------------------------------------------
+// Collect every EX_ID in exprs/stmts/nodes
+// ---------------------------------------------------------------------------
+
+pub fn collect_expr_ids(a: ast::AstArena, eid: u32, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let _ = strset_add(inout out, ast::ast_slice(a, e.text))
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        collect_expr_ids(a, a.tpl_elems[ti].expr, inout out, depth + 1)
+      }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD
+    || e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    collect_expr_ids(a, e.a, inout out, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    collect_expr_ids(a, e.a, inout out, depth + 1)
+    collect_expr_ids(a, e.b, inout out, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_COND {
+    collect_expr_ids(a, e.a, inout out, depth + 1)
+    collect_expr_ids(a, e.b, inout out, depth + 1)
+    collect_expr_ids(a, e.c, inout out, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_CALL {
+    collect_expr_ids(a, e.a, inout out, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      collect_expr_ids(a, ast::ast_id_at(a, e.list, i), inout out, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      collect_expr_ids(a, ast::ast_id_at(a, e.list, i), inout out, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { collect_expr_ids(a, a.obj_fields[fi].val, inout out, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_BLOCK { collect_stmts_ids(a, e.list, inout out, depth + 1) }
+}
+
+pub fn collect_stmts_ids(a: ast::AstArena, ss: ast::ListRef, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        collect_expr_ids(a, s.expr1, inout out, depth + 1)
+      } else if s.kind == ast::ST_ASSIGN {
+        collect_expr_ids(a, s.expr1, inout out, depth + 1)
+        collect_expr_ids(a, s.expr2, inout out, depth + 1)
+      } else if s.kind == ast::ST_IF {
+        collect_expr_ids(a, s.expr1, inout out, depth + 1)
+        collect_stmts_ids(a, s.body1, inout out, depth + 1)
+        if s.has_else { collect_stmts_ids(a, s.body2, inout out, depth + 1) }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        collect_expr_ids(a, s.expr1, inout out, depth + 1)
+        collect_stmts_ids(a, s.body1, inout out, depth + 1)
+      } else if s.kind == ast::ST_ATOMIC {
+        collect_stmts_ids(a, s.body1, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn node_ids(a: ast::AstArena, ns: ast::ListRef, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ns.len as usize {
+    let nu = ast::ast_id_at(a, ns, i) as usize
+    if nu < a.nodes.len {
+      let n = a.nodes[nu]
+      if n.kind == ast::ND_EL {
+        let eu = n.expr1 as usize
+        if eu < a.els.len {
+          let el = a.els[eu]
+          let _ = strset_add(inout out, ast::ast_slice(a, el.tag))
+          if el.text_expr != ast::NO_ID { collect_expr_ids(a, el.text_expr, inout out, depth + 1) }
+          let mut ai: usize = 0
+          while ai < el.attrs.len as usize {
+            let au = (el.attrs.off as usize) + ai
+            if au < a.attrs.len { collect_expr_ids(a, a.attrs[au].val, inout out, depth + 1) }
+            ai = ai + 1
+          }
+          let mut pi: usize = 0
+          while pi < el.pseudo.len as usize {
+            let pu = (el.pseudo.off as usize) + pi
+            if pu < a.pseudos.len {
+              let pa = a.pseudos[pu].attrs
+              let mut pai: usize = 0
+              while pai < pa.len as usize {
+                let pau = (pa.off as usize) + pai
+                if pau < a.attrs.len { collect_expr_ids(a, a.attrs[pau].val, inout out, depth + 1) }
+                pai = pai + 1
+              }
+            }
+            pi = pi + 1
+          }
+          node_ids(a, el.children, inout out, depth + 1)
+        }
+      } else if n.kind == ast::ND_TASK {
+        collect_stmts_ids(a, n.list1, inout out, depth + 1)
+      } else if n.kind == ast::ND_TIMER || n.kind == ast::ND_WATCH {
+        collect_expr_ids(a, n.expr1, inout out, depth + 1)
+        collect_stmts_ids(a, n.list1, inout out, depth + 1)
+      } else if n.kind == ast::ND_SHORTCUT || n.kind == ast::ND_LET {
+        collect_expr_ids(a, n.expr1, inout out, depth + 1)
+      } else if n.kind == ast::ND_START {
+        let _ = strset_add(inout out, ast::ast_slice(a, n.name))
+      } else if n.kind == ast::ND_ROUTE {
+        node_ids(a, n.list1, inout out, depth + 1)
+      } else if n.kind == ast::ND_IF {
+        collect_expr_ids(a, n.expr1, inout out, depth + 1)
+        node_ids(a, n.list1, inout out, depth + 1)
+        node_ids(a, n.list2, inout out, depth + 1)
+      } else if n.kind == ast::ND_FOR {
+        collect_expr_ids(a, n.expr1, inout out, depth + 1)
+        if n.expr2 != ast::NO_ID { collect_expr_ids(a, n.expr2, inout out, depth + 1) }
+        if n.virt_id != ast::NO_ID {
+          let vu = n.virt_id as usize
+          if vu < a.virtuals.len {
+            let v = a.virtuals[vu]
+            if v.size_expr != ast::NO_ID { collect_expr_ids(a, v.size_expr, inout out, depth + 1) }
+            if v.sticky_expr != ast::NO_ID { collect_expr_ids(a, v.sticky_expr, inout out, depth + 1) }
+          }
+        }
+        node_ids(a, n.list1, inout out, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}

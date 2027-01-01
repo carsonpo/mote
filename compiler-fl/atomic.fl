@@ -1,0 +1,458 @@
+// compiler-fl/atomic.fl — Checks `atomic` and `migrate` blocks for external
+// waits (network, proc, batteries, peer calls, detach).
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "c3.fl" as c3
+
+fn is_pdf_part(m: Slice<u8>) -> bool {
+  dg::slice_eq(m, "text") || dg::slice_eq(m, "heading") || dg::slice_eq(m, "table")
+    || dg::slice_eq(m, "image") || dg::slice_eq(m, "row") || dg::slice_eq(m, "column")
+    || dg::slice_eq(m, "box") || dg::slice_eq(m, "spacer") || dg::slice_eq(m, "rule")
+    || dg::slice_eq(m, "pageBreak") || dg::slice_eq(m, "list") || dg::slice_eq(m, "chart")
+    || dg::slice_eq(m, "svg") || dg::slice_eq(m, "qr") || dg::slice_eq(m, "barcode")
+    || dg::slice_eq(m, "link") || dg::slice_eq(m, "stamp") || dg::slice_eq(m, "header")
+    || dg::slice_eq(m, "footer") || dg::slice_eq(m, "pageNumber") || dg::slice_eq(m, "pageCount")
+}
+
+fn is_outside(ns: Slice<u8>, m: Slice<u8>) -> bool {
+  if dg::slice_eq(ns, "net") { return !dg::slice_eq(m, "public") }
+  if dg::slice_eq(ns, "proc") || dg::slice_eq(ns, "zip") || dg::slice_eq(ns, "img")
+    || dg::slice_eq(ns, "font") || dg::slice_eq(ns, "syntax") || dg::slice_eq(ns, "xlsx") || dg::slice_eq(ns, "ws")
+  { return true }
+  if dg::slice_eq(ns, "tcp") { return !dg::slice_eq(m, "pools") }
+  if dg::slice_eq(ns, "csv") { return !dg::slice_eq(m, "write") }
+  if dg::slice_eq(ns, "pdf") { return !is_pdf_part(m) }
+  false
+}
+
+fn str_has(xs: Buf<StrBuf>, s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].as_slice(), s) { return true }; i = i + 1 }
+  false
+}
+
+fn str_add(inout xs: Buf<StrBuf>, s: Slice<u8>) with { Alloc } {
+  if !str_has(xs, s) {
+    let mut b = StrBuf::with_cap(s.len); b.push_str(s); xs.push(move b)
+  }
+}
+
+pub fn leftmost_pos(a: ast::AstArena, eid: u32) -> dg::Pos {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return dg::pos_zero() }
+  let e = a.exprs[ei]
+  if e.pos_line != 0 { return dg::pos_new(e.pos_line, e.pos_col) }
+  let k = e.kind
+  if k == ast::EX_MEMBER || k == ast::EX_INDEX || k == ast::EX_CALL || k == ast::EX_UNARY
+    || k == ast::EX_BIN || k == ast::EX_COND || k == ast::EX_SPREAD || k == ast::EX_ELSE
+    || k == ast::EX_TYPED || k == ast::EX_TRY
+  {
+    let p = leftmost_pos(a, e.a)
+    if p.line != 0 { return p }
+  }
+  dg::pos_zero()
+}
+
+fn collect_locals_stmts(a: ast::AstArena, lr: ast::ListRef, inout own: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        if st.kind == ast::ST_LET || st.kind == ast::ST_FOR { str_add(inout own, ast::ast_slice(a, st.name)) }
+        if st.body1.len > 0 { collect_locals_stmts(a, st.body1, inout own) }
+        if st.has_else && st.body2.len > 0 { collect_locals_stmts(a, st.body2, inout own) }
+      }
+    }
+    i = i + 1
+  }
+}
+
+linear struct ReachRec {
+  name: StrBuf,
+  why: StrBuf,
+}
+impl ReachRec { fn drop(move self) with { Alloc } { self.name.free(); self.why.free() } }
+
+fn find_reach(reach: Buf<ReachRec>, name: Slice<u8>) -> usize {
+  let mut i: usize = 0
+  while i < reach.len { if dg::slice_eq(reach[i].name.as_slice(), name) { return i }; i = i + 1 }
+  0xFFFF_FFFF_FFFF_FFFF
+}
+
+linear struct WaitHit {
+  hit: bool,
+  what: StrBuf,
+  why: StrBuf,
+}
+impl WaitHit { fn drop(move self) with { Alloc } { self.what.free(); self.why.free() } }
+
+fn waits_outside(a: ast::AstArena, eid: u32, own: Buf<StrBuf>, externs: Buf<StrBuf>, reach: Buf<ReachRec>) -> WaitHit with { Alloc } {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return WaitHit { hit: false, what: StrBuf::new(), why: StrBuf::new() } }
+  let e = a.exprs[ei]
+  if e.kind != ast::EX_CALL { return WaitHit { hit: false, what: StrBuf::new(), why: StrBuf::new() } }
+  let ci = e.a as usize
+  if ci >= a.exprs.len { return WaitHit { hit: false, what: StrBuf::new(), why: StrBuf::new() } }
+  let ce = a.exprs[ci]
+  if ce.kind == ast::EX_MEMBER {
+    let ri = ce.a as usize
+    if ri < a.exprs.len && a.exprs[ri].kind == ast::EX_ID {
+      let ns = ast::ast_slice(a, a.exprs[ri].text)
+      let m = ast::ast_slice(a, ce.text)
+      if !str_has(own, ns) && is_outside(ns, m) {
+        let mut what = StrBuf::with_cap(ns.len + m.len + 1)
+        what.push_str(ns); what.push_byte(46); what.push_str(m)
+        return WaitHit { hit: true, what: what, why: StrBuf::new() }
+      }
+    }
+  } else if ce.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, ce.text)
+    if str_has(own, n) { return WaitHit { hit: false, what: StrBuf::new(), why: StrBuf::new() } }
+    if dg::slice_eq(n, "detach") {
+      let mut what = StrBuf::new()
+      what.push_str("detach")
+      if e.list.len > 0 {
+        let a0 = e.list.off as usize
+        if a0 < a.id_pool.len {
+          let ae = a.id_pool[a0] as usize
+          if ae < a.exprs.len && a.exprs[ae].kind == ast::EX_CALL {
+            let fi = a.exprs[ae].a as usize
+            if fi < a.exprs.len && a.exprs[fi].kind == ast::EX_ID {
+              what.clear()
+              what.push_str("detach "); what.push_str(ast::ast_slice(a, a.exprs[fi].text)); what.push_str("(…)")
+            }
+          }
+        }
+      }
+      let mut why = StrBuf::new(); why.push_str("detach")
+      return WaitHit { hit: true, what: what, why: why }
+    }
+    if str_has(externs, n) {
+      let mut what = StrBuf::with_cap(n.len + 5); what.push_str(n); what.push_str("(…)")
+      let mut why = StrBuf::new(); why.push_str("another back end answers it")
+      return WaitHit { hit: true, what: what, why: why }
+    }
+    let ri = find_reach(reach, n)
+    if ri < reach.len {
+      let mut what = StrBuf::with_cap(n.len + 5); what.push_str(n); what.push_str("(…)")
+      let mut why = StrBuf::with_cap(reach[ri].why.len()); why.push_str(reach[ri].why.as_slice())
+      return WaitHit { hit: true, what: what, why: why }
+    }
+  }
+  WaitHit { hit: false, what: StrBuf::new(), why: StrBuf::new() }
+}
+
+fn find_first_wait_expr(a: ast::AstArena, eid: u32, own: Buf<StrBuf>, externs: Buf<StrBuf>, reach: Buf<ReachRec>, inout found: bool, inout out_why: StrBuf) with { Alloc } {
+  if found { return }
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return }
+  let w = waits_outside(a, eid, own, externs, reach)
+  if w.hit && !dg::slice_eq(w.why.as_slice(), "detach") {
+    found = true
+    out_why.push_str("it calls `"); out_why.push_str(w.what.as_slice()); out_why.push_byte(96)
+    if w.why.len() > 0 && !dg::slice_eq(w.why.as_slice(), "another back end answers it") {
+      out_why.push_str(", and "); out_why.push_str(w.why.as_slice())
+    }
+    w.drop()
+    return
+  }
+  w.drop()
+  let e = a.exprs[ei]
+  let k = e.kind
+  if k == ast::EX_MEMBER || k == ast::EX_UNARY || k == ast::EX_SPREAD || k == ast::EX_TYPED || k == ast::EX_TRY || k == ast::EX_LAMBDA {
+    find_first_wait_expr(a, e.a, own, externs, reach, inout found, inout out_why)
+  } else if k == ast::EX_INDEX || k == ast::EX_BIN || k == ast::EX_ELSE {
+    find_first_wait_expr(a, e.a, own, externs, reach, inout found, inout out_why)
+    find_first_wait_expr(a, e.b, own, externs, reach, inout found, inout out_why)
+  } else if k == ast::EX_COND {
+    find_first_wait_expr(a, e.a, own, externs, reach, inout found, inout out_why)
+    find_first_wait_expr(a, e.b, own, externs, reach, inout found, inout out_why)
+    find_first_wait_expr(a, e.c, own, externs, reach, inout found, inout out_why)
+  } else if k == ast::EX_CALL || k == ast::EX_ARRAY {
+    if k == ast::EX_CALL { find_first_wait_expr(a, e.a, own, externs, reach, inout found, inout out_why) }
+    let mut i: usize = 0
+    while !found && i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len { find_first_wait_expr(a, a.id_pool[idx], own, externs, reach, inout found, inout out_why) }
+      i = i + 1
+    }
+  } else if k == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while !found && i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.obj_fields.len { find_first_wait_expr(a, a.obj_fields[idx].val, own, externs, reach, inout found, inout out_why) }
+      i = i + 1
+    }
+  } else if k == ast::EX_TPL {
+    let mut i: usize = 0
+    while !found && i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.tpl_elems.len && a.tpl_elems[idx].is_code {
+        find_first_wait_expr(a, a.tpl_elems[idx].expr, own, externs, reach, inout found, inout out_why)
+      }
+      i = i + 1
+    }
+  } else if k == ast::EX_BLOCK {
+    find_first_wait_stmts(a, e.list, own, externs, reach, inout found, inout out_why)
+  }
+}
+
+fn find_first_wait_stmts(a: ast::AstArena, lr: ast::ListRef, own: Buf<StrBuf>, externs: Buf<StrBuf>, reach: Buf<ReachRec>, inout found: bool, inout out_why: StrBuf) with { Alloc } {
+  let mut i: usize = 0
+  while !found && i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        if st.expr1 != ast::NO_ID { find_first_wait_expr(a, st.expr1, own, externs, reach, inout found, inout out_why) }
+        if st.expr2 != ast::NO_ID { find_first_wait_expr(a, st.expr2, own, externs, reach, inout found, inout out_why) }
+        if st.body1.len > 0 { find_first_wait_stmts(a, st.body1, own, externs, reach, inout found, inout out_why) }
+        if st.has_else && st.body2.len > 0 { find_first_wait_stmts(a, st.body2, own, externs, reach, inout found, inout out_why) }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn report_waits_expr(
+  a: ast::AstArena, eid: u32, fallback_at: dg::Pos, whole: bool,
+  own: Buf<StrBuf>, externs: Buf<StrBuf>, reach: Buf<ReachRec>,
+  inout warns: dg::DiagList, inout refused: dg::DiagList,
+) with { Alloc } {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return }
+  let w = waits_outside(a, eid, own, externs, reach)
+  if w.hit {
+    let lp = leftmost_pos(a, eid)
+    let pos = if lp.line != 0 { lp } else { fallback_at }
+    if whole {
+      let mut msg = StrBuf::new()
+      msg.push_str("a `migrate` block changes the data and waits on nothing else, and `")
+      msg.push_str(w.what.as_slice()); msg.push_str("` does")
+      if w.why.len() > 0 && !dg::slice_eq(w.why.as_slice(), "detach") {
+        msg.push_str(" ("); msg.push_str(w.why.as_slice()); msg.push_byte(41)
+      }
+      msg.push_str(": every start would wait on it, holding every write")
+      dg::err_at(inout refused, pos, "H145", msg.as_slice(), "fetch what it needs before (a `server start` block that keeps it in a row), or do the rest after, in a `job fn` queued in the block")
+      msg.free()
+    } else if dg::slice_eq(w.why.as_slice(), "detach") {
+      let mut msg = StrBuf::new()
+      msg.push_byte(96); msg.push_str(w.what.as_slice())
+      msg.push_str("` inside `atomic` begins its work outside the block: what it writes waits for the block, and is not undone if the block fails")
+      dg::err_at(inout warns, pos, "H144", msg.as_slice(), "detach after the block; or make the work a `job fn` and queue it inside: a job queued in the block runs only if the block is kept")
+      msg.free()
+    } else {
+      let mut msg = StrBuf::new()
+      msg.push_str("inside `atomic` nothing waits but the data, and `"); msg.push_str(w.what.as_slice())
+      msg.push_str("` waits on something else")
+      if w.why.len() > 0 { msg.push_str(" ("); msg.push_str(w.why.as_slice()); msg.push_byte(41) }
+      msg.push_str(": every other write would wait with it")
+      dg::err_at(inout warns, pos, "H144", msg.as_slice(), "do it before or after the block, or queue a `job fn` inside it: a job queued in the block runs only if the block is kept")
+      msg.free()
+    }
+  }
+  w.drop()
+  let e = a.exprs[ei]
+  let k = e.kind
+  if k == ast::EX_MEMBER || k == ast::EX_UNARY || k == ast::EX_SPREAD || k == ast::EX_TYPED || k == ast::EX_TRY || k == ast::EX_LAMBDA {
+    report_waits_expr(a, e.a, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+  } else if k == ast::EX_INDEX || k == ast::EX_BIN || k == ast::EX_ELSE {
+    report_waits_expr(a, e.a, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+    report_waits_expr(a, e.b, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+  } else if k == ast::EX_COND {
+    report_waits_expr(a, e.a, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+    report_waits_expr(a, e.b, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+    report_waits_expr(a, e.c, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+  } else if k == ast::EX_CALL || k == ast::EX_ARRAY {
+    if k == ast::EX_CALL { report_waits_expr(a, e.a, fallback_at, whole, own, externs, reach, inout warns, inout refused) }
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len { report_waits_expr(a, a.id_pool[idx], fallback_at, whole, own, externs, reach, inout warns, inout refused) }
+      i = i + 1
+    }
+  } else if k == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.obj_fields.len { report_waits_expr(a, a.obj_fields[idx].val, fallback_at, whole, own, externs, reach, inout warns, inout refused) }
+      i = i + 1
+    }
+  } else if k == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.tpl_elems.len && a.tpl_elems[idx].is_code {
+        report_waits_expr(a, a.tpl_elems[idx].expr, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+      }
+      i = i + 1
+    }
+  } else if k == ast::EX_BLOCK {
+    report_waits_stmts(a, e.list, fallback_at, whole, own, externs, reach, inout warns, inout refused)
+  }
+}
+
+fn report_waits_stmts(
+  a: ast::AstArena, lr: ast::ListRef, at: dg::Pos, whole: bool,
+  own: Buf<StrBuf>, externs: Buf<StrBuf>, reach: Buf<ReachRec>,
+  inout warns: dg::DiagList, inout refused: dg::DiagList,
+) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        let spos = dg::pos_new(st.pos_line, st.pos_col)
+        if st.kind == ast::ST_LET || st.kind == ast::ST_EXPR {
+          report_waits_expr(a, st.expr1, spos, whole, own, externs, reach, inout warns, inout refused)
+        } else if st.kind == ast::ST_ASSIGN {
+          report_waits_expr(a, st.expr1, spos, whole, own, externs, reach, inout warns, inout refused)
+          report_waits_expr(a, st.expr2, spos, whole, own, externs, reach, inout warns, inout refused)
+        } else if st.kind == ast::ST_IF {
+          let lp = leftmost_pos(a, st.expr1)
+          let p = if lp.line != 0 { lp } else { at }
+          report_waits_expr(a, st.expr1, p, whole, own, externs, reach, inout warns, inout refused)
+          report_waits_stmts(a, st.body1, p, whole, own, externs, reach, inout warns, inout refused)
+          if st.has_else { report_waits_stmts(a, st.body2, p, whole, own, externs, reach, inout warns, inout refused) }
+        } else if st.kind == ast::ST_FOR || st.kind == ast::ST_WHILE {
+          let lp = leftmost_pos(a, st.expr1)
+          let p = if lp.line != 0 { lp } else { at }
+          report_waits_expr(a, st.expr1, p, whole, own, externs, reach, inout warns, inout refused)
+          report_waits_stmts(a, st.body1, p, whole, own, externs, reach, inout warns, inout refused)
+        } else if st.kind == ast::ST_RETURN && st.expr1 != ast::NO_ID {
+          let lp = leftmost_pos(a, st.expr1)
+          let p = if lp.line != 0 { lp } else { at }
+          report_waits_expr(a, st.expr1, p, whole, own, externs, reach, inout warns, inout refused)
+        } else if st.kind == ast::ST_ATOMIC {
+          report_waits_stmts(a, st.body1, spos, whole, own, externs, reach, inout warns, inout refused)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn collect_atomic_blocks(a: ast::AstArena, lr: ast::ListRef, inside: bool, inout out: Buf<ast::ListRef>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        if st.kind == ast::ST_ATOMIC {
+          if !inside { out.push(st.body1) }
+          collect_atomic_blocks(a, st.body1, true, inout out)
+        } else if st.kind == ast::ST_IF {
+          collect_atomic_blocks(a, st.body1, inside, inout out)
+          if st.has_else { collect_atomic_blocks(a, st.body2, inside, inout out) }
+        } else if st.kind == ast::ST_FOR || st.kind == ast::ST_WHILE {
+          collect_atomic_blocks(a, st.body1, inside, inout out)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn check_atomic(a: ast::AstArena, body_id: u32, needs: Buf<StrBuf>, inout warns: dg::DiagList, inout refused: dg::DiagList) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let lr = a.bodies[bi].items
+  let mut fns = Buf<u32>::new()
+  let mut externs = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ii = a.id_pool[idx] as usize
+      if ii < a.items.len && a.items[ii].kind == ast::IT_FUNC {
+        let fi = a.items[ii].ref1 as usize
+        if fi < a.funcs.len {
+          let f = a.funcs[fi]
+          if f.thread == 10 {
+            str_add(inout externs, ast::ast_slice(a, f.name))
+          } else if f.thread != c3::JOB && str_has(needs, ast::ast_slice(a, f.name)) {
+            fns.push(a.items[ii].ref1)
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  let mut reach = Buf<ReachRec>::new()
+  while true {
+    let before = reach.len
+    let mut k: usize = 0
+    while k < fns.len {
+      let fi = fns[k] as usize
+      if fi < a.funcs.len {
+        let f = a.funcs[fi]
+        let nm = ast::ast_slice(a, f.name)
+        if find_reach(reach, nm) >= reach.len {
+          let mut own = Buf<StrBuf>::new()
+          let mut pi: usize = 0
+          while pi < (f.params.len as usize) {
+            let pidx = (f.params.off as usize) + pi
+            if pidx < a.params.len { str_add(inout own, ast::ast_slice(a, a.params[pidx].name)) }
+            pi = pi + 1
+          }
+          collect_locals_stmts(a, f.body, inout own)
+          let mut found = false
+          let mut why = StrBuf::new()
+          find_first_wait_stmts(a, f.body, own, externs, reach, inout found, inout why)
+          own.free()
+          if found {
+            let mut nsb = StrBuf::with_cap(nm.len); nsb.push_str(nm)
+            let rr = ReachRec { name: nsb, why: why }
+            reach.push(move rr)
+          } else {
+            why.free()
+          }
+        }
+      }
+      k = k + 1
+    }
+    if reach.len == before { break }
+  }
+
+  let mut k: usize = 0
+  while k < fns.len {
+    let fi = fns[k] as usize
+    if fi < a.funcs.len {
+      let f = a.funcs[fi]
+      let mut own = Buf<StrBuf>::new()
+      let mut pi: usize = 0
+      while pi < (f.params.len as usize) {
+        let pidx = (f.params.off as usize) + pi
+        if pidx < a.params.len { str_add(inout own, ast::ast_slice(a, a.params[pidx].name)) }
+        pi = pi + 1
+      }
+      collect_locals_stmts(a, f.body, inout own)
+      let whole = f.thread == c3::MIGRATE
+      let mut blocks = Buf<ast::ListRef>::new()
+      if whole {
+        blocks.push(f.body)
+      } else {
+        collect_atomic_blocks(a, f.body, false, inout blocks)
+      }
+      let mut bi2: usize = 0
+      while bi2 < blocks.len {
+        report_waits_stmts(a, blocks[bi2], dg::pos_zero(), whole, own, externs, reach, inout warns, inout refused)
+        bi2 = bi2 + 1
+      }
+      blocks.free(); own.free()
+    }
+    k = k + 1
+  }
+  fns.free(); externs.free(); reach.free()
+}

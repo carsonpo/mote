@@ -18,7 +18,7 @@ taken() {
   echo "port $1 is held by another process (pid $who, in $(lsof -a -p "$who" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')): stop it, and run this again"
 }
 
-# Under Bun 1.2 (what a built app's Dockerfile pins, compiler/src/ops.rs BUN_IMAGE): the few
+# Under Bun 1.2 (what a built app's Dockerfile pins, compiler-fl/ops.fl): the few
 # things Bun 1.2 itself does wrong and Mote cannot set right from inside it, written as Bun 1.4
 # does them, so that one expectation holds under both. Each use says what it covers; a line of
 # any other form passes through as it is. Under any other Bun, nothing is changed.
@@ -4560,7 +4560,7 @@ real_lock() {
   echo "faults: $(cat "$out/lock-a.log" "$out/lock-b.log" | grep -c '"msg":"fault"')"
 }
 
-# `api Harbor from "./harbor.json"` (compiler/src/openapi.rs): what is made of the file
+# `api Harbor from "./harbor.json"` (compiler-fl/openapi.fl): what is made of the file
 # (`mote api expand`), its own `mote test`, then the shop on 6981 against the stand-in Harbor
 # of tests/openapi.mjs on 6980; and the shop's log never holds the key.
 real_openapi() {
@@ -5339,27 +5339,16 @@ done
 count=$(echo $all | wc -w | tr -d ' ')
 
 # The compiler. MOTE_BIN is used as it is (MOTE_RUNTIME, if set, is the runtime folder it reads
-# instead of the one built into it). Otherwise compiler/target/release/mote when it is up to date:
-# nothing it was built from (target/release/mote.d lists it: the compiler's sources, the runtime,
-# the batteries, the kit, the icons) is newer than it. When it is not, a run of more than ten
-# entries builds it (a minute once; then each program builds two to four times faster than with
-# a debug compiler), and a run of ten or fewer builds the debug one, as quick to make as it is
-# slow to use. MOTE_PROFILE=release or debug says which instead.
+# instead of the one built into it). Otherwise build/mote, made again first (./build.sh, some
+# seconds) when something it is built from is newer than it: the compiler's sources, the runtime,
+# the kit, the icons, or the batteries.
 if [ -z "$mote" ]; then
-  rel="$here/../compiler/target/release/mote"
-  profile=${MOTE_PROFILE:-}
-  if [ -z "$profile" ]; then
-    if [ -x "$rel" ] && [ -f "$rel.d" ] && [ -z "$(find $(sed 's/^[^:]*: //; s/\\ /?/g' "$rel.d") -newer "$rel" -type f 2>/dev/null | head -1)" ]; then
-      profile=fresh
-    elif [ "$count" -gt 10 ]; then profile=release
-    else profile=debug
-    fi
+  top=$(cd "$here/.." && pwd)
+  mote="$top/build/mote"
+  newer() { [ ! -f "$1" ] || [ -n "$(shift; find "$@" -type f -newer "$mote" 2>/dev/null | head -1)" ]; }
+  if newer "$mote" "$top/batteries" || [ ! -d "$top/build/wasm" ]; then "$top/build.sh" >/dev/null || exit 1; "$top/build.sh" compiler >/dev/null || exit 1
+  elif newer "$mote" "$top/compiler-fl" "$top/runtime" "$top/kit" "$top/icons" "$top/docs/card.md" "$top/build/wasm"; then "$top/build.sh" compiler >/dev/null || exit 1
   fi
-  case $profile in
-    fresh) mote=$rel ;;
-    release) (cd "$here/../compiler" && cargo build --release --quiet) || exit 1; mote=$rel ;;
-    *) (cd "$here/../compiler" && cargo build --quiet) || exit 1; mote="$here/../compiler/target/debug/mote" ;;
-  esac
 fi
 # (tests/browser.sh and the drivers that build use the same one.)
 export MOTE_BIN="$mote"

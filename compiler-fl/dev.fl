@@ -1,0 +1,1177 @@
+// compiler-fl/dev.fl — `mote dev`: a server that answers the compiled page, polls the sources' modification
+// times, and tells open pages to reload over server-sent events. A program with `server fn`s has a back end too:
+// it is run with Bun on the next port up, started again on every change, and the page's calls are passed on to it.
+//
+// A change is taken whole, as seen from outside: each build of the back end is written into a folder of its own
+// (`next`) and renamed into place (`current`) only once complete, after the last back end has stopped; while the
+// new one starts, the requests for it are held (`HOLD`) until its `/readyz` says 200, and answered 503 with
+// `Retry-After` if it is not ready by then. A build that fails leaves the last good back end running: only the
+// page shows the error.
+//
+// Three kinds of process, where Rust has threads. This one listens, and hands each connection to a copy of itself
+// (procs.fl), so that a slow answer holds up nobody. Another, the builder, is made once: it compiles, watches the
+// files and runs the back end and the desktop shell. What it has built it writes to a folder both can read: each
+// build into a folder by its number, and then one small file, `state`, renamed into place, which says all at once
+// what is served (`Said`).
+
+use "std/fs.fl"
+use "std/net.fl"
+use "std/env.fl"
+use "std/process.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "model_core.fl" as mc
+use "guard.fl" as gd
+use "perf.fl" as pf
+use "view_prep.fl" as vp
+use "desktop.fl" as dk
+use "build_types.fl" as bt
+use "build_rt.fl" as brt
+use "build.fl" as bd
+use "dev_http.fl" as dh
+use "why.fl" as wy
+use "procs.fl" as pr
+
+// Where the back end is, as the requests for it see it.
+const UP_OFF: u8 = 0       // none runs, and none is coming (502)
+const UP_STARTING: u8 = 1  // a new one is starting: requests wait for it
+const UP_READY: u8 = 2     // it said `/readyz` 200
+const UP_DOWN: u8 = 3      // it stopped as it started (503 until the next change)
+
+/// How long a request for the back end is held while a new one starts after a change.
+const HOLD: u64 = 5000
+
+/// How long a change waits for its new back end to be ready before the pages are told to reload anyway.
+const START: u64 = 30000
+
+const NO_BACK: Slice<u8> = "this program has no back end (no `server fn`)"
+
+// ---------------------------------------------------------------------------
+// What the builder says is so, for the processes that answer
+// ---------------------------------------------------------------------------
+
+linear struct Said {
+  version: u64,   // how many changes were taken: an open page reloads when it is another
+  starts: u64,    // how many back ends were started: an answer cut short by a restart is told from one by a fault
+  up: u8,
+  build: u64,     // the last build that worked (`x-mote-build`)
+  failed: bool,   // the last build did not
+  set: u64,       // the folder of what is served
+  over: bool,     // the desktop shell was closed, or could not be opened: `mote dev` ends, with `code`
+  code: i32,
+  why: StrBuf,    // why there is no back end
+}
+
+impl Said { fn drop(move self) with { Alloc } { self.why.free() } }
+
+fn said_first() -> Said with { Alloc } {
+  Said { version: 0, starts: 0, up: UP_OFF, build: 0, failed: false, set: 0, over: false, code: 0, why: mc::sb_of(NO_BACK) }
+}
+
+/// `rename`, and `read_file`, that wait for another thread to be done with the file (`held_for_now`).
+fn put(from: Slice<u8>, to: Slice<u8>) -> Result<bool, i32> with { Alloc, Fs, Ffi } {
+  let mut tries: u32 = 0
+  while true {
+    match rename(from, to) {
+      Ok(_) => { return Ok(true) }
+      Err(e) => { if !pr::held_for_now(e, inout tries) { return Err(e) } }
+    }
+  }
+  Ok(true)
+}
+
+fn read_held(path: Slice<u8>) -> Result<Buf<u8>, i32> with { Alloc, Fs, Ffi } {
+  let mut tries: u32 = 0
+  while true {
+    match read_file(path) {
+      Ok(b) => { return Ok(move b) }
+      Err(e) => { if !pr::held_for_now(e, inout tries) { return Err(e) } }
+    }
+  }
+  Err(0)
+}
+
+/// Writes `s` where `listen` reads it, all at once.
+fn say(dir: Slice<u8>, s: Said) with { Alloc, Fs, Ffi } {
+  let mut o = StrBuf::new()
+  o.push_u64(s.version); o.push_byte(32); o.push_u64(s.starts); o.push_byte(32); o.push_u64(s.up as u64); o.push_byte(32)
+  o.push_u64(s.build); o.push_byte(32); o.push_u64(if s.failed { 1 } else { 0 }); o.push_byte(32); o.push_u64(s.set); o.push_byte(32)
+  o.push_u64(if s.over { 1 } else { 0 }); o.push_byte(32); o.push_u64(s.code as u64); o.push_byte(10); o.push_str(s.why.as_slice())
+  let a = path_join(dir, "state.new")
+  let b = path_join(dir, "state")
+  let _ = write_file(a.as_slice(), o.as_slice())
+  let _ = put(a.as_slice(), b.as_slice())
+  a.free(); b.free(); o.free()
+}
+
+fn listen(dir: Slice<u8>) -> Said with { Alloc, Fs, Ffi } {
+  let mut s = said_first()
+  let p = path_join(dir, "state")
+  match read_held(p.as_slice()) {
+    Ok(b) => {
+      let t = b.as_slice()
+      let mut at: usize = 0
+      let mut k: usize = 0
+      while k < 8 {
+        let mut v: u64 = 0
+        while at < t.len && t[at] >= 48 && t[at] <= 57 { v = v * 10 + ((t[at] - 48) as u64); at = at + 1 }
+        at = at + 1
+        if k == 0 { s.version = v } else if k == 1 { s.starts = v } else if k == 2 { s.up = v as u8 } else if k == 3 { s.build = v }
+        else if k == 4 { s.failed = v == 1 } else if k == 5 { s.set = v } else if k == 6 { s.over = v == 1 } else { s.code = v as i32 }
+        k = k + 1
+      }
+      s.why.clear()
+      if at < t.len { s.why.push_str(t[at..t.len]) }
+      b.free()
+    }
+    Err(_) => {}
+  }
+  p.free()
+  s
+}
+
+/// The folder of build `n`: `page.html`, `routes` (a line each), and its files under `files/`.
+fn set_dir(dir: Slice<u8>, n: u64) -> StrBuf with { Alloc } {
+  let mut nm = StrBuf::new(); nm.push_str("set-"); nm.push_u64(n)
+  let p = path_join(dir, nm.as_slice()); nm.free()
+  p
+}
+
+// ---------------------------------------------------------------------------
+// The builder
+// ---------------------------------------------------------------------------
+
+linear struct Maker {
+  cache: bd::BuildCache,
+  dir: StrBuf,        // what is said to the processes that answer (`Said`)
+  entry: StrBuf,
+  root: StrBuf,
+  listener: i32,      // the process that listens: when it has gone, so does this one
+  back_port: u16,
+  desk_port: u16,
+  has_desk_token: bool,
+  desk_token: StrBuf,
+  back_child: Buf<Child>,
+  desk_child: Buf<Child>,
+  shell_child: Buf<Child>,
+  title: StrBuf,
+  said: Said,
+  pending: u64,       // the folder of a build whose back end is starting: served once it is ready (0: none)
+  sets: u64,
+  last_warn: StrBuf,
+  watched: Buf<StrBuf>,
+}
+
+impl Maker {
+  fn drop(move self) with { Alloc, Env } {
+    self.cache.drop(); self.dir.free(); self.entry.free(); self.root.free(); self.desk_token.free()
+    self.back_child.free(); self.desk_child.free(); self.shell_child.free()
+    self.title.free(); self.said.drop(); self.last_warn.free(); self.watched.free()
+  }
+}
+
+fn temp_subdir(prefix: Slice<u8>, n: u64) -> StrBuf with { Alloc, Env, Ffi } {
+  let td = temp_dir()
+  let mut nm = StrBuf::new()
+  nm.push_str(prefix); nm.push_u64(n)
+  let p = path_join(td.as_slice(), nm.as_slice())
+  td.free(); nm.free()
+  p
+}
+
+/// (On Windows what a `mote dev` started has ended with it: see `take_along`. The number may be another's by now.)
+@cfg(windows)
+fn kill_pidfile(pidfile: Slice<u8>) with { Alloc, Fs, Env, Clock, Ffi } { let _ = remove_file(pidfile) }
+
+@cfg("!windows")
+fn kill_pidfile(pidfile: Slice<u8>) with { Alloc, Fs, Env, Clock, Ffi } {
+  let mut pid_s = StrBuf::new()
+  let ok = match read_file(pidfile) {
+    Ok(b) => { pid_s.push_str(str_trim(b.as_slice())); b.free(); true }
+    Err(_) => false,
+  }
+  if ok && pid_s.len() > 0 {
+    let mut digits = true
+    let sl = pid_s.as_slice()
+    let mut i: usize = 0
+    while i < sl.len { if sl[i] < 48 || sl[i] > 57 { digits = false; break }; i = i + 1 }
+    if digits {
+      let mut cmd1 = Command::new("kill"); cmd1.arg("-TERM"); cmd1.arg(sl)
+      let term_ok = match cmd1.output() { Ok(o) => { let ok2 = o.status == 0; o.drop(); ok2 }, Err(_) => false }
+      cmd1.drop()
+      if term_ok {
+        let mut k: usize = 0
+        while k < 150 {
+          sleep_ms(20)
+          let mut cmd0 = Command::new("kill"); cmd0.arg("-0"); cmd0.arg(sl)
+          let alive = match cmd0.output() { Ok(o) => { let ok2 = o.status == 0; o.drop(); ok2 }, Err(_) => false }
+          cmd0.drop()
+          if !alive { break }
+          k = k + 1
+        }
+        let mut cmd9 = Command::new("kill"); cmd9.arg("-KILL"); cmd9.arg(sl)
+        match cmd9.output() { Ok(o) => o.drop(), Err(_) => {} }
+        cmd9.drop()
+      }
+    }
+    let _ = remove_file(pidfile)
+  }
+  pid_s.free()
+}
+
+fn stop_child_opt(inout slot: Buf<Child>, base: Slice<u8>) with { Alloc, Fs, Env, Clock, Ffi } {
+  while slot.len > 0 {
+    match slot.pop() {
+      Some(c) => {
+        let mut ch = c
+        let _ = ch.kill_signal(15 as i32) // SIGTERM
+        let mut k: usize = 0
+        while k < 300 {
+          let done = match ch.try_wait() { Ok(Some(_)) => true, Ok(None) => false, Err(_) => true }
+          if done { break }
+          sleep_ms(10)
+          k = k + 1
+        }
+        let _ = ch.kill()
+        let _ = ch.wait()
+      }
+      None => {}
+    }
+  }
+  let p1 = path_join(base, "pid")
+  let p2 = path_join(base, "server/pid")
+  kill_pidfile(p1.as_slice())
+  kill_pidfile(p2.as_slice())
+  p1.free(); p2.free()
+}
+
+/// Whether the back end on `port` says it is ready (`/readyz` 200).
+fn says_ready(port: u16) -> bool with { Alloc, Net, Ffi } {
+  let fd = match tcp_connect_host("127.0.0.1", port) { Ok(f) => f, Err(_) => { return false } }
+  let asked = match tcp_write_all(fd, "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") { Ok(_) => true, Err(_) => false }
+  let mut buf = BufU8::with_cap(256)
+  if asked && pr::readable(fd, 500) { let _ = tcp_read_some(fd, inout buf, 256) }
+  let _ = tcp_close(fd)
+  let ok = str_starts_with(buf.as_slice(), "HTTP/1.1 200")
+  buf.free()
+  ok
+}
+
+fn write_next_dir(
+  base: Slice<u8>, js: Slice<u8>,
+  has_smap: bool, smap: Slice<u8>, has_pmap: bool, pmap: Slice<u8>,
+  html: Slice<u8>, assets: Slice<bt::FileBytes>,
+) -> i32 with { Alloc, Fs, Ffi } {
+  let next = path_join(base, "next")
+  defer { next.free() }
+  if exists(next.as_slice()) { match remove_dir_all(next.as_slice()) { Ok(_) => {}, Err(e) => { return e } } }
+  let srv_dir = path_join(next.as_slice(), "server")
+  defer { srv_dir.free() }
+  match mkdir_all(srv_dir.as_slice()) { Ok(_) => {}, Err(e) => { return e } }
+  let main_p = path_join(srv_dir.as_slice(), "main.js")
+  let ok1 = match write_file(main_p.as_slice(), js) { Ok(_) => 0, Err(e) => e }
+  main_p.free()
+  if ok1 != 0 { return ok1 }
+  if has_smap {
+    let mp = path_join(srv_dir.as_slice(), "main.js.map")
+    let wrote = match write_file(mp.as_slice(), smap) { Ok(_) => 0, Err(e) => e }; mp.free()
+    if wrote != 0 { return wrote }
+  }
+  if has_pmap {
+    let mp = path_join(srv_dir.as_slice(), "page.map")
+    let wrote = match write_file(mp.as_slice(), pmap) { Ok(_) => 0, Err(e) => e }; mp.free()
+    if wrote != 0 { return wrote }
+  }
+  let mut i: usize = 0
+  while i < assets.len {
+    let dst = path_join(next.as_slice(), assets[i].name.as_slice())
+    let par = path_parent(dst.as_slice())
+    let mut bad: i32 = 0
+    if par.len > 0 { match mkdir_all(par) { Ok(_) => {}, Err(e) => { bad = e } } }
+    if bad == 0 { match write_file(dst.as_slice(), assets[i].bytes.as_slice()) { Ok(_) => {}, Err(e) => { bad = e } } }
+    dst.free()
+    if bad != 0 { return bad }
+    i = i + 1
+  }
+  let idx_p = path_join(next.as_slice(), "index.html")
+  let ok2 = match write_file(idx_p.as_slice(), html) { Ok(_) => 0, Err(e) => e }
+  idx_p.free()
+  ok2
+}
+
+/// Ends this process, if the one that listens has (`mote dev` was stopped).
+fn with_listener(m: Maker) with { Ffi } {
+  if pr::parent_id() != m.listener { pr::end(0) }
+}
+
+/// Puts the build that is starting in place (once), so that the page, the back end and the number
+/// `x-mote-build` says change together.
+fn swap(inout m: Maker) with { Alloc, Fs, Ffi } {
+  if m.pending == 0 { return }
+  let was = m.said.set
+  m.said.set = m.pending
+  m.pending = 0
+  m.said.build = m.said.build + 1
+  m.said.failed = false
+  // (The one before the last is asked for by nobody any more.)
+  if was > 1 { let old = set_dir(m.dir.as_slice(), was - 1); let _ = remove_dir_all(old.as_slice()); old.free() }
+}
+
+fn set_up(inout m: Maker, up: u8, why: Slice<u8>) with { Alloc, Fs, Ffi } {
+  m.said.up = up
+  m.said.why.clear(); m.said.why.push_str(why)
+  say(m.dir.as_slice(), m.said)
+}
+
+/// Whether a program that was started has stopped.
+fn has_gone(inout slot: Buf<Child>) -> bool with { Alloc, Env, Ffi } {
+  match slot.pop() {
+    Some(c) => {
+      let mut ch = c
+      let going = match ch.try_wait() { Ok(Some(_)) => false, Ok(None) => true, Err(_) => false }
+      if going { slot.push(move ch) } else { ch.drop() }
+      !going
+    }
+    None => true
+  }
+}
+
+/// Looks whether the back end that is starting is ready, or has stopped.
+fn look(inout m: Maker) with { Alloc, Fs, Env, Net, Ffi } {
+  if m.said.up != UP_STARTING { return }
+  if says_ready(m.back_port) { swap(inout m); set_up(inout m, UP_READY, ""); return }
+  if has_gone(inout m.back_child) {
+    eprintln("mote: the back end stopped as it started (what it said is above); it is started again on the next change")
+    set_up(inout m, UP_DOWN, "")
+  }
+}
+
+fn push_data_env(inout cmd: Command, root: Slice<u8>) with { Alloc, Env, Ffi } {
+  // (Its files and databases live beside the entry, in `.data`, unless told otherwise.)
+  let has = match env_get("MOTE_DATA") { Some(v) => { v.free(); true }, None => false }
+  if !has { let d = path_join(root, ".data"); cmd.env("MOTE_DATA", d.as_slice()); d.free() }
+}
+
+fn write_pid(base: Slice<u8>, pid: i32) with { Alloc, Fs, Ffi } {
+  let mut s = StrBuf::new(); s.push_u64(pid as u64)
+  let p = path_join(base, "pid")
+  let _ = write_file(p.as_slice(), s.as_slice())
+  p.free(); s.free()
+}
+
+/// Starts the back end afresh from a new build (or stops it, when the program has none now), and waits until it is
+/// ready (as long as `START`). The requests for it are held meanwhile.
+fn back(
+  inout m: Maker, has_srv: bool, srv_js: Slice<u8>,
+  has_smap: bool, smap: Slice<u8>, has_pmap: bool, pmap: Slice<u8>,
+  html: Slice<u8>, assets: Slice<bt::FileBytes>,
+) with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  let base = temp_subdir("mote-dev-", m.back_port as u64)
+  let current = path_join(base.as_slice(), "current")
+  let old_d = path_join(base.as_slice(), "old")
+  let next_d = path_join(base.as_slice(), "next")
+  defer { base.free(); current.free(); old_d.free(); next_d.free() }
+
+  // (The new build is written whole while the last back end still answers.)
+  if has_srv {
+    let failed = write_next_dir(base.as_slice(), srv_js, has_smap, smap, has_pmap, pmap, html, assets)
+    if failed != 0 {
+      let told = wy::why_of("mote: can't write the back end to ", next_d.as_slice(), failed); eprintln(told.as_slice()); told.free()
+      // (The last build stays, page and back end together.)
+      m.pending = 0
+      return
+    }
+  }
+  m.said.starts = m.said.starts + 1
+  if has_srv { set_up(inout m, UP_STARTING, "") } else { set_up(inout m, UP_OFF, NO_BACK) }
+  stop_child_opt(inout m.back_child, base.as_slice())
+  // (The last one has stopped: its folder is put aside, and the new one renamed into its place.)
+  let _ = remove_dir_all(old_d.as_slice())
+  let _ = put(current.as_slice(), old_d.as_slice())
+  let _ = remove_dir_all(old_d.as_slice())
+  if !has_srv { return }
+  match put(next_d.as_slice(), current.as_slice()) {
+    Ok(_) => {}
+    Err(e) => {
+      let told = wy::why_of("mote: can't put the back end in place at ", current.as_slice(), e); eprintln(told.as_slice()); told.free()
+      set_up(inout m, UP_DOWN, "")
+      return
+    }
+  }
+  with_listener(m)
+
+  let main_js = path_join(current.as_slice(), "server/main.js")
+  let mut ps = StrBuf::new(); ps.push_u64(m.back_port as u64)
+  let mut cmd = Command::new("bun")
+  cmd.arg(main_js.as_slice()); cmd.arg("--port"); cmd.arg(ps.as_slice())
+  cmd.env("MOTE_DEV", "1")
+  push_data_env(inout cmd, m.root.as_slice())
+  main_js.free(); ps.free()
+  let mut no = wy::cannot_start("bun")
+  if no == 0 {
+    match cmd.spawn() {
+      Ok(ch) => { write_pid(base.as_slice(), ch.pid()); m.back_child.push(move ch) }
+      Err(e) => { no = e }
+    }
+  }
+  cmd.drop()
+  if no != 0 {
+    let told = wy::why_of("mote: this program has a back end (`server fn`), which runs on Bun, and `bun` would not start", "", no); 
+    eprintln(told.as_slice()); told.free()
+    set_up(inout m, UP_OFF, "the back end is not running (it needs Bun: is `bun` installed?)")
+    return
+  }
+
+  let until = now_ms() + START
+  while m.said.up == UP_STARTING && now_ms() < until {
+    look(inout m)
+    if m.said.up == UP_STARTING { sleep_ms(25); with_listener(m) }
+  }
+}
+
+/// Restarts the desktop local host (`desktop/host.js`) on its port with the session's `MOTE_DESKTOP_TOKEN`, and
+/// waits until its `/readyz` says 200.
+fn desk_restart(inout m: Maker, has_desk: bool, desk_js: Slice<u8>, has_dmap: bool, dmap: Slice<u8>) with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  if !m.has_desk_token { return }
+  let base = temp_subdir("mote-dev-desk-", m.desk_port as u64)
+  defer { base.free() }
+  stop_child_opt(inout m.desk_child, base.as_slice())
+  if !has_desk { return }
+  let dir = path_join(base.as_slice(), "desktop")
+  let hp = path_join(dir.as_slice(), "host.js")
+  defer { dir.free(); hp.free() }
+  let mut failed: i32 = 0
+  match mkdir_all(dir.as_slice()) { Ok(_) => {}, Err(e) => { failed = e } }
+  if failed == 0 { match write_file(hp.as_slice(), desk_js) { Ok(_) => {}, Err(e) => { failed = e } } }
+  if failed != 0 {
+    let told = wy::why_of("mote: can't write desktop host to ", dir.as_slice(), failed); eprintln(told.as_slice()); told.free()
+    return
+  }
+  if has_dmap {
+    let mp = path_join(dir.as_slice(), "host.js.map")
+    let _ = write_file(mp.as_slice(), dmap); mp.free()
+  }
+  let mut ps = StrBuf::new(); ps.push_u64(m.desk_port as u64)
+  let mut cmd = Command::new("bun")
+  cmd.arg(hp.as_slice()); cmd.arg("--port"); cmd.arg(ps.as_slice())
+  cmd.env("MOTE_DESKTOP_TOKEN", m.desk_token.as_slice()); cmd.env("MOTE_DEV", "1")
+  push_data_env(inout cmd, m.root.as_slice())
+  ps.free()
+  let mut no = wy::cannot_start("bun")
+  if no == 0 {
+    match cmd.spawn() {
+      Ok(ch) => { write_pid(base.as_slice(), ch.pid()); m.desk_child.push(move ch) }
+      Err(e) => { no = e }
+    }
+  }
+  cmd.drop()
+  if no != 0 {
+    let told = wy::why_of("mote: desktop local host needs Bun, and `bun` would not start", "", no); eprintln(told.as_slice()); told.free()
+    return
+  }
+  let until = now_ms() + 15000
+  while now_ms() < until {
+    if says_ready(m.desk_port) { break }
+    sleep_ms(25)
+    with_listener(m)
+  }
+}
+
+fn collect_stamps(files: Slice<StrBuf>) -> Buf<u64> with { Alloc, Fs, Ffi } {
+  let mut out = Buf<u64>::with_cap(files.len)
+  let mut i: usize = 0
+  while i < files.len {
+    let m = match mtime_ns(files[i].as_slice()) { Ok(v) => v, Err(_) => 0 }
+    out.push(m)
+    i = i + 1
+  }
+  out
+}
+
+fn stamps_eq(a: Slice<u64>, b: Slice<u64>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len && i < b.len { if a[i] != b[i] { return false }; i = i + 1 }
+  true
+}
+
+/// Writes what a build serves into a folder of its own, and says which.
+fn write_set(inout m: Maker, html: Slice<u8>, routes: Slice<StrBuf>, files: Slice<bt::FileBytes>) -> u64 with { Alloc, Fs, Ffi } {
+  m.sets = m.sets + 1
+  let d = set_dir(m.dir.as_slice(), m.sets)
+  let _ = mkdir_all(d.as_slice())
+  let pg = path_join(d.as_slice(), "page.html")
+  let _ = write_file(pg.as_slice(), html); pg.free()
+  let all = mc::strbuf_join(routes, "\n")
+  let rp = path_join(d.as_slice(), "routes")
+  let _ = write_file(rp.as_slice(), all.as_slice()); rp.free(); all.free()
+  let fd = path_join(d.as_slice(), "files")
+  let mut i: usize = 0
+  while i < files.len {
+    let f = path_join(fd.as_slice(), files[i].name.as_slice())
+    let par = path_parent(f.as_slice())
+    if par.len > 0 { let _ = mkdir_all(par) }
+    let _ = write_file(f.as_slice(), files[i].bytes.as_slice())
+    f.free()
+    i = i + 1
+  }
+  fd.free(); d.free()
+  m.sets
+}
+
+/// The time now, as files are stamped with it.
+fn stamp_now(dir: Slice<u8>) -> u64 with { Alloc, Fs, Ffi } {
+  let p = path_join(dir, "now")
+  let _ = write_file(p.as_slice(), "")
+  let t = match mtime_ns(p.as_slice()) { Ok(v) => v, Err(_) => 0xFFFF_FFFF_FFFF_FFFF }
+  p.free()
+  t
+}
+
+/// Builds the program and puts what it built in place: the back end started afresh (and waited for), then the page,
+/// then every open page told to reload. A build that fails keeps the last good back end and its routes, and its
+/// page is what is wrong. Says whether a file was saved again while it was built: then it is built again.
+fn take(inout m: Maker) -> bool with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  let began = stamp_now(m.dir.as_slice())
+  let empty_d = Buf<StrBuf>::new()
+  let empty_u = Buf<bt::UnsavedFile>::new()
+  let out = bd::compile_with_cache(m.cache, m.entry.as_slice(), bt::MODE_DEV, empty_d.as_slice(), empty_u.as_slice(), false)
+  empty_d.free(); empty_u.free()
+  with_listener(m)
+
+  if out.ok {
+    // (What the models have become is kept beside the entry, as a build keeps it.)
+    match bt::keep_lock(out) { Ok(_) => {}, Err(e) => { eprint("mote: "); eprintln(e.as_slice()); e.free() } }
+    // (What is not wrong yet and will be: said when it changes, not at every save.)
+    let wl = gd::warned(out.warnings)
+    let wnow = mc::strbuf_join(wl.as_slice(), "\n"); wl.free()
+    if !dg::slice_eq(m.last_warn.as_slice(), wnow.as_slice()) {
+      if wnow.len() > 0 { eprintln(wnow.as_slice()) }
+      m.last_warn.clear(); m.last_warn.push_str(wnow.as_slice())
+    }
+    wnow.free()
+
+    m.title.clear(); m.title.push_str(out.title.as_slice())
+    let mut page = mc::sb_of(out.html.as_slice())
+    if out.has_server {
+      // (The page's open line goes straight to the back end, which is on the next port up. Last in the page, so that
+      // the page's script stands where its map says.)
+      page.push_str("<script>self.__motews=\"ws://\"+location.hostname+\":"); page.push_u64(m.back_port as u64)
+      page.push_str("/live\"</script>")
+    }
+    // (A route is told among what the back end answers as "POST /hooks/:token".)
+    let mut routes = Buf<StrBuf>::new()
+    let mut i: usize = 0
+    while i < out.server_calls.len {
+      let c = out.server_calls[i].as_slice()
+      let sp = str_find(c, " ")
+      if sp < c.len && sp + 1 < c.len { routes.push(mc::sb_of(c[(sp + 1)..c.len])) }
+      i = i + 1
+    }
+    m.pending = write_set(inout m, page.as_slice(), routes.as_slice(), out.files.as_slice())
+    routes.free()
+    desk_restart(inout m, out.has_desktop_host, out.desktop_js.as_slice(), out.has_desktop_map, out.desktop_map.as_slice())
+    back(
+      inout m, out.has_server, out.server_js.as_slice(),
+      out.has_server_map, out.server_map.as_slice(), out.has_page_map, out.page_map.as_slice(),
+      page.as_slice(), out.files.as_slice(),
+    )
+    page.free()
+    swap(inout m)
+
+    m.watched.clear()
+    i = 0
+    while i < out.sources.len { m.watched.push(mc::sb_of(out.sources[i].as_slice())); i = i + 1 }
+    i = 0
+    while i < out.js_files.len { m.watched.push(mc::sb_of(out.js_files[i].as_slice())); i = i + 1 }
+  } else {
+    let mut lines = StrBuf::new()
+    let mut i: usize = 0
+    while i < out.errs.items.len {
+      let h = dg::diag_human(out.errs, i)
+      eprintln(h.as_slice())
+      if lines.len() > 0 { lines.push_byte(10) }
+      lines.push_str(h.as_slice()); h.free()
+      i = i + 1
+    }
+    let escaped = vp::esc(lines.as_slice(), false); lines.free()
+    let mut page = StrBuf::new()
+    page.push_str("<!doctype html><meta charset=utf-8><title>mote: error</title><pre style=\"font:14px ui-monospace,monospace;padding:16px;white-space:pre-wrap\">")
+    page.push_str(escaped.as_slice())
+    page.push_str("</pre><script>new EventSource(\"/__mote\").onmessage=()=>location.reload()</script>")
+    escaped.free()
+    let a = path_join(m.dir.as_slice(), "error.new")
+    let b = path_join(m.dir.as_slice(), "error.html")
+    let _ = write_file(a.as_slice(), page.as_slice())
+    let _ = put(a.as_slice(), b.as_slice())
+    a.free(); b.free(); page.free()
+    m.said.failed = true
+    if !mc::strbuf_has(m.watched.as_slice(), m.entry.as_slice()) { m.watched.push(mc::sb_of(m.entry.as_slice())) }
+  }
+  out.drop()
+
+  m.said.version = m.said.version + 1
+  say(m.dir.as_slice(), m.said)
+  let now = collect_stamps(m.watched.as_slice())
+  let mut again = false
+  let mut i: usize = 0
+  while i < now.len { if now[i] >= began { again = true }; i = i + 1 }
+  now.free()
+  again
+}
+
+/// What the builder does for as long as `mote dev` runs.
+fn make(inout m: Maker, port: u16, shell: Slice<u8>, has_remote: bool, remote: Slice<u8>) with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  let mut again = take(inout m)
+  let mut banner = StrBuf::new()
+  banner.push_str(if shell.len > 0 { "desktop dev: http://127.0.0.1:" } else { "http://localhost:" })
+  banner.push_u64(port as u64); banner.push_byte(10)
+  Fs.print_str(banner.as_slice()); banner.free()
+
+  if shell.len > 0 {
+    let mut url = StrBuf::new(); url.push_str("http://127.0.0.1:"); url.push_u64(port as u64)
+    let mut hurl = StrBuf::new(); hurl.push_str("http://127.0.0.1:"); hurl.push_u64(m.desk_port as u64)
+    let mut cmd = Command::new(shell)
+    cmd.arg("--dev-url"); cmd.arg(url.as_slice())
+    cmd.arg("--title"); cmd.arg(m.title.as_slice())
+    cmd.arg("--inspector")
+    cmd.arg("--host-url"); cmd.arg(hurl.as_slice())
+    cmd.arg("--host-token"); cmd.arg(m.desk_token.as_slice())
+    if has_remote { cmd.arg("--remote"); cmd.arg(remote) }
+    url.free(); hurl.free()
+    let mut no = wy::cannot_start(shell)
+    if no == 0 { match cmd.spawn() { Ok(ch) => { m.shell_child.push(move ch) }, Err(e) => { no = e } } }
+    cmd.drop()
+    if no != 0 {
+      let told = wy::why_of("mote: failed to launch desktop shell ", shell, no); eprintln(told.as_slice()); told.free()
+      m.said.over = true; m.said.code = 1
+      say(m.dir.as_slice(), m.said)
+      return
+    }
+  }
+
+  let mut last = if again { Buf<u64>::new() } else { collect_stamps(m.watched.as_slice()) }
+  let mut tick: usize = 0
+  while true {
+    sleep_ms(25)
+    with_listener(m)
+    look(inout m)
+    if shell.len > 0 && has_gone(inout m.shell_child) {
+      let b1 = temp_subdir("mote-dev-desk-", m.desk_port as u64)
+      let b2 = temp_subdir("mote-dev-", m.back_port as u64)
+      stop_child_opt(inout m.desk_child, b1.as_slice())
+      stop_child_opt(inout m.back_child, b2.as_slice())
+      b1.free(); b2.free()
+      m.said.over = true
+      say(m.dir.as_slice(), m.said)
+      break
+    }
+    tick = tick + 1
+    if tick < 4 { continue }
+    tick = 0
+    let mut now = collect_stamps(m.watched.as_slice())
+    if stamps_eq(now.as_slice(), last.as_slice()) { now.free(); continue }
+    // (A save is waited out: an editor may write a file in more than one go, and a build of half of it is not the
+    // program. As long as a second, at most.)
+    let mut k: usize = 0
+    while k < 25 {
+      sleep_ms(40)
+      let next = collect_stamps(m.watched.as_slice())
+      let still = stamps_eq(next.as_slice(), now.as_slice())
+      now.clear()
+      let mut i: usize = 0
+      while i < next.len { now.push(next[i]); i = i + 1 }
+      next.free()
+      if still { break }
+      k = k + 1
+    }
+    now.free()
+    again = take(inout m)
+    last.clear()
+    if !again {
+      let seen = collect_stamps(m.watched.as_slice())
+      let mut i: usize = 0
+      while i < seen.len { last.push(seen[i]); i = i + 1 }
+      seen.free()
+    }
+  }
+  last.free()
+}
+
+// ---------------------------------------------------------------------------
+// What answers a connection
+// ---------------------------------------------------------------------------
+
+linear struct Served {
+  dir: StrBuf,
+  root: StrBuf,
+  perf: StrBuf,
+  back_port: u16,
+  listener: i32,
+}
+
+impl Served { fn drop(move self) with { Alloc } { self.dir.free(); self.root.free(); self.perf.free() } }
+
+fn route_matches_dev(pattern: Slice<u8>, path: Slice<u8>) -> bool {
+  let mut pi: usize = 0
+  let mut si: usize = 0
+  while true {
+    let mut pe = pi; while pe < pattern.len && pattern[pe] != 47 { pe = pe + 1 }
+    let mut se = si; while se < path.len && path[se] != 47 { se = se + 1 }
+    let pseg = if pi <= pe && pe <= pattern.len { pattern[pi..pe] } else { "" }
+    let sseg = if si <= se && se <= path.len { path[si..se] } else { "" }
+    let ok = dg::slice_eq(pseg, sseg) || (pseg.len > 0 && pseg[0] == 58 && sseg.len > 0)
+    if !ok { return false }
+    let pd = pe >= pattern.len
+    let sd = se >= path.len
+    if pd && sd { return true }
+    if pd != sd { return false }
+    pi = pe + 1; si = se + 1
+  }
+  false
+}
+
+fn push_built(inout h: StrBuf, s: Said) with { Alloc } {
+  h.push_str("x-mote-build: ")
+  if s.failed { h.push_str("failed") } else { h.push_u64(s.build) }
+  h.push_str("\r\n")
+}
+
+/// A request for the back end that cannot be answered yet: 503, to be asked again in a second.
+fn busy(fd: i32, s: Said, why: Slice<u8>, is_head: bool) with { Alloc, Net } {
+  let mut body = StrBuf::new(); body.push_str("{\"e\":\""); body.push_str(why); body.push_str("\"}")
+  let mut h = StrBuf::new()
+  h.push_str("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ")
+  h.push_u64(body.len() as u64)
+  h.push_str("\r\nRetry-After: 1\r\nCache-Control: no-store\r\n"); push_built(inout h, s)
+  h.push_str("Connection: close\r\n\r\n")
+  let _ = tcp_write_all(fd, h.as_slice())
+  if !is_head { let _ = tcp_write_all(fd, body.as_slice()) }
+  h.free(); body.free()
+}
+
+fn not_answered(fd: i32, why: Slice<u8>, is_head: bool) with { Alloc, Net } {
+  let mut b = StrBuf::new(); b.push_str("{\"e\":\""); b.push_str(why); b.push_str("\"}")
+  dh::respond(fd, "502 Bad Gateway", "application/json", b.as_slice(), "", is_head)
+  b.free()
+}
+
+/// A request cut short by a restart is to be asked again; otherwise the back end fell over.
+fn lost(fd: i32, w: Served, started: u64, is_head: bool) with { Alloc, Fs, Net, Ffi } {
+  let s = listen(w.dir.as_slice())
+  if s.starts != started { busy(fd, s, "the back end was started again", is_head) } else { not_answered(fd, "the back end did not answer", is_head) }
+  s.drop()
+}
+
+/// The back end's line, once it is ready (as long as `HOLD` is waited for that), and the number of its start. Where
+/// there is none, what is wrong has been answered, and the line is -1.
+struct Reached { fd: i32, started: u64 }
+
+fn reach(fd: i32, w: Served, is_head: bool) -> Reached with { Alloc, Fs, Net, Clock, Ffi } {
+  let until = now_ms() + HOLD
+  while true {
+    let s = listen(w.dir.as_slice())
+    let held = now_ms() < until
+    if s.up == UP_STARTING && held { s.drop(); sleep_ms(10); continue }
+    if s.up == UP_READY {
+      let started = s.starts
+      match tcp_connect_host("127.0.0.1", w.back_port) { Ok(f) => { s.drop(); return Reached { fd: f, started: started } }, Err(_) => {} }
+      // (It is stopping, for a change not yet seen here, or it fell over.)
+      if held { s.drop(); sleep_ms(20); continue }
+      busy(fd, s, "the back end did not answer", is_head)
+    } else if s.up == UP_OFF {
+      if s.failed { busy(fd, s, "the program does not build: the page and the terminal say why", is_head) }
+      else { not_answered(fd, s.why.as_slice(), is_head) }
+    } else if s.up == UP_STARTING { busy(fd, s, "the back end is starting", is_head) }
+    else { busy(fd, s, "the back end stopped as it started: the terminal says why", is_head) }
+    s.drop()
+    break
+  }
+  Reached { fd: -1, started: 0 }
+}
+
+/// How long an answer says it is, from its head (-1: it does not say).
+fn said_length(head: Slice<u8>) -> i64 {
+  let mut from: usize = 0
+  let mut i: usize = 0
+  while i <= head.len {
+    if i >= head.len || head[i] == 10 {
+      let ln = if from <= i && i <= head.len { head[from..i] } else { "" }
+      if dh::starts_ci(ln, "content-length:") && ln.len > 15 {
+        let n = str_parse_u64(str_trim(ln[15..ln.len]))
+        return if n.ok { n.val as i64 } else { -1 }
+      }
+      from = i + 1
+    }
+    i = i + 1
+  }
+  -1
+}
+
+/// A request for the back end (a call, a file, one of its routes), passed on as it came, and its answer passed back.
+fn pass(fd: i32, w: Served, req: dh::HttpReq) with { Alloc, Fs, Net, Clock, Ffi } {
+  let to = reach(fd, w, req.is_head)
+  if to.fd < 0 { return }
+  // (Its headers go along, but for the ones that are about this line and not the request.)
+  let mut head = StrBuf::with_cap(512)
+  head.push_str(req.first_line.as_slice()); head.push_str("\r\n")
+  let mut i: usize = 0
+  while i < req.headers.len {
+    let hl = req.headers[i].as_slice()
+    if !dh::starts_ci(hl, "connection:") && !dh::starts_ci(hl, "content-length:") && !dh::starts_ci(hl, "transfer-encoding:") && !dh::starts_ci(hl, "keep-alive:") {
+      head.push_str(hl); head.push_str("\r\n")
+    }
+    i = i + 1
+  }
+  head.push_str("Content-Length: "); head.push_u64(req.body.len as u64); head.push_str("\r\nConnection: close\r\n\r\n")
+  let mut sent = match tcp_write_all(to.fd, head.as_slice()) { Ok(_) => true, Err(_) => false }
+  head.free()
+  if sent && req.body.len > 0 { sent = match tcp_write_all(to.fd, req.body.as_slice()) { Ok(_) => true, Err(_) => false } }
+  if !sent { let _ = tcp_close(to.fd); lost(fd, w, to.started, req.is_head); return }
+
+  // The answer is read to the length it says it has, not until the back end lets go of the line (which it may hold
+  // open for seconds after some answers).
+  let mut ans = BufU8::with_cap(16384)
+  let mut want: i64 = -1
+  let mut head_read = false
+  let mut looked: usize = 0
+  while true {
+    if !head_read {
+      let sl = ans.as_slice()
+      let at = if looked <= sl.len { str_find(sl[looked..sl.len], "\r\n\r\n") } else { 0 }
+      if looked + at + 4 <= sl.len {
+        let end = looked + at
+        head_read = true
+        let n = if end <= sl.len { said_length(sl[0..end]) } else { -1 }
+        if n >= 0 { want = (end as i64) + 4 + n }
+      } else { looked = if sl.len > 3 { sl.len - 3 } else { 0 } }
+    }
+    if want >= 0 && (ans.len as i64) >= want { break }
+    let got = match tcp_read_some(to.fd, inout ans, 65536) { Ok(n) => n, Err(_) => 0 }
+    if got == 0 { break }
+  }
+  let _ = tcp_close(to.fd)
+  if ans.len == 0 { ans.free(); lost(fd, w, to.started, req.is_head); return }
+  // (Which build answered, after its status line.)
+  let sl = ans.as_slice()
+  let line = str_find(sl, "\r\n") + 2
+  if line <= sl.len {
+    let s = listen(w.dir.as_slice())
+    let mut h = StrBuf::new()
+    h.push_str(sl[0..line]); h.push_str("x-mote-build: "); h.push_u64(s.build); h.push_str("\r\n")
+    s.drop()
+    let ok = match tcp_write_all(fd, h.as_slice()) { Ok(_) => true, Err(_) => false }
+    h.free()
+    if ok { let _ = tcp_write_all(fd, sl[line..sl.len]) }
+  } else { let _ = tcp_write_all(fd, sl) }
+  ans.free()
+}
+
+/// The open line of a page: told when there is another build.
+fn events(fd: i32, w: Served) with { Alloc, Fs, Net, Clock, Ffi } {
+  match tcp_write_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n") { Ok(_) => {}, Err(_) => { return } }
+  let first = listen(w.dir.as_slice())
+  let seen = first.version
+  first.drop()
+  while pr::parent_id() == w.listener {
+    sleep_ms(50)
+    let s = listen(w.dir.as_slice())
+    let other = s.version != seen
+    s.drop()
+    match tcp_write_all(fd, if other { "data: reload\n\n" } else { ": \n\n" }) { Ok(_) => {}, Err(_) => { break } }
+    if other { break }
+  }
+}
+
+fn is_routed(set: Slice<u8>, path: Slice<u8>) -> bool with { Alloc, Fs, Ffi } {
+  let p = path_join(set, "routes")
+  let mut yes = false
+  match read_file(p.as_slice()) {
+    Ok(b) => {
+      let t = b.as_slice()
+      let mut from: usize = 0
+      let mut i: usize = 0
+      while i <= t.len {
+        if i >= t.len || t[i] == 10 {
+          if from < i && i <= t.len && route_matches_dev(t[from..i], path) { yes = true; break }
+          from = i + 1
+        }
+        i = i + 1
+      }
+      b.free()
+    }
+    Err(_) => {}
+  }
+  p.free()
+  yes
+}
+
+/// Sends the file at `<dir>/<name>` if there is one.
+fn sent_file(fd: i32, dir: Slice<u8>, name: Slice<u8>, is_head: bool) -> bool with { Alloc, Fs, Net, Ffi } {
+  let p = path_join(dir, name)
+  let mut sent = false
+  match read_file(p.as_slice()) {
+    Ok(b) => { dh::respond(fd, "200 OK", dh::content_type(name), b.as_slice(), "", is_head); b.free(); sent = true }
+    Err(_) => {}
+  }
+  p.free()
+  sent
+}
+
+fn answer(fd: i32, w: Served) with { Alloc, Fs, Net, Env, Clock, Ffi } {
+  let req = dh::read_http_req(fd, 1073741824)
+  defer { req.drop() }
+  if !req.ok && !req.cut { return }
+  let path = req.path.as_slice()
+  let s = listen(w.dir.as_slice())
+  defer { s.drop() }
+  let set = set_dir(w.dir.as_slice(), s.set)
+  defer { set.free() }
+
+  // What is the back end's to answer: a call, a model's file, its health (`/healthz`, `/readyz`), one of the
+  // program's routes.
+  if str_starts_with(path, "/rpc/") || dg::slice_eq(path, "/file") || str_starts_with(path, "/file/")
+    || dg::slice_eq(path, "/healthz") || dg::slice_eq(path, "/readyz") || is_routed(set.as_slice(), path)
+  {
+    if req.cut { dh::respond(fd, "400 Bad Request", "text/plain", "", "", req.is_head) } else { pass(fd, w, req) }
+    return
+  }
+  // A page's worker timings: kept whole, the latest replacing the last.
+  if dg::slice_eq(path, "/__mote/perf") {
+    let most: usize = if req.body.len < 1048576 { req.body.len } else { 1048576 }
+    if !req.cut { let _ = write_file(w.perf.as_slice(), req.body.as_slice()[0..most]) }
+    dh::respond(fd, "204 No Content", "text/plain", "", "", req.is_head)
+    return
+  }
+  if dg::slice_eq(path, "/__mote") { events(fd, w); return }
+
+  // A path with an extension is a file beside the entry; anything else is the app.
+  let mut trim_s: usize = 0
+  while trim_s < path.len && path[trim_s] == 47 { trim_s = trim_s + 1 }
+  let name = if trim_s <= path.len { path[trim_s..path.len] } else { "" }
+  // (What the back end keeps, in `.data` beside the entry, is not a file of the page's.)
+  if str_starts_with(name, ".data") { dh::respond(fd, "404 Not Found", "text/plain", "not found", "", req.is_head); return }
+  if str_contains(name, ".") && !str_contains(name, "..") {
+    let made = path_join(set.as_slice(), "files")
+    let public = path_join(w.root.as_slice(), "public")
+    let mut sent = sent_file(fd, made.as_slice(), name, req.is_head)
+    if !sent { sent = sent_file(fd, public.as_slice(), name, req.is_head) }
+    if !sent { sent = sent_file(fd, w.root.as_slice(), name, req.is_head) }
+    made.free(); public.free()
+    // (A battery the page asks for, which a build would have written beside it: there is no build here, so it is
+    // answered from the compiler's own copy.)
+    if !sent && str_starts_with(name, "assets/") {
+      let bats = brt::batteries_init()
+      let at = brt::battery_at_path(bats.as_slice(), name)
+      let au: usize = if at >= 0 { at as usize } else { bats.len }
+      if au < bats.len {
+        dh::respond(fd, "200 OK", dh::content_type(name), bats[au].bytes.as_slice(), "", req.is_head)
+        sent = true
+      }
+      bats.free()
+    }
+    if !sent { dh::respond(fd, "404 Not Found", "text/plain", "not found", "", req.is_head) }
+    return
+  }
+
+  // (While the last build failed, the page is what is wrong with it: 503, to be asked again, and
+  // `x-mote-build: failed`, for a test to tell it from the app.)
+  let pp = if s.failed { path_join(w.dir.as_slice(), "error.html") } else { path_join(set.as_slice(), "page.html") }
+  let page = match read_held(pp.as_slice()) { Ok(b) => b, Err(_) => BufU8::new() }
+  pp.free()
+  defer { page.free() }
+  // An address inside the app lives after `#`: `/clean` typed as a path is sent to `/#/clean`, or it would quietly
+  // show the front page. (Unless its routes are paths, `routes=paths`: then every path is answered with the page.)
+  if !s.failed && name.len > 0 && !dh::paths_page(page.as_slice()) { dh::redirect_hash(fd, name); return }
+  let mut h = StrBuf::new()
+  h.push_str(if s.failed { "HTTP/1.1 503 Service Unavailable" } else { "HTTP/1.1 200 OK" })
+  h.push_str("\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "); h.push_u64(page.len as u64)
+  if s.failed { h.push_str("\r\nRetry-After: 1") }
+  h.push_str("\r\nCache-Control: no-store\r\n"); push_built(inout h, s); h.push_str("Connection: close\r\n\r\n")
+  let _ = tcp_write_all(fd, h.as_slice()); h.free()
+  if !req.is_head { let _ = tcp_write_all(fd, page.as_slice()) }
+}
+
+// ---------------------------------------------------------------------------
+// The process that listens
+// ---------------------------------------------------------------------------
+
+/// Takes away what a `mote dev` that was stopped left: its `page-…` folders. (This one has the port, so none of them
+/// is another's.)
+fn sweep(base: Slice<u8>) with { Alloc, Fs, Ffi } {
+  match read_dir(base) {
+    Ok(es) => {
+      let mut i: usize = 0
+      while i < es.len {
+        if str_starts_with(es[i].name.as_slice(), "page-") {
+          let p = path_join(base, es[i].name.as_slice()); let _ = remove_dir_all(p.as_slice()); p.free()
+        }
+        i = i + 1
+      }
+      es.free()
+    }
+    Err(_) => {}
+  }
+}
+
+fn next_port(port: u16, n: u32) -> u16 { (((port as u32) + n) & 65535) as u16 }
+
+/// A port nobody has now.
+fn free_port(other: u16) -> u16 with { Alloc, Net } {
+  match tcp_bind_loopback(0) { Ok(b) => { let _ = tcp_close(b.fd); b.port }, Err(_) => other }
+}
+
+/// Builds, apart from what answers. `given`: see `serve_inner`.
+fn build_apart(g: Slice<u8>) with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  let port = pr::part_n(g, 0) as u16
+  let desktop_mode = pr::part_n(g, 1) == 1
+  let desk_port: u16 = if desktop_mode { free_port(next_port(port, 2)) } else { 0 }
+  let mut m = Maker {
+    cache: bd::build_cache_init(), dir: mc::sb_of(pr::part(g, 4)), entry: mc::sb_of(pr::part(g, 5)), root: mc::sb_of(pr::part(g, 6)),
+    listener: pr::part_n(g, 2) as i32, back_port: next_port(port, 1), desk_port: desk_port, has_desk_token: desktop_mode,
+    desk_token: if desktop_mode { dk::random_token() } else { StrBuf::new() },
+    back_child: Buf<Child>::new(), desk_child: Buf<Child>::new(), shell_child: Buf<Child>::new(),
+    title: mc::sb_of("Mote"), said: said_first(), pending: 0, sets: 0, last_warn: StrBuf::new(), watched: Buf<StrBuf>::new(),
+  }
+  make(inout m, port, pr::part(g, 7), pr::part_n(g, 3) == 1, pr::part(g, 8))
+  m.drop()
+}
+
+extern "C" fn build_thread(arg: u64) -> u64 {
+  provide { Alloc, Fs, Env, Net, Clock, Ffi } {
+    let given = pr::taken(arg)
+    build_apart(given.as_slice())
+    given.free()
+    0
+  }
+}
+
+/// Answers one connection, apart from the rest.
+fn answer_apart(g: Slice<u8>) with { Alloc, Fs, Net, Env, Clock, Ffi } {
+  let fd = pr::part_n(g, 0) as i32
+  let w = Served {
+    dir: mc::sb_of(pr::part(g, 3)), root: mc::sb_of(pr::part(g, 4)), perf: mc::sb_of(pr::part(g, 5)),
+    back_port: pr::part_n(g, 1) as u16, listener: pr::part_n(g, 2) as i32,
+  }
+  answer(fd, w)
+  w.drop()
+  let _ = tcp_close(fd)
+}
+
+extern "C" fn answer_thread(arg: u64) -> u64 {
+  provide { Alloc, Fs, Net, Env, Clock, Ffi } {
+    let given = pr::taken(arg)
+    answer_apart(given.as_slice())
+    given.free()
+    0
+  }
+}
+
+fn serve_inner(entry: Slice<u8>, port: u16, desktop_mode: bool, has_remote: bool, remote: Slice<u8>) -> i32 with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  net_ignore_sigpipe()
+  let mut shell_bin = StrBuf::new()
+  defer { shell_bin.free() }
+  if desktop_mode {
+    let mut found_shell = false
+    match dk::find_shell() {
+      Ok(p) => { shell_bin.push_str(p.as_slice()); p.free(); found_shell = true }
+      Err(e) => { eprint("mote: "); eprintln(e.as_slice()); e.free() }
+    }
+    if !found_shell { return 1 }
+  }
+
+  let mut listen_fd: i32 = -1
+  match tcp_bind_loopback(port) {
+    Ok(b) => { listen_fd = b.fd }
+    Err(_) => {
+      let e = wy::last_code()
+      eprint("mote: can't listen on port "); let mut ps = StrBuf::new(); ps.push_u64(port as u64); wy::push_why(inout ps, e); eprintln(ps.as_slice()); ps.free()
+      return 1
+    }
+  }
+  let back_port = next_port(port, 1)
+  let par = path_parent(entry)
+  let root = mc::sb_of(if par.len > 0 { par } else { "." })
+  let perf = pf::perf_path(entry)
+  let _ = remove_file(perf.as_slice())
+  let own = pr::own_id()
+  let base = temp_subdir("mote-dev-", back_port as u64)
+  sweep(base.as_slice())
+  let mut nm = StrBuf::new(); nm.push_str("page-"); nm.push_u64(own as u64)
+  let dir = path_join(base.as_slice(), nm.as_slice())
+  nm.free(); base.free()
+  defer { root.free(); perf.free(); dir.free() }
+  match mkdir_all(dir.as_slice()) {
+    Ok(_) => {}
+    Err(e) => {
+      let told = wy::why_of("mote: can't write to ", dir.as_slice(), e); eprintln(told.as_slice()); told.free()
+      let _ = tcp_close(listen_fd)
+      return 1
+    }
+  }
+
+  pr::take_along()
+  let mut job = StrBuf::new()
+  pr::give_n(inout job, port as u64); pr::give_n(inout job, if desktop_mode { 1 } else { 0 }); pr::give_n(inout job, own as u64)
+  pr::give_n(inout job, if has_remote { 1 } else { 0 }); pr::give(inout job, dir.as_slice()); pr::give(inout job, entry)
+  pr::give(inout job, root.as_slice()); pr::give(inout job, shell_bin.as_slice()); pr::give(inout job, remote)
+  let builder = pr::apart(build_thread, job.as_slice())
+  if builder < 0 {
+    let e = wy::last_code()
+    let told = wy::why_of("mote: can't start the process that builds", "", e); eprintln(told.as_slice()); told.free()
+    job.free()
+    let _ = tcp_close(listen_fd)
+    return 1
+  }
+  if builder == 0 {
+    let _ = tcp_close(listen_fd)
+    build_apart(job.as_slice())
+    pr::end(0)
+  }
+  job.free()
+  pr::let_go()
+
+  let mut open = false
+  let mut code: i32 = 1
+  while true {
+    // (Nobody is answered before there is something to answer with: they wait.)
+    if open && pr::readable(listen_fd, 50) {
+      match tcp_accept_fd(listen_fd) {
+        Ok(fd) => {
+          let mut given = StrBuf::new()
+          pr::give_n(inout given, fd as u64); pr::give_n(inout given, back_port as u64); pr::give_n(inout given, own as u64)
+          pr::give(inout given, dir.as_slice()); pr::give(inout given, root.as_slice()); pr::give(inout given, perf.as_slice())
+          let other = pr::apart(answer_thread, given.as_slice())
+          if other == 0 {
+            let _ = tcp_close(listen_fd)
+            answer_apart(given.as_slice())
+            pr::end(0)
+          }
+          if other < 0 || pr::is_copy() { let _ = tcp_close(fd) }
+          pr::forget(other)
+          given.free()
+        }
+        Err(_) => {}
+      }
+    } else if !open { sleep_ms(10) }
+    if !open || !pr::lives(builder) {
+      let gone = !pr::lives(builder)
+      let s = listen(dir.as_slice())
+      open = s.version > 0
+      if gone && s.over { code = s.code }
+      s.drop()
+      if gone { break }
+    }
+  }
+  let _ = tcp_close(listen_fd)
+  let _ = remove_dir_all(dir.as_slice())
+  code
+}
+
+pub fn serve(entry: Slice<u8>, port: u16) -> i32 with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  serve_inner(entry, port, false, false, "")
+}
+
+pub fn serve_desktop(entry: Slice<u8>, port: u16, has_remote: bool, remote: Slice<u8>) -> i32 with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  serve_inner(entry, port, true, has_remote, remote)
+}

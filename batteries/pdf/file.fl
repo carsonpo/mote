@@ -1,0 +1,1211 @@
+// PDF file reader (ISO 32000-1, 7.5): cross-reference tables & streams,
+// incremental updates, object streams, decryption, full-file repair, and
+// inherited page tree walking.
+
+use "pkg:rt/num.fl"
+use "./crypt.fl" as crypt
+use "./filter.fl" as flt
+use "./json.fl" as js
+use "./obj.fl" as obj
+
+pub const XREF_FREE: u8 = 0
+pub const XREF_AT: u8 = 1
+pub const XREF_IN: u8 = 2
+
+pub const CACHE_NONE: usize = 0xffffffff
+
+pub struct XrefEntry {
+  pub kind: u8,
+  pub off: usize, // XREF_AT: file offset; XREF_IN: index in objstm
+  pub gen: u16,   // XREF_AT: generation
+  pub stm: u32,   // XREF_IN: object stream number
+}
+
+pub struct ObjStmMeta {
+  pub stm_num: u32,
+  pub body_off: usize,
+  pub body_len: usize,
+  pub ent_off: usize,
+  pub ent_len: usize,
+}
+
+pub struct ObjStmEntry {
+  pub num: u32,
+  pub off: usize,
+}
+
+pub struct Page {
+  pub num: u32,
+  pub gen: u16,
+  pub dict_id: usize,
+}
+
+pub struct Rect4 {
+  pub ok: bool,
+  pub x0: f64,
+  pub y0: f64,
+  pub x1: f64,
+  pub y1: f64,
+}
+
+pub fn rect4(x0: f64, y0: f64, x1: f64, y1: f64) -> Rect4 {
+  Rect4 { ok: true, x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+pub linear struct Doc {
+  pub ok: bool,
+  pub err_msg: Buf<u8>,
+  pub arena: obj::ObjArena,
+  pub xref: Buf<XrefEntry>,
+  pub known: Buf<bool>,
+  pub cache: Buf<usize>,
+  pub trailer: usize,
+  pub last_xref: usize,
+  pub xref_stream: bool,
+  pub repaired: bool,
+  pub version: Buf<u8>,
+  pub crypt: crypt::Crypt,
+  pub encrypt_obj: u32,
+  pub objstm_meta: Buf<ObjStmMeta>,
+  pub objstm_bytes: Buf<u8>,
+  pub objstm_entries: Buf<ObjStmEntry>,
+  pub busy: Buf<u32>,
+}
+
+impl Doc {
+  pub fn drop(move self) with { Alloc } {
+    self.err_msg.free()
+    self.arena.drop()
+    self.xref.free()
+    self.known.free()
+    self.cache.free()
+    self.version.free()
+    self.crypt.drop()
+    self.objstm_meta.free()
+    self.objstm_bytes.free()
+    self.objstm_entries.free()
+    self.busy.free()
+  }
+}
+
+fn doc_err(msg: Slice<u8>) -> Doc with { Alloc } {
+  let mut err = Buf<u8>::new()
+  err.extend_slice(msg)
+  Doc {
+    ok: false,
+    err_msg: err,
+    arena: obj::arena_new(),
+    xref: Buf<XrefEntry>::new(),
+    known: Buf<bool>::new(),
+    cache: Buf<usize>::new(),
+    trailer: obj::OBJ_NONE,
+    last_xref: 0,
+    xref_stream: false,
+    repaired: false,
+    version: Buf<u8>::new(),
+    crypt: crypt::crypt_none(),
+    encrypt_obj: 0,
+    objstm_meta: Buf<ObjStmMeta>::new(),
+    objstm_bytes: Buf<u8>::new(),
+    objstm_entries: Buf<ObjStmEntry>::new(),
+    busy: Buf<u32>::new(),
+  }
+}
+
+// Rust's `as usize` of an `i64`, which is 32 bits here.
+@inline
+pub fn word(v: i64) -> usize { (v & 0xffffffff) as usize }
+
+pub fn find_bytes(d: Slice<u8>, what: Slice<u8>, from: usize) -> Option<usize> {
+  if what.len == 0 || from >= d.len || what.len > d.len - from { return Option::None }
+  let limit = d.len - what.len
+  let first = what[0]
+  let mut i = from
+  while i <= limit && i < d.len {
+    if d[i] == first {
+      let mut m = true
+      let mut k: usize = 1
+      while k < what.len {
+        let idx = i + k
+        if idx >= d.len || d[idx] != what[k] { m = false; break }
+        k = k + 1
+      }
+      if m { return Option::Some(i) }
+    }
+    i = i + 1
+  }
+  Option::None
+}
+
+fn rfind_bytes(d: Slice<u8>, what: Slice<u8>, from: usize) -> Option<usize> {
+  if what.len == 0 || from >= d.len || what.len > d.len - from { return Option::None }
+  let mut i = d.len - what.len
+  let first = what[0]
+  while i < d.len {
+    if d[i] == first {
+      let mut m = true
+      let mut k: usize = 1
+      while k < what.len {
+        let idx = i + k
+        if idx >= d.len || d[idx] != what[k] { m = false; break }
+        k = k + 1
+      }
+      if m { return Option::Some(i) }
+    }
+    if i == from { break }
+    i = i - 1
+  }
+  Option::None
+}
+
+fn doc_put_xref(inout doc: Doc, n: usize, e: XrefEntry) with { Alloc } {
+  if n > 10000000 { return }
+  while doc.xref.len <= n {
+    doc.xref.push(XrefEntry { kind: XREF_FREE, off: 0, gen: 0, stm: 0 })
+    doc.known.push(false)
+    doc.cache.push(CACHE_NONE)
+  }
+  if n < doc.known.len && !doc.known[n] {
+    doc.known[n] = true
+    if n < doc.xref.len { doc.xref[n] = e }
+  }
+}
+
+struct ParseAtRes {
+  ok: bool,
+  num: u32,
+  obj_id: usize,
+}
+
+fn ends_right(d: Slice<u8>, start: usize, len: usize) -> bool {
+  if start > d.len || len > d.len - start { return false }
+  let mut e = start + len
+  while e < d.len && obj::is_white(d[e]) { e = e + 1 }
+  let e9 = e + 9
+  if e > d.len || e9 < e || e9 > d.len { return false }
+  js::slice_eq(d[e..e9], "endstream")
+}
+
+fn doc_parse_at(d: Slice<u8>, inout doc: Doc, at: usize, has_want: bool, want: u32) -> ParseAtRes with { Alloc } {
+  let mut lex = obj::lex_new(at)
+  let mut tbuf = Buf<u8>::new()
+  defer { tbuf.free() }
+  let t1 = obj::lex_tok(d, inout lex, inout tbuf)
+  if t1.kind != obj::TOK_INT { return ParseAtRes { ok: false, num: 0, obj_id: obj::OBJ_NONE } }
+  let t2 = obj::lex_tok(d, inout lex, inout tbuf)
+  if t2.kind != obj::TOK_INT { return ParseAtRes { ok: false, num: 0, obj_id: obj::OBJ_NONE } }
+  let t3 = obj::lex_tok(d, inout lex, inout tbuf)
+  if !obj::tok_word_eq(d, t3, "obj") { return ParseAtRes { ok: false, num: 0, obj_id: obj::OBJ_NONE } }
+  if has_want && (want as i64) != t1.ival { return ParseAtRes { ok: false, num: 0, obj_id: obj::OBJ_NONE } }
+  let num = t1.ival as u32
+  let or = obj::lex_obj(d, inout lex, inout doc.arena)
+  let oid = if or.ok { or.id } else { obj::OBJ_NONE }
+  if obj::obj_kind(doc.arena, oid) != obj::OBJ_DICT {
+    return ParseAtRes { ok: true, num: num, obj_id: oid }
+  }
+  let here = lex.at
+  let t4 = obj::lex_tok(d, inout lex, inout tbuf)
+  if !obj::tok_word_eq(d, t4, "stream") {
+    lex.at = here
+    return ParseAtRes { ok: true, num: num, obj_id: oid }
+  }
+  let mut start = lex.at
+  if start < d.len && d[start] == 13 { start = start + 1 }
+  if start < d.len && d[start] == 10 { start = start + 1 }
+  let len_obj = obj::dict_get(doc.arena, oid, "Length")
+  let lk = obj::obj_kind(doc.arena, len_obj)
+  let mut has_said = false
+  let mut said: i64 = 0
+  if lk == obj::OBJ_INT {
+    if let Option::Some(lv) = obj::obj_as_int(doc.arena, len_obj) { has_said = true; said = lv }
+  } else if lk == obj::OBJ_REF {
+    let rv = obj::obj_as_ref(doc.arena, len_obj)
+    if rv.ok && (!has_want || rv.num != want) {
+      if let Option::Some(ro) = doc_get(d, inout doc, rv.num) {
+        if let Option::Some(lv) = obj::obj_as_int(doc.arena, ro) { has_said = true; said = lv }
+      }
+    }
+  }
+  let mut slen: usize = 0
+  if has_said && said >= 0 && ends_right(d, start, word(said)) {
+    slen = word(said)
+  } else {
+    let mut e = d.len
+    if let Option::Some(end_pos) = find_bytes(d, "endstream", start) { e = end_pos }
+    if e > start {
+      let em1 = e - 1
+      if em1 < d.len && d[em1] == 10 { e = em1 }
+    }
+    if e > start {
+      let em1 = e - 1
+      if em1 < d.len && d[em1] == 13 { e = em1 }
+    }
+    if e >= start { slen = e - start }
+  }
+  let st_id = obj::obj_stream_file(inout doc.arena, oid, start, slen)
+  ParseAtRes { ok: true, num: num, obj_id: st_id }
+}
+
+fn doc_objstm(d: Slice<u8>, inout doc: Doc, n: u32) -> Option<usize> with { Alloc } {
+  let mut i: usize = 0
+  while i < doc.objstm_meta.len {
+    if doc.objstm_meta[i].stm_num == n { return Option::Some(i) }
+    i = i + 1
+  }
+  let mut sid: usize = obj::OBJ_NONE
+  if let Option::Some(oid) = doc_get(d, inout doc, n) { sid = oid } else { return Option::None }
+  if obj::obj_kind(doc.arena, sid) != obj::OBJ_STREAM { return Option::None }
+  let dec = doc_decode(d, inout doc, sid)
+  if !dec.ok { dec.drop(); return Option::None }
+  let did = obj::obj_as_dict(doc.arena, sid)
+  let mut dict_id = obj::OBJ_NONE
+  if let Option::Some(v) = did { dict_id = v } else { dec.drop(); return Option::None }
+  let mut first: usize = 0
+  if let Option::Some(v) = obj::obj_as_int(doc.arena, obj::dict_get(doc.arena, dict_id, "First")) {
+    first = word(v)
+  } else { dec.drop(); return Option::None }
+  let mut count_i: i64 = 0
+  if let Option::Some(v) = obj::obj_as_int(doc.arena, obj::dict_get(doc.arena, dict_id, "N")) { count_i = v }
+  else { dec.drop(); return Option::None }
+  if count_i < 0 { count_i = 0 }
+  if count_i > 1000000 { count_i = 1000000 }
+  let count = count_i as usize
+
+  let hdr_end = if first < dec.data.len { first } else { dec.data.len }
+  let mut lex = obj::lex_new(0)
+  let mut tbuf = Buf<u8>::new()
+  defer { tbuf.free() }
+  let ent_off = doc.objstm_entries.len
+  let mut k: usize = 0
+  while k < count {
+    let t1 = obj::lex_tok(dec.data.as_slice()[0..hdr_end], inout lex, inout tbuf)
+    let t2 = obj::lex_tok(dec.data.as_slice()[0..hdr_end], inout lex, inout tbuf)
+    if t1.kind != obj::TOK_INT || t2.kind != obj::TOK_INT { break }
+    doc.objstm_entries.push(ObjStmEntry { num: t1.ival as u32, off: word(t2.ival) })
+    k = k + 1
+  }
+  let ent_len = doc.objstm_entries.len - ent_off
+  let body_off = doc.objstm_bytes.len
+  if first <= dec.data.len {
+    doc.objstm_bytes.extend_slice(dec.data.as_slice()[first..dec.data.len])
+  }
+  let body_len = doc.objstm_bytes.len - body_off
+  dec.drop()
+
+  let mid = doc.objstm_meta.len
+  doc.objstm_meta.push(ObjStmMeta { stm_num: n, body_off: body_off, body_len: body_len, ent_off: ent_off, ent_len: ent_len })
+  Option::Some(mid)
+}
+
+fn busy_contains(doc: Doc, n: u32) -> bool {
+  let mut i: usize = 0
+  while i < doc.busy.len {
+    if doc.busy[i] == n { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn busy_remove(inout doc: Doc, n: u32) with { Alloc } {
+  let mut w: usize = 0
+  let mut i: usize = 0
+  while i < doc.busy.len {
+    if doc.busy[i] != n {
+      if w < doc.busy.len { doc.busy[w] = doc.busy[i] }
+      w = w + 1
+    }
+    i = i + 1
+  }
+  doc.busy.resize(w, 0)
+}
+
+/// Get indirect object `n`, with caching, objstm support, and decryption.
+pub fn doc_get(d: Slice<u8>, inout doc: Doc, n: u32) -> Option<usize> with { Alloc } {
+  let nu = n as usize
+  if nu < doc.cache.len && doc.cache[nu] != CACHE_NONE {
+    return Option::Some(doc.cache[nu])
+  }
+  if busy_contains(doc, n) || doc.busy.len > 64 { return Option::None }
+  if nu >= doc.xref.len { return Option::None }
+  let e = doc.xref[nu]
+  doc.busy.push(n)
+
+  let mut found = false
+  let mut oid: usize = obj::OBJ_NONE
+  if e.kind == XREF_AT {
+    let pr = doc_parse_at(d, inout doc, e.off, true, n)
+    if pr.ok {
+      found = true
+      oid = pr.obj_id
+    } else {
+      let from = if e.off >= 256 { e.off - 256 } else { 0 }
+      let mut to = e.off + 256
+      if to > d.len { to = d.len }
+      if from <= to && to <= d.len {
+        let near = d[from..to]
+        let mut k: usize = 0
+        while true {
+          if let Option::Some(p) = find_bytes(near, " obj", k) {
+            k = p + 1
+            let mut j = p
+            while j > 0 {
+              let jm1 = j - 1
+              if jm1 < near.len && ((near[jm1] >= 48 && near[jm1] <= 57) || near[jm1] == 32) {
+                j = jm1
+              } else {
+                break
+              }
+            }
+            let pr2 = doc_parse_at(d, inout doc, from + j, true, n)
+            if pr2.ok {
+              found = true
+              oid = pr2.obj_id
+              break
+            }
+          } else {
+            break
+          }
+        }
+      }
+    }
+  } else if e.kind == XREF_IN {
+    if let Option::Some(mid) = doc_objstm(d, inout doc, e.stm) {
+      if mid < doc.objstm_meta.len {
+        let meta = doc.objstm_meta[mid]
+        let mut target_off: usize = 0
+        let mut has_off = false
+        if e.off < meta.ent_len {
+          let ei = meta.ent_off + e.off
+          if ei < doc.objstm_entries.len && doc.objstm_entries[ei].num == n {
+            target_off = doc.objstm_entries[ei].off
+            has_off = true
+          }
+        }
+        if !has_off {
+          let mut k: usize = 0
+          while k < meta.ent_len {
+            let ei = meta.ent_off + k
+            if ei < doc.objstm_entries.len && doc.objstm_entries[ei].num == n {
+              target_off = doc.objstm_entries[ei].off
+              has_off = true
+              break
+            }
+            k = k + 1
+          }
+        }
+        if has_off {
+          let bend = meta.body_off + meta.body_len
+          if meta.body_off <= doc.objstm_bytes.len && bend >= meta.body_off && bend <= doc.objstm_bytes.len {
+            let mut lex = obj::lex_new(target_off)
+            let or = obj::lex_obj(doc.objstm_bytes.as_slice()[meta.body_off..bend], inout lex, inout doc.arena)
+            if or.ok {
+              found = true
+              oid = or.id
+            }
+          }
+        }
+      }
+    }
+  }
+  busy_remove(inout doc, n)
+  if !found { return Option::None }
+
+  if doc.crypt.active && e.kind == XREF_AT {
+    let mut is_xref = false
+    let mut is_meta = false
+    if let Option::Some(did) = obj::obj_as_dict(doc.arena, oid) {
+      let tk = obj::dict_get(doc.arena, did, "Type")
+      is_xref = obj::obj_is_name(doc.arena, tk, "XRef")
+      is_meta = obj::obj_is_name(doc.arena, tk, "Metadata")
+    }
+    if n != doc.encrypt_obj && !is_xref {
+      let c_copy = crypt::crypt_clone(doc.crypt)
+      crypt::crypt_strings_in(c_copy, inout doc.arena, oid, n, e.gen)
+      if obj::obj_kind(doc.arena, oid) == obj::OBJ_STREAM {
+        if c_copy.metadata || !is_meta {
+          let mut raw_buf = Buf<u8>::new()
+          doc_push_raw(d, doc, oid, inout raw_buf)
+          let plain = crypt::crypt_decrypt(c_copy, raw_buf.as_slice(), n, e.gen, true)
+          raw_buf.free()
+          obj::stream_set_own(inout doc.arena, oid, plain.as_slice())
+          plain.free()
+        }
+      }
+      c_copy.drop()
+    }
+  }
+  if nu < doc.cache.len { doc.cache[nu] = oid }
+  Option::Some(oid)
+}
+
+/// Resolve an object if it is an indirect reference.
+pub fn doc_res(d: Slice<u8>, inout doc: Doc, id: usize) -> usize with { Alloc } {
+  let rv = obj::obj_as_ref(doc.arena, id)
+  if rv.ok {
+    if let Option::Some(v) = doc_get(d, inout doc, rv.num) { return v }
+    return obj::OBJ_NONE
+  }
+  id
+}
+
+pub fn doc_dict(d: Slice<u8>, inout doc: Doc, id: usize) -> Option<usize> with { Alloc } {
+  let r = doc_res(d, inout doc, id)
+  obj::obj_as_dict(doc.arena, r)
+}
+
+pub fn doc_num(d: Slice<u8>, inout doc: Doc, id: usize) -> Option<f64> with { Alloc } {
+  let r = doc_res(d, inout doc, id)
+  obj::obj_as_num(doc.arena, r)
+}
+
+pub fn doc_catalog(d: Slice<u8>, inout doc: Doc) -> Option<usize> with { Alloc } {
+  let root = obj::dict_get(doc.arena, doc.trailer, "Root")
+  if let Option::Some(did) = doc_dict(d, inout doc, root) {
+    if obj::dict_has(doc.arena, did, "Pages") || obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, did, "Type"), "Catalog") {
+      return Option::Some(did)
+    }
+  }
+  Option::None
+}
+
+/// Push raw (still-encoded) bytes of a stream object into `dst`.
+pub fn doc_push_raw(d: Slice<u8>, doc: Doc, stream_obj: usize, inout dst: Buf<u8>) with { Alloc } {
+  if stream_obj >= doc.arena.nodes.len || doc.arena.nodes[stream_obj].kind != obj::OBJ_STREAM { return }
+  let sid = doc.arena.nodes[stream_obj].off
+  if sid >= doc.arena.streams.len { return }
+  let st = doc.arena.streams[sid]
+  let src = if st.is_file { d } else { doc.arena.bytes.as_slice() }
+  let end = st.off + st.len
+  if st.off <= src.len && end >= st.off && end <= src.len {
+    dst.extend_slice(src[st.off..end])
+  }
+}
+
+/// Build FilterSpec list for a stream dict, resolving indirect references.
+pub fn doc_filters_of(d: Slice<u8>, inout doc: Doc, dict_id: usize) -> Buf<flt::FilterSpec> with { Alloc } {
+  let mut out = Buf<flt::FilterSpec>::new()
+  let f = doc_res(d, inout doc, obj::dict_get(doc.arena, dict_id, "Filter"))
+  let mut p = doc_res(d, inout doc, obj::dict_get(doc.arena, dict_id, "DecodeParms"))
+  if obj::obj_kind(doc.arena, p) == obj::OBJ_NULL {
+    p = doc_res(d, inout doc, obj::dict_get(doc.arena, dict_id, "DP"))
+  }
+  let fk = obj::obj_kind(doc.arena, f)
+  if fk == obj::OBJ_NAME {
+    let mut pid = obj::OBJ_NONE
+    let pk = obj::obj_kind(doc.arena, p)
+    if pk == obj::OBJ_DICT { pid = p }
+    else if pk == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, p) > 0 {
+      let x = doc_res(d, inout doc, obj::obj_arr_get(doc.arena, p, 0))
+      if obj::obj_kind(doc.arena, x) == obj::OBJ_DICT { pid = x }
+    }
+    out.push(flt::filter_spec(f, pid))
+  } else if fk == obj::OBJ_ARR {
+    let n = obj::obj_arr_len(doc.arena, f)
+    let pk = obj::obj_kind(doc.arena, p)
+    let mut i: usize = 0
+    while i < n {
+      let nf = doc_res(d, inout doc, obj::obj_arr_get(doc.arena, f, i))
+      if obj::obj_kind(doc.arena, nf) == obj::OBJ_NAME {
+        let mut pid = obj::OBJ_NONE
+        if pk == obj::OBJ_DICT && i == 0 { pid = p }
+        else if pk == obj::OBJ_ARR && i < obj::obj_arr_len(doc.arena, p) {
+          let x = doc_res(d, inout doc, obj::obj_arr_get(doc.arena, p, i))
+          if obj::obj_kind(doc.arena, x) == obj::OBJ_DICT { pid = x }
+        }
+        out.push(flt::filter_spec(nf, pid))
+      }
+      i = i + 1
+    }
+  }
+  out
+}
+
+pub fn doc_decode(d: Slice<u8>, inout doc: Doc, stream_obj: usize) -> flt::Decoded with { Alloc } {
+  let mut dict_id = obj::OBJ_NONE
+  if let Option::Some(did) = obj::obj_as_dict(doc.arena, stream_obj) { dict_id = did }
+  let fs = doc_filters_of(d, inout doc, dict_id)
+  let mut raw = Buf<u8>::new()
+  doc_push_raw(d, doc, stream_obj, inout raw)
+  let res = flt::decode(doc.arena, raw.as_slice(), fs.as_slice())
+  raw.free()
+  fs.free()
+  res
+}
+
+pub fn doc_content(d: Slice<u8>, inout doc: Doc, obj_id: usize) -> Buf<u8> with { Alloc } {
+  let r = doc_res(d, inout doc, obj_id)
+  let k = obj::obj_kind(doc.arena, r)
+  if k == obj::OBJ_STREAM {
+    let dec = doc_decode(d, inout doc, r)
+    if dec.ok {
+      let mut out = Buf<u8>::with_cap(dec.data.len)
+      out.extend_slice(dec.data.as_slice())
+      dec.drop()
+      return out
+    }
+    dec.drop()
+    return Buf<u8>::new()
+  }
+  if k == obj::OBJ_ARR {
+    let mut out = Buf<u8>::new()
+    let n = obj::obj_arr_len(doc.arena, r)
+    let mut i: usize = 0
+    while i < n {
+      let x = doc_res(d, inout doc, obj::obj_arr_get(doc.arena, r, i))
+      if obj::obj_kind(doc.arena, x) == obj::OBJ_STREAM {
+        let dec = doc_decode(d, inout doc, x)
+        if dec.ok { out.extend_slice(dec.data.as_slice()) }
+        dec.drop()
+        out.push(10)
+      }
+      i = i + 1
+    }
+    return out
+  }
+  Buf<u8>::new()
+}
+
+// ---- XRef section reading ----
+
+fn field_be(r: Slice<u8>, from: usize, width: usize) -> usize {
+  let mut v: usize = 0
+  let mut i: usize = 0
+  while i < width {
+    let idx = from + i
+    if idx < r.len { v = (v << 8) | (r[idx] as usize) }
+    i = i + 1
+  }
+  // (As many bits as Rust's `usize` has here.)
+  v & 0xffffffff
+}
+
+fn doc_section(d: Slice<u8>, inout doc: Doc, at: usize) -> Option<usize> with { Alloc } {
+  let mut lex = obj::lex_new(at)
+  let mut tbuf = Buf<u8>::new()
+  defer { tbuf.free() }
+  if at + 4 <= d.len && js::slice_eq(d[at..at + 4], "xref") {
+    lex.at = at + 4
+    while true {
+      let t = obj::lex_tok(d, inout lex, inout tbuf)
+      if t.kind == obj::TOK_INT {
+        let start = t.ival
+        let tc = obj::lex_tok(d, inout lex, inout tbuf)
+        if tc.kind != obj::TOK_INT { return Option::None }
+        let count = tc.ival
+        if start < 0 || count < 0 || count > 10000000 { return Option::None }
+        obj::lex_space(d, inout lex)
+        let mut i: usize = 0
+        while i < (count as usize) {
+          let to = obj::lex_tok(d, inout lex, inout tbuf)
+          if to.kind != obj::TOK_INT { return Option::None }
+          let tg = obj::lex_tok(d, inout lex, inout tbuf)
+          if tg.kind != obj::TOK_INT { return Option::None }
+          let tk = obj::lex_tok(d, inout lex, inout tbuf)
+          let n = word(start + (i as i64))
+          if obj::tok_word_eq(d, tk, "n") && to.ival > 0 {
+            doc_put_xref(inout doc, n, XrefEntry { kind: XREF_AT, off: word(to.ival), gen: tg.ival as u16, stm: 0 })
+          } else {
+            doc_put_xref(inout doc, n, XrefEntry { kind: XREF_FREE, off: 0, gen: 0, stm: 0 })
+          }
+          i = i + 1
+        }
+      } else if obj::tok_word_eq(d, t, "trailer") {
+        let or = obj::lex_obj(d, inout lex, inout doc.arena)
+        if or.ok && obj::obj_kind(doc.arena, or.id) == obj::OBJ_DICT {
+          return Option::Some(or.id)
+        }
+        return Option::None
+      } else {
+        return Option::None
+      }
+    }
+  }
+  // XRef stream
+  let pr = doc_parse_at(d, inout doc, at, false, 0)
+  if !pr.ok || obj::obj_kind(doc.arena, pr.obj_id) != obj::OBJ_STREAM { return Option::None }
+  let mut sdict = obj::OBJ_NONE
+  if let Option::Some(did) = obj::obj_as_dict(doc.arena, pr.obj_id) { sdict = did } else { return Option::None }
+  if !obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, sdict, "Type"), "XRef") { return Option::None }
+  let fs = flt::filters_of_direct(doc.arena, sdict)
+  let mut raw = Buf<u8>::new()
+  doc_push_raw(d, doc, pr.obj_id, inout raw)
+  let dec = flt::decode(doc.arena, raw.as_slice(), fs.as_slice())
+  raw.free()
+  fs.free()
+  if !dec.ok { dec.drop(); return Option::None }
+  defer { dec.drop() }
+
+  let w_arr = obj::dict_get(doc.arena, sdict, "W")
+  if obj::obj_kind(doc.arena, w_arr) != obj::OBJ_ARR || obj::obj_arr_len(doc.arena, w_arr) < 3 {
+    return Option::None
+  }
+  let mut w: [3]usize = [0; 3]
+  let mut wi: usize = 0
+  while wi < 3 {
+    let mut v: i64 = 0
+    if let Option::Some(iv) = obj::obj_as_int(doc.arena, obj::obj_arr_get(doc.arena, w_arr, wi)) { v = iv }
+    if v < 0 { v = 0 }
+    if v > 8 { v = 8 }
+    w[wi] = v as usize
+    wi = wi + 1
+  }
+  let row = w[0] + w[1] + w[2]
+  if row == 0 { return Option::None }
+  let mut size: usize = 0
+  if let Option::Some(sv) = obj::obj_as_int(doc.arena, obj::dict_get(doc.arena, sdict, "Size")) {
+    size = word(sv)
+  }
+  let mut idx_pairs = Buf<usize>::new()
+  defer { idx_pairs.free() }
+  let idx_obj = obj::dict_get(doc.arena, sdict, "Index")
+  if obj::obj_kind(doc.arena, idx_obj) == obj::OBJ_ARR {
+    let ilen = obj::obj_arr_len(doc.arena, idx_obj)
+    let mut ii: usize = 0
+    while ii < ilen {
+      let mut iv: i64 = 0
+      if let Option::Some(v) = obj::obj_as_int(doc.arena, obj::obj_arr_get(doc.arena, idx_obj, ii)) { iv = v }
+      if iv < 0 { iv = 0 }
+      idx_pairs.push(word(iv))
+      ii = ii + 1
+    }
+  } else {
+    idx_pairs.push(0)
+    idx_pairs.push(size)
+  }
+
+  let data = dec.data.as_slice()
+  let mut row_off: usize = 0
+  let mut pi: usize = 0
+  while pi < idx_pairs.len {
+    let start = idx_pairs[pi]
+    let count = if pi + 1 < idx_pairs.len { idx_pairs[pi + 1] } else { 0 }
+    let mut i: usize = 0
+    while i < count {
+      if row_off + row > data.len { break }
+      let rslice = data[row_off..row_off + row]
+      row_off = row_off + row
+      let kind = if w[0] == 0 { 1 } else { field_be(rslice, 0, w[0]) }
+      let a = field_be(rslice, w[0], w[1])
+      let b = field_be(rslice, w[0] + w[1], w[2])
+      let at_n = (start + i) & 0xffffffff
+      if kind == 1 && a > 0 {
+        doc_put_xref(inout doc, at_n, XrefEntry { kind: XREF_AT, off: a, gen: b as u16, stm: 0 })
+      } else if kind == 2 {
+        doc_put_xref(inout doc, at_n, XrefEntry { kind: XREF_IN, off: b, gen: 0, stm: a as u32 })
+      } else {
+        doc_put_xref(inout doc, at_n, XrefEntry { kind: XREF_FREE, off: 0, gen: 0, stm: 0 })
+      }
+      i = i + 1
+    }
+    pi = pi + 2
+  }
+  Option::Some(sdict)
+}
+
+fn vec_contains_usize(xs: Slice<usize>, v: usize) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i] == v { return true }; i = i + 1 }
+  false
+}
+
+fn doc_read_sections(d: Slice<u8>, inout doc: Doc, head: usize) -> bool with { Alloc } {
+  let tail_from = if d.len >= 2048 { d.len - 2048 } else { 0 }
+  let mut at: usize = 0
+  if let Option::Some(p) = rfind_bytes(d, "startxref", tail_from) { at = p } else { return false }
+  let mut lex = obj::lex_new(at + 9)
+  let mut tbuf = Buf<u8>::new()
+  defer { tbuf.free() }
+  let t = obj::lex_tok(d, inout lex, inout tbuf)
+  if t.kind != obj::TOK_INT { return false }
+  let mut off = t.ival + (head as i64)
+  if off < 0 { return false }
+  doc.last_xref = word(off)
+
+  let mut seen = Buf<usize>::new()
+  defer { seen.free() }
+  let mut first = true
+  let mut kbuf = Buf<u8>::new()
+  defer { kbuf.free() }
+
+  while off > 0 && word(off) < d.len && !vec_contains_usize(seen.as_slice(), word(off)) && seen.len < 1000 {
+    let cur_at = word(off)
+    seen.push(cur_at)
+    let mut tr_id = obj::OBJ_NONE
+    if let Option::Some(tid) = doc_section(d, inout doc, cur_at) {
+      tr_id = tid
+    } else {
+      let nfrom = if cur_at >= 64 { cur_at - 64 } else { 0 }
+      let mut nto = cur_at + 64
+      if nto > d.len { nto = d.len }
+      if nto <= d.len {
+        if let Option::Some(near_p) = find_bytes(d[0..nto], "xref", nfrom) {
+          if let Option::Some(tid) = doc_section(d, inout doc, near_p) {
+            tr_id = tid
+          } else {
+            return false
+          }
+        } else {
+          return false
+        }
+      } else {
+        return false
+      }
+    }
+    if first {
+      doc.xref_stream = !(cur_at + 4 <= d.len && js::slice_eq(d[cur_at..cur_at + 4], "xref"))
+      first = false
+    }
+    if let Option::Some(stm) = obj::obj_as_int(doc.arena, obj::dict_get(doc.arena, tr_id, "XRefStm")) {
+      let _ = doc_section(d, inout doc, word(stm + (head as i64)))
+    }
+    // Copy missing trailer keys except Prev and XRefStm
+    if tr_id < doc.arena.nodes.len && doc.arena.nodes[tr_id].kind == obj::OBJ_DICT {
+      let mut cur_e = doc.arena.nodes[tr_id].off
+      while cur_e != obj::CHAIN_END && cur_e < doc.arena.entries.len {
+        let e = doc.arena.entries[cur_e]
+        if !e.deleted {
+          kbuf.clear()
+          let bs = doc.arena.bytes.as_slice()
+          let end = e.k_off + e.k_len
+          if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+            kbuf.extend_slice(bs[e.k_off..end])
+          }
+          let ks = kbuf.as_slice()
+          let has_k = obj::dict_has(doc.arena, doc.trailer, ks)
+          if !has_k && !js::slice_eq(ks, "Prev") && !js::slice_eq(ks, "XRefStm") {
+            let tr_id_d = doc.trailer
+            obj::dict_push_raw(inout doc.arena, tr_id_d, ks, e.val)
+          }
+        }
+        cur_e = e.next
+      }
+    }
+    if let Option::Some(pv) = obj::obj_as_int(doc.arena, obj::dict_get(doc.arena, tr_id, "Prev")) {
+      off = pv + (head as i64)
+    } else {
+      off = 0
+    }
+  }
+  true
+}
+
+fn parse_uint_slice(d: Slice<u8>, start: usize, end: usize) -> usize {
+  let mut v: usize = 0
+  let mut i = start
+  while i < end && i < d.len {
+    let c = d[i]
+    if c >= 48 && c <= 57 { v = v * 10 + ((c - 48) as usize) }
+    i = i + 1
+  }
+  // (What is more than Rust's `usize` holds here is no number, and so 0.)
+  if v > 0xffffffff { 0 } else { v }
+}
+
+struct FoundObj {
+  num: u32,
+  at: usize,
+  gen: u16,
+}
+
+fn doc_repair(d: Slice<u8>, inout doc: Doc) with { Alloc } {
+  doc.repaired = true
+  doc.xref.clear()
+  doc.known.clear()
+  doc.cache.clear()
+  let mut found = Buf<FoundObj>::new()
+  defer { found.free() }
+  let mut i: usize = 0
+  while true {
+    if let Option::Some(p) = find_bytes(d, "obj", i) {
+      i = p + 3
+      let mut j = p
+      let mut nums: [2]usize = [0; 2]
+      let mut ok = true
+      let mut k: usize = 2
+      while k > 0 {
+        k = k - 1
+        while j > 0 {
+          let jm1 = j - 1
+          if jm1 < d.len && obj::is_white(d[jm1]) { j = jm1 } else { break }
+        }
+        let end = j
+        while j > 0 {
+          let jm1 = j - 1
+          if jm1 < d.len && d[jm1] >= 48 && d[jm1] <= 57 { j = jm1 } else { break }
+        }
+        if j == end || end - j > 10 { ok = false; break }
+        nums[k] = parse_uint_slice(d, j, end)
+      }
+      let mut boundary_ok = j == 0
+      if !boundary_ok {
+        let jm1 = j - 1
+        if jm1 < d.len { boundary_ok = !(d[jm1] >= 48 && d[jm1] <= 57) }
+      }
+      if ok && boundary_ok && nums[0] < 10000000 {
+        found.push(FoundObj { num: nums[0] as u32, at: j, gen: nums[1] as u16 })
+      }
+    } else {
+      break
+    }
+  }
+  let mut fi: usize = 0
+  while fi < found.len {
+    let f = found[fi]
+    let nu = f.num as usize
+    while doc.xref.len <= nu {
+      doc.xref.push(XrefEntry { kind: XREF_FREE, off: 0, gen: 0, stm: 0 })
+      doc.known.push(false)
+      doc.cache.push(CACHE_NONE)
+    }
+    if nu < doc.xref.len {
+      doc.xref[nu] = XrefEntry { kind: XREF_AT, off: f.at, gen: f.gen, stm: 0 }
+    }
+    fi = fi + 1
+  }
+  // Objects inside object streams, by the streams' numbers
+  let most = doc.xref.len
+  fi = 0
+  while fi < most {
+    if fi >= doc.xref.len || doc.xref[fi].kind != XREF_AT { fi = fi + 1; continue }
+    let n = fi as u32
+    if let Option::Some(oid) = doc_get(d, inout doc, n) {
+      if obj::obj_kind(doc.arena, oid) == obj::OBJ_STREAM {
+        if let Option::Some(did) = obj::obj_as_dict(doc.arena, oid) {
+          if obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, did, "Type"), "ObjStm") {
+            if let Option::Some(mid) = doc_objstm(d, inout doc, n) {
+              if mid < doc.objstm_meta.len {
+                let meta = doc.objstm_meta[mid]
+                let mut k: usize = 0
+                while k < meta.ent_len {
+                  let ei = meta.ent_off + k
+                  if ei < doc.objstm_entries.len {
+                    let num = doc.objstm_entries[ei].num as usize
+                    if num < 10000000 {
+                      while doc.xref.len <= num {
+                        doc.xref.push(XrefEntry { kind: XREF_FREE, off: 0, gen: 0, stm: 0 })
+                        doc.known.push(false)
+                        doc.cache.push(CACHE_NONE)
+                      }
+                      if num < doc.xref.len && doc.xref[num].kind == XREF_FREE {
+                        doc.xref[num] = XrefEntry { kind: XREF_IN, off: k, gen: 0, stm: n }
+                      }
+                    }
+                  }
+                  k = k + 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  // Find trailer
+  let mut trailer = obj::obj_dict(inout doc.arena)
+  let mut at: usize = 0
+  while true {
+    if let Option::Some(p) = find_bytes(d, "trailer", at) {
+      at = p + 7
+      let mut lex = obj::lex_new(at)
+      let or = obj::lex_obj(d, inout lex, inout doc.arena)
+      if or.ok && obj::obj_kind(doc.arena, or.id) == obj::OBJ_DICT && obj::dict_has(doc.arena, or.id, "Root") {
+        trailer = or.id
+      }
+    } else {
+      break
+    }
+  }
+  if !obj::dict_has(doc.arena, trailer, "Root") {
+    let mut n: usize = 0
+    while n < doc.xref.len {
+      if let Option::Some(oid) = doc_get(d, inout doc, n as u32) {
+        if let Option::Some(dd) = obj::obj_as_dict(doc.arena, oid) {
+          let tp = obj::dict_get(doc.arena, dd, "Type")
+          if obj::obj_is_name(doc.arena, tp, "XRef") && obj::dict_has(doc.arena, dd, "Root") {
+            trailer = obj::dict_clone(inout doc.arena, dd)
+          } else if obj::obj_is_name(doc.arena, tp, "Catalog") && !obj::dict_has(doc.arena, trailer, "Root") {
+            let r = obj::obj_ref(inout doc.arena, n as u32, 0)
+            obj::dict_set(inout doc.arena, trailer, "Root", r)
+          }
+        }
+      }
+      n = n + 1
+    }
+  }
+  if !obj::dict_has(doc.arena, trailer, "Info") && obj::dict_has(doc.arena, doc.trailer, "Info") {
+    let inf = obj::dict_get(doc.arena, doc.trailer, "Info")
+    obj::dict_set(inout doc.arena, trailer, "Info", inf)
+  }
+  obj::dict_remove(inout doc.arena, trailer, "Prev")
+  doc.trailer = trailer
+}
+
+fn resolve_crypt_filter(d: Slice<u8>, inout doc: Doc, enc_dict: usize, key: Slice<u8>) -> u8 with { Alloc } {
+  let n_obj = doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, key))
+  if obj::obj_kind(doc.arena, n_obj) != obj::OBJ_NAME { return crypt::METH_RC4 }
+  if obj::obj_is_name(doc.arena, n_obj, "Identity") { return crypt::METH_NONE }
+  let mut name_buf = Buf<u8>::new()
+  defer { name_buf.free() }
+  let _ = obj::obj_push_name(doc.arena, n_obj, inout name_buf)
+  let cf = doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "CF"))
+  if let Option::Some(cf_d) = obj::obj_as_dict(doc.arena, cf) {
+    let sub = doc_res(d, inout doc, obj::dict_get(doc.arena, cf_d, name_buf.as_slice()))
+    if let Option::Some(cfd) = obj::obj_as_dict(doc.arena, sub) {
+      let cfm = doc_res(d, inout doc, obj::dict_get(doc.arena, cfd, "CFM"))
+      if obj::obj_is_name(doc.arena, cfm, "AESV2") || obj::obj_is_name(doc.arena, cfm, "AESV3") {
+        return crypt::METH_AES
+      }
+      if obj::obj_is_name(doc.arena, cfm, "None") {
+        return crypt::METH_NONE
+      }
+    }
+  }
+  crypt::METH_RC4
+}
+
+pub fn doc_open(d: Slice<u8>) -> Doc with { Alloc } {
+  let head_limit = if d.len < 1024 { d.len } else { 1024 }
+  let mut head: usize = 0
+  if head_limit <= d.len {
+    if let Option::Some(h) = find_bytes(d[0..head_limit], "%PDF-", 0) { head = h } else {
+      return doc_err("this is not a PDF file (it does not begin with %PDF-)")
+    }
+  } else {
+    return doc_err("this is not a PDF file (it does not begin with %PDF-)")
+  }
+  let mut version = Buf<u8>::with_cap(4)
+  let mut vi: usize = 0
+  while vi < 3 && head + 5 + vi < d.len {
+    let c = d[head + 5 + vi]
+    if (c >= 48 && c <= 57) || c == 46 { version.push(c) } else { break }
+    vi = vi + 1
+  }
+  let mut arena = obj::arena_new()
+  let trailer = obj::obj_dict(inout arena)
+  let mut doc = Doc {
+    ok: true,
+    err_msg: Buf<u8>::new(),
+    arena: arena,
+    xref: Buf<XrefEntry>::new(),
+    known: Buf<bool>::new(),
+    cache: Buf<usize>::new(),
+    trailer: trailer,
+    last_xref: 0,
+    xref_stream: false,
+    repaired: false,
+    version: version,
+    crypt: crypt::crypt_none(),
+    encrypt_obj: 0,
+    objstm_meta: Buf<ObjStmMeta>::new(),
+    objstm_bytes: Buf<u8>::new(),
+    objstm_entries: Buf<ObjStmEntry>::new(),
+    busy: Buf<u32>::new(),
+  }
+  let read_ok = doc_read_sections(d, inout doc, head)
+  let mut has_cat = false
+  if read_ok && obj::dict_has(doc.arena, doc.trailer, "Root") {
+    if let Option::Some(_) = doc_catalog(d, inout doc) { has_cat = true }
+  }
+  if !has_cat {
+    doc_repair(d, inout doc)
+  }
+  if let Option::Some(_) = doc_catalog(d, inout doc) {
+    // ok
+  } else {
+    doc.drop()
+    return doc_err("the file is damaged: it has no catalog (the object that leads to its pages)")
+  }
+  if obj::dict_has(doc.arena, doc.trailer, "Encrypt") {
+    let enc_ref = obj::dict_get(doc.arena, doc.trailer, "Encrypt")
+    let rv = obj::obj_as_ref(doc.arena, enc_ref)
+    if rv.ok { doc.encrypt_obj = rv.num }
+    let mut enc_dict = obj::OBJ_NONE
+    if let Option::Some(ed) = doc_dict(d, inout doc, enc_ref) { enc_dict = ed } else {
+      doc.drop()
+      return doc_err("this PDF's encryption is damaged")
+    }
+    let mut id_buf = Buf<u8>::new()
+    defer { id_buf.free() }
+    let id_arr = doc_res(d, inout doc, obj::dict_get(doc.arena, doc.trailer, "ID"))
+    if obj::obj_kind(doc.arena, id_arr) == obj::OBJ_ARR && obj::obj_arr_len(doc.arena, id_arr) > 0 {
+      let id0 = obj::obj_arr_get(doc.arena, id_arr, 0)
+      let _ = obj::obj_push_str(doc.arena, id0, inout id_buf)
+    }
+    let is_std = obj::obj_is_name(doc.arena, doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "Filter")), "Standard")
+    let mut v: i64 = 0
+    if let Option::Some(vv) = obj::obj_as_int(doc.arena, doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "V"))) { v = vv }
+    let mut r: i64 = 0
+    if let Option::Some(rv2) = obj::obj_as_int(doc.arena, doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "R"))) { r = rv2 }
+    let mut o_buf = Buf<u8>::new()
+    let mut u_buf = Buf<u8>::new()
+    let mut ue_buf = Buf<u8>::new()
+    defer { o_buf.free(); u_buf.free(); ue_buf.free() }
+    let o_obj = doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "O"))
+    let _ = obj::obj_push_str(doc.arena, o_obj, inout o_buf)
+    let u_obj = doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "U"))
+    let _ = obj::obj_push_str(doc.arena, u_obj, inout u_buf)
+    let ue_obj = doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "UE"))
+    let _ = obj::obj_push_str(doc.arena, ue_obj, inout ue_buf)
+    let mut p_val: i32 = 0
+    if let Option::Some(pv) = obj::obj_as_int(doc.arena, doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "P"))) { p_val = pv as i32 }
+    let em_obj = doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "EncryptMetadata"))
+    let metadata = !obj::obj_is_bool(doc.arena, em_obj, false)
+    let mut len_bits: i64 = 40
+    if let Option::Some(lv) = obj::obj_as_int(doc.arena, doc_res(d, inout doc, obj::dict_get(doc.arena, enc_dict, "Length"))) { len_bits = lv }
+    let mut sm_str = crypt::METH_RC4
+    let mut sm_stm = crypt::METH_RC4
+    if v >= 4 {
+      sm_str = resolve_crypt_filter(d, inout doc, enc_dict, "StrF")
+      sm_stm = resolve_crypt_filter(d, inout doc, enc_dict, "StmF")
+    }
+    let c = crypt::crypt_open(is_std, v, r, o_buf.as_slice(), u_buf.as_slice(), ue_buf.as_slice(), p_val, metadata, len_bits, sm_str, sm_stm, id_buf.as_slice())
+    if !c.ok {
+      let emsg = crypt::crypt_err_msg(c.err_code)
+      c.drop()
+      doc.drop()
+      return doc_err(emsg)
+    }
+    let mut ci: usize = 0
+    while ci < doc.cache.len { doc.cache[ci] = CACHE_NONE; ci = ci + 1 }
+    doc.objstm_meta.clear()
+    doc.objstm_bytes.clear()
+    doc.objstm_entries.clear()
+    // (Filled in place: the one that is there has nothing yet.)
+    doc.crypt.active = true
+    doc.crypt.whole = c.whole
+    doc.crypt.strings = c.strings
+    doc.crypt.streams = c.streams
+    doc.crypt.metadata = c.metadata
+    doc.crypt.key.extend_slice(c.key.as_slice())
+    c.drop()
+  }
+  doc
+}
+
+// ---- Page tree walking ----
+
+fn vec_contains_u32(xs: Slice<u32>, v: u32) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i] == v { return true }; i = i + 1 }
+  false
+}
+
+fn walk_pages(d: Slice<u8>, inout doc: Doc, node: usize, inherited: usize, inout out: Buf<Page>, inout seen: Buf<u32>, depth: usize) with { Alloc } {
+  let rv = obj::obj_as_ref(doc.arena, node)
+  if !rv.ok { return }
+  if vec_contains_u32(seen.as_slice(), rv.num) || depth > 64 { return }
+  seen.push(rv.num)
+  let mut nd = obj::OBJ_NONE
+  if let Option::Some(did) = doc_dict(d, inout doc, node) { nd = did } else { return }
+
+  let here = obj::dict_clone(inout doc.arena, inherited)
+  let ik0: Slice<u8> = "Resources"
+  let ik1: Slice<u8> = "MediaBox"
+  let ik2: Slice<u8> = "CropBox"
+  let ik3: Slice<u8> = "Rotate"
+  if obj::dict_has(doc.arena, nd, ik0) {
+    let v = obj::dict_get(doc.arena, nd, ik0)
+    obj::dict_set(inout doc.arena, here, ik0, v)
+  }
+  if obj::dict_has(doc.arena, nd, ik1) {
+    let v = obj::dict_get(doc.arena, nd, ik1)
+    obj::dict_set(inout doc.arena, here, ik1, v)
+  }
+  if obj::dict_has(doc.arena, nd, ik2) {
+    let v = obj::dict_get(doc.arena, nd, ik2)
+    obj::dict_set(inout doc.arena, here, ik2, v)
+  }
+  if obj::dict_has(doc.arena, nd, ik3) {
+    let v = obj::dict_get(doc.arena, nd, ik3)
+    obj::dict_set(inout doc.arena, here, ik3, v)
+  }
+
+  let kids = doc_res(d, inout doc, obj::dict_get(doc.arena, nd, "Kids"))
+  let tp = obj::dict_get(doc.arena, nd, "Type")
+  let is_page = obj::obj_is_name(doc.arena, tp, "Page")
+    || (!obj::obj_is_name(doc.arena, tp, "Pages") && obj::obj_kind(doc.arena, kids) != obj::OBJ_ARR)
+  if is_page {
+    let pg_dict = obj::dict_clone(inout doc.arena, nd)
+    // (In the order they were met on the way down.)
+    let mut cur = if here < doc.arena.nodes.len { doc.arena.nodes[here].off } else { obj::CHAIN_END }
+    while cur != obj::CHAIN_END && cur < doc.arena.entries.len {
+      let e = doc.arena.entries[cur]
+      let k = if obj::entry_is(doc.arena, cur, ik0) { ik0 } else if obj::entry_is(doc.arena, cur, ik1) { ik1 } else if obj::entry_is(doc.arena, cur, ik2) { ik2 } else { ik3 }
+      if !obj::dict_has(doc.arena, pg_dict, k) { obj::dict_set(inout doc.arena, pg_dict, k, e.val) }
+      cur = e.next
+    }
+    out.push(Page { num: rv.num, gen: rv.gen, dict_id: pg_dict })
+    return
+  }
+  if obj::obj_kind(doc.arena, kids) == obj::OBJ_ARR {
+    let kn = obj::obj_arr_len(doc.arena, kids)
+    let mut i: usize = 0
+    while i < kn {
+      let k = obj::obj_arr_get(doc.arena, kids, i)
+      walk_pages(d, inout doc, k, here, inout out, inout seen, depth + 1)
+      i = i + 1
+    }
+  }
+}
+
+pub fn doc_pages(d: Slice<u8>, inout doc: Doc) -> Buf<Page> with { Alloc } {
+  let mut out = Buf<Page>::new()
+  let mut cat = obj::OBJ_NONE
+  if let Option::Some(c) = doc_catalog(d, inout doc) { cat = c } else { return out }
+  let empty = obj::obj_dict(inout doc.arena)
+  let mut seen = Buf<u32>::new()
+  defer { seen.free() }
+  let root_pages = obj::dict_get(doc.arena, cat, "Pages")
+  walk_pages(d, inout doc, root_pages, empty, inout out, inout seen, 0)
+  out
+}
+
+pub fn doc_rect(d: Slice<u8>, inout doc: Doc, id: usize) -> Rect4 with { Alloc } {
+  let a = doc_res(d, inout doc, id)
+  if obj::obj_kind(doc.arena, a) != obj::OBJ_ARR || obj::obj_arr_len(doc.arena, a) < 4 {
+    return Rect4 { ok: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+  }
+  let mut v: [4]f64 = [0.0; 4]
+  let mut i: usize = 0
+  while i < 4 {
+    if let Option::Some(fv) = doc_num(d, inout doc, obj::obj_arr_get(doc.arena, a, i)) { v[i] = fv }
+    i = i + 1
+  }
+  Rect4 {
+    ok: true,
+    x0: obj::m_min(v[0], v[2]),
+    y0: obj::m_min(v[1], v[3]),
+    x1: obj::m_max(v[0], v[2]),
+    y1: obj::m_max(v[1], v[3]),
+  }
+}
+
+pub fn doc_page_box(d: Slice<u8>, inout doc: Doc, p: Page) -> Rect4 with { Alloc } {
+  let mut mb = doc_rect(d, inout doc, obj::dict_get(doc.arena, p.dict_id, "MediaBox"))
+  if !mb.ok { mb = Rect4 { ok: true, x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 } }
+  let cb = doc_rect(d, inout doc, obj::dict_get(doc.arena, p.dict_id, "CropBox"))
+  if !cb.ok { return mb }
+  let x0 = obj::m_max(cb.x0, mb.x0)
+  let y0 = obj::m_max(cb.y0, mb.y0)
+  let x1 = obj::m_min(cb.x1, mb.x1)
+  let y1 = obj::m_min(cb.y1, mb.y1)
+  if x1 <= x0 || y1 <= y0 { return mb }
+  Rect4 { ok: true, x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+pub fn doc_rotate(d: Slice<u8>, inout doc: Doc, p: Page) -> i64 with { Alloc } {
+  let mut r: i64 = 0
+  if let Option::Some(v) = doc_num(d, inout doc, obj::dict_get(doc.arena, p.dict_id, "Rotate")) { r = sat_i64(v) }
+  (((r % 360) + 360) % 360) / 90 * 90
+}
+
+pub fn doc_size(doc: Doc) -> u32 {
+  let mut said: usize = 0
+  if let Option::Some(v) = obj::obj_as_int(doc.arena, obj::dict_get(doc.arena, doc.trailer, "Size")) {
+    if v > 0 { said = word(v) }
+  }
+  let xlen = doc.xref.len
+  if said > xlen { return said as u32 }
+  xlen as u32
+}

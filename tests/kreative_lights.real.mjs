@@ -1,7 +1,7 @@
 // Lights (examples/kreative/lights): the main flows of the photo
 // library and the developing bench, driven as a person would.
 //
-//   cd examples/kreative/lights && ../../../compiler/target/debug/mote dev app.mote --port 5161 &
+//   cd examples/kreative/lights && ../../../build/mote dev app.mote --port 5161 &
 //   GPU=1 CHROME_FLAGS="--use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" \
 //     node tests/real.mjs http://localhost:5161/ tests/kreative_lights.real.mjs
 //

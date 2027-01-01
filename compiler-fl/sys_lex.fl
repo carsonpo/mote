@@ -1,0 +1,461 @@
+// compiler-fl/sys_lex.fl — Runtime JS-subset lexer (indentation, template holes, punctuation).
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "sys_ast.fl" as sa
+
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn is_hex(b: u8) -> bool {
+  is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn hex_nibble(b: u8) -> i32 {
+  if b >= 48 && b <= 57 { return (b - 48) as i32 }
+  if b >= 65 && b <= 70 { return (b - 55) as i32 }
+  if b >= 97 && b <= 102 { return (b - 87) as i32 }
+  -1
+}
+
+fn push_utf8(inout o: StrBuf, cp: u32) with { Alloc } {
+  if cp < 0x80 {
+    o.push_byte(cp as u8)
+  } else if cp < 0x800 {
+    o.push_byte((0xC0 | (cp >> 6)) as u8)
+    o.push_byte((0x80 | (cp & 0x3F)) as u8)
+  } else if cp < 0x10000 {
+    o.push_byte((0xE0 | (cp >> 12)) as u8)
+    o.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8)
+    o.push_byte((0x80 | (cp & 0x3F)) as u8)
+  } else if cp <= 0x10FFFF {
+    o.push_byte((0xF0 | (cp >> 18)) as u8)
+    o.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8)
+    o.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8)
+    o.push_byte((0x80 | (cp & 0x3F)) as u8)
+  }
+}
+
+fn parse_hex_n(s: Slice<u8>, from: usize, n: usize, inout ok: bool) -> u32 {
+  if n == 0 || from + n > s.len { ok = false; return 0 }
+  let mut v: u32 = 0
+  let mut i: usize = 0
+  while i < n {
+    let idx = from + i
+    if idx >= s.len { ok = false; return 0 }
+    let d = hex_nibble(s[idx])
+    if d < 0 { ok = false; return 0 }
+    v = (v << 4) | (d as u32)
+    i = i + 1
+  }
+  ok = true
+  v
+}
+
+fn unescape(s: Slice<u8>, inout i: usize, inout out: StrBuf) with { Alloc } {
+  if i >= s.len { return }
+  let e = s[i]
+  i = i + 1
+  if e == 110 { out.push_byte(10); return }
+  if e == 116 { out.push_byte(9); return }
+  if e == 114 { out.push_byte(13); return }
+  if e == 48 { out.push_byte(0); return }
+  if e == 98 { out.push_byte(8); return }
+  if e == 102 { out.push_byte(12); return }
+  if e == 118 { out.push_byte(11); return }
+  if e == 120 {
+    let mut ok = false
+    let cp = parse_hex_n(s, i, 2, inout ok)
+    if ok { push_utf8(inout out, cp); i = i + 2 } else { out.push_byte(120) }
+    return
+  }
+  if e == 117 {
+    if i < s.len && s[i] == 123 {
+      let mut j = i + 1
+      while j < s.len && s[j] != 125 { j = j + 1 }
+      let mut ok = false
+      let cp = parse_hex_n(s, i + 1, if j > i + 1 { j - i - 1 } else { 0 }, inout ok)
+      if ok { push_utf8(inout out, cp) }
+      i = if j < s.len { j + 1 } else { j }
+      return
+    }
+    let mut ok = false
+    let cp = parse_hex_n(s, i, 4, inout ok)
+    if ok { push_utf8(inout out, cp); i = i + 4 } else { out.push_byte(117) }
+    return
+  }
+  out.push_byte(e)
+}
+
+fn hole_end(s: Slice<u8>, start: usize) -> usize {
+  let mut i = start
+  let mut depth: u32 = 1
+  while i < s.len {
+    let ch = s[i]
+    if ch == 123 { depth = depth + 1 }
+    else if ch == 125 {
+      depth = depth - 1
+      if depth == 0 { return i }
+    } else if ch == 34 || ch == 39 {
+      i = i + 1
+      while i < s.len && s[i] != ch && s[i] != 10 {
+        if s[i] == 92 { i = i + 1 }
+        i = i + 1
+      }
+    } else if ch == 96 {
+      i = i + 1
+      while i < s.len && s[i] != 96 {
+        if s[i] == 92 { i = i + 1 }
+        else if s[i] == 36 && i + 1 < s.len && s[i + 1] == 123 { i = hole_end(s, i + 2) }
+        i = i + 1
+      }
+    }
+    i = i + 1
+  }
+  i
+}
+
+fn match_punct(s: Slice<u8>, i: usize) -> usize {
+  if i >= s.len { return 0 }
+  let c0 = s[i]
+  let c1: u8 = if i + 1 < s.len { s[i + 1] } else { 0 }
+  let c2: u8 = if i + 2 < s.len { s[i + 2] } else { 0 }
+  let c3: u8 = if i + 3 < s.len { s[i + 3] } else { 0 }
+  // 4-char
+  if c0 == 62 && c1 == 62 && c2 == 62 && c3 == 61 { return 4 } // >>>=
+  // 3-char
+  if c0 == 46 && c1 == 46 && c2 == 46 { return 3 } // ...
+  if c0 == 42 && c1 == 42 && c2 == 61 { return 3 } // **=
+  if c0 == 60 && c1 == 60 && c2 == 61 { return 3 } // <<=
+  if c0 == 62 && c1 == 62 && c2 == 61 { return 3 } // >>=
+  if c0 == 62 && c1 == 62 && c2 == 62 { return 3 } // >>>
+  if c0 == 38 && c1 == 38 && c2 == 61 { return 3 } // &&=
+  if c0 == 124 && c1 == 124 && c2 == 61 { return 3 } // ||=
+  if c0 == 63 && c1 == 63 && c2 == 61 { return 3 } // ??=
+  if c0 == 46 && c1 == 46 && c2 == 61 { return 3 } // ..=
+  // 2-char
+  if c0 == 61 && c1 == 62 { return 2 } // =>
+  if c0 == 61 && c1 == 61 { return 2 } // ==
+  if c0 == 33 && c1 == 61 { return 2 } // !=
+  if c0 == 60 && c1 == 61 { return 2 } // <=
+  if c0 == 62 && c1 == 61 { return 2 } // >=
+  if c0 == 38 && c1 == 38 { return 2 } // &&
+  if c0 == 124 && c1 == 124 { return 2 } // ||
+  if c0 == 63 && c1 == 63 { return 2 } // ??
+  if c0 == 63 && c1 == 46 { return 2 } // ?.
+  if c0 == 43 && c1 == 61 { return 2 } // +=
+  if c0 == 45 && c1 == 61 { return 2 } // -=
+  if c0 == 42 && c1 == 61 { return 2 } // *=
+  if c0 == 47 && c1 == 61 { return 2 } // /=
+  if c0 == 37 && c1 == 61 { return 2 } // %=
+  if c0 == 38 && c1 == 61 { return 2 } // &=
+  if c0 == 124 && c1 == 61 { return 2 } // |=
+  if c0 == 94 && c1 == 61 { return 2 } // ^=
+  if c0 == 42 && c1 == 42 { return 2 } // **
+  if c0 == 60 && c1 == 60 { return 2 } // <<
+  if c0 == 62 && c1 == 62 { return 2 } // >>
+  if c0 == 46 && c1 == 46 { return 2 } // ..
+  // 1-char
+  if c0 == 40 || c0 == 41 || c0 == 91 || c0 == 93 || c0 == 123 || c0 == 125
+    || c0 == 44 || c0 == 46 || c0 == 58 || c0 == 59 || c0 == 63 || c0 == 33
+    || c0 == 43 || c0 == 45 || c0 == 42 || c0 == 47 || c0 == 37 || c0 == 60
+    || c0 == 62 || c0 == 61 || c0 == 38 || c0 == 124 || c0 == 94 || c0 == 126
+  { return 1 }
+  0
+}
+
+linear struct LexFrame {
+  depth: u32,
+  indents: Buf<u32>,
+}
+impl LexFrame { fn drop(move self) with { Alloc } { self.indents.free() } }
+
+fn frame_first_indent(fr: LexFrame) -> u32 {
+  if fr.indents.len > 0 { fr.indents[0] } else { 0 }
+}
+
+fn frame_last_indent(fr: LexFrame) -> u32 {
+  if fr.indents.len > 0 {
+    let idx = fr.indents.len - 1
+    if idx < fr.indents.len { return fr.indents[idx] }
+  }
+  0
+}
+
+fn last_is_nl(out: Buf<sa::STok>, start_off: usize) -> bool {
+  if out.len <= start_off { return false }
+  let idx = out.len - 1
+  idx < out.len && out[idx].kind == sa::ST_NL
+}
+
+pub fn lex_into(
+  src: Slice<u8>, line0: u32, nested: bool,
+  inout f: sa::SFileSrc, inout toks: Buf<sa::STok>, inout tparts: Buf<sa::STplPart>,
+) -> sa::SList with { Alloc } {
+  let tok_start = toks.len
+  let mut i: usize = 0
+  let mut line = line0
+  let mut frames = Buf<LexFrame>::new()
+  let mut init_ind = Buf<u32>::new(); init_ind.push(0)
+  let f0 = LexFrame { depth: if nested { 1 } else { 0 }, indents: init_ind }
+  frames.push(move f0)
+  let mut bol = !nested
+  let mut line_indent: u32 = 0
+
+  while i < src.len {
+    if bol {
+      let mut n: u32 = 0
+      let mut j = i
+      while j < src.len && (src[j] == 32 || src[j] == 9 || src[j] == 13) {
+        if src[j] == 9 { sa::f_err(inout f, line, "tab in indentation: indent with spaces") }
+        n = n + 1; j = j + 1
+      }
+      if j >= src.len { break }
+      if src[j] == 10 || (src[j] == 47 && j + 1 < src.len && src[j + 1] == 47) {
+        while j < src.len && src[j] != 10 { j = j + 1 }
+        i = j + 1; line = line + 1; continue
+      }
+      i = j
+      line_indent = n
+      while frames.len > 1 {
+        let fi = frames.len - 1
+        if fi >= frames.len { break }
+        if n > frame_first_indent(frames[fi]) { break }
+        let ilen = frames[fi].indents.len
+        match frames.pop() {
+          Some(fr) => { fr.drop() }
+          None => {}
+        }
+        if ilen == 1 && last_is_nl(toks, tok_start) { let _ = toks.pop() }
+        let mut d: usize = 1
+        while d < ilen {
+          toks.push(sa::STok { kind: sa::ST_DEDENT, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+          d = d + 1
+        }
+        if frames.len > 0 {
+          let fi2 = frames.len - 1
+          if fi2 < frames.len && frames[fi2].depth == 0 && !last_is_nl(toks, tok_start) {
+            toks.push(sa::STok { kind: sa::ST_NL, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+          }
+        }
+      }
+      bol = false
+      if frames.len > 0 {
+        let fi = frames.len - 1
+        if fi < frames.len && frames[fi].depth == 0 {
+          let top_ind = frame_last_indent(frames[fi])
+          if n > top_ind {
+            frames[fi].indents.push(n)
+            toks.push(sa::STok { kind: sa::ST_INDENT, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+          } else {
+            while n < frame_last_indent(frames[fi]) && frames[fi].indents.len > 1 {
+              let _ = frames[fi].indents.pop()
+              toks.push(sa::STok { kind: sa::ST_DEDENT, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+            }
+            if n != frame_last_indent(frames[fi]) {
+              sa::f_err(inout f, line, "indentation matches no enclosing block")
+              frames[fi].indents.push(n)
+            }
+          }
+        }
+      }
+      continue
+    }
+
+    let ch = src[i]
+    if ch == 10 {
+      let top_d = if frames.len > 0 {
+        let fi = frames.len - 1
+        if fi < frames.len { frames[fi].depth } else { 0 }
+      } else { 0 }
+      if top_d == 0 {
+        if toks.len > tok_start && !last_is_nl(toks, tok_start) {
+          toks.push(sa::STok { kind: sa::ST_NL, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+        }
+        bol = true
+      } else if !nested {
+        let mut n: u32 = 0
+        let mut j = i + 1
+        while j < src.len && (src[j] == 32 || src[j] == 13) { n = n + 1; j = j + 1 }
+        if j < src.len && src[j] != 10 && !(src[j] == 47 && j + 1 < src.len && src[j + 1] == 47) {
+          line_indent = n
+        }
+      }
+      i = i + 1; line = line + 1; continue
+    }
+    if ch == 32 || ch == 9 || ch == 13 { i = i + 1; continue }
+    if ch == 47 && i + 1 < src.len && src[i + 1] == 47 {
+      while i < src.len && src[i] != 10 { i = i + 1 }
+      continue
+    }
+
+    let l0 = line
+    let start = i
+    let mut tok_kind: u8 = sa::ST_EOF
+    let mut tok_text = sa::sstr_empty()
+    let mut tok_tpl = sa::slist_empty()
+
+    if ch == 114 && i + 2 < src.len && src[i + 1] == 35 && src[i + 2] == 34 {
+      i = i + 3
+      let mut sb = StrBuf::new()
+      let mut closed = false
+      while i < src.len {
+        if src[i] == 34 && i + 1 < src.len && src[i + 1] == 35 { closed = true; i = i + 2; break }
+        if src[i] == 10 { line = line + 1 }
+        sb.push_byte(src[i]); i = i + 1
+      }
+      if !closed { sa::f_err(inout f, l0, "string is not closed") }
+      tok_kind = sa::ST_STR; tok_text = sa::f_str(inout f, sb.as_slice()); sb.free()
+    } else if ch == 114 && i + 1 < src.len && src[i + 1] == 34 {
+      i = i + 2
+      let mut sb = StrBuf::new()
+      let mut closed = false
+      while i < src.len && src[i] != 10 {
+        if src[i] == 34 { closed = true; i = i + 1; break }
+        sb.push_byte(src[i]); i = i + 1
+      }
+      if !closed { sa::f_err(inout f, l0, "string is not closed") }
+      tok_kind = sa::ST_STR; tok_text = sa::f_str(inout f, sb.as_slice()); sb.free()
+    } else if sa::is_id_start(ch) {
+      while i < src.len && sa::is_id_char(src[i]) { i = i + 1 }
+      tok_kind = sa::ST_ID; tok_text = sa::f_str(inout f, src[start..i])
+    } else if is_digit(ch) {
+      if ch == 48 && i + 1 < src.len && (src[i + 1] == 120 || src[i + 1] == 88 || src[i + 1] == 98 || src[i + 1] == 66 || src[i + 1] == 111 || src[i + 1] == 79) {
+        i = i + 2
+        while i < src.len && is_hex(src[i]) { i = i + 1 }
+      } else {
+        while i < src.len && is_digit(src[i]) { i = i + 1 }
+        if i + 1 < src.len && src[i] == 46 && is_digit(src[i + 1]) {
+          i = i + 1
+          while i < src.len && is_digit(src[i]) { i = i + 1 }
+        }
+        if i < src.len && (src[i] == 101 || src[i] == 69) {
+          let mut j = i + 1
+          if j < src.len && (src[j] == 43 || src[j] == 45) { j = j + 1 }
+          if j < src.len && is_digit(src[j]) {
+            while j < src.len && is_digit(src[j]) { j = j + 1 }
+            i = j
+          }
+        }
+      }
+      if i < src.len && src[i] == 110 && !(i + 1 < src.len && sa::is_id_char(src[i + 1])) { i = i + 1 }
+      tok_kind = sa::ST_NUM; tok_text = sa::f_str(inout f, src[start..i])
+    } else if ch == 34 || ch == 39 {
+      i = i + 1
+      let mut sb = StrBuf::new()
+      let mut closed = false
+      while i < src.len {
+        let d = src[i]; i = i + 1
+        if d == ch { closed = true; break }
+        if d == 10 { break }
+        if d == 92 && i < src.len { unescape(src, inout i, inout sb) }
+        else { sb.push_byte(d) }
+      }
+      if !closed { sa::f_err(inout f, l0, "string is not closed") }
+      tok_kind = sa::ST_STR; tok_text = sa::f_str(inout f, sb.as_slice()); sb.free()
+    } else if ch == 96 {
+      i = i + 1
+      let mut local_parts = Buf<sa::STplPart>::new()
+      let mut sb = StrBuf::new()
+      let mut closed = false
+      while i < src.len {
+        let d = src[i]
+        if d == 96 { i = i + 1; closed = true; break }
+        if d == 92 && i + 1 < src.len { i = i + 1; unescape(src, inout i, inout sb); continue }
+        if d == 36 && i + 1 < src.len && src[i + 1] == 123 {
+          if sb.len() > 0 {
+            let sr = sa::f_str(inout f, sb.as_slice()); sb.clear()
+            local_parts.push(sa::STplPart { is_code: false, text: sr, tok_off: 0, tok_len: 0 })
+          }
+          let end = hole_end(src, i + 2)
+          let c_end = if end < src.len { end } else { src.len }
+          let code = if i + 2 <= c_end && c_end <= src.len { src[i + 2..c_end] } else { "" }
+          let mut nl_k: usize = 0
+          while nl_k < code.len { if code[nl_k] == 10 { line = line + 1 }; nl_k = nl_k + 1 }
+          // Sub-lex into a fresh tail of `toks`! Wait: we can't interleave into `toks` before our own ST_TPL token,
+          // so lex into a temporary `sub_toks` and append later — or even cleaner, keep `code` as SStr and sub-lex during parse!
+          let csr = sa::f_str(inout f, code)
+          local_parts.push(sa::STplPart { is_code: true, text: csr, tok_off: line, tok_len: 0 })
+          i = if end < src.len { end + 1 } else { src.len }
+          continue
+        }
+        if d == 10 { line = line + 1 }
+        sb.push_byte(d); i = i + 1
+      }
+      if !closed { sa::f_err(inout f, l0, "template string is not closed") }
+      if sb.len() > 0 {
+        let sr = sa::f_str(inout f, sb.as_slice())
+        local_parts.push(sa::STplPart { is_code: false, text: sr, tok_off: 0, tok_len: 0 })
+      }
+      sb.free()
+      let tp_off = tparts.len as u32
+      let mut k: usize = 0
+      while k < local_parts.len { tparts.push(local_parts[k]); k = k + 1 }
+      tok_kind = sa::ST_TPL
+      tok_tpl = sa::SList { off: tp_off, len: local_parts.len as u32 }
+      local_parts.free()
+    } else {
+      let plen = match_punct(src, i)
+      let pe = i + plen
+      if plen > 0 && i <= pe && pe <= src.len {
+        let ps = src[i..pe]
+        i = i + plen
+        if frames.len > 0 {
+          let fi = frames.len - 1
+          if fi < frames.len {
+            if dg::slice_eq(ps, "(") || dg::slice_eq(ps, "[") || dg::slice_eq(ps, "{") {
+              frames[fi].depth = frames[fi].depth + 1
+            } else if (dg::slice_eq(ps, ")") || dg::slice_eq(ps, "]") || dg::slice_eq(ps, "}")) && frames[fi].depth > 0 {
+              frames[fi].depth = frames[fi].depth - 1
+            }
+          }
+        }
+        tok_kind = sa::ST_P; tok_text = sa::f_str(inout f, ps)
+      } else {
+        let mut msg = StrBuf::new(); msg.push_str("unexpected character `"); msg.push_byte(ch); msg.push_byte(96)
+        sa::f_err(inout f, l0, msg.as_slice()); msg.free()
+        i = i + 1
+        continue
+      }
+    }
+
+    let is_arrow = tok_kind == sa::ST_P && dg::slice_eq(sa::f_slice(f, tok_text), "=>")
+    toks.push(sa::STok { kind: tok_kind, text: tok_text, tpl: tok_tpl, line: l0 })
+    if is_arrow && !nested {
+      let mut j = i
+      while j < src.len && (src[j] == 32 || src[j] == 13) { j = j + 1 }
+      if j >= src.len || src[j] == 10 || (src[j] == 47 && j + 1 < src.len && src[j + 1] == 47) {
+        let mut inds = Buf<u32>::new(); inds.push(line_indent)
+        let nf = LexFrame { depth: 0, indents: inds }
+        frames.push(move nf)
+      }
+    }
+  }
+
+  if !nested {
+    if toks.len > tok_start && !last_is_nl(toks, tok_start) {
+      toks.push(sa::STok { kind: sa::ST_NL, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+    }
+    while frames.len > 0 {
+      let fi = frames.len - 1
+      let ilen = if fi < frames.len { frames[fi].indents.len } else { 0 }
+      match frames.pop() {
+        Some(fr) => { fr.drop() }
+        None => {}
+      }
+      let mut d: usize = 1
+      while d < ilen {
+        toks.push(sa::STok { kind: sa::ST_DEDENT, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+        d = d + 1
+      }
+      if frames.len > 0 && !last_is_nl(toks, tok_start) {
+        toks.push(sa::STok { kind: sa::ST_NL, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+      }
+    }
+  }
+  frames.free()
+  toks.push(sa::STok { kind: sa::ST_EOF, text: sa::sstr_empty(), tpl: sa::slist_empty(), line: line })
+  sa::SList { off: tok_start as u32, len: (toks.len - tok_start) as u32 }
+}
+
+// ---- Parser ----

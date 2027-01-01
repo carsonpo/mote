@@ -1,0 +1,711 @@
+// compiler-fl/flate.fl — RFC 1951 DEFLATE + RFC 1952 gzip compressor.
+
+use "std/string.fl"
+
+const LEN_BASE: [29]u16 = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+  67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+const LEN_EXTRA: [29]u8 = [
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+const DIST_BASE: [30]u16 = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+  1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+const DIST_EXTRA: [30]u8 = [
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+const ORDER: [19]usize = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+const CHAIN_LEN: [10]usize = [4, 4, 8, 16, 32, 64, 128, 256, 1024, 4096]
+
+const MATCH_BIT: u32 = 0x8000_0000
+const WINDOW: usize = 32768
+const HASH_BITS: u32 = 15
+const NONE_POS: u32 = 0xFFFF_FFFF
+const BLOCK_SYMS: usize = 65536
+
+pub fn crc32(data: Slice<u8>) -> u32 {
+  let mut tab: [256]u32 = [0; 256]
+  let mut n: usize = 0
+  while n < 256 {
+    let mut c: u32 = n as u32
+    let mut k: u32 = 0
+    while k < 8 {
+      c = if (c & 1) != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 }
+      k = k + 1
+    }
+    tab[n] = c
+    n = n + 1
+  }
+  let mut c: u32 = 0xFFFF_FFFF
+  let mut i: usize = 0
+  while i < data.len {
+    let idx = ((c ^ (data[i] as u32)) & 255) as usize
+    c = tab[idx & 255] ^ (c >> 8)
+    i = i + 1
+  }
+  c ^ 0xFFFF_FFFF
+}
+
+fn len_code_of(l: usize) -> usize {
+  if l >= 258 { return 28 }
+  let mut c: usize = 0
+  while c < 28 {
+    let next_base = LEN_BASE[c + 1] as usize
+    if l < next_base { return c }
+    c = c + 1
+  }
+  27
+}
+
+fn clz32(x: u32) -> u32 {
+  if x == 0 { return 32 }
+  let mut v = x
+  let mut n: u32 = 0
+  if (v & 0xFFFF_0000) == 0 { n = n + 16; v = v << 16 }
+  if (v & 0xFF00_0000) == 0 { n = n + 8; v = v << 8 }
+  if (v & 0xF000_0000) == 0 { n = n + 4; v = v << 4 }
+  if (v & 0xC000_0000) == 0 { n = n + 2; v = v << 2 }
+  if (v & 0x8000_0000) == 0 { n = n + 1 }
+  n
+}
+
+fn dist_code(d: u32) -> usize {
+  if d <= 2 { return if d > 0 { (d - 1) as usize } else { 0 } }
+  let dm = d - 1
+  let n = 31 - clz32(dm)
+  let bit = (dm >> (n - 1)) & 1
+  (2 * n + bit) as usize
+}
+
+fn reverse_bits(code: u32, len: u8) -> u32 {
+  let mut v = code
+  let mut r: u32 = 0
+  let mut i: u8 = 0
+  while i < len {
+    r = (r << 1) | (v & 1)
+    v = v >> 1
+    i = i + 1
+  }
+  r
+}
+
+fn build_codes(lens: Slice<u8>) -> Buf<u16> with { Alloc } {
+  let mut count: [16]u32 = [0; 16]
+  let mut i: usize = 0
+  while i < lens.len {
+    let l = lens[i] as usize
+    if l < 16 { count[l] = count[l] + 1 }
+    i = i + 1
+  }
+  count[0] = 0
+  let mut next: [16]u32 = [0; 16]
+  let mut code: u32 = 0
+  let mut before: u32 = count[0]
+  let mut b: usize = 1
+  while b < 16 {
+    code = (code + before) << 1
+    next[b] = code
+    before = count[b]
+    b = b + 1
+  }
+  let mut out = Buf<u16>::zeros(lens.len)
+  i = 0
+  while i < lens.len && i < out.len {
+    let l = lens[i]
+    let lu = l as usize
+    if l > 0 && lu < 16 {
+      out[i] = reverse_bits(next[lu], l) as u16
+      next[lu] = next[lu] + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+linear struct Bits {
+  out: Buf<u8>,
+  acc: u64,
+  n: u32,
+}
+
+impl Bits {
+  fn drop(move self) with { Alloc } { self.out.free() }
+}
+
+fn bits_put(inout w: Bits, v: u32, n: u32) with { Alloc } {
+  w.acc = w.acc | ((v as u64) << (w.n as u64))
+  w.n = w.n + n
+  while w.n >= 8 {
+    w.out.push((w.acc & 255) as u8)
+    w.acc = w.acc >> 8
+    w.n = w.n - 8
+  }
+}
+
+fn bits_align(inout w: Bits) with { Alloc } {
+  if w.n > 0 {
+    w.out.push((w.acc & 255) as u8)
+    w.acc = 0
+    w.n = 0
+  }
+}
+
+struct Leaf {
+  freq: u32,
+  sym: usize,
+}
+
+fn leaf_gt(a: Leaf, b: Leaf) -> bool {
+  if a.freq != b.freq { return a.freq > b.freq }
+  a.sym > b.sym
+}
+
+fn build_lengths(freq: Slice<u32>, limit: usize) -> Buf<u8> with { Alloc } {
+  let mut leaves = Buf<Leaf>::new()
+  defer { leaves.free() }
+  let mut i: usize = 0
+  while i < freq.len {
+    if freq[i] > 0 { leaves.push(Leaf { freq: freq[i], sym: i }) }
+    i = i + 1
+  }
+  let mut spare: usize = 0
+  while leaves.len < 2 {
+    let mut has = false
+    let mut k: usize = 0
+    while k < leaves.len { if leaves[k].sym == spare { has = true; break }; k = k + 1 }
+    if !has { leaves.push(Leaf { freq: 1, sym: spare }) }
+    spare = spare + 1
+  }
+  // Shell sort
+  let mut gap = leaves.len / 2
+  while gap > 0 {
+    let mut si = gap
+    while si < leaves.len {
+      let x = leaves[si]
+      let mut j = si
+      while j >= gap {
+        let prev = j - gap
+        if prev < leaves.len && j < leaves.len && leaf_gt(leaves[prev], x) {
+          leaves[j] = leaves[prev]
+          j = prev
+        } else { break }
+      }
+      if j < leaves.len { leaves[j] = x }
+      si = si + 1
+    }
+    gap = gap / 2
+  }
+  let n = leaves.len
+  let m = 2 * n - 1
+  let mut weight = Buf<u64>::zeros(m)
+  let mut parent = Buf<usize>::zeros(m)
+  let mut depth = Buf<usize>::zeros(m)
+  defer { weight.free(); parent.free(); depth.free() }
+  i = 0
+  while i < n {
+    if i < weight.len { weight[i] = leaves[i].freq as u64 }
+    i = i + 1
+  }
+  let mut a: usize = 0
+  let mut b: usize = n
+  let mut k: usize = n
+  while k < m {
+    let mut c: usize = 0
+    while c < 2 {
+      let pick_a = a < n && (b >= k || (a < weight.len && b < weight.len && weight[a] <= weight[b]))
+      let x = if pick_a { let t = a; a = a + 1; t } else { let t = b; b = b + 1; t }
+      if x < weight.len && k < weight.len { weight[k] = weight[k] + weight[x] }
+      if x < parent.len { parent[x] = k }
+      c = c + 1
+    }
+    k = k + 1
+  }
+  if m >= 2 {
+    let mut dk = m - 2
+    while true {
+      if dk < parent.len {
+        let p = parent[dk]
+        if p < depth.len && dk < depth.len { depth[dk] = depth[p] + 1 }
+      }
+      if dk == 0 { break }
+      dk = dk - 1
+    }
+  }
+  let mut num = Buf<u32>::zeros(limit + 1)
+  defer { num.free() }
+  i = 0
+  while i < n {
+    if i < depth.len {
+      let d = if depth[i] > limit { limit } else { depth[i] }
+      if d < num.len { num[d] = num[d] + 1 }
+    }
+    i = i + 1
+  }
+  let mut total: u64 = 0
+  i = 1
+  while i <= limit {
+    if i < num.len { total = total + ((num[i] as u64) << ((limit - i) as u64)) }
+    i = i + 1
+  }
+  let lim_cap: u64 = (1 as u64) << (limit as u64)
+  while total > lim_cap {
+    if limit < num.len && num[limit] > 0 { num[limit] = num[limit] - 1 }
+    if limit > 1 {
+      let mut j = limit - 1
+      while j >= 1 {
+        if j < num.len && j + 1 < num.len && num[j] > 0 {
+          num[j] = num[j] - 1
+          num[j + 1] = num[j + 1] + 2
+          break
+        }
+        j = j - 1
+      }
+    }
+    total = total - 1
+  }
+  let mut lens = Buf<u8>::zeros(freq.len)
+  let mut at: usize = 0
+  let mut l = limit
+  while l >= 1 {
+    let cnt = if l < num.len { num[l] } else { 0 }
+    let mut r: u32 = 0
+    while r < cnt {
+      if at < leaves.len {
+        let sym = leaves[at].sym
+        if sym < lens.len { lens[sym] = l as u8 }
+      }
+      at = at + 1
+      r = r + 1
+    }
+    l = l - 1
+  }
+  lens
+}
+
+fn hash3(d: Slice<u8>, i: usize) -> usize {
+  if i >= d.len || i + 2 >= d.len { return 0 }
+  let b0 = d[i] as u32
+  let i1 = i + 1
+  let i2 = i + 2
+  let b1 = if i1 < d.len { d[i1] as u32 } else { 0 }
+  let b2 = if i2 < d.len { d[i2] as u32 } else { 0 }
+  let v: u32 = (b0 << 16) | (b1 << 8) | b2
+  let prod: u64 = (v as u64) * (0x9e37_79b1 as u64)
+  let p32: u32 = (prod & 0xFFFF_FFFF) as u32
+  (p32 >> (32 - HASH_BITS)) as usize
+}
+
+struct MatchRes {
+  len: usize,
+  dist: usize,
+}
+
+fn find_match(d: Slice<u8>, head: Slice<u32>, prev: Slice<u32>, chain: usize, i: usize) -> MatchRes {
+  if i + 3 > d.len { return MatchRes { len: 0, dist: 0 } }
+  let rem = d.len - i
+  let max = if rem < 258 { rem } else { 258 }
+  let mut best: usize = 2
+  let mut dist: usize = 0
+  let h = hash3(d, i)
+  let mut c: u32 = if h < head.len { head[h] } else { NONE_POS }
+  let mut left = chain
+  while c != NONE_POS && left > 0 {
+    let at = c as usize
+    if at >= i || i - at > WINDOW { break }
+    if at < d.len && i < d.len && at + best < d.len && i + best < d.len && d[at + best] == d[i + best] && d[at] == d[i] {
+      let mut l: usize = 0
+      while l < max && at + l < d.len && i + l < d.len && d[at + l] == d[i + l] {
+        l = l + 1
+      }
+      if l > best {
+        best = l
+        dist = i - at
+        if l == max { break }
+      }
+    }
+    let pi = at & (WINDOW - 1)
+    let next = if pi < prev.len { prev[pi] } else { NONE_POS }
+    if next != NONE_POS && next >= c { break }
+    c = next
+    left = left - 1
+  }
+  if dist == 0 || (best == 3 && dist > 4096) {
+    return MatchRes { len: 0, dist: 0 }
+  }
+  MatchRes { len: best, dist: dist }
+}
+
+fn insert_hash(d: Slice<u8>, inout head: Buf<u32>, inout prev: Buf<u32>, i: usize) {
+  if i + 3 <= d.len {
+    let h = hash3(d, i)
+    let pi = i & (WINDOW - 1)
+    if h < head.len && pi < prev.len {
+      prev[pi] = head[h]
+      head[h] = i as u32
+    }
+  }
+}
+
+struct RunPair {
+  code: u8,
+  extra: u8,
+}
+
+fn cost_of(lf: Slice<u32>, df: Slice<u32>, ll: Slice<u8>, dl: Slice<u8>, extra: u64) -> u64 {
+  let mut s = extra
+  let mut i: usize = 0
+  while i < lf.len && i < ll.len {
+    s = s + (lf[i] as u64) * (ll[i] as u64)
+    i = i + 1
+  }
+  i = 0
+  while i < df.len && i < dl.len {
+    s = s + (df[i] as u64) * (dl[i] as u64)
+    i = i + 1
+  }
+  s
+}
+
+fn emit_block(inout w: Bits, syms: Slice<u32>, raw: Slice<u8>, last: bool) with { Alloc } {
+  let mut lf = Buf<u32>::zeros(286)
+  let mut df = Buf<u32>::zeros(30)
+  defer { lf.free(); df.free() }
+  let mut extra: u64 = 0
+  let mut i: usize = 0
+  while i < syms.len {
+    let s = syms[i]
+    if (s & MATCH_BIT) == 0 {
+      let su = s as usize
+      if su < lf.len { lf[su] = lf[su] + 1 }
+    } else {
+      let lc = len_code_of(((s >> 16) & 0x1ff) as usize)
+      let dc = dist_code((s & 0xffff) + 1)
+      if 257 + lc < lf.len { lf[257 + lc] = lf[257 + lc] + 1 }
+      if dc < df.len { df[dc] = df[dc] + 1 }
+      if lc < 29 { extra = extra + (LEN_EXTRA[lc] as u64) }
+      if dc < 30 { extra = extra + (DIST_EXTRA[dc] as u64) }
+    }
+    i = i + 1
+  }
+  let idx256: usize = 256
+  if idx256 < lf.len { lf[idx256] = 1 }
+
+  let ll = build_lengths(lf.as_slice(), 15)
+  let dl = build_lengths(df.as_slice(), 15)
+  defer { ll.free(); dl.free() }
+
+  let mut nl: usize = 257
+  let mut k: usize = 286
+  while k > 257 {
+    let p = k - 1
+    if p < ll.len && ll[p] != 0 { nl = k; break }
+    k = k - 1
+  }
+  let mut nd: usize = 1
+  k = 30
+  while k > 1 {
+    let p = k - 1
+    if p < dl.len && dl[p] != 0 { nd = k; break }
+    k = k - 1
+  }
+
+  let mut all = Buf<u8>::with_cap(nl + nd)
+  defer { all.free() }
+  i = 0
+  while i < nl && i < ll.len { all.push(ll[i]); i = i + 1 }
+  i = 0
+  while i < nd && i < dl.len { all.push(dl[i]); i = i + 1 }
+
+  let mut runs = Buf<RunPair>::new()
+  defer { runs.free() }
+  k = 0
+  while k < all.len {
+    let v = all[k]
+    let mut n: usize = 1
+    while k + n < all.len && all[k + n] == v { n = n + 1 }
+    k = k + n
+    if v == 0 {
+      while n >= 11 {
+        let m = if n < 138 { n } else { 138 }
+        runs.push(RunPair { code: 18, extra: (m - 11) as u8 })
+        n = n - m
+      }
+      if n >= 3 {
+        runs.push(RunPair { code: 17, extra: (n - 3) as u8 })
+        n = 0
+      }
+    } else {
+      runs.push(RunPair { code: v, extra: 0 })
+      n = n - 1
+      while n >= 3 {
+        let m = if n < 6 { n } else { 6 }
+        runs.push(RunPair { code: 16, extra: (m - 3) as u8 })
+        n = n - m
+      }
+    }
+    let mut r: usize = 0
+    while r < n { runs.push(RunPair { code: v, extra: 0 }); r = r + 1 }
+  }
+
+  let mut cf = Buf<u32>::zeros(19)
+  defer { cf.free() }
+  i = 0
+  while i < runs.len {
+    let c = runs[i].code as usize
+    if c < cf.len { cf[c] = cf[c] + 1 }
+    i = i + 1
+  }
+  let cl = build_lengths(cf.as_slice(), 7)
+  defer { cl.free() }
+
+  let mut nc: usize = 4
+  k = 19
+  while k > 4 {
+    let p = k - 1
+    if p < 19 {
+      let ord = ORDER[p]
+      if ord < cl.len && cl[ord] != 0 { nc = k; break }
+    }
+    k = k - 1
+  }
+
+  let mut head_bits: u64 = 14 + 3 * (nc as u64)
+  i = 0
+  while i < runs.len {
+    let c = runs[i].code as usize
+    if c < cl.len { head_bits = head_bits + (cl[c] as u64) }
+    if c == 16 { head_bits = head_bits + 2 }
+    else if c == 17 { head_bits = head_bits + 3 }
+    else if c == 18 { head_bits = head_bits + 7 }
+    i = i + 1
+  }
+  let dynamic = head_bits + cost_of(lf.as_slice(), df.as_slice(), ll.as_slice(), dl.as_slice(), extra)
+
+  let mut fl = Buf<u8>::zeros(288)
+  let mut fd = Buf<u8>::zeros(30)
+  defer { fl.free(); fd.free() }
+  i = 0
+  while i < 288 && i < fl.len {
+    if i < 144 { fl[i] = 8 }
+    else if i < 256 { fl[i] = 9 }
+    else if i < 280 { fl[i] = 7 }
+    else { fl[i] = 8 }
+    i = i + 1
+  }
+  i = 0
+  while i < 30 && i < fd.len { fd[i] = 5; i = i + 1 }
+  let fixed = cost_of(lf.as_slice(), df.as_slice(), fl.slice(0, 286), fd.as_slice(), extra)
+
+  let nchunks: u64 = if raw.len == 0 { 1 } else { ((raw.len as u64) + 65534) / 65535 }
+  let stored: u64 = ((raw.len as u64) + 5 * nchunks) * 8
+  let min_dyn_fix = if dynamic < fixed { dynamic } else { fixed }
+
+  if stored < min_dyn_fix {
+    if raw.len == 0 {
+      bits_put(inout w, if last { 1 } else { 0 }, 3)
+      bits_align(inout w)
+      w.out.push(0); w.out.push(0); w.out.push(255); w.out.push(255)
+      return
+    }
+    let mut off: usize = 0
+    while off < raw.len {
+      let rem = raw.len - off
+      let clen = if rem < 65535 { rem } else { 65535 }
+      let is_last = last && (off + clen == raw.len)
+      bits_put(inout w, if is_last { 1 } else { 0 }, 3)
+      bits_align(inout w)
+      let l16 = clen as u16
+      let n16 = l16 ^ 0xFFFF
+      w.out.push((l16 & 255) as u8); w.out.push((l16 >> 8) as u8)
+      w.out.push((n16 & 255) as u8); w.out.push((n16 >> 8) as u8)
+      if off + clen <= raw.len { w.out.extend_slice(raw[off..(off + clen)]) }
+      off = off + clen
+    }
+    return
+  }
+
+  let use_fixed = fixed <= dynamic
+  let mut use_ll = Buf<u8>::new()
+  let mut use_dl = Buf<u8>::new()
+  defer { use_ll.free(); use_dl.free() }
+  if use_fixed {
+    bits_put(inout w, (if last { 1 } else { 0 }) | 2, 3)
+    use_ll.extend_slice(fl.as_slice())
+    use_dl.extend_slice(fd.as_slice())
+  } else {
+    bits_put(inout w, (if last { 1 } else { 0 }) | 4, 3)
+    bits_put(inout w, (nl - 257) as u32, 5)
+    bits_put(inout w, (nd - 1) as u32, 5)
+    bits_put(inout w, (nc - 4) as u32, 4)
+    i = 0
+    while i < nc && i < 19 {
+      let ord = ORDER[i]
+      let cv = if ord < cl.len { cl[ord] as u32 } else { 0 }
+      bits_put(inout w, cv, 3)
+      i = i + 1
+    }
+    let cc = build_codes(cl.as_slice())
+    defer { cc.free() }
+    i = 0
+    while i < runs.len {
+      let c = runs[i].code as usize
+      let x = runs[i].extra as u32
+      if c < cc.len && c < cl.len {
+        bits_put(inout w, cc[c] as u32, cl[c] as u32)
+      }
+      if c == 16 { bits_put(inout w, x, 2) }
+      else if c == 17 { bits_put(inout w, x, 3) }
+      else if c == 18 { bits_put(inout w, x, 7) }
+      i = i + 1
+    }
+    use_ll.extend_slice(ll.as_slice())
+    use_dl.extend_slice(dl.as_slice())
+  }
+
+  let lc = build_codes(use_ll.as_slice())
+  let dc = build_codes(use_dl.as_slice())
+  defer { lc.free(); dc.free() }
+  i = 0
+  while i < syms.len {
+    let s = syms[i]
+    if (s & MATCH_BIT) == 0 {
+      let su = s as usize
+      if su < lc.len && su < use_ll.len {
+        bits_put(inout w, lc[su] as u32, use_ll[su] as u32)
+      }
+    } else {
+      let len = (s >> 16) & 0x1ff
+      let dist = (s & 0xffff) + 1
+      let c = len_code_of(len as usize)
+      let lit_idx = 257 + c
+      if lit_idx < lc.len && lit_idx < use_ll.len {
+        bits_put(inout w, lc[lit_idx] as u32, use_ll[lit_idx] as u32)
+      }
+      if c < 29 {
+        bits_put(inout w, len - (LEN_BASE[c] as u32), LEN_EXTRA[c] as u32)
+      }
+      let dci = dist_code(dist)
+      if dci < dc.len && dci < use_dl.len {
+        bits_put(inout w, dc[dci] as u32, use_dl[dci] as u32)
+      }
+      if dci < 30 {
+        bits_put(inout w, dist - (DIST_BASE[dci] as u32), DIST_EXTRA[dci] as u32)
+      }
+    }
+    i = i + 1
+  }
+  if idx256 < lc.len && idx256 < use_ll.len {
+    bits_put(inout w, lc[idx256] as u32, use_ll[idx256] as u32)
+  }
+}
+
+pub fn deflate(data: Slice<u8>, level: u32) -> Buf<u8> with { Alloc } {
+  let mut w = Bits { out: BufU8::with_cap(data.len / 2 + 64), acc: 0, n: 0 }
+  let lv = if level > 9 { 9 } else { level as usize }
+  let chain = if lv < 10 { CHAIN_LEN[lv] } else { 4096 }
+  let lazy: usize = if level >= 4 { 258 } else { 0 }
+  let mut head = Buf<u32>::with_cap(1 << HASH_BITS)
+  let mut hi: usize = 0
+  while hi < (1 << HASH_BITS) { head.push(NONE_POS); hi = hi + 1 }
+  let mut prev = Buf<u32>::with_cap(WINDOW)
+  let mut pi: usize = 0
+  while pi < WINDOW { prev.push(NONE_POS); pi = pi + 1 }
+  let mut syms = Buf<u32>::with_cap(if data.len + 1 < BLOCK_SYMS { data.len + 1 } else { BLOCK_SYMS })
+  defer { head.free(); prev.free(); syms.free() }
+
+  let mut i: usize = 0
+  let mut start: usize = 0
+  let mut has_found = false
+  let mut found_len: usize = 0
+  let mut found_dist: usize = 0
+
+  while i < data.len {
+    if syms.len >= BLOCK_SYMS {
+      if start <= i && i <= data.len {
+        emit_block(inout w, syms.as_slice(), data[start..i], false)
+      }
+      syms.clear()
+      start = i
+    }
+    let m = if has_found {
+      has_found = false
+      MatchRes { len: found_len, dist: found_dist }
+    } else {
+      find_match(data, head.as_slice(), prev.as_slice(), chain, i)
+    }
+    insert_hash(data, inout head, inout prev, i)
+    if m.len < 3 {
+      syms.push(data[i] as u32)
+      i = i + 1
+      continue
+    }
+    if m.len < lazy && i + 1 < data.len {
+      let next = find_match(data, head.as_slice(), prev.as_slice(), chain, i + 1)
+      if next.len > m.len {
+        syms.push(data[i] as u32)
+        i = i + 1
+        has_found = true
+        found_len = next.len
+        found_dist = next.dist
+        continue
+      }
+    }
+    syms.push(MATCH_BIT | ((m.len as u32) << 16) | ((m.dist as u32) - 1))
+    let mut k: usize = 1
+    while k < m.len {
+      insert_hash(data, inout head, inout prev, i + k)
+      k = k + 1
+    }
+    i = i + m.len
+  }
+  if start <= data.len {
+    emit_block(inout w, syms.as_slice(), data[start..data.len], true)
+  }
+  bits_align(inout w)
+  let mut res = BufU8::with_cap(w.out.len)
+  res.extend_slice(w.out.as_slice())
+  w.drop()
+  res
+}
+
+pub fn zlib(data: Slice<u8>, level: u32) -> Buf<u8> with { Alloc } {
+  let def = deflate(data, level)
+  let mut out = BufU8::with_cap(def.len + 6)
+  out.push(0x78); out.push(0x9c)
+  out.extend_slice(def.as_slice())
+  def.free()
+  let mut a: u32 = 1
+  let mut b: u32 = 0
+  let mut i: usize = 0
+  while i < data.len {
+    a = (a + (data[i] as u32)) % 65521
+    b = (b + a) % 65521
+    i = i + 1
+  }
+  out.push(((b >> 8) & 255) as u8); out.push((b & 255) as u8)
+  out.push(((a >> 8) & 255) as u8); out.push((a & 255) as u8)
+  out
+}
+
+pub fn gzip(data: Slice<u8>, level: u32) -> Buf<u8> with { Alloc } {
+  let def = deflate(data, level)
+  let mut out = BufU8::with_cap(def.len + 18)
+  out.push(0x1f); out.push(0x8b); out.push(8); out.push(0)
+  out.push(0); out.push(0); out.push(0); out.push(0)
+  out.push(0); out.push(255)
+  out.extend_slice(def.as_slice())
+  def.free()
+  let c = crc32(data)
+  out.push((c & 255) as u8)
+  out.push(((c >> 8) & 255) as u8)
+  out.push(((c >> 16) & 255) as u8)
+  out.push(((c >> 24) & 255) as u8)
+  let n = (data.len as u32)
+  out.push((n & 255) as u8)
+  out.push(((n >> 8) & 255) as u8)
+  out.push(((n >> 16) & 255) as u8)
+  out.push(((n >> 24) & 255) as u8)
+  out
+}

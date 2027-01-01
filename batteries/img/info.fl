@@ -1,0 +1,427 @@
+// Image metadata & EXIF JSON inspector.
+
+use "pkg:rt/num.fl"
+use "./base.fl" as base
+use "pkg:rt/chars.fl" as ch
+use "./color.fl" as color
+use "./tiff_ifd.fl" as tifd
+use "./tiff.fl" as tiff
+use "./png.fl" as png
+use "./jpeg.fl" as jpeg
+use "./gif.fl" as gif
+use "./bmp.fl" as bmp
+use "./webp.fl" as webp
+use "./codec.fl" as codec
+
+fn j_key(inout out: Buf<u8>, k: Slice<u8>) with { Alloc } {
+  if out.len > 0 {
+    let last = out.len - 1
+    if last < out.len && out[last] != 123 { out.push(44) }
+  }
+  out.push(34)
+  out.extend_slice(k)
+  out.extend_slice("\":")
+}
+
+fn j_raw(inout out: Buf<u8>, k: Slice<u8>, v: Slice<u8>) with { Alloc } {
+  j_key(inout out, k)
+  out.extend_slice(v)
+}
+
+fn j_flag(inout out: Buf<u8>, k: Slice<u8>, v: bool) with { Alloc } {
+  j_raw(inout out, k, if v { "true" } else { "false" })
+}
+
+fn j_text(inout out: Buf<u8>, k: Slice<u8>, v: Slice<u8>) with { Alloc } {
+  j_key(inout out, k)
+  out.push(34)
+  let mut end = v.len
+  let mut i: usize = 0
+  while i < v.len {
+    if v[i] == 0 { end = i; break }
+    i = i + 1
+  }
+  let sub = v[0..end]
+  let shown = if ch::valid_utf8(sub) { ch::trim(sub) } else { "" }
+  let mut at: usize = 0
+  while at < shown.len {
+    let c = ch::char_at(shown, at)
+    let next = at + c.len
+    if next <= at || next > shown.len { break }
+    // (Not the control characters.)
+    if c.cp >= 32 && !(c.cp >= 127 && c.cp < 160) {
+      if c.cp == 34 || c.cp == 92 { out.push(92) }
+      out.extend_slice(shown[at..next])
+    }
+    at = next
+  }
+  // (Not UTF-8: the plain letters of it.)
+  if shown.len == 0 {
+    let mut j: usize = 0
+    while j < sub.len {
+      let c = sub[j]
+      if c >= 32 && c < 127 && c != 34 && c != 92 { out.push(c) }
+      j = j + 1
+    }
+    while out.len > 0 {
+      let last = out.len - 1
+      if last < out.len && out[last] == 32 { let _ = out.pop() } else { break }
+    }
+  }
+  out.push(34)
+}
+
+fn push_u64_padded(inout out: Buf<u8>, n_in: u64, least: usize) with { Alloc } {
+  let mut buf: [20]u8 = [48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48]
+  let mut n = n_in
+  let mut i: usize = 20
+  while (n > 0 || (20 - i) < least) && i > 0 {
+    i = i - 1
+    buf[i] = (48 + (n % 10)) as u8
+    n = n / 10
+  }
+  while i < 20 {
+    out.push(buf[i])
+    i = i + 1
+  }
+}
+
+fn j_num(inout out: Buf<u8>, k: Slice<u8>, v_in: f64) with { Alloc } {
+  j_key(inout out, k)
+  let mut v = if v_in - v_in == 0.0 { v_in } else { 0.0 }
+  if v < 0.0 {
+    out.push(45)
+    v = -v
+  }
+  if v > 1e15 { v = 1e15 }
+  let mut whole = sat_u64(v)
+  let mut part = sat_u64((v - (whole as f64)) * 1e9 + 0.5)
+  if part >= 1000000000 {
+    whole = whole + 1
+    part = 0
+  }
+  push_u64_padded(inout out, whole, 1)
+  if part > 0 {
+    out.push(46)
+    push_u64_padded(inout out, part, 9)
+    while out.len > 0 {
+      let last = out.len - 1
+      if last < out.len && out[last] == 48 { let _ = out.pop() } else { break }
+    }
+  }
+}
+
+fn find_entry(es: Slice<tifd::Entry>, tag: u16) -> Option<tifd::Entry> {
+  let mut i: usize = 0
+  while i < es.len {
+    if es[i].tag == tag { return Option::Some(es[i]) }
+    i = i + 1
+  }
+  Option::None
+}
+
+fn exif_text(inout out: Buf<u8>, k: Slice<u8>, blk: Slice<u8>, es: Slice<tifd::Entry>, tag: u16) with { Alloc } {
+  if let Option::Some(e) = find_entry(es, tag) {
+    if e.kind == 2 {
+      j_text(inout out, k, tifd::entry_raw(blk, e))
+      return
+    }
+  }
+  j_text(inout out, k, "")
+}
+
+fn exif_num(blk: Slice<u8>, le: bool, es: Slice<tifd::Entry>, tag: u16, idx: usize) -> f64 {
+  match find_entry(es, tag) {
+    Option::Some(e) => tifd::entry_num(blk, le, e, idx),
+    Option::None => 0.0,
+  }
+}
+
+struct PlaceRes {
+  ok: bool,
+  val: f64,
+}
+
+fn exif_place(blk: Slice<u8>, le: bool, gps: Slice<tifd::Entry>, tag: u16, side_tag: u16, minus: u8) -> PlaceRes {
+  if let Option::Some(e) = find_entry(gps, tag) {
+    if e.count >= 3 {
+      let v = tifd::entry_num(blk, le, e, 0)
+        + tifd::entry_num(blk, le, e, 1) / 60.0
+        + tifd::entry_num(blk, le, e, 2) / 3600.0
+      let mut south = false
+      if let Option::Some(se) = find_entry(gps, side_tag) {
+        let raw = tifd::entry_raw(blk, se)
+        if raw.len > 0 && raw[0] == minus { south = true }
+      }
+      return PlaceRes { ok: true, val: if south { -v } else { v } }
+    }
+  }
+  PlaceRes { ok: false, val: 0.0 }
+}
+
+fn write_exif(inout out: Buf<u8>, has_blk: bool, blk: Slice<u8>) with { Alloc } {
+  j_key(inout out, "exif")
+  out.push(123)
+  let t = if has_blk { tifd::open(blk) } else { tifd::Tiff { ok: false, le: true, first: 0 } }
+  let first = if t.ok { tifd::entries(blk, t.le, t.first) } else { tifd::Entries { list: Buf<tifd::Entry>::new(), next: 0 } }
+  let mut cam_ifd: usize = 0
+  let mut gps_ifd: usize = 0
+  let mut has_cam = false
+  let mut has_gps = false
+  if t.ok {
+    if let Option::Some(e) = find_entry(first.list.as_slice(), 34665) { cam_ifd = tifd::entry_int(blk, t.le, e, 0); has_cam = true }
+    if let Option::Some(e) = find_entry(first.list.as_slice(), 34853) { gps_ifd = tifd::entry_int(blk, t.le, e, 0); has_gps = true }
+  }
+  let cam = if has_cam { tifd::entries(blk, t.le, cam_ifd) } else { tifd::Entries { list: Buf<tifd::Entry>::new(), next: 0 } }
+  let gps = if has_gps { tifd::entries(blk, t.le, gps_ifd) } else { tifd::Entries { list: Buf<tifd::Entry>::new(), next: 0 } }
+
+  let fl = first.list.as_slice()
+  let cl = cam.list.as_slice()
+  let gl = gps.list.as_slice()
+  exif_text(inout out, "make", blk, fl, 271)
+  exif_text(inout out, "model", blk, fl, 272)
+  exif_text(inout out, "lens", blk, cl, 42036)
+  exif_text(inout out, "software", blk, fl, 305)
+  exif_text(inout out, "artist", blk, fl, 315)
+  exif_text(inout out, "copyright", blk, fl, 33432)
+  if let Option::Some(_) = find_entry(cl, 36867) {
+    exif_text(inout out, "taken", blk, cl, 36867)
+  } else {
+    exif_text(inout out, "taken", blk, fl, 306)
+  }
+  j_num(inout out, "iso", exif_num(blk, t.le, cl, 34855, 0))
+  j_num(inout out, "exposure", exif_num(blk, t.le, cl, 33434, 0))
+  j_num(inout out, "aperture", exif_num(blk, t.le, cl, 33437, 0))
+  j_num(inout out, "focal", exif_num(blk, t.le, cl, 37386, 0))
+  j_num(inout out, "focal35", exif_num(blk, t.le, cl, 41989, 0))
+  j_num(inout out, "bias", exif_num(blk, t.le, cl, 37380, 0))
+  j_flag(inout out, "flash", ((sat_u32(exif_num(blk, t.le, cl, 37385, 0))) & 1) == 1)
+  if t.ok {
+    let lat = exif_place(blk, t.le, gl, 2, 1, 83)
+    let lon = exif_place(blk, t.le, gl, 4, 3, 87)
+    if lat.ok && lon.ok {
+      j_num(inout out, "lat", lat.val)
+      j_num(inout out, "lon", lon.val)
+    } else {
+      j_raw(inout out, "lat", "null")
+      j_raw(inout out, "lon", "null")
+    }
+    if let Option::Some(_) = find_entry(gl, 6) {
+      let sign: f64 = if exif_num(blk, t.le, gl, 5, 0) == 1.0 { -1.0 } else { 1.0 }
+      j_num(inout out, "alt", exif_num(blk, t.le, gl, 6, 0) * sign)
+    } else {
+      j_raw(inout out, "alt", "null")
+    }
+  } else {
+    j_raw(inout out, "lat", "null")
+    j_raw(inout out, "lon", "null")
+    j_raw(inout out, "alt", "null")
+  }
+  out.push(125)
+}
+
+struct HeifInfo {
+  ok: bool,
+  is_avif: bool,
+  w: usize,
+  h: usize,
+}
+
+fn brand_has(brands: Slice<u8>, tag: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i + 4 <= brands.len {
+    if base::slice_eq(brands[i..(i + 4)], tag) { return true }
+    i = i + 4
+  }
+  false
+}
+
+fn be32(d: Slice<u8>, at: usize) -> usize {
+  match base::rd_u32_be(d, at) { Option::Some(v) => v as usize, Option::None => 0 }
+}
+
+fn parse_heif(d: Slice<u8>) -> HeifInfo {
+  if d.len < 12 || !base::slice_eq(d[4..8], "ftyp") {
+    return HeifInfo { ok: false, is_avif: false, w: 0, h: 0 }
+  }
+  let mut box_end: usize = 0
+  match base::rd_u32_be(d, 0) {
+    Option::Some(v) => { box_end = base::min_usize(v as usize, d.len) },
+    Option::None => { return HeifInfo { ok: false, is_avif: false, w: 0, h: 0 } },
+  }
+  if box_end < 8 { return HeifInfo { ok: false, is_avif: false, w: 0, h: 0 } }
+  let brands = d[8..box_end]
+  let mut is_avif = false
+  if brand_has(brands, "avif") || brand_has(brands, "avis") {
+    is_avif = true
+  } else if !(brand_has(brands, "heic") || brand_has(brands, "heix") || brand_has(brands, "mif1")
+    || brand_has(brands, "msf1") || brand_has(brands, "hevc")) {
+    return HeifInfo { ok: false, is_avif: false, w: 0, h: 0 }
+  }
+  let lim = base::min_usize(d.len, 1048576)
+  let mut bw: usize = 0
+  let mut bh: usize = 0
+  let mut at: usize = 0
+  while at + 16 < lim && at + 16 <= d.len && at <= d.len && at + 4 <= d.len {
+    if d.load_u32_le(at) == 0x65707369 {
+      let w = be32(d, at + 8)
+      let h = be32(d, at + 12)
+      // (As 32 bits have it.)
+      if ((w * h) & 0xffffffff) > ((bw * bh) & 0xffffffff) { bw = w; bh = h }
+    }
+    at = at + 1
+  }
+  // A clean aperture says how much of that is the picture: width and height as fractions.
+  at = 0
+  while at + 24 < lim && at + 24 <= d.len && at <= d.len && at + 4 <= d.len {
+    if d.load_u32_le(at) == 0x70616c63 {
+      let wd = base::max_usize(be32(d, at + 8), 1)
+      let hd = base::max_usize(be32(d, at + 16), 1)
+      let cw = if wd > 0 { be32(d, at + 4) / wd } else { 0 }
+      let ch = if hd > 0 { be32(d, at + 12) / hd } else { 0 }
+      if cw > 0 && ch > 0 && cw <= bw && ch <= bh { bw = cw; bh = ch }
+      break
+    }
+    at = at + 1
+  }
+  HeifInfo { ok: true, is_avif: is_avif, w: bw, h: bh }
+}
+
+pub fn info(d: Slice<u8>, inout out: Buf<u8>) -> u32 with { Alloc, Unsafe, Ffi } {
+  let mut meta = base::meta_new()
+  let fmt = codec::format(d)
+  let mut name_id: u8 = 0 // 1 png, 2 jpeg, 3 gif, 4 bmp, 5 webp, 6 tiff, 7 raw, 8 avif, 9 heic
+  let mut w: usize = 0
+  let mut h: usize = 0
+  let mut depth: usize = 8
+  let mut alpha = false
+  let mut frames: usize = 1
+  let mut own = true
+  let mut preview = false
+  let mut has_blk = false
+  let mut blk_off: usize = 0
+  let mut blk_len: usize = 0
+
+  if fmt == base::FMT_PNG {
+    let hd = png::head(d, inout meta)
+    if hd.err != base::ERR_OK { return hd.err }
+    name_id = 1; w = hd.w; h = hd.h
+    depth = if hd.depth == 16 { 16 } else { 8 }
+    alpha = hd.alpha
+    has_blk = hd.has_exif; blk_off = hd.exif_off; blk_len = hd.exif_len
+  } else if fmt == base::FMT_JPEG {
+    let ji = jpeg::info(d, inout meta)
+    if ji.err != base::ERR_OK { return ji.err }
+    name_id = 2; w = ji.w; h = ji.h
+    has_blk = ji.has_exif; blk_off = ji.exif_off; blk_len = ji.exif_len
+  } else if fmt == base::FMT_GIF {
+    let gi = gif::info(d)
+    if gi.err != base::ERR_OK { return gi.err }
+    name_id = 3; w = gi.w; h = gi.h; alpha = gi.clear; frames = gi.frames
+  } else if fmt == base::FMT_BMP {
+    let bi = bmp::info(d)
+    if bi.err != base::ERR_OK { return bi.err }
+    name_id = 4; w = bi.w; h = bi.h; alpha = bi.alpha
+  } else if fmt == base::FMT_WEBP {
+    let p = webp::parts(d)
+    if p.err != base::ERR_OK { return p.err }
+    if p.has_icc && p.icc_off + p.icc_len <= d.len {
+      base::meta_set_icc(inout meta, d[p.icc_off..(p.icc_off + p.icc_len)])
+    }
+    if p.has_exif && p.exif_off + p.exif_len <= d.len {
+      let turn = tifd::orientation(d[p.exif_off..(p.exif_off + p.exif_len)])
+      meta.turn = if turn == 0 { 1 } else { turn }
+      has_blk = true; blk_off = p.exif_off; blk_len = p.exif_len
+    }
+    name_id = 5; w = p.w; h = p.h; alpha = p.alpha
+    own = p.has_lossless && !p.moving
+  } else if fmt == base::FMT_TIFF {
+    let t = tifd::open(d)
+    if !t.ok { return base::ERR_DAMAGED }
+    let dir = tifd::parse_dir(d, t.le, t.first)
+    meta.turn = dir.turn
+    if dir.has_icc && dir.icc_off + dir.icc_len <= d.len {
+      base::meta_set_icc(inout meta, d[dir.icc_off..(dir.icc_off + dir.icc_len)])
+    }
+    has_blk = true; blk_off = 0; blk_len = d.len
+    name_id = 6; w = dir.w; h = dir.h
+    depth = if dir.bits >= 16 { 16 } else { 8 }
+    alpha = tifd::dir_alpha(dir)
+  } else if fmt == base::FMT_RAW {
+    let ph = tiff::preview_of(d)
+    if ph.err != base::ERR_OK { return ph.err }
+    if ph.is_jpeg {
+      let je = ph.jpeg_off + ph.jpeg_len
+      if ph.jpeg_off <= d.len && je >= ph.jpeg_off && je <= d.len {
+        let ji = jpeg::info(d[ph.jpeg_off..je], inout meta)
+        if ji.err != base::ERR_OK { return ji.err }
+        w = ji.w; h = ji.h
+        if ji.has_exif {
+          has_blk = true; blk_off = ph.jpeg_off + ji.exif_off; blk_len = ji.exif_len
+        }
+      }
+    } else {
+      let t = tifd::open(d)
+      if t.ok {
+        let dir = tifd::parse_dir(d, t.le, ph.dir_ifd)
+        if dir.has_icc && dir.icc_off + dir.icc_len <= d.len {
+          base::meta_set_icc(inout meta, d[dir.icc_off..(dir.icc_off + dir.icc_len)])
+        }
+        w = dir.w; h = dir.h
+      }
+    }
+    let t = tifd::open(d)
+    if t.ok {
+      has_blk = true; blk_off = 0; blk_len = d.len
+      if meta.turn <= 1 {
+        let d0 = tifd::parse_dir(d, t.le, t.first)
+        meta.turn = d0.turn
+      }
+    }
+    name_id = 7; preview = true
+  } else {
+    let hf = parse_heif(d)
+    if !hf.ok { return base::ERR_UNKNOWN }
+    name_id = if hf.is_avif { 8 } else { 9 }
+    w = hf.w; h = hf.h; own = false
+  }
+
+  if meta.turn >= 5 {
+    let tmp = w; w = h; h = tmp
+  }
+  out.push(123)
+  let fmt_name = if name_id == 1 { "png" }
+    else if name_id == 2 { "jpeg" }
+    else if name_id == 3 { "gif" }
+    else if name_id == 4 { "bmp" }
+    else if name_id == 5 { "webp" }
+    else if name_id == 6 { "tiff" }
+    else if name_id == 7 { "raw" }
+    else if name_id == 8 { "avif" }
+    else { "heic" }
+  j_text(inout out, "format", fmt_name)
+  j_num(inout out, "width", w as f64)
+  j_num(inout out, "height", h as f64)
+  j_num(inout out, "depth", depth as f64)
+  j_flag(inout out, "alpha", alpha)
+  j_num(inout out, "frames", frames as f64)
+  if meta.has_icc {
+    let mut sp_name = Buf<u8>::new()
+    color::name(meta.icc.as_slice(), inout sp_name)
+    j_text(inout out, "space", sp_name.as_slice())
+    sp_name.free()
+  } else {
+    j_text(inout out, "space", base::space_name_bytes(meta.space_id))
+  }
+  j_num(inout out, "orientation", meta.turn as f64)
+  j_flag(inout out, "own", own)
+  j_flag(inout out, "preview", preview)
+  let blk_end = blk_off + blk_len
+  if has_blk && blk_off <= d.len && blk_end >= blk_off && blk_end <= d.len {
+    write_exif(inout out, true, d[blk_off..blk_end])
+  } else {
+    write_exif(inout out, false, d[0..0])
+  }
+  out.push(125)
+  base::ERR_OK
+}

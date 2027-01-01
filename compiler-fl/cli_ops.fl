@@ -1,0 +1,1045 @@
+// compiler-fl/cli_ops.fl — CLI operations: error reporting, snapshot restore,
+// `--against` cross-program checks, `--to postgres` migration, static page drawing,
+// and `--check dir` reproducible build verification.
+
+use "std/string.fl"
+use "std/fs.fl"
+use "std/env.fl"
+use "std/io.fl"
+use "std/net.fl"
+use "std/process.fl"
+use "std/hash.fl"
+use "flate.fl" as fl
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "model_diff.fl" as md
+use "api_json.fl" as aj
+use "api_desc.fl" as ad
+use "ops.fl" as ops
+use "policy.fl" as pol
+use "build_load.fl" as bl
+use "build_types.fl" as bt
+use "build.fl" as bd
+use "why.fl" as wy
+
+pub fn println_out(s: Slice<u8>) with { Alloc, Fs, Ffi } {
+  let _ = stdout_write_all(s)
+  let _ = stdout_write_all("\n")
+}
+
+pub fn print_out(s: Slice<u8>) with { Alloc, Fs, Ffi } {
+  let _ = stdout_write_all(s)
+}
+
+pub fn eprintln_out(s: Slice<u8>) with { Alloc, Fs, Ffi } {
+  let _ = stderr_write_all(s)
+  let _ = stderr_write_all("\n")
+}
+
+pub fn report_errs(errs: dg::DiagList, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  if as_json {
+    let mut o = StrBuf::with_cap(256)
+    o.push_byte(91)
+    let mut i: usize = 0
+    while i < errs.items.len {
+      if i > 0 { o.push_byte(44) }
+      let j = dg::diag_json(errs, i)
+      o.push_str(j.as_slice())
+      j.free()
+      i = i + 1
+    }
+    o.push_byte(93)
+    println_out(o.as_slice())
+    o.free()
+  } else {
+    let mut i: usize = 0
+    while i < errs.items.len {
+      let line = dg::diag_shown(errs, i, false)
+      eprintln_out(line.as_slice())
+      line.free()
+      i = i + 1
+    }
+  }
+  1
+}
+
+pub fn sort_strbufs(inout xs: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 1
+  while i < xs.len {
+    let mut j = i
+    while j > 0 {
+      let prev = j - 1
+      if prev < xs.len && j < xs.len && str_cmp(xs[prev].as_slice(), xs[j].as_slice()) > 0 {
+        let a = StrBuf::from_slice(xs[prev].as_slice())
+        let b = StrBuf::from_slice(xs[j].as_slice())
+        xs[prev].clear(); xs[prev].push_str(b.as_slice())
+        xs[j].clear(); xs[j].push_str(a.as_slice())
+        a.free(); b.free()
+        j = prev
+      } else { break }
+    }
+    i = i + 1
+  }
+}
+
+fn str_cmp(a: Slice<u8>, b: Slice<u8>) -> i32 {
+  let mut i: usize = 0
+  while i < a.len && i < b.len {
+    if a[i] < b[i] { return -1 }
+    if a[i] > b[i] { return 1 }
+    i = i + 1
+  }
+  if a.len < b.len { return -1 }
+  if a.len > b.len { return 1 }
+  0
+}
+
+pub fn join_strbufs(xs: Slice<StrBuf>, sep: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  let mut i: usize = 0
+  while i < xs.len {
+    if i > 0 { o.push_str(sep) }
+    o.push_str(xs[i].as_slice())
+    i = i + 1
+  }
+  o
+}
+
+// ---------------------------------------------------------------------------
+// `mote restore <snapshot> <data>`
+// ---------------------------------------------------------------------------
+
+fn walk_sqlite(dir: Slice<u8>, under: Slice<u8>, inout out: Buf<StrBuf>) -> Result<bool, StrBuf> with { Alloc, Fs, Ffi } {
+  match read_dir(dir) {
+    Ok(entries) => {
+      let mut i: usize = 0
+      while i < entries.len {
+        let fname = entries[i].name.as_slice()
+        let mut rel = StrBuf::new()
+        rel.push_str(under); rel.push_str(fname)
+        let full = path_join(dir, fname)
+        if is_dir(full.as_slice()) {
+          if !(under.len == 0 && dg::slice_eq(fname, "files")) {
+            let mut sub_under = StrBuf::new()
+            sub_under.push_str(rel.as_slice()); sub_under.push_byte(47)
+            let r = walk_sqlite(full.as_slice(), sub_under.as_slice(), inout out)
+            sub_under.free()
+            match r {
+              Ok(_) => {}
+              Err(e) => { rel.free(); full.free(); entries.free(); return Err(e) }
+            }
+          }
+        } else if str_ends_with(rel.as_slice(), ".sqlite") {
+          out.push(StrBuf::from_slice(rel.as_slice()))
+        }
+        rel.free(); full.free()
+        i = i + 1
+      }
+      entries.free()
+      Ok(true)
+    }
+    Err(e) => Err(wy::why_of("", "", e)),
+  }
+}
+
+/// (`db`: what a database's last writer left beside it goes once the new file is whole, and not before.)
+fn copy_atomic(from: Slice<u8>, to: Slice<u8>, db: bool) -> Result<bool, i32> with { Alloc, Fs, Ffi } {
+  match read_file(from) {
+    Ok(data) => {
+      let mut part = StrBuf::new()
+      part.push_str(to); part.push_str(".restoring")
+      let w_res = write_file(part.as_slice(), data.as_slice())
+      data.free()
+      match w_res {
+        Ok(_) => {}
+        Err(e) => { part.free(); return Err(e) }
+      }
+      if db {
+        let mut wal = StrBuf::new(); wal.push_str(to); wal.push_str("-wal")
+        let mut shm = StrBuf::new(); shm.push_str(to); shm.push_str("-shm")
+        let w1 = match remove_file(wal.as_slice()) { Ok(_) => 0, Err(e) => e }
+        let w2 = if w1 == 0 || w1 == 2 { match remove_file(shm.as_slice()) { Ok(_) => 0, Err(e) => e } } else { w1 }
+        wal.free(); shm.free()
+        if w2 != 0 && w2 != 2 { part.free(); return Err(w2) }
+      }
+      let r_res = rename(part.as_slice(), to)
+      part.free()
+      match r_res {
+        Ok(_) => Ok(true),
+        Err(e) => Err(e),
+      }
+    }
+    Err(e) => Err(e),
+  }
+}
+
+pub fn restore_snapshot(snapshot: Slice<u8>, data: Slice<u8>) -> Result<Buf<StrBuf>, StrBuf> with { Alloc, Fs, Ffi } {
+  let mut names = Buf<StrBuf>::new()
+  match walk_sqlite(snapshot, "", inout names) {
+    Ok(_) => {}
+    Err(e) => {
+      names.free()
+      let mut msg = StrBuf::new()
+      msg.push_str("can't read the snapshot "); msg.push_str(snapshot); msg.push_str(e.as_slice()); e.free()
+      return Err(msg)
+    }
+  }
+  if names.len == 0 {
+    names.free()
+    let mut msg = StrBuf::new()
+    msg.push_str(snapshot)
+    msg.push_str(" holds no database: a snapshot is a folder of `.sqlite` files, named for when it was taken")
+    return Err(msg)
+  }
+  let mut i: usize = 0
+  while i < names.len {
+    let nm = names[i].as_slice()
+    let to = path_join(data, nm)
+    let from = path_join(snapshot, nm)
+    let parent = path_parent(to.as_slice())
+    let made = if parent.len > 0 { match mkdir_all(parent) { Ok(_) => 0, Err(e) => e } } else { 0 }
+    let failed = if made != 0 { made }
+      else { match copy_atomic(from.as_slice(), to.as_slice(), true) { Ok(_) => 0, Err(e) => e } }
+    to.free(); from.free()
+    if failed != 0 {
+      let mut msg = StrBuf::new()
+      msg.push_str("can't put "); msg.push_str(nm); msg.push_str(" back into "); msg.push_str(data); wy::push_why(inout msg, failed)
+      names.free()
+      return Err(msg)
+    }
+    i = i + 1
+  }
+  let held = path_join(snapshot, "files")
+  if is_dir(held.as_slice()) {
+    let into = path_join(data, "files")
+    match mkdir_all(into.as_slice()) {
+      Ok(_) => {}
+      Err(e) => {
+        let msg = wy::why_of("can't put the stored files back into ", into.as_slice(), e)
+        into.free(); held.free(); names.free()
+        return Err(msg)
+      }
+    }
+    let mut put: u64 = 0
+    match read_dir(held.as_slice()) {
+      Ok(es) => {
+        let mut ei: usize = 0
+        while ei < es.len {
+          let src_f = path_join(held.as_slice(), es[ei].name.as_slice())
+          if is_file(src_f.as_slice()) {
+            let dst_f = path_join(into.as_slice(), es[ei].name.as_slice())
+            let sz_s = match file_size(src_f.as_slice()) { Ok(v) => v, Err(_) => 0xFFFF_FFFF_FFFF_FFFF }
+            let sz_d = match file_size(dst_f.as_slice()) { Ok(v) => v, Err(_) => 0xFFFF_FFFF_FFFF_FFFE }
+            if sz_s != sz_d {
+              let ok2 = match copy_atomic(src_f.as_slice(), dst_f.as_slice(), false) { Ok(_) => 0, Err(e) => e }
+              if ok2 != 0 {
+                let msg = wy::why_of("can't put the stored files back into ", into.as_slice(), ok2)
+                src_f.free(); dst_f.free(); es.free(); into.free(); held.free(); names.free()
+                return Err(msg)
+              }
+              put = put + 1
+            }
+            dst_f.free()
+          }
+          src_f.free()
+          ei = ei + 1
+        }
+        es.free()
+      }
+      Err(e) => {
+        let msg = wy::why_of("can't put the stored files back into ", into.as_slice(), e)
+        into.free(); held.free(); names.free()
+        return Err(msg)
+      }
+    }
+    into.free()
+    let mut fnm = StrBuf::new()
+    fnm.push_str("files/ ("); fnm.push_u64(put); fnm.push_str(" put back)")
+    names.push(move fnm)
+  }
+  held.free()
+  let key = path_join(snapshot, "vapid.json")
+  if is_file(key.as_slice()) {
+    let dst_k = path_join(data, "vapid.json")
+    let ok3 = match copy_atomic(key.as_slice(), dst_k.as_slice(), false) { Ok(_) => 0, Err(e) => e }
+    dst_k.free()
+    if ok3 != 0 {
+      let msg = wy::why_of("can't put vapid.json back into ", data, ok3)
+      key.free(); names.free()
+      return Err(msg)
+    }
+    names.push(StrBuf::from_slice("vapid.json"))
+  }
+  key.free()
+  Ok(names)
+}
+
+// ---------------------------------------------------------------------------
+// `mote check app.mote --against other`
+// ---------------------------------------------------------------------------
+
+linear struct PairMsg {
+  a: StrBuf,
+  b: StrBuf,
+}
+
+impl PairMsg {
+  fn drop(move self) with { Alloc } { self.a.free(); self.b.free() }
+}
+
+linear struct PairList {
+  a: StrBuf,
+  items: Buf<StrBuf>,
+}
+
+impl PairList {
+  fn drop(move self) with { Alloc } { self.a.free(); self.items.free() }
+}
+
+fn diags_extend(inout dst: dg::DiagList, src: dg::DiagList) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.items.len {
+    let d = src.items[i]
+    let id = dg::diags_slice(src, d.id)
+    let msg = dg::diags_slice(src, d.msg)
+    let fix = dg::diags_slice(src, d.fix)
+    let file = dg::diags_slice(src, d.file)
+    let idx = dg::diags_push_fix(inout dst, d.line, d.col, id, msg, fix)
+    let iu = idx as usize
+    if !d.has_fix && iu < dst.items.len { dst.items[iu].has_fix = false }
+    if file.len > 0 { dg::diags_set_file(inout dst, idx, file) }
+    if d.end_line > 0 { dg::diags_set_end(inout dst, idx, d.end_line, d.end_col) }
+    i = i + 1
+  }
+}
+
+pub fn check_against(entry: Slice<u8>, others: Slice<StrBuf>, as_json: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let mut errs = dg::diags_new()
+  defer { errs.drop() }
+  let ours = bd::compile(entry, bt::MODE_SINGLE)
+  defer { ours.drop() }
+  if !ours.ok { diags_extend(inout errs, ours.errs) }
+
+  let mut other_names = Buf<StrBuf>::new()
+  let mut other_docs = Buf<aj::JsonDoc>::new()
+  let mut model_diffs = Buf<PairMsg>::new()
+  let mut shared = Buf<PairList>::new()
+  let mut unread = Buf<PairList>::new()
+  defer {
+    other_names.free(); other_docs.free()
+    model_diffs.free(); shared.free(); unread.free()
+  }
+
+  let mut oi: usize = 0
+  while oi < others.len {
+    let path = others[oi].as_slice()
+    other_names.push(StrBuf::from_slice(path))
+    let ext = path_extension(path)
+    if dg::slice_eq(ext, "json") {
+      let mut raw_text = StrBuf::new()
+      let mut why: i32 = 0
+      let none_open = Buf<bt::UnsavedFile>::new()
+      let read_ok = match bl::read_source_opt(path, none_open.as_slice()) {
+        Ok(b) => { raw_text.push_str(b.as_slice()); b.free(); true }
+        Err(e) => { why = e; false }
+      }
+      none_open.free()
+      if !read_ok {
+        raw_text.free()
+        let mut m = StrBuf::new(); m.push_str("mote: can't read "); m.push_str(path); wy::push_why(inout m, why)
+        eprintln_out(m.as_slice()); m.free()
+        return 2
+      }
+      let doc = aj::parse(raw_text.as_slice())
+      raw_text.free()
+      if !doc.ok {
+        let mut m = StrBuf::new(); m.push_str("mote: "); m.push_str(path); m.push_str(" is not an api.json: "); m.push_str(doc.err.as_slice())
+        eprintln_out(m.as_slice()); m.free(); doc.drop()
+        return 2
+      }
+      // Check models listed in api.json against ours
+      if ours.ok {
+        let models_node = aj::j_get(doc, doc.root, "models")
+        let mlen = aj::j_arr_len(doc, models_node)
+        let mut both = Buf<StrBuf>::new()
+        let mut mi: usize = 0
+        while mi < ours.models.schema.models.len {
+          if !ours.models.schema.models[mi].is_local {
+            let mn = ours.models.schema.models[mi].name.as_slice()
+            let mut k: usize = 0
+            let mut found = false
+            while k < mlen {
+              let item = aj::j_arr_at(doc, models_node, k)
+              let nm = aj::j_str_val(doc, aj::j_get(doc, item, "name"))
+              if dg::slice_eq(nm, mn) { found = true; break }
+              k = k + 1
+            }
+            if found { both.push(StrBuf::from_slice(mn)) }
+          }
+          mi = mi + 1
+        }
+        if both.len > 0 { unread.push(PairList { a: StrBuf::from_slice(path), items: both }) }
+        else { both.free() }
+      }
+      other_docs.push(move doc)
+    } else {
+      let other_out = bd::compile(path, bt::MODE_SINGLE)
+      if !other_out.ok {
+        diags_extend(inout errs, other_out.errs)
+        other_out.drop()
+        oi = oi + 1
+        continue
+      }
+      if !other_out.has_api {
+        let mut m = StrBuf::new(); m.push_str("mote: "); m.push_str(path); m.push_str(" has no back end")
+        eprintln_out(m.as_slice()); m.free(); other_out.drop()
+        return 2
+      }
+      if ours.ok {
+        let ar = md::against(ours.prog_ast, ours.models.schema, other_out.prog_ast, other_out.models.schema, entry, path)
+        let mut wi: usize = 0
+        while wi < ar.wrong.len {
+          model_diffs.push(PairMsg { a: StrBuf::from_slice(path), b: StrBuf::from_slice(ar.wrong[wi].as_slice()) })
+          wi = wi + 1
+        }
+        if ar.both.len > 0 {
+          let mut bcopy = Buf<StrBuf>::new()
+          let mut bi: usize = 0
+          while bi < ar.both.len { bcopy.push(StrBuf::from_slice(ar.both[bi].as_slice())); bi = bi + 1 }
+          shared.push(PairList { a: StrBuf::from_slice(path), items: bcopy })
+        }
+        ar.drop()
+      }
+      let doc = if other_out.has_api { aj::parse(other_out.api_json.as_slice()) } else { aj::parse("null") }
+      other_docs.push(move doc)
+      other_out.drop()
+    }
+    oi = oi + 1
+  }
+
+  if !ours.ok || errs.items.len > 0 {
+    return report_errs(errs, as_json)
+  }
+
+  let mine_doc = if ours.has_api { aj::parse(ours.api_json.as_slice()) } else { aj::parse("null") }
+  defer { mine_doc.drop() }
+  let declared = aj::j_arr_len(mine_doc, aj::j_get(mine_doc, mine_doc.root, "externs"))
+  let externs = ad::against(mine_doc, other_docs.as_slice())
+  defer { externs.free() }
+  let wrong = model_diffs.len > 0 || externs.len > 0
+
+  if as_json {
+    let mut o = StrBuf::new()
+    o.push_byte(91)
+    let mut cnt: usize = 0
+    let mut i: usize = 0
+    while i < model_diffs.len {
+      if cnt > 0 { o.push_byte(44) }
+      o.push_str("{\"kind\":\"model\",\"against\":")
+      dg::push_json_strict(inout o, model_diffs[i].a.as_slice())
+      o.push_str(",\"message\":")
+      dg::push_json_strict(inout o, model_diffs[i].b.as_slice())
+      o.push_byte(125)
+      cnt = cnt + 1
+      i = i + 1
+    }
+    i = 0
+    while i < externs.len {
+      if cnt > 0 { o.push_byte(44) }
+      o.push_str("{\"kind\":\"extern\",\"id\":\"H123\",\"message\":")
+      dg::push_json_strict(inout o, externs[i].as_slice())
+      o.push_byte(125)
+      cnt = cnt + 1
+      i = i + 1
+    }
+    o.push_byte(93)
+    println_out(o.as_slice())
+    o.free()
+  } else {
+    let mut i: usize = 0
+    while i < model_diffs.len {
+      eprintln_out(model_diffs[i].b.as_slice())
+      i = i + 1
+    }
+    i = 0
+    while i < externs.len {
+      let mut line = StrBuf::new()
+      line.push_str(entry); line.push_str(": error[H123]: "); line.push_str(externs[i].as_slice())
+      eprintln_out(line.as_slice()); line.free()
+      i = i + 1
+    }
+  }
+
+  let mut ui: usize = 0
+  while ui < unread.len {
+    let joined = join_strbufs(unread[ui].items.as_slice(), ", ")
+    let mut msg = StrBuf::new()
+    msg.push_str("mote: "); msg.push_str(unread[ui].a.as_slice())
+    msg.push_str(": models are compared only against a program's entry, and both declare ")
+    msg.push_str(joined.as_slice())
+    msg.push_str(": give its `.mote` to have them compared")
+    eprintln_out(msg.as_slice()); msg.free(); joined.free()
+    ui = ui + 1
+  }
+
+  if declared == 0 && shared.len == 0 {
+    let joined = join_strbufs(other_names.as_slice(), " or ")
+    let mut msg = StrBuf::new()
+    msg.push_str("mote: "); msg.push_str(entry)
+    msg.push_str(" declares no `extern server fn`, and no model that ")
+    msg.push_str(joined.as_slice())
+    msg.push_str(" declares too: there is nothing to hold against ")
+    msg.push_str(if other_names.len == 1 { "it" } else { "them" })
+    eprintln_out(msg.as_slice()); msg.free(); joined.free()
+    return 2
+  }
+
+  if !as_json {
+    let mut si: usize = 0
+    while si < shared.len {
+      let mut has_diff = false
+      let mut di: usize = 0
+      while di < model_diffs.len {
+        if dg::slice_eq(model_diffs[di].a.as_slice(), shared[si].a.as_slice()) { has_diff = true; break }
+        di = di + 1
+      }
+      if !has_diff {
+        let joined = join_strbufs(shared[si].items.as_slice(), ", ")
+        let mut line = StrBuf::new()
+        if other_names.len > 1 { line.push_str(shared[si].a.as_slice()); line.push_str(": ") }
+        line.push_str("both declare "); line.push_str(joined.as_slice()); line.push_str(", and agree")
+        println_out(line.as_slice()); line.free(); joined.free()
+      }
+      si = si + 1
+    }
+    if declared > 0 && externs.len == 0 {
+      let mut line = StrBuf::new()
+      line.push_str(entry); line.push_str(": "); line.push_u64(declared as u64)
+      line.push_str(" `extern server fn`")
+      if declared != 1 { line.push_byte(115) }
+      line.push_str(if declared == 1 { " fits what the other back end" } else { " fit what the other back end" })
+      line.push_str(if other_names.len == 1 { " declares" } else { "s declare" })
+      println_out(line.as_slice()); line.free()
+    }
+  }
+  if wrong { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// `mote migrate app.mote --to postgres`
+// ---------------------------------------------------------------------------
+
+pub fn migrate_to(entry: Slice<u8>, has_data: bool, data_arg: Slice<u8>, replace: bool, dry: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  let o = bd::compile_move(entry)
+  defer { o.drop() }
+  if !o.ok { return report_errs(o.errs, false) }
+  if !o.has_server || !o.models.present {
+    let mut m = StrBuf::new()
+    m.push_str("mote: "); m.push_str(entry)
+    m.push_str(" keeps no models, so nothing of it is kept in Postgres: there is nothing to move")
+    eprintln_out(m.as_slice()); m.free()
+    return 1
+  }
+  if o.models.pending.len > 0 {
+    let mut m = StrBuf::new()
+    m.push_str("mote: schema.lock is behind the source (")
+    m.push_u64(o.models.pending.len as u64)
+    m.push_str(" statement(s) the data has not run: `mote migrate --plan`). Move the data the deployed build wrote, with the source that built it")
+    eprintln_out(m.as_slice()); m.free()
+    return 1
+  }
+  let mut data = StrBuf::new()
+  if has_data { data.push_str(data_arg) }
+  else {
+    match env_get("MOTE_DATA") {
+      Some(v) => { data.push_str(v.as_slice()); v.free() }
+      None => { data.push_str("data") }
+    }
+  }
+  defer { data.free() }
+  if !is_dir(data.as_slice()) {
+    let mut m = StrBuf::new(); m.push_str("mote: --data "); m.push_str(data.as_slice()); m.push_str(": there is no such folder")
+    eprintln_out(m.as_slice()); m.free()
+    return 1
+  }
+  let td = temp_dir()
+  let mut sub = StrBuf::new(); sub.push_str("mote-move-"); sub.push_u64(current_pid() as u64)
+  let dir = path_join(td.as_slice(), sub.as_slice())
+  let main_js = path_join(dir.as_slice(), "main.js")
+  td.free(); sub.free()
+  defer { let _ = remove_dir_all(dir.as_slice()); dir.free(); main_js.free() }
+  let _ = mkdir_all(dir.as_slice())
+  match write_file(main_js.as_slice(), o.server_js.as_slice()) {
+    Ok(_) => {}
+    Err(e) => {
+      let m = wy::why_of("mote: can't write ", main_js.as_slice(), e)
+      eprintln_out(m.as_slice()); m.free()
+      return 1
+    }
+  }
+  let mut bun = Command::new("bun")
+  bun.arg(main_js.as_slice())
+  bun.env("MOTE_DATA", data.as_slice())
+  match env_get("MOTE_LOG") {
+    Some(v) => { bun.env("MOTE_LOG", v.as_slice()); v.free() }
+    None => { bun.env("MOTE_LOG", "warn") }
+  }
+  if replace { bun.arg("--replace") }
+  if dry { bun.arg("--dry-run") }
+  let st = wy::status_of(bun, "bun")
+  bun.drop()
+  match st {
+    Ok(code) => if code == 0 { 0 } else { 1 },
+    Err(e) => {
+      let m = wy::why_of("mote: the data is moved by Bun, and `bun` could not be started", "", e)
+      eprintln_out(m.as_slice()); m.free()
+      2
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Static page drawing (`draw_pages`)
+// ---------------------------------------------------------------------------
+
+linear struct HttpResp {
+  ok: bool,
+  status: u16,
+  body: Buf<u8>,
+}
+
+impl HttpResp {
+  fn drop(move self) with { Alloc } { self.body.free() }
+}
+
+fn find_bytes(hay: Slice<u8>, needle: Slice<u8>) -> i64 {
+  if needle.len == 0 { return 0 }
+  if hay.len < needle.len { return -1 }
+  let limit = hay.len - needle.len
+  let mut i: usize = 0
+  while i <= limit {
+    let mut ok = true
+    let mut k: usize = 0
+    while k < needle.len && i + k < hay.len {
+      if hay[i + k] != needle[k] { ok = false; break }
+      k = k + 1
+    }
+    if ok && k == needle.len { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+fn parse_hex_usize(s: Slice<u8>) -> usize {
+  let t = str_trim(s)
+  let mut v: usize = 0
+  let mut i: usize = 0
+  while i < t.len {
+    let b = t[i]
+    let d: usize = if b >= 48 && b <= 57 { (b - 48) as usize }
+      else if b >= 97 && b <= 102 { (b - 87) as usize }
+      else if b >= 65 && b <= 70 { (b - 55) as usize }
+      else { break }
+    v = v * 16 + d
+    i = i + 1
+  }
+  v
+}
+
+fn get_page(port: u16, path: Slice<u8>) -> HttpResp with { Alloc, Net, Ffi } {
+  let fd = match tcp_connect_host("127.0.0.1", port) {
+    Ok(f) => f,
+    Err(_) => { return HttpResp { ok: false, status: 0, body: BufU8::new() } }
+  }
+  let mut ask = StrBuf::with_cap(128)
+  ask.push_str("GET "); ask.push_str(path); ask.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+  ask.push_u64(port as u64); ask.push_str("\r\nConnection: close\r\n\r\n")
+  let wr_ok = match tcp_write_all(fd, ask.as_slice()) { Ok(_) => true, Err(_) => false }
+  ask.free()
+  if !wr_ok {
+    let _ = tcp_close(fd)
+    return HttpResp { ok: false, status: 0, body: BufU8::new() }
+  }
+  let mut got = BufU8::with_cap(4096)
+  while true {
+    let n = match tcp_read_some(fd, inout got, 8192) { Ok(v) => v, Err(_) => 0 }
+    if n == 0 { break }
+  }
+  let _ = tcp_close(fd)
+  let end_i = find_bytes(got.as_slice(), "\r\n\r\n")
+  if end_i < 0 {
+    got.free()
+    return HttpResp { ok: false, status: 0, body: BufU8::new() }
+  }
+  let end = end_i as usize
+  let mut head = StrBuf::with_cap(end)
+  let mut hi: usize = 0
+  while hi < end && hi < got.len {
+    let b = got[hi]
+    head.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    hi = hi + 1
+  }
+  // Parse status from first line "http/1.1 200 ..."
+  let hs = head.as_slice()
+  let mut sp1: usize = 0
+  while sp1 < hs.len && hs[sp1] != 32 { sp1 = sp1 + 1 }
+  while sp1 < hs.len && hs[sp1] == 32 { sp1 = sp1 + 1 }
+  let mut status: u16 = 0
+  while sp1 < hs.len && hs[sp1] >= 48 && hs[sp1] <= 57 {
+    status = status * 10 + ((hs[sp1] - 48) as u16)
+    sp1 = sp1 + 1
+  }
+  let chunked = str_contains(hs, "transfer-encoding: chunked")
+  head.free()
+  let mut body = BufU8::new()
+  let start = end + 4
+  if !chunked {
+    if start < got.len { body.extend_slice(got.slice(start, got.len)) }
+  } else {
+    let mut cur = start
+    while cur < got.len {
+      let cr = find_bytes(got.slice(cur, got.len), "\r\n")
+      if cr < 0 { break }
+      let at = cur + (cr as usize)
+      let sz = parse_hex_usize(got.slice(cur, at))
+      let data_start = at + 2
+      if sz == 0 || data_start + sz > got.len { break }
+      body.extend_slice(got.slice(data_start, data_start + sz))
+      cur = data_start + sz + 2
+    }
+  }
+  got.free()
+  HttpResp { ok: true, status: status, body: body }
+}
+
+fn unaddressed(page: Slice<u8>, port: u16) -> Buf<u8> with { Alloc } {
+  let mut here = StrBuf::new()
+  here.push_str("http://127.0.0.1:"); here.push_u64(port as u64)
+  defer { here.free() }
+  let head_end_i = find_bytes(page, "<style>")
+  let head_end: usize = if head_end_i < 0 { 0 } else { head_end_i as usize }
+  if head_end > page.len {
+    let mut copy = BufU8::with_cap(page.len)
+    copy.extend_slice(page)
+    return copy
+  }
+  if find_bytes(page[0..head_end], here.as_slice()) < 0 {
+    let mut copy = BufU8::with_cap(page.len)
+    copy.extend_slice(page)
+    return copy
+  }
+  let head = page[0..head_end]
+  let mut out = BufU8::with_cap(page.len)
+  let mut at: usize = 0
+  while at < head.len {
+    let open_rel = find_bytes(head[at..head.len], "<")
+    if open_rel < 0 { break }
+    let open = at + (open_rel as usize)
+    if open > head.len { break }
+    let close_rel = find_bytes(head[open..head.len], ">")
+    let close = if close_rel < 0 { head.len } else { open + (close_rel as usize) + 1 }
+    if close > head.len { break }
+    if at <= open { out.extend_slice(head[at..open]) }
+    if open <= close && find_bytes(head[open..close], here.as_slice()) < 0 {
+      out.extend_slice(head[open..close])
+    }
+    at = close
+  }
+  out.extend_slice(head[at..head.len])
+  out.extend_slice(page[head_end..page.len])
+  out
+}
+
+fn pick_free_port() -> u16 with { Alloc, Net } {
+  match tcp_bind_loopback(0) {
+    Ok(b) => { let _ = tcp_close(b.fd); b.port }
+    Err(_) => 4871,
+  }
+}
+
+linear struct DrawnPage {
+  path: StrBuf,
+  body: Buf<u8>,
+}
+
+impl DrawnPage {
+  fn drop(move self) with { Alloc } { self.path.free(); self.body.free() }
+}
+
+pub fn draw_pages(out_dir: Slice<u8>, paths: Slice<StrBuf>) -> Result<usize, StrBuf> with { Alloc, Fs, Env, Net, Clock, Ffi } {
+  let port = pick_free_port()
+  let mut port_s = StrBuf::new(); port_s.push_u64(port as u64)
+  defer { port_s.free() }
+
+  let td = temp_dir()
+  let mut dnm = StrBuf::new(); dnm.push_str("mote-draw-"); dnm.push_u64(current_pid() as u64)
+  let data = path_join(td.as_slice(), dnm.as_slice())
+  td.free(); dnm.free()
+  defer { let _ = remove_dir_all(data.as_slice()); data.free() }
+
+  // Temporarily unset MOTE_AHEAD and MOTE_AHEAD_KEEP around spawning bun
+  let saved_ahead = env_get("MOTE_AHEAD")
+  let saved_keep = env_get("MOTE_AHEAD_KEEP")
+  env_remove("MOTE_AHEAD")
+  env_remove("MOTE_AHEAD_KEEP")
+
+  let mut cmd = Command::new("bun")
+  cmd.arg("server/main.js")
+  cmd.arg("--port"); cmd.arg(port_s.as_slice())
+  cmd.cwd(out_dir)
+  cmd.env("MOTE_DATA", data.as_slice())
+  cmd.env("MOTE_LOG", "off")
+  let no = wy::cannot_start("bun")
+  let spawned = if no == 0 { cmd.spawn_piped() } else { Err(no) }
+  cmd.drop()
+
+  match saved_ahead { Some(v) => { env_set("MOTE_AHEAD", v.as_slice()); v.free() }, None => {} }
+  match saved_keep { Some(v) => { env_set("MOTE_AHEAD_KEEP", v.as_slice()); v.free() }, None => {} }
+
+  let mut child = match spawned {
+    Ok(c) => c,
+    Err(e) => { return Err(wy::why_of("they are drawn by Bun, and `bun` could not be started", "", e)) }
+  }
+
+  let mut up = false
+  let mut tries: usize = 0
+  while tries < 100 {
+    let r = get_page(port, "/healthz")
+    let ok = r.ok && r.status == 200
+    r.drop()
+    if ok { up = true; break }
+    sleep_ms(50)
+    tries = tries + 1
+  }
+
+  let mut pages = Buf<DrawnPage>::new()
+  let mut err_msg = StrBuf::new()
+  if !up {
+    err_msg.push_str("the back end did not come up")
+  } else {
+    let mut pi: usize = 0
+    while pi < paths.len {
+      let r = get_page(port, paths[pi].as_slice())
+      if !r.ok {
+        r.drop()
+        err_msg.push_str("failed to fetch drawn page")
+        break
+      }
+      if r.status == 200 && find_bytes(r.body.as_slice(), "<div id=mote-ahead") >= 0 {
+        let clean = unaddressed(r.body.as_slice(), port)
+        pages.push(DrawnPage { path: StrBuf::from_slice(paths[pi].as_slice()), body: clean })
+      }
+      r.drop()
+      pi = pi + 1
+    }
+  }
+  let _ = child.kill()
+  let _ = child.wait()
+
+  if err_msg.len() > 0 {
+    pages.free()
+    return Err(err_msg)
+  }
+  err_msg.free()
+
+  if pages.len == 0 {
+    pages.free()
+    return Ok(0)
+  }
+
+  let idx_src = path_join(out_dir, "index.html")
+  let idx_dst = path_join(out_dir, "server/index.html")
+  let cp_res = match read_file(idx_src.as_slice()) {
+    Ok(orig_html) => {
+      let w_ok = match write_file(idx_dst.as_slice(), orig_html.as_slice()) { Ok(_) => 0, Err(_) => 2 }
+      orig_html.free()
+      w_ok
+    }
+    Err(_) => 1,
+  }
+  idx_src.free(); idx_dst.free()
+  if cp_res == 1 { pages.free(); return Err(StrBuf::from_slice("can't read index.html")) }
+  if cp_res == 2 { pages.free(); return Err(StrBuf::from_slice("can't write server/index.html")) }
+
+  let count = pages.len
+  let mut i: usize = 0
+  while i < pages.len {
+    let p_sl = pages[i].path.as_slice()
+    let mut trimmed = p_sl
+    while trimmed.len > 0 && trimmed[0] == 47 { trimmed = trimmed[1..trimmed.len] }
+    let sub = if trimmed.len == 0 { StrBuf::from_slice(out_dir) } else { path_join(out_dir, trimmed) }
+    let file = path_join(sub.as_slice(), "index.html")
+    let _ = mkdir_all(sub.as_slice())
+    let w_ok = match write_file(file.as_slice(), pages[i].body.as_slice()) { Ok(_) => 0, Err(e) => e }
+    if w_ok != 0 {
+      let em = wy::why_of("can't write ", file.as_slice(), w_ok)
+      sub.free(); file.free(); pages.free()
+      return Err(em)
+    }
+    if ops::zips("index.html", pages[i].body.len) {
+      let gz = fl::gzip(pages[i].body.as_slice(), 9)
+      let mut gzf = StrBuf::new(); gzf.push_str(file.as_slice()); gzf.push_str(".gz")
+      let _ = write_file(gzf.as_slice(), gz.as_slice())
+      gzf.free(); gz.free()
+    }
+    sub.free(); file.free()
+    i = i + 1
+  }
+  pages.free()
+  Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// `mote build app.mote --check dir`
+// ---------------------------------------------------------------------------
+
+fn walk_all_files(root: Slice<u8>, rel: Slice<u8>, inout all: Buf<StrBuf>) with { Alloc, Fs, Ffi } {
+  let cur = if rel.len == 0 { StrBuf::from_slice(root) } else { path_join(root, rel) }
+  defer { cur.free() }
+  match read_dir(cur.as_slice()) {
+    Ok(entries) => {
+      let mut i: usize = 0
+      while i < entries.len {
+        let nm = entries[i].name.as_slice()
+        let mut name = StrBuf::new(); name.push_str(rel); name.push_str(nm)
+        let full = path_join(cur.as_slice(), nm)
+        if is_dir(full.as_slice()) {
+          let mut sub = StrBuf::new(); sub.push_str(name.as_slice()); sub.push_byte(47)
+          walk_all_files(root, sub.as_slice(), inout all)
+          sub.free()
+        } else {
+          all.push(StrBuf::from_slice(name.as_slice()))
+        }
+        name.free(); full.free()
+        i = i + 1
+      }
+      entries.free()
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn check_build(entry: Slice<u8>, dir: Slice<u8>, single: bool, api: bool) -> i32 with { Alloc, Fs, Env, Ffi } {
+  if !is_dir(dir) {
+    let mut m = StrBuf::new(); m.push_str("mote: --check: "); m.push_str(dir); m.push_str(" is no folder")
+    eprintln_out(m.as_slice()); m.free()
+    return 2
+  }
+  let base = path_file_name(dir)
+  let parent = path_parent(dir)
+  let mut apart_nm = StrBuf::new()
+  apart_nm.push_str(".mote-check-"); apart_nm.push_str(base); apart_nm.push_byte(45); apart_nm.push_u64(current_pid() as u64)
+  let apart = if parent.len == 0 { StrBuf::from_slice(apart_nm.as_slice()) } else { path_join(parent, apart_nm.as_slice()) }
+  apart_nm.free()
+  defer { let _ = remove_dir_all(apart.as_slice()); apart.free() }
+
+  let me = match current_exe() { Ok(p) => p, Err(_) => StrBuf::from_slice("mote") }
+  let mut cmd = Command::new(me.as_slice())
+  me.free()
+  cmd.arg("build"); cmd.arg(entry); cmd.arg("--out"); cmd.arg(apart.as_slice())
+  if single { cmd.arg("--single") }
+  if api { cmd.arg("--api") }
+  let built_ok = match cmd.output() {
+    Ok(o) => { let ok = o.status == 0; o.drop(); ok }
+    Err(_) => false,
+  }
+  cmd.drop()
+  if !built_ok {
+    let mut m = StrBuf::new(); m.push_str("mote: --check: "); m.push_str(entry); m.push_str(" did not build")
+    eprintln_out(m.as_slice()); m.free()
+    return 1
+  }
+
+  let mut ours = Buf<StrBuf>::new()
+  let mut theirs = Buf<StrBuf>::new()
+  let mut wrong = Buf<StrBuf>::new()
+  defer { ours.free(); theirs.free(); wrong.free() }
+  walk_all_files(apart.as_slice(), "", inout ours)
+  walk_all_files(dir, "", inout theirs)
+  sort_strbufs(inout ours)
+  sort_strbufs(inout theirs)
+
+  let mut i: usize = 0
+  while i < ours.len {
+    let nm = ours[i].as_slice()
+    let pa = path_join(apart.as_slice(), nm)
+    let pb = path_join(dir, nm)
+    let ra = read_file(pa.as_slice())
+    let rb = read_file(pb.as_slice())
+    pa.free(); pb.free()
+    match ra {
+      Ok(ba) => {
+        match rb {
+          Ok(bb) => {
+            if !dg::slice_eq(ba.as_slice(), bb.as_slice()) {
+              let ha = sha256_hex(ba.as_slice())
+              let hb = sha256_hex(bb.as_slice())
+              let has = ha.as_slice()
+              let hbs = hb.as_slice()
+              let mut ln = StrBuf::new()
+              ln.push_str("differs  "); ln.push_str(nm); ln.push_str("  (this build ")
+              if has.len >= 16 { ln.push_str(has[0..16]) }
+              ln.push_str(", there ")
+              if hbs.len >= 16 { ln.push_str(hbs[0..16]) }
+              ln.push_byte(41)
+              wrong.push(move ln)
+              ha.free(); hb.free()
+            }
+            bb.free()
+          }
+          Err(_) => {
+            let mut ln = StrBuf::new(); ln.push_str("missing  "); ln.push_str(nm)
+            wrong.push(move ln)
+          }
+        }
+        ba.free()
+      }
+      Err(_) => {
+        match rb { Ok(bb) => bb.free(), Err(_) => {} }
+        let mut ln = StrBuf::new(); ln.push_str("missing  "); ln.push_str(nm)
+        wrong.push(move ln)
+      }
+    }
+    i = i + 1
+  }
+
+  i = 0
+  while i < theirs.len {
+    let nm = theirs[i].as_slice()
+    if !mc::strbuf_has(ours.as_slice(), nm) {
+      let mut ln = StrBuf::new(); ln.push_str("extra    "); ln.push_str(nm); ln.push_str("  (no file of this build)")
+      wrong.push(move ln)
+    }
+    i = i + 1
+  }
+
+  let bf = path_join(apart.as_slice(), pol::BUILD_FILE)
+  let mut hash = StrBuf::new()
+  match read_file(bf.as_slice()) {
+    Ok(b) => {
+      let h = pol::build_hash(b.as_slice())
+      hash.push_str(h.as_slice())
+      h.free(); b.free()
+    }
+    Err(_) => {}
+  }
+  bf.free()
+  defer { hash.free() }
+
+  if wrong.len == 0 {
+    let mut ln = StrBuf::new()
+    ln.push_str(dir); ln.push_str(" is this build of "); ln.push_str(entry)
+    ln.push_str(", byte for byte: "); ln.push_u64(ours.len as u64); ln.push_str(" file(s)")
+    if hash.len() > 0 { ln.push_str("; the build's hash: "); ln.push_str(hash.as_slice()) }
+    println_out(ln.as_slice()); ln.free()
+    return 0
+  }
+  i = 0
+  while i < wrong.len { println_out(wrong[i].as_slice()); i = i + 1 }
+  let mut ln = StrBuf::new()
+  ln.push_str(dir); ln.push_str(" is not this build of "); ln.push_str(entry)
+  ln.push_str(": "); ln.push_u64(wrong.len as u64); ln.push_str(" file(s) differ, are missing or are extra")
+  println_out(ln.as_slice()); ln.free()
+  1
+}

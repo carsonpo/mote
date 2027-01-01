@@ -1,0 +1,674 @@
+// compiler-fl/routes.fl — `server route` validation, overlap detection,
+// CORS plan compilation, and `body=` caps.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "lit.fl" as lit
+
+pub fn is_route_method(m: Slice<u8>) -> bool {
+  dg::slice_eq(m, "GET") || dg::slice_eq(m, "HEAD") || dg::slice_eq(m, "POST")
+    || dg::slice_eq(m, "PUT") || dg::slice_eq(m, "PATCH") || dg::slice_eq(m, "DELETE")
+    || dg::slice_eq(m, "OPTIONS")
+}
+
+pub fn is_own_prefix(seg: Slice<u8>) -> bool {
+  dg::slice_eq(seg, "rpc") || dg::slice_eq(seg, "live") || dg::slice_eq(seg, "file") || dg::slice_eq(seg, "server")
+}
+
+pub struct RouteOf {
+  pub method: Slice<u8>,
+  pub pattern: Slice<u8>,
+}
+
+pub fn route_of(a: ast::AstArena, name: Slice<u8>, every_expr: u32) -> RouteOf {
+  let mut s1: usize = 0
+  while s1 < name.len && name[s1] != 36 { s1 = s1 + 1 }
+  let m_start = if s1 < name.len { s1 + 1 } else { name.len }
+  let mut s2 = m_start
+  while s2 < name.len && name[s2] != 36 { s2 = s2 + 1 }
+  let method = if m_start <= s2 && s2 <= name.len { name[m_start..s2] } else { "" }
+  let ei = every_expr as usize
+  let pattern = if every_expr != ast::NO_ID && ei < a.exprs.len && a.exprs[ei].kind == ast::EX_STR {
+    ast::ast_slice(a, a.exprs[ei].text)
+  } else { "" }
+  RouteOf { method: method, pattern: pattern }
+}
+
+pub fn route_params(pattern: Slice<u8>) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i <= pattern.len {
+    let start = i
+    while i < pattern.len && pattern[i] != 47 { i = i + 1 }
+    if i > start + 1 && start < pattern.len && pattern[start] == 58 {
+      let mut s = StrBuf::with_cap(i - start - 1)
+      s.push_str(pattern[start + 1..i])
+      out.push(move s)
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn seg_count(p: Slice<u8>) -> usize {
+  let mut n: usize = 1
+  let mut i: usize = 0
+  while i < p.len { if p[i] == 47 { n = n + 1 }; i = i + 1 }
+  n
+}
+
+fn seg_at(p: Slice<u8>, idx: usize) -> Slice<u8> {
+  let mut cur: usize = 0
+  let mut i: usize = 0
+  while i <= p.len {
+    let start = i
+    while i < p.len && p[i] != 47 { i = i + 1 }
+    if cur == idx { return if start <= i && i <= p.len { p[start..i] } else { "" } }
+    cur = cur + 1
+    i = i + 1
+  }
+  ""
+}
+
+fn is_param_seg(s: Slice<u8>) -> bool { s.len > 0 && s[0] == 58 }
+
+pub fn routes_overlap(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if dg::slice_eq(a, "*") || dg::slice_eq(b, "*") { return true }
+  let na = seg_count(a)
+  if na != seg_count(b) { return false }
+  let mut i: usize = 0
+  while i < na {
+    let sa = seg_at(a, i); let sb = seg_at(b, i)
+    if !dg::slice_eq(sa, sb) && !is_param_seg(sa) && !is_param_seg(sb) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn same_shape(a: Slice<u8>, b: Slice<u8>) -> bool {
+  let na = seg_count(a)
+  if na != seg_count(b) { return false }
+  let mut i: usize = 0
+  while i < na {
+    let sa = seg_at(a, i); let sb = seg_at(b, i)
+    if !dg::slice_eq(sa, sb) && !(is_param_seg(sa) && is_param_seg(sb)) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+fn is_alnum(b: u8) -> bool { is_alpha(b) || (b >= 48 && b <= 57) }
+
+fn seg_word_ok(s: Slice<u8>) -> bool {
+  if s.len == 0 || dg::slice_eq(s, ".") || dg::slice_eq(s, "..") { return false }
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if !is_alnum(b) && b != 45 && b != 46 && b != 95 && b != 126 { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn seg_name_ok(s: Slice<u8>) -> bool {
+  if s.len < 2 || s[0] != 58 || !is_alpha(s[1]) { return false }
+  let mut i: usize = 2
+  while i < s.len {
+    let b = s[i]
+    if !is_alnum(b) && b != 95 { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn collect_page_routes(a: ast::AstArena, lr: ast::ListRef, inout out: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ni = a.id_pool[idx] as usize
+      if ni < a.nodes.len {
+        let nd = a.nodes[ni]
+        if nd.kind == ast::ND_ROUTE {
+          let pat = ast::ast_slice(a, nd.name)
+          let mut sb = StrBuf::with_cap(pat.len); sb.push_str(pat); out.push(move sb)
+          collect_page_routes(a, nd.list1, inout out)
+        } else if nd.kind == ast::ND_EL {
+          let ei = nd.expr1 as usize
+          if ei < a.els.len { collect_page_routes(a, a.els[ei].children, inout out) }
+        } else if nd.kind == ast::ND_IF {
+          collect_page_routes(a, nd.list1, inout out)
+          collect_page_routes(a, nd.list2, inout out)
+        } else if nd.kind == ast::ND_FOR {
+          collect_page_routes(a, nd.list1, inout out)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+const CORS_FIX: Slice<u8> = "cors=\"*\" (any origin), cors=\"https://app.example\", cors=[\"https://a.example\", \"https://b.example\"], cors=setting.list(\"APP_ORIGINS\") (a setting's list, read as the back end starts), or a record: cors={origins: …, headers: [\"content-type\"], expose: [\"etag\"], maxAge: 600, credentials: true}"
+
+fn origin_ok(o: Slice<u8>) -> bool {
+  if dg::slice_eq(o, "*") { return true }
+  let mut sep: usize = o.len
+  let mut i: usize = 0
+  while i + 2 < o.len {
+    if o[i] == 58 && o[i + 1] == 47 && o[i + 2] == 47 { sep = i; break }
+    i = i + 1
+  }
+  if sep == 0 || sep + 3 >= o.len { return false }
+  let mut k: usize = 0
+  while k < sep && k < o.len {
+    let b = o[k]
+    if !is_alnum(b) && b != 43 && b != 46 && b != 45 { return false }
+    k = k + 1
+  }
+  let mut j = sep + 3
+  while j < o.len {
+    let b = o[j]
+    if !is_alnum(b) && b != 46 && b != 45 && b != 58 && b != 91 && b != 93 { return false }
+    j = j + 1
+  }
+  true
+}
+
+fn header_ok(h: Slice<u8>) -> bool {
+  if h.len == 0 { return false }
+  let mut i: usize = 0
+  while i < h.len {
+    let b = h[i]
+    let ok = is_alnum(b) || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+      || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+    if !ok { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub linear struct CorsRes {
+  pub ok: bool,
+  pub json: StrBuf,
+  pub err_msg: StrBuf,
+  pub err_fix: StrBuf,
+}
+
+impl CorsRes {
+  pub fn drop(move self) with { Alloc } {
+    self.json.free(); self.err_msg.free(); self.err_fix.free()
+  }
+}
+
+fn cors_err(msg: Slice<u8>, fix: Slice<u8>) -> CorsRes with { Alloc } {
+  let mut m = StrBuf::with_cap(msg.len); m.push_str(msg)
+  let mut f = StrBuf::with_cap(fix.len); f.push_str(fix)
+  CorsRes { ok: false, json: StrBuf::new(), err_msg: m, err_fix: f }
+}
+
+fn cors_origins(a: ast::AstArena, eid: u32, inout out_json: StrBuf, inout has_star: bool, inout err_msg: StrBuf) -> bool with { Alloc } {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len {
+    err_msg.push_str("`cors=` says which origins may ask: written out, or a setting's list")
+    return false
+  }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_STR {
+    let o = ast::ast_slice(a, e.text)
+    if !origin_ok(o) {
+      err_msg.push_byte(96); err_msg.push_str(o)
+      err_msg.push_str("` is not an origin: a scheme, a host and perhaps a port, with no path (`https://app.example`), or `*`")
+      return false
+    }
+    out_json.push_byte(91); dg::push_json_str(inout out_json, o); out_json.push_byte(93)
+    if dg::slice_eq(o, "*") { has_star = true }
+    return true
+  }
+  if e.kind == ast::EX_ARRAY {
+    out_json.push_byte(91)
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx >= a.id_pool.len { break }
+      let ii = a.id_pool[idx] as usize
+      if ii >= a.exprs.len || a.exprs[ii].kind != ast::EX_STR {
+        err_msg.push_str("the origins of `cors=` are written out, each in quotes")
+        return false
+      }
+      let o = ast::ast_slice(a, a.exprs[ii].text)
+      if !origin_ok(o) {
+        err_msg.push_byte(96); err_msg.push_str(o)
+        err_msg.push_str("` is not an origin: a scheme, a host and perhaps a port, with no path (`https://app.example`), or `*`")
+        return false
+      }
+      if i > 0 { out_json.push_byte(44) }
+      dg::push_json_str(inout out_json, o)
+      if dg::slice_eq(o, "*") { has_star = true }
+      i = i + 1
+    }
+    out_json.push_byte(93)
+    return true
+  }
+  if e.kind == ast::EX_CALL {
+    let ci = e.a as usize
+    if ci < a.exprs.len && a.exprs[ci].kind == ast::EX_MEMBER && !a.exprs[ci].bval
+      && dg::slice_eq(ast::ast_slice(a, a.exprs[ci].text), "list")
+    {
+      let oi = a.exprs[ci].a as usize
+      if oi < a.exprs.len && a.exprs[oi].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, a.exprs[oi].text), "setting") {
+        if e.list.len == 1 {
+          let a0 = e.list.off as usize
+          if a0 < a.id_pool.len {
+            let ae = a.id_pool[a0] as usize
+            if ae < a.exprs.len && a.exprs[ae].kind == ast::EX_STR && a.exprs[ae].text.len > 0 {
+              out_json.push_str("{\"s\":")
+              dg::push_json_str(inout out_json, ast::ast_slice(a, a.exprs[ae].text))
+              out_json.push_byte(125)
+              return true
+            }
+          }
+        }
+        err_msg.push_str("`setting.list` takes a setting's name written out")
+        return false
+      }
+    }
+  }
+  err_msg.push_str("`cors=` says which origins may ask: written out, or a setting's list")
+  false
+}
+
+fn parse_u64_clean(s: Slice<u8>, inout ok: bool) -> u64 {
+  if s.len == 0 { ok = false; return 0 }
+  let mut v: u64 = 0
+  let mut any = false
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 95 { i = i + 1; continue }
+    if b < 48 || b > 57 { ok = false; return 0 }
+    if v > 100000000000 { ok = false; return 0 }
+    v = v * 10 + ((b - 48) as u64)
+    any = true
+    i = i + 1
+  }
+  ok = any
+  v
+}
+
+pub fn cors_plan(a: ast::AstArena, said_id: u32, method: Slice<u8>) -> CorsRes with { Alloc } {
+  if dg::slice_eq(method, "OPTIONS") {
+    return cors_err(
+      "an `OPTIONS` route answers the preflight itself: `cors=` goes on the routes it is asked about",
+      "take `cors=` off this route (its answer's headers are its own), or take the route away: a path whose routes say `cors=` answers `OPTIONS` by itself",
+    )
+  }
+  let si = said_id as usize
+  if said_id == ast::NO_ID || si >= a.exprs.len {
+    return cors_err("`cors=` says which origins may ask: written out, or a setting's list", CORS_FIX)
+  }
+  let ex = a.exprs[si]
+  if ex.kind != ast::EX_OBJECT {
+    let mut oj = StrBuf::new()
+    let mut star = false
+    let mut em = StrBuf::new()
+    if !cors_origins(a, said_id, inout oj, inout star, inout em) {
+      oj.free()
+      let mut fx = StrBuf::new(); fx.push_str(CORS_FIX)
+      return CorsRes { ok: false, json: StrBuf::new(), err_msg: em, err_fix: fx }
+    }
+    em.free()
+    let mut j = StrBuf::with_cap(oj.len() + 8)
+    j.push_str("{\"o\":"); j.push_str(oj.as_slice()); j.push_byte(125)
+    oj.free()
+    return CorsRes { ok: true, json: j, err_msg: StrBuf::new(), err_fix: StrBuf::new() }
+  }
+
+  let mut out = StrBuf::with_cap(64)
+  out.push_byte(123)
+  let mut parts: usize = 0
+  let mut any_star = false
+  let mut cookie = false
+  let mut has_origins = false
+  let mut i: usize = 0
+  while i < (ex.list.len as usize) {
+    let fi = (ex.list.off as usize) + i
+    if fi >= a.obj_fields.len { break }
+    let fld = a.obj_fields[fi]
+    let k = ast::ast_slice(a, fld.key)
+    let vi = fld.val as usize
+    if dg::slice_eq(k, "origins") {
+      let mut oj = StrBuf::new()
+      let mut em = StrBuf::new()
+      if !cors_origins(a, fld.val, inout oj, inout any_star, inout em) {
+        oj.free(); out.free()
+        let mut fx = StrBuf::new(); fx.push_str(CORS_FIX)
+        return CorsRes { ok: false, json: StrBuf::new(), err_msg: em, err_fix: fx }
+      }
+      em.free()
+      has_origins = true
+      if parts > 0 { out.push_byte(44) }
+      out.push_str("\"o\":"); out.push_str(oj.as_slice())
+      oj.free()
+      parts = parts + 1
+    } else if dg::slice_eq(k, "headers") || dg::slice_eq(k, "expose") {
+      if vi >= a.exprs.len || a.exprs[vi].kind != ast::EX_ARRAY {
+        out.free()
+        let mut m = StrBuf::new(); m.push_byte(96); m.push_str(k); m.push_str("` of `cors=` is a list of headers' names, written out")
+        let mut fx = StrBuf::new(); fx.push_str(CORS_FIX)
+        return CorsRes { ok: false, json: StrBuf::new(), err_msg: m, err_fix: fx }
+      }
+      let arr = a.exprs[vi].list
+      let mut hjs = StrBuf::new()
+      hjs.push_byte(91)
+      let mut j: usize = 0
+      while j < (arr.len as usize) {
+        let idx = (arr.off as usize) + j
+        if idx >= a.id_pool.len { break }
+        let ai = a.id_pool[idx] as usize
+        if ai >= a.exprs.len || a.exprs[ai].kind != ast::EX_STR || !header_ok(ast::ast_slice(a, a.exprs[ai].text)) {
+          hjs.free(); out.free()
+          let mut m = StrBuf::new(); m.push_byte(96); m.push_str(k); m.push_str("` of `cors=` is a list of headers' names, written out")
+          let mut fx = StrBuf::new(); fx.push_str(CORS_FIX)
+          return CorsRes { ok: false, json: StrBuf::new(), err_msg: m, err_fix: fx }
+        }
+        let hs = ast::ast_slice(a, a.exprs[ai].text)
+        let mut lc = StrBuf::with_cap(hs.len)
+        let mut c: usize = 0
+        while c < hs.len {
+          let b = hs[c]
+          lc.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+          c = c + 1
+        }
+        if j > 0 { hjs.push_byte(44) }
+        dg::push_json_str(inout hjs, lc.as_slice())
+        lc.free()
+        j = j + 1
+      }
+      hjs.push_byte(93)
+      if parts > 0 { out.push_byte(44) }
+      out.push_str(if dg::slice_eq(k, "headers") { "\"h\":" } else { "\"x\":" })
+      out.push_str(hjs.as_slice())
+      hjs.free()
+      parts = parts + 1
+    } else if dg::slice_eq(k, "maxAge") {
+      let said_n: Slice<u8> = if vi < a.exprs.len && a.exprs[vi].kind == ast::EX_NUM { ast::ast_slice(a, a.exprs[vi].text) } else { "" }
+      let n = lit::whole_of(said_n)
+      if n < 0 || n > 86400 {
+        out.free()
+        return cors_err("`maxAge` of `cors=` is how many seconds a browser may keep a preflight's answer: a whole number, 86400 at most", CORS_FIX)
+      }
+      if parts > 0 { out.push_byte(44) }
+      out.push_str("\"a\":"); out.push_str(said_n)
+      parts = parts + 1
+    } else if dg::slice_eq(k, "credentials") {
+      if vi >= a.exprs.len || a.exprs[vi].kind != ast::EX_BOOL {
+        out.free()
+        return cors_err("`credentials` of `cors=` is `true` or `false`", CORS_FIX)
+      }
+      cookie = a.exprs[vi].bval
+      if cookie {
+        if parts > 0 { out.push_byte(44) }
+        out.push_str("\"c\":1")
+        parts = parts + 1
+      }
+    } else {
+      out.free()
+      let mut m = StrBuf::new()
+      m.push_str("`cors=` has no `"); m.push_str(k); m.push_str("`: it has origins, headers, expose, maxAge and credentials")
+      let mut fx = StrBuf::new(); fx.push_str(CORS_FIX)
+      return CorsRes { ok: false, json: StrBuf::new(), err_msg: m, err_fix: fx }
+    }
+    i = i + 1
+  }
+  if !has_origins {
+    out.free()
+    return cors_err("`cors=` says which origins may ask: `origins` is missing", CORS_FIX)
+  }
+  if any_star && cookie {
+    out.free()
+    return cors_err(
+      "`cors=` with `credentials: true` names its origins: a browser refuses the cookie's answer to `*`, and any site's page could ask as the person signed in",
+      "name the origins that may ask as the person signed in: origins: [\"https://app.example\"], or a setting's list",
+    )
+  }
+  out.push_byte(125)
+  CorsRes { ok: true, json: out, err_msg: StrBuf::new(), err_fix: StrBuf::new() }
+}
+
+linear struct SeenRoute {
+  method: StrBuf,
+  pattern: StrBuf,
+  line: u32,
+}
+impl SeenRoute { fn drop(move self) with { Alloc } { self.method.free(); self.pattern.free() } }
+
+pub fn check_routes(a: ast::AstArena, body_id: u32, files: Buf<StrBuf>, inout errs: dg::DiagList) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let mut pages = Buf<StrBuf>::new()
+  collect_page_routes(a, a.bodies[bi].view, inout pages)
+  let lr = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ii = a.id_pool[idx] as usize
+      if ii < a.items.len && a.items[ii].kind == ast::IT_COMPONENT {
+        let cb = a.items[ii].ref1 as usize
+        if cb < a.bodies.len { collect_page_routes(a, a.bodies[cb].view, inout pages) }
+      }
+    }
+    i = i + 1
+  }
+
+  let mut seen = Buf<SeenRoute>::new()
+  i = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx >= a.id_pool.len { break }
+    let ii = a.id_pool[idx] as usize
+    if ii < a.items.len && a.items[ii].kind == ast::IT_FUNC {
+      let fi = a.items[ii].ref1 as usize
+      if fi < a.funcs.len && a.funcs[fi].thread == 8 {
+        let f = a.funcs[fi]
+        let pos = dg::pos_new(f.pos_line, f.pos_col)
+        let ro = route_of(a, ast::ast_slice(a, f.name), f.every_expr)
+        let gi = f.guard_id as usize
+        if f.guard_id != ast::NO_ID && gi < a.guards.len && a.guards[gi].has_cors {
+          let cr = cors_plan(a, a.guards[gi].cors_expr, ro.method)
+          if !cr.ok {
+            dg::err_at(inout errs, dg::pos_new(a.guards[gi].cors_line, a.guards[gi].cors_col), "H356", cr.err_msg.as_slice(), cr.err_fix.as_slice())
+          }
+          cr.drop()
+        }
+        if !is_route_method(ro.method) {
+          let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(ro.method); msg.push_str("` is not a method a route answers")
+          dg::err_at(inout errs, pos, "H120", msg.as_slice(), "GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS, in capitals (a `GET` route answers `HEAD` too, with no body)")
+          msg.free(); i = i + 1; continue
+        }
+        if f.params.len != 1 {
+          dg::err_at(inout errs, pos, "H120", "a route takes one thing: the request",
+            "`server route POST \"/hooks/:token\"(req)`, then `req.params.token`, `req.query(\"n\")`, `req.header(\"x-key\")`, `req.text()?`, `req.json()?`, `req.bytes()?`")
+        }
+        let sc = seg_count(ro.pattern)
+        let mut shaped = dg::slice_eq(ro.pattern, "/")
+        if !shaped && sc > 1 && seg_at(ro.pattern, 0).len == 0 {
+          shaped = true
+          let mut si: usize = 1
+          while si < sc {
+            let sg = seg_at(ro.pattern, si)
+            if !seg_word_ok(sg) && !seg_name_ok(sg) { shaped = false; break }
+            si = si + 1
+          }
+        }
+        if !shaped {
+          let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(ro.pattern); msg.push_str("` is not a path a route can have")
+          dg::err_at(inout errs, pos, "H120", msg.as_slice(), "it starts with `/`; each part between slashes is a word (letters, digits, `-`, `.`, `_`, `~`) or `:name`: `\"/hooks/:token\"`")
+          msg.free(); i = i + 1; continue
+        }
+        let pms = route_params(ro.pattern)
+        let mut pi: usize = 0
+        while pi < pms.len {
+          let mut pj: usize = 0
+          let mut dup = false
+          while pj < pi {
+            if dg::slice_eq(pms[pj].as_slice(), pms[pi].as_slice()) { dup = true; break }
+            pj = pj + 1
+          }
+          if dup {
+            let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(ro.pattern); msg.push_str("` names `:"); msg.push_str(pms[pi].as_slice()); msg.push_str("` twice")
+            dg::err_at(inout errs, pos, "H120", msg.as_slice(), "give each part a name of its own")
+            msg.free(); break
+          }
+          pi = pi + 1
+        }
+        pms.free()
+
+        let seg1 = seg_at(ro.pattern, 1)
+        if is_own_prefix(seg1) {
+          let what = if dg::slice_eq(seg1, "rpc") { "`/rpc/…` is where the page's calls go" }
+            else if dg::slice_eq(seg1, "live") { "`/live` is the page's open line" }
+            else if dg::slice_eq(seg1, "file") { "`/file/…` is where a model's files are sent to and served from" }
+            else { "nothing under `/server` is ever served" }
+          let mut msg = StrBuf::new(); msg.push_str(what); msg.push_str(": a route cannot be there (`"); msg.push_str(ro.pattern); msg.push_str("`)")
+          dg::err_at(inout errs, pos, "H120", msg.as_slice(), "give it another first part: `\"/api/…\"`, `\"/hooks/…\"`")
+          msg.free(); i = i + 1; continue
+        }
+        let mut si2: usize = 0
+        while si2 < seen.len {
+          if dg::slice_eq(seen[si2].method.as_slice(), ro.method) && same_shape(seen[si2].pattern.as_slice(), ro.pattern) {
+            let mut msg = StrBuf::new()
+            msg.push_byte(96); msg.push_str(ro.method); msg.push_byte(32); msg.push_str(ro.pattern)
+            msg.push_str("` is already answered by the route at line "); msg.push_u64((seen[si2].line % 1000000) as u64)
+            dg::err_at(inout errs, pos, "H120", msg.as_slice(), "the first route whose path matches answers: take one away, or tell them apart by a part of the path")
+            msg.free(); break
+          }
+          si2 = si2 + 1
+        }
+        let mut sm = StrBuf::with_cap(ro.method.len); sm.push_str(ro.method)
+        let mut sp = StrBuf::with_cap(ro.pattern.len); sp.push_str(ro.pattern)
+        let sr = SeenRoute { method: sm, pattern: sp, line: f.pos_line }
+        seen.push(move sr)
+
+        if dg::slice_eq(ro.method, "GET") || dg::slice_eq(ro.method, "HEAD") {
+          let mine = if ro.pattern.len > 0 && ro.pattern[0] == 47 { ro.pattern[1..ro.pattern.len] } else { ro.pattern }
+          if dg::slice_eq(ro.pattern, "/") || dg::slice_eq(mine, "index.html") {
+            let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(ro.method); msg.push_byte(32); msg.push_str(ro.pattern); msg.push_str("` is the page itself")
+            dg::err_at(inout errs, pos, "H120", msg.as_slice(), "give the route a path of its own: `\"/api/…\"`")
+            msg.free()
+          } else {
+            let mut hit_file = false
+            let mut fi2: usize = 0
+            while fi2 < files.len {
+              let mut fp = StrBuf::with_cap(files[fi2].len() + 1); fp.push_byte(47); fp.push_str(files[fi2].as_slice())
+              let ov = routes_overlap(fp.as_slice(), ro.pattern)
+              fp.free()
+              if ov {
+                let mut msg = StrBuf::new()
+                msg.push_byte(96); msg.push_str(ro.method); msg.push_byte(32); msg.push_str(ro.pattern)
+                msg.push_str("` would stand in front of the file `/"); msg.push_str(files[fi2].as_slice()); msg.push_str("`, which ships with the page")
+                dg::err_at(inout errs, pos, "H120", msg.as_slice(), "a route is asked before a file is looked for, so the file would never be served: give the route a first part of its own (`\"/api/:name\"`)")
+                msg.free(); hit_file = true; break
+              }
+              fi2 = fi2 + 1
+            }
+            if !hit_file {
+              let mut pi2: usize = 0
+              while pi2 < pages.len {
+                let pg = pages[pi2].as_slice()
+                if !dg::slice_eq(pg, "*") && routes_overlap(pg, ro.pattern) {
+                  let mut msg = StrBuf::new()
+                  msg.push_byte(96); msg.push_str(ro.method); msg.push_byte(32); msg.push_str(ro.pattern)
+                  msg.push_str("` is also an address of the page (`route \""); msg.push_str(pg); msg.push_str("\"`)")
+                  dg::err_at(inout errs, pos, "H120", msg.as_slice(), "someone who opens that address would be given the route's answer and not the page: give the route a first part of its own (`\"/api/…\"`)")
+                  msg.free(); break
+                }
+                pi2 = pi2 + 1
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  seen.free(); pages.free()
+}
+
+pub linear struct BodyCap {
+  pub key: StrBuf,
+  pub bytes: u64,
+}
+impl BodyCap { pub fn drop(move self) with { Alloc } { self.key.free() } }
+
+pub fn body_caps(a: ast::AstArena, body_id: u32, inout errs: dg::DiagList) -> Buf<BodyCap> with { Alloc } {
+  let mut out = Buf<BodyCap>::new()
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return out }
+  let fix = "`body=4096`: a whole number of bytes, written out, from 1 to 2147483647; on a `server route` or a `server fn`"
+  let lr = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ii = a.id_pool[idx] as usize
+      if ii < a.items.len && a.items[ii].kind == ast::IT_FUNC {
+        let fi = a.items[ii].ref1 as usize
+        if fi < a.funcs.len {
+          let f = a.funcs[fi]
+          let gi = f.guard_id as usize
+          if f.guard_id != ast::NO_ID && gi < a.guards.len && a.guards[gi].has_body {
+            let g = a.guards[gi]
+            let at = dg::pos_new(g.body_line, g.body_col)
+            if f.thread != 3 && f.thread != 8 {
+              dg::err_at(inout errs, at, "H480", "`body=` is for a `server route` or a `server fn`: it says how many bytes it may be sent", fix)
+            } else {
+              let bei = g.body_expr as usize
+              let mut ok_n = false
+              let n = if bei < a.exprs.len && a.exprs[bei].kind == ast::EX_NUM {
+                parse_u64_clean(ast::ast_slice(a, a.exprs[bei].text), inout ok_n)
+              } else { 0 }
+              if !ok_n || n < 1 || n > 2147483647 {
+                dg::err_at(inout errs, at, "H480", "`body=` is how many bytes may be sent: a whole number, written out", fix)
+              } else if f.thread == 8 {
+                let ro = route_of(a, ast::ast_slice(a, f.name), f.every_expr)
+                if dg::slice_eq(ro.method, "GET") || dg::slice_eq(ro.method, "HEAD") || dg::slice_eq(ro.method, "OPTIONS") {
+                  let mut msg = StrBuf::new()
+                  msg.push_str("`body=` on `"); msg.push_str(ro.method); msg.push_byte(32); msg.push_str(ro.pattern)
+                  msg.push_str("`: a "); msg.push_str(ro.method); msg.push_str(" is sent no body")
+                  dg::err_at(inout errs, at, "H480", msg.as_slice(), fix)
+                  msg.free()
+                } else {
+                  let mut k = StrBuf::with_cap(ro.method.len + ro.pattern.len + 1)
+                  k.push_str(ro.method); k.push_byte(32); k.push_str(ro.pattern)
+                  let bc = BodyCap { key: k, bytes: n }
+                  out.push(move bc)
+                }
+              } else {
+                let fnm = ast::ast_slice(a, f.name)
+                let mut k = StrBuf::with_cap(fnm.len); k.push_str(fnm)
+                let bc = BodyCap { key: k, bytes: n }
+                out.push(move bc)
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+test "routes_overlap_and_params" {
+  provide { Alloc, Ffi } {
+    check routes_overlap("/users/:id", "/users/42")
+    check !routes_overlap("/users/:id", "/posts/42")
+    check same_shape("/a/:x/b", "/a/:y/b")
+    let ps = route_params("/hooks/:org/:token")
+    check ps.len == 2 && dg::slice_eq(ps[0].as_slice(), "org") && dg::slice_eq(ps[1].as_slice(), "token")
+    ps.free()
+  }
+}

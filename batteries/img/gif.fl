@@ -1,0 +1,378 @@
+// GIF decoder (GIF87a/GIF89a, animated frames, disposal) + shared LZW (GIF & TIFF).
+
+use "./base.fl" as base
+
+pub fn is(d: Slice<u8>) -> bool {
+  base::starts_with(d, "GIF87a") || base::starts_with(d, "GIF89a")
+}
+
+/// LZW: codes that start one bit wider than a literal (`lit` bits) and grow to twelve. A GIF packs
+/// them low bit first; a TIFF high bit first, and widens one code early. Stops at the end code, at
+/// `limit` bytes, or when the data runs out.
+pub fn lzw(src: Slice<u8>, lit: u32, tiff: bool, inout out: Buf<u8>, limit: usize) -> u32 with { Alloc, Unsafe } {
+  let clear: usize = 1 << (lit & 15)
+  if clear > 4096 { return base::ERR_DAMAGED }
+  let end_code: usize = clear + 1
+  // Each code is the code before it and one more byte: `suffix`, the first byte of all, and the
+  // code before; and how many there are. (Written before they are read, for a code must be below
+  // `next`, but for the two that mean something else, which no string has.)
+  let codes = __mem_alloc(4096 * 4)
+  let sizes = __mem_alloc(4096 * 4)
+  defer { __mem_free(codes); __mem_free(sizes) }
+  let mut k: usize = 0
+  while k < clear + 2 && k < 4096 {
+    __mem_store_u32(codes + k * 4, 0, ((k & 255) as u32) | (((k & 255) as u32) << 8))
+    __mem_store_u32(sizes + k * 4, 0, if k < clear { 1 } else { 0 })
+    k = k + 1
+  }
+  let early: usize = if tiff { 1 } else { 0 }
+  let mut width: u32 = lit + 1
+  let mut next: usize = end_code + 1
+  let mut prev: usize = 0xffffffff
+  let mut acc: u32 = 0
+  let mut n: u32 = 0
+  let mut at: usize = 0
+  while out.len < limit {
+    while n < width {
+      if at >= src.len { return base::ERR_OK }
+      let b = src[at] as u32
+      at = at + 1
+      if tiff { acc = (acc << 8) | b } else { acc = acc | (b << n) }
+      n = n + 8
+    }
+    let mut code: usize = 0
+    if tiff {
+      code = ((acc >> (n - width)) & ((1 << width) - 1)) as usize
+      n = n - width
+      acc = acc & ((1 << n) - 1)
+    } else {
+      code = (acc & ((1 << width) - 1)) as usize
+      acc = acc >> width
+      n = n - width
+    }
+    if code == clear {
+      width = lit + 1
+      next = end_code + 1
+      prev = 0xffffffff
+      continue
+    }
+    if code == end_code { break }
+    if prev == 0xffffffff {
+      if code >= clear { return base::ERR_DAMAGED }
+      out.push(code as u8)
+      prev = code
+      continue
+    }
+    // A code not yet in the table is the last string and its own first byte.
+    if code > next { return base::ERR_DAMAGED }
+    let known = if code < next { code } else { prev }
+    let size = __mem_load_u32(sizes + known * 4, 0) as usize
+    let first = ((__mem_load_u32(codes + known * 4, 0) >> 8) & 255) as u8
+    let start = out.len
+    out.resize(start + size, 0)
+    let mut c = known
+    let mut i = start + size
+    while i > start {
+      i = i - 1
+      let v = __mem_load_u32(codes + c * 4, 0)
+      if i < out.len { out[i] = v as u8 }
+      c = (v >> 16) as usize
+    }
+    if code == next { out.push(first) }
+    if next < 4096 {
+      __mem_store_u32(codes + next * 4, 0, ((prev as u32) << 16) | (__mem_load_u32(codes + prev * 4, 0) & 0xff00) | (first as u32))
+      __mem_store_u32(sizes + next * 4, 0, __mem_load_u32(sizes + prev * 4, 0) + 1)
+      next = next + 1
+      if next + early == (1 << width) && width < 12 { width = width + 1 }
+    }
+    prev = code
+  }
+  base::ERR_OK
+}
+
+pub struct GifInfo {
+  pub err: u32,
+  pub w: usize,
+  pub h: usize,
+  pub frames: usize,
+  pub clear: bool,
+}
+
+pub linear struct GifFrames {
+  pub err: u32,
+  pub w: usize,
+  pub h: usize,
+  pub data: Buf<u8>,
+  pub delays: Buf<u32>,
+}
+
+impl GifFrames {
+  pub fn drop(move self) with { Alloc } {
+    self.data.free()
+    self.delays.free()
+  }
+}
+
+// mode: 0 = info only, 1 = first frame only, 2 = all frames
+fn walk_gif(
+  d: Slice<u8>,
+  mode: u8,
+  inout out_data: Buf<u8>,
+  inout out_delays: Buf<u32>,
+  inout res_info: GifInfo,
+) -> u32 with { Alloc, Unsafe } {
+  if d.len < 13 { return base::ERR_SHORT }
+  let mut w: usize = 0
+  let mut h: usize = 0
+  match base::rd_u16_le(d, 6) { Option::Some(v) => { w = v }, Option::None => { return base::ERR_SHORT } }
+  match base::rd_u16_le(d, 8) { Option::Some(v) => { h = v }, Option::None => { return base::ERR_SHORT } }
+  let flags = d[10]
+  let serr = base::sized(w, h)
+  if serr != base::ERR_OK { return serr }
+
+  let mut at: usize = 13
+  let mut g_off: usize = 0
+  let mut g_len: usize = 0
+  if (flags & 0x80) != 0 {
+    let n: usize = 2 << ((flags & 7) as u32)
+    let need = 3 * n
+    if at > d.len || need > d.len - at { return base::ERR_SHORT }
+    g_off = at
+    g_len = need
+    at = at + need
+  }
+
+  let pixels = mode != 0
+  let mut canvas = if pixels { base::bytes_zero(w * h * 4) } else { Buf<u8>::new() }
+  let mut before = Buf<u8>::new()
+  let mut indices = Buf<u8>::new()
+  let mut packed = Buf<u8>::new()
+  let mut colours = Buf<u32>::new()
+  defer { colours.free(); canvas.free(); before.free(); indices.free(); packed.free() }
+
+  let mut dispose: u8 = 0
+  let mut delay: u32 = 0
+  let mut has_key = false
+  let mut key: u8 = 0
+  let mut any = false
+  let mut clear = false
+  let mut frame_count: usize = 0
+
+  while at < d.len {
+    let kind = d[at]
+    at = at + 1
+    if kind == 0x3b { break }
+    if kind == 0x21 {
+      if at >= d.len { return base::ERR_SHORT }
+      let label = d[at]
+      at = at + 1
+      if at >= d.len { return base::ERR_SHORT }
+      if label == 0xf9 && d[at] >= 4 {
+        if at + 4 >= d.len { return base::ERR_SHORT }
+        let f = d[at + 1]
+        dispose = (f >> 2) & 7
+        let mut d_raw: usize = 0
+        match base::rd_u16_le(d, at + 2) { Option::Some(v) => { d_raw = v }, Option::None => { return base::ERR_SHORT } }
+        delay = (d_raw as u32) * 10
+        if (f & 1) != 0 {
+          has_key = true
+          key = d[at + 4]
+        } else {
+          has_key = false
+          key = 0
+        }
+      }
+      while true {
+        if at >= d.len { return base::ERR_SHORT }
+        let n = d[at] as usize
+        at = at + 1 + n
+        if n == 0 { break }
+      }
+    } else if kind == 0x2c {
+      if at + 9 > d.len { return base::ERR_SHORT }
+      let mut x0: usize = 0
+      let mut y0: usize = 0
+      let mut fw: usize = 0
+      let mut fh: usize = 0
+      match base::rd_u16_le(d, at) { Option::Some(v) => { x0 = v }, Option::None => { return base::ERR_SHORT } }
+      match base::rd_u16_le(d, at + 2) { Option::Some(v) => { y0 = v }, Option::None => { return base::ERR_SHORT } }
+      match base::rd_u16_le(d, at + 4) { Option::Some(v) => { fw = v }, Option::None => { return base::ERR_SHORT } }
+      match base::rd_u16_le(d, at + 6) { Option::Some(v) => { fh = v }, Option::None => { return base::ERR_SHORT } }
+      let f = d[at + 8]
+      at = at + 9
+      let mut c_off = g_off
+      let mut c_len = g_len
+      if (f & 0x80) != 0 {
+        let n: usize = 2 << ((f & 7) as u32)
+        let need = 3 * n
+        if at > d.len || need > d.len - at { return base::ERR_SHORT }
+        c_off = at
+        c_len = need
+        at = at + need
+      }
+      if at >= d.len { return base::ERR_SHORT }
+      let lit = d[at] as u32
+      at = at + 1
+      packed.clear()
+      while true {
+        if at >= d.len { return base::ERR_SHORT }
+        let n = d[at] as usize
+        at = at + 1
+        if n == 0 { break }
+        let end = at + n
+        if at > d.len || end < at || end > d.len { return base::ERR_SHORT }
+        if pixels {
+          packed.extend_slice(d[at..end])
+        }
+        at = at + n
+      }
+      if has_key { clear = true }
+      if pixels {
+        if lit < 2 || lit > 8 { return base::ERR_DAMAGED }
+        indices.clear()
+        let lerr = lzw(packed.as_slice(), lit, false, inout indices, fw * fh)
+        if lerr != base::ERR_OK { return lerr }
+        let fill_k = if has_key { key } else { 0 }
+        indices.resize(fw * fh, fill_k)
+        if dispose == 3 {
+          before.clear()
+          before.extend_slice(canvas.as_slice())
+        }
+        // (An index past the colours is black.)
+        colours.clear()
+        let mut ci: usize = 0
+        while ci < 256 {
+          let p = c_off + ci * 3
+          colours.push(if ci * 3 + 3 <= c_len && p < d.len && p + 1 < d.len && p + 2 < d.len {
+            0xff000000 | (d[p] as u32) | ((d[p + 1] as u32) << 8) | ((d[p + 2] as u32) << 16)
+          } else {
+            0xff000000
+          })
+          ci = ci + 1
+        }
+        let interlaced = (f & 0x40) != 0
+        let pass_cnt: usize = if interlaced { 4 } else { 1 }
+        let mut row: usize = 0
+        let mut pi: usize = 0
+        while pi < pass_cnt {
+          let from_y: usize = if !interlaced { 0 } else if pi == 0 { 0 } else if pi == 1 { 4 } else if pi == 2 { 2 } else { 1 }
+          let step_y: usize = if !interlaced { 1 } else if pi == 0 { 8 } else if pi == 1 { 8 } else if pi == 2 { 4 } else { 2 }
+          let mut y = from_y
+          while y < fh {
+            let rbase = row * fw
+            row = row + 1
+            if y0 + y < h {
+              let x_lim = if x0 < w { base::min_usize(fw, w - x0) } else { 0 }
+              let oo = ((y0 + y) * w + x0) * 4
+              let mut x: usize = 0
+              while x < x_lim {
+                let idx_i = rbase + x
+                if idx_i < indices.len {
+                  let ci = indices[idx_i]
+                  let index = ci as usize
+                  let o = oo + x * 4
+                  if !(has_key && ci == key) && index < colours.len && o <= canvas.len && o + 4 <= canvas.len {
+                    canvas.store_u32_le(o, colours[index])
+                  }
+                }
+                x = x + 1
+              }
+            }
+            y = y + step_y
+          }
+          pi = pi + 1
+        }
+      }
+      any = true
+      frame_count = frame_count + 1
+      if mode == 1 {
+        out_data.extend_slice(canvas.as_slice())
+        res_info.w = w
+        res_info.h = h
+        res_info.frames = frame_count
+        res_info.clear = clear
+        return base::ERR_OK
+      }
+      if mode == 2 {
+        if (out_delays.len + 1) * w * h > base::MAX_PIXELS {
+          return base::ERR_TOO_LARGE
+        }
+        out_data.extend_slice(canvas.as_slice())
+        out_delays.push(delay)
+      }
+      if pixels {
+        if dispose == 2 {
+          let y_end = base::min_usize(y0 + fh, h)
+          let x_start = base::min_usize(x0, w)
+          let x_end = base::min_usize(x0 + fw, w)
+          let mut y = y0
+          while y < y_end {
+            let mut x = x_start
+            while x < x_end {
+              let o = (y * w + x) * 4
+              if o < canvas.len && o + 4 <= canvas.len {
+                canvas[o] = 0
+                canvas[o + 1] = 0
+                canvas[o + 2] = 0
+                canvas[o + 3] = 0
+              }
+              x = x + 1
+            }
+            y = y + 1
+          }
+        } else if dispose == 3 {
+          canvas.clear()
+          canvas.extend_slice(before.as_slice())
+        }
+      }
+      dispose = 0
+      delay = 0
+      has_key = false
+      key = 0
+    } else {
+      return base::ERR_DAMAGED
+    }
+  }
+  if !any { return base::ERR_DAMAGED }
+  res_info.w = w
+  res_info.h = h
+  res_info.frames = frame_count
+  res_info.clear = clear
+  base::ERR_OK
+}
+
+pub fn decode(d: Slice<u8>) -> base::Image with { Alloc, Unsafe } {
+  let mut out = Buf<u8>::new()
+  let mut delays = Buf<u32>::new()
+  defer { delays.free() }
+  let mut gi = GifInfo { err: 0, w: 0, h: 0, frames: 0, clear: false }
+  let err = walk_gif(d, 1, inout out, inout delays, inout gi)
+  if err != base::ERR_OK {
+    out.free()
+    return base::img_err(err)
+  }
+  base::Image { err: base::ERR_OK, w: gi.w, h: gi.h, data: out }
+}
+
+pub fn frames(d: Slice<u8>) -> GifFrames with { Alloc, Unsafe } {
+  let mut out = Buf<u8>::new()
+  let mut delays = Buf<u32>::new()
+  let mut gi = GifInfo { err: 0, w: 0, h: 0, frames: 0, clear: false }
+  let err = walk_gif(d, 2, inout out, inout delays, inout gi)
+  if err != base::ERR_OK {
+    out.free()
+    delays.free()
+    return GifFrames { err: err, w: 0, h: 0, data: Buf<u8>::new(), delays: Buf<u32>::new() }
+  }
+  GifFrames { err: base::ERR_OK, w: gi.w, h: gi.h, data: out, delays: delays }
+}
+
+pub fn info(d: Slice<u8>) -> GifInfo with { Alloc, Unsafe } {
+  let mut out = Buf<u8>::new()
+  let mut delays = Buf<u32>::new()
+  defer { out.free(); delays.free() }
+  let mut gi = GifInfo { err: 0, w: 0, h: 0, frames: 0, clear: false }
+  let err = walk_gif(d, 0, inout out, inout delays, inout gi)
+  gi.err = err
+  gi
+}

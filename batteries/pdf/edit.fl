@@ -1,0 +1,1230 @@
+// PDF modification: incremental updates, full rewrite, rotate, stamp, merge,
+// and page selection/reordering.
+
+use "pkg:rt/num.fl"
+use "./file.fl" as pf
+use "./filter.fl" as flt
+use "./fonts.fl" as fnt
+use "./json.fl" as js
+use "./layout.fl" as lay
+use "./obj.fl" as obj
+use "./read.fl" as rd
+use "./write.fl" as wr
+
+// ---- Changes (incremental update overlay) ----
+
+pub struct ChangeRec {
+  pub num: u32,
+  pub obj_id: usize,
+  pub has_data: bool,
+  pub data_off: usize,
+  pub data_len: usize,
+}
+
+pub linear struct Changes {
+  pub oa: fnt::ObjAlloc,
+  pub recs: Buf<ChangeRec>,
+  pub data_pool: Buf<u8>,
+  // Where each object's change is in `recs`, and one more; 0 when it has none.
+  pub where_at: Buf<u32>,
+}
+
+impl Changes {
+  pub fn drop(move self) with { Alloc } {
+    self.recs.free()
+    self.data_pool.free()
+    self.where_at.free()
+  }
+}
+
+pub fn ch_new(doc: pf::Doc) -> Changes with { Alloc } {
+  let sz = pf::doc_size(doc)
+  let next: u32 = if sz < 1 { 1 } else { sz }
+  Changes {
+    oa: fnt::obj_alloc(next),
+    recs: Buf<ChangeRec>::new(),
+    data_pool: Buf<u8>::new(),
+    where_at: Buf<u32>::new(),
+  }
+}
+
+pub fn ch_alloc(inout ch: Changes) -> u32 {
+  fnt::alloc_next(inout ch.oa)
+}
+
+fn ch_put(inout ch: Changes, r: ChangeRec) with { Alloc } {
+  let n = r.num as usize
+  while ch.where_at.len <= n { ch.where_at.push(0) }
+  if let Option::Some(i) = find_ch_rec(ch, r.num) {
+    if i < ch.recs.len { ch.recs[i] = r }
+    return
+  }
+  ch.recs.push(r)
+  if n < ch.where_at.len { ch.where_at[n] = ch.recs.len as u32 }
+}
+
+pub fn ch_set(inout ch: Changes, n: u32, obj_id: usize) with { Alloc } {
+  ch_put(inout ch, ChangeRec { num: n, obj_id: obj_id, has_data: false, data_off: 0, data_len: 0 })
+}
+
+pub fn ch_set_stream(inout ch: Changes, n: u32, dict_id: usize, data: Slice<u8>) with { Alloc } {
+  let off = ch.data_pool.len
+  ch.data_pool.extend_slice(data)
+  ch_put(inout ch, ChangeRec { num: n, obj_id: dict_id, has_data: true, data_off: off, data_len: data.len })
+}
+
+pub fn ch_get(d: Slice<u8>, inout doc: pf::Doc, ch: Changes, n: u32) -> Option<usize> with { Alloc } {
+  if let Option::Some(i) = find_ch_rec(ch, n) {
+    if i < ch.recs.len { return Option::Some(ch.recs[i].obj_id) }
+  }
+  pf::doc_get(d, inout doc, n)
+}
+
+pub fn ch_dict(d: Slice<u8>, inout doc: pf::Doc, ch: Changes, o: usize) -> Option<usize> with { Alloc } {
+  let rv = obj::obj_as_ref(doc.arena, o)
+  if rv.ok {
+    if let Option::Some(v) = ch_get(d, inout doc, ch, rv.num) {
+      return obj::obj_as_dict(doc.arena, v)
+    }
+    return Option::None
+  }
+  pf::doc_dict(d, inout doc, o)
+}
+
+fn gen_of(doc: pf::Doc, n: u32) -> u16 {
+  let nu = n as usize
+  if nu < doc.xref.len && doc.xref[nu].kind == pf::XREF_AT {
+    return doc.xref[nu].gen
+  }
+  0
+}
+
+fn write_obj(
+  inout w: Buf<u8>,
+  d: Slice<u8>,
+  inout arena: obj::ObjArena,
+  n: u32,
+  g: u16,
+  obj_id: usize,
+  has_data: bool,
+  data: Slice<u8>,
+) with { Alloc } {
+  obj::w_i(inout w, n as i64)
+  obj::w_i(inout w, g as i64)
+  w.extend_slice("obj\n")
+  if has_data && obj::obj_kind(arena, obj_id) == obj::OBJ_DICT {
+    let dict = obj::dict_clone(inout arena, obj_id)
+    let mut use_z = false
+    let mut zbuf = Buf<u8>::new()
+    defer { zbuf.free() }
+    if !obj::dict_has(arena, dict, "Filter") && data.len > 40 {
+      let z = flt::zlib_pack(data)
+      if z.len < data.len {
+        let fl = obj::obj_name(inout arena, "FlateDecode")
+        obj::dict_set(inout arena, dict, "Filter", fl)
+        zbuf.clear()
+        zbuf.extend_slice(z.as_slice())
+        use_z = true
+      }
+      z.free()
+    }
+    let body = if use_z { zbuf.as_slice() } else { data }
+    let li = obj::obj_int(inout arena, body.len as i64)
+    obj::dict_set(inout arena, dict, "Length", li)
+    obj::w_dict(inout w, arena, dict, "")
+    w.extend_slice("\nstream\n")
+    w.extend_slice(body)
+    w.extend_slice("\nendstream")
+  } else {
+    obj::w_obj(inout w, arena, obj_id, d)
+  }
+  w.extend_slice("\nendobj\n")
+}
+
+struct OffRec {
+  num: u32,
+  gen: u16,
+  off: usize,
+}
+
+fn sort_off_recs(inout xs: Buf<OffRec>) {
+  let mut i: usize = 1
+  while i < xs.len {
+    let key = xs[i]
+    let mut j = i
+    while j > 0 {
+      let jm = j - 1
+      if jm < xs.len && j < xs.len && xs[jm].num > key.num {
+        xs[j] = xs[jm]
+        j = jm
+      } else {
+        break
+      }
+    }
+    if j < xs.len { xs[j] = key }
+    i = i + 1
+  }
+}
+
+fn find_ch_rec(ch: Changes, n: u32) -> Option<usize> {
+  let nu = n as usize
+  if nu < ch.where_at.len && ch.where_at[nu] > 0 { return Option::Some((ch.where_at[nu] - 1) as usize) }
+  Option::None
+}
+
+pub fn rewrite(d: Slice<u8>, inout doc: pf::Doc, move ch: Changes) -> Buf<u8> with { Alloc } {
+  defer { ch.drop() }
+  let mut w = Buf<u8>::with_cap(d.len + 4096)
+  w.extend_slice("%PDF-1.7\n%")
+  w.push(0xe2); w.push(0xe3); w.push(0xcf); w.push(0xd3)
+  w.push(10)
+  let dsz = pf::doc_size(doc)
+  let size = if ch.oa.next > dsz { ch.oa.next } else { dsz }
+  let mut offsets = Buf<usize>::zeros(size as usize)
+  defer { offsets.free() }
+
+  let enc_ref = obj::obj_as_ref(doc.arena, obj::dict_get(doc.arena, doc.trailer, "Encrypt"))
+  let dp = ch.data_pool.as_slice()
+  let mut n: u32 = 1
+  while n < size {
+    let mut has_o = false
+    let mut oid: usize = obj::OBJ_NONE
+    let mut has_data = false
+    let mut d_off: usize = 0
+    let mut d_len: usize = 0
+    if let Option::Some(ri) = find_ch_rec(ch, n) {
+      if ri < ch.recs.len {
+        let r = ch.recs[ri]
+        has_o = true
+        oid = r.obj_id
+        has_data = r.has_data
+        d_off = r.data_off
+        d_len = r.data_len
+      }
+    } else if let Option::Some(go) = pf::doc_get(d, inout doc, n) {
+      has_o = true
+      oid = go
+    }
+    if !has_o { n = n + 1; continue }
+    if let Option::Some(dd) = obj::obj_as_dict(doc.arena, oid) {
+      let tp = obj::dict_get(doc.arena, dd, "Type")
+      if obj::obj_is_name(doc.arena, tp, "XRef") || obj::obj_is_name(doc.arena, tp, "ObjStm") {
+        n = n + 1
+        continue
+      }
+    }
+    if enc_ref.ok && enc_ref.num == n && enc_ref.gen == 0 {
+      n = n + 1
+      continue
+    }
+    let nu = n as usize
+    if nu < offsets.len { offsets[nu] = w.len }
+    let dend = d_off + d_len
+    let dslice: Slice<u8> = if has_data && d_off <= dp.len && dend >= d_off && dend <= dp.len { dp[d_off..dend] } else { "" }
+    write_obj(inout w, d, inout doc.arena, n, 0, oid, has_data, dslice)
+    n = n + 1
+  }
+
+  let at = w.len
+  w.extend_slice("xref\n0 ")
+  obj::w_i(inout w, size as i64)
+  w.extend_slice("\n0000000000 65535 f\r\n")
+  let mut i: usize = 1
+  while i < offsets.len {
+    if offsets[i] == 0 {
+      w.extend_slice("0000000000 00001 f\r\n")
+    } else {
+      obj::push_zero_pad(inout w, offsets[i] as u64, 10)
+      w.extend_slice(" 00000 n\r\n")
+    }
+    i = i + 1
+  }
+  let tr = obj::obj_dict(inout doc.arena)
+  if obj::dict_has(doc.arena, doc.trailer, "Root") {
+    let v = obj::dict_get(doc.arena, doc.trailer, "Root"); obj::dict_set(inout doc.arena, tr, "Root", v)
+  }
+  if obj::dict_has(doc.arena, doc.trailer, "Info") {
+    let v = obj::dict_get(doc.arena, doc.trailer, "Info"); obj::dict_set(inout doc.arena, tr, "Info", v)
+  }
+  if obj::dict_has(doc.arena, doc.trailer, "ID") {
+    let v = obj::dict_get(doc.arena, doc.trailer, "ID"); obj::dict_set(inout doc.arena, tr, "ID", v)
+  }
+  let sz_id = obj::obj_int(inout doc.arena, size as i64)
+  obj::dict_set(inout doc.arena, tr, "Size", sz_id)
+  w.extend_slice("trailer\n")
+  obj::w_obj(inout w, doc.arena, tr, "")
+  w.extend_slice("\nstartxref\n")
+  obj::w_i(inout w, at as i64)
+  w.extend_slice("\n%%EOF\n")
+  w
+}
+
+pub fn save(d: Slice<u8>, inout doc: pf::Doc, move ch: Changes) -> Buf<u8> with { Alloc } {
+  if doc.repaired || doc.crypt.active {
+    return rewrite(d, inout doc, move ch)
+  }
+  defer { ch.drop() }
+  let mut w = Buf<u8>::with_cap(d.len + ch.recs.len * 256 + 1024)
+  w.extend_slice(d)
+  let mut need_nl = d.len == 0
+  if !need_nl {
+    let dl1 = d.len - 1
+    if dl1 < d.len { need_nl = d[dl1] != 10 && d[dl1] != 13 }
+  }
+  if need_nl { w.push(10) }
+
+  let mut offsets = Buf<OffRec>::with_cap(ch.recs.len + 1)
+  defer { offsets.free() }
+  let mut size = ch.oa.next
+  let dp = ch.data_pool.as_slice()
+  // (By their numbers.)
+  let mut num: u32 = 0
+  while (num as usize) < ch.where_at.len {
+    let ri = match find_ch_rec(ch, num) { Option::Some(i) => i, Option::None => ch.recs.len }
+    num = num + 1
+    if ri >= ch.recs.len { continue }
+    let r = ch.recs[ri]
+    let g = gen_of(doc, r.num)
+    offsets.push(OffRec { num: r.num, gen: g, off: w.len })
+    let dend = r.data_off + r.data_len
+    let dslice: Slice<u8> = if r.has_data && r.data_off <= dp.len && dend >= r.data_off && dend <= dp.len { dp[r.data_off..dend] } else { "" }
+    write_obj(inout w, d, inout doc.arena, r.num, g, r.obj_id, r.has_data, dslice)
+  }
+
+  let tr = obj::obj_dict(inout doc.arena)
+  if obj::dict_has(doc.arena, doc.trailer, "Root") {
+    let v = obj::dict_get(doc.arena, doc.trailer, "Root"); obj::dict_set(inout doc.arena, tr, "Root", v)
+  }
+  if obj::dict_has(doc.arena, doc.trailer, "Info") {
+    let v = obj::dict_get(doc.arena, doc.trailer, "Info"); obj::dict_set(inout doc.arena, tr, "Info", v)
+  }
+  if obj::dict_has(doc.arena, doc.trailer, "ID") {
+    let v = obj::dict_get(doc.arena, doc.trailer, "ID"); obj::dict_set(inout doc.arena, tr, "ID", v)
+  }
+  let pv = obj::obj_int(inout doc.arena, doc.last_xref as i64)
+  obj::dict_set(inout doc.arena, tr, "Prev", pv)
+
+  if doc.xref_stream {
+    let me = size
+    size = size + 1
+    let at = w.len
+    offsets.push(OffRec { num: me, gen: 0, off: at })
+    sort_off_recs(inout offsets)
+    let mut rows = Buf<u8>::new()
+    let mut idx_xs = Buf<usize>::new()
+    let mut i: usize = 0
+    while i < offsets.len {
+      let start = offsets[i].num
+      let mut j = i
+      while j + 1 < offsets.len && offsets[j + 1].num == offsets[j].num + 1 { j = j + 1 }
+      idx_xs.push(obj::obj_int(inout doc.arena, start as i64))
+      idx_xs.push(obj::obj_int(inout doc.arena, (j - i + 1) as i64))
+      let mut k = i
+      while k <= j && k < offsets.len {
+        let o = offsets[k]
+        rows.push(1)
+        let ov = o.off as u32
+        rows.push(((ov >> 24) & 255) as u8)
+        rows.push(((ov >> 16) & 255) as u8)
+        rows.push(((ov >> 8) & 255) as u8)
+        rows.push((ov & 255) as u8)
+        rows.push(((o.gen >> 8) & 255) as u8)
+        rows.push((o.gen & 255) as u8)
+        k = k + 1
+      }
+      i = j + 1
+    }
+    let tp = obj::obj_name(inout doc.arena, "XRef"); obj::dict_set(inout doc.arena, tr, "Type", tp)
+    let sz_i = obj::obj_int(inout doc.arena, size as i64); obj::dict_set(inout doc.arena, tr, "Size", sz_i)
+    let mut w_xs = Buf<usize>::with_cap(3)
+    w_xs.push(obj::obj_int(inout doc.arena, 1))
+    w_xs.push(obj::obj_int(inout doc.arena, 4))
+    w_xs.push(obj::obj_int(inout doc.arena, 2))
+    let wa = obj::obj_arr(inout doc.arena, w_xs.as_slice()); w_xs.free()
+    obj::dict_set(inout doc.arena, tr, "W", wa)
+    let ia = obj::obj_arr(inout doc.arena, idx_xs.as_slice()); idx_xs.free()
+    obj::dict_set(inout doc.arena, tr, "Index", ia)
+    let rli = obj::obj_int(inout doc.arena, rows.len as i64); obj::dict_set(inout doc.arena, tr, "Length", rli)
+    obj::w_i(inout w, me as i64)
+    w.extend_slice("0 obj\n")
+    obj::w_dict(inout w, doc.arena, tr, "")
+    w.extend_slice("\nstream\n")
+    w.extend_slice(rows.as_slice())
+    rows.free()
+    w.extend_slice("\nendstream\nendobj\nstartxref\n")
+    obj::w_i(inout w, at as i64)
+    w.extend_slice("\n%%EOF\n")
+    return w
+  }
+
+  let at = w.len
+  sort_off_recs(inout offsets)
+  w.extend_slice("xref\n")
+  let mut i: usize = 0
+  while i < offsets.len {
+    let mut j = i
+    while j + 1 < offsets.len && offsets[j + 1].num == offsets[j].num + 1 { j = j + 1 }
+    obj::w_i(inout w, offsets[i].num as i64)
+    js::push_int_dec(inout w, (j - i + 1) as i64)
+    w.push(10)
+    let mut k = i
+    while k <= j && k < offsets.len {
+      let o = offsets[k]
+      obj::push_zero_pad(inout w, o.off as u64, 10)
+      w.push(32)
+      obj::push_zero_pad(inout w, o.gen as u64, 5)
+      w.extend_slice(" n\r\n")
+      k = k + 1
+    }
+    i = j + 1
+  }
+  let sz_i = obj::obj_int(inout doc.arena, size as i64)
+  obj::dict_set(inout doc.arena, tr, "Size", sz_i)
+  w.extend_slice("trailer\n")
+  obj::w_obj(inout w, doc.arena, tr, "")
+  w.extend_slice("\nstartxref\n")
+  obj::w_i(inout w, at as i64)
+  w.extend_slice("\n%%EOF\n")
+  w
+}
+
+// ---- Page selection helper ----
+
+linear struct WhichRes {
+  ok: bool,
+  err_msg: Buf<u8>,
+  list: Buf<usize>,
+}
+
+impl WhichRes {
+  fn drop(move self) with { Alloc } {
+    self.err_msg.free()
+    self.list.free()
+  }
+}
+
+fn which_pages(jdoc: js::JDoc, jroot: usize, count: usize) -> WhichRes with { Alloc } {
+  let pv = js::j_get(jdoc, jroot, "pages")
+  let pk = js::j_kind(jdoc, pv)
+  if pk == js::J_NULL {
+    let mut list = Buf<usize>::with_cap(count)
+    let mut i: usize = 0
+    while i < count { list.push(i); i = i + 1 }
+    return WhichRes { ok: true, err_msg: Buf<u8>::new(), list: list }
+  }
+  let mut items = Buf<usize>::new()
+  defer { items.free() }
+  if pk == js::J_ARR {
+    let alen = js::j_arr_len(jdoc, pv)
+    let mut i: usize = 0
+    while i < alen { items.push(js::j_arr_get(jdoc, pv, i)); i = i + 1 }
+  } else {
+    items.push(pv)
+  }
+  let mut list = Buf<usize>::with_cap(items.len)
+  let mut i: usize = 0
+  while i < items.len {
+    if let Option::Some(n) = js::j_num(jdoc, items[i]) {
+      let nu = sat_usize(n)
+      if n < 0.0 || nu >= count || n != (nu as f64) {
+        list.free()
+        let mut e = Buf<u8>::new()
+        e.extend_slice("there is no page ")
+        js::fmt_num_into(inout e, n, 2)
+        e.extend_slice(" (the file has ")
+        js::push_int_dec(inout e, count as i64)
+        e.extend_slice(", numbered from 0)")
+        return WhichRes { ok: false, err_msg: e, list: Buf<usize>::new() }
+      }
+      list.push(nu)
+    } else {
+      list.free()
+      let mut e = Buf<u8>::new()
+      e.extend_slice("pages are numbers, from 0")
+      return WhichRes { ok: false, err_msg: e, list: Buf<usize>::new() }
+    }
+    i = i + 1
+  }
+  WhichRes { ok: true, err_msg: Buf<u8>::new(), list: list }
+}
+
+// ---- Rotate ----
+
+// Is it a multiple of 90, however great?
+fn by_ninety(angle: f64) -> bool {
+  let mut x = obj::m_abs(angle)
+  let mut twos: usize = 0
+  while x >= 4611686018427387904.0 && twos < 1100 { x = x / 2.0; twos = twos + 1 }
+  let n = sat_i64(x)
+  if (n as f64) != x { return false }
+  let mut r = n % 90
+  while twos > 0 { r = r * 2 % 90; twos = twos - 1 }
+  r == 0
+}
+
+pub fn edit_rotate(d: Slice<u8>, inout doc: pf::Doc, jdoc: js::JDoc, jroot: usize) -> lay::BytesRes with { Alloc } {
+  let angle = js::j_n(jdoc, jroot, "angle", 90.0)
+  let ai = sat_i64(angle)
+  if !by_ninety(angle) {
+    let mut e = Buf<u8>::new(); e.extend_slice("a page turns by a multiple of 90 degrees")
+    return lay::bytes_err_buf(move e)
+  }
+  let pages = pf::doc_pages(d, inout doc)
+  defer { pages.free() }
+  let wr_res = which_pages(jdoc, jroot, pages.len)
+  if !wr_res.ok {
+    let mut e = Buf<u8>::with_cap(wr_res.err_msg.len); e.extend_slice(wr_res.err_msg.as_slice())
+    wr_res.drop()
+    return lay::bytes_err_buf(move e)
+  }
+  let mut ch = ch_new(doc)
+  let mut i: usize = 0
+  while i < wr_res.list.len {
+    let pi = wr_res.list[i]
+    if pi < pages.len {
+      let p = pages[pi]
+      let now = pf::doc_rotate(d, inout doc, p)
+      let pref = obj::obj_ref(inout doc.arena, p.num, p.gen)
+      if let Option::Some(pd) = ch_dict(d, inout doc, ch, pref) {
+        let nd = obj::dict_clone(inout doc.arena, pd)
+        let turned = (((now + ai) % 360) + 360) % 360
+        let rv = obj::obj_int(inout doc.arena, turned)
+        obj::dict_set(inout doc.arena, nd, "Rotate", rv)
+        ch_set(inout ch, p.num, nd)
+      }
+    }
+    i = i + 1
+  }
+  wr_res.drop()
+  let bytes = save(d, inout doc, move ch)
+  lay::bytes_ok(move bytes)
+}
+
+// ---- Stamp ----
+
+struct ShownXform {
+  m0: f64, m1: f64, m2: f64, m3: f64, m4: f64, m5: f64,
+  w: f64,
+  h: f64,
+}
+
+fn shown_to_page(d: Slice<u8>, inout doc: pf::Doc, p: pf::Page) -> ShownXform with { Alloc } {
+  let b = pf::doc_page_box(d, inout doc, p)
+  let w = b.x1 - b.x0
+  let h = b.y1 - b.y0
+  let rot = pf::doc_rotate(d, inout doc, p)
+  if rot == 90 { return ShownXform { m0: 0.0, m1: 1.0, m2: -1.0, m3: 0.0, m4: w + b.x0, m5: b.y0, w: h, h: w } }
+  if rot == 180 { return ShownXform { m0: -1.0, m1: 0.0, m2: 0.0, m3: -1.0, m4: w + b.x0, m5: h + b.y0, w: w, h: h } }
+  if rot == 270 { return ShownXform { m0: 0.0, m1: -1.0, m2: 1.0, m3: 0.0, m4: b.x0, m5: h + b.y0, w: h, h: w } }
+  ShownXform { m0: 1.0, m1: 0.0, m2: 0.0, m3: 1.0, m4: b.x0, m5: b.y0, w: w, h: h }
+}
+
+fn own_resources_sub(d: Slice<u8>, inout doc: pf::Doc, ch: Changes, res: usize, k: Slice<u8>) with { Alloc } {
+  if obj::dict_has(doc.arena, res, k) {
+    let sub = if let Option::Some(sd) = ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, res, k)) {
+      obj::dict_clone(inout doc.arena, sd)
+    } else {
+      obj::obj_dict(inout doc.arena)
+    }
+    obj::dict_set(inout doc.arena, res, k, sub)
+  }
+}
+
+fn own_resources(d: Slice<u8>, inout doc: pf::Doc, ch: Changes, page_dict: usize) -> usize with { Alloc } {
+  let res = if let Option::Some(rd) = ch_dict(d, inout doc, ch, obj::dict_get(doc.arena, page_dict, "Resources")) {
+    obj::dict_clone(inout doc.arena, rd)
+  } else {
+    obj::obj_dict(inout doc.arena)
+  }
+  own_resources_sub(d, inout doc, ch, res, "Font")
+  own_resources_sub(d, inout doc, ch, res, "XObject")
+  own_resources_sub(d, inout doc, ch, res, "ExtGState")
+  own_resources_sub(d, inout doc, ch, res, "Shading")
+  own_resources_sub(d, inout doc, ch, res, "ColorSpace")
+  own_resources_sub(d, inout doc, ch, res, "Pattern")
+  own_resources_sub(d, inout doc, ch, res, "Properties")
+  res
+}
+
+fn wrap_contents(inout arena: obj::ObjArena, page_dict: usize, has_under: bool, under: u32, has_over: bool, over: u32, inout ch: Changes) -> usize with { Alloc } {
+  let mut list = Buf<usize>::new()
+  defer { list.free() }
+  if has_under { list.push(obj::obj_ref(inout arena, under, 0)) }
+  let q = ch_alloc(inout ch)
+  let qd = obj::obj_dict(inout arena)
+  ch_set_stream(inout ch, q, qd, "q\n")
+  list.push(obj::obj_ref(inout arena, q, 0))
+  let co = obj::dict_get(arena, page_dict, "Contents")
+  let ck = obj::obj_kind(arena, co)
+  if ck == obj::OBJ_ARR {
+    let clen = obj::obj_arr_len(arena, co)
+    let mut i: usize = 0
+    while i < clen { list.push(obj::obj_arr_get(arena, co, i)); i = i + 1 }
+  } else if ck != obj::OBJ_NULL {
+    list.push(co)
+  }
+  let close = ch_alloc(inout ch)
+  let cd = obj::obj_dict(inout arena)
+  ch_set_stream(inout ch, close, cd, "\nQ\n")
+  list.push(obj::obj_ref(inout arena, close, 0))
+  if has_over { list.push(obj::obj_ref(inout arena, over, 0)) }
+  obj::obj_arr(inout arena, list.as_slice())
+}
+
+pub fn edit_stamp(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  inout jdoc: js::JDoc,
+  jroot: usize,
+  input: Slice<u8>,
+  blobs: Slice<js::BlobRef>,
+) -> lay::BytesRes with { Alloc } {
+  let pages = pf::doc_pages(d, inout doc)
+  defer { pages.free() }
+  let wr_res = which_pages(jdoc, jroot, pages.len)
+  if !wr_res.ok {
+    let mut e = Buf<u8>::with_cap(wr_res.err_msg.len); e.extend_slice(wr_res.err_msg.as_slice())
+    wr_res.drop()
+    return lay::bytes_err_buf(move e)
+  }
+  let under = js::j_b(jdoc, jroot, "under", false)
+  let parts_arr = js::j_get(jdoc, jroot, "parts")
+  let fonts_j = js::j_get(jdoc, jroot, "fonts")
+  let mut ch = ch_new(doc)
+  let count = pages.len
+  let mut kbuf = Buf<u8>::new()
+  let mut skbuf = Buf<u8>::new()
+  let mut body = Buf<u8>::new()
+  defer { kbuf.free(); skbuf.free(); body.free() }
+
+  let mut ci: usize = 0
+  while ci < wr_res.list.len {
+    let pi = wr_res.list[ci]
+    if pi < pages.len {
+      let p = pages[pi]
+      let xf = shown_to_page(d, inout doc, p)
+      let st = lay::stamp_content(inout jdoc, parts_arr, input, blobs, xf.w, xf.h, pi + 1, count, fonts_j, inout doc.arena, inout ch.oa, "Mo")
+      if !st.ok {
+        let mut e = Buf<u8>::with_cap(st.err_msg.len); e.extend_slice(st.err_msg.as_slice())
+        st.drop(); wr_res.drop(); ch.drop()
+        return lay::bytes_err_buf(move e)
+      }
+      let sdata = st.stream_data.as_slice()
+      let mut oi: usize = 0
+      while oi < st.objs.len {
+        let fo = st.objs[oi]
+        if fo.has_data {
+          let dend = fo.data_off + fo.data_len
+          let sl: Slice<u8> = if fo.data_off <= sdata.len && dend >= fo.data_off && dend <= sdata.len { sdata[fo.data_off..dend] } else { "" }
+          ch_set_stream(inout ch, fo.num, fo.obj_id, sl)
+        } else {
+          ch_set(inout ch, fo.num, fo.obj_id)
+        }
+        oi = oi + 1
+      }
+      body.clear()
+      body.extend_slice("q\n")
+      obj::w_n(inout body, xf.m0); obj::w_n(inout body, xf.m1); obj::w_n(inout body, xf.m2)
+      obj::w_n(inout body, xf.m3); obj::w_n(inout body, xf.m4); obj::w_n(inout body, xf.m5)
+      body.extend_slice("cm\n")
+      body.extend_slice(st.content.as_slice())
+      body.extend_slice("Q\n")
+      let sn = ch_alloc(inout ch)
+      let sdict = obj::obj_dict(inout doc.arena)
+      ch_set_stream(inout ch, sn, sdict, body.as_slice())
+
+      let pref = obj::obj_ref(inout doc.arena, p.num, p.gen)
+      if let Option::Some(pd0) = ch_dict(d, inout doc, ch, pref) {
+        let pd = obj::dict_clone(inout doc.arena, pd0)
+        let base = obj::dict_clone(inout doc.arena, pd)
+        let p_res = obj::dict_get(doc.arena, p.dict_id, "Resources")
+        obj::dict_set(inout doc.arena, base, "Resources", p_res)
+        let own = own_resources(d, inout doc, ch, base)
+        // Merge st.res_dict subdicts into own
+        if st.res_dict < doc.arena.nodes.len && doc.arena.nodes[st.res_dict].kind == obj::OBJ_DICT {
+          let mut cur = doc.arena.nodes[st.res_dict].off
+          while cur != obj::CHAIN_END && cur < doc.arena.entries.len {
+            let e = doc.arena.entries[cur]
+            if !e.deleted {
+              kbuf.clear()
+              let bs = doc.arena.bytes.as_slice()
+              let end = e.k_off + e.k_len
+              if e.k_off <= bs.len && end >= e.k_off && end <= bs.len { kbuf.extend_slice(bs[e.k_off..end]) }
+              let sub = if let Option::Some(sd) = obj::obj_as_dict(doc.arena, obj::dict_get(doc.arena, own, kbuf.as_slice())) {
+                obj::dict_clone(inout doc.arena, sd)
+              } else {
+                obj::obj_dict(inout doc.arena)
+              }
+              if e.val < doc.arena.nodes.len && doc.arena.nodes[e.val].kind == obj::OBJ_DICT {
+                let mut scur = doc.arena.nodes[e.val].off
+                while scur != obj::CHAIN_END && scur < doc.arena.entries.len {
+                  let se = doc.arena.entries[scur]
+                  if !se.deleted {
+                    skbuf.clear()
+                    let bs2 = doc.arena.bytes.as_slice()
+                    let send = se.k_off + se.k_len
+                    if se.k_off <= bs2.len && send >= se.k_off && send <= bs2.len { skbuf.extend_slice(bs2[se.k_off..send]) }
+                    obj::dict_set(inout doc.arena, sub, skbuf.as_slice(), se.val)
+                  }
+                  scur = se.next
+                }
+              }
+              obj::dict_set(inout doc.arena, own, kbuf.as_slice(), sub)
+            }
+            cur = e.next
+          }
+        }
+        obj::dict_set(inout doc.arena, pd, "Resources", own)
+        let contents = if under {
+          wrap_contents(inout doc.arena, pd, true, sn, false, 0, inout ch)
+        } else {
+          wrap_contents(inout doc.arena, pd, false, 0, true, sn, inout ch)
+        }
+        obj::dict_set(inout doc.arena, pd, "Contents", contents)
+
+        if st.links.len > 0 {
+          let mut annots = Buf<usize>::new()
+          let old_a = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, pd, "Annots"))
+          if obj::obj_kind(doc.arena, old_a) == obj::OBJ_ARR {
+            let alen = obj::obj_arr_len(doc.arena, old_a)
+            let mut ai: usize = 0
+            while ai < alen { annots.push(obj::obj_arr_get(doc.arena, old_a, ai)); ai = ai + 1 }
+          }
+          let mut li: usize = 0
+          while li < st.links.len {
+            let lnk = st.links[li]
+            let x0 = xf.m0 * lnk.r0 + xf.m2 * lnk.r1 + xf.m4
+            let y0 = xf.m1 * lnk.r0 + xf.m3 * lnk.r1 + xf.m5
+            let x1 = xf.m0 * lnk.r2 + xf.m2 * lnk.r3 + xf.m4
+            let y1 = xf.m1 * lnk.r2 + xf.m3 * lnk.r3 + xf.m5
+            let ad = obj::obj_dict(inout doc.arena)
+            let at_n = obj::obj_name(inout doc.arena, "Annot"); obj::dict_set(inout doc.arena, ad, "Type", at_n)
+            let as_n = obj::obj_name(inout doc.arena, "Link"); obj::dict_set(inout doc.arena, ad, "Subtype", as_n)
+            let mut rxs = Buf<usize>::with_cap(4)
+            rxs.push(obj::obj_num(inout doc.arena, obj::m_min(x0, x1)))
+            rxs.push(obj::obj_num(inout doc.arena, obj::m_min(y0, y1)))
+            rxs.push(obj::obj_num(inout doc.arena, obj::m_max(x0, x1)))
+            rxs.push(obj::obj_num(inout doc.arena, obj::m_max(y0, y1)))
+            let ra = obj::obj_arr(inout doc.arena, rxs.as_slice()); rxs.free()
+            obj::dict_set(inout doc.arena, ad, "Rect", ra)
+            let mut brd = Buf<usize>::with_cap(3)
+            brd.push(obj::obj_int(inout doc.arena, 0)); brd.push(obj::obj_int(inout doc.arena, 0)); brd.push(obj::obj_int(inout doc.arena, 0))
+            let ba = obj::obj_arr(inout doc.arena, brd.as_slice()); brd.free()
+            obj::dict_set(inout doc.arena, ad, "Border", ba)
+            obj::dict_set(inout doc.arena, ad, "A", lnk.action_dict)
+            let an = ch_alloc(inout ch)
+            ch_set(inout ch, an, ad)
+            annots.push(obj::obj_ref(inout doc.arena, an, 0))
+            li = li + 1
+          }
+          let aa = obj::obj_arr(inout doc.arena, annots.as_slice()); annots.free()
+          obj::dict_set(inout doc.arena, pd, "Annots", aa)
+        }
+        ch_set(inout ch, p.num, pd)
+      }
+      st.drop()
+    }
+    ci = ci + 1
+  }
+  wr_res.drop()
+  let bytes = save(d, inout doc, move ch)
+  lay::bytes_ok(move bytes)
+}
+
+// ---- Copier & Assemble (Merge / Pages) ----
+
+linear struct Copier {
+  map: Buf<u32>, // indexed by old obj num; 0 = unmapped
+  // References are kept as they are (what Rust copies without renumbering).
+  plain: bool,
+  todo: Buf<u32>,
+  is_page: Buf<bool>,
+}
+
+impl Copier {
+  fn drop(move self) with { Alloc } {
+    self.map.free()
+    self.todo.free()
+    self.is_page.free()
+  }
+}
+
+fn copier_new(doc: pf::Doc, pages: Slice<pf::Page>) -> Copier with { Alloc } {
+  let sz = (pf::doc_size(doc) as usize) + 1
+  let map = Buf<u32>::zeros(sz)
+  let mut is_page = Buf<bool>::zeros(sz)
+  let mut i: usize = 0
+  while i < pages.len {
+    let pn = pages[i].num as usize
+    if pn < is_page.len { is_page[pn] = true }
+    i = i + 1
+  }
+  Copier { map: map, plain: false, todo: Buf<u32>::new(), is_page: is_page }
+}
+
+fn copier_get_map(c: Copier, n: u32) -> u32 {
+  let nu = n as usize
+  if nu < c.map.len { return c.map[nu] }
+  0
+}
+
+fn copier_set_map(inout c: Copier, n: u32, m: u32) with { Alloc } {
+  let nu = n as usize
+  while c.map.len <= nu { c.map.push(0) }
+  if nu < c.map.len { c.map[nu] = m }
+}
+
+fn copier_num(inout c: Copier, n: u32, inout pdf: wr::Pdf) -> u32 with { Alloc } {
+  let existing = copier_get_map(c, n)
+  if existing != 0 { return existing }
+  let m = wr::pdf_alloc(inout pdf)
+  copier_set_map(inout c, n, m)
+  c.todo.push(n)
+  m
+}
+
+fn copy_dict(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  src_dict: usize,
+  inout c: Copier,
+  inout out_arena: obj::ObjArena,
+  inout pdf: wr::Pdf,
+  depth: usize,
+  whole: bool,
+) -> usize with { Alloc } {
+  let dst = obj::obj_dict(inout out_arena)
+  if depth > 200 || src_dict >= doc.arena.nodes.len || doc.arena.nodes[src_dict].kind != obj::OBJ_DICT { return dst }
+  // (`whole`: a page itself, whose parent is given by who copies it, whatever it says it is.)
+  let is_pg = whole || obj::obj_is_name(doc.arena, obj::dict_get(doc.arena, src_dict, "Type"), "Page")
+  // Snapshot entries before recursive calls mutate doc.arena
+  let mut e_vals = Buf<usize>::new()
+  let mut e_koffs = Buf<usize>::new()
+  let mut e_klens = Buf<usize>::new()
+  let mut kpool = Buf<u8>::new()
+  defer { e_vals.free(); e_koffs.free(); e_klens.free(); kpool.free() }
+  let mut cur = doc.arena.nodes[src_dict].off
+  while cur != obj::CHAIN_END && cur < doc.arena.entries.len {
+    let e = doc.arena.entries[cur]
+    if !e.deleted {
+      let koff = kpool.len
+      let bs = doc.arena.bytes.as_slice()
+      let end = e.k_off + e.k_len
+      if e.k_off <= bs.len && end >= e.k_off && end <= bs.len {
+        kpool.extend_slice(bs[e.k_off..end])
+      }
+      let klen = kpool.len - koff
+      let ks = kpool.as_slice()[koff..koff + klen]
+      if !(is_pg && js::slice_eq(ks, "Parent")) {
+        e_koffs.push(koff)
+        e_klens.push(klen)
+        e_vals.push(e.val)
+      }
+    }
+    cur = e.next
+  }
+  let kp = kpool.as_slice()
+  let mut i: usize = 0
+  while i < e_vals.len && i < e_koffs.len && i < e_klens.len {
+    let ko = e_koffs[i]; let kl = e_klens[i]
+    let nv = copy_obj(d, inout doc, e_vals[i], inout c, inout out_arena, inout pdf, depth + 1)
+    let kend = ko + kl
+    if ko <= kp.len && kend >= ko && kend <= kp.len {
+      obj::dict_push_raw(inout out_arena, dst, kp[ko..kend], nv)
+    }
+    i = i + 1
+  }
+  dst
+}
+
+fn copy_obj(
+  d: Slice<u8>,
+  inout doc: pf::Doc,
+  src_id: usize,
+  inout c: Copier,
+  inout out_arena: obj::ObjArena,
+  inout pdf: wr::Pdf,
+  depth: usize,
+) -> usize with { Alloc } {
+  if depth > 200 || src_id >= doc.arena.nodes.len { return obj::OBJ_NONE }
+  let n = doc.arena.nodes[src_id]
+  if n.kind == obj::OBJ_NULL { return obj::OBJ_NONE }
+  if n.kind == obj::OBJ_BOOL { return obj::obj_bool(inout out_arena, n.bval) }
+  if n.kind == obj::OBJ_INT { return obj::obj_int(inout out_arena, n.ival) }
+  if n.kind == obj::OBJ_REAL { return obj::obj_real(inout out_arena, n.rval) }
+  if n.kind == obj::OBJ_STR {
+    let mut tmp = Buf<u8>::new()
+    let _ = obj::obj_push_str(doc.arena, src_id, inout tmp)
+    let id = obj::obj_str(inout out_arena, tmp.as_slice())
+    tmp.free()
+    return id
+  }
+  if n.kind == obj::OBJ_NAME {
+    let mut tmp = Buf<u8>::new()
+    let _ = obj::obj_push_name(doc.arena, src_id, inout tmp)
+    let id = obj::obj_name(inout out_arena, tmp.as_slice())
+    tmp.free()
+    return id
+  }
+  if n.kind == obj::OBJ_REF {
+    let rnum = n.off as u32
+    if c.plain { return obj::obj_ref(inout out_arena, rnum, n.len as u16) }
+    let nu = rnum as usize
+    let is_unmapped_page = nu < c.is_page.len && c.is_page[nu] && copier_get_map(c, rnum) == 0
+    if is_unmapped_page { return obj::OBJ_NONE }
+    if let Option::Some(_) = pf::doc_get(d, inout doc, rnum) {
+      let m = copier_num(inout c, rnum, inout pdf)
+      return obj::obj_ref(inout out_arena, m, 0)
+    }
+    return obj::OBJ_NONE
+  }
+  if n.kind == obj::OBJ_ARR {
+    let alen = n.len
+    let mut srcs = Buf<usize>::with_cap(alen)
+    let mut i: usize = 0
+    while i < alen { srcs.push(obj::obj_arr_get(doc.arena, src_id, i)); i = i + 1 }
+    let mut dsts = Buf<usize>::with_cap(alen)
+    i = 0
+    while i < alen && i < srcs.len { dsts.push(copy_obj(d, inout doc, srcs[i], inout c, inout out_arena, inout pdf, depth + 1)); i = i + 1 }
+    srcs.free()
+    let arr = obj::obj_arr(inout out_arena, dsts.as_slice())
+    dsts.free()
+    return arr
+  }
+  if n.kind == obj::OBJ_DICT {
+    return copy_dict(d, inout doc, src_id, inout c, inout out_arena, inout pdf, depth, false)
+  }
+  if n.kind == obj::OBJ_STREAM && n.off < doc.arena.streams.len {
+    let sdict = doc.arena.streams[n.off].dict_id
+    let mut raw = Buf<u8>::new()
+    pf::doc_push_raw(d, doc, src_id, inout raw)
+    let nd = copy_dict(d, inout doc, sdict, inout c, inout out_arena, inout pdf, depth + 1, false)
+    let sid = obj::obj_stream_own(inout out_arena, nd, raw.as_slice())
+    raw.free()
+    return sid
+  }
+  obj::OBJ_NONE
+}
+
+fn copier_drain(d: Slice<u8>, inout doc: pf::Doc, inout c: Copier, inout out_arena: obj::ObjArena, inout pdf: wr::Pdf) with { Alloc } {
+  while c.todo.len > 0 {
+    let tl = c.todo.len - 1
+    if tl >= c.todo.len { break }
+    let n = c.todo[tl]
+    c.todo.resize(tl, 0)
+    let m = copier_get_map(c, n)
+    if let Option::Some(oid) = pf::doc_get(d, inout doc, n) {
+      let copied = copy_obj(d, inout doc, oid, inout c, inout out_arena, inout pdf, 0)
+      wr::pdf_put(inout pdf, out_arena, m, copied)
+    } else {
+      wr::pdf_put(inout pdf, out_arena, m, obj::OBJ_NONE)
+    }
+  }
+}
+
+// A page that is kept: which file's, and which of its pages.
+struct Pick {
+  file: usize,
+  page: usize,
+  num: u32,
+}
+
+fn file_of(input: Slice<u8>, blobs: Slice<js::BlobRef>, i: usize) -> Slice<u8> {
+  if i < blobs.len {
+    let b = blobs[i]
+    let end = b.off + b.len
+    if b.off <= input.len && end >= b.off && end <= input.len { return input[b.off..end] }
+  }
+  ""
+}
+
+// A new file of pages, in order. The outlines of the files follow their pages; the first file's
+// metadata is kept; the forms' fields are put together.
+fn assemble(input: Slice<u8>, blobs: Slice<js::BlobRef>, inout docs: Buf<pf::Doc>, inout picks: Buf<Pick>) -> Buf<u8> with { Alloc } {
+  let mut pdf = wr::pdf_new()
+  let mut oa = obj::arena_new()
+  let catalog = wr::pdf_alloc(inout pdf)
+  let tree = wr::pdf_alloc(inout pdf)
+  // Each file's pages one after another, and where each file's begin.
+  let mut pages = Buf<pf::Page>::new()
+  let mut begins = Buf<usize>::new()
+  let mut copiers = Buf<Copier>::new()
+  let mut kids = Buf<usize>::new()
+  let mut specs = Buf<lay::OutlineSpec>::new()
+  let mut titles = Buf<u8>::new()
+  let mut fields = Buf<usize>::new()
+  defer { pages.free(); begins.free(); kids.free(); specs.free(); titles.free(); fields.free() }
+  let mut f: usize = 0
+  while f < docs.len {
+    let ps = pf::doc_pages(file_of(input, blobs, f), inout docs[f])
+    begins.push(pages.len)
+    let mut i: usize = 0
+    while i < ps.len { pages.push(ps[i]); i = i + 1 }
+    copiers.push(copier_new(docs[f], ps.as_slice()))
+    ps.free()
+    f = f + 1
+  }
+  begins.push(pages.len)
+  // Each page's number first, so that what links to a page that comes along finds it.
+  let mut k: usize = 0
+  while k < picks.len {
+    let mut p = picks[k]
+    p.num = wr::pdf_alloc(inout pdf)
+    picks[k] = p
+    if p.file < begins.len && p.file < copiers.len {
+      let at = begins[p.file] + p.page
+      if at < pages.len && copier_get_map(copiers[p.file], pages[at].num) == 0 {
+        copier_set_map(inout copiers[p.file], pages[at].num, p.num)
+      }
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < picks.len {
+    let p = picks[k]
+    if p.file < begins.len && p.file < copiers.len && p.file < docs.len {
+      let at = begins[p.file] + p.page
+      if at < pages.len {
+        let pd = copy_dict(file_of(input, blobs, p.file), inout docs[p.file], pages[at].dict_id, inout copiers[p.file], inout oa, inout pdf, 0, true)
+        let up = obj::obj_ref(inout oa, tree, 0)
+        obj::dict_set(inout oa, pd, "Parent", up)
+        wr::pdf_put(inout pdf, oa, p.num, pd)
+        kids.push(obj::obj_ref(inout oa, p.num, 0))
+      }
+    }
+    k = k + 1
+  }
+  f = 0
+  while f < docs.len && f < copiers.len {
+    copier_drain(file_of(input, blobs, f), inout docs[f], inout copiers[f], inout oa, inout pdf)
+    f = f + 1
+  }
+  let td = obj::obj_dict(inout oa)
+  let tt = obj::obj_name(inout oa, "Pages"); obj::dict_set(inout oa, td, "Type", tt)
+  let ka = obj::obj_arr(inout oa, kids.as_slice()); obj::dict_set(inout oa, td, "Kids", ka)
+  let kc = obj::obj_int(inout oa, kids.len as i64); obj::dict_set(inout oa, td, "Count", kc)
+  wr::pdf_put(inout pdf, oa, tree, td)
+
+  let cat = obj::obj_dict(inout oa)
+  let ct = obj::obj_name(inout oa, "Catalog"); obj::dict_set(inout oa, cat, "Type", ct)
+  let cp = obj::obj_ref(inout oa, tree, 0); obj::dict_set(inout oa, cat, "Pages", cp)
+
+  // The outlines, by where their pages went (the first time a page comes).
+  let mut went = Buf<u32>::zeros(pages.len)
+  k = picks.len
+  while k > 0 {
+    k = k - 1
+    if k >= picks.len { continue }
+    let p = picks[k]
+    if p.file < begins.len {
+      let at = begins[p.file] + p.page
+      if at < went.len { went[at] = p.num }
+    }
+  }
+  f = 0
+  while f < docs.len && f < begins.len && f + 1 < begins.len {
+    let from = begins[f]
+    let to = begins[f + 1]
+    if from <= to && to <= pages.len {
+      let mut items = Buf<rd::OutlineItem>::new()
+      let mut pool = Buf<u8>::new()
+      rd::extract_outline(file_of(input, blobs, f), inout docs[f], pages.as_slice()[from..to], inout items, inout pool)
+      let mut i: usize = 0
+      while i < items.len {
+        let it = items[i]
+        let at = from + it.page
+        if it.has_page && at < went.len && went[at] != 0 {
+          let off = titles.len
+          let end = it.title_off + it.title_len
+          if it.title_off <= pool.len && end >= it.title_off && end <= pool.len {
+            titles.extend_slice(pool.as_slice()[it.title_off..end])
+          }
+          let mut xs = Buf<usize>::with_cap(2)
+          xs.push(obj::obj_ref(inout oa, went[at], 0))
+          xs.push(obj::obj_name(inout oa, "Fit"))
+          let dest = obj::obj_arr(inout oa, xs.as_slice())
+          xs.free()
+          specs.push(lay::outline_spec(off, titles.len - off, it.level, dest))
+        }
+        i = i + 1
+      }
+      items.free()
+      pool.free()
+    }
+    f = f + 1
+  }
+  went.free()
+  if specs.len > 0 {
+    let root = lay::write_outline(inout pdf, inout oa, specs.as_slice(), titles.as_slice())
+    let r = obj::obj_ref(inout oa, root, 0)
+    obj::dict_set(inout oa, cat, "Outlines", r)
+  }
+
+  // The forms: every field whose widgets came along.
+  let form = obj::obj_dict(inout oa)
+  f = 0
+  while f < docs.len && f < copiers.len {
+    let d = file_of(input, blobs, f)
+    let mut af = obj::OBJ_NONE
+    if let Option::Some(c) = pf::doc_catalog(d, inout docs[f]) {
+      let at = obj::dict_get(docs[f].arena, c, "AcroForm")
+      if let Option::Some(x) = pf::doc_dict(d, inout docs[f], at) { af = x }
+    }
+    if af != obj::OBJ_NONE {
+      let fo = obj::dict_get(docs[f].arena, af, "Fields")
+      let fs = pf::doc_res(d, inout docs[f], fo)
+      let n = obj::obj_arr_len(docs[f].arena, fs)
+      let mut i: usize = 0
+      while i < n {
+        let rv = obj::obj_as_ref(docs[f].arena, obj::obj_arr_get(docs[f].arena, fs, i))
+        if rv.ok {
+          let m = copier_get_map(copiers[f], rv.num)
+          if m != 0 { fields.push(obj::obj_ref(inout oa, m, 0)) }
+        }
+        i = i + 1
+      }
+      copiers[f].plain = true
+      form_part(d, inout docs[f], inout copiers[f], inout oa, inout pdf, af, form, "DA")
+      form_part(d, inout docs[f], inout copiers[f], inout oa, inout pdf, af, form, "NeedAppearances")
+      copiers[f].plain = false
+      form_part(d, inout docs[f], inout copiers[f], inout oa, inout pdf, af, form, "DR")
+    }
+    f = f + 1
+  }
+  if fields.len > 0 {
+    let fa = obj::obj_arr(inout oa, fields.as_slice())
+    obj::dict_set(inout oa, form, "Fields", fa)
+    obj::dict_set(inout oa, cat, "AcroForm", form)
+  }
+
+  let trailer = obj::obj_dict(inout oa)
+  let rr = obj::obj_ref(inout oa, catalog, 0); obj::dict_set(inout oa, trailer, "Root", rr)
+  if docs.len > 0 && begins.len > 1 {
+    let d = file_of(input, blobs, 0)
+    let io = obj::dict_get(docs[0].arena, docs[0].trailer, "Info")
+    if let Option::Some(info) = pf::doc_dict(d, inout docs[0], io) {
+      let n = wr::pdf_alloc(inout pdf)
+      let to = if begins[1] <= pages.len { begins[1] } else { 0 }
+      let mut c = copier_new(docs[0], pages.as_slice()[0..to])
+      let id = copy_dict(d, inout docs[0], info, inout c, inout oa, inout pdf, 0, false)
+      copier_drain(d, inout docs[0], inout c, inout oa, inout pdf)
+      c.drop()
+      let prod = obj::obj_str(inout oa, "Mote")
+      obj::dict_set(inout oa, id, "Producer", prod)
+      wr::pdf_put(inout pdf, oa, n, id)
+      let r = obj::obj_ref(inout oa, n, 0)
+      obj::dict_set(inout oa, trailer, "Info", r)
+    }
+    if let Option::Some(c) = pf::doc_catalog(d, inout docs[0]) {
+      let mut lang = Buf<u8>::new()
+      if obj::obj_push_str(docs[0].arena, obj::dict_get(docs[0].arena, c, "Lang"), inout lang) {
+        let l = obj::obj_str(inout oa, lang.as_slice())
+        obj::dict_set(inout oa, cat, "Lang", l)
+      }
+      lang.free()
+    }
+  }
+  while copiers.len > 0 {
+    match copiers.pop() { Option::Some(c) => { c.drop() }, Option::None => {} }
+  }
+  copiers.free()
+  wr::pdf_put(inout pdf, oa, catalog, cat)
+  let seed = if pdf.out.len < 4096 { pdf.out.len } else { 4096 }
+  let id = wr::file_id(inout oa, pdf.out.as_slice()[pdf.out.len - seed..pdf.out.len])
+  obj::dict_set(inout oa, trailer, "ID", id)
+  let out = wr::pdf_finish(move pdf, inout oa, trailer)
+  oa.drop()
+  out
+}
+
+// What one file's form says of `key`, put in the new one when that has none yet.
+fn form_part(d: Slice<u8>, inout doc: pf::Doc, inout c: Copier, inout oa: obj::ObjArena, inout pdf: wr::Pdf, af: usize, form: usize, key: Slice<u8>) with { Alloc } {
+  if obj::dict_has(oa, form, key) || !obj::dict_has(doc.arena, af, key) { return }
+  let v = pf::doc_res(d, inout doc, obj::dict_get(doc.arena, af, key))
+  let cv = copy_obj(d, inout doc, v, inout c, inout oa, inout pdf, 0)
+  copier_drain(d, inout doc, inout c, inout oa, inout pdf)
+  obj::dict_set(inout oa, form, key, cv)
+}
+
+fn drop_docs(move docs: Buf<pf::Doc>) with { Alloc } {
+  let mut ds = docs
+  while ds.len > 0 {
+    match ds.pop() { Option::Some(d) => { d.drop() }, Option::None => {} }
+  }
+  ds.free()
+}
+
+pub fn edit_merge(input: Slice<u8>, blobs: Slice<js::BlobRef>) -> lay::BytesRes with { Alloc } {
+  let mut docs = Buf<pf::Doc>::new()
+  let mut bi: usize = 0
+  while bi < blobs.len {
+    let doc = pf::doc_open(file_of(input, blobs, bi))
+    if !doc.ok {
+      let mut e = Buf<u8>::new()
+      e.extend_slice("the file ")
+      js::push_int_dec(inout e, (bi + 1) as i64)
+      e.extend_slice(" of the list: ")
+      e.extend_slice(doc.err_msg.as_slice())
+      doc.drop()
+      drop_docs(move docs)
+      return lay::bytes_err_buf(move e)
+    }
+    docs.push(move doc)
+    bi = bi + 1
+  }
+  if docs.len == 0 {
+    drop_docs(move docs)
+    let mut e = Buf<u8>::new(); e.extend_slice("pdf.merge takes a list of PDF files")
+    return lay::bytes_err_buf(move e)
+  }
+  let mut picks = Buf<Pick>::new()
+  let mut f: usize = 0
+  while f < docs.len {
+    let ps = pf::doc_pages(file_of(input, blobs, f), inout docs[f])
+    let mut i: usize = 0
+    while i < ps.len { picks.push(Pick { file: f, page: i, num: 0 }); i = i + 1 }
+    ps.free()
+    f = f + 1
+  }
+  let bytes = assemble(input, blobs, inout docs, inout picks)
+  picks.free()
+  drop_docs(move docs)
+  lay::bytes_ok(move bytes)
+}
+
+/// Some of a file's pages, in the order given (a page may come more than once).
+pub fn edit_pages(input: Slice<u8>, blobs: Slice<js::BlobRef>, move doc0: pf::Doc, jdoc: js::JDoc, jroot: usize) -> lay::BytesRes with { Alloc } {
+  let mut docs = Buf<pf::Doc>::new()
+  docs.push(move doc0)
+  let mut count: usize = 0
+  if docs.len > 0 {
+    let ps = pf::doc_pages(file_of(input, blobs, 0), inout docs[0])
+    count = ps.len
+    ps.free()
+  }
+  let mut e = Buf<u8>::new()
+  let mut picks = Buf<Pick>::new()
+  if !js::j_has(jdoc, jroot, "pages") {
+    e.extend_slice("pdf.pages takes the file and the pages to keep, in order: pdf.pages(b, [2, 0, 1])")
+  } else {
+    let w = which_pages(jdoc, jroot, count)
+    if !w.ok {
+      e.extend_slice(w.err_msg.as_slice())
+    } else if w.list.len == 0 {
+      e.extend_slice("pdf.pages: a file must keep one page at least")
+    }
+    let mut i: usize = 0
+    while i < w.list.len { picks.push(Pick { file: 0, page: w.list[i], num: 0 }); i = i + 1 }
+    w.drop()
+  }
+  if e.len > 0 {
+    picks.free()
+    drop_docs(move docs)
+    return lay::bytes_err_buf(move e)
+  }
+  e.free()
+  let bytes = assemble(input, blobs, inout docs, inout picks)
+  picks.free()
+  drop_docs(move docs)
+  lay::bytes_ok(move bytes)
+}

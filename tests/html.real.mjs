@@ -53,7 +53,7 @@ function owasp() {
 const own = () => readFileSync(join(letters, "..", "cases.txt"), "utf8").split(/\n----\n/);
 
 // What the browser is asked, inside the page: is a document (or the cleaner's text read again)
-// within the allow-list? The lists are the battery's (batteries/html/clean.rs).
+// within the allow-list? The lists are the battery's (batteries/html/clean.fl).
 const CHECK = String.raw`
 self.__allow = (() => {
   const KEEP = new Set("a abbr acronym address article aside b bdi bdo big blockquote br caption center cite code col colgroup dd del details dfn div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hgroup hr i img ins kbd li main mark nav ol p pre q rp rt ruby s samp section small span strike strong sub summary sup table tbody td tfoot th thead time tr tt u ul var wbr".split(" "));

@@ -289,7 +289,7 @@ hosted one, or one behind a pooler), and must print what
 
 ```sh
 cd mote
-(cd compiler && cargo build)
+./build.sh && ./build.sh compiler
 MOTE_PG_URL='postgresql://user:password@host:5432/db?sslmode=require' tests/all.sh real_pg_live
 ```
 

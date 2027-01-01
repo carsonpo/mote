@@ -1,0 +1,1704 @@
+// compiler-fl/emit_gen.fl — Core `Gen` emitter state, lexical scopes, signal tracking,
+// watch cycle detection (`settle`), model optimism (`at_once`), and runtime helpers.
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "assets.fl" as asst
+use "usage.fl" as ug
+use "model_core.fl" as mc
+use "split_plan.fl" as sp
+use "wasm_types.fl" as wt
+use "ty_core.fl" as tc
+use "emit_scan.fl" as es
+use "emit_css.fl" as ec
+
+// ---------------------------------------------------------------------------
+// Binding kinds (`K`) & lexical scopes
+// ---------------------------------------------------------------------------
+
+pub const K_NONE: u8 = 0
+pub const K_STATE: u8 = 1
+pub const K_DERIVE: u8 = 2
+pub const K_ITEM: u8 = 3
+pub const K_LOCAL: u8 = 4
+pub const K_PARAM: u8 = 5
+pub const K_MUT_PARAM: u8 = 6
+pub const K_PROP: u8 = 7
+pub const K_FUNC: u8 = 8
+pub const K_COMP: u8 = 9
+
+pub linear struct KVal {
+  pub kind: u8,
+  pub tainted: bool,         // K_PARAM
+  pub list: Buf<StrBuf>,     // K_DERIVE / K_ITEM / K_LOCAL / K_COMP
+}
+
+impl KVal {
+  pub fn drop(move self) with { Alloc } { self.list.free() }
+}
+
+pub fn k_simple(kind: u8) -> KVal with { Alloc } {
+  KVal { kind: kind, tainted: false, list: Buf<StrBuf>::new() }
+}
+
+pub fn k_param(tainted: bool) -> KVal with { Alloc } {
+  KVal { kind: K_PARAM, tainted: tainted, list: Buf<StrBuf>::new() }
+}
+
+pub fn k_list(kind: u8, move list: Buf<StrBuf>) -> KVal with { Alloc } {
+  KVal { kind: kind, tainted: false, list: list }
+}
+
+pub fn kval_clone(k: KVal) -> KVal with { Alloc } {
+  let mut out = Buf<StrBuf>::with_cap(k.list.len)
+  let mut i: usize = 0
+  while i < k.list.len { out.push(mc::sb_of(k.list[i].as_slice())); i = i + 1 }
+  KVal { kind: k.kind, tainted: k.tainted, list: out }
+}
+
+pub linear struct SymEntry {
+  pub name: StrBuf,
+  pub val: KVal,
+}
+
+impl SymEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.val.drop() }
+}
+
+pub linear struct ScopeMap {
+  pub entries: Buf<SymEntry>,
+}
+
+impl ScopeMap {
+  pub fn drop(move self) with { Alloc } { self.entries.free() }
+}
+
+pub fn scope_map_new() -> ScopeMap with { Alloc } { ScopeMap { entries: Buf<SymEntry>::new() } }
+
+fn scope_map_clone(sm: ScopeMap) -> ScopeMap with { Alloc } {
+  let mut out = Buf<SymEntry>::with_cap(sm.entries.len)
+  let mut i: usize = 0
+  while i < sm.entries.len {
+    out.push(SymEntry { name: mc::sb_of(sm.entries[i].name.as_slice()), val: kval_clone(sm.entries[i].val) })
+    i = i + 1
+  }
+  ScopeMap { entries: out }
+}
+
+pub fn scope_map_find(sm: ScopeMap, name: Slice<u8>) -> i64 {
+  let mut i: usize = 0
+  while i < sm.entries.len {
+    if dg::slice_eq(sm.entries[i].name.as_slice(), name) { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn scope_map_get(sm: ScopeMap, name: Slice<u8>) -> KVal with { Alloc } {
+  let idx = scope_map_find(sm, name)
+  if idx >= 0 {
+    let u = idx as usize
+    if u < sm.entries.len { return kval_clone(sm.entries[u].val) }
+  }
+  k_simple(K_NONE)
+}
+
+pub fn scope_map_set(inout sm: ScopeMap, name: Slice<u8>, move val: KVal) with { Alloc } {
+  let idx = scope_map_find(sm, name)
+  if idx >= 0 {
+    let u = idx as usize
+    if u < sm.entries.len {
+      let c = kval_clone(val)
+      val.drop()
+      sm.entries[u].val.kind = c.kind
+      sm.entries[u].val.tainted = c.tainted
+      sm.entries[u].val.list.clear()
+      let mut i: usize = 0
+      while i < c.list.len { sm.entries[u].val.list.push(mc::sb_of(c.list[i].as_slice())); i = i + 1 }
+      c.drop()
+      return
+    }
+  }
+  sm.entries.push(SymEntry { name: mc::sb_of(name), val: val })
+}
+
+// ---------------------------------------------------------------------------
+// Watch / Summary / Bid / C3State / JsFiles / Kept
+// ---------------------------------------------------------------------------
+
+pub linear struct Bid {
+  pub name: StrBuf,
+  pub serial: u32,
+}
+
+impl Bid {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub fn bid_eq(a: Bid, b: Bid) -> bool {
+  a.serial == b.serial && dg::slice_eq(a.name.as_slice(), b.name.as_slice())
+}
+
+fn bid_has(xs: Slice<Bid>, name: Slice<u8>, serial: u32) -> bool {
+  let mut i: usize = 0
+  while i < xs.len {
+    if xs[i].serial == serial && dg::slice_eq(xs[i].name.as_slice(), name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn bid_add(inout xs: Buf<Bid>, name: Slice<u8>, serial: u32) -> bool with { Alloc } {
+  if bid_has(xs.as_slice(), name, serial) { return false }
+  xs.push(Bid { name: mc::sb_of(name), serial: serial })
+  true
+}
+
+fn bids_clone(xs: Slice<Bid>) -> Buf<Bid> with { Alloc } {
+  let mut out = Buf<Bid>::with_cap(xs.len)
+  let mut i: usize = 0
+  while i < xs.len { out.push(Bid { name: mc::sb_of(xs[i].name.as_slice()), serial: xs[i].serial }); i = i + 1 }
+  out
+}
+
+pub linear struct CallSum {
+  pub callee: Bid,
+  pub on: Buf<Bid>,
+  pub handed: bool,
+}
+
+impl CallSum {
+  pub fn drop(move self) with { Alloc } { self.callee.drop(); self.on.free() }
+}
+
+pub linear struct Summary {
+  pub writes: Buf<Bid>,
+  pub param: bool,
+  pub calls: Buf<CallSum>,
+}
+
+impl Summary {
+  pub fn drop(move self) with { Alloc } { self.writes.free(); self.calls.free() }
+}
+
+pub fn summary_new() -> Summary with { Alloc } {
+  Summary { writes: Buf<Bid>::new(), param: false, calls: Buf<CallSum>::new() }
+}
+
+pub linear struct ActionSumEntry {
+  pub id: Bid,
+  pub sum: Summary,
+}
+
+impl ActionSumEntry {
+  pub fn drop(move self) with { Alloc } { self.id.drop(); self.sum.drop() }
+}
+
+pub linear struct WatchRec {
+  pub pos: dg::Pos,
+  pub on: Buf<Bid>,
+  pub sum: Summary,
+}
+
+impl WatchRec {
+  pub fn drop(move self) with { Alloc } { self.on.free(); self.sum.drop() }
+}
+
+pub linear struct LineText {
+  pub line: u32,
+  pub text: StrBuf,
+}
+
+impl LineText {
+  pub fn drop(move self) with { Alloc } { self.text.free() }
+}
+
+pub linear struct C3State {
+  pub jobs: Buf<StrBuf>,
+  pub callable: Buf<StrBuf>,
+  pub test_mode: bool,
+  pub door: bool,
+  pub lines: Buf<LineText>,
+  pub in_test: bool,
+  pub said: bool,
+}
+
+impl C3State {
+  pub fn drop(move self) with { Alloc } {
+    self.jobs.free(); self.callable.free(); self.lines.free()
+  }
+}
+
+pub fn c3_state_new() -> C3State with { Alloc } {
+  C3State {
+    jobs: Buf<StrBuf>::new(),
+    callable: Buf<StrBuf>::new(),
+    test_mode: false,
+    door: false,
+    lines: Buf<LineText>::new(),
+    in_test: false,
+    said: false,
+  }
+}
+
+pub linear struct JsFiles {
+  pub load: Buf<tc::KVStr>,
+  pub used: Buf<StrBuf>,
+}
+
+impl JsFiles {
+  pub fn drop(move self) with { Alloc } { self.load.free(); self.used.free() }
+}
+
+pub linear struct PlainEntry {
+  pub scope_idx: usize,
+  pub name: StrBuf,
+}
+
+impl PlainEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct FnMutEntry {
+  pub name: StrBuf,
+  pub muts: Buf<bool>,
+}
+
+impl FnMutEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.muts.free() }
+}
+
+pub linear struct TaintedParam {
+  pub name: StrBuf,
+  pub idx: usize,
+}
+
+impl TaintedParam {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct FailVar {
+  pub name: StrBuf,
+  pub used_field: bool,
+}
+
+impl FailVar {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct ShapeTyEntry {
+  pub name: StrBuf,
+  pub fields: ast::ListRef,
+}
+
+impl ShapeTyEntry {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+pub linear struct UnboundedEntry {
+  pub pos: dg::Pos,
+  pub msg: StrBuf,
+}
+
+impl UnboundedEntry {
+  pub fn drop(move self) with { Alloc } { self.msg.free() }
+}
+
+pub linear struct BeforeHookEntry {
+  pub model: StrBuf,
+  pub op: StrBuf,
+}
+
+impl BeforeHookEntry {
+  pub fn drop(move self) with { Alloc } { self.model.free(); self.op.free() }
+}
+
+pub linear struct Kept {
+  pub used: Buf<StrBuf>,
+  pub batteries: Buf<StrBuf>,
+  pub flags: [14]bool,
+  pub notify: Buf<StrBuf>,
+  pub icons: Buf<StrBuf>,
+  pub js_used: Buf<StrBuf>,
+  pub page_writes: Buf<StrBuf>,
+  pub page_checks: Buf<StrBuf>,
+  pub windowed: Buf<StrBuf>,
+  pub unbounded_len: usize,
+}
+
+impl Kept {
+  pub fn drop(move self) with { Alloc } {
+    self.used.free(); self.batteries.free(); self.notify.free(); self.icons.free()
+    self.js_used.free(); self.page_writes.free(); self.page_checks.free(); self.windowed.free()
+  }
+}
+
+pub linear struct SavedScopes {
+  pub scopes: Buf<ScopeMap>,
+  pub serials: Buf<u32>,
+}
+
+impl SavedScopes {
+  pub fn drop(move self) with { Alloc } { self.scopes.free(); self.serials.free() }
+}
+
+// ---------------------------------------------------------------------------
+// Gen struct
+// ---------------------------------------------------------------------------
+
+pub linear struct Gen {
+  pub c3: C3State,
+  pub e3_access: bool,
+  pub ask_said: bool,
+  pub build_asked: bool,
+  pub errs: dg::DiagList,
+  pub scopes: Buf<ScopeMap>,
+  pub serials: Buf<u32>,
+  pub serial: u32,
+  pub cur: Summary,
+  pub sums: Buf<ActionSumEntry>,
+  pub watches: Buf<WatchRec>,
+  pub used: Buf<StrBuf>,
+  pub css: ec::Css,
+  pub controls: bool,
+  pub dialogs: bool,
+  pub n: usize,
+  pub notify: Buf<StrBuf>,
+  pub write_ok: bool,
+  pub pure: bool,
+  pub pos: dg::Pos,
+  pub in_comp: u32,
+  pub routed: bool,
+  pub paths: bool,
+  pub unsaved: bool,
+  pub words: bool,
+  pub async_fns: es::Waiting,
+  pub actions: Buf<StrBuf>,
+  pub own_fns: Buf<es::OwnScope>,
+  pub icons: Buf<StrBuf>,
+  pub icon_table: bool,
+  pub chart_layouts: bool,
+  pub dress_said: bool,
+  pub limbo: Buf<StrBuf>,
+  pub unreached: bool,
+  pub el_ids: Buf<dg::Pos>,
+  pub root_motion: bool,
+  pub kit_async: es::Waiting,
+  pub in_kit: bool,
+  pub waits: Buf<tc::WaitEntry>,
+  pub plain: Buf<dg::Pos>,
+  pub plain_here: Buf<PlainEntry>,
+  pub index_fors: Buf<dg::Pos>,
+  pub fn_muts: Buf<FnMutEntry>,
+  pub tainted_params: Buf<TaintedParam>,
+  pub split_plan: sp::SplitPlan,
+  pub split_items: Buf<u32>,
+  pub split_chunks: Buf<sp::ChunkDraft>,
+  pub writers: Buf<StrBuf>,
+  pub can_await: bool,
+  pub awaited: bool,
+  pub fail_vars: Buf<FailVar>,
+  pub off_fns: Buf<StrBuf>,
+  pub sw: bool,
+  pub worker_fns: Buf<StrBuf>,
+  pub server_fns: Buf<StrBuf>,
+  pub server_off_fns: Buf<StrBuf>,
+  pub native_fns: Buf<StrBuf>,
+  pub native_live: bool,
+  pub on_events: bool,
+  pub peer_fns: Buf<StrBuf>,
+  pub extern_rets: Buf<tc::KVStr>,
+  pub js: JsFiles,
+  pub js_rets: Buf<tc::KVStr>,
+  pub server_only: Buf<StrBuf>,
+  pub server_needs: Buf<StrBuf>,
+  pub server_mode: bool,
+  pub usage: ug::Usage,
+  pub hears: bool,
+  pub tries: bool,
+  pub dev: bool,
+  pub auth: bool,
+  pub live: bool,
+  pub rtc: bool,
+  pub notes: bool,
+  pub rings: bool,
+  pub kit: u32,
+  pub wall: usize,
+  pub assets: asst::Assets,
+  pub moves: Buf<dg::Pos>,
+  pub can_off: bool,
+  pub markup_lets: Buf<StrBuf>,
+  pub in_decls_of_comp: bool,
+  pub tok: bool,
+  pub off_used: bool,
+  pub batteries: Buf<StrBuf>,
+  pub re_gate: Buf<StrBuf>,
+  pub re_warm: Buf<StrBuf>,
+  pub cs_gate: Buf<StrBuf>,
+  pub cs_warm: Buf<StrBuf>,
+  pub cs_fns: Buf<StrBuf>,
+  pub re_open: bool,
+  pub shape_tys: Buf<ShapeTyEntry>,
+  pub outside: Buf<tc::PosStr>,
+  pub locals: Buf<StrBuf>,
+  pub schema: mc::Schema,
+  pub any_newest: bool,
+  pub newest: u8,
+  pub has_atomic: bool,
+  pub atomic: StrBuf,
+  pub local_models: bool,
+  pub remote_models: bool,
+  pub unbounded: Buf<UnboundedEntry>,
+  pub windowed: Buf<StrBuf>,
+  pub page_checks: Buf<StrBuf>,
+  pub page_writes: Buf<StrBuf>,
+  pub writes_confirmed: bool,
+  pub app_head: StrBuf,
+  pub confirmed_here: bool,
+  pub has_cur_action: bool,
+  pub cur_action: StrBuf,
+  pub in_fn: bool,
+  pub before_hooks: Buf<BeforeHookEntry>,
+  pub bare: bool,
+  pub has_late_else: bool,
+  pub late_else: StrBuf,
+  pub wasm_mod: wt::WasmModule,
+}
+
+impl Gen {
+  pub fn drop(move self) with { Alloc } {
+    self.c3.drop(); self.errs.drop(); self.scopes.free(); self.serials.free()
+    self.cur.drop(); self.sums.free(); self.watches.free(); self.used.free()
+    self.css.drop(); self.notify.free(); self.async_fns.drop(); self.actions.free()
+    self.own_fns.free(); self.icons.free(); self.limbo.free(); self.el_ids.free()
+    self.kit_async.drop(); self.waits.free(); self.plain.free(); self.plain_here.free()
+    self.index_fors.free(); self.fn_muts.free(); self.tainted_params.free()
+    self.split_plan.drop(); self.split_items.free(); self.split_chunks.free()
+    self.writers.free(); self.fail_vars.free(); self.off_fns.free()
+    self.worker_fns.free(); self.server_fns.free(); self.server_off_fns.free()
+    self.native_fns.free(); self.peer_fns.free(); self.extern_rets.free()
+    self.js.drop(); self.js_rets.free(); self.server_only.free(); self.server_needs.free()
+    self.assets.drop(); self.moves.free(); self.markup_lets.free(); self.batteries.free()
+    self.re_gate.free(); self.re_warm.free(); self.cs_gate.free(); self.cs_warm.free()
+    self.cs_fns.free(); self.shape_tys.free(); self.outside.free(); self.locals.free()
+    self.schema.drop(); self.atomic.free(); self.unbounded.free(); self.windowed.free()
+    self.page_checks.free(); self.page_writes.free(); self.app_head.free()
+    self.cur_action.free(); self.before_hooks.free(); self.late_else.free()
+    self.wasm_mod.drop()
+  }
+}
+
+pub fn gen_new() -> Gen with { Alloc } {
+  let mut scopes = Buf<ScopeMap>::with_cap(4)
+  scopes.push(scope_map_new())
+  let mut serials = Buf<u32>::with_cap(4)
+  serials.push(0)
+  Gen {
+    c3: c3_state_new(),
+    e3_access: false, ask_said: false, build_asked: false,
+    errs: dg::diags_new(),
+    scopes: scopes, serials: serials, serial: 0,
+    cur: summary_new(), sums: Buf<ActionSumEntry>::new(), watches: Buf<WatchRec>::new(),
+    used: Buf<StrBuf>::new(), css: ec::css_new(),
+    controls: false, dialogs: false, n: 0, notify: Buf<StrBuf>::new(),
+    write_ok: false, pure: false, pos: dg::pos_new(1, 1), in_comp: 0,
+    routed: false, paths: false, unsaved: false, words: false,
+    async_fns: es::waiting_new(), actions: Buf<StrBuf>::new(), own_fns: Buf<es::OwnScope>::new(),
+    icons: Buf<StrBuf>::new(), icon_table: false, chart_layouts: false, dress_said: false,
+    limbo: Buf<StrBuf>::new(), unreached: false, el_ids: Buf<dg::Pos>::new(),
+    root_motion: false, kit_async: es::waiting_new(), in_kit: false,
+    waits: Buf<tc::WaitEntry>::new(), plain: Buf<dg::Pos>::new(), plain_here: Buf<PlainEntry>::new(),
+    index_fors: Buf<dg::Pos>::new(), fn_muts: Buf<FnMutEntry>::new(), tainted_params: Buf<TaintedParam>::new(),
+    split_plan: sp::split_plan_empty(), split_items: Buf<u32>::new(), split_chunks: Buf<sp::ChunkDraft>::new(),
+    writers: Buf<StrBuf>::new(), can_await: false, awaited: false, fail_vars: Buf<FailVar>::new(),
+    off_fns: Buf<StrBuf>::new(), sw: false, worker_fns: Buf<StrBuf>::new(),
+    server_fns: Buf<StrBuf>::new(), server_off_fns: Buf<StrBuf>::new(), native_fns: Buf<StrBuf>::new(),
+    native_live: false, on_events: false, peer_fns: Buf<StrBuf>::new(), extern_rets: Buf<tc::KVStr>::new(),
+    js: JsFiles { load: Buf<tc::KVStr>::new(), used: Buf<StrBuf>::new() }, js_rets: Buf<tc::KVStr>::new(),
+    server_only: Buf<StrBuf>::new(), server_needs: Buf<StrBuf>::new(), server_mode: false,
+    usage: ug::usage_default(), hears: false, tries: false, dev: false,
+    auth: false, live: false, rtc: false, notes: false, rings: false,
+    kit: 0, wall: 0, assets: asst::assets_new(false, "", 0), moves: Buf<dg::Pos>::new(),
+    can_off: false, markup_lets: Buf<StrBuf>::new(), in_decls_of_comp: false,
+    tok: false, off_used: false, batteries: Buf<StrBuf>::new(),
+    re_gate: Buf<StrBuf>::new(), re_warm: Buf<StrBuf>::new(), cs_gate: Buf<StrBuf>::new(),
+    cs_warm: Buf<StrBuf>::new(), cs_fns: Buf<StrBuf>::new(), re_open: false,
+    shape_tys: Buf<ShapeTyEntry>::new(), outside: Buf<tc::PosStr>::new(), locals: Buf<StrBuf>::new(),
+    schema: mc::schema_new(), any_newest: false, newest: 0,
+    has_atomic: false, atomic: StrBuf::new(), local_models: false, remote_models: false,
+    unbounded: Buf<UnboundedEntry>::new(), windowed: Buf<StrBuf>::new(),
+    page_checks: Buf<StrBuf>::new(), page_writes: Buf<StrBuf>::new(), writes_confirmed: false,
+    app_head: StrBuf::new(), confirmed_here: false, has_cur_action: false, cur_action: StrBuf::new(),
+    in_fn: false, before_hooks: Buf<BeforeHookEntry>::new(), bare: false,
+    has_late_else: false, late_else: StrBuf::new(), wasm_mod: wt::wasm_module_none(),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Basic helpers
+// ---------------------------------------------------------------------------
+
+pub fn g_u(inout g: Gen, helper: Slice<u8>) with { Alloc } {
+  let _ = es::strset_add(inout g.used, helper)
+}
+
+pub fn g_battery(inout g: Gen, name: Slice<u8>) with { Alloc } {
+  let _ = es::strset_add(inout g.batteries, name)
+}
+
+pub fn g_derive_part(inout g: Gen) -> Slice<u8> with { Alloc } {
+  if g.tries { g_u(inout g, "DT"); return "DT" }
+  g_u(inout g, "D")
+  "D"
+}
+
+pub fn g_err(inout g: Gen, pos: dg::Pos, id: Slice<u8>, msg: Slice<u8>, fix: Slice<u8>) with { Alloc } {
+  if fix.len > 0 { dg::err_at(inout g.errs, pos, id, msg, fix) }
+  else { let _ = dg::diags_push(inout g.errs, pos.line, pos.col, id, msg) }
+}
+
+pub fn g_fresh(inout g: Gen) -> StrBuf with { Alloc } {
+  g.n = g.n + 1
+  let mut s = StrBuf::with_cap(8); s.push_byte(95); s.push_u64(g.n as u64)
+  s
+}
+
+pub fn g_push(inout g: Gen) with { Alloc } {
+  g.scopes.push(scope_map_new())
+  g.serial = g.serial + 1
+  g.serials.push(g.serial)
+}
+
+pub fn g_pop(inout g: Gen) with { Alloc } {
+  if g.scopes.len > 0 { match g.scopes.pop() { Some(s) => s.drop(), None => {} } }
+  if g.serials.len > 0 { let _ = g.serials.pop() }
+}
+
+pub fn g_save_and_reset_top_scope(inout g: Gen) -> SavedScopes with { Alloc } {
+  let mut old_sc = Buf<ScopeMap>::with_cap(g.scopes.len)
+  let mut i: usize = 0
+  while i < g.scopes.len { old_sc.push(scope_map_clone(g.scopes[i])); i = i + 1 }
+  let mut old_sr = Buf<u32>::with_cap(g.serials.len)
+  i = 0
+  while i < g.serials.len { old_sr.push(g.serials[i]); i = i + 1 }
+  let top_sc = if g.scopes.len > 0 { scope_map_clone(g.scopes[0]) } else { scope_map_new() }
+  let top_sr = if g.serials.len > 0 { g.serials[0] } else { 0 }
+  g.scopes.clear(); g.scopes.push(move top_sc)
+  g.serials.clear(); g.serials.push(top_sr)
+  SavedScopes { scopes: old_sc, serials: old_sr }
+}
+
+pub fn g_restore_scopes(inout g: Gen, move saved: SavedScopes) with { Alloc } {
+  g.scopes.clear()
+  let mut i: usize = 0
+  while i < saved.scopes.len { g.scopes.push(scope_map_clone(saved.scopes[i])); i = i + 1 }
+  g.serials.clear()
+  i = 0
+  while i < saved.serials.len { g.serials.push(saved.serials[i]); i = i + 1 }
+  saved.drop()
+}
+
+pub fn g_bind(inout g: Gen, name: Slice<u8>, move k: KVal) with { Alloc } {
+  if g.scopes.len == 0 { g.scopes.push(scope_map_new()); g.serials.push(0) }
+  let last = g.scopes.len - 1
+  if last < g.scopes.len { scope_map_set(inout g.scopes[last], name, move k) } else { k.drop() }
+}
+
+pub fn g_lookup(g: Gen, name: Slice<u8>) -> KVal with { Alloc } {
+  let mut i = g.scopes.len
+  while i > g.wall {
+    i = i - 1
+    if i < g.scopes.len {
+      let idx = scope_map_find(g.scopes[i], name)
+      if idx >= 0 { return scope_map_get(g.scopes[i], name) }
+    }
+  }
+  i = g.wall
+  if i > g.scopes.len { i = g.scopes.len }
+  while i > 0 {
+    i = i - 1
+    if i < g.scopes.len {
+      let k = scope_map_get(g.scopes[i], name)
+      if k.kind == K_COMP { return k }
+      k.drop()
+    }
+  }
+  k_simple(K_NONE)
+}
+
+pub fn g_lookup_kind(g: Gen, name: Slice<u8>) -> u8 with { Alloc } {
+  let k = g_lookup(g, name)
+  let kd = k.kind
+  k.drop()
+  kd
+}
+
+pub fn g_own_fn(g: Gen, name: Slice<u8>) -> es::OwnFnStatus {
+  let mut i = g.own_fns.len
+  while i > 0 {
+    i = i - 1
+    if i < g.own_fns.len {
+      let mut j: usize = 0
+      while j < g.own_fns[i].fns.len {
+        let st = own_scope_check(g.own_fns[i], name)
+        if st.found { return st }
+        break
+      }
+    }
+  }
+  es::OwnFnStatus { found: false, waits: false, is_action: false }
+}
+
+fn own_scope_check(sc: es::OwnScope, name: Slice<u8>) -> es::OwnFnStatus {
+  let mut i: usize = 0
+  while i < sc.fns.len {
+    if dg::slice_eq(sc.fns[i].name.as_slice(), name) {
+      return es::OwnFnStatus { found: true, waits: sc.fns[i].waits, is_action: sc.fns[i].is_action }
+    }
+    i = i + 1
+  }
+  es::OwnFnStatus { found: false, waits: false, is_action: false }
+}
+
+pub fn g_fn_waits(g: Gen, name: Slice<u8>) -> bool {
+  let st = g_own_fn(g, name)
+  if st.found { return st.waits }
+  if g.in_kit { return es::waiting_top_has(g.kit_async, name) }
+  es::waiting_top_has(g.async_fns, name)
+}
+
+pub fn g_is_action(g: Gen, name: Slice<u8>) -> bool {
+  let st = g_own_fn(g, name)
+  if st.found { return st.is_action }
+  mc::strbuf_has(g.actions.as_slice(), name)
+}
+
+pub fn g_pos_in(xs: Slice<dg::Pos>, p: dg::Pos) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if xs[i].line == p.line && xs[i].col == p.col { return true }; i = i + 1 }
+  false
+}
+
+pub fn g_plain_here_has(g: Gen, sc: usize, name: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < g.plain_here.len {
+    if g.plain_here[i].scope_idx == sc && dg::slice_eq(g.plain_here[i].name.as_slice(), name) { return true }
+    i = i + 1
+  }
+  false
+}
+
+pub fn g_plain_here_set(inout g: Gen, sc: usize, name: Slice<u8>, is_p: bool) with { Alloc } {
+  let mut i: usize = 0
+  while i < g.plain_here.len {
+    if g.plain_here[i].scope_idx == sc && dg::slice_eq(g.plain_here[i].name.as_slice(), name) {
+      if !is_p {
+        let last = g.plain_here.len - 1
+        if i != last && last < g.plain_here.len {
+          let tmp = mc::sb_of(g.plain_here[last].name.as_slice())
+          let tsc = g.plain_here[last].scope_idx
+          g.plain_here[i].scope_idx = tsc
+          g.plain_here[i].name.clear(); g.plain_here[i].name.push_str(tmp.as_slice())
+          tmp.free()
+        }
+        match g.plain_here.pop() { Some(v) => v.drop(), None => {} }
+      }
+      return
+    }
+    i = i + 1
+  }
+  if is_p { g.plain_here.push(PlainEntry { scope_idx: sc, name: mc::sb_of(name) }) }
+}
+
+fn scope_collect_states(sm: ScopeMap, sc_idx: usize, g: Gen, inout out: Buf<StrBuf>) with { Alloc } {
+  let mut j: usize = 0
+  while j < sm.entries.len {
+    if sm.entries[j].val.kind == K_STATE && !g_plain_here_has(g, sc_idx, sm.entries[j].name.as_slice()) {
+      let _ = es::strset_add(inout out, sm.entries[j].name.as_slice())
+    }
+    j = j + 1
+  }
+}
+
+pub fn g_all_states(g: Gen) -> Buf<StrBuf> with { Alloc } {
+  let mut v = Buf<StrBuf>::new()
+  let mut i: usize = 0
+  while i < g.scopes.len {
+    scope_collect_states(g.scopes[i], i, g, inout v)
+    i = i + 1
+  }
+  es::strbuf_sort(inout v)
+  v
+}
+
+pub fn g_is_plain(g: Gen, name: Slice<u8>) -> bool {
+  let mut i = g.scopes.len
+  while i > 0 {
+    i = i - 1
+    if i < g.scopes.len && scope_map_find(g.scopes[i], name) >= 0 {
+      return g_plain_here_has(g, i, name)
+    }
+  }
+  false
+}
+
+pub struct BidOpt {
+  pub ok: bool,
+  pub serial: u32,
+}
+
+pub fn g_bid_serial(g: Gen, name: Slice<u8>, kind: u8) -> BidOpt with { Alloc } {
+  let mut i = g.scopes.len
+  while i > 0 {
+    i = i - 1
+    if i < g.scopes.len && i < g.serials.len {
+      let k = scope_map_get(g.scopes[i], name)
+      let hit = k.kind == kind
+      k.drop()
+      if hit { return BidOpt { ok: true, serial: g.serials[i] } }
+    }
+  }
+  BidOpt { ok: false, serial: 0 }
+}
+
+pub linear struct BidsRes {
+  pub bids: Buf<Bid>,
+  pub param: bool,
+}
+
+impl BidsRes {
+  pub fn drop(move self) with { Alloc } { self.bids.free() }
+}
+
+pub fn g_bids(g: Gen, srcs: Slice<StrBuf>) -> BidsRes with { Alloc } {
+  let mut out = Buf<Bid>::new()
+  let mut param = false
+  let mut i: usize = 0
+  while i < srcs.len {
+    let s = srcs[i].as_slice()
+    if s.len > 0 && s[0] == 42 {
+      if s.len == 1 {
+        param = true
+      } else {
+        let p = s[1..s.len]
+        let b = g_bid_serial(g, p, K_PROP)
+        if b.ok { let _ = bid_add(inout out, p, b.serial) }
+      }
+    } else {
+      let b = g_bid_serial(g, s, K_STATE)
+      if b.ok { let _ = bid_add(inout out, s, b.serial) }
+    }
+    i = i + 1
+  }
+  BidsRes { bids: out, param: param }
+}
+
+// ---------------------------------------------------------------------------
+// srcs / write / tells / drain / ident
+// ---------------------------------------------------------------------------
+
+pub fn g_srcs_into(g: Gen, a: ast::AstArena, eid: u32, inout out: Buf<StrBuf>, depth: usize) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    let k = g_lookup(g, n)
+    if k.kind == K_STATE {
+      let _ = es::strset_add(inout out, n)
+    } else if k.kind == K_DERIVE || k.kind == K_ITEM || k.kind == K_LOCAL {
+      let mut i: usize = 0
+      while i < k.list.len { let _ = es::strset_add(inout out, k.list[i].as_slice()); i = i + 1 }
+    } else if k.kind == K_PARAM && k.tainted {
+      let _ = es::strset_add(inout out, "*")
+    } else if k.kind == K_PROP {
+      let mut ps = StrBuf::with_cap(n.len + 1); ps.push_byte(42); ps.push_str(n)
+      let _ = es::strset_add(inout out, ps.as_slice())
+      ps.free()
+    }
+    k.drop()
+    return
+  }
+  if e.kind == ast::EX_MEMBER || e.kind == ast::EX_INDEX || e.kind == ast::EX_UNARY
+    || e.kind == ast::EX_SPREAD || e.kind == ast::EX_LAMBDA
+  {
+    g_srcs_into(g, a, e.a, inout out, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_CALL {
+    if !g.pure {
+      g_srcs_into(g, a, e.a, inout out, depth + 1)
+      let mut i: usize = 0
+      while i < e.list.len as usize {
+        g_srcs_into(g, a, ast::ast_id_at(a, e.list, i), inout out, depth + 1)
+        i = i + 1
+      }
+    }
+    return
+  }
+  if e.kind == ast::EX_TYPED || e.kind == ast::EX_TRY {
+    if !g.pure { g_srcs_into(g, a, e.a, inout out, depth + 1) }
+    return
+  }
+  if e.kind == ast::EX_ELSE {
+    if !g.pure {
+      g_srcs_into(g, a, e.a, inout out, depth + 1)
+      g_srcs_into(g, a, e.b, inout out, depth + 1)
+    }
+    return
+  }
+  if e.kind == ast::EX_BIN {
+    g_srcs_into(g, a, e.a, inout out, depth + 1)
+    g_srcs_into(g, a, e.b, inout out, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_COND {
+    g_srcs_into(g, a, e.b, inout out, depth + 1)
+    g_srcs_into(g, a, e.c, inout out, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      g_srcs_into(g, a, ast::ast_id_at(a, e.list, i), inout out, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { g_srcs_into(g, a, a.obj_fields[fi].val, inout out, depth + 1) }
+      i = i + 1
+    }
+  }
+}
+
+pub fn g_srcs(g: Gen, a: ast::AstArena, eid: u32) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  g_srcs_into(g, a, eid, inout out, 0)
+  es::strbuf_sort(inout out)
+  out
+}
+
+pub fn g_state_js(g: Gen, name: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut s = StrBuf::with_cap(name.len + 2)
+  s.push_byte(36); s.push_str(name)
+  if mc::strbuf_has(g.locals.as_slice(), name) { s.push_byte(36) }
+  s
+}
+
+pub fn g_write(inout g: Gen, a: ast::AstArena, target: u32, direct: bool) with { Alloc } {
+  let mut e = target
+  let mut depth: usize = 0
+  let mut guard: usize = 0
+  while e != ast::NO_ID && guard < 64 {
+    let eu = e as usize
+    if eu >= a.exprs.len { break }
+    if a.exprs[eu].kind == ast::EX_MEMBER || a.exprs[eu].kind == ast::EX_INDEX {
+      e = a.exprs[eu].a; depth = depth + 1
+    } else { break }
+    guard = guard + 1
+  }
+  let eu = e as usize
+  if e == ast::NO_ID || eu >= a.exprs.len || a.exprs[eu].kind != ast::EX_ID { return }
+  let name = ast::ast_slice(a, a.exprs[eu].text)
+  let pos = dg::pos_new(a.exprs[eu].pos_line, a.exprs[eu].pos_col)
+  let k = g_lookup(g, name)
+  let mut set = Buf<StrBuf>::new()
+  defer { set.free() }
+  if k.kind == K_STATE {
+    set.push(mc::sb_of(name))
+  } else if k.kind == K_DERIVE {
+    if depth > 0 {
+      let mut i: usize = 0
+      while i < k.list.len { set.push(mc::sb_of(k.list[i].as_slice())); i = i + 1 }
+    } else {
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(name); msg.push_str("` is derived and can't be changed")
+      let mut fix = StrBuf::new(); fix.push_str("change the state `"); fix.push_str(name); fix.push_str("` is derived from")
+      g_err(inout g, pos, "H031", msg.as_slice(), fix.as_slice())
+      msg.free(); fix.free(); k.drop(); return
+    }
+  } else if k.kind == K_ITEM || k.kind == K_LOCAL {
+    if direct && depth == 0 { k.drop(); return }
+    let mut i: usize = 0
+    while i < k.list.len { set.push(mc::sb_of(k.list[i].as_slice())); i = i + 1 }
+  } else if k.kind == K_PARAM {
+    if (direct && depth == 0) || !k.tainted { k.drop(); return }
+    set.push(mc::sb_of("*"))
+  } else if k.kind == K_PROP {
+    if direct && depth == 0 { k.drop(); return }
+    let mut ps = StrBuf::with_cap(name.len + 1); ps.push_byte(42); ps.push_str(name)
+    set.push(move ps)
+  } else {
+    k.drop(); return
+  }
+  let orig_kind = k.kind
+  k.drop()
+
+  let mut handed = false
+  let mut prop = false
+  let mut named = false
+  let mut i: usize = 0
+  while i < set.len {
+    let s = set[i].as_slice()
+    if dg::slice_eq(s, "*") { handed = true }
+    else if s.len > 1 && s[0] == 42 { prop = true }
+    else if !(s.len > 0 && s[0] == 42) { named = true }
+    i = i + 1
+  }
+  if !named && !prop && !(handed && !g.unreached) { return }
+  if !g.write_ok {
+    if g.pure && (orig_kind == K_PARAM || orig_kind == K_LOCAL) {
+      let whose = if orig_kind == K_PARAM { "which it was handed" } else { "which is not its own (it holds state, or what the fn was handed)" }
+      let mut msg = StrBuf::new(); msg.push_str("a `fn` can't write into `"); msg.push_str(name); msg.push_str("`, "); msg.push_str(whose)
+      g_err(inout g, pos, "H030", msg.as_slice(), "mark the parameter `mut` (`fn f(mut xs: T[])`), or write into a copy and return that: `.slice()` of bytes or a list")
+      msg.free()
+    } else if g.pure {
+      g_err(inout g, pos, "H030", "a `fn` can't change state", "make it an `action`")
+    } else {
+      g_err(inout g, pos, "H030", "a binding can't change state", "move the write into an action or a `{…}` handler; `toSorted()` and `toReversed()` return copies")
+    }
+    return
+  }
+  let br = g_bids(g, set.as_slice())
+  i = 0
+  while i < br.bids.len { let _ = bid_add(inout g.cur.writes, br.bids[i].name.as_slice(), br.bids[i].serial); i = i + 1 }
+  if br.param { g.cur.param = true }
+  br.drop()
+  if !(direct && depth == 0) {
+    if handed {
+      let all = g_all_states(g)
+      i = 0
+      while i < all.len { let _ = es::strset_add(inout g.notify, all[i].as_slice()); i = i + 1 }
+      all.free()
+    }
+    i = 0
+    while i < set.len {
+      if !dg::slice_eq(set[i].as_slice(), "*") { let _ = es::strset_add(inout g.notify, set[i].as_slice()) }
+      i = i + 1
+    }
+    es::strbuf_sort(inout g.notify)
+  }
+}
+
+pub fn g_tells(g: Gen, a: ast::AstArena, eid: u32) -> StrBuf with { Alloc } {
+  let srcs = g_srcs(g, a, eid)
+  defer { srcs.free() }
+  let mut names = Buf<StrBuf>::new()
+  defer { names.free() }
+  let mut i: usize = 0
+  while i < srcs.len {
+    let s = srcs[i].as_slice()
+    if dg::slice_eq(s, "*") {
+      let all = g_all_states(g)
+      let mut j: usize = 0
+      while j < all.len { let _ = es::strset_add(inout names, all[j].as_slice()); j = j + 1 }
+      all.free()
+    } else if !g_is_plain(g, s) {
+      let _ = es::strset_add(inout names, s)
+    }
+    i = i + 1
+  }
+  es::strbuf_sort(inout names)
+  let mut out = StrBuf::new()
+  i = 0
+  while i < names.len {
+    let s = names[i].as_slice()
+    if s.len > 0 && s[0] == 42 {
+      out.push_str("p."); out.push_str(s[1..s.len]); out.push_str("$n?.();")
+    } else {
+      let sj = g_state_js(g, s)
+      out.push_str(sj.as_slice()); out.push_str(".n();")
+      sj.free()
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn g_drain(inout g: Gen) -> StrBuf with { Alloc } {
+  if g.notify.len == 0 { return StrBuf::new() }
+  es::strbuf_sort(inout g.notify)
+  let mut out = StrBuf::new()
+  let mut i: usize = 0
+  while i < g.notify.len {
+    let s = g.notify[i].as_slice()
+    if s.len > 0 && s[0] == 42 {
+      out.push_str("p."); out.push_str(s[1..s.len]); out.push_str("$n?.();")
+    } else {
+      let sj = g_state_js(g, s)
+      out.push_str(sj.as_slice()); out.push_str(".n();")
+      sj.free()
+    }
+    i = i + 1
+  }
+  g.notify.clear()
+  out
+}
+
+pub fn g_ident(inout g: Gen, name: Slice<u8>, pos: dg::Pos) -> StrBuf with { Alloc } {
+  let kd = g_lookup_kind(g, name)
+  if kd == K_STATE || kd == K_DERIVE || kd == K_ITEM {
+    let mut s = StrBuf::with_cap(name.len + 3); s.push_byte(36); s.push_str(name); s.push_str(".v"); return s
+  }
+  if kd == K_PROP {
+    let mut s = StrBuf::with_cap(name.len + 6); s.push_str("p."); s.push_str(name); s.push_str("?.()"); return s
+  }
+  if kd != K_NONE {
+    let mut s = StrBuf::with_cap(name.len + 1); s.push_byte(36); s.push_str(name); return s
+  }
+  if tb::is_global(name) { return mc::sb_of(name) }
+  if mc::strbuf_has(g.markup_lets.as_slice(), name) {
+    let mut msg = StrBuf::new()
+    msg.push_byte(96); msg.push_str(name); msg.push_str("` is a `let` in the markup: only what is drawn after it, in its block, sees it")
+    let mut fix = StrBuf::new()
+    fix.push_str("an action or a fn reads a declaration: write `derive "); fix.push_str(name); fix.push_str(" = …` above the markup")
+    if g.in_decls_of_comp { fix.push_str(" (in the component)") }
+    g_err(inout g, pos, "H020", msg.as_slice(), fix.as_slice())
+    msg.free(); fix.free()
+    return mc::sb_of(name)
+  }
+  if dg::slice_eq(name, "eval") || dg::slice_eq(name, "Function") || dg::slice_eq(name, "globalThis")
+    || dg::slice_eq(name, "self") || dg::slice_eq(name, "import")
+  {
+    let mut msg = StrBuf::new()
+    msg.push_byte(96); msg.push_str(name); msg.push_str("` is not a name in Mote: it reaches the host's means of running text as code, past every check")
+    g_err(inout g, pos, "H246", msg.as_slice(), dg::SEALED_FIX)
+    msg.free()
+    return mc::sb_of(name)
+  }
+  if dg::slice_eq(name, "again") {
+    g_err(inout g, pos, "H171", "`again` rebuilds what is under a `try`: it is there only in that `try`'s `else`",
+      "try\n  Chart rows=sales\nelse err\n  button \"Try again\" press=again")
+    return mc::sb_of(name)
+  }
+  let mut msg = StrBuf::new(); msg.push_str("unknown name `"); msg.push_str(name); msg.push_byte(96)
+  let fix = if dg::slice_eq(name, "null") || dg::slice_eq(name, "undefined") { "write `none`" }
+    else if dg::slice_eq(name, "document") || dg::slice_eq(name, "window") || dg::slice_eq(name, "navigator") {
+      "the DOM is not reachable from Mote; use markup and state, or for what the browser has and Mote does not, a file of your own: `extern js \"./glue.js\"` and the fns it exports (docs/js.md)"
+    } else if dg::slice_eq(name, "caller") {
+      "`caller` is there in a model's hook (`server before T.add(row)`): `caller.page` says whether the page asked for the write"
+    } else { "" }
+  g_err(inout g, pos, "H020", msg.as_slice(), fix)
+  msg.free()
+  mc::sb_of(name)
+}
+
+// ---------------------------------------------------------------------------
+// Wait / stops / token / made_here / asset / target / assignable / usage
+// ---------------------------------------------------------------------------
+
+pub fn g_stops(inout g: Gen, js: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(js.len + 64)
+  if g.server_mode {
+    o.push_str("(await "); o.push_str(js); o.push_byte(41); return o
+  }
+  if g.newest == 1 {
+    g_u(inout g, "NW")
+    o.push_str("(this.b=await NWB("); o.push_str(js); o.push_str("),this.c&&await NWN(),NWO(this))"); return o
+  }
+  if g.newest == 2 {
+    g_u(inout g, "NW")
+    o.push_str("(await NWK(this,"); o.push_str(js); o.push_str("))"); return o
+  }
+  o.push_str("(await "); o.push_str(js); o.push_byte(41)
+  o
+}
+
+pub fn g_wait(inout g: Gen, js: Slice<u8>) -> StrBuf with { Alloc } {
+  if g.can_await {
+    g.awaited = true
+    return g_stops(inout g, js)
+  }
+  let p = g.pos
+  g_err(inout g, p, "H082", "this waits for an answer, which a binding or a `=>` can't do",
+    "load it with `resource name = …`, or do it in an action; inside `=>`, use a `for` loop")
+  mc::sb_of(js)
+}
+
+pub fn g_token(g: Gen, no_moves: bool) -> Slice<u8> {
+  if !g.tok { return "" }
+  if no_moves { ",0,this" } else { ",this" }
+}
+
+pub fn g_rpc_token(g: Gen) -> Slice<u8> {
+  if g.newest == 1 { ",0,this" } else { "" }
+}
+
+pub fn g_made_here(g: Gen, a: ast::AstArena, eid: u32, depth: usize) -> bool with { Alloc } {
+  if depth > 32 || eid == ast::NO_ID { return false }
+  let u = eid as usize
+  if u >= a.exprs.len { return false }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID { return g_pos_in(g.moves.as_slice(), dg::pos_new(e.pos_line, e.pos_col)) }
+  if e.kind == ast::EX_TRY { return g_made_here(g, a, e.a, depth + 1) }
+  if e.kind == ast::EX_CALL {
+    let cu = e.a as usize
+    if cu < a.exprs.len {
+      let c = a.exprs[cu]
+      if c.kind == ast::EX_ID {
+        let n = ast::ast_slice(a, c.text)
+        return dg::slice_eq(n, "bytes") && g_lookup_kind(g, n) == K_NONE
+      }
+      if c.kind == ast::EX_MEMBER {
+        let ru = c.a as usize
+        let m = ast::ast_slice(a, c.text)
+        if ru < a.exprs.len && a.exprs[ru].kind == ast::EX_ID {
+          let ns = ast::ast_slice(a, a.exprs[ru].text)
+          if g_lookup_kind(g, ns) == K_NONE {
+            if dg::slice_eq(ns, "zip") { return !dg::slice_eq(m, "entries") && !dg::slice_eq(m, "open") && !dg::slice_eq(m, "gunzipStream") }
+            if dg::slice_eq(ns, "img") || dg::slice_eq(ns, "vid") || dg::slice_eq(ns, "aud") || dg::slice_eq(ns, "bytes") { return true }
+            if dg::slice_eq(ns, "xlsx") { return dg::slice_eq(m, "write") }
+            if dg::slice_eq(ns, "paint") { return dg::slice_eq(m, "image") || dg::slice_eq(m, "flat") }
+            if dg::slice_eq(ns, "gl") { return dg::slice_eq(m, "image") || dg::slice_eq(m, "filter") }
+            if dg::slice_eq(ns, "net") || dg::slice_eq(ns, "fs") { return dg::slice_eq(m, "bytes") }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn g_asset(inout g: Gen, name: Slice<u8>) -> asst::FoundAsset with { Alloc, Fs, Ffi } {
+  let found = asst::assets_find(inout g.assets, name)
+  if !found.ok && g.assets.has_dir {
+    let have = asst::assets_names(g.assets)
+    let mut fix = StrBuf::new()
+    if have.len == 0 {
+      fix.push_str("put it in `assets/` beside the entry")
+    } else {
+      fix.push_str("assets/ has: ")
+      let joined = mc::strbuf_join(have.as_slice(), ", ")
+      fix.push_str(joined.as_slice())
+      joined.free()
+    }
+    have.free()
+    let mut msg = StrBuf::new(); msg.push_str("no file `"); msg.push_str(name); msg.push_str("` in assets/")
+    let p = g.pos
+    g_err(inout g, p, "H092", msg.as_slice(), fix.as_slice())
+    msg.free(); fix.free()
+  }
+  found
+}
+
+pub fn g_target(inout g: Gen, a: ast::AstArena, args: ast::ListRef) -> StrBuf with { Alloc } {
+  if args.len > 0 {
+    let a0 = ast::ast_id_at(a, args, 0) as usize
+    if a0 < a.exprs.len && a.exprs[a0].kind == ast::EX_ID {
+      let n = ast::ast_slice(a, a.exprs[a0].text)
+      if g_lookup_kind(g, n) != K_NONE {
+        let mut s = StrBuf::with_cap(n.len + 1); s.push_byte(36); s.push_str(n); return s
+      }
+    }
+  }
+  let p = g.pos
+  g_err(inout g, p, "H083", "this takes the name of an action or a resource", "")
+  mc::sb_of("0")
+}
+
+pub fn g_assignable(g: Gen, a: ast::AstArena, eid: u32) -> bool with { Alloc } {
+  let mut r = eid
+  let mut depth: usize = 0
+  let mut guard: usize = 0
+  while r != ast::NO_ID && guard < 64 {
+    let ru = r as usize
+    if ru >= a.exprs.len { break }
+    let e = a.exprs[ru]
+    if e.kind == ast::EX_MEMBER {
+      if e.bval { return false }
+      r = e.a; depth = depth + 1
+    } else if e.kind == ast::EX_INDEX {
+      r = e.a; depth = depth + 1
+    } else { break }
+    guard = guard + 1
+  }
+  let ru = r as usize
+  if r == ast::NO_ID || ru >= a.exprs.len || a.exprs[ru].kind != ast::EX_ID { return false }
+  let kd = g_lookup_kind(g, ast::ast_slice(a, a.exprs[ru].text))
+  if kd == K_STATE || kd == K_PROP { return true }
+  if kd == K_ITEM || kd == K_LOCAL || kd == K_PARAM || kd == K_MUT_PARAM || kd == K_DERIVE { return depth > 0 }
+  false
+}
+
+// ---------------------------------------------------------------------------
+// Model receiver & optimistic writes (`model_recv`, `at_once`, `shows_at_once`)
+// ---------------------------------------------------------------------------
+
+pub linear struct ModelRecv {
+  pub ok: bool,
+  pub name: StrBuf,
+  pub as_me: bool,
+}
+
+impl ModelRecv {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+fn is_model_id(g: Gen, a: ast::AstArena, eid: u32) -> StrBuf with { Alloc } {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len || a.exprs[u].kind != ast::EX_ID { return StrBuf::new() }
+  let nm = ast::ast_slice(a, a.exprs[u].text)
+  let kd = g_lookup_kind(g, nm)
+  if (kd == K_NONE || kd == K_COMP) && mc::schema_model_idx(g.schema, nm) >= 0 {
+    return mc::sb_of(nm)
+  }
+  StrBuf::new()
+}
+
+pub fn g_model_recv(g: Gen, a: ast::AstArena, recv: u32) -> ModelRecv with { Alloc } {
+  let direct = is_model_id(g, a, recv)
+  if direct.len() > 0 { return ModelRecv { ok: true, name: direct, as_me: false } }
+  direct.free()
+  let ru = recv as usize
+  if recv != ast::NO_ID && ru < a.exprs.len && a.exprs[ru].kind == ast::EX_CALL {
+    let cu = a.exprs[ru].a as usize
+    if cu < a.exprs.len && a.exprs[cu].kind == ast::EX_MEMBER && dg::slice_eq(ast::ast_slice(a, a.exprs[cu].text), "as") {
+      let inner = is_model_id(g, a, a.exprs[cu].a)
+      if inner.len() > 0 { return ModelRecv { ok: true, name: inner, as_me: true } }
+      inner.free()
+    }
+  }
+  ModelRecv { ok: false, name: StrBuf::new(), as_me: false }
+}
+
+fn g_has_before_hook(g: Gen, name: Slice<u8>, op: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < g.before_hooks.len {
+    if dg::slice_eq(g.before_hooks[i].model.as_slice(), name) && dg::slice_eq(g.before_hooks[i].op.as_slice(), op) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn model_any_check_hidden(m: mc::ModelInfo) -> bool {
+  let mut i: usize = 0
+  while i < m.checks.len {
+    if mc::model_hides(m, m.checks[i].reads.as_slice()) { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn model_at_once_ok(m: mc::ModelInfo) -> bool {
+  if m.is_local || m.confirmed || m.is_readonly { return false }
+  let kfi = mc::model_field_idx(m, m.key.as_slice())
+  if kfi < 0 { return false }
+  let kfu = kfi as usize
+  if kfu >= m.fields.len { return false }
+  if m.fields[kfu].hidden || m.fields[kfu].is_private { return false }
+  let kd = m.fields[kfu].kind
+  if kd != 115 && kd != 110 && kd != 105 { return false }
+  !model_any_check_hidden(m)
+}
+
+pub fn g_at_once(g: Gen, name: Slice<u8>, op: Slice<u8>, settled: bool, used: bool) -> bool {
+  if g.server_mode || g.writes_confirmed || g.confirmed_here || (g.in_fn && !settled) { return false }
+  if used && g_has_before_hook(g, name, op) { return false }
+  if !dg::slice_eq(op, "add") && !dg::slice_eq(op, "set") && !dg::slice_eq(op, "del") { return false }
+  let mi = mc::schema_model_idx(g.schema, name)
+  if mi < 0 { return false }
+  let mu = mi as usize
+  if mu >= g.schema.models.len { return false }
+  model_at_once_ok(g.schema.models[mu])
+}
+
+pub fn g_shows_at_once(g: Gen, a: ast::AstArena, eid: u32, settled: bool, used: bool) -> bool with { Alloc } {
+  let u = eid as usize
+  if eid == ast::NO_ID || u >= a.exprs.len || a.exprs[u].kind != ast::EX_CALL { return false }
+  let cu = a.exprs[u].a as usize
+  if cu >= a.exprs.len || a.exprs[cu].kind != ast::EX_MEMBER { return false }
+  let op = ast::ast_slice(a, a.exprs[cu].text)
+  let mr = g_model_recv(g, a, a.exprs[cu].a)
+  let ok = if mr.ok { g_at_once(g, mr.name.as_slice(), op, settled, used) } else { false }
+  mr.drop()
+  ok
+}
+
+// ---------------------------------------------------------------------------
+// Kept snapshot / restore, C3 line, Usage helpers, Row spec, Settle watches
+// ---------------------------------------------------------------------------
+
+fn clone_sbufs(xs: Slice<StrBuf>) -> Buf<StrBuf> with { Alloc } {
+  let mut o = Buf<StrBuf>::with_cap(xs.len)
+  let mut i: usize = 0
+  while i < xs.len { o.push(mc::sb_of(xs[i].as_slice())); i = i + 1 }
+  o
+}
+
+pub fn g_kept(g: Gen) -> Kept with { Alloc } {
+  Kept {
+    used: clone_sbufs(g.used.as_slice()),
+    batteries: clone_sbufs(g.batteries.as_slice()),
+    flags: [
+      g.off_used, g.auth, g.live, g.rtc, g.notes, g.rings,
+      g.local_models, g.remote_models, g.chart_layouts, g.dress_said,
+      g.icon_table, g.re_open, g.e3_access, g.build_asked,
+    ],
+    notify: clone_sbufs(g.notify.as_slice()),
+    icons: clone_sbufs(g.icons.as_slice()),
+    js_used: clone_sbufs(g.js.used.as_slice()),
+    page_writes: clone_sbufs(g.page_writes.as_slice()),
+    page_checks: clone_sbufs(g.page_checks.as_slice()),
+    windowed: clone_sbufs(g.windowed.as_slice()),
+    unbounded_len: g.unbounded.len,
+  }
+}
+
+fn replace_sbufs(inout dst: Buf<StrBuf>, src: Slice<StrBuf>) with { Alloc } {
+  dst.clear()
+  let mut i: usize = 0
+  while i < src.len { dst.push(mc::sb_of(src[i].as_slice())); i = i + 1 }
+}
+
+pub fn g_keep(inout g: Gen, move k: Kept) with { Alloc } {
+  replace_sbufs(inout g.used, k.used.as_slice())
+  replace_sbufs(inout g.batteries, k.batteries.as_slice())
+  replace_sbufs(inout g.notify, k.notify.as_slice())
+  replace_sbufs(inout g.icons, k.icons.as_slice())
+  replace_sbufs(inout g.js.used, k.js_used.as_slice())
+  replace_sbufs(inout g.page_writes, k.page_writes.as_slice())
+  replace_sbufs(inout g.page_checks, k.page_checks.as_slice())
+  replace_sbufs(inout g.windowed, k.windowed.as_slice())
+  while g.unbounded.len > k.unbounded_len {
+    match g.unbounded.pop() { Some(u) => u.drop(), None => {} }
+  }
+  g.off_used = k.flags[0]; g.auth = k.flags[1]; g.live = k.flags[2]; g.rtc = k.flags[3]
+  g.notes = k.flags[4]; g.rings = k.flags[5]; g.local_models = k.flags[6]; g.remote_models = k.flags[7]
+  g.chart_layouts = k.flags[8]; g.dress_said = k.flags[9]; g.icon_table = k.flags[10]
+  g.re_open = k.flags[11]; g.e3_access = k.flags[12]; g.build_asked = k.flags[13]
+  k.drop()
+}
+
+pub fn g_c3_line_text(g: Gen, line: u32) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < g.c3.lines.len {
+    if g.c3.lines[i].line == line { return g.c3.lines[i].text.as_slice() }
+    i = i + 1
+  }
+  ""
+}
+
+pub fn trim_slice(s: Slice<u8>) -> Slice<u8> {
+  let mut l: usize = 0
+  while l < s.len && (s[l] == 32 || s[l] == 9 || s[l] == 10 || s[l] == 13) { l = l + 1 }
+  let mut r = s.len
+  while r > l {
+    let rm1 = r - 1
+    if rm1 >= s.len { break }
+    let b = s[rm1]
+    if b == 32 || b == 9 || b == 10 || b == 13 { r = rm1 } else { break }
+  }
+  if l <= r && r <= s.len { s[l..r] } else { "" }
+}
+
+pub fn g_c3_line(g: Gen) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_u64((g.pos.line % ast::FILE_LINES) as u64)
+  o.push_byte(44)
+  dg::push_json_str(inout o, trim_slice(g_c3_line_text(g, g.pos.line)))
+  o
+}
+
+pub fn g_usage_action(inout g: Gen, name: Slice<u8>, kept: bool, run: Slice<u8>) -> StrBuf with { Alloc } {
+  if !ug::usage_on(g.usage) || g.server_mode { return StrBuf::new() }
+  let mut i: usize = 0
+  while i < name.len { if name[i] == 36 { return StrBuf::new() }; i = i + 1 }
+  g_u(inout g, "UG")
+  let mut o = StrBuf::new()
+  o.push_str("return UGA("); dg::push_json_str(inout o, name); o.push_byte(44)
+  if kept { o.push_byte(36); o.push_str(name) } else { o.push_byte(48) }
+  o.push_byte(44); o.push_str(run); o.push_byte(41)
+  o
+}
+
+pub fn g_usage_route(inout g: Gen, pattern: Slice<u8>) -> StrBuf with { Alloc } {
+  if !ug::usage_on(g.usage) || g.server_mode { return StrBuf::new() }
+  g_u(inout g, "UG")
+  let mut o = StrBuf::new()
+  o.push_str("UGS("); dg::push_json_str(inout o, pattern); o.push_str(");")
+  o
+}
+
+pub fn g_row_spec(g: Gen, a: ast::AstArena, name: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut i: usize = 0
+  while i < g.shape_tys.len {
+    if dg::slice_eq(g.shape_tys[i].name.as_slice(), name) {
+      let fs = g.shape_tys[i].fields
+      let mut o = StrBuf::new(); o.push_byte(91)
+      let mut j: usize = 0
+      while j < fs.len as usize {
+        let fi = (fs.off as usize) + j
+        if fi < a.ty_fields.len {
+          if j > 0 { o.push_byte(44) }
+          let tf = a.ty_fields[fi]
+          let mut tid = tf.ty
+          let mut opt: u8 = 0
+          let tu = tid as usize
+          if tid != ast::NO_ID && tu < a.tys.len && a.tys[tu].kind == ast::TY_OPT {
+            tid = a.tys[tu].inner; opt = 1
+          }
+          let mut kd: u8 = 106 // 'j'
+          let tu2 = tid as usize
+          if tid != ast::NO_ID && tu2 < a.tys.len && a.tys[tu2].kind == ast::TY_NAME {
+            let tn = ast::ast_slice(a, a.tys[tu2].name)
+            if dg::slice_eq(tn, "string") || dg::slice_eq(tn, "id") { kd = 115 }
+            else if dg::slice_eq(tn, "number") || dg::slice_eq(tn, "int") { kd = 110 }
+            else if dg::slice_eq(tn, "bool") { kd = 98 }
+            else if dg::slice_eq(tn, "time") { kd = 116 }
+          }
+          o.push_byte(91); dg::push_json_str(inout o, ast::ast_slice(a, tf.name))
+          o.push_str(",\""); o.push_byte(kd); o.push_str("\","); o.push_u64(opt as u64); o.push_byte(93)
+        }
+        j = j + 1
+      }
+      o.push_byte(93)
+      return o
+    }
+    i = i + 1
+  }
+  StrBuf::new()
+}
+
+pub fn g_record_sum(inout g: Gen, name: Slice<u8>, serial: u32, move sum: Summary) with { Alloc } {
+  let mut i: usize = 0
+  while i < g.sums.len {
+    if g.sums[i].id.serial == serial && dg::slice_eq(g.sums[i].id.name.as_slice(), name) {
+      g.sums[i].sum.writes.clear()
+      let mut k: usize = 0
+      while k < sum.writes.len {
+        let _ = bid_add(inout g.sums[i].sum.writes, sum.writes[k].name.as_slice(), sum.writes[k].serial)
+        k = k + 1
+      }
+      g.sums[i].sum.param = sum.param
+      g.sums[i].sum.calls.clear()
+      k = 0
+      while k < sum.calls.len {
+        g.sums[i].sum.calls.push(CallSum {
+          callee: Bid { name: mc::sb_of(sum.calls[k].callee.name.as_slice()), serial: sum.calls[k].callee.serial },
+          on: bids_clone(sum.calls[k].on.as_slice()),
+          handed: sum.calls[k].handed,
+        })
+        k = k + 1
+      }
+      sum.drop()
+      return
+    }
+    i = i + 1
+  }
+  g.sums.push(ActionSumEntry { id: Bid { name: mc::sb_of(name), serial: serial }, sum: sum })
+}
+
+// ---------------------------------------------------------------------------
+// Watch cycle detection (`g_settle`)
+// ---------------------------------------------------------------------------
+
+linear struct FullEntry {
+  id: Bid,
+  writes: Buf<Bid>,
+  param: bool,
+}
+
+impl FullEntry {
+  pub fn drop(move self) with { Alloc } { self.id.drop(); self.writes.free() }
+}
+
+fn full_find(xs: Slice<FullEntry>, id: Bid) -> i64 {
+  let mut i: usize = 0
+  while i < xs.len { if bid_eq(xs[i].id, id) { return i as i64 }; i = i + 1 }
+  -1
+}
+
+fn extend_bids(inout w: Buf<Bid>, src: Slice<Bid>) with { Alloc } {
+  let mut j: usize = 0
+  while j < src.len { let _ = bid_add(inout w, src[j].name.as_slice(), src[j].serial); j = j + 1 }
+}
+
+fn reach_sum(s: Summary, full: Slice<FullEntry>) -> BidsRes with { Alloc } {
+  let mut w = bids_clone(s.writes.as_slice())
+  let mut p = s.param
+  let mut i: usize = 0
+  while i < s.calls.len {
+    let fi = full_find(full, s.calls[i].callee)
+    if fi >= 0 {
+      let fu = fi as usize
+      if fu < full.len {
+        extend_bids(inout w, full[fu].writes.as_slice())
+        if full[fu].param {
+          extend_bids(inout w, s.calls[i].on.as_slice())
+          if s.calls[i].handed { p = true }
+        }
+      }
+    }
+    i = i + 1
+  }
+  BidsRes { bids: w, param: p }
+}
+
+fn bids_intersect_first(a: Slice<Bid>, b: Slice<Bid>) -> StrBuf with { Alloc } {
+  let mut best = StrBuf::new()
+  let mut i: usize = 0
+  while i < a.len {
+    if bid_has(b, a[i].name.as_slice(), a[i].serial) {
+      if best.len() == 0 || tc::slice_cmp_tc(a[i].name.as_slice(), best.as_slice()) < 0 {
+        best.clear(); best.push_str(a[i].name.as_slice())
+      }
+    }
+    i = i + 1
+  }
+  best
+}
+
+pub fn g_settle(inout g: Gen) with { Alloc } {
+  if g.watches.len == 0 { return }
+  let mut full = Buf<FullEntry>::with_cap(g.sums.len)
+  defer { full.free() }
+  let mut i: usize = 0
+  while i < g.sums.len {
+    full.push(FullEntry {
+      id: Bid { name: mc::sb_of(g.sums[i].id.name.as_slice()), serial: g.sums[i].id.serial },
+      writes: bids_clone(g.sums[i].sum.writes.as_slice()),
+      param: g.sums[i].sum.param,
+    })
+    i = i + 1
+  }
+  let mut guard: usize = 0
+  while guard < 128 {
+    let mut changed = false
+    i = 0
+    while i < g.sums.len && i < full.len {
+      let now = reach_sum(g.sums[i].sum, full.as_slice())
+      let mut diff = now.param != full[i].param || now.bids.len != full[i].writes.len
+      if !diff {
+        let mut k: usize = 0
+        while k < now.bids.len {
+          if !bid_has(full[i].writes.as_slice(), now.bids[k].name.as_slice(), now.bids[k].serial) { diff = true; break }
+          k = k + 1
+        }
+      }
+      if diff {
+        full[i].writes.clear()
+        let mut k: usize = 0
+        while k < now.bids.len {
+          let _ = bid_add(inout full[i].writes, now.bids[k].name.as_slice(), now.bids[k].serial)
+          k = k + 1
+        }
+        full[i].param = now.param
+        changed = true
+      }
+      now.drop()
+      i = i + 1
+    }
+    if !changed { break }
+    guard = guard + 1
+  }
+
+  let n = g.watches.len
+  let mut writes = Buf<BidsRes>::with_cap(n)
+  defer { writes.free() }
+  i = 0
+  while i < n {
+    writes.push(reach_sum(g.watches[i].sum, full.as_slice()))
+    i = i + 1
+  }
+
+  let mut pending_errs = Buf<UnboundedEntry>::new()
+  defer { pending_errs.free() }
+  i = 0
+  while i < n {
+    let mut from = Buf<i64>::with_cap(n)
+    let mut k: usize = 0
+    while k < n { from.push(-1); k = k + 1 }
+    let mut queue = Buf<usize>::new()
+    queue.push(i)
+    let mut qh: usize = 0
+    let mut back: i64 = -1
+    while qh < queue.len {
+      let a = queue[qh]; qh = qh + 1
+      if a < writes.len && i < g.watches.len {
+        let h = bids_intersect_first(writes[a].bids.as_slice(), g.watches[i].on.as_slice())
+        let hit = h.len() > 0
+        h.free()
+        if hit { back = a as i64; break }
+        let mut b = i + 1
+        while b < n && b < from.len && b < g.watches.len {
+          if from[b] < 0 {
+            let hb = bids_intersect_first(writes[a].bids.as_slice(), g.watches[b].on.as_slice())
+            let ok = hb.len() > 0
+            hb.free()
+            if ok { from[b] = a as i64; queue.push(b) }
+          }
+          b = b + 1
+        }
+      }
+    }
+    queue.free()
+    if back >= 0 {
+      let mut round = Buf<usize>::new()
+      let mut cur = back as usize
+      round.push(cur)
+      let mut rg: usize = 0
+      while cur != i && cur < from.len && from[cur] >= 0 && rg < n {
+        cur = from[cur] as usize
+        round.push(cur)
+        rg = rg + 1
+      }
+      // reverse round
+      let mut l: usize = 0
+      let mut r = round.len
+      while l + 1 < r {
+        r = r - 1
+        if l < round.len && r < round.len {
+          let tmp = round[l]; round[l] = round[r]; round[r] = tmp
+        }
+        l = l + 1
+      }
+      let mut msg = StrBuf::new()
+      if round.len == 1 && i < writes.len && i < g.watches.len {
+        let what = bids_intersect_first(writes[i].bids.as_slice(), g.watches[i].on.as_slice())
+        msg.push_str("this `watch` writes `"); msg.push_str(what.as_slice())
+        msg.push_str("`, which it watches: it would set itself off without end")
+        what.free()
+      } else {
+        msg.push_str("this `watch`")
+        let mut rk: usize = 0
+        while rk < round.len {
+          let a = round[rk]
+          let nb = if rk + 1 < round.len { round[rk + 1] } else { round[0] }
+          if a < writes.len && nb < g.watches.len {
+            let what = bids_intersect_first(writes[a].bids.as_slice(), g.watches[nb].on.as_slice())
+            if nb == i {
+              msg.push_str(" writes `"); msg.push_str(what.as_slice())
+              msg.push_str("`, which sets this one off again: they would never settle")
+            } else {
+              msg.push_str(" writes `"); msg.push_str(what.as_slice())
+              msg.push_str("`, which sets off the `watch` on line ")
+              msg.push_u64((g.watches[nb].pos.line % ast::FILE_LINES) as u64)
+              msg.push_str(", which")
+            }
+            what.free()
+          }
+          rk = rk + 1
+        }
+      }
+      if i < g.watches.len {
+        pending_errs.push(UnboundedEntry { pos: g.watches[i].pos, msg: msg })
+      } else { msg.free() }
+      round.free()
+    }
+    from.free()
+    i = i + 1
+  }
+  i = 0
+  while i < pending_errs.len {
+    g_err(inout g, pending_errs[i].pos, "H100", pending_errs[i].msg.as_slice(),
+      "do that write in the action that makes the change, or watch something this does not write")
+    i = i + 1
+  }
+}

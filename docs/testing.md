@@ -13,7 +13,7 @@ There are five layers, from quickest to slowest:
 |---|---|---|
 | `mote check` | A program compiles. | `mote check app.mote` |
 | [`mote test`](#tests-in-the-program) | A program's back end does what its own `test` blocks say: rules, hooks, `server fn`s, jobs, schedules. A [`test "…" page`](#a-test-of-the-page) drives the program's page in a browser too. | `mote test app.mote` |
-| Unit tests | The compiler's output for small sources; the batteries against known answers. | `cd compiler && cargo test` |
+| Unit tests | What the compiler says of 2,500 small programs, and builds from them; the batteries against known answers. | `bun tests/programs.mjs`, `bun tests/battery_cases/run.mjs` |
 | `docs/check.sh` | Every whole program in the docs compiles. | `docs/check.sh` |
 | Browser tests | A built page, driven in a headless Chrome, prints what it should. | `tests/all.sh <names>` |
 
@@ -413,7 +413,7 @@ Run whole, with a test for each line above, by `tests/all.sh real_mote_test`
 failure, `bad.mote` what `mote check` refuses in a test).
 
 Source: `runtime/server/test.mote` (the harness), `runtime/shared/clock.mote`
-(the clock), `compiler/src/parse/c3.rs`, `emit/c3.rs`, `types/c3.rs`.
+(the clock), `compiler-fl/parse_items.fl`, `emit_expr.fl`, `ty_c3.fl`.
 
 ## tests/all.sh
 
@@ -517,16 +517,10 @@ locks it held), for one that all.sh could not end, held in a wait.
 
 ### Which compiler
 
-`MOTE_BIN`, as it is, when it is set. Otherwise
-`compiler/target/release/mote` when nothing it was built from is newer
-(`compiler/target/release/mote.d` lists those: the compiler's sources, the
-runtime, the batteries, the kit, the icons): then no `cargo` runs at all.
-When it is not up to date, a run of more than ten tests builds it with
-`cargo build --release` (about a minute after a change; then each program
-builds two to four times faster than with the debug compiler), and a run of
-ten or fewer builds and uses `compiler/target/debug/mote`, quicker to make.
-`MOTE_PROFILE=release` or `debug` chooses instead. `tests/browser.sh` and the
-drivers that build use the same one (`MOTE_BIN` is set for them).
+`MOTE_BIN`, as it is, when it is set. Otherwise `build/mote`, which
+`./build.sh compiler` makes in a few seconds. When something it is built
+from is newer than it (the compiler's sources, the runtime, the kit, the
+icons, the batteries), `tests/all.sh` makes it again first.
 
 ### Running several at once: -j
 
@@ -583,9 +577,10 @@ is coarse, and when unsure it takes more:
   through (`core`, `dom`, `serve`, `model`, …: `CORE_RUNTIME`);
 - the kit: the tests whose program says `kit`;
 - a compiler file: every test, but for the few in `COMPILER_PARTS`
-  (`lsp.rs`, `openapi.rs`, `policy.rs`, …);
-- docs, the CHANGELOG, the compiler's own unit tests: none (`cargo test` and
-  `docs/check.sh` are theirs);
+  (`lsp.fl`, `openapi.fl`, `policy.fl`, …);
+- docs, the CHANGELOG, the small programs and the batteries' cases: none
+  (`docs/check.sh`, `tests/programs.mjs` and `tests/battery_cases/run.mjs` are
+  theirs);
 - anything else: every test.
 
 ### The big ones
@@ -601,7 +596,6 @@ Environment:
 | Variable | Meaning |
 |---|---|
 | `MOTE_BIN` | The compiler to use, as it is. Without it, see [Which compiler](#which-compiler). |
-| `MOTE_PROFILE` | `release` or `debug`: which compiler of the tree to build and use, when `MOTE_BIN` is not set. |
 | `TIMES` | A file to append `name seconds status` to, a line a test (`status`: ok, FAILED, wrote, skip). |
 | `STRICT_PORTS` | `1`: a test skipped because another program holds its port fails the run. |
 | `MOTE_TEST_SIZE` | `quick` for the smaller mbox of `real_mail_lib`; `full` (the default) otherwise. |
@@ -618,9 +612,7 @@ which fetches the published vectors of `crypto`'s standards (NIST's ACVP,
 C2SP's CCTV, BLAKE2's, the Keccak team's, the Argon2 reference's; some 11 MB)
 at pinned commits, checks each file's SHA-256, and keeps them in
 `tests/crypto/vectors/`, which git ignores. Offline, with nothing fetched,
-those two say why and fail; `cargo test` runs without them, and its five
-tests that read them say on one line each that they did not run
-(`tests/crypto/README.md`).
+those two say why and fail (`tests/crypto/README.md`).
 
 ## Driving a page with no waits
 
@@ -817,20 +809,20 @@ Conventions that keep tests steady:
 
 ## The compiler's unit tests
 
-`compiler/src/tests.rs` compiles small sources and looks at the result:
+`tests/programs.mjs` runs some 2,500 small programs, right and wrong ones,
+against written answers (`tests/programs.json.gz`): every message of
+`mote check`, its place and its fix, and a fingerprint of what each right one
+builds. `--show <name>` prints one and its answer; `--accept` writes down what
+the compiler says now. The pages hold the runtime, the kit and the batteries,
+so once one of those has changed they are not compared until they are
+accepted again, and the run says so.
 
-```rust
-#[test]
-fn text_is_escaped() {
-    let h = ok("text \"a < b & c\"\n");
-    assert!(h.contains("a &lt; b &amp; c"), "{h}");
-}
-```
-
-`ok(src)` gives the built HTML (and panics with the diagnostics if it does
-not compile); `ids(src)` gives the ids of the errors a source raises, for
-testing a refusal. The batteries' cores (`batteries/*/core.rs`) are tested
-there too, against known answers. `cd compiler && cargo test`.
+`tests/battery_cases/run.mjs` makes some 137,000 calls of the batteries in
+`build/wasm` in a few seconds, with good, odd and damaged input, and holds
+each to a fingerprint of its answer (`answers.json.gz`). `node
+tests/re_table.mjs` and `node tests/re_diff.mjs` hold the `re` engine to
+JavaScript's own. `flint test compiler-fl/main.fl` runs the tests written in
+the compiler's sources.
 
 ## docs/check.sh
 
@@ -855,7 +847,7 @@ The compiler writes JavaScript it never runs. Two checks keep what it writes
 from being refused only by a browser or Bun, where a page would load nothing
 and a back end would not start:
 
-- **Every build reads its own output back** (`compiler/src/jscheck.rs`, no
+- **Every build reads its own output back** (`compiler-fl/jscheck.fl`, no
   parser: its tokens, and the brackets and fns they make). A page's script,
   the back end and the push handler's script may call a name a part of the
   runtime ships only where that part is in the file (`H535`, naming the name
@@ -924,10 +916,10 @@ with no worker, fns nothing calls) in a browser and Bun.
 | Apps that share their accounts, a password reset written in Mote (`real_accounts`) | `tests/accounts/` (two programs), `tests/accounts.real.mjs`: three back ends on 5730 to 5732, one accounts folder |
 | Continue with Google against a pretend provider (`real_google_signin`, `real_google_hostile`) | `tests/google_fakeidp.mjs` (the provider), `tests/google_client.mjs` (a browser as far as cookies and redirects go), `tests/google_signin/`, the two drivers; the extension's own tests are `extensions/google/tests.mote` |
 | The kit's Carousel and Drawer, by finger, mouse and keys, on a phone and turned on its side (`real_carousel`, `real_drawer`) | `tests/carousel/`, `tests/drawer/` and their drivers |
-| Drags that end, and swipes, by finger and by mouse (`real_drags`, `real_swipe`) | `tests/drags/`, `tests/swipe/` and their drivers; `compiler/src/tests_touch.rs` |
+| Drags that end, and swipes, by finger and by mouse (`real_drags`, `real_swipe`) | `tests/drags/`, `tests/swipe/` and their drivers |
 | Expectations | `tests/expect/*.txt` |
 | Fixtures (pictures, MP4s, codes) and how they were made | `tests/fixtures/` |
-| Unit tests | `compiler/src/tests.rs` |
-| A test of the page | `runtime/server/test.mote` (`TPG`, the listener begun and a tab asked for each test), `tools/drive/mote-drive.mjs`, `compiler/src/main.rs` (`test`: the page built beside the harness); run by `tests/all.sh real_page_tests` |
+| Small programs and the batteries' calls, held to written answers | `tests/programs.mjs` with `tests/programs.json.gz`; `tests/battery_cases/` |
+| A test of the page | `runtime/server/test.mote` (`TPG`, the listener begun and a tab asked for each test), `tools/drive/mote-drive.mjs`, `compiler-fl/main.fl` (`test`: the page built beside the harness); run by `tests/all.sh real_page_tests` |
 | A program's own tests: the harness, the clock | `runtime/server/test.mote`, `runtime/shared/clock.mote`; run by `tests/all.sh real_mote_test` (`tests/mote_test/`) and, on a copy of Slick, `real_test_slick` (`tests/test_slick/tests.mote`) |
 | The docs' check | `docs/check.sh` |

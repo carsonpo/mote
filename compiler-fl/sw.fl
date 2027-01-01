@@ -1,0 +1,447 @@
+// compiler-fl/sw.fl — Service worker `on push.received(p)` validation & `push.js` wrapper.
+
+use "std/fs.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "tables.fl" as tb
+use "js.fl" as jsm
+use "model_core.fl" as mc
+use "emit_scan.fl" as es
+use "emit_off.fl" as eo
+use "parse_base.fl" as pb
+use "parse.fl" as ps
+use "ty_core.fl" as tc
+
+pub const SW_HANDLER: Slice<u8> = "on$push$received$"
+pub const SW_FILE: Slice<u8> = "push.js"
+
+/// Returns the `ItemRec` index in `a.items` of the first `on push.received` handler, or `ast::NO_ID`.
+pub fn sw_handler(a: ast::AstArena, body_id: u32) -> u32 {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return ast::NO_ID }
+  let items = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iid = ast::ast_id_at(a, items, i)
+    let iu = iid as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && str_starts_with(ast::ast_slice(a, a.funcs[fu].name), SW_HANDLER) {
+        return iid
+      }
+    }
+    i = i + 1
+  }
+  ast::NO_ID
+}
+
+fn sw_page_only(n: Slice<u8>) -> Slice<u8> {
+  if dg::slice_eq(n, "toast") { return "a note on the page" }
+  if dg::slice_eq(n, "route") || dg::slice_eq(n, "go") { return "the page's address" }
+  if dg::slice_eq(n, "focus") || dg::slice_eq(n, "scroll") { return "the page's elements" }
+  if dg::slice_eq(n, "copy") || dg::slice_eq(n, "clipboard") { return "the clipboard, which only a page in front may touch" }
+  if dg::slice_eq(n, "fs") { return "files the page picks or keeps" }
+  if dg::slice_eq(n, "share") { return "the page's share sheet" }
+  if dg::slice_eq(n, "persist") || dg::slice_eq(n, "store") { return "the page's kept state" }
+  if dg::slice_eq(n, "speech") || dg::slice_eq(n, "mic") || dg::slice_eq(n, "cam")
+    || dg::slice_eq(n, "scan") || dg::slice_eq(n, "screen") || dg::slice_eq(n, "keys")
+    || dg::slice_eq(n, "rtc") || dg::slice_eq(n, "img") || dg::slice_eq(n, "sql")
+    || dg::slice_eq(n, "zip") || dg::slice_eq(n, "search") || dg::slice_eq(n, "pdf")
+  { return "something only a page has" }
+  if dg::slice_eq(n, "push") { return "this device's subscription, which the page asks for" }
+  if dg::slice_eq(n, "emit") || dg::slice_eq(n, "emitTo") || dg::slice_eq(n, "env") || dg::slice_eq(n, "secret") {
+    return "the back end"
+  }
+  if dg::slice_eq(n, "net") { return "the page's way to other sites: here the back end is reached through its `server fn`s" }
+  if dg::slice_eq(n, "app") || dg::slice_eq(n, "auth") || dg::slice_eq(n, "files")
+    || dg::slice_eq(n, "log") || dg::slice_eq(n, "asset") || dg::slice_eq(n, "changed")
+    || dg::slice_eq(n, "pending") || dg::slice_eq(n, "failure")
+  { return "the page's own machinery" }
+  ""
+}
+
+fn sw_allowed(n: Slice<u8>) -> bool {
+  tb::is_global(n) || dg::slice_eq(n, "db") || dg::slice_eq(n, "crypto") || dg::slice_eq(n, "notify")
+    || dg::slice_eq(n, "bytes") || dg::slice_eq(n, "now") || dg::slice_eq(n, "uid")
+    || dg::slice_eq(n, "fail") || dg::slice_eq(n, "cbor") || dg::slice_eq(n, "none")
+    || dg::slice_eq(n, "true") || dg::slice_eq(n, "false")
+}
+
+linear struct SwNameUse {
+  name: StrBuf,
+  line: u32,
+  col: u32,
+}
+
+impl SwNameUse {
+  pub fn drop(move self) with { Alloc } { self.name.free() }
+}
+
+linear struct SwMemberUse {
+  ns: StrBuf,
+  mem: StrBuf,
+}
+
+impl SwMemberUse {
+  pub fn drop(move self) with { Alloc } { self.ns.free(); self.mem.free() }
+}
+
+fn sw_walk_expr(
+  a: ast::AstArena, eid: u32, own: Slice<StrBuf>,
+  inout names: Buf<SwNameUse>, inout members: Buf<SwMemberUse>, depth: usize,
+) with { Alloc } {
+  if depth > 64 || eid == ast::NO_ID { return }
+  let u = eid as usize
+  if u >= a.exprs.len { return }
+  let e = a.exprs[u]
+  if e.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if !mc::strbuf_has(own, n) {
+      names.push(SwNameUse { name: mc::sb_of(n), line: e.pos_line, col: e.pos_col })
+    }
+    return
+  }
+  if e.kind == ast::EX_MEMBER {
+    let ou = e.a as usize
+    if ou < a.exprs.len && a.exprs[ou].kind == ast::EX_ID {
+      let n = ast::ast_slice(a, a.exprs[ou].text)
+      if !mc::strbuf_has(own, n) {
+        members.push(SwMemberUse { ns: mc::sb_of(n), mem: mc::sb_of(ast::ast_slice(a, e.text)) })
+      }
+    }
+    sw_walk_expr(a, e.a, own, inout names, inout members, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let ti = (e.list.off as usize) + i
+      if ti < a.tpl_elems.len && a.tpl_elems[ti].is_code {
+        sw_walk_expr(a, a.tpl_elems[ti].expr, own, inout names, inout members, depth + 1)
+      }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_UNARY || e.kind == ast::EX_SPREAD || e.kind == ast::EX_TYPED
+    || e.kind == ast::EX_TRY || e.kind == ast::EX_LAMBDA
+  {
+    sw_walk_expr(a, e.a, own, inout names, inout members, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_INDEX || e.kind == ast::EX_BIN || e.kind == ast::EX_ELSE {
+    sw_walk_expr(a, e.a, own, inout names, inout members, depth + 1)
+    sw_walk_expr(a, e.b, own, inout names, inout members, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_COND {
+    sw_walk_expr(a, e.a, own, inout names, inout members, depth + 1)
+    sw_walk_expr(a, e.b, own, inout names, inout members, depth + 1)
+    sw_walk_expr(a, e.c, own, inout names, inout members, depth + 1)
+    return
+  }
+  if e.kind == ast::EX_CALL {
+    sw_walk_expr(a, e.a, own, inout names, inout members, depth + 1)
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      sw_walk_expr(a, ast::ast_id_at(a, e.list, i), own, inout names, inout members, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      sw_walk_expr(a, ast::ast_id_at(a, e.list, i), own, inout names, inout members, depth + 1)
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < e.list.len as usize {
+      let fi = (e.list.off as usize) + i
+      if fi < a.obj_fields.len { sw_walk_expr(a, a.obj_fields[fi].val, own, inout names, inout members, depth + 1) }
+      i = i + 1
+    }
+    return
+  }
+  if e.kind == ast::EX_BLOCK { sw_walk_stmts(a, e.list, own, inout names, inout members, depth + 1) }
+}
+
+fn sw_walk_stmts(
+  a: ast::AstArena, ss: ast::ListRef, own: Slice<StrBuf>,
+  inout names: Buf<SwNameUse>, inout members: Buf<SwMemberUse>, depth: usize,
+) with { Alloc } {
+  if depth > 64 { return }
+  let mut i: usize = 0
+  while i < ss.len as usize {
+    let su = ast::ast_id_at(a, ss, i) as usize
+    if su < a.stmts.len {
+      let s = a.stmts[su]
+      if s.kind == ast::ST_LET || s.kind == ast::ST_EXPR || s.kind == ast::ST_RETURN {
+        sw_walk_expr(a, s.expr1, own, inout names, inout members, depth + 1)
+      } else if s.kind == ast::ST_ASSIGN {
+        sw_walk_expr(a, s.expr1, own, inout names, inout members, depth + 1)
+        sw_walk_expr(a, s.expr2, own, inout names, inout members, depth + 1)
+      } else if s.kind == ast::ST_IF {
+        sw_walk_expr(a, s.expr1, own, inout names, inout members, depth + 1)
+        sw_walk_stmts(a, s.body1, own, inout names, inout members, depth + 1)
+        if s.has_else { sw_walk_stmts(a, s.body2, own, inout names, inout members, depth + 1) }
+      } else if s.kind == ast::ST_FOR || s.kind == ast::ST_WHILE {
+        sw_walk_expr(a, s.expr1, own, inout names, inout members, depth + 1)
+        sw_walk_stmts(a, s.body1, own, inout names, inout members, depth + 1)
+      } else if s.kind == ast::ST_ATOMIC {
+        sw_walk_stmts(a, s.body1, own, inout names, inout members, depth + 1)
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn sw_check(a: ast::AstArena, body_id: u32, servers: Slice<StrBuf>, inout errs: dg::DiagList) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::new()
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return out }
+  let items = a.bodies[bi].items
+
+  let mut first_name = StrBuf::new()
+  defer { first_name.free() }
+  let mut h_count: usize = 0
+  let mut i: usize = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && str_starts_with(ast::ast_slice(a, a.funcs[fu].name), SW_HANDLER) {
+        if h_count == 0 {
+          first_name.push_str(ast::ast_slice(a, a.funcs[fu].name))
+        } else {
+          dg::err_at(inout errs, dg::pos_new(a.funcs[fu].pos_line, a.funcs[fu].pos_col), "H429",
+            "`on push.received` is said twice: a push is handed to one handler",
+            "keep one, and decide in it what each push is (a field of what the back end sends: `p.data.why`)")
+        }
+        h_count = h_count + 1
+      }
+    }
+    i = i + 1
+  }
+  if h_count == 0 { return out }
+
+  let mut needed = Buf<StrBuf>::new()
+  defer { needed.free() }
+  let mut todo = Buf<StrBuf>::new()
+  defer { todo.free() }
+  let mut seen = Buf<StrBuf>::new()
+  defer { seen.free() }
+  todo.push(mc::sb_of(first_name.as_slice()))
+
+  while todo.len > 0 {
+    let mut cur = StrBuf::new()
+    let mut got_cur = false
+    match todo.pop() {
+      Some(v) => { cur.push_str(v.as_slice()); v.free(); got_cur = true }
+      None => {}
+    }
+    if !got_cur { cur.free(); break }
+    if !es::strset_add(inout seen, cur.as_slice()) { cur.free(); continue }
+    let mut f_idx: i64 = -1
+    i = 0
+    while i < items.len as usize {
+      let iu = ast::ast_id_at(a, items, i) as usize
+      if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+        let fu = a.items[iu].ref1 as usize
+        if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), cur.as_slice()) {
+          f_idx = fu as i64; break
+        }
+      }
+      i = i + 1
+    }
+    if f_idx < 0 { cur.free(); continue }
+    let fu_i = f_idx as usize
+    if fu_i >= a.funcs.len { cur.free(); continue }
+    let f = a.funcs[fu_i]
+    let fpos = dg::pos_new(f.pos_line, f.pos_col)
+    let own = es::declared(a, f.params, f.body)
+    let mut names = Buf<SwNameUse>::new()
+    let mut members = Buf<SwMemberUse>::new()
+    sw_walk_stmts(a, f.body, own.as_slice(), inout names, inout members, 0)
+    own.free()
+
+    let mut whose = StrBuf::new()
+    if dg::slice_eq(cur.as_slice(), first_name.as_slice()) {
+      whose.push_str("`on push.received`")
+    } else {
+      whose.push_byte(96); whose.push_str(cur.as_slice()); whose.push_str("`, which `on push.received` calls,")
+    }
+    let mut said = Buf<StrBuf>::new()
+
+    let mut ni: usize = 0
+    while ni < names.len {
+      let n = names[ni].name.as_slice()
+      let np = if names[ni].line == 0 && names[ni].col == 0 { fpos } else { dg::pos_new(names[ni].line, names[ni].col) }
+      if !es::strset_add(inout said, n) { ni = ni + 1; continue }
+      let mut found_kind: u8 = 255
+      let mut found_fu: usize = 0
+      i = 0
+      while i < items.len as usize {
+        let iu = ast::ast_id_at(a, items, i) as usize
+        if iu < a.items.len {
+          let it = a.items[iu]
+          if (it.kind == ast::IT_STATE || it.kind == ast::IT_DERIVE || it.kind == ast::IT_RESOURCE || it.kind == ast::IT_COMPONENT)
+            && dg::slice_eq(ast::ast_slice(a, it.name), n)
+          {
+            found_kind = it.kind; break
+          } else if it.kind == ast::IT_FUNC {
+            let fu = it.ref1 as usize
+            if fu < a.funcs.len && dg::slice_eq(ast::ast_slice(a, a.funcs[fu].name), n) {
+              found_kind = ast::IT_FUNC; found_fu = fu; break
+            }
+          }
+        }
+        i = i + 1
+      }
+      if found_kind == ast::IT_STATE || found_kind == ast::IT_DERIVE || found_kind == ast::IT_RESOURCE {
+        let mut msg = StrBuf::new()
+        msg.push_str(whose.as_slice()); msg.push_str(" runs in the service worker, where there is no page, and reads `")
+        msg.push_str(n); msg.push_str("`, which is the page's")
+        let mut fix = StrBuf::new()
+        fix.push_str("keep what it needs in `db` (`db.set(\""); fix.push_str(n); fix.push_str("\", "); fix.push_str(n)
+        fix.push_str(")?` in the page, `db.get(\""); fix.push_str(n); fix.push_str("\")?` here), or have the back end send it in the push")
+        dg::err_at(inout errs, np, "H426", msg.as_slice(), fix.as_slice())
+        msg.free(); fix.free()
+      } else if found_kind == ast::IT_FUNC && mc::strbuf_has(servers, n) {
+        // allowed server fn
+      } else if found_kind == ast::IT_FUNC && found_fu < a.funcs.len && a.funcs[found_fu].is_pure {
+        if jsm::of_body(a, a.funcs[found_fu].body).ok {
+          let mut msg = StrBuf::new()
+          msg.push_str(whose.as_slice()); msg.push_str(" runs in the service worker, and `"); msg.push_str(n)
+          msg.push_str("` is of an `extern js` file, which the worker does not load")
+          dg::err_at(inout errs, np, "H427", msg.as_slice(), "write it in Mote, or do it in the page when the notification is pressed (`on notify.opened`)")
+          msg.free()
+        } else {
+          let _ = es::strset_add(inout needed, n)
+          todo.push(mc::sb_of(n))
+        }
+      } else if found_kind == ast::IT_FUNC {
+        let mut msg = StrBuf::new()
+        msg.push_str(whose.as_slice()); msg.push_str(" runs in the service worker, where there is no page, and `"); msg.push_str(n)
+        msg.push_str("` is an action of the page's")
+        dg::err_at(inout errs, np, "H427", msg.as_slice(), "do what it needs with plain fns, `db` and `server fn`s; what is for the page, do in `on notify.opened` once the person presses the notification")
+        msg.free()
+      } else if found_kind == ast::IT_COMPONENT {
+        let mut msg = StrBuf::new()
+        msg.push_str(whose.as_slice()); msg.push_str(" runs in the service worker, where nothing is drawn, and names the component `"); msg.push_str(n); msg.push_byte(96)
+        dg::err_at(inout errs, np, "H427", msg.as_slice(), "show a notification instead: notify.show(title, body)")
+        msg.free()
+      } else if !sw_allowed(n) {
+        let po = sw_page_only(n)
+        let what = if po.len > 0 { po } else { "something the worker does not have" }
+        let mut msg = StrBuf::new()
+        msg.push_str(whose.as_slice()); msg.push_str(" runs in the service worker, where there is no page, and `"); msg.push_str(n)
+        msg.push_str("` is "); msg.push_str(what)
+        dg::err_at(inout errs, np, "H427", msg.as_slice(), "it may use `db`, `crypto`, `notify.show`, `bytes`, plain fns and `server fn`s; what needs the page, do in `on notify.opened` once the person presses the notification")
+        msg.free()
+      }
+      ni = ni + 1
+    }
+
+    let mut mi: usize = 0
+    while mi < members.len {
+      let ns = members[mi].ns.as_slice()
+      let m = members[mi].mem.as_slice()
+      let mut key = StrBuf::new(); key.push_str(ns); key.push_byte(46); key.push_str(m)
+      if dg::slice_eq(ns, "notify") && !dg::slice_eq(m, "show") {
+        if es::strset_add(inout said, key.as_slice()) {
+          let mut msg = StrBuf::new()
+          msg.push_str(whose.as_slice()); msg.push_str(" runs in the service worker, and `notify."); msg.push_str(m)
+          msg.push_str("` is the page's: it asks or tells the person at a page")
+          dg::err_at(inout errs, fpos, "H427", msg.as_slice(), "in the worker, `notify.show(title, body, {actions, data})` is the one call of `notify`")
+          msg.free()
+        }
+      } else if dg::slice_eq(ns, "crypto") && (dg::slice_eq(m, "argon2id") || dg::slice_eq(m, "mlkem768") || dg::slice_eq(m, "pow")) {
+        if es::strset_add(inout said, key.as_slice()) {
+          let mut msg = StrBuf::new()
+          msg.push_str(whose.as_slice()); msg.push_str(" runs in the service worker, and `crypto."); msg.push_str(m)
+          msg.push_str("` is a battery, which the worker does not carry")
+          dg::err_at(inout errs, fpos, "H428", msg.as_slice(), "open what a push carries with what the browser has: `crypto.aes` (a key, or a handle kept in `db`), `crypto.x25519`, `crypto.hkdf`; do the rest in the page")
+          msg.free()
+        }
+      }
+      key.free()
+      mi = mi + 1
+    }
+
+    said.free(); whose.free(); names.free(); members.free(); cur.free()
+  }
+
+  // Return needed fns in declaration order
+  i = 0
+  while i < items.len as usize {
+    let iu = ast::ast_id_at(a, items, i) as usize
+    if iu < a.items.len && a.items[iu].kind == ast::IT_FUNC {
+      let fu = a.items[iu].ref1 as usize
+      if fu < a.funcs.len && mc::strbuf_has(needed.as_slice(), ast::ast_slice(a, a.funcs[fu].name)) {
+        out.push(mc::sb_of(ast::ast_slice(a, a.funcs[fu].name)))
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+pub fn sw_file(js: Slice<u8>, handler_name: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut s = StrBuf::with_cap(js.len + handler_name.len + 48)
+  s.push_str("self.MPF=function(){\"use strict\";")
+  s.push_str(js)
+  s.push_str("return $")
+  s.push_str(handler_name)
+  s.push_str("};")
+  s
+}
+
+test "emit_scan_off_and_sw_checks" {
+  provide { Alloc, Ffi } {
+    let src = "state count = 0\n\nfn heavy(n: number): number\n  let s = 0\n  let i = 0\n  while i < n\n    s += i\n    i += 1\n  return s\n\nserver fn ping(): number requires anyone\n  return helper(5)\n\nfn helper(x: number): number\n  return x + 1\n\naction run\n  count = heavy(100)\n\non push.received(p)\n  notify.show(\"hi\", p.body)\n\ndiv text=count\n"
+    let mut p = pb::parser_in_file(src, 0)
+    defer { p.drop() }
+    let bid = ps::parse_body(inout p)
+    check p.errs.items.len == 0
+
+    let mut errs = dg::diags_new()
+    defer { errs.drop() }
+    let split = eo::find_server(p.ast, bid, inout errs)
+    defer { split.drop() }
+    check mc::strbuf_has(split.servers.as_slice(), "ping")
+    check mc::strbuf_has(split.only.as_slice(), "helper")
+    check errs.items.len == 0
+
+    let off = eo::find_off(p.ast, bid, split.only.as_slice(), inout errs)
+    defer { off.drop() }
+    check mc::strbuf_has(off.off.as_slice(), "heavy")
+    check mc::strbuf_has(off.sent.as_slice(), "heavy")
+    check errs.items.len == 0
+
+    let waits = Buf<tc::WaitEntry>::new()
+    defer { waits.free() }
+    let w = es::find_async(p.ast, bid, off.off.as_slice(), waits.as_slice(), 0, false)
+    defer { w.drop() }
+    check es::waiting_top_has(w, "run")
+
+    let locs = es::local_names(p.ast, bid)
+    defer { locs.free() }
+    check mc::strbuf_has(locs.as_slice(), "s")
+    check mc::strbuf_has(locs.as_slice(), "i")
+
+    let hid = sw_handler(p.ast, bid)
+    check hid != ast::NO_ID
+    let sw_fns = sw_check(p.ast, bid, split.servers.as_slice(), inout errs)
+    defer { sw_fns.free() }
+    check errs.items.len == 0
+
+    let wrapped = sw_file("var x=1;", "on$push$received$1")
+    defer { wrapped.free() }
+    check dg::slice_eq(wrapped.as_slice(), "self.MPF=function(){\"use strict\";var x=1;return $on$push$received$1};")
+  }
+}

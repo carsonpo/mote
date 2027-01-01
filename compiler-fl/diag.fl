@@ -1,0 +1,424 @@
+// compiler-fl/diag.fl — Diagnostics, JSON string escaping (JS/strict/plain),
+// human/JSON/pretty terminal formatting.
+
+use "std/env.fl"
+use "std/fs.fl"
+use "std/string.fl"
+
+@cfg(windows)
+use "win.fl" as wn
+
+@cfg(windows)
+fn posix_isatty(fd: i32) -> i32 with { Ffi } { wn::is_console(fd) }
+
+@cfg("!windows")
+@link_name("isatty")
+extern "C" fn posix_isatty(fd: i32) -> i32 with { Ffi }
+
+pub struct Pos {
+  pub line: u32,
+  pub col: u32,
+}
+
+pub fn pos_zero() -> Pos { Pos { line: 0, col: 0 } }
+pub fn pos_new(line: u32, col: u32) -> Pos { Pos { line: line, col: col } }
+
+/// Byte span into a `DiagList`'s string pool.
+pub struct StrSpan {
+  pub off: usize,
+  pub len: usize,
+}
+
+pub fn span_empty() -> StrSpan { StrSpan { off: 0, len: 0 } }
+
+pub struct DiagRec {
+  pub file: StrSpan,
+  pub line: u32,
+  pub col: u32,
+  pub id: StrSpan,
+  pub msg: StrSpan,
+  pub has_fix: bool,
+  pub fix: StrSpan,
+  pub end_line: u32,
+  pub end_col: u32,
+}
+
+pub linear struct DiagList {
+  pub items: Buf<DiagRec>,
+  pub pool: Buf<u8>,
+}
+
+impl DiagList {
+  pub fn drop(move self) with { Alloc } {
+    self.items.free()
+    self.pool.free()
+  }
+}
+
+pub fn diags_new() -> DiagList with { Alloc } {
+  DiagList { items: Buf<DiagRec>::new(), pool: Buf<u8>::new() }
+}
+
+pub fn diags_pool_push(inout dl: DiagList, s: Slice<u8>) -> StrSpan with { Alloc } {
+  let off = dl.pool.len
+  dl.pool.extend_slice(s)
+  StrSpan { off: off, len: s.len }
+}
+
+pub fn diags_slice(dl: DiagList, sp: StrSpan) -> Slice<u8> {
+  let n = dl.pool.len
+  let end = sp.off + sp.len
+  if sp.off <= n && end >= sp.off && end <= n {
+    return dl.pool.as_slice()[sp.off..end]
+  }
+  ""
+}
+
+pub fn diags_push(inout dl: DiagList, line: u32, col: u32, id: Slice<u8>, msg: Slice<u8>) -> usize with { Alloc } {
+  let id_sp = diags_pool_push(inout dl, id)
+  let msg_sp = diags_pool_push(inout dl, msg)
+  let idx = dl.items.len
+  dl.items.push(DiagRec {
+    file: span_empty(),
+    line: line,
+    col: col,
+    id: id_sp,
+    msg: msg_sp,
+    has_fix: false,
+    fix: span_empty(),
+    end_line: 0,
+    end_col: 0,
+  })
+  idx
+}
+
+pub fn diags_push_fix(
+  inout dl: DiagList,
+  line: u32,
+  col: u32,
+  id: Slice<u8>,
+  msg: Slice<u8>,
+  fix: Slice<u8>,
+) -> usize with { Alloc } {
+  let idx = diags_push(inout dl, line, col, id, msg)
+  let fsp = diags_pool_push(inout dl, fix)
+  if idx < dl.items.len {
+    dl.items[idx].has_fix = true
+    dl.items[idx].fix = fsp
+  }
+  idx
+}
+
+pub fn diags_set_file(inout dl: DiagList, idx: usize, file: Slice<u8>) with { Alloc } {
+  let sp = diags_pool_push(inout dl, file)
+  if idx < dl.items.len { dl.items[idx].file = sp }
+}
+
+pub fn diags_set_end(inout dl: DiagList, idx: usize, end_line: u32, end_col: u32) {
+  if idx < dl.items.len {
+    dl.items[idx].end_line = end_line
+    dl.items[idx].end_col = end_col
+  }
+}
+
+pub fn diags_truncate(inout dl: DiagList, n: usize) {
+  while dl.items.len > n {
+    let _ = dl.items.pop()
+  }
+}
+
+// ---- Byte-slice helpers shared across compiler-fl ----
+
+/// What to write in place of a name that reaches the host's ways of running text as code.
+pub const SEALED_FIX: Slice<u8> = "write what it is for in Mote's own words: a copy of a record is `{...x}`, its keys `Object.keys(x)`; for what the browser has and Mote does not, as a last resort, a file of your own: `extern js \"./glue.js\"` and the fns it exports (docs/js.md)"
+
+/// Whether two texts are the same: lengths and last bytes first (nearly every pair differs there),
+/// then eight bytes at a time.
+@inline
+pub fn slice_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+  if a.len != b.len { return false }
+  if a.len == 0 { return true }
+  let z = a.len - 1
+  if z < a.len && z < b.len && a[z] != b[z] { return false }
+  same_bytes(a, b)
+}
+
+@noinline
+fn same_bytes(a: Slice<u8>, b: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i + 8 <= a.len && i + 8 <= b.len {
+    if a.load_u64_le(i) != b.load_u64_le(i) { return false }
+    i = i + 8
+  }
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+pub fn slice_starts_with(s: Slice<u8>, p: Slice<u8>) -> bool {
+  if s.len < p.len { return false }
+  let mut i: usize = 0
+  while i < p.len && i < s.len {
+    if s[i] != p[i] { return false }
+    i = i + 1
+  }
+  true
+}
+
+// ---- JSON / JS string literal escaping ----
+
+fn push_hex4(inout out: StrBuf, v: u32) with { Alloc } {
+  let hex: Slice<u8> = "0123456789abcdef"
+  let mut sh: u32 = 12
+  while true {
+    let nib = ((v >> sh) & 15) as usize
+    if nib < hex.len { out.push_byte(hex[nib]) }
+    if sh == 0 { break }
+    sh = sh - 4
+  }
+}
+
+pub fn push_json_text(inout o: StrBuf, s: Slice<u8>, lt: Slice<u8>) with { Alloc } {
+  o.push_byte(34) // '"'
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 34 { o.push_str("\\\"") }
+    else if b == 92 { o.push_str("\\\\") }
+    else if b == 10 { o.push_str("\\n") }
+    else if b == 13 { o.push_str("\\r") }
+    else if b == 9 { o.push_str("\\t") }
+    else if b == 60 { o.push_str(lt) }
+    else if b == 0xe2 && i + 2 < s.len && s[i + 1] == 0x80 && (s[i + 2] == 0xa8 || s[i + 2] == 0xa9) {
+      if s[i + 2] == 0xa8 { o.push_str("\\u2028") } else { o.push_str("\\u2029") }
+      i = i + 2
+    } else if b < 0x20 {
+      o.push_str("\\u")
+      push_hex4(inout o, b as u32)
+    } else {
+      o.push_byte(b)
+    }
+    i = i + 1
+  }
+  o.push_byte(34)
+}
+
+/// JavaScript string literal: `<` escaped as `\x3c`.
+pub fn push_json_str(inout o: StrBuf, s: Slice<u8>) with { Alloc } {
+  push_json_text(inout o, s, "\\x3c")
+}
+
+pub fn push_json_strict(inout o: StrBuf, s: Slice<u8>) with { Alloc } {
+  push_json_text(inout o, s, "\\u003c")
+}
+
+pub fn err_at(inout dl: DiagList, pos: Pos, id: Slice<u8>, msg: Slice<u8>, fix: Slice<u8>) with { Alloc } {
+  if fix.len > 0 {
+    let _ = diags_push_fix(inout dl, pos.line, pos.col, id, msg, fix)
+  } else {
+    let _ = diags_push(inout dl, pos.line, pos.col, id, msg)
+  }
+}
+
+pub fn json_str(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(s.len + 2)
+  push_json_text(inout o, s, "\\x3c")
+  o
+}
+
+/// Strict JSON string literal: `<` escaped as `\u003c`.
+pub fn json_strict(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(s.len + 2)
+  push_json_text(inout o, s, "\\u003c")
+  o
+}
+
+/// Plain JSON string literal: `<` left unescaped.
+pub fn json_plain(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(s.len + 2)
+  push_json_text(inout o, s, "<")
+  o
+}
+
+// ---- Formatting diagnostics ----
+
+pub fn diag_human_kind(dl: DiagList, idx: usize, warning: bool) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  if idx >= dl.items.len { return o }
+  let d = dl.items[idx]
+  o.push_str(diags_slice(dl, d.file))
+  o.push_byte(58) // ':'
+  o.push_u32(d.line)
+  o.push_byte(58)
+  o.push_u32(d.col)
+  o.push_str(if warning { ": warning[" } else { ": error[" })
+  o.push_str(diags_slice(dl, d.id))
+  o.push_str("]: ")
+  o.push_str(diags_slice(dl, d.msg))
+  if d.has_fix {
+    o.push_str(" (")
+    o.push_str(diags_slice(dl, d.fix))
+    o.push_byte(41)
+  }
+  o
+}
+
+pub fn diag_human(dl: DiagList, idx: usize) -> StrBuf with { Alloc } {
+  diag_human_kind(dl, idx, false)
+}
+
+pub fn diag_human_warning(dl: DiagList, idx: usize) -> StrBuf with { Alloc } {
+  diag_human_kind(dl, idx, true)
+}
+
+pub fn diag_json_kind(dl: DiagList, idx: usize, warning: bool) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  if idx >= dl.items.len { return o }
+  let d = dl.items[idx]
+  o.push_str("{\"file\":")
+  push_json_text(inout o, diags_slice(dl, d.file), "\\u003c")
+  o.push_str(",\"line\":")
+  o.push_u32(d.line)
+  o.push_str(",\"col\":")
+  o.push_u32(d.col)
+  o.push_byte(44)
+  if d.end_line > 0 {
+    o.push_str("\"end_line\":")
+    o.push_u32(d.end_line)
+    o.push_str(",\"end_col\":")
+    o.push_u32(d.end_col)
+    o.push_byte(44)
+  }
+  o.push_str("\"id\":\"")
+  o.push_str(diags_slice(dl, d.id))
+  o.push_str("\",\"message\":")
+  push_json_text(inout o, diags_slice(dl, d.msg), "\\u003c")
+  o.push_str(",\"fix\":")
+  if d.has_fix {
+    push_json_text(inout o, diags_slice(dl, d.fix), "\\u003c")
+  } else {
+    o.push_str("null")
+  }
+  if warning {
+    o.push_str(",\"severity\":\"warning\"")
+  }
+  o.push_byte(125) // '}'
+  o
+}
+
+pub fn diag_json(dl: DiagList, idx: usize) -> StrBuf with { Alloc } {
+  diag_json_kind(dl, idx, false)
+}
+
+pub fn diag_json_warning(dl: DiagList, idx: usize) -> StrBuf with { Alloc } {
+  diag_json_kind(dl, idx, true)
+}
+
+pub fn diag_shown(dl: DiagList, idx: usize, warning: bool) -> StrBuf with { Env, Fs, Ffi, Alloc } {
+  let mut line = diag_human_kind(dl, idx, warning)
+  if idx >= dl.items.len { return line }
+  let d = dl.items[idx]
+
+  let mut pretty = false
+  if let Some(v) = env_get("MOTE_PRETTY") {
+    if slice_eq(v.as_slice(), "1") { pretty = true }
+    else if slice_eq(v.as_slice(), "0") { pretty = false }
+    else { pretty = posix_isatty(2 as i32) != 0 }
+    v.free()
+  } else {
+    pretty = posix_isatty(2 as i32) != 0
+  }
+  if !pretty { return line }
+
+  let fpath = diags_slice(dl, d.file)
+  if fpath.len == 0 || d.line == 0 { return line }
+  let src = match read_to_string(fpath) {
+    Ok(s) => s,
+    Err(_) => { return line }
+  }
+  defer { src.free() }
+  let bs = src.as_slice()
+  let mut cur_line: u32 = 1
+  let mut start: usize = 0
+  let mut found = false
+  let mut end: usize = bs.len
+  let mut i: usize = 0
+  while i <= bs.len {
+    let ends = if i < bs.len { bs[i] == 10 } else { true }
+    if ends {
+      if cur_line == d.line {
+        end = i
+        if end > start && end - 1 < bs.len && bs[end - 1] == 13 { end = end - 1 }
+        found = true
+        break
+      }
+      cur_line = cur_line + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if !found || start > end || end > bs.len { return line }
+  let text = bs[start..end]
+  let width: u32 = if d.end_line == d.line && d.end_col > d.col { d.end_col - d.col } else { 1 }
+  let mut num_s = StrBuf::new()
+  num_s.push_u32(d.line)
+  let nlen = num_s.len()
+
+  line.push_str("\n ")
+  line.push_str(num_s.as_slice())
+  line.push_str(" | ")
+  line.push_str(text)
+  line.push_str("\n ")
+  let mut pi: usize = 0
+  while pi < nlen { line.push_byte(32); pi = pi + 1 }
+  line.push_str(" | ")
+  // Columns count UTF-8 scalar values
+  let target_cols: u32 = if d.col > 0 { d.col - 1 } else { 0 }
+  let mut ci: u32 = 0
+  let mut bi: usize = 0
+  while bi < text.len && ci < target_cols {
+    let b = text[bi]
+    if b == 9 { line.push_byte(9) } else { line.push_byte(32) }
+    if b < 0x80 { bi = bi + 1 }
+    else if b < 0xe0 { bi = bi + 2 }
+    else if b < 0xf0 { bi = bi + 3 }
+    else { bi = bi + 4 }
+    ci = ci + 1
+  }
+  let mut wi: u32 = 0
+  while wi < width { line.push_byte(94); wi = wi + 1 } // '^'
+  num_s.free()
+  line
+}
+
+test "diag_formatting_and_json_escaping" {
+  provide { Alloc, Ffi } {
+    let mut dl = diags_new()
+    defer { dl.drop() }
+    let idx = diags_push_fix(inout dl, 12, 5, "H001", "tab in <indent>", "use spaces")
+    diags_set_file(inout dl, idx, "app.mote")
+    diags_set_end(inout dl, idx, 12, 9)
+
+    let h = diag_human(dl, idx)
+    check slice_eq(h.as_slice(), "app.mote:12:5: error[H001]: tab in <indent> (use spaces)")
+    h.free()
+
+    let hw = diag_human_warning(dl, idx)
+    check slice_eq(hw.as_slice(), "app.mote:12:5: warning[H001]: tab in <indent> (use spaces)")
+    hw.free()
+
+    let j = diag_json(dl, idx)
+    check slice_eq(j.as_slice(), "{\"file\":\"app.mote\",\"line\":12,\"col\":5,\"end_line\":12,\"end_col\":9,\"id\":\"H001\",\"message\":\"tab in \\u003cindent>\",\"fix\":\"use spaces\"}")
+    j.free()
+
+    let js = json_str("a<b>c\n")
+    check slice_eq(js.as_slice(), "\"a\\x3cb>c\\n\"")
+    js.free()
+
+    let jp = json_plain("a<b>c")
+    check slice_eq(jp.as_slice(), "\"a<b>c\"")
+    jp.free()
+  }
+}

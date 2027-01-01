@@ -1,0 +1,820 @@
+// PNG decoder (all colour types, 1..16-bit, palette, tRNS, Adam7, iCCP/sRGB/gAMA+cHRM/eXIf)
+// and 8/16-bit RGB/RGBA adaptive-filter encoder.
+
+use "pkg:rt/flate/core.fl" as fl
+use "./base.fl" as base
+use "./ops.fl" as ops
+use "./color.fl" as color
+use "./tiff_ifd.fl" as tifd
+
+pub fn is(d: Slice<u8>) -> bool {
+  d.len >= 8
+    && d[0] == 0x89 && d[1] == 80 && d[2] == 78 && d[3] == 71
+    && d[4] == 0x0d && d[5] == 0x0a && d[6] == 0x1a && d[7] == 0x0a
+}
+
+@inline
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+  let p = b - c
+  let q = a - c
+  let pa = if p < 0 { -p } else { p }
+  let pb = if q < 0 { -q } else { q }
+  let r = p + q
+  let pc = if r < 0 { -r } else { r }
+  if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+@inline
+fn rd8(at: usize) -> i32 with { Unsafe } { (__mem_load_u8(at, 0) as u32) as i32 }
+
+@inline
+fn wr8(at: usize, v: i32) with { Unsafe } { __mem_store_u8(at, 0, (v & 255) as u8) }
+
+pub linear struct PngHead {
+  pub err: u32,
+  pub w: usize,
+  pub h: usize,
+  pub depth: u8,
+  pub kind: u8,
+  pub lace: u8,
+  pub pal: Buf<u8>,
+  pub has_key: bool,
+  pub k0: u16,
+  pub k1: u16,
+  pub k2: u16,
+  pub z: Buf<u8>,
+  pub alpha: bool,
+  pub has_exif: bool,
+  pub exif_off: usize,
+  pub exif_len: usize,
+}
+
+impl PngHead {
+  pub fn drop(move self) with { Alloc } {
+    self.pal.free()
+    self.z.free()
+  }
+}
+
+fn head_err(err: u32) -> PngHead with { Alloc } {
+  PngHead {
+    err: err, w: 0, h: 0, depth: 0, kind: 0, lace: 0,
+    pal: Buf<u8>::new(), has_key: false, k0: 0, k1: 0, k2: 0,
+    z: Buf<u8>::new(), alpha: false, has_exif: false, exif_off: 0, exif_len: 0,
+  }
+}
+
+fn hd_bits(hd: PngHead) -> usize {
+  let mult: usize = if hd.kind == 0 || hd.kind == 3 { 1 }
+    else if hd.kind == 2 { 3 }
+    else if hd.kind == 4 { 2 }
+    else if hd.kind == 6 { 4 }
+    else { 0 }
+  mult * (hd.depth as usize)
+}
+
+// Undoes a row's filter, where `prev` is the row above it, undone. (By address: both are `n` long.)
+fn unfilter(step: usize, filter: u8, cur: usize, prev: usize, n: usize) -> u32 with { Unsafe } {
+  if filter > 4 { return base::ERR_DAMAGED }
+  let first = if step < n { step } else { n }
+  let mut i: usize = 0
+  if filter == 1 {
+    i = first
+    while i < n {
+      wr8(cur + i, rd8(cur + i) + rd8(cur + i - step))
+      i = i + 1
+    }
+  } else if filter == 2 {
+    // (Eight sums at a time: no carry from one byte to the next.)
+    let low: u64 = 0x7f7f7f7f7f7f7f7f
+    while i + 8 <= n {
+      let x = __mem_load_u64(cur + i, 0)
+      let y = __mem_load_u64(prev + i, 0)
+      __mem_store_u64(cur + i, 0, ((x & low) + (y & low)) ^ ((x ^ y) & (low ^ 0xffffffffffffffff)))
+      i = i + 8
+    }
+    while i < n {
+      wr8(cur + i, rd8(cur + i) + rd8(prev + i))
+      i = i + 1
+    }
+  } else if filter == 3 {
+    while i < first {
+      wr8(cur + i, rd8(cur + i) + (rd8(prev + i) >> 1))
+      i = i + 1
+    }
+    while i < n {
+      wr8(cur + i, rd8(cur + i) + ((rd8(cur + i - step) + rd8(prev + i)) >> 1))
+      i = i + 1
+    }
+  } else if filter == 4 {
+    while i < first {
+      wr8(cur + i, rd8(cur + i) + rd8(prev + i))
+      i = i + 1
+    }
+    let mut ch: usize = 0
+    while ch < step && step + ch < n {
+      let mut a = rd8(cur + ch)
+      let mut c = rd8(prev + ch)
+      i = step + ch
+      while i < n {
+        let b = rd8(prev + i)
+        a = (rd8(cur + i) + paeth(a, b, c)) & 255
+        __mem_store_u8(cur + i, 0, a as u8)
+        c = b
+        i = i + step
+      }
+      ch = ch + 1
+    }
+  }
+  base::ERR_OK
+}
+
+// `n` bytes, copied.
+fn copy(from: usize, to: usize, n: usize) with { Unsafe } {
+  let mut i: usize = 0
+  while i + 8 <= n {
+    __mem_store_u64(to + i, 0, __mem_load_u64(from + i, 0))
+    i = i + 8
+  }
+  while i < n {
+    __mem_store_u8(to + i, 0, __mem_load_u8(from + i, 0))
+    i = i + 1
+  }
+}
+
+// `n` pixels of red, green and blue made four bytes each.
+fn spread_rgb(from: usize, to: usize, n: usize) with { Unsafe } {
+  let mut p = from
+  let mut o = to
+  let mut i: usize = 0
+  while i + 1 < n {
+    __mem_store_u32(o, 0, __mem_load_u32(p, 0) | 0xff000000)
+    p = p + 3
+    o = o + 4
+    i = i + 1
+  }
+  if i < n {
+    __mem_store_u32(o, 0, (__mem_load_u8(p, 0) as u32) | ((__mem_load_u8(p + 1, 0) as u32) << 8) | ((__mem_load_u8(p + 2, 0) as u32) << 16) | 0xff000000)
+  }
+}
+
+fn spread_grey(from: usize, to: usize, n: usize) with { Unsafe } {
+  let mut i: usize = 0
+  while i < n {
+    __mem_store_u32(to + i * 4, 0, (__mem_load_u8(from + i, 0) as u32) * 0x010101 | 0xff000000)
+    i = i + 1
+  }
+}
+
+// Places in a palette of `most` colours. False if one is past its end.
+fn spread_pal(from: usize, to: usize, n: usize, pal: usize, most: usize) -> bool with { Unsafe } {
+  let mut i: usize = 0
+  while i < n {
+    let k = __mem_load_u8(from + i, 0) as usize
+    if k >= most { return false }
+    __mem_store_u32(to + i * 4, 0, __mem_load_u32(pal + k * 4, 0))
+    i = i + 1
+  }
+  true
+}
+
+// `n` samples of 16 bits, high byte first: low byte first, or the high byte alone.
+fn turn_16(from: usize, to: usize, n: usize) with { Unsafe } {
+  let mut i: usize = 0
+  while i + 4 <= n {
+    let v = __mem_load_u64(from + i * 2, 0)
+    __mem_store_u64(to + i * 2, 0, ((v >> 8) & 0x00ff00ff00ff00ff) | ((v & 0x00ff00ff00ff00ff) << 8))
+    i = i + 4
+  }
+  while i < n {
+    __mem_store_u8(to + i * 2, 0, __mem_load_u8(from + i * 2 + 1, 0))
+    __mem_store_u8(to + i * 2 + 1, 0, __mem_load_u8(from + i * 2, 0))
+    i = i + 1
+  }
+}
+
+// A row's pixels, `n` of them, each 4 bytes, or 8 if `deep`.
+fn pixels(hd: PngHead, cur: Slice<u8>, n: usize, deep: bool, inout out: Buf<u8>) -> u32 with { Unsafe, Ffi } {
+  let from = Ffi.slice_ptr(cur) as usize
+  let to = Ffi.slice_ptr(out.as_slice()) as usize
+  if cur.len < base::div_ceil(n * hd_bits(hd), 8) || out.len < n * (if deep { 8 } else { 4 }) { return base::ERR_DAMAGED }
+  if deep && hd.kind == 6 { turn_16(from, to, n * 4); return base::ERR_OK }
+  if hd.depth == 8 && !hd.has_key {
+    if hd.kind == 6 { copy(from, to, n * 4); return base::ERR_OK }
+    if hd.kind == 2 { spread_rgb(from, to, n); return base::ERR_OK }
+    if hd.kind == 0 { spread_grey(from, to, n); return base::ERR_OK }
+    if hd.kind == 3 {
+      return if spread_pal(from, to, n, Ffi.slice_ptr(hd.pal.as_slice()) as usize, hd.pal.len / 4) { base::ERR_OK } else { base::ERR_DAMAGED }
+    }
+  }
+  decode_row_pixels(hd, cur, n, deep, inout out)
+}
+
+fn sample_at(cur: Slice<u8>, depth: u8, i: usize) -> u16 {
+  if depth == 8 {
+    return if i < cur.len { cur[i] as u16 } else { 0 }
+  }
+  if depth == 16 {
+    let i0 = 2 * i
+    let i1 = i0 + 1
+    if i0 < cur.len && i1 < cur.len { return ((cur[i0] as u16) << 8) | (cur[i1] as u16) }
+    return 0
+  }
+  let d = depth as usize
+  let bit = i * d
+  let bi = bit / 8
+  let sh = (8 - d - (bit % 8)) as u32
+  let mask: u32 = (1 << (d as u32)) - 1
+  if bi < cur.len { (((cur[bi] as u32) >> sh) & mask) as u16 } else { 0 }
+}
+
+fn wide_8(v: u16, depth: u8) -> u8 {
+  if depth == 8 { return v as u8 }
+  if depth == 16 { return (v >> 8) as u8 }
+  let top: u32 = (1 << (depth as u32)) - 1
+  if top == 0 { return 0 }
+  (((v as u32) * 255) / top) as u8
+}
+
+fn decode_row_pixels(hd: PngHead, cur: Slice<u8>, pw: usize, deep: bool, inout out: Buf<u8>) -> u32 {
+  let depth = hd.depth
+  let kind = hd.kind
+  if deep {
+    let mut i: usize = 0
+    while i < pw {
+      let mut r: u16 = 0
+      let mut g: u16 = 0
+      let mut b: u16 = 0
+      let mut a: u16 = 0xffff
+      if kind == 0 {
+        let v = sample_at(cur, depth, i)
+        r = v; g = v; b = v
+        if hd.has_key && v == hd.k0 && v == hd.k1 && v == hd.k2 { a = 0 }
+      } else if kind == 2 {
+        r = sample_at(cur, depth, 3 * i)
+        g = sample_at(cur, depth, 3 * i + 1)
+        b = sample_at(cur, depth, 3 * i + 2)
+        if hd.has_key && r == hd.k0 && g == hd.k1 && b == hd.k2 { a = 0 }
+      } else if kind == 4 {
+        let v = sample_at(cur, depth, 2 * i)
+        r = v; g = v; b = v
+        a = sample_at(cur, depth, 2 * i + 1)
+      } else {
+        r = sample_at(cur, depth, 4 * i)
+        g = sample_at(cur, depth, 4 * i + 1)
+        b = sample_at(cur, depth, 4 * i + 2)
+        a = sample_at(cur, depth, 4 * i + 3)
+      }
+      let o = i * 8
+      if o <= out.len && o + 8 <= out.len {
+        out.store_u64_le(o, (r as u64) | ((g as u64) << 16) | ((b as u64) << 32) | ((a as u64) << 48))
+      }
+      i = i + 1
+    }
+    return base::ERR_OK
+  }
+  let mut i: usize = 0
+  while i < pw {
+    let mut r: u8 = 0
+    let mut g: u8 = 0
+    let mut b: u8 = 0
+    let mut a: u8 = 255
+    if kind == 0 {
+      let v = sample_at(cur, depth, i)
+      let gv = wide_8(v, depth)
+      r = gv; g = gv; b = gv
+      if hd.has_key && v == hd.k0 && v == hd.k1 && v == hd.k2 { a = 0 }
+    } else if kind == 2 {
+      let v0 = sample_at(cur, depth, 3 * i)
+      let v1 = sample_at(cur, depth, 3 * i + 1)
+      let v2 = sample_at(cur, depth, 3 * i + 2)
+      r = wide_8(v0, depth); g = wide_8(v1, depth); b = wide_8(v2, depth)
+      if hd.has_key && v0 == hd.k0 && v1 == hd.k1 && v2 == hd.k2 { a = 0 }
+    } else if kind == 3 {
+      let idx = (sample_at(cur, depth, i) as usize) * 4
+      if idx >= hd.pal.len || idx + 4 > hd.pal.len { return base::ERR_DAMAGED }
+      r = hd.pal[idx]; g = hd.pal[idx + 1]; b = hd.pal[idx + 2]; a = hd.pal[idx + 3]
+    } else if kind == 4 {
+      let gv = wide_8(sample_at(cur, depth, 2 * i), depth)
+      r = gv; g = gv; b = gv
+      a = wide_8(sample_at(cur, depth, 2 * i + 1), depth)
+    } else {
+      r = wide_8(sample_at(cur, depth, 4 * i), depth)
+      g = wide_8(sample_at(cur, depth, 4 * i + 1), depth)
+      b = wide_8(sample_at(cur, depth, 4 * i + 2), depth)
+      a = wide_8(sample_at(cur, depth, 4 * i + 3), depth)
+    }
+    let o = i * 4
+    if o <= out.len && o + 4 <= out.len {
+      out.store_u32_le(o, (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24))
+    }
+    i = i + 1
+  }
+  base::ERR_OK
+}
+
+fn parse_chunks(d: Slice<u8>, inout meta: base::Meta, pixels: bool) -> PngHead with { Alloc } {
+  let mut has_exif = false
+  let mut exif_off: usize = 0
+  let mut exif_len: usize = 0
+  let mut alpha = false
+  let mut has_gamma = false
+  let mut gamma: u32 = 0
+  let mut has_chrm = false
+  let mut chrm: [8]u32 = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000]
+  let mut w: usize = 0
+  let mut h: usize = 0
+  let mut depth: u8 = 0
+  let mut kind: u8 = 0
+  let mut lace: u8 = 0
+  let mut pal = Buf<u8>::new()
+  let mut has_key = false
+  let mut k0: u16 = 0
+  let mut k1: u16 = 0
+  let mut k2: u16 = 0
+  let mut z = Buf<u8>::new()
+  let mut at: usize = 8
+  let mut err: u32 = base::ERR_OK
+
+  while true {
+    let clen = match base::rd_u32_be(d, at) {
+      Option::Some(v) => v as usize,
+      Option::None => { err = base::ERR_SHORT; break },
+    }
+    let b_off = at + 8
+    let b_end = b_off + clen
+    if b_off > d.len || b_end < b_off || b_end > d.len {
+      err = base::ERR_SHORT
+      break
+    }
+    let name = d[(at + 4)..b_off]
+    let body = d[b_off..b_end]
+    at = at + 12 + clen
+
+    if base::slice_eq(name, "IHDR") {
+      if body.len < 13 { err = base::ERR_DAMAGED; break }
+      w = match base::rd_u32_be(body, 0) { Option::Some(v) => v as usize, Option::None => { err = base::ERR_SHORT; break } }
+      h = match base::rd_u32_be(body, 4) { Option::Some(v) => v as usize, Option::None => { err = base::ERR_SHORT; break } }
+      depth = body[8]
+      kind = body[9]
+      lace = body[12]
+      let ok = if kind == 0 {
+        depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+      } else if kind == 3 {
+        depth == 1 || depth == 2 || depth == 4 || depth == 8
+      } else if kind == 2 || kind == 4 || kind == 6 {
+        depth == 8 || depth == 16
+      } else {
+        false
+      }
+      if !ok || body[10] != 0 || body[11] != 0 || lace > 1 {
+        err = base::ERR_DAMAGED
+        break
+      }
+      let serr = base::sized(w, h)
+      if serr != base::ERR_OK { err = serr; break }
+    } else if base::slice_eq(name, "PLTE") {
+      pal.clear()
+      let mut pi: usize = 0
+      while pi + 2 < body.len {
+        pal.push(body[pi])
+        pal.push(body[pi + 1])
+        pal.push(body[pi + 2])
+        pal.push(255)
+        pi = pi + 3
+      }
+    } else if base::slice_eq(name, "tRNS") {
+      alpha = true
+      if kind == 3 {
+        let mut pi: usize = 0
+        while pi < body.len && pi * 4 + 3 < pal.len {
+          pal[pi * 4 + 3] = body[pi]
+          pi = pi + 1
+        }
+      } else if kind == 0 {
+        let v = match base::rd_u16_be(body, 0) { Option::Some(x) => x, Option::None => { err = base::ERR_DAMAGED; break } }
+        has_key = true; k0 = v; k1 = v; k2 = v
+      } else if kind == 2 {
+        let v0 = match base::rd_u16_be(body, 0) { Option::Some(x) => x, Option::None => { err = base::ERR_DAMAGED; break } }
+        let v1 = match base::rd_u16_be(body, 2) { Option::Some(x) => x, Option::None => { err = base::ERR_DAMAGED; break } }
+        let v2 = match base::rd_u16_be(body, 4) { Option::Some(x) => x, Option::None => { err = base::ERR_DAMAGED; break } }
+        has_key = true; k0 = v0; k1 = v1; k2 = v2
+      }
+    } else if base::slice_eq(name, "IDAT") {
+      if pixels {
+        z.extend_slice(body)
+      }
+    } else if base::slice_eq(name, "IEND") {
+      break
+    } else if base::slice_eq(name, "iCCP") {
+      let mut zpos: usize = body.len
+      let mut zi: usize = 0
+      while zi < body.len {
+        if body[zi] == 0 { zpos = zi; break }
+        zi = zi + 1
+      }
+      meta.has_icc = false
+      if zpos + 2 <= body.len {
+        let zr = fl::unzlib(body[(zpos + 2)..body.len])
+        if zr.err == fl::OK && zr.buf.len >= 128 {
+          base::meta_set_icc(inout meta, zr.buf.as_slice())
+        }
+        zr.free()
+      }
+    } else if base::slice_eq(name, "sRGB") {
+      meta.space_id = base::SPACE_SRGB
+    } else if base::slice_eq(name, "gAMA") && clen >= 4 {
+      if let Option::Some(gv) = base::rd_u32_be(body, 0) {
+        has_gamma = true
+        gamma = gv
+      }
+    } else if base::slice_eq(name, "cHRM") && clen >= 32 {
+      let mut ci: usize = 0
+      let mut ok_c = true
+      while ci < 8 {
+        if let Option::Some(cv) = base::rd_u32_be(body, ci * 4) {
+          chrm[ci] = cv
+        } else {
+          ok_c = false
+          break
+        }
+        ci = ci + 1
+      }
+      if ok_c { has_chrm = true }
+    } else if base::slice_eq(name, "eXIf") {
+      let turn = tifd::orientation(body)
+      meta.turn = if turn == 0 { 1 } else { turn }
+      has_exif = true
+      exif_off = b_off
+      exif_len = clen
+    }
+  }
+  if err != base::ERR_OK {
+    pal.free(); z.free()
+    return head_err(err)
+  }
+  if w == 0 {
+    pal.free(); z.free()
+    return head_err(base::ERR_DAMAGED)
+  }
+  if !meta.has_icc && meta.space_id == base::SPACE_NONE && has_gamma && gamma > 0 {
+    let mut cf: [8]f64 = [0.3127, 0.329, 0.64, 0.33, 0.30, 0.60, 0.15, 0.06]
+    if has_chrm {
+      let mut ci: usize = 0
+      while ci < 8 {
+        cf[ci] = (chrm[ci] as f64) / 100000.0
+        ci = ci + 1
+      }
+    }
+    let sp = color::space_from_png(100000.0 / (gamma as f64), cf)
+    let id = color::space_name_id(sp)
+    if id != base::SPACE_NONE {
+      meta.space_id = id
+    } else {
+      let icc = color::space_icc(sp, "PNG gAMA and cHRM")
+      base::meta_set_icc(inout meta, icc.as_slice())
+      icc.free()
+    }
+  }
+  PngHead {
+    err: base::ERR_OK,
+    w: w,
+    h: h,
+    depth: depth,
+    kind: kind,
+    lace: lace,
+    pal: pal,
+    has_key: has_key,
+    k0: k0,
+    k1: k1,
+    k2: k2,
+    z: z,
+    alpha: alpha || kind == 4 || kind == 6,
+    has_exif: has_exif,
+    exif_off: exif_off,
+    exif_len: exif_len,
+  }
+}
+
+pub fn head(d: Slice<u8>, inout meta: base::Meta) -> PngHead with { Alloc } {
+  parse_chunks(d, inout meta, false)
+}
+
+// Rows on their way from the inflated bytes to the sink: the one that is arriving, without its
+// filter; the one above it; and its pixels.
+linear struct Lines {
+  cur: Buf<u8>,
+  prev: Buf<u8>,
+  out: Buf<u8>,
+}
+
+impl Lines {
+  fn drop(move self) with { Alloc } {
+    self.cur.free(); self.prev.free(); self.out.free()
+  }
+}
+
+fn lines_new(stride: usize, wide: usize) -> Lines with { Alloc } {
+  Lines { cur: base::bytes_zero(stride), prev: base::bytes_zero(stride), out: base::bytes_zero(wide) }
+}
+
+// The row of `n` pixels at `d`, its filter first, made pixels in `ls.out`.
+fn one_line(hd: PngHead, d: Slice<u8>, n: usize, deep: bool, inout ls: Lines) -> u32 with { Unsafe, Ffi } {
+  let stride = ls.cur.len
+  if d.len < 1 + stride || ls.prev.len != stride || d.len == 0 { return base::ERR_SHORT }
+  let cur = Ffi.slice_ptr(ls.cur.as_slice()) as usize
+  let prev = Ffi.slice_ptr(ls.prev.as_slice()) as usize
+  copy((Ffi.slice_ptr(d) as usize) + 1, cur, stride)
+  let err = unfilter(base::max_usize(hd_bits(hd) / 8, 1), d[0], cur, prev, stride)
+  if err != base::ERR_OK { return err }
+  let err = pixels(hd, ls.cur.as_slice(), n, deep, inout ls.out)
+  if err != base::ERR_OK { return err }
+  copy(cur, prev, stride)
+  base::ERR_OK
+}
+
+// The picture's rows, from the deflated bytes to the sink, a piece at a time.
+fn flow(hd: PngHead, deep: bool, inout sink: ops::Sink, inout im: base::Image) -> u32 with { Alloc, Unsafe, Ffi } {
+  let z = hd.z.as_slice()
+  if z.len < 6 { return fl::SHORT }
+  if (z[0] & 15) != 8 || ((z[0] as u32) * 256 + (z[1] as u32)) % 31 != 0 || (z[1] & 0x20) != 0 { return fl::DAMAGED }
+  let data = z[2..z.len]
+  let stride = base::div_ceil(hd.w * hd_bits(hd), 8)
+  let row = 1 + stride
+  let mut ls = lines_new(stride, hd.w * (if deep { 8 } else { 4 }))
+  // What there is of a row that a piece ended in.
+  let mut part = Buf<u8>::with_cap(row)
+  let mut f = fl::Inflater::new()
+  let mut sum: u32 = 1
+  let mut sent: usize = 0
+  let mut y: usize = 0
+  let mut failed: u32 = base::ERR_OK
+  let mut err: u32 = fl::OK
+  while err == fl::OK {
+    err = f.run(data, sent + (1 << 18))
+    let to = f.op
+    if err != fl::OK || sent > to || to > f.out.len { break }
+    let piece = f.out.slice(sent, to)
+    sum = fl::adler32_more(sum, piece)
+    let mut at: usize = 0
+    while y < hd.h && failed == base::ERR_OK && at < piece.len {
+      let end = at + base::min_usize(row - part.len, piece.len - at)
+      if end > piece.len || at > end { break }
+      if part.len == 0 && end - at == row {
+        failed = one_line(hd, piece[at..end], hd.w, deep, inout ls)
+      } else {
+        part.extend_slice(piece[at..end])
+        at = end
+        if part.len < row { break }
+        failed = one_line(hd, part.as_slice(), hd.w, deep, inout ls)
+        part.clear()
+      }
+      at = end
+      if failed == base::ERR_OK { ops::sink_row(inout sink, inout im, ls.out.as_slice()) }
+      y = y + 1
+    }
+    if f.done() { break }
+    f.slide()
+    sent = f.op
+  }
+  if err == fl::OK {
+    let used = f.used()
+    if used > data.len || used + 4 > data.len { err = fl::SHORT }
+    else if data.load_u32_le(used) != (((sum >> 24) & 255) | ((sum >> 8) & 0xff00) | ((sum << 8) & 0xff0000) | (sum << 24)) { err = fl::CHECKSUM }
+  }
+  f.free()
+  part.free()
+  ls.drop()
+  if err != fl::OK { return err }
+  if failed != base::ERR_OK { return failed }
+  if y < hd.h { base::ERR_SHORT } else { base::ERR_OK }
+}
+
+// An interlaced picture, whole: Adam7's seven passes.
+fn laced(hd: PngHead, deep: bool) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let made = fl::unzlib(hd.z.as_slice())
+  defer { made.free() }
+  if made.err != fl::OK { return base::img_err(made.err) }
+  let w = hd.w
+  let h = hd.h
+  let mut im = if deep { base::img_new_deep(w, h) } else { base::img_new(w, h) }
+  let px: usize = if deep { 8 } else { 4 }
+  let ax: [7]usize = [0, 4, 0, 2, 0, 1, 0]
+  let ay: [7]usize = [0, 0, 4, 0, 2, 0, 1]
+  let sx: [7]usize = [8, 8, 4, 4, 2, 2, 1]
+  let sy: [7]usize = [8, 8, 8, 4, 4, 2, 2]
+  let mut at: usize = 0
+  let mut pass: usize = 0
+  while pass < 7 && im.err == base::ERR_OK {
+    let x0 = ax[pass]
+    let y0 = ay[pass]
+    if w > x0 && h > y0 {
+      let pw = base::div_ceil(w - x0, sx[pass])
+      let ph = base::div_ceil(h - y0, sy[pass])
+      let row = 1 + base::div_ceil(pw * hd_bits(hd), 8)
+      let mut ls = lines_new(row - 1, pw * px)
+      let mut r: usize = 0
+      while r < ph {
+        let end = at + row
+        if at > end || end > made.buf.len { im.err = base::ERR_SHORT; break }
+        let err = one_line(hd, made.buf.slice(at, end), pw, deep, inout ls)
+        if err != base::ERR_OK { im.err = err; break }
+        ops::spread(inout im.data, ((y0 + r * sy[pass]) * w + x0) * px, sx[pass] * px, ls.out.as_slice(), 0, pw, px)
+        at = end
+        r = r + 1
+      }
+      ls.drop()
+    }
+    pass = pass + 1
+  }
+  im
+}
+
+/// The picture. A row at a time, unless it is interlaced: then whole, and shrunk after.
+pub fn decode_as(d: Slice<u8>, how: base::How, inout meta: base::Meta) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let hd = parse_chunks(d, inout meta, true)
+  if hd.err != base::ERR_OK {
+    let err = hd.err
+    hd.drop()
+    return base::img_err(err)
+  }
+  let deep = how.deep && hd.depth == 16
+  let turn = base::how_turn(how, meta.turn)
+  if hd.lace != 0 {
+    let im = laced(hd, deep)
+    hd.drop()
+    return ops::through(move im, how.fit, turn)
+  }
+  let mut sink = ops::sink_new(hd.w, hd.h, deep, how.fit, turn)
+  let mut im = ops::sink_image(sink)
+  if im.err == base::ERR_OK {
+    let err = flow(hd, deep, inout sink, inout im)
+    if err != base::ERR_OK { im.err = err }
+  }
+  sink.drop()
+  hd.drop()
+  im
+}
+
+fn push_chunk(inout out: Buf<u8>, kind: Slice<u8>, data: Slice<u8>) with { Alloc } {
+  base::push_u32_be(inout out, data.len as u32)
+  let start = out.len
+  out.extend_slice(kind)
+  out.extend_slice(data)
+  let sum = fl::crc32(out.as_slice()[start..out.len])
+  base::push_u32_be(inout out, sum)
+}
+
+// A row of `n` pixels of `px` bytes as a PNG has it: `ch` bytes each, 16-bit samples high byte first.
+fn gather(from: usize, n: usize, px: usize, ch: usize, to: usize) with { Unsafe } {
+  if px == 4 && ch == 4 { copy(from, to, n * 4); return }
+  if px == 8 && ch == 8 { turn_16(from, to, n * 4); return }
+  if px == 8 {
+    let mut i: usize = 0
+    while i < n { turn_16(from + i * 8, to + i * 6, 3); i = i + 1 }
+    return
+  }
+  let mut i: usize = 0
+  let mut p = from
+  let mut o = to
+  while i + 1 < n {
+    __mem_store_u32(o, 0, __mem_load_u32(p, 0))
+    p = p + 4
+    o = o + 3
+    i = i + 1
+  }
+  if i < n {
+    __mem_store_u8(o, 0, __mem_load_u8(p, 0))
+    __mem_store_u8(o + 1, 0, __mem_load_u8(p + 1, 0))
+    __mem_store_u8(o + 2, 0, __mem_load_u8(p + 2, 0))
+  }
+}
+
+// How far a byte is from nothing, as a signed one.
+@inline
+fn off(v: i32) -> u32 {
+  let b = (v & 255) as u32
+  if b > 128 { 256 - b } else { b }
+}
+
+// The filter whose output is smallest in sum, the first of those as small: which is the usual guess
+// at what deflates best.
+fn best_filter(row: usize, above: usize, step: usize, n: usize) -> usize with { Unsafe } {
+  let mut s0: u32 = 0
+  let mut s1: u32 = 0
+  let mut s2: u32 = 0
+  let mut s3: u32 = 0
+  let mut s4: u32 = 0
+  let mut i: usize = 0
+  while i < n {
+    let v = rd8(row + i)
+    let a = if i >= step { rd8(row + i - step) } else { 0 }
+    let b = rd8(above + i)
+    let c = if i >= step { rd8(above + i - step) } else { 0 }
+    s0 = s0 + off(v)
+    s1 = s1 + off(v - a)
+    s2 = s2 + off(v - b)
+    s3 = s3 + off(v - ((a + b) >> 1))
+    s4 = s4 + off(v - paeth(a, b, c))
+    i = i + 1
+  }
+  let mut best: usize = 0
+  let mut least = s0
+  if s1 < least { best = 1; least = s1 }
+  if s2 < least { best = 2; least = s2 }
+  if s3 < least { best = 3; least = s3 }
+  if s4 < least { best = 4 }
+  best
+}
+
+fn filtered(filter: usize, row: usize, above: usize, step: usize, n: usize, to: usize) with { Unsafe } {
+  if filter == 0 { copy(row, to, n); return }
+  let mut i: usize = 0
+  while i < n {
+    let v = rd8(row + i)
+    let a = if i >= step { rd8(row + i - step) } else { 0 }
+    let b = rd8(above + i)
+    let c = if i >= step { rd8(above + i - step) } else { 0 }
+    let p = if filter == 1 { a } else if filter == 2 { b } else if filter == 3 { (a + b) >> 1 } else { paeth(a, b, c) }
+    wr8(to + i, v - p)
+    i = i + 1
+  }
+}
+
+pub fn encode_with(im: base::Image, has_icc: bool, icc: Slice<u8>, space: Slice<u8>, inout out: Buf<u8>) -> u32 with { Alloc, Unsafe, Ffi } {
+  let deep = base::img_deep(im)
+  let px = base::img_px(im)
+  let wide = px / 4
+  let mut opaque = true
+  if deep {
+    let mut i: usize = 6
+    while i + 1 < im.data.len {
+      if im.data[i] != 255 || im.data[i + 1] != 255 { opaque = false; break }
+      i = i + 8
+    }
+  } else {
+    let mut i: usize = 3
+    while i < im.data.len {
+      if im.data[i] != 255 { opaque = false; break }
+      i = i + 4
+    }
+  }
+  let ch = (if opaque { 3 } else { 4 }) * wide
+  let stride = im.w * ch
+  let mut raw = base::bytes_zero((stride + 1) * im.h)
+  let mut prev = base::bytes_zero(stride)
+  let mut cur = base::bytes_zero(stride)
+  defer { raw.free(); prev.free(); cur.free() }
+  if im.data.len < im.w * im.h * px { return base::ERR_ARGUMENT }
+  let pixels_at = Ffi.slice_ptr(im.data.as_slice()) as usize
+  let raw_at = Ffi.slice_ptr(raw.as_slice()) as usize
+  let mut above = Ffi.slice_ptr(prev.as_slice()) as usize
+  let mut row = Ffi.slice_ptr(cur.as_slice()) as usize
+  let mut y: usize = 0
+  while y < im.h {
+    gather(pixels_at + y * im.w * px, im.w, px, ch, row)
+    let best = best_filter(row, above, ch, stride)
+    let o = raw_at + y * (stride + 1)
+    __mem_store_u8(o, 0, best as u8)
+    filtered(best, row, above, ch, stride, o + 1)
+    let t = above
+    above = row
+    row = t
+    y = y + 1
+  }
+
+  out.push(0x89); out.push(80); out.push(78); out.push(71)
+  out.push(0x0d); out.push(0x0a); out.push(0x1a); out.push(0x0a)
+  let mut head = Buf<u8>::new()
+  defer { head.free() }
+  base::push_u32_be(inout head, im.w as u32)
+  base::push_u32_be(inout head, im.h as u32)
+  head.push(if deep { 16 } else { 8 })
+  head.push(if opaque { 2 } else { 6 })
+  head.push(0); head.push(0); head.push(0)
+  push_chunk(inout out, "IHDR", head.as_slice())
+
+  if has_icc {
+    let zc = fl::zlib(icc, 6)
+    let mut body = Buf<u8>::new()
+    body.extend_slice("icc")
+    body.push(0); body.push(0)
+    body.extend_slice(zc.as_slice())
+    push_chunk(inout out, "iCCP", body.as_slice())
+    body.free()
+    zc.free()
+  } else if base::slice_eq(space, "srgb") {
+    let mut srgb = Buf<u8>::new()
+    srgb.push(0)
+    push_chunk(inout out, "sRGB", srgb.as_slice())
+    srgb.free()
+  }
+
+  let zidat = fl::zlib(raw.as_slice(), 6)
+  push_chunk(inout out, "IDAT", zidat.as_slice())
+  zidat.free()
+  let empty = Buf<u8>::new()
+  push_chunk(inout out, "IEND", empty.as_slice())
+  empty.free()
+  base::ERR_OK
+}

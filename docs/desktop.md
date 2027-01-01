@@ -64,7 +64,7 @@ A Mote desktop app splits cleanly into two local halves managed by one thin
 native shell:
 
 ```text
-  MyApp.app/Contents/MacOS/MyApp   (~445 KB Rust native shell, zero crates)
+  MyApp.app/Contents/MacOS/MyApp   (~230 KB native shell, no dependencies)
     ├─ Native OS window + menu bar + WKWebView (macOS)
     │    serves index.html + split route chunks over `mote://app/`
     │    handles OS dialogs & window APIs (`desktop.*`) over `moteShell`
@@ -86,12 +86,12 @@ native shell:
   remote server via `--remote https://api.example.com`). The compiler keeps the
   two bundles strictly separated (`desktop/host.js` and `server/main.js`) and
   routes each call and `live` WebSocket to its own host.
-- **Zero-dependency native shell**: `desktop/` is a standalone Rust shell with
-  zero external crates (~445 KB on macOS) linking directly to `AppKit`,
+- **Zero-dependency native shell**: `desktop/fl/` is a standalone Flint
+  program with no libraries of its own (~230 KB on macOS) linking directly to `AppKit`,
   `WebKit`, and `Foundation`, with a full-bleed transparent titlebar,
   behind-window `NSVisualEffectView` vibrancy (ready for Liquid Glass UIs),
   native window dragging on `.mote-drag` / `[data-mote-drag]` regions,
-  App/Edit/View/Window menu bars, frame autosave, and pure-Rust Retina
+  App/Edit/View/Window menu bars, frame autosave, and Retina
   `AppIcon.icns` generation. Zero-dependency Windows (Win32 + WebView2 COM) and
   Linux (dynamic `dlopen` GTK3 + WebKit2GTK) backends sit behind the same
   `platform` interface.
@@ -204,7 +204,7 @@ survive as an orphan if the window crashes or is force-quit.
 
 `mote build` writes `dist/desktop/host.js` (and `host.js.map`) whenever a
 program declares `native` items. Passing `--desktop` packages the native shell,
-`Info.plist`, a pure-Rust Retina `Resources/AppIcon.icns` (generated from the
+`Info.plist`, a Retina `Resources/AppIcon.icns` (generated from the
 app's `icon.png`), `Resources/app.json`, `Resources/web/` (HTML, split route
 chunks, and assets), and `Resources/desktop/host[.js]` into `dist/<AppName>.app`.
 See `examples/desktop_studio/app.mote` for a complete native desktop example
@@ -244,11 +244,11 @@ Build the web/server deployment as usual (`mote build app.mote`), deploy
 
 ## In the source
 
-- `compiler/src/ast.rs` (`NATIVE_FN..=NATIVE_STOP`), `compiler/src/parse.rs`,
-  `compiler/src/types.rs`, `compiler/src/emit.rs`, `compiler/src/build.rs`
-- `compiler/src/desktop.rs` (macOS `.app` packager and shell discovery)
-- `compiler/src/dev.rs` (`serve_desktop` hot-restarting local host + native window)
+- `compiler-fl/ast.fl` (`NATIVE_FN..=NATIVE_STOP`), `compiler-fl/parse.fl`,
+  `compiler-fl/types.fl`, `compiler-fl/emit_expr.fl`, `compiler-fl/build.fl`
+- `compiler-fl/desktop.fl` (the packager for each system, and shell discovery)
+- `compiler-fl/dev.fl` (`serve_desktop` hot-restarting local host + native window)
 - `runtime/page/desktop.mote` (`DSK`, `DSKP`, `DSKI`, `DSKF`)
 - `runtime/page/rpc.mote` (hybrid `native: 1` RPC & separate desktop WebSocket)
 - `runtime/server/serve.mote` (`MOTE_DESKTOP_TOKEN` constant-time auth & loopback CORS)
-- `desktop/` (zero-dependency Rust native shell: `host.rs`, `platform/macos.rs`)
+- `desktop/fl/` (the native shell, in Flint: `host.fl`, `macos.fl`, `linux.fl`, `windows.fl`)

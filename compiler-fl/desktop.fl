@@ -1,0 +1,1055 @@
+// compiler-fl/desktop.fl — Desktop app packaging (`mote build --desktop`), `mote.toml [desktop]`
+// config parsing, macOS/Windows/Linux bundles, shell discovery, and `mote sign-update`.
+
+use "std/fs.fl"
+use "std/env.fl"
+use "std/process.fl"
+use "std/string.fl"
+use "diag.fl" as dg
+use "model_core.fl" as mc
+use "why.fl" as wy
+
+// (Windows runs a file by its ending, and the bundles that hold links are for the other systems.)
+@cfg(windows)
+fn desktop_posix_chmod(_path: u64, _mode: u32) -> i32 with { Fs } { 0 }
+
+@cfg(windows)
+fn desktop_posix_symlink(_target: u64, _linkpath: u64) -> i32 with { Fs } { -1 }
+
+@cfg("!windows")
+@link_name("chmod")
+extern "C" fn desktop_posix_chmod(path: u64, mode: u32) -> i32 with { Fs }
+
+@cfg("!windows")
+@link_name("symlink")
+extern "C" fn desktop_posix_symlink(target: u64, linkpath: u64) -> i32 with { Fs }
+
+fn make_cstr(s: Slice<u8>) -> Buf<u8> with { Alloc } {
+  let mut b = BufU8::with_cap(s.len + 1)
+  b.extend_slice(s); b.push(0); b
+}
+
+fn set_exec_755(path: Slice<u8>) with { Fs, Ffi, Alloc } {
+  let c = make_cstr(path)
+  let _ = desktop_posix_chmod(Ffi.buf_ptr(c), 0o755 as u32)
+  c.free()
+}
+
+fn make_symlink(target: Slice<u8>, linkpath: Slice<u8>) with { Fs, Ffi, Alloc } {
+  let ct = make_cstr(target); let cl = make_cstr(linkpath)
+  let _ = desktop_posix_symlink(Ffi.buf_ptr(ct), Ffi.buf_ptr(cl))
+  ct.free(); cl.free()
+}
+
+pub linear struct DesktopConfig {
+  pub has_identifier: bool,
+  pub identifier: StrBuf,
+  pub version: StrBuf,
+  pub width: u32,
+  pub height: u32,
+  pub min_width: u32,
+  pub min_height: u32,
+  pub titlebar: StrBuf,
+  pub vibrancy: StrBuf,
+  pub has_scheme: bool,
+  pub scheme: StrBuf,
+  pub has_update_url: bool,
+  pub update_url: StrBuf,
+  pub has_update_pubkey: bool,
+  pub update_pubkey: StrBuf,
+  pub has_sign_identity: bool,
+  pub sign_identity: StrBuf,
+  pub has_entitlements: bool,
+  pub entitlements: StrBuf,
+}
+
+impl DesktopConfig {
+  pub fn drop(move self) with { Alloc } {
+    self.identifier.free(); self.version.free(); self.titlebar.free(); self.vibrancy.free()
+    self.scheme.free(); self.update_url.free(); self.update_pubkey.free()
+    self.sign_identity.free(); self.entitlements.free()
+  }
+}
+
+pub fn desktop_config_default() -> DesktopConfig with { Alloc } {
+  DesktopConfig {
+    has_identifier: false, identifier: StrBuf::new(),
+    version: mc::sb_of("1.0.0"),
+    width: 1120, height: 760, min_width: 640, min_height: 440,
+    titlebar: mc::sb_of("unified"), vibrancy: mc::sb_of("under-window"),
+    has_scheme: false, scheme: StrBuf::new(),
+    has_update_url: false, update_url: StrBuf::new(),
+    has_update_pubkey: false, update_pubkey: StrBuf::new(),
+    has_sign_identity: false, sign_identity: StrBuf::new(),
+    has_entitlements: false, entitlements: StrBuf::new(),
+  }
+}
+
+pub linear struct PackageOpts {
+  pub has_target: bool,
+  pub target: StrBuf,
+  pub has_remote: bool,
+  pub remote: StrBuf,
+  pub standalone: bool,
+  pub dmg: bool,
+  pub has_sign: bool,
+  pub sign: StrBuf,
+  pub has_notarize: bool,
+  pub notarize: StrBuf,
+}
+
+impl PackageOpts {
+  pub fn drop(move self) with { Alloc } {
+    self.target.free(); self.remote.free(); self.sign.free(); self.notarize.free()
+  }
+}
+
+pub fn package_opts_default() -> PackageOpts with { Alloc } {
+  PackageOpts {
+    has_target: false, target: StrBuf::new(),
+    has_remote: false, remote: StrBuf::new(),
+    standalone: false, dmg: false,
+    has_sign: false, sign: StrBuf::new(),
+    has_notarize: false, notarize: StrBuf::new(),
+  }
+}
+
+pub linear struct WebFile {
+  pub name: StrBuf,
+  pub bytes: Buf<u8>,
+}
+
+impl WebFile {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.bytes.free() }
+}
+
+pub linear struct PackageRes {
+  pub ok: bool,
+  pub path: StrBuf,
+  pub notes: Buf<StrBuf>,
+  pub err: StrBuf,
+}
+
+impl PackageRes {
+  pub fn drop(move self) with { Alloc } { self.path.free(); self.notes.free(); self.err.free() }
+}
+
+fn pkg_err(msg: Slice<u8>) -> PackageRes with { Alloc } {
+  PackageRes { ok: false, path: StrBuf::new(), notes: Buf<StrBuf>::new(), err: mc::sb_of(msg) }
+}
+
+// ---------------------------------------------------------------------------
+// `load_config`: reads optional `[desktop]` section from nearest `mote.toml`
+// ---------------------------------------------------------------------------
+
+fn strip_comment(line: Slice<u8>) -> Slice<u8> {
+  let mut i: usize = 0
+  while i < line.len {
+    if line[i] == 35 { return str_trim(line[0..i]) }
+    i = i + 1
+  }
+  str_trim(line)
+}
+
+fn unquote_toml(val: Slice<u8>) -> Slice<u8> {
+  if val.len >= 2 {
+    let first = val[0]
+    let last_i = val.len - 1
+    if last_i < val.len && ((first == 34 && val[last_i] == 34) || (first == 39 && val[last_i] == 39)) {
+      return val[1..last_i]
+    }
+  }
+  ""
+}
+
+fn is_quoted_toml(val: Slice<u8>) -> bool {
+  if val.len < 2 { return false }
+  let last_i = val.len - 1
+  last_i < val.len && ((val[0] == 34 && val[last_i] == 34) || (val[0] == 39 && val[last_i] == 39))
+}
+
+fn parse_u32_toml(s: Slice<u8>) -> i64 {
+  if s.len == 0 { return -1 }
+  let mut v: i64 = 0
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b < 48 || b > 57 { return -1 }
+    v = v * 10 + ((b - 48) as i64)
+    i = i + 1
+  }
+  v
+}
+
+pub fn load_config(entry: Slice<u8>) -> DesktopConfig with { Alloc, Fs, Ffi } {
+  let mut cfg = desktop_config_default()
+  let mut dir = if is_dir(entry) { mc::sb_of(entry) } else {
+    let p = path_parent(entry)
+    if p.len > 0 { mc::sb_of(p) } else { mc::sb_of(".") }
+  }
+  let mut toml_path = StrBuf::new()
+  let mut toml_dir = StrBuf::new()
+  let mut guard: usize = 0
+  while guard < 64 {
+    let cand = path_join(dir.as_slice(), "mote.toml")
+    if is_file(cand.as_slice()) {
+      toml_path.push_str(cand.as_slice()); toml_dir.push_str(dir.as_slice()); cand.free(); break
+    }
+    cand.free()
+    let par = path_parent(dir.as_slice())
+    if par.len == 0 || dg::slice_eq(par, dir.as_slice()) { break }
+    let next = mc::sb_of(par); dir.clear(); dir.push_str(next.as_slice()); next.free()
+    guard = guard + 1
+  }
+  dir.free()
+  if toml_path.len() == 0 { toml_path.free(); toml_dir.free(); return cfg }
+  let raw_res = read_file(toml_path.as_slice())
+  toml_path.free()
+  let mut raw = BufU8::new()
+  let mut got_raw = false
+  match raw_res {
+    Ok(b) => { raw.extend_slice(b.as_slice()); b.free(); got_raw = true }
+    Err(_) => {}
+  }
+  defer { raw.free(); toml_dir.free() }
+  if !got_raw { return cfg }
+
+  let text = raw.as_slice()
+  let mut in_desktop = false
+  let mut start: usize = 0
+  let mut i: usize = 0
+  while i <= text.len {
+    if i >= text.len || text[i] == 10 {
+      let raw_line = if start <= i && i <= text.len { text[start..i] } else { "" }
+      let line = strip_comment(raw_line)
+      if line.len > 0 {
+        let llast = line.len - 1
+        if line[0] == 91 && llast < line.len && line[llast] == 93 {
+          in_desktop = dg::slice_eq(line, "[desktop]")
+        } else if in_desktop {
+          let eq = str_find(line, "=")
+          if eq < line.len {
+            let key = str_trim(line[0..eq])
+            let val = if eq + 1 <= line.len { str_trim(line[(eq + 1)..line.len]) } else { "" }
+            let q = is_quoted_toml(val)
+            let uq = unquote_toml(val)
+            if dg::slice_eq(key, "identifier") || dg::slice_eq(key, "id") {
+              if q && uq.len > 0 { cfg.has_identifier = true; cfg.identifier.clear(); cfg.identifier.push_str(uq) }
+            } else if dg::slice_eq(key, "version") {
+              if q && uq.len > 0 { cfg.version.clear(); cfg.version.push_str(uq) }
+            } else if dg::slice_eq(key, "width") {
+              let n = parse_u32_toml(val); if n >= 0 { cfg.width = n as u32 }
+            } else if dg::slice_eq(key, "height") {
+              let n = parse_u32_toml(val); if n >= 0 { cfg.height = n as u32 }
+            } else if dg::slice_eq(key, "min_width") {
+              let n = parse_u32_toml(val); if n >= 0 { cfg.min_width = n as u32 }
+            } else if dg::slice_eq(key, "min_height") {
+              let n = parse_u32_toml(val); if n >= 0 { cfg.min_height = n as u32 }
+            } else if dg::slice_eq(key, "titlebar") {
+              if q { cfg.titlebar.clear(); cfg.titlebar.push_str(uq) }
+            } else if dg::slice_eq(key, "vibrancy") {
+              if q { cfg.vibrancy.clear(); cfg.vibrancy.push_str(uq) }
+            } else if dg::slice_eq(key, "scheme") {
+              if q && uq.len > 0 { cfg.has_scheme = true; cfg.scheme.clear(); cfg.scheme.push_str(uq) }
+            } else if dg::slice_eq(key, "update_url") {
+              if q && uq.len > 0 { cfg.has_update_url = true; cfg.update_url.clear(); cfg.update_url.push_str(uq) }
+            } else if dg::slice_eq(key, "update_pubkey") {
+              if q && uq.len > 0 { cfg.has_update_pubkey = true; cfg.update_pubkey.clear(); cfg.update_pubkey.push_str(uq) }
+            } else if dg::slice_eq(key, "sign_identity") {
+              if q && uq.len > 0 { cfg.has_sign_identity = true; cfg.sign_identity.clear(); cfg.sign_identity.push_str(uq) }
+            } else if dg::slice_eq(key, "entitlements") {
+              if q && uq.len > 0 {
+                let ep = path_join(toml_dir.as_slice(), uq)
+                cfg.has_entitlements = true; cfg.entitlements.clear(); cfg.entitlements.push_str(ep.as_slice()); ep.free()
+              }
+            }
+          }
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  cfg
+}
+
+// ---------------------------------------------------------------------------
+// `find_shell` & `random_token`
+// ---------------------------------------------------------------------------
+
+/// Where `build.sh desktop` leaves the shell of the system this runs on.
+@cfg("!windows")
+const SHELL_BIN: Slice<u8> = "mote-desktop"
+@cfg(windows)
+const SHELL_BIN: Slice<u8> = "mote-desktop.exe"
+
+fn built_shell() -> Slice<u8> {
+  if SHELL_BIN.len > 12 { "build/desktop/mote-desktop.exe" }
+  else if Os.is_macos() { "build/desktop/mote-desktop" }
+  else if Target.is_arm64() { "build/desktop/mote-desktop-linux-arm64" }
+  else { "build/desktop/mote-desktop-linux" }
+}
+
+pub fn find_shell() -> Result<StrBuf, StrBuf> with { Alloc, Fs, Env, Ffi } {
+  match env_get("MOTE_DESKTOP_BIN") {
+    Some(p) => {
+      if is_file(p.as_slice()) { return Ok(p) }
+      p.free()
+    }
+    None => {}
+  }
+  let bin_name = SHELL_BIN
+  match current_exe() {
+    Ok(exe) => {
+      let dir = path_parent(exe.as_slice())
+      if dir.len > 0 {
+        let beside = path_join(dir, bin_name)
+        if is_file(beside.as_slice()) { exe.free(); return Ok(beside) }
+        beside.free()
+      }
+      // Walk up from executable looking for `<repo>/build/desktop/mote-desktop`, or for the sources to make it from
+      let mut anc = mc::sb_of(exe.as_slice())
+      exe.free()
+      let mut g: usize = 0
+      while g < 32 {
+        let par = path_parent(anc.as_slice())
+        if par.len == 0 || dg::slice_eq(par, anc.as_slice()) { break }
+        let next = mc::sb_of(par); anc.clear(); anc.push_str(next.as_slice()); next.free()
+        let fl_built = path_join(anc.as_slice(), built_shell())
+        if is_file(fl_built.as_slice()) { anc.free(); return Ok(fl_built) }
+        fl_built.free()
+        let src = path_join(anc.as_slice(), "desktop/fl/main.fl")
+        if is_file(src.as_slice()) {
+          src.free()
+          eprintln("mote: building desktop shell...")
+          let script = path_join(anc.as_slice(), "build.sh")
+          let mut cmd = Command::new(script.as_slice()); cmd.arg("desktop")
+          let st = cmd.status()
+          cmd.drop(); script.free()
+          let made = path_join(anc.as_slice(), built_shell())
+          anc.free()
+          let done = match st { Ok(code) => code == 0, Err(_) => false }
+          if done && is_file(made.as_slice()) { return Ok(made) }
+          made.free()
+          return Err(mc::sb_of("building `desktop/` native shell failed"))
+        }
+        src.free()
+        g = g + 1
+      }
+      anc.free()
+    }
+    Err(_) => {}
+  }
+  // Check relative to cwd
+  if is_file(built_shell()) { return Ok(mc::sb_of(built_shell())) }
+  Err(mc::sb_of("could not find `mote-desktop` shell binary (build `desktop/` or set MOTE_DESKTOP_BIN)"))
+}
+
+fn hex_nib(n: u8) -> u8 { if n < 10 { 48 + n } else { 87 + n } }
+
+pub fn random_token() -> StrBuf with { Alloc, Fs, Clock, Env, Ffi } {
+  let mut buf = BufU8::zeros(32)
+  defer { buf.free() }
+  let mut got_rand = false
+  match File::open_read("/dev/urandom") {
+    Ok(f) => {
+      let mut fp = f
+      let mut tmp = BufU8::with_cap(32)
+      match fp.read(inout tmp, 32) {
+        Ok(n) => {
+          if n == 32 && tmp.len >= 32 {
+            let mut k: usize = 0
+            while k < 32 && k < buf.len && k < tmp.len { buf[k] = tmp[k]; k = k + 1 }
+            got_rand = true
+          }
+        }
+        Err(_) => {}
+      }
+      tmp.free()
+      fp.drop()
+    }
+    Err(_) => {}
+  }
+  if !got_rand {
+    let mut s: u64 = monotonic_ns() ^ (now_ms() * 0x9e3779b97f4a7c15) ^ (current_pid() as u64)
+    let mut k: usize = 0
+    while k < 32 && k < buf.len {
+      s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+      buf[k] = ((s >> 56) & 255) as u8
+      k = k + 1
+    }
+  }
+  let mut hex = StrBuf::with_cap(64)
+  let mut i: usize = 0
+  while i < 32 && i < buf.len {
+    hex.push_byte(hex_nib((buf[i] >> 4) & 15))
+    hex.push_byte(hex_nib(buf[i] & 15))
+    i = i + 1
+  }
+  hex
+}
+
+// ---------------------------------------------------------------------------
+// Name / XML / app.json / file writing helpers
+// ---------------------------------------------------------------------------
+
+fn sanitize_name(title: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut clean = StrBuf::with_cap(title.len)
+  let mut i: usize = 0
+  while i < title.len {
+    let b = title[i]
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 32 || b == 45 || b == 95 {
+      clean.push_byte(b)
+    }
+    i = i + 1
+  }
+  let tr = str_trim(clean.as_slice())
+  let res = if tr.len == 0 { mc::sb_of("MoteApp") } else { mc::sb_of(tr) }
+  clean.free()
+  res
+}
+
+fn strip_spaces(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(s.len)
+  let mut i: usize = 0
+  while i < s.len { if s[i] != 32 { o.push_byte(s[i]) }; i = i + 1 }
+  if o.len() == 0 { o.push_str("MoteApp") }
+  o
+}
+
+fn slug_of_with_default(title: Slice<u8>, def: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(title.len)
+  let mut i: usize = 0
+  while i < title.len {
+    let b = title[i]
+    if b >= 65 && b <= 90 { o.push_byte(b + 32) }
+    else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { o.push_byte(b) }
+    else { o.push_byte(45) }
+    i = i + 1
+  }
+  let sl = o.as_slice()
+  let mut lo: usize = 0; let mut hi = sl.len
+  while lo < hi && lo < sl.len && sl[lo] == 45 { lo = lo + 1 }
+  while hi > lo {
+    let hm1 = hi - 1
+    if hm1 < sl.len && sl[hm1] == 45 { hi = hm1 } else { break }
+  }
+  let res = if lo < hi && hi <= sl.len { mc::sb_of(sl[lo..hi]) } else { mc::sb_of(def) }
+  o.free()
+  res
+}
+
+fn bundle_id(title: Slice<u8>, cfg: DesktopConfig) -> StrBuf with { Alloc } {
+  if cfg.has_identifier { return mc::sb_of(cfg.identifier.as_slice()) }
+  let sl = slug_of_with_default(title, "app")
+  let mut o = StrBuf::new(); o.push_str("dev.mote."); o.push_str(sl.as_slice()); sl.free(); o
+}
+
+fn xml_esc(s: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::with_cap(s.len)
+  let mut i: usize = 0
+  while i < s.len {
+    let b = s[i]
+    if b == 38 { o.push_str("&amp;") }
+    else if b == 60 { o.push_str("&lt;") }
+    else if b == 62 { o.push_str("&gt;") }
+    else if b == 34 { o.push_str("&quot;") }
+    else { o.push_byte(b) }
+    i = i + 1
+  }
+  o
+}
+
+fn build_app_json(title: Slice<u8>, id: Slice<u8>, cfg: DesktopConfig, has_remote: bool, remote: Slice<u8>) -> StrBuf with { Alloc } {
+  let mut o = StrBuf::new()
+  o.push_str("{\"title\":"); dg::push_json_str(inout o, title)
+  o.push_str(",\"appId\":"); dg::push_json_str(inout o, id)
+  o.push_str(",\"version\":"); dg::push_json_str(inout o, cfg.version.as_slice())
+  o.push_str(",\"width\":"); o.push_u64(cfg.width as u64)
+  o.push_str(",\"height\":"); o.push_u64(cfg.height as u64)
+  o.push_str(",\"minWidth\":"); o.push_u64(cfg.min_width as u64)
+  o.push_str(",\"minHeight\":"); o.push_u64(cfg.min_height as u64)
+  o.push_str(",\"titlebar\":"); dg::push_json_str(inout o, cfg.titlebar.as_slice())
+  o.push_str(",\"vibrancy\":"); dg::push_json_str(inout o, cfg.vibrancy.as_slice())
+  if has_remote { o.push_str(",\"remote\":"); dg::push_json_str(inout o, remote) }
+  if cfg.has_update_url { o.push_str(",\"updateUrl\":"); dg::push_json_str(inout o, cfg.update_url.as_slice()) }
+  if cfg.has_update_pubkey { o.push_str(",\"updatePubkey\":"); dg::push_json_str(inout o, cfg.update_pubkey.as_slice()) }
+  o.push_str("}\n")
+  o
+}
+
+fn copy_file_bytes(src: Slice<u8>, dst: Slice<u8>) -> i32 with { Alloc, Fs, Ffi } {
+  match read_file(src) {
+    Ok(b) => {
+      let failed = match write_file(dst, b.as_slice()) { Ok(_) => 0, Err(e) => e }
+      b.free()
+      failed
+    }
+    Err(e) => e,
+  }
+}
+
+/// What Debian calls the machine the Linux program at `path` is for (x86-64 where there is none yet).
+fn deb_arch(path: Slice<u8>) -> Slice<u8> with { Alloc, Fs, Ffi } {
+  let mut arm = false
+  match read_file(path) {
+    Ok(b) => { if b.len > 19 { arm = b[0] == 127 && b[18] == 183 && b[19] == 0 }; b.free() }
+    Err(_) => {}
+  }
+  if arm { "arm64" } else { "amd64" }
+}
+
+fn pkg_why(what: Slice<u8>, path: Slice<u8>, code: i32) -> PackageRes with { Alloc, Ffi } {
+  let m = wy::why_of(what, path, code)
+  let r = pkg_err(m.as_slice()); m.free()
+  r
+}
+
+fn find_icon_idx(web_files: Slice<WebFile>) -> i64 {
+  let mut i: usize = 0
+  while i < web_files.len {
+    if dg::slice_eq(web_files[i].name.as_slice(), "icon-512.png") { return i as i64 }
+    i = i + 1
+  }
+  i = 0
+  while i < web_files.len {
+    if dg::slice_eq(web_files[i].name.as_slice(), "icon.png") { return i as i64 }
+    i = i + 1
+  }
+  -1
+}
+
+pub linear struct HostBundle {
+  pub has_host: bool,
+  pub host_js: StrBuf,
+  pub has_map: bool,
+  pub host_map: StrBuf,
+}
+
+impl HostBundle {
+  pub fn drop(move self) with { Alloc } {
+    self.host_js.free()
+    self.host_map.free()
+  }
+}
+
+fn write_web_and_host(
+  web_dir: Slice<u8>, desktop_dir: Slice<u8>, web_files: Slice<WebFile>,
+  host: HostBundle, standalone: bool, target_is_windows: bool,
+) -> StrBuf with { Alloc, Fs, Env, Ffi } {
+  match mkdir_all(web_dir) { Ok(_) => {}, Err(e) => { return wy::why_of("can't create ", web_dir, e) } }
+  let mut i: usize = 0
+  while i < web_files.len {
+    let nm = web_files[i].name.as_slice()
+    if !str_starts_with(nm, "server/") && !dg::slice_eq(nm, "sw.js") {
+      let dst = path_join(web_dir, nm)
+      let par = path_parent(dst.as_slice())
+      if par.len > 0 {
+        match mkdir_all(par) { Ok(_) => {}, Err(e) => { let m = wy::why_of("can't create ", par, e); dst.free(); return m } }
+      }
+      match write_file(dst.as_slice(), web_files[i].bytes.as_slice()) {
+        Ok(_) => {}
+        Err(e) => { let m = wy::why_of("can't write ", dst.as_slice(), e); dst.free(); return m }
+      }
+      dst.free()
+    }
+    i = i + 1
+  }
+  if host.has_host {
+    match mkdir_all(desktop_dir) { Ok(_) => {}, Err(e) => { return wy::why_of("can't create ", desktop_dir, e) } }
+    let js_path = path_join(desktop_dir, "host.js")
+    match write_file(js_path.as_slice(), host.host_js.as_slice()) {
+      Ok(_) => {}
+      Err(e) => { let m = wy::why_of("can't write ", js_path.as_slice(), e); js_path.free(); return m }
+    }
+    if host.has_map {
+      let mp = path_join(desktop_dir, "host.js.map")
+      let _ = write_file(mp.as_slice(), host.host_map.as_slice())
+      mp.free()
+    }
+    if standalone {
+      let bin_out = path_join(desktop_dir, if target_is_windows { "host.exe" } else { "host" })
+      let mut cmd = Command::new("bun")
+      cmd.arg("build"); cmd.arg("--compile"); cmd.arg(js_path.as_slice()); cmd.arg("--outfile"); cmd.arg(bin_out.as_slice())
+      let st = wy::status_of(cmd, "bun"); cmd.drop(); bin_out.free()
+      let ok = match st {
+        Ok(c) => c == 0,
+        Err(e) => { js_path.free(); return wy::why_of("`bun build --compile` failed to start", "", e) }
+      }
+      if !ok { js_path.free(); return mc::sb_of("`bun build --compile` failed while building standalone desktop host") }
+      let _ = remove_file(js_path.as_slice())
+    }
+    js_path.free()
+  }
+  StrBuf::new()
+}
+
+// ---------------------------------------------------------------------------
+// macOS / Windows / Linux packagers
+// ---------------------------------------------------------------------------
+
+pub fn package_macos(
+  out: Slice<u8>, title: Slice<u8>, web_files: Slice<WebFile>,
+  host: HostBundle, cfg: DesktopConfig, opts: PackageOpts,
+) -> PackageRes with { Alloc, Fs, Env, Ffi } {
+  let mut shell = StrBuf::new()
+  let mut shell_err = StrBuf::new()
+  let mut got_shell = false
+  match find_shell() {
+    Ok(p) => { shell.push_str(p.as_slice()); p.free(); got_shell = true }
+    Err(e) => { shell_err.push_str(e.as_slice()); e.free() }
+  }
+  defer { shell.free(); shell_err.free() }
+  if !got_shell { return pkg_err(shell_err.as_slice()) }
+  let app_name = sanitize_name(title); defer { app_name.free() }
+  let exec_name = strip_spaces(app_name.as_slice()); defer { exec_name.free() }
+  let mut bname = StrBuf::new(); bname.push_str(app_name.as_slice()); bname.push_str(".app")
+  let bundle = path_join(out, bname.as_slice()); bname.free()
+  let contents = path_join(bundle.as_slice(), "Contents"); defer { contents.free() }
+  let macos_dir = path_join(contents.as_slice(), "MacOS"); defer { macos_dir.free() }
+  let resources = path_join(contents.as_slice(), "Resources"); defer { resources.free() }
+  let web_dir = path_join(resources.as_slice(), "web"); defer { web_dir.free() }
+  let desktop_dir = path_join(resources.as_slice(), "desktop"); defer { desktop_dir.free() }
+
+  if exists(bundle.as_slice()) { let _ = remove_dir_all(bundle.as_slice()) }
+  match mkdir_all(macos_dir.as_slice()) { Ok(_) => {}, Err(e) => { let r = pkg_why("can't create ", bundle.as_slice(), e); bundle.free(); return r } }
+  match mkdir_all(web_dir.as_slice()) { Ok(_) => {}, Err(e) => { let r = pkg_why("can't create ", bundle.as_slice(), e); bundle.free(); return r } }
+
+  let bin_dst = path_join(macos_dir.as_slice(), exec_name.as_slice())
+  let cp_e = copy_file_bytes(shell.as_slice(), bin_dst.as_slice())
+  if cp_e != 0 { let r = pkg_why("can't copy desktop shell to ", bin_dst.as_slice(), cp_e); bin_dst.free(); bundle.free(); return r }
+  set_exec_755(bin_dst.as_slice()); bin_dst.free()
+
+  let id = bundle_id(title, cfg); defer { id.free() }
+  let mut has_icon = false
+  let icon_i = find_icon_idx(web_files)
+  if icon_i >= 0 {
+    let iu = icon_i as usize
+    if iu < web_files.len {
+      let png = web_files[iu].bytes.as_slice()
+      let chunk_len = (png.len + 8) as u32
+      let total_len = chunk_len + 8
+      let mut icns = BufU8::with_cap(png.len + 16)
+      icns.extend_slice("icns")
+      icns.push(((total_len >> 24) & 255) as u8); icns.push(((total_len >> 16) & 255) as u8)
+      icns.push(((total_len >> 8) & 255) as u8); icns.push((total_len & 255) as u8)
+      icns.extend_slice("ic09")
+      icns.push(((chunk_len >> 24) & 255) as u8); icns.push(((chunk_len >> 16) & 255) as u8)
+      icns.push(((chunk_len >> 8) & 255) as u8); icns.push((chunk_len & 255) as u8)
+      icns.extend_slice(png)
+      let ipath = path_join(resources.as_slice(), "AppIcon.icns")
+      has_icon = match write_file(ipath.as_slice(), icns.as_slice()) { Ok(_) => true, Err(_) => false }
+      ipath.free(); icns.free()
+    }
+  }
+
+  let xn = xml_esc(title); let xe = xml_esc(exec_name.as_slice()); let xi = xml_esc(id.as_slice()); let xv = xml_esc(cfg.version.as_slice())
+  let mut plist = StrBuf::new()
+  plist.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n")
+  plist.push_str("  <key>CFBundleName</key>\n  <string>"); plist.push_str(xn.as_slice()); plist.push_str("</string>\n")
+  plist.push_str("  <key>CFBundleDisplayName</key>\n  <string>"); plist.push_str(xn.as_slice()); plist.push_str("</string>\n")
+  plist.push_str("  <key>CFBundleExecutable</key>\n  <string>"); plist.push_str(xe.as_slice()); plist.push_str("</string>\n")
+  plist.push_str("  <key>CFBundleIdentifier</key>\n  <string>"); plist.push_str(xi.as_slice()); plist.push_str("</string>\n")
+  if has_icon { plist.push_str("  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>\n") }
+  if cfg.has_scheme {
+    let xsc = xml_esc(cfg.scheme.as_slice())
+    plist.push_str("  <key>CFBundleURLTypes</key>\n  <array>\n    <dict>\n      <key>CFBundleURLName</key>\n      <string>"); plist.push_str(xi.as_slice())
+    plist.push_str("</string>\n      <key>CFBundleURLSchemes</key>\n      <array>\n        <string>"); plist.push_str(xsc.as_slice())
+    plist.push_str("</string>\n      </array>\n    </dict>\n  </array>\n"); xsc.free()
+  }
+  plist.push_str("  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n  <key>CFBundleShortVersionString</key>\n  <string>")
+  plist.push_str(xv.as_slice()); plist.push_str("</string>\n  <key>CFBundleVersion</key>\n  <string>"); plist.push_str(xv.as_slice())
+  plist.push_str("</string>\n  <key>NSHighResolutionCapable</key>\n  <true/>\n  <key>NSAppTransportSecurity</key>\n  <dict>\n    <key>NSAllowsLocalNetworking</key>\n    <true/>\n  </dict>\n</dict>\n</plist>\n")
+  xn.free(); xe.free(); xi.free(); xv.free()
+  let pp = path_join(contents.as_slice(), "Info.plist")
+  let pl_ok = match write_file(pp.as_slice(), plist.as_slice()) { Ok(_) => 0, Err(e) => e }
+  pp.free(); plist.free()
+  if pl_ok != 0 { bundle.free(); return pkg_why("can't write Info.plist", "", pl_ok) }
+
+  let aj_s = build_app_json(title, id.as_slice(), cfg, opts.has_remote, opts.remote.as_slice())
+  let aj_p = path_join(resources.as_slice(), "app.json")
+  let aj_ok = match write_file(aj_p.as_slice(), aj_s.as_slice()) { Ok(_) => 0, Err(e) => e }
+  aj_p.free(); aj_s.free()
+  if aj_ok != 0 { bundle.free(); return pkg_why("can't write app.json", "", aj_ok) }
+
+  let we = write_web_and_host(web_dir.as_slice(), desktop_dir.as_slice(), web_files, host, opts.standalone, false)
+  if we.len() > 0 { let r = pkg_err(we.as_slice()); we.free(); bundle.free(); return r }
+  we.free()
+
+  let mut notes = Buf<StrBuf>::new()
+  let mut ln = StrBuf::new(); ln.push_str("launch it with: open "); ln.push_str(bundle.as_slice()); notes.push(move ln)
+
+  let has_sign = opts.has_sign || cfg.has_sign_identity
+  let sign_id = if opts.has_sign { opts.sign.as_slice() } else { cfg.sign_identity.as_slice() }
+  if has_sign {
+    let mut cmd = Command::new("codesign")
+    cmd.arg("--deep"); cmd.arg("--force"); cmd.arg("--options"); cmd.arg("runtime"); cmd.arg("--sign"); cmd.arg(sign_id)
+    if !dg::slice_eq(sign_id, "-") { cmd.arg("--timestamp") }
+    if cfg.has_entitlements { cmd.arg("--entitlements"); cmd.arg(cfg.entitlements.as_slice()) }
+    cmd.arg(bundle.as_slice())
+    let st = wy::status_of(cmd, "codesign"); cmd.drop()
+    let ok = match st {
+      Ok(c) => c == 0,
+      Err(e) => { notes.free(); bundle.free(); return pkg_why("`codesign` failed to start", "", e) }
+    }
+    if !ok {
+      let mut cm = StrBuf::new(); cm.push_str("`codesign` failed for identity `"); cm.push_str(sign_id); cm.push_byte(96)
+      let r = pkg_err(cm.as_slice()); cm.free(); notes.free(); bundle.free(); return r
+    }
+    let mut sn = StrBuf::new(); sn.push_str("code-signed with identity `"); sn.push_str(sign_id); sn.push_byte(96); notes.push(move sn)
+  }
+
+  if opts.dmg {
+    let mut dn = StrBuf::new(); dn.push_str(app_name.as_slice()); dn.push_byte(45); dn.push_str(cfg.version.as_slice()); dn.push_str(".dmg")
+    let dmg_path = path_join(out, dn.as_slice()); dn.free()
+    let stage = path_join(out, ".dmg-stage")
+    let _ = remove_dir_all(stage.as_slice()); let _ = remove_file(dmg_path.as_slice())
+    match mkdir_all(stage.as_slice()) {
+      Ok(_) => {}
+      Err(e) => { dmg_path.free(); stage.free(); notes.free(); bundle.free(); return pkg_why("can't create dmg staging dir", "", e) }
+    }
+    let mut dst_app_n = StrBuf::new(); dst_app_n.push_str(app_name.as_slice()); dst_app_n.push_str(".app")
+    let dst_app = path_join(stage.as_slice(), dst_app_n.as_slice()); dst_app_n.free()
+    let mut cp = Command::new("cp"); cp.arg("-R"); cp.arg(bundle.as_slice()); cp.arg(dst_app.as_slice())
+    let mut no: i32 = 0
+    let cp_ok = match wy::status_of(cp, "cp") { Ok(c) => c == 0, Err(e) => { no = e; false } }
+    cp.drop(); dst_app.free()
+    if no != 0 { dmg_path.free(); stage.free(); notes.free(); bundle.free(); return pkg_why("failed to stage .app for .dmg", "", no) }
+    if !cp_ok { let _ = remove_dir_all(stage.as_slice()); dmg_path.free(); stage.free(); notes.free(); bundle.free(); return pkg_err("copying .app into .dmg staging failed") }
+    let apps_link = path_join(stage.as_slice(), "Applications")
+    make_symlink("/Applications", apps_link.as_slice()); apps_link.free()
+    let mut hdi = Command::new("hdiutil")
+    hdi.arg("create"); hdi.arg("-volname"); hdi.arg(title); hdi.arg("-srcfolder"); hdi.arg(stage.as_slice())
+    hdi.arg("-ov"); hdi.arg("-format"); hdi.arg("UDZO"); hdi.arg(dmg_path.as_slice())
+    let hdi_ok = match wy::status_of(hdi, "hdiutil") { Ok(c) => c == 0, Err(e) => { no = e; false } }
+    hdi.drop()
+    if no != 0 { dmg_path.free(); stage.free(); notes.free(); bundle.free(); return pkg_why("`hdiutil` failed to start", "", no) }
+    let _ = remove_dir_all(stage.as_slice()); stage.free()
+    if !hdi_ok { dmg_path.free(); notes.free(); bundle.free(); return pkg_err("`hdiutil create` failed while building .dmg") }
+    if has_sign && !dg::slice_eq(sign_id, "-") {
+      let mut cs = Command::new("codesign")
+      cs.arg("--force"); cs.arg("--timestamp"); cs.arg("--sign"); cs.arg(sign_id); cs.arg(dmg_path.as_slice())
+      let _ = cs.status(); cs.drop()
+    }
+    let mut dmgn = StrBuf::new(); dmgn.push_str("disk image: "); dmgn.push_str(dmg_path.as_slice()); notes.push(move dmgn)
+    if opts.has_notarize {
+      let mut nt = Command::new("xcrun")
+      nt.arg("notarytool"); nt.arg("submit"); nt.arg(dmg_path.as_slice()); nt.arg("--keychain-profile"); nt.arg(opts.notarize.as_slice()); nt.arg("--wait")
+      let nt_ok = match wy::status_of(nt, "xcrun") { Ok(c) => c == 0, Err(e) => { no = e; false } }
+      nt.drop()
+      if no != 0 { dmg_path.free(); notes.free(); bundle.free(); return pkg_why("`xcrun notarytool` failed to start", "", no) }
+      if !nt_ok {
+        let mut nm = StrBuf::new(); nm.push_str("notarization failed for keychain profile `"); nm.push_str(opts.notarize.as_slice()); nm.push_byte(96)
+        let r = pkg_err(nm.as_slice()); nm.free(); dmg_path.free(); notes.free(); bundle.free(); return r
+      }
+      let mut stp = Command::new("xcrun"); stp.arg("stapler"); stp.arg("staple"); stp.arg(dmg_path.as_slice())
+      let _ = stp.status(); stp.drop()
+      let mut nn = StrBuf::new(); nn.push_str("notarized & stapled via profile `"); nn.push_str(opts.notarize.as_slice()); nn.push_byte(96); notes.push(move nn)
+    }
+    dmg_path.free()
+  }
+
+  PackageRes { ok: true, path: bundle, notes: notes, err: StrBuf::new() }
+}
+
+/// The Windows shell there is to put in an app, or nothing: the one of `MOTE_DESKTOP_WIN_BIN`, and on Windows its own.
+fn windows_shell() -> StrBuf with { Alloc, Fs, Env, Ffi } {
+  match env_get("MOTE_DESKTOP_WIN_BIN") {
+    Some(p) => { if is_file(p.as_slice()) { return p }; p.free() }
+    None => {}
+  }
+  own_windows_shell()
+}
+
+@cfg("!windows")
+fn own_windows_shell() -> StrBuf with { Alloc, Fs, Env, Ffi } { StrBuf::new() }
+
+@cfg(windows)
+fn own_windows_shell() -> StrBuf with { Alloc, Fs, Env, Ffi } {
+  match find_shell() { Ok(p) => p, Err(e) => { e.free(); StrBuf::new() } }
+}
+
+pub fn package_windows(
+  out: Slice<u8>, title: Slice<u8>, web_files: Slice<WebFile>,
+  host: HostBundle, cfg: DesktopConfig, opts: PackageOpts,
+) -> PackageRes with { Alloc, Fs, Env, Ffi } {
+  let app_name = sanitize_name(title); defer { app_name.free() }
+  let exec_name = strip_spaces(app_name.as_slice()); defer { exec_name.free() }
+  let id = bundle_id(title, cfg); defer { id.free() }
+  let mut rname = StrBuf::new(); rname.push_str(app_name.as_slice()); rname.push_str("-windows")
+  let root = path_join(out, rname.as_slice()); rname.free()
+  let resources = path_join(root.as_slice(), "resources"); defer { resources.free() }
+  let web_dir = path_join(resources.as_slice(), "web"); defer { web_dir.free() }
+  let desktop_dir = path_join(resources.as_slice(), "desktop"); defer { desktop_dir.free() }
+
+  if exists(root.as_slice()) { let _ = remove_dir_all(root.as_slice()) }
+  match mkdir_all(web_dir.as_slice()) { Ok(_) => {}, Err(e) => { let r = pkg_why("can't create ", root.as_slice(), e); root.free(); return r } }
+
+  let mut notes = Buf<StrBuf>::new()
+  let mut copied_shell = false
+  let win_bin = windows_shell()
+  if win_bin.len() > 0 {
+    let mut ename = StrBuf::new(); ename.push_str(exec_name.as_slice()); ename.push_str(".exe")
+    let exe_dst = path_join(root.as_slice(), ename.as_slice()); ename.free()
+    let wc = copy_file_bytes(win_bin.as_slice(), exe_dst.as_slice())
+    if wc != 0 { exe_dst.free(); win_bin.free(); notes.free(); root.free(); return pkg_why("can't copy Windows shell", "", wc) }
+    let mut n = StrBuf::new(); n.push_str("executable: "); n.push_str(exe_dst.as_slice()); notes.push(move n)
+    copied_shell = true
+    exe_dst.free()
+  }
+  win_bin.free()
+  if !copied_shell {
+    let mut n = StrBuf::new()
+    n.push_str("cross-staged on non-Windows host: copy `mote-desktop.exe` to "); n.push_str(root.as_slice())
+    n.push_byte(47); n.push_str(exec_name.as_slice()); n.push_str(".exe (or set MOTE_DESKTOP_WIN_BIN)")
+    notes.push(move n)
+  }
+
+  let aj_s = build_app_json(title, id.as_slice(), cfg, opts.has_remote, opts.remote.as_slice())
+  let aj_p = path_join(resources.as_slice(), "app.json")
+  let aj_p_e = match write_file(aj_p.as_slice(), aj_s.as_slice()) { Ok(_) => 0, Err(e) => e }
+  aj_p.free(); aj_s.free()
+  if aj_p_e != 0 { notes.free(); root.free(); return pkg_why("can't write app.json", "", aj_p_e) }
+  let we = write_web_and_host(web_dir.as_slice(), desktop_dir.as_slice(), web_files, host, opts.standalone, true)
+  if we.len() > 0 { let r = pkg_err(we.as_slice()); we.free(); notes.free(); root.free(); return r }
+  we.free()
+
+  let mut nsi = StrBuf::new()
+  nsi.push_str("!define APP_NAME \""); nsi.push_str(title); nsi.push_str("\"\n!define EXEC_NAME \""); nsi.push_str(exec_name.as_slice())
+  nsi.push_str(".exe\"\n!define VERSION \""); nsi.push_str(cfg.version.as_slice()); nsi.push_str("\"\nName \"${APP_NAME}\"\nOutFile \"")
+  nsi.push_str(app_name.as_slice()); nsi.push_str("-${VERSION}-setup.exe\"\nInstallDir \"$LOCALAPPDATA\\Programs\\")
+  nsi.push_str(app_name.as_slice()); nsi.push_str("\"\nRequestExecutionLevel user\nSection \"Install\"\n  SetOutPath \"$INSTDIR\"\n  File /r \"*.*\"\n  CreateShortcut \"$SMPROGRAMS\\${APP_NAME}.lnk\" \"$INSTDIR\\${EXEC_NAME}\"\n")
+  if cfg.has_scheme {
+    nsi.push_str("  WriteRegStr HKCU \"Software\\Classes\\"); nsi.push_str(cfg.scheme.as_slice()); nsi.push_str("\" \"\" \"URL:"); nsi.push_str(title); nsi.push_str(" Protocol\"\n")
+    nsi.push_str("  WriteRegStr HKCU \"Software\\Classes\\"); nsi.push_str(cfg.scheme.as_slice()); nsi.push_str("\" \"URL Protocol\" \"\"\n")
+    nsi.push_str("  WriteRegStr HKCU \"Software\\Classes\\"); nsi.push_str(cfg.scheme.as_slice()); nsi.push_str("\\shell\\open\\command\" \"\" '\"$INSTDIR\\"); nsi.push_str(exec_name.as_slice()); nsi.push_str(".exe\" \"%1\"'\n")
+  }
+  nsi.push_str("  WriteUninstaller \"$INSTDIR\\Uninstall.exe\"\nSectionEnd\nSection \"Uninstall\"\n  Delete \"$SMPROGRAMS\\${APP_NAME}.lnk\"\n  RMDir /r \"$INSTDIR\"\nSectionEnd\n")
+  let np = path_join(root.as_slice(), "installer.nsi")
+  let np_e = match write_file(np.as_slice(), nsi.as_slice()) { Ok(_) => 0, Err(e) => e }
+  np.free(); nsi.free()
+  if np_e != 0 { notes.free(); root.free(); return pkg_why("can't write installer.nsi", "", np_e) }
+
+  let xi = xml_esc(id.as_slice()); let xv = xml_esc(cfg.version.as_slice()); let xn = xml_esc(title); let xe = xml_esc(exec_name.as_slice())
+  let mut appx = StrBuf::new()
+  appx.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\"\n         xmlns:uap=\"http://schemas.microsoft.com/appx/manifest/uap/windows10\"\n         xmlns:rescap=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities\">\n  <Identity Name=\"")
+  appx.push_str(xi.as_slice()); appx.push_str("\" Publisher=\"CN=Mote\" Version=\""); appx.push_str(xv.as_slice()); appx.push_str(".0\" />\n  <Properties>\n    <DisplayName>")
+  appx.push_str(xn.as_slice()); appx.push_str("</DisplayName>\n    <PublisherDisplayName>Mote</PublisherDisplayName>\n    <Logo>resources\\web\\icon.png</Logo>\n  </Properties>\n  <Resources><Resource Language=\"en-us\" /></Resources>\n  <Dependencies><TargetDeviceFamily Name=\"Windows.Desktop\" MinVersion=\"10.0.19041.0\" MaxVersionTested=\"10.0.26100.0\" /></Dependencies>\n  <Capabilities><rescap:Capability Name=\"runFullTrust\" /></Capabilities>\n  <Applications>\n    <Application Id=\"App\" Executable=\"")
+  appx.push_str(xe.as_slice()); appx.push_str(".exe\" EntryPoint=\"Windows.FullTrustApplication\">\n      <uap:VisualElements DisplayName=\"")
+  appx.push_str(xn.as_slice()); appx.push_str("\" Description=\""); appx.push_str(xn.as_slice()); appx.push_str("\" BackgroundColor=\"transparent\" Square150x150Logo=\"resources\\web\\icon.png\" Square44x44Logo=\"resources\\web\\icon.png\" />\n    </Application>\n  </Applications>\n</Package>\n")
+  xi.free(); xv.free(); xn.free(); xe.free()
+  let ap = path_join(root.as_slice(), "AppxManifest.xml")
+  let ap_e = match write_file(ap.as_slice(), appx.as_slice()) { Ok(_) => 0, Err(e) => e }
+  ap.free(); appx.free()
+  if ap_e != 0 { notes.free(); root.free(); return pkg_why("can't write AppxManifest.xml", "", ap_e) }
+  notes.push(mc::sb_of("installer scripts: installer.nsi (NSIS) and AppxManifest.xml (MSIX)"))
+  PackageRes { ok: true, path: root, notes: notes, err: StrBuf::new() }
+}
+
+pub fn package_linux(
+  out: Slice<u8>, title: Slice<u8>, web_files: Slice<WebFile>,
+  host: HostBundle, cfg: DesktopConfig, opts: PackageOpts,
+) -> PackageRes with { Alloc, Fs, Env, Ffi } {
+  let app_name = sanitize_name(title); defer { app_name.free() }
+  let slug = slug_of_with_default(title, "mote-app"); defer { slug.free() }
+  let id = bundle_id(title, cfg); defer { id.free() }
+  let mut ad_n = StrBuf::new(); ad_n.push_str(app_name.as_slice()); ad_n.push_str(".AppDir")
+  let appdir = path_join(out, ad_n.as_slice()); ad_n.free()
+  let usr_bin = path_join(appdir.as_slice(), "usr/bin"); defer { usr_bin.free() }
+  let mut sh_rel = StrBuf::new(); sh_rel.push_str("usr/share/"); sh_rel.push_str(slug.as_slice())
+  let share = path_join(appdir.as_slice(), sh_rel.as_slice()); sh_rel.free(); defer { share.free() }
+  let web_dir = path_join(share.as_slice(), "web"); defer { web_dir.free() }
+  let desktop_dir = path_join(share.as_slice(), "desktop"); defer { desktop_dir.free() }
+
+  if exists(appdir.as_slice()) { let _ = remove_dir_all(appdir.as_slice()) }
+  match mkdir_all(usr_bin.as_slice()) { Ok(_) => {}, Err(e) => { let r = pkg_why("can't create ", appdir.as_slice(), e); appdir.free(); return r } }
+  match mkdir_all(web_dir.as_slice()) { Ok(_) => {}, Err(e) => { let r = pkg_why("can't create ", appdir.as_slice(), e); appdir.free(); return r } }
+
+  let mut notes = Buf<StrBuf>::new()
+  let mut shell_path = StrBuf::new()
+  match env_get("MOTE_DESKTOP_LINUX_BIN") {
+    Some(lp) => { if is_file(lp.as_slice()) { shell_path.push_str(lp.as_slice()) }; lp.free() }
+    None => {}
+  }
+  if shell_path.len() == 0 && !Os.is_macos() {
+    match find_shell() { Ok(p) => { shell_path.push_str(p.as_slice()); p.free() }, Err(e) => { e.free() } }
+  }
+  let arch = deb_arch(shell_path.as_slice())
+  if shell_path.len() > 0 {
+    let bin_dst = path_join(usr_bin.as_slice(), slug.as_slice())
+    let lc = copy_file_bytes(shell_path.as_slice(), bin_dst.as_slice())
+    if lc != 0 { bin_dst.free(); shell_path.free(); notes.free(); appdir.free(); return pkg_why("can't copy Linux shell", "", lc) }
+    set_exec_755(bin_dst.as_slice())
+    bin_dst.free()
+  } else {
+    let mut n = StrBuf::new()
+    n.push_str("cross-staged on non-Linux host: copy Linux `mote-desktop` to "); n.push_str(appdir.as_slice())
+    n.push_str("/usr/bin/"); n.push_str(slug.as_slice()); n.push_str(" (or set MOTE_DESKTOP_LINUX_BIN)")
+    notes.push(move n)
+  }
+  shell_path.free()
+
+  let aj_s = build_app_json(title, id.as_slice(), cfg, opts.has_remote, opts.remote.as_slice())
+  let aj_p = path_join(share.as_slice(), "app.json")
+  let aj_p_e = match write_file(aj_p.as_slice(), aj_s.as_slice()) { Ok(_) => 0, Err(e) => e }
+  aj_p.free(); aj_s.free()
+  if aj_p_e != 0 { notes.free(); appdir.free(); return pkg_why("can't write app.json", "", aj_p_e) }
+  let we = write_web_and_host(web_dir.as_slice(), desktop_dir.as_slice(), web_files, host, opts.standalone, false)
+  if we.len() > 0 { let r = pkg_err(we.as_slice()); we.free(); notes.free(); appdir.free(); return r }
+  we.free()
+
+  let icon_i = find_icon_idx(web_files)
+  if icon_i >= 0 {
+    let iu = icon_i as usize
+    if iu < web_files.len {
+      let mut ipn = StrBuf::new(); ipn.push_str(slug.as_slice()); ipn.push_str(".png")
+      let p1 = path_join(appdir.as_slice(), ipn.as_slice()); ipn.free()
+      let p2 = path_join(appdir.as_slice(), ".DirIcon")
+      let _ = write_file(p1.as_slice(), web_files[iu].bytes.as_slice())
+      let _ = write_file(p2.as_slice(), web_files[iu].bytes.as_slice())
+      p1.free(); p2.free()
+    }
+  }
+
+  let mut de = StrBuf::new()
+  de.push_str("[Desktop Entry]\nType=Application\nName="); de.push_str(title)
+  de.push_str("\nExec="); de.push_str(slug.as_slice()); de.push_str(" %U\nIcon="); de.push_str(slug.as_slice())
+  de.push_str("\nCategories=Utility;\n")
+  if cfg.has_scheme { de.push_str("MimeType=x-scheme-handler/"); de.push_str(cfg.scheme.as_slice()); de.push_str(";\n") }
+  de.push_str("Terminal=false\n")
+  let mut dn = StrBuf::new(); dn.push_str(slug.as_slice()); dn.push_str(".desktop")
+  let dp = path_join(appdir.as_slice(), dn.as_slice()); dn.free()
+  let dp_e = match write_file(dp.as_slice(), de.as_slice()) { Ok(_) => 0, Err(e) => e }
+  dp.free(); de.free()
+  if dp_e != 0 { notes.free(); appdir.free(); return pkg_why("can't write .desktop entry", "", dp_e) }
+
+  let mut ar = StrBuf::new()
+  ar.push_str("#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/bin/"); ar.push_str(slug.as_slice()); ar.push_str("\" \"$@\"\n")
+  let arp = path_join(appdir.as_slice(), "AppRun")
+  let arp_e = match write_file(arp.as_slice(), ar.as_slice()) { Ok(_) => 0, Err(e) => e }
+  set_exec_755(arp.as_slice()); arp.free(); ar.free()
+  if arp_e != 0 { notes.free(); appdir.free(); return pkg_why("can't write AppRun", "", arp_e) }
+
+  let mut deb_n = StrBuf::new(); deb_n.push_str(slug.as_slice()); deb_n.push_byte(95); deb_n.push_str(cfg.version.as_slice()); deb_n.push_byte(95); deb_n.push_str(arch); deb_n.push_str("/DEBIAN")
+  let deb_dir = path_join(out, deb_n.as_slice()); deb_n.free()
+  let _ = mkdir_all(deb_dir.as_slice())
+  let mut ctrl = StrBuf::new()
+  ctrl.push_str("Package: "); ctrl.push_str(slug.as_slice()); ctrl.push_str("\nVersion: "); ctrl.push_str(cfg.version.as_slice())
+  ctrl.push_str("\nSection: utils\nPriority: optional\nArchitecture: "); ctrl.push_str(arch); ctrl.push_str("\nDepends: libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37\nMaintainer: ")
+  ctrl.push_str(title); ctrl.push_str("\nDescription: "); ctrl.push_str(title); ctrl.push_str(" (Mote native desktop application)\n")
+  let cp = path_join(deb_dir.as_slice(), "control")
+  let _ = write_file(cp.as_slice(), ctrl.as_slice()); cp.free(); ctrl.free(); deb_dir.free()
+
+  let mut ln = StrBuf::new(); ln.push_str("AppDir + .deb control written in "); ln.push_str(out); notes.push(move ln)
+
+  if !Os.is_macos() {
+    let mut ain = StrBuf::new(); ain.push_str(app_name.as_slice()); ain.push_byte(45); ain.push_str(cfg.version.as_slice()); ain.push_str(".AppImage")
+    let aip = path_join(out, ain.as_slice()); ain.free()
+    let mut cmd = Command::new("appimagetool"); cmd.arg(appdir.as_slice()); cmd.arg(aip.as_slice())
+    let ok = match wy::status_of(cmd, "appimagetool") { Ok(c) => c == 0, Err(_) => false }
+    cmd.drop()
+    if ok { let mut an = StrBuf::new(); an.push_str("AppImage: "); an.push_str(aip.as_slice()); notes.push(move an) }
+    aip.free()
+  }
+
+  PackageRes { ok: true, path: appdir, notes: notes, err: StrBuf::new() }
+}
+
+pub fn package_desktop(
+  entry: Slice<u8>, out: Slice<u8>, title: Slice<u8>, web_files: Slice<WebFile>,
+  host: HostBundle, opts: PackageOpts,
+) -> PackageRes with { Alloc, Fs, Env, Ffi } {
+  let cfg = load_config(entry)
+  defer { cfg.drop() }
+  let target = if opts.has_target { opts.target.as_slice() } else if Os.is_macos() { "macos" } else { "linux" }
+  if dg::slice_eq(target, "macos") || dg::slice_eq(target, "darwin") || dg::slice_eq(target, "mac") {
+    return package_macos(out, title, web_files, host, cfg, opts)
+  }
+  if dg::slice_eq(target, "windows") || dg::slice_eq(target, "win") || dg::slice_eq(target, "win32") {
+    return package_windows(out, title, web_files, host, cfg, opts)
+  }
+  if dg::slice_eq(target, "linux") {
+    return package_linux(out, title, web_files, host, cfg, opts)
+  }
+  let mut msg = StrBuf::new(); msg.push_str("unknown --target `"); msg.push_str(target); msg.push_str("` (use macos, windows, or linux)")
+  let r = pkg_err(msg.as_slice()); msg.free(); r
+}
+
+// ---------------------------------------------------------------------------
+// `run_sign_update`: Ed25519 keygen & signed `latest.json` via Bun WebCrypto
+// ---------------------------------------------------------------------------
+
+pub fn run_sign_update(args: Slice<StrBuf>) -> Result<bool, StrBuf> with { Alloc, Fs, Env, Ffi } {
+  let mut keygen = false
+  let mut has_arch = false; let mut archive = StrBuf::new()
+  let mut version = StrBuf::new(); let mut url = StrBuf::new()
+  let mut notes = StrBuf::new(); let mut key = StrBuf::new()
+  let mut has_out = false; let mut out_file = StrBuf::new()
+  defer { archive.free(); version.free(); url.free(); notes.free(); key.free(); out_file.free() }
+
+  let mut i: usize = 0
+  while i < args.len {
+    let a = args[i].as_slice()
+    if dg::slice_eq(a, "--keygen") { keygen = true; i = i + 1 }
+    else if dg::slice_eq(a, "--version") && i + 1 < args.len { version.clear(); version.push_str(args[i + 1].as_slice()); i = i + 2 }
+    else if dg::slice_eq(a, "--url") && i + 1 < args.len { url.clear(); url.push_str(args[i + 1].as_slice()); i = i + 2 }
+    else if dg::slice_eq(a, "--notes") && i + 1 < args.len { notes.clear(); notes.push_str(args[i + 1].as_slice()); i = i + 2 }
+    else if dg::slice_eq(a, "--key") && i + 1 < args.len { key.clear(); key.push_str(args[i + 1].as_slice()); i = i + 2 }
+    else if dg::slice_eq(a, "--out") && i + 1 < args.len { has_out = true; out_file.clear(); out_file.push_str(args[i + 1].as_slice()); i = i + 2 }
+    else if !str_starts_with(a, "-") && !has_arch { has_arch = true; archive.push_str(a); i = i + 1 }
+    else {
+      let mut msg = StrBuf::new(); msg.push_str("unknown argument `"); msg.push_str(a); msg.push_byte(96)
+      return Err(msg)
+    }
+  }
+
+  if keygen {
+    let js = "import crypto from \"node:crypto\";const{publicKey,privateKey}=crypto.generateKeyPairSync(\"ed25519\");const pubDer=publicKey.export({type:\"spki\",format:\"der\"});const privDer=privateKey.export({type:\"pkcs8\",format:\"der\"});console.log(JSON.stringify({public:pubDer.subarray(pubDer.length-32).toString(\"hex\"),private:privDer.subarray(privDer.length-32).toString(\"hex\")},null,2));"
+    let mut cmd = Command::new("bun"); cmd.arg("-e"); cmd.arg(js)
+    let res = wy::output_of(cmd, "bun"); cmd.drop()
+    match res {
+      Ok(o) => {
+        if o.status != 0 { let err = mc::sb_of(o.stderr.as_slice()); o.drop(); return Err(err) }
+        Fs.print_str(o.stdout.as_slice()); o.drop(); return Ok(true)
+      }
+      Err(e) => { return Err(wy::why_of("`bun` failed", "", e)) }
+    }
+  }
+
+  if !has_arch {
+    return Err(mc::sb_of("usage: mote sign-update --keygen\n       mote sign-update <archive.zip> --version 1.2.0 --url https://... --key <64-hex> [--notes ...] [--out latest.json]"))
+  }
+  if version.len() == 0 || url.len() == 0 || key.len() != 64 {
+    return Err(mc::sb_of("mote sign-update requires --version, --url, and --key (64-hex Ed25519 private seed)"))
+  }
+  let js = "import crypto from \"node:crypto\";import fs from \"node:fs\";const archive=process.env.MOTE_SU_ARCHIVE,version=process.env.MOTE_SU_VERSION,url=process.env.MOTE_SU_URL,notes=process.env.MOTE_SU_NOTES??\"\",seedHex=process.env.MOTE_SU_KEY,outFile=process.env.MOTE_SU_OUT??\"\";const bytes=fs.readFileSync(archive);const sha256=crypto.createHash(\"sha256\").update(bytes).digest(\"hex\");const pkcs8Prefix=Buffer.from(\"302e020100300506032b657004220420\",\"hex\");const keyObj=crypto.createPrivateKey({key:Buffer.concat([pkcs8Prefix,Buffer.from(seedHex,\"hex\")]),format:\"der\",type:\"pkcs8\"});const sig=crypto.sign(null,Buffer.from(`${version}\\n${url}\\n${sha256}\\n${notes}`,\"utf8\"),keyObj).toString(\"hex\");const manifest=JSON.stringify({version,url,sha256,notes,sig},null,2)+\"\\n\";if(outFile)fs.writeFileSync(outFile,manifest);else process.stdout.write(manifest);"
+  let mut cmd = Command::new("bun")
+  cmd.arg("-e"); cmd.arg(js)
+  cmd.env("MOTE_SU_ARCHIVE", archive.as_slice()); cmd.env("MOTE_SU_VERSION", version.as_slice())
+  cmd.env("MOTE_SU_URL", url.as_slice()); cmd.env("MOTE_SU_NOTES", notes.as_slice())
+  cmd.env("MOTE_SU_KEY", key.as_slice()); cmd.env("MOTE_SU_OUT", if has_out { out_file.as_slice() } else { "" })
+  let res = wy::output_of(cmd, "bun"); cmd.drop()
+  match res {
+    Ok(o) => {
+      if o.status != 0 { let err = mc::sb_of(o.stderr.as_slice()); o.drop(); return Err(err) }
+      if !has_out { Fs.print_str(o.stdout.as_slice()) }
+      else { Fs.print_str("wrote signed update manifest to "); Fs.print_str(out_file.as_slice()); Fs.print_str("\n") }
+      o.drop(); Ok(true)
+    }
+    Err(e) => Err(wy::why_of("`bun` failed", "", e)),
+  }
+}
+
+test "desktop_config_and_token" {
+  provide { Alloc, Fs, Clock, Env, Ffi } {
+    let tok = random_token()
+    defer { tok.free() }
+    check tok.len() == 64
+    let cfg = desktop_config_default()
+    defer { cfg.drop() }
+    let aj = build_app_json("My App", "dev.mote.my-app", cfg, false, "")
+    defer { aj.free() }
+    check str_contains(aj.as_slice(), "\"title\":\"My App\"")
+    check str_contains(aj.as_slice(), "\"vibrancy\":\"under-window\"")
+  }
+}

@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
 const root = resolve(import.meta.dir, "..");
-const mote = process.env.MOTE_BIN || join(root, "compiler/target/release/mote");
+const mote = process.env.MOTE_BIN || join(root, "build/mote");
 const entry = join(root, "tests/desktop/app.mote");
 const outDir = join(root, "tests/out/desktop_e2e");
 const dataDir = join(outDir, "host_data");
@@ -259,7 +259,7 @@ assert(bLin.status === 0, `linux desktop build failed: ${bLin.stderr}`);
 assert(existsSync(join(linOut, "DeskSmoke.AppDir/AppRun")), "Linux AppRun missing");
 assert(existsSync(join(linOut, "DeskSmoke.AppDir/desksmoke.desktop")), "Linux .desktop missing");
 assert(existsSync(join(linOut, "DeskSmoke.AppDir/usr/share/desksmoke/app.json")), "Linux app.json missing");
-assert(existsSync(join(linOut, "desksmoke_1.0.0_amd64/DEBIAN/control")), "Linux .deb control missing");
+assert(existsSync(join(linOut, `desksmoke_1.0.0_${process.platform === "linux" && process.arch === "arm64" ? "arm64" : "amd64"}/DEBIAN/control`)), "Linux .deb control missing");
 
 if (process.platform === "darwin") {
   const dmgOut = join(root, "tests/out/desktop_dmg");

@@ -1,0 +1,731 @@
+// compiler-fl/ty_files.fl — Files, CSV, and XLSX call/method typecheckers.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+use "model_core.fl" as mc
+use "listen.fl" as ls
+use "usage.fl" as ug
+use "words.fl" as wd
+use "ty_arena.fl" as ta
+use "ty_builtins.fl" as tb1
+use "ty_builtins2.fl" as tb2
+use "ty_core.fl" as tc
+use "ty_sub.fl" as tsub
+use "ty_hide.fl" as thide
+use "lit.fl" as lit
+
+pub struct MethodRes {
+  pub ty: u32,
+  pub waits: bool,
+}
+
+pub fn may_ty(inout ta: ta::TyArena, t: u32) -> u32 with { Alloc } {
+  if ta::ty_kind(ta, t) == ta::TK_UNKNOWN { ta::ty_opt_raw(inout ta, ta::TY_UNKNOWN) }
+  else { ta::ty_opt(inout ta, t) }
+}
+
+/// The whole number `eid` is, written out: -1 if it is none, or none that is whole.
+pub fn parse_pos_num(a: ast::AstArena, eid: u32) -> i64 {
+  let u = eid as usize
+  if u >= a.exprs.len || a.exprs[u].kind != ast::EX_NUM { return -1 }
+  lit::whole_of(ast::ast_slice(a, a.exprs[u].text))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Streaming files, zip, tar, screen.awake
+// ---------------------------------------------------------------------------
+
+pub const OPEN_FIX: Slice<u8> = "fs.open(\"cache/index.bin\")?, fs.open(picked)? (a file picked with {read: false}), fs.open(bytes)?"
+
+pub fn file_arg(inout c: tc::Checker, a: ast::AstArena, eid: u32, what: Slice<u8>, reader_too: bool, p: dg::Pos) with { Alloc } {
+  if eid == ast::NO_ID {
+    let mut msg = StrBuf::new(); msg.push_str(what); msg.push_str(" takes a file")
+    tc::c_err(inout c, p, "H064", msg.as_slice(), OPEN_FIX)
+    msg.free()
+    return
+  }
+  let t = tc::c_expr_ty(c, eid)
+  let k = ta::ty_kind(c.ta, t)
+  let fits = k == ta::TK_STR || k == ta::TK_BYTES || k == ta::TK_UNKNOWN
+    || (ta::is_picked(c.ta, t) && !c.server)
+    || (reader_too && ta::is_opened_reader(c.ta, t))
+  if !fits {
+    let sh = ta::ty_show(c.ta, t)
+    let mut msg = StrBuf::new()
+    msg.push_str(what); msg.push_str(" takes a path, a file picked unread")
+    if reader_too { msg.push_str(", a reader,") }
+    msg.push_str(" or bytes, and this is "); msg.push_str(sh.as_slice())
+    let mut has_data = false
+    if k == ta::TK_REC {
+      let fr = tc::c_fields(c, t)
+      let mut i: usize = 0
+      while i < fr.fs.len {
+        if dg::slice_eq(ta::ta_str(c.ta, fr.fs[i].name_off, fr.fs[i].name_len), "data") { has_data = true; break }
+        i = i + 1
+      }
+      fr.drop()
+    }
+    let fix = if has_data { "this file is read already: pick it with {read: false}, or hand over its `data`" } else { OPEN_FIX }
+    tc::c_err(inout c, tc::c_at(c, a, eid), "H064", msg.as_slice(), fix)
+    msg.free(); sh.free()
+  }
+}
+
+pub fn seal_key(inout c: tc::Checker, a: ast::AstArena, vid: u32, what: Slice<u8>) with { Alloc } {
+  let t = tc::c_expr_ty(c, vid)
+  let k = ta::ty_kind(c.ta, t)
+  let mut held = false
+  if k == ta::TK_REC {
+    let fr = tc::c_fields(c, t)
+    let mut i: usize = 0
+    while i < fr.fs.len {
+      if dg::slice_eq(ta::ta_str(c.ta, fr.fs[i].name_off, fr.fs[i].name_len), "$key") { held = true; break }
+      i = i + 1
+    }
+    fr.drop()
+  }
+  if !held && k != ta::TK_BYTES && k != ta::TK_UNKNOWN {
+    let sh = ta::ty_show(c.ta, t)
+    let mut msg = StrBuf::new()
+    msg.push_str(what); msg.push_str("'s `seal` is a key of 32 bytes, or what `crypto.aes.key` gave, and this is "); msg.push_str(sh.as_slice())
+    tc::c_err(inout c, tc::c_at(c, a, vid), "H064", msg.as_slice(), "{seal: crypto.aes.key(bytes.hex(secret(\"SPOOL_KEY\"))?)?}")
+    msg.free(); sh.free()
+  }
+}
+
+pub fn one_reader(inout c: tc::Checker, a: ast::AstArena, eid: u32, what: Slice<u8>, fix: Slice<u8>, p: dg::Pos) with { Alloc } {
+  if eid == ast::NO_ID {
+    let mut msg = StrBuf::new(); msg.push_str(what); msg.push_str(" takes a reader")
+    tc::c_err(inout c, p, "H064", msg.as_slice(), fix)
+    msg.free()
+    return
+  }
+  let t = tc::c_expr_ty(c, eid)
+  if !ta::is_opened_reader(c.ta, t) && ta::ty_kind(c.ta, t) != ta::TK_UNKNOWN {
+    let sh = ta::ty_show(c.ta, t)
+    let mut msg = StrBuf::new(); msg.push_str(what); msg.push_str(" takes a reader, and this is "); msg.push_str(sh.as_slice())
+    tc::c_err(inout c, tc::c_at(c, a, eid), "H064", msg.as_slice(), fix)
+    msg.free(); sh.free()
+  }
+}
+
+/// Returns `>= 0` (Type) if handled, `-1` otherwise.
+pub fn files_call(inout c: tc::Checker, a: ast::AstArena, g: Slice<u8>, m: Slice<u8>, args: ast::ListRef, p: dg::Pos) -> i64 with { Alloc } {
+  let len = args.len as usize
+  let a0 = if len >= 1 { ast::ast_id_at(a, args, 0) } else { ast::NO_ID }
+  let a1 = if len >= 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID }
+  if dg::slice_eq(g, "fs") && dg::slice_eq(m, "open") {
+    file_arg(inout c, a, a0, "`fs.open`", false, p)
+    if a1 != ast::NO_ID {
+      let fix = "fs.open(path, {seal: key})? reads a file fs.writer(path, {seal: key})? wrote"
+      let a1u = a1 as usize
+      if a1u < a.exprs.len && a.exprs[a1u].kind == ast::EX_OBJECT {
+        let fl = a.exprs[a1u].list
+        let mut has_seal = false
+        let mut i: usize = 0
+        while i < fl.len as usize {
+          let fi = (fl.off as usize) + i
+          if fi < a.obj_fields.len {
+            let k = ast::ast_slice(a, a.obj_fields[fi].key)
+            if dg::slice_eq(k, "seal") { has_seal = true; seal_key(inout c, a, a.obj_fields[fi].val, "`fs.open`") }
+            else {
+              let mut msg = StrBuf::new(); msg.push_str("`fs.open` has no choice `"); msg.push_str(k); msg.push_str("`: it has `seal`")
+              tc::c_err(inout c, p, "H413", msg.as_slice(), fix); msg.free()
+            }
+          }
+          i = i + 1
+        }
+        if !has_seal { tc::c_err(inout c, p, "H475", "`fs.open`'s choices say `seal`, written out", fix) }
+      } else {
+        tc::c_err(inout c, tc::c_at(c, a, a1), "H475", "`fs.open`'s choices are written out where it is called: `{seal: key}`", fix)
+      }
+    }
+    if len > 2 { tc::c_err(inout c, p, "H064", "`fs.open` takes one file, and perhaps {seal}", OPEN_FIX) }
+    let r = tb2::t_reader(inout c.ta)
+    return ta::ty_fail(inout c.ta, r) as i64
+  }
+  if dg::slice_eq(g, "fs") && dg::slice_eq(m, "writer") {
+    let fix = "fs.writer(\"cache/mail.bin\")?, or fs.writer(path, {append: true})? to go on at its end"
+    if a0 != ast::NO_ID { let _ = tsub::c_fit_pre(inout c, a, a0, ta::TY_STR, "the path `fs.writer` writes") }
+    else { tc::c_err(inout c, p, "H064", "`fs.writer` takes a path", fix) }
+    if a1 != ast::NO_ID {
+      let a1u = a1 as usize
+      if a1u < a.exprs.len && a.exprs[a1u].kind == ast::EX_OBJECT {
+        let fl = a.exprs[a1u].list
+        let mut has_seal = false
+        let mut has_append = false
+        let mut i: usize = 0
+        while i < fl.len as usize {
+          let fi = (fl.off as usize) + i
+          if fi < a.obj_fields.len {
+            let k = ast::ast_slice(a, a.obj_fields[fi].key)
+            if dg::slice_eq(k, "append") {
+              has_append = true
+              let _ = tsub::c_fit_pre(inout c, a, a.obj_fields[fi].val, ta::TY_BOOL, "whether `fs.writer` goes on at the file's end")
+            } else if dg::slice_eq(k, "seal") {
+              has_seal = true
+              seal_key(inout c, a, a.obj_fields[fi].val, "`fs.writer`")
+            } else {
+              let mut msg = StrBuf::new(); msg.push_str("`fs.writer` has no choice `"); msg.push_str(k); msg.push_str("`: it has `append` and `seal`")
+              tc::c_err(inout c, p, "H413", msg.as_slice(), fix); msg.free()
+            }
+          }
+          i = i + 1
+        }
+        if has_seal && has_append {
+          tc::c_err(inout c, p, "H476",
+            "a sealed file is written whole, from its start: `fs.writer` cannot append to one",
+            "fs.writer(path, {seal: key})? writes it afresh; to add to one, read it with fs.open(path, {seal: key})? and write a new one")
+        }
+      } else {
+        let t = tc::c_expr_ty(c, a1)
+        let mut has_seal_f = false
+        if ta::ty_kind(c.ta, t) == ta::TK_REC {
+          let fr = tc::c_fields(c, t)
+          let mut i: usize = 0
+          while i < fr.fs.len {
+            if dg::slice_eq(ta::ta_str(c.ta, fr.fs[i].name_off, fr.fs[i].name_len), "seal") { has_seal_f = true; break }
+            i = i + 1
+          }
+          fr.drop()
+        }
+        if has_seal_f {
+          tc::c_err(inout c, tc::c_at(c, a, a1), "H475", "`fs.writer`'s `seal` is written out where it is called: `{seal: key}`", "fs.writer(path, {seal: key})?")
+        } else {
+          let ob = ta::ty_opt(inout c.ta, ta::TY_BOOL)
+          let mut rb = ta::rb_new(); ta::rb_push(inout c.ta, inout rb, "append", ob)
+          let want = ta::rb_finish(inout c.ta, move rb)
+          let _ = tsub::c_fit_pre(inout c, a, a1, want, "the choices of `fs.writer`")
+        }
+      }
+    }
+    if len > 2 { tc::c_err(inout c, p, "H064", "`fs.writer` takes a path and its choices", fix) }
+    let w = tb2::t_writer(inout c.ta)
+    return ta::ty_fail(inout c.ta, w) as i64
+  }
+  if dg::slice_eq(g, "zip") && dg::slice_eq(m, "entries") {
+    file_arg(inout c, a, a0, "`zip.entries`", true, p)
+    if len > 1 { tc::c_err(inout c, p, "H064", "`zip.entries` takes one file", "") }
+    let ze = tb2::t_zip_entry(inout c.ta)
+    let arr = ta::ty_array(inout c.ta, ze)
+    return ta::ty_fail(inout c.ta, arr) as i64
+  }
+  if dg::slice_eq(g, "zip") && dg::slice_eq(m, "open") {
+    let fix = "zip.open(f, \"Takeout/Mail/All mail.mbox\")?, or zip.open(f, entry)? with an entry of zip.entries(f)?"
+    file_arg(inout c, a, a0, "`zip.open`", true, p)
+    if a1 != ast::NO_ID {
+      let t = tc::c_expr_ty(c, a1)
+      let ze = tb2::t_zip_entry(inout c.ta)
+      let k = ta::ty_kind(c.ta, t)
+      if k != ta::TK_STR && k != ta::TK_UNKNOWN && !tc::c_fits(c, t, ze) {
+        let sh = ta::ty_show(c.ta, t)
+        let mut msg = StrBuf::new(); msg.push_str("`zip.open` opens an entry by its name, or as `zip.entries` gave it, and this is "); msg.push_str(sh.as_slice())
+        tc::c_err(inout c, tc::c_at(c, a, a1), "H064", msg.as_slice(), fix)
+        msg.free(); sh.free()
+      }
+    } else { tc::c_err(inout c, p, "H064", "`zip.open` takes the archive and which entry", fix) }
+    if len > 2 { tc::c_err(inout c, p, "H064", "`zip.open` takes the archive and which entry", fix) }
+    let r = tb2::t_reader(inout c.ta)
+    return ta::ty_fail(inout c.ta, r) as i64
+  }
+  if dg::slice_eq(g, "zip") && dg::slice_eq(m, "gunzipStream") {
+    let fix = "zip.gunzipStream(fs.open(f)?)?: what the .gz holds, inflated as it is read"
+    one_reader(inout c, a, a0, "`zip.gunzipStream`", fix, p)
+    if len > 1 { tc::c_err(inout c, p, "H064", "`zip.gunzipStream` takes one reader", fix) }
+    let r = tb2::t_reader(inout c.ta)
+    return ta::ty_fail(inout c.ta, r) as i64
+  }
+  if dg::slice_eq(g, "tar") {
+    if dg::slice_eq(m, "entries") {
+      let fix = "tar.entries(zip.gunzipStream(fs.open(f)?)?)?, then t.next()? for each entry"
+      one_reader(inout c, a, a0, "`tar.entries`", fix, p)
+      if len > 1 { tc::c_err(inout c, p, "H064", "`tar.entries` takes one reader", fix) }
+      let tl = tb2::t_tar_list(inout c.ta)
+      return ta::ty_fail(inout c.ta, tl) as i64
+    }
+    let mut msg = StrBuf::new(); msg.push_str("tar has no `"); msg.push_str(m); msg.push_byte(96)
+    tc::c_err(inout c, p, "H063", msg.as_slice(), "tar has entries(reader)")
+    msg.free()
+    return ta::TY_UNKNOWN as i64
+  }
+  if dg::slice_eq(g, "screen") && dg::slice_eq(m, "awake") {
+    let fix = "screen.awake(true)? while the work goes on, screen.awake(false)? after"
+    if c.server { tc::c_err(inout c, p, "H411", "`screen.awake` keeps the person's screen on: it is the page's", fix) }
+    if len == 1 { let _ = tsub::c_fit_pre(inout c, a, a0, ta::TY_BOOL, "whether the screen is kept on") }
+    else { tc::c_err(inout c, p, "H411", "`screen.awake` takes true or false", fix) }
+    return ta::ty_fail(inout c.ta, ta::TY_NONE) as i64
+  }
+  -1
+}
+
+pub fn check_num_arg(inout c: tc::Checker, a: ast::AstArena, eid: u32, m: Slice<u8>, what: Slice<u8>, p: dg::Pos) with { Alloc } {
+  if eid != ast::NO_ID { let _ = tsub::c_fit_pre(inout c, a, eid, ta::TY_NUM, what) }
+  else {
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(m); msg.push_str("` takes "); msg.push_str(what)
+    tc::c_err(inout c, p, "H064", msg.as_slice(), ""); msg.free()
+  }
+}
+
+pub fn check_most_args(inout c: tc::Checker, args: ast::ListRef, m: Slice<u8>, k: usize, form: Slice<u8>, p: dg::Pos) with { Alloc } {
+  if (args.len as usize) > k {
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(m); msg.push_str("` takes "); msg.push_str(form)
+    tc::c_err(inout c, p, "H064", msg.as_slice(), ""); msg.free()
+  }
+}
+
+pub fn files_method(inout c: tc::Checker, a: ast::AstArena, handle: Slice<u8>, m: Slice<u8>, args: ast::ListRef, p: dg::Pos) -> MethodRes with { Alloc } {
+  let len = args.len as usize
+  let a0 = if len >= 1 { ast::ast_id_at(a, args, 0) } else { ast::NO_ID }
+  let a1 = if len >= 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID }
+  if dg::slice_eq(handle, "opened") {
+    if dg::slice_eq(m, "read") {
+      check_num_arg(inout c, a, a0, m, "how many bytes", p)
+      check_most_args(inout c, args, m, 1, "how many bytes", p)
+      let ob = ta::ty_opt(inout c.ta, ta::TY_BYTES)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, ob), waits: true }
+    }
+    if dg::slice_eq(m, "readAt") {
+      check_num_arg(inout c, a, a0, m, "where to read from", p)
+      check_num_arg(inout c, a, a1, m, "how many bytes", p)
+      check_most_args(inout c, args, m, 2, "where to read from and how many bytes", p)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, ta::TY_BYTES), waits: true }
+    }
+    if dg::slice_eq(m, "readUntil") || dg::slice_eq(m, "find") {
+      let mut wh = StrBuf::new(); wh.push_str("a reader's `"); wh.push_str(m); wh.push_byte(96)
+      thide::c_data_arg(inout c, a, a0, wh.as_slice(), p); wh.free()
+      check_most_args(inout c, args, m, 1, "what to look for, a text or bytes", p)
+      let inn = if dg::slice_eq(m, "find") { ta::TY_NUM } else { ta::TY_BYTES }
+      let oin = ta::ty_opt(inout c.ta, inn)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, oin), waits: true }
+    }
+    if dg::slice_eq(m, "line") {
+      check_most_args(inout c, args, m, 0, "nothing", p)
+      let os = ta::ty_opt(inout c.ta, ta::TY_STR)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, os), waits: true }
+    }
+    if dg::slice_eq(m, "seek") {
+      check_num_arg(inout c, a, a0, m, "where to go", p)
+      check_most_args(inout c, args, m, 1, "where to go", p)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, ta::TY_NONE), waits: true }
+    }
+    if dg::slice_eq(m, "close") {
+      check_most_args(inout c, args, m, 0, "nothing", p)
+      return MethodRes { ty: ta::TY_NONE, waits: false }
+    }
+  }
+  if dg::slice_eq(handle, "tar") {
+    if dg::slice_eq(m, "close") {
+      check_most_args(inout c, args, m, 0, "nothing", p)
+      return MethodRes { ty: ta::TY_NONE, waits: false }
+    }
+    if dg::slice_eq(m, "next") {
+      check_most_args(inout c, args, m, 0, "nothing", p)
+      let te = tb2::t_tar_entry(inout c.ta)
+      let ote = ta::ty_opt(inout c.ta, te)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, ote), waits: true }
+    }
+  }
+  if dg::slice_eq(handle, "writer") {
+    if dg::slice_eq(m, "write") {
+      thide::c_data_arg(inout c, a, a0, "a writer's `write`", p)
+      check_most_args(inout c, args, m, 1, "text or bytes", p)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, ta::TY_NONE), waits: true }
+    }
+    if dg::slice_eq(m, "close") {
+      check_most_args(inout c, args, m, 0, "nothing", p)
+      return MethodRes { ty: ta::ty_fail(inout c.ta, ta::TY_NONE), waits: true }
+    }
+  }
+  MethodRes { ty: ta::TY_UNKNOWN, waits: false }
+}
+
+// ---------------------------------------------------------------------------
+// 2. CSV & XLSX
+// ---------------------------------------------------------------------------
+
+pub const SHEET_READER_HAS: Slice<u8> = "a reader has header, rows, next() and stop()"
+
+pub fn t_csv_reader(inout ta: ta::TyArena, of_ty: u32) -> u32 with { Alloc } {
+  let strs = ta::ty_array(inout ta, ta::TY_STR)
+  let mut rb = ta::rb_new()
+  ta::rb_push(inout ta, inout rb, "header", strs)
+  ta::rb_push(inout ta, inout rb, "rows", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "$reader", ta::TY_NUM)
+  ta::rb_push(inout ta, inout rb, "$of", of_ty)
+  ta::rb_finish(inout ta, move rb)
+}
+
+pub fn csv_reader_of(ta: ta::TyArena, t: u32) -> u32 {
+  let u = t as usize
+  if u >= ta.nodes.len || ta.nodes[u].kind != ta::TK_REC { return ta::TY_UNKNOWN }
+  let n = ta.nodes[u]
+  let mut i: usize = 0
+  while i < n.len as usize {
+    let fi = (n.off as usize) + i
+    if fi < ta.rec_fields.len && dg::slice_eq(ta::ta_str(ta, ta.rec_fields[fi].name_off, ta.rec_fields[fi].name_len), "$of") {
+      return ta.rec_fields[fi].ty
+    }
+    i = i + 1
+  }
+  ta::TY_UNKNOWN
+}
+
+pub fn t_csv_read_opts(inout ta: ta::TyArena) -> u32 with { Alloc } {
+  let os = ta::ty_opt(inout ta, ta::TY_STR)
+  let ob = ta::ty_opt(inout ta, ta::TY_BOOL)
+  let on = ta::ty_opt(inout ta, ta::TY_NUM)
+  let mut rb = ta::rb_new()
+  ta::rb_push(inout ta, inout rb, "delimiter", os)
+  ta::rb_push(inout ta, inout rb, "header", ob)
+  ta::rb_push(inout ta, inout rb, "skip", on)
+  ta::rb_push(inout ta, inout rb, "encoding", os)
+  ta::rb_push(inout ta, inout rb, "decimal", os)
+  ta::rb_push(inout ta, inout rb, "thousands", os)
+  ta::rb_push(inout ta, inout rb, "dates", os)
+  ta::rb_finish(inout ta, move rb)
+}
+
+pub fn t_csv_write_opts(inout ta: ta::TyArena) -> u32 with { Alloc } {
+  let os = ta::ty_opt(inout ta, ta::TY_STR)
+  let ob = ta::ty_opt(inout ta, ta::TY_BOOL)
+  let strs = ta::ty_array(inout ta, ta::TY_STR); let ostrs = ta::ty_opt(inout ta, strs)
+  let mut rb = ta::rb_new()
+  ta::rb_push(inout ta, inout rb, "delimiter", os)
+  ta::rb_push(inout ta, inout rb, "lineEnd", os)
+  ta::rb_push(inout ta, inout rb, "bom", ob)
+  ta::rb_push(inout ta, inout rb, "header", ob)
+  ta::rb_push(inout ta, inout rb, "columns", ostrs)
+  ta::rb_push(inout ta, inout rb, "decimal", os)
+  ta::rb_push(inout ta, inout rb, "formulas", ob)
+  ta::rb_finish(inout ta, move rb)
+}
+
+pub fn t_xlsx_book(inout ta: ta::TyArena) -> u32 with { Alloc } {
+  let os = ta::ty_opt(inout ta, ta::TY_STR)
+  let on = ta::ty_opt(inout ta, ta::TY_NUM)
+  let mut cb = ta::rb_new()
+  ta::rb_push(inout ta, inout cb, "kind", ta::TY_STR)
+  ta::rb_push(inout ta, inout cb, "value", ta::TY_UNKNOWN)
+  ta::rb_push(inout ta, inout cb, "text", ta::TY_STR)
+  ta::rb_push(inout ta, inout cb, "format", ta::TY_STR)
+  ta::rb_push(inout ta, inout cb, "formula", os)
+  ta::rb_push(inout ta, inout cb, "link", os)
+  ta::rb_push(inout ta, inout cb, "serial", on)
+  let cell_t = ta::rb_finish(inout ta, move cb)
+  let row_t = ta::ty_array(inout ta, cell_t)
+  let rows_t = ta::ty_array(inout ta, row_t)
+  let strs = ta::ty_array(inout ta, ta::TY_STR)
+  let nums = ta::ty_array(inout ta, ta::TY_NUM)
+  let mut sb = ta::rb_new()
+  ta::rb_push(inout ta, inout sb, "name", ta::TY_STR)
+  ta::rb_push(inout ta, inout sb, "hidden", ta::TY_BOOL)
+  ta::rb_push(inout ta, inout sb, "range", ta::TY_STR)
+  ta::rb_push(inout ta, inout sb, "merged", strs)
+  ta::rb_push(inout ta, inout sb, "hiddenRows", nums)
+  ta::rb_push(inout ta, inout sb, "hiddenCols", nums)
+  ta::rb_push(inout ta, inout sb, "rows", rows_t)
+  let sheet_t = ta::rb_finish(inout ta, move sb)
+  let sheets_t = ta::ty_array(inout ta, sheet_t)
+  let mut rb = ta::rb_new()
+  ta::rb_push(inout ta, inout rb, "date1904", ta::TY_BOOL)
+  ta::rb_push(inout ta, inout rb, "ignored", strs)
+  ta::rb_push(inout ta, inout rb, "sheets", sheets_t)
+  ta::rb_finish(inout ta, move rb)
+}
+
+pub fn t_sheet_to_write(inout ta: ta::TyArena) -> u32 with { Alloc } {
+  let os = ta::ty_opt(inout ta, ta::TY_STR)
+  let ob = ta::ty_opt(inout ta, ta::TY_BOOL)
+  let on = ta::ty_opt(inout ta, ta::TY_NUM)
+  let ou = ta::ty_opt_raw(inout ta, ta::TY_UNKNOWN)
+  let mut colb = ta::rb_new()
+  ta::rb_push(inout ta, inout colb, "key", os)
+  ta::rb_push(inout ta, inout colb, "title", os)
+  ta::rb_push(inout ta, inout colb, "width", on)
+  ta::rb_push(inout ta, inout colb, "hidden", ob)
+  ta::rb_push(inout ta, inout colb, "format", os)
+  ta::rb_push(inout ta, inout colb, "bold", ob)
+  ta::rb_push(inout ta, inout colb, "italic", ob)
+  ta::rb_push(inout ta, inout colb, "underline", ob)
+  ta::rb_push(inout ta, inout colb, "color", os)
+  ta::rb_push(inout ta, inout colb, "fill", os)
+  ta::rb_push(inout ta, inout colb, "align", os)
+  ta::rb_push(inout ta, inout colb, "valign", os)
+  ta::rb_push(inout ta, inout colb, "wrap", ob)
+  ta::rb_push(inout ta, inout colb, "border", ou)
+  ta::rb_push(inout ta, inout colb, "size", on)
+  ta::rb_push(inout ta, inout colb, "font", os)
+  let col_t = ta::rb_finish(inout ta, move colb)
+  let cols_t = ta::ty_array(inout ta, col_t); let ocols = ta::ty_opt(inout ta, cols_t)
+  let nums = ta::ty_array(inout ta, ta::TY_NUM); let onums = ta::ty_opt(inout ta, nums)
+  let strs = ta::ty_array(inout ta, ta::TY_STR); let ostrs = ta::ty_opt(inout ta, strs)
+  let mut rb = ta::rb_new()
+  ta::rb_push(inout ta, inout rb, "name", os)
+  ta::rb_push(inout ta, inout rb, "rows", ta::TY_UNKNOWN)
+  ta::rb_push(inout ta, inout rb, "columns", ocols)
+  ta::rb_push(inout ta, inout rb, "widths", onums)
+  ta::rb_push(inout ta, inout rb, "header", ob)
+  ta::rb_push(inout ta, inout rb, "freeze", ou)
+  ta::rb_push(inout ta, inout rb, "filter", ou)
+  ta::rb_push(inout ta, inout rb, "merge", ostrs)
+  ta::rb_finish(inout ta, move rb)
+}
+
+pub fn table_data(inout c: tc::Checker, a: ast::AstArena, eid: u32, ns: Slice<u8>, m: Slice<u8>, allow_text: bool, p: dg::Pos) with { Alloc } {
+  let what = if allow_text { "text, bytes or a picked file" } else { "a file's bytes, or a picked file" }
+  if eid == ast::NO_ID {
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(ns); msg.push_byte(46); msg.push_str(m); msg.push_str("` takes "); msg.push_str(what)
+    tc::c_err(inout c, p, "H064", msg.as_slice(), ""); msg.free(); return
+  }
+  let t = tc::c_expr_ty(c, eid)
+  let k = ta::ty_kind(c.ta, t)
+  let fits = k == ta::TK_BYTES || k == ta::TK_UNKNOWN || (allow_text && k == ta::TK_STR) || ta::is_picked(c.ta, t)
+  if !fits {
+    let sh = ta::ty_show(c.ta, t)
+    let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(ns); msg.push_byte(46); msg.push_str(m); msg.push_str("` takes "); msg.push_str(what); msg.push_str(", and this is "); msg.push_str(sh.as_slice())
+    let fix = if !allow_text && k == ta::TK_STR { "a workbook is bytes: fs.bytes(path)?, or the data of a picked file" } else { "" }
+    tc::c_err(inout c, tc::c_at(c, a, eid), "H064", msg.as_slice(), fix)
+    msg.free(); sh.free()
+  }
+}
+
+pub fn check_row_shape_fields(inout c: tc::Checker, n: Slice<u8>, sd: tc::ShapeDef, at: dg::Pos) with { Alloc } {
+  let mut i: usize = 0
+  while i < sd.fields.len {
+    let rf = sd.fields[i]
+    let base = ta::ty_strip(c.ta, rf.ty)
+    let bk = ta::ty_kind(c.ta, base)
+    if bk != ta::TK_STR && bk != ta::TK_NUM && bk != ta::TK_BOOL && bk != ta::TK_UNKNOWN {
+      let sh = ta::ty_show(c.ta, rf.ty)
+      let mut msg = StrBuf::new(); msg.push_byte(96); msg.push_str(n); msg.push_byte(46); msg.push_str(ta::ta_str(c.ta, rf.name_off, rf.name_len)); msg.push_str("` is "); msg.push_str(sh.as_slice()); msg.push_str(": a cell holds one value")
+      tc::c_err(inout c, at, "H281", msg.as_slice(), "give the field string, number, bool, time (a date) or json, each with `?` if it may be empty")
+      msg.free(); sh.free()
+    }
+    i = i + 1
+  }
+}
+
+pub fn row_shape(inout c: tc::Checker, a: ast::AstArena, eid: u32, ns: Slice<u8>, m: Slice<u8>) -> StrBuf with { Alloc } {
+  if eid == ast::NO_ID { return StrBuf::new() }
+  let u = eid as usize
+  if u >= a.exprs.len || a.exprs[u].kind != ast::EX_ID { return StrBuf::new() }
+  let n = ast::ast_slice(a, a.exprs[u].text)
+  let at = dg::pos_new(a.exprs[u].pos_line, a.exprs[u].pos_col)
+  if tc::c_lookup(c, n).found { return StrBuf::new() }
+  let si = tc::c_find_shape(c.shapes.as_slice(), n)
+  if si < 0 {
+    let mut snames = Buf<StrBuf>::with_cap(c.shapes.len)
+    let mut i: usize = 0
+    while i < c.shapes.len { snames.push(mc::sb_of(c.shapes[i].name.as_slice())); i = i + 1 }
+    let nw = mc::near_word(n, snames.as_slice())
+    snames.free()
+    let mut fix = StrBuf::new()
+    if nw.len() > 0 { fix.push_str("write `"); fix.push_str(nw.as_slice()); fix.push_byte(96) }
+    else { fix.push_str("declare it: `shape "); fix.push_str(n); fix.push_str("`, a field for each column") }
+    nw.free()
+    let mut msg = StrBuf::new()
+    msg.push_byte(96); msg.push_str(n); msg.push_str("` is not a shape: `"); msg.push_str(ns); msg.push_byte(46); msg.push_str(m); msg.push_str("(data, Row)` takes the name of the shape each row is to be")
+    tc::c_err(inout c, at, "H280", msg.as_slice(), fix.as_slice())
+    msg.free(); fix.free()
+    return StrBuf::new()
+  }
+  let su = si as usize
+  if su < c.shapes.len {
+    let sd_cl = clone_shape_def(c.shapes[su])
+    check_row_shape_fields(inout c, n, sd_cl, at)
+    sd_cl.drop()
+  }
+  mc::sb_of(n)
+}
+
+pub fn clone_shape_def(sd: tc::ShapeDef) -> tc::ShapeDef with { Alloc } {
+  let mut fs = Buf<ta::TyRecField>::with_cap(sd.fields.len)
+  let mut i: usize = 0
+  while i < sd.fields.len { fs.push(sd.fields[i]); i = i + 1 }
+  tc::ShapeDef { name: mc::sb_of(sd.name.as_slice()), fields: fs }
+}
+
+pub fn sheet_too_many(inout c: tc::Checker, args: ast::ListRef, most: usize, form: Slice<u8>, p: dg::Pos) with { Alloc } {
+  if (args.len as usize) > most {
+    let mut msg = StrBuf::new(); msg.push_str("this takes at most "); msg.push_u64(most as u64); msg.push_str(" values")
+    tc::c_err(inout c, p, "H064", msg.as_slice(), form); msg.free()
+  }
+}
+
+pub fn csv_call(inout c: tc::Checker, a: ast::AstArena, m: Slice<u8>, args: ast::ListRef, p: dg::Pos) -> u32 with { Alloc } {
+  let len = args.len as usize
+  let a0 = if len >= 1 { ast::ast_id_at(a, args, 0) } else { ast::NO_ID }
+  let a1 = if len >= 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID }
+  if dg::slice_eq(m, "read") {
+    table_data(inout c, a, a0, "csv", m, true, p)
+    if a1 != ast::NO_ID {
+      let opts = t_csv_read_opts(inout c.ta)
+      let _ = tsub::c_fit_pre(inout c, a, a1, opts, "the choices of `csv.read`")
+    }
+    sheet_too_many(inout c, args, 2, "csv.read(data, {delimiter, skip, encoding})", p)
+    let strs = ta::ty_array(inout c.ta, ta::TY_STR)
+    let rows = ta::ty_array(inout c.ta, strs)
+    return ta::ty_fail(inout c.ta, rows)
+  }
+  if dg::slice_eq(m, "records") {
+    table_data(inout c, a, a0, "csv", m, true, p)
+    let sh = row_shape(inout c, a, a1, "csv", m)
+    let at: usize = if sh.len() > 0 { 2 } else { 1 }
+    if at < len {
+      let opts = t_csv_read_opts(inout c.ta)
+      let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, at), opts, "the choices of `csv.records`")
+    }
+    sheet_too_many(inout c, args, at + 1, "csv.records(data, Row, {delimiter, header, decimal, thousands, dates})", p)
+    let row_t = if sh.len() > 0 { ta::ty_shape(inout c.ta, sh.as_slice()) } else { ta::TY_UNKNOWN }
+    sh.free()
+    let arr = ta::ty_array(inout c.ta, row_t)
+    return ta::ty_fail(inout c.ta, arr)
+  }
+  if dg::slice_eq(m, "open") {
+    if a0 != ast::NO_ID {
+      let t = tc::c_expr_ty(c, a0)
+      let k = ta::ty_kind(c.ta, t)
+      if k != ta::TK_BYTES && k != ta::TK_UNKNOWN && k != ta::TK_STR && k != ta::TK_REC && !ta::is_picked(c.ta, t) {
+        let s = ta::ty_show(c.ta, t)
+        let mut msg = StrBuf::new(); msg.push_str("`csv.open` takes text, bytes, a picked file or {path}, and this is "); msg.push_str(s.as_slice())
+        tc::c_err(inout c, tc::c_at(c, a, a0), "H064", msg.as_slice(), ""); msg.free(); s.free()
+      }
+    } else { tc::c_err(inout c, p, "H064", "`csv.open` takes a picked file, bytes, text, or {path} on the back end", "") }
+    let sh = row_shape(inout c, a, a1, "csv", m)
+    let at: usize = if sh.len() > 0 { 2 } else { 1 }
+    if at < len {
+      let opts = t_csv_read_opts(inout c.ta)
+      let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, at), opts, "the choices of `csv.open`")
+    }
+    sheet_too_many(inout c, args, at + 1, "csv.open(file, Row, {delimiter, header})", p)
+    let of_t = if sh.len() > 0 {
+      let st = ta::ty_shape(inout c.ta, sh.as_slice())
+      ta::ty_array(inout c.ta, st)
+    } else {
+      let strs = ta::ty_array(inout c.ta, ta::TY_STR)
+      ta::ty_array(inout c.ta, strs)
+    }
+    sh.free()
+    let rd = t_csv_reader(inout c.ta, of_t)
+    return ta::ty_fail(inout c.ta, rd)
+  }
+  if dg::slice_eq(m, "write") {
+    if a0 != ast::NO_ID {
+      let t = tc::c_expr_ty(c, a0)
+      let k = ta::ty_kind(c.ta, t)
+      if k != ta::TK_ARRAY && k != ta::TK_UNKNOWN {
+        let s = ta::ty_show(c.ta, t)
+        let mut msg = StrBuf::new(); msg.push_str("`csv.write` takes a list of rows (lists or records), and this is "); msg.push_str(s.as_slice())
+        tc::c_err(inout c, tc::c_at(c, a, a0), "H064", msg.as_slice(), ""); msg.free(); s.free()
+      }
+    } else { tc::c_err(inout c, p, "H064", "`csv.write` takes a list of rows (lists or records)", "") }
+    if a1 != ast::NO_ID {
+      let opts = t_csv_write_opts(inout c.ta)
+      let _ = tsub::c_fit_pre(inout c, a, a1, opts, "the choices of `csv.write`")
+    }
+    sheet_too_many(inout c, args, 2, "csv.write(rows, {delimiter, lineEnd, bom, columns, formulas})", p)
+    return ta::TY_STR
+  }
+  let fix = if dg::slice_eq(m, "parse") || dg::slice_eq(m, "load") || dg::slice_eq(m, "rows") {
+    "write `csv.read` (lists) or `csv.records` (records by the header)"
+  } else if dg::slice_eq(m, "stringify") || dg::slice_eq(m, "format") || dg::slice_eq(m, "save") {
+    "write `csv.write`, then fs.save(text, \"a.csv\")"
+  } else if dg::slice_eq(m, "stream") { "write `csv.open`" }
+  else { "csv has read, records, write, open" }
+  let mut msg = StrBuf::new(); msg.push_str("csv has no `"); msg.push_str(m); msg.push_byte(96)
+  tc::c_err(inout c, p, "H063", msg.as_slice(), fix); msg.free()
+  ta::TY_UNKNOWN
+}
+
+pub fn xlsx_call(inout c: tc::Checker, a: ast::AstArena, m: Slice<u8>, args: ast::ListRef, p: dg::Pos) -> u32 with { Alloc } {
+  let len = args.len as usize
+  let a0 = if len >= 1 { ast::ast_id_at(a, args, 0) } else { ast::NO_ID }
+  let a1 = if len >= 2 { ast::ast_id_at(a, args, 1) } else { ast::NO_ID }
+  if dg::slice_eq(m, "sheets") {
+    table_data(inout c, a, a0, "xlsx", m, false, p)
+    sheet_too_many(inout c, args, 1, "xlsx.sheets(data)", p)
+    let mut rb = ta::rb_new()
+    ta::rb_push(inout c.ta, inout rb, "name", ta::TY_STR)
+    ta::rb_push(inout c.ta, inout rb, "hidden", ta::TY_BOOL)
+    ta::rb_push(inout c.ta, inout rb, "range", ta::TY_STR)
+    let s = ta::rb_finish(inout c.ta, move rb)
+    let arr = ta::ty_array(inout c.ta, s)
+    return ta::ty_fail(inout c.ta, arr)
+  }
+  if dg::slice_eq(m, "rows") {
+    table_data(inout c, a, a0, "xlsx", m, false, p)
+    if a1 != ast::NO_ID {
+      let ou = ta::ty_opt_raw(inout c.ta, ta::TY_UNKNOWN)
+      let ob = ta::ty_opt(inout c.ta, ta::TY_BOOL)
+      let mut rb = ta::rb_new(); ta::rb_push(inout c.ta, inout rb, "sheet", ou); ta::rb_push(inout c.ta, inout rb, "shown", ob)
+      let want = ta::rb_finish(inout c.ta, move rb)
+      let _ = tsub::c_fit_pre(inout c, a, a1, want, "the choices of `xlsx.rows`")
+    }
+    sheet_too_many(inout c, args, 2, "xlsx.rows(data, {sheet, shown})", p)
+    let r1 = ta::ty_array(inout c.ta, ta::TY_UNKNOWN)
+    let r2 = ta::ty_array(inout c.ta, r1)
+    return ta::ty_fail(inout c.ta, r2)
+  }
+  if dg::slice_eq(m, "records") {
+    table_data(inout c, a, a0, "xlsx", m, false, p)
+    let sh = row_shape(inout c, a, a1, "xlsx", m)
+    let at: usize = if sh.len() > 0 { 2 } else { 1 }
+    if at < len {
+      let ou = ta::ty_opt_raw(inout c.ta, ta::TY_UNKNOWN)
+      let os = ta::ty_opt(inout c.ta, ta::TY_STR)
+      let mut rb = ta::rb_new()
+      ta::rb_push(inout c.ta, inout rb, "sheet", ou)
+      ta::rb_push(inout c.ta, inout rb, "header", ou)
+      ta::rb_push(inout c.ta, inout rb, "decimal", os)
+      ta::rb_push(inout c.ta, inout rb, "thousands", os)
+      ta::rb_push(inout c.ta, inout rb, "dates", os)
+      let want = ta::rb_finish(inout c.ta, move rb)
+      let _ = tsub::c_fit_pre(inout c, a, ast::ast_id_at(a, args, at), want, "the choices of `xlsx.records`")
+    }
+    sheet_too_many(inout c, args, at + 1, "xlsx.records(data, Row, {sheet, header})", p)
+    let row_t = if sh.len() > 0 { ta::ty_shape(inout c.ta, sh.as_slice()) } else { ta::TY_UNKNOWN }
+    sh.free()
+    let arr = ta::ty_array(inout c.ta, row_t)
+    return ta::ty_fail(inout c.ta, arr)
+  }
+  if dg::slice_eq(m, "read") {
+    table_data(inout c, a, a0, "xlsx", m, false, p)
+    if a1 != ast::NO_ID {
+      let ou = ta::ty_opt_raw(inout c.ta, ta::TY_UNKNOWN)
+      let mut rb = ta::rb_new(); ta::rb_push(inout c.ta, inout rb, "sheet", ou)
+      let want = ta::rb_finish(inout c.ta, move rb)
+      let _ = tsub::c_fit_pre(inout c, a, a1, want, "the choices of `xlsx.read`")
+    }
+    sheet_too_many(inout c, args, 2, "xlsx.read(data, {sheet})", p)
+    let bk = t_xlsx_book(inout c.ta)
+    return ta::ty_fail(inout c.ta, bk)
+  }
+  if dg::slice_eq(m, "write") {
+    if a0 != ast::NO_ID {
+      let stw = t_sheet_to_write(inout c.ta)
+      let want = ta::ty_array(inout c.ta, stw)
+      let _ = tsub::c_fit_pre(inout c, a, a0, want, "the sheets `xlsx.write` takes")
+    } else { tc::c_err(inout c, p, "H064", "`xlsx.write` takes a list of sheets, [{name, rows}]", "") }
+    if a1 != ast::NO_ID {
+      let ob = ta::ty_opt(inout c.ta, ta::TY_BOOL)
+      let mut rb = ta::rb_new(); ta::rb_push(inout c.ta, inout rb, "formulas", ob)
+      let want = ta::rb_finish(inout c.ta, move rb)
+      let _ = tsub::c_fit_pre(inout c, a, a1, want, "the choices of `xlsx.write`")
+    }
+    sheet_too_many(inout c, args, 2, "xlsx.write([{name, rows, columns}], {formulas})", p)
+    return ta::ty_fail(inout c.ta, ta::TY_BYTES)
+  }
+  let fix = if dg::slice_eq(m, "parse") || dg::slice_eq(m, "load") || dg::slice_eq(m, "open") {
+    "write `xlsx.rows`, `xlsx.records` or `xlsx.read`"
+  } else if dg::slice_eq(m, "save") || dg::slice_eq(m, "export") || dg::slice_eq(m, "make") {
+    "write `xlsx.write`, then fs.save(bytes, \"a.xlsx\")"
+  } else { "xlsx has sheets, rows, records, read, write" }
+  let mut msg = StrBuf::new(); msg.push_str("xlsx has no `"); msg.push_str(m); msg.push_byte(96)
+  tc::c_err(inout c, p, "H063", msg.as_slice(), fix); msg.free()
+  ta::TY_UNKNOWN
+}
+
+// ---------------------------------------------------------------------------
+// 3. PDF
+// ---------------------------------------------------------------------------

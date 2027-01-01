@@ -1,0 +1,749 @@
+// compiler-fl/moves.fl — Last-use zero-copy move analysis for worker calls.
+
+use "std/string.fl"
+use "diag.fl" as dg
+use "ast.fl" as ast
+
+pub linear struct CopiedArg {
+  pub line: u32,
+  pub col: u32,
+  pub name: StrBuf,
+  pub callee: StrBuf,
+  pub arg_idx: usize,
+}
+impl CopiedArg {
+  pub fn drop(move self) with { Alloc } { self.name.free(); self.callee.free() }
+}
+
+pub linear struct Moves {
+  pub moved_lines: Buf<u32>,
+  pub moved_cols: Buf<u32>,
+  pub copied: Buf<CopiedArg>,
+}
+impl Moves {
+  pub fn drop(move self) with { Alloc } {
+    self.moved_lines.free(); self.moved_cols.free(); self.copied.free()
+  }
+}
+
+pub fn moves_new() -> Moves with { Alloc } {
+  Moves { moved_lines: Buf<u32>::new(), moved_cols: Buf<u32>::new(), copied: Buf<CopiedArg>::new() }
+}
+
+pub fn moves_has_moved(m: Moves, line: u32, col: u32) -> bool {
+  let mut i: usize = 0
+  while i < m.moved_lines.len && i < m.moved_cols.len {
+    if m.moved_lines[i] == line && m.moved_cols[i] == col { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn moves_add_moved(inout m: Moves, line: u32, col: u32) with { Alloc } {
+  if !moves_has_moved(m, line, col) {
+    m.moved_lines.push(line); m.moved_cols.push(col)
+  }
+}
+
+fn set_has(xs: Buf<StrBuf>, s: Slice<u8>) -> bool {
+  let mut i: usize = 0
+  while i < xs.len { if dg::slice_eq(xs[i].as_slice(), s) { return true }; i = i + 1 }
+  false
+}
+
+fn set_add(inout xs: Buf<StrBuf>, s: Slice<u8>) with { Alloc } {
+  if !set_has(xs, s) {
+    let mut b = StrBuf::with_cap(s.len); b.push_str(s); xs.push(move b)
+  }
+}
+
+fn set_remove(inout xs: Buf<StrBuf>, s: Slice<u8>) with { Alloc } {
+  let mut out = Buf<StrBuf>::with_cap(xs.len)
+  let mut i: usize = 0
+  while i < xs.len {
+    if !dg::slice_eq(xs[i].as_slice(), s) {
+      let mut b = StrBuf::with_cap(xs[i].len()); b.push_str(xs[i].as_slice())
+      out.push(move b)
+    }
+    i = i + 1
+  }
+  xs.clear()
+  i = 0
+  while i < out.len {
+    let mut b = StrBuf::with_cap(out[i].len()); b.push_str(out[i].as_slice())
+    xs.push(move b)
+    i = i + 1
+  }
+  out.free()
+}
+
+fn set_clone(src: Buf<StrBuf>) -> Buf<StrBuf> with { Alloc } {
+  let mut out = Buf<StrBuf>::with_cap(src.len)
+  let mut i: usize = 0
+  while i < src.len {
+    let mut b = StrBuf::with_cap(src[i].len()); b.push_str(src[i].as_slice())
+    out.push(move b)
+    i = i + 1
+  }
+  out
+}
+
+fn set_extend(inout dst: Buf<StrBuf>, src: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < src.len { set_add(inout dst, src[i].as_slice()); i = i + 1 }
+}
+
+fn set_replace(inout dst: Buf<StrBuf>, move src: Buf<StrBuf>) with { Alloc } {
+  dst.clear()
+  set_extend(inout dst, src)
+  src.free()
+}
+
+fn set_eq(a: Buf<StrBuf>, b: Buf<StrBuf>) -> bool {
+  if a.len != b.len { return false }
+  let mut i: usize = 0
+  while i < a.len { if !set_has(b, a[i].as_slice()) { return false }; i = i + 1 }
+  true
+}
+
+fn is_battery(ns: Slice<u8>) -> bool {
+  dg::slice_eq(ns, "img") || dg::slice_eq(ns, "zip") || dg::slice_eq(ns, "xlsx")
+}
+
+linear struct WorkerCall {
+  hit: bool,
+  args: ast::ListRef,
+  is_bat: bool,
+  callee: StrBuf,
+}
+impl WorkerCall { fn drop(move self) with { Alloc } { self.callee.free() } }
+
+fn named_worker(a: ast::AstArena, eid: u32, off: Buf<StrBuf>) -> WorkerCall with { Alloc } {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len || a.exprs[ei].kind != ast::EX_CALL {
+    return WorkerCall { hit: false, args: ast::list_empty(), is_bat: false, callee: StrBuf::new() }
+  }
+  let e = a.exprs[ei]
+  let ci = e.a as usize
+  if ci >= a.exprs.len {
+    return WorkerCall { hit: false, args: ast::list_empty(), is_bat: false, callee: StrBuf::new() }
+  }
+  let ce = a.exprs[ci]
+  if ce.kind == ast::EX_MEMBER {
+    let ri = ce.a as usize
+    if ri < a.exprs.len && a.exprs[ri].kind == ast::EX_ID {
+      let ns = ast::ast_slice(a, a.exprs[ri].text)
+      let m = ast::ast_slice(a, ce.text)
+      if dg::slice_eq(ns, "zip") && (dg::slice_eq(m, "entries") || dg::slice_eq(m, "open") || dg::slice_eq(m, "gunzipStream")) {
+        return WorkerCall { hit: false, args: ast::list_empty(), is_bat: false, callee: StrBuf::new() }
+      }
+      if is_battery(ns) {
+        let mut nm = StrBuf::with_cap(ns.len + m.len + 1)
+        nm.push_str(ns); nm.push_byte(46); nm.push_str(m)
+        return WorkerCall { hit: true, args: e.list, is_bat: true, callee: nm }
+      }
+    }
+  } else if ce.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, ce.text)
+    if set_has(off, n) {
+      let mut nm = StrBuf::with_cap(n.len); nm.push_str(n)
+      return WorkerCall { hit: true, args: e.list, is_bat: false, callee: nm }
+    }
+  }
+  WorkerCall { hit: false, args: ast::list_empty(), is_bat: false, callee: StrBuf::new() }
+}
+
+fn is_fresh(a: ast::AstArena, eid: u32, off: Buf<StrBuf>) -> bool {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return false }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_TRY { return is_fresh(a, e.a, off) }
+  if e.kind != ast::EX_CALL { return false }
+  let ci = e.a as usize
+  if ci >= a.exprs.len { return false }
+  let ce = a.exprs[ci]
+  if ce.kind == ast::EX_ID {
+    let n = ast::ast_slice(a, ce.text)
+    return dg::slice_eq(n, "bytes") || set_has(off, n)
+  }
+  if ce.kind == ast::EX_MEMBER {
+    let ri = ce.a as usize
+    if ri < a.exprs.len && a.exprs[ri].kind == ast::EX_ID {
+      let ns = ast::ast_slice(a, a.exprs[ri].text)
+      let m = ast::ast_slice(a, ce.text)
+      if dg::slice_eq(ns, "zip") { return !(dg::slice_eq(m, "entries") || dg::slice_eq(m, "open") || dg::slice_eq(m, "gunzipStream")) }
+      if dg::slice_eq(ns, "img") || dg::slice_eq(ns, "bytes") || dg::slice_eq(ns, "f64")
+        || dg::slice_eq(ns, "i32") || dg::slice_eq(ns, "f32") || dg::slice_eq(ns, "u32")
+      { return true }
+      if dg::slice_eq(ns, "xlsx") { return dg::slice_eq(m, "write") }
+      if dg::slice_eq(ns, "vid") { return !dg::slice_eq(m, "open") }
+      if dg::slice_eq(ns, "paint") { return dg::slice_eq(m, "image") || dg::slice_eq(m, "flat") }
+      if dg::slice_eq(ns, "gl") { return dg::slice_eq(m, "image") || dg::slice_eq(m, "filter") }
+      if dg::slice_eq(ns, "net") || dg::slice_eq(ns, "fs") { return dg::slice_eq(m, "bytes") }
+    }
+  }
+  false
+}
+
+fn made_bytes(a: ast::AstArena, eid: u32) -> bool {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return false }
+  let e = a.exprs[ei]
+  if e.kind == ast::EX_TRY { return made_bytes(a, e.a) }
+  if e.kind != ast::EX_CALL { return false }
+  let ci = e.a as usize
+  if ci >= a.exprs.len { return false }
+  let ce = a.exprs[ci]
+  if ce.kind == ast::EX_ID { return dg::slice_eq(ast::ast_slice(a, ce.text), "bytes") }
+  if ce.kind == ast::EX_MEMBER {
+    let ri = ce.a as usize
+    if ri < a.exprs.len && a.exprs[ri].kind == ast::EX_ID {
+      let ns = ast::ast_slice(a, a.exprs[ri].text)
+      return dg::slice_eq(ns, "bytes") || dg::slice_eq(ns, "f64") || dg::slice_eq(ns, "i32")
+        || dg::slice_eq(ns, "f32") || dg::slice_eq(ns, "u32")
+    }
+  }
+  false
+}
+
+fn is_safe_bytes_method(m: Slice<u8>) -> bool {
+  dg::slice_eq(m, "set") || dg::slice_eq(m, "read") || dg::slice_eq(m, "write")
+    || dg::slice_eq(m, "text") || dg::slice_eq(m, "hex") || dg::slice_eq(m, "base64")
+    || dg::slice_eq(m, "slice") || dg::slice_eq(m, "at") || dg::slice_eq(m, "indexOf")
+    || dg::slice_eq(m, "includes")
+}
+
+fn strike_expr(a: ast::AstArena, eid: u32, lambda: bool, off: Buf<StrBuf>, bytes_set: Buf<StrBuf>, inout names: Buf<StrBuf>) with { Alloc } {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return }
+  let e = a.exprs[ei]
+  let k = e.kind
+  if k == ast::EX_ID {
+    set_remove(inout names, ast::ast_slice(a, e.text))
+    return
+  }
+  if k == ast::EX_INDEX && !lambda {
+    let oi = e.a as usize
+    if oi < a.exprs.len && a.exprs[oi].kind == ast::EX_ID && set_has(bytes_set, ast::ast_slice(a, a.exprs[oi].text)) {
+      strike_expr(a, e.b, lambda, off, bytes_set, inout names)
+      return
+    }
+  }
+  if k == ast::EX_CALL && !lambda {
+    let ci = e.a as usize
+    if ci < a.exprs.len && a.exprs[ci].kind == ast::EX_MEMBER && is_safe_bytes_method(ast::ast_slice(a, a.exprs[ci].text)) {
+      let oi = a.exprs[ci].a as usize
+      if oi < a.exprs.len && a.exprs[oi].kind == ast::EX_ID && set_has(bytes_set, ast::ast_slice(a, a.exprs[oi].text)) {
+        let mut i: usize = 0
+        while i < (e.list.len as usize) {
+          let idx = (e.list.off as usize) + i
+          if idx < a.id_pool.len { strike_expr(a, a.id_pool[idx], lambda, off, bytes_set, inout names) }
+          i = i + 1
+        }
+        return
+      }
+    }
+  }
+  if k == ast::EX_LAMBDA {
+    strike_expr(a, e.a, true, off, bytes_set, inout names)
+    return
+  }
+  if k == ast::EX_MEMBER && !lambda {
+    let fld = ast::ast_slice(a, e.text)
+    if dg::slice_eq(fld, "width") || dg::slice_eq(fld, "height") || dg::slice_eq(fld, "length") {
+      let oi = e.a as usize
+      if oi < a.exprs.len && a.exprs[oi].kind != ast::EX_ID {
+        strike_expr(a, e.a, lambda, off, bytes_set, inout names)
+      }
+      return
+    }
+  }
+  if k == ast::EX_CALL {
+    let wc = named_worker(a, eid, off)
+    let is_w = wc.hit && !lambda
+    wc.drop()
+    strike_expr(a, e.a, lambda, off, bytes_set, inout names)
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len {
+        let arg_id = a.id_pool[idx]
+        let ai = arg_id as usize
+        let is_id = ai < a.exprs.len && a.exprs[ai].kind == ast::EX_ID
+        if !(is_w && is_id) { strike_expr(a, arg_id, lambda, off, bytes_set, inout names) }
+      }
+      i = i + 1
+    }
+    return
+  }
+  if k == ast::EX_BLOCK {
+    strike_stmts(a, e.list, lambda, off, bytes_set, inout names)
+    return
+  }
+  if k == ast::EX_MEMBER || k == ast::EX_UNARY || k == ast::EX_SPREAD || k == ast::EX_TYPED || k == ast::EX_TRY {
+    strike_expr(a, e.a, lambda, off, bytes_set, inout names)
+  } else if k == ast::EX_INDEX || k == ast::EX_BIN || k == ast::EX_ELSE {
+    strike_expr(a, e.a, lambda, off, bytes_set, inout names)
+    strike_expr(a, e.b, lambda, off, bytes_set, inout names)
+  } else if k == ast::EX_COND {
+    strike_expr(a, e.a, lambda, off, bytes_set, inout names)
+    strike_expr(a, e.b, lambda, off, bytes_set, inout names)
+    strike_expr(a, e.c, lambda, off, bytes_set, inout names)
+  } else if k == ast::EX_ARRAY {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len { strike_expr(a, a.id_pool[idx], lambda, off, bytes_set, inout names) }
+      i = i + 1
+    }
+  } else if k == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.obj_fields.len { strike_expr(a, a.obj_fields[idx].val, lambda, off, bytes_set, inout names) }
+      i = i + 1
+    }
+  } else if k == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.tpl_elems.len && a.tpl_elems[idx].is_code {
+        strike_expr(a, a.tpl_elems[idx].expr, lambda, off, bytes_set, inout names)
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn strike_stmts(a: ast::AstArena, lr: ast::ListRef, lambda: bool, off: Buf<StrBuf>, bytes_set: Buf<StrBuf>, inout names: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        if st.kind == ast::ST_LET {
+          if !is_fresh(a, st.expr1, off) { set_remove(inout names, ast::ast_slice(a, st.name)) }
+          strike_expr(a, st.expr1, lambda, off, bytes_set, inout names)
+        } else if st.kind == ast::ST_ASSIGN {
+          let ti = st.expr1 as usize
+          let is_fresh_id = ti < a.exprs.len && a.exprs[ti].kind == ast::EX_ID
+            && dg::slice_eq(ast::ast_slice(a, st.name), "=") && is_fresh(a, st.expr2, off)
+          if !is_fresh_id { strike_expr(a, st.expr1, lambda, off, bytes_set, inout names) }
+          strike_expr(a, st.expr2, lambda, off, bytes_set, inout names)
+        } else if st.kind == ast::ST_EXPR {
+          strike_expr(a, st.expr1, lambda, off, bytes_set, inout names)
+        } else if st.kind == ast::ST_IF {
+          strike_expr(a, st.expr1, lambda, off, bytes_set, inout names)
+          strike_stmts(a, st.body1, lambda, off, bytes_set, inout names)
+          if st.has_else { strike_stmts(a, st.body2, lambda, off, bytes_set, inout names) }
+        } else if st.kind == ast::ST_FOR {
+          set_remove(inout names, ast::ast_slice(a, st.name))
+          strike_expr(a, st.expr1, lambda, off, bytes_set, inout names)
+          strike_stmts(a, st.body1, lambda, off, bytes_set, inout names)
+        } else if st.kind == ast::ST_WHILE {
+          strike_expr(a, st.expr1, lambda, off, bytes_set, inout names)
+          strike_stmts(a, st.body1, lambda, off, bytes_set, inout names)
+        } else if st.kind == ast::ST_ATOMIC {
+          strike_stmts(a, st.body1, lambda, off, bytes_set, inout names)
+        } else if st.kind == ast::ST_RETURN && st.expr1 != ast::NO_ID {
+          strike_expr(a, st.expr1, lambda, off, bytes_set, inout names)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+linear struct IdCount { name: StrBuf, n: usize }
+impl IdCount { fn drop(move self) with { Alloc } { self.name.free() } }
+
+linear struct NamedArg {
+  line: u32, col: u32, name: StrBuf, is_data: bool, callee: StrBuf, idx: usize,
+}
+impl NamedArg { fn drop(move self) with { Alloc } { self.name.free(); self.callee.free() } }
+
+fn collect_uses_and_args(
+  a: ast::AstArena, eid: u32, owned: Buf<StrBuf>, off: Buf<StrBuf>, do_mark: bool,
+  inout used: Buf<StrBuf>, inout counts: Buf<IdCount>, inout named: Buf<NamedArg>,
+) with { Alloc } {
+  let ei = eid as usize
+  if eid == ast::NO_ID || ei >= a.exprs.len { return }
+  let e = a.exprs[ei]
+  let k = e.kind
+  if k == ast::EX_ID {
+    let n = ast::ast_slice(a, e.text)
+    if set_has(owned, n) { set_add(inout used, n) }
+    if do_mark {
+      let mut found = false
+      let mut ci: usize = 0
+      while ci < counts.len {
+        if dg::slice_eq(counts[ci].name.as_slice(), n) { counts[ci].n = counts[ci].n + 1; found = true; break }
+        ci = ci + 1
+      }
+      if !found {
+        let mut s = StrBuf::with_cap(n.len); s.push_str(n)
+        let ic = IdCount { name: s, n: 1 }
+        counts.push(move ic)
+      }
+    }
+    return
+  }
+  if do_mark && k == ast::EX_CALL {
+    let wc = named_worker(a, eid, off)
+    if wc.hit {
+      let mut i: usize = 0
+      while i < (wc.args.len as usize) {
+        let idx = (wc.args.off as usize) + i
+        if idx < a.id_pool.len {
+          let ai = a.id_pool[idx] as usize
+          if ai < a.exprs.len && a.exprs[ai].kind == ast::EX_ID {
+            let ae = a.exprs[ai]
+            let nm = ast::ast_slice(a, ae.text)
+            let mut nsb = StrBuf::with_cap(nm.len); nsb.push_str(nm)
+            let mut csb = StrBuf::with_cap(wc.callee.len()); csb.push_str(wc.callee.as_slice())
+            let na = NamedArg { line: ae.pos_line, col: ae.pos_col, name: nsb, is_data: !wc.is_bat || i == 0, callee: csb, idx: i }
+            named.push(move na)
+          }
+        }
+        i = i + 1
+      }
+    }
+    wc.drop()
+  }
+  if k == ast::EX_MEMBER || k == ast::EX_UNARY || k == ast::EX_SPREAD || k == ast::EX_TYPED || k == ast::EX_TRY || k == ast::EX_LAMBDA {
+    collect_uses_and_args(a, e.a, owned, off, do_mark, inout used, inout counts, inout named)
+  } else if k == ast::EX_INDEX || k == ast::EX_BIN || k == ast::EX_ELSE {
+    collect_uses_and_args(a, e.a, owned, off, do_mark, inout used, inout counts, inout named)
+    collect_uses_and_args(a, e.b, owned, off, do_mark, inout used, inout counts, inout named)
+  } else if k == ast::EX_COND {
+    collect_uses_and_args(a, e.a, owned, off, do_mark, inout used, inout counts, inout named)
+    collect_uses_and_args(a, e.b, owned, off, do_mark, inout used, inout counts, inout named)
+    collect_uses_and_args(a, e.c, owned, off, do_mark, inout used, inout counts, inout named)
+  } else if k == ast::EX_CALL || k == ast::EX_ARRAY {
+    if k == ast::EX_CALL { collect_uses_and_args(a, e.a, owned, off, do_mark, inout used, inout counts, inout named) }
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len { collect_uses_and_args(a, a.id_pool[idx], owned, off, do_mark, inout used, inout counts, inout named) }
+      i = i + 1
+    }
+  } else if k == ast::EX_OBJECT {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.obj_fields.len { collect_uses_and_args(a, a.obj_fields[idx].val, owned, off, do_mark, inout used, inout counts, inout named) }
+      i = i + 1
+    }
+  } else if k == ast::EX_TPL {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.tpl_elems.len && a.tpl_elems[idx].is_code {
+        collect_uses_and_args(a, a.tpl_elems[idx].expr, owned, off, do_mark, inout used, inout counts, inout named)
+      }
+      i = i + 1
+    }
+  } else if k == ast::EX_BLOCK {
+    let mut i: usize = 0
+    while i < (e.list.len as usize) {
+      let idx = (e.list.off as usize) + i
+      if idx < a.id_pool.len {
+        let si = a.id_pool[idx] as usize
+        if si < a.stmts.len {
+          let st = a.stmts[si]
+          if st.expr1 != ast::NO_ID { collect_uses_and_args(a, st.expr1, owned, off, do_mark, inout used, inout counts, inout named) }
+          if st.expr2 != ast::NO_ID { collect_uses_and_args(a, st.expr2, owned, off, do_mark, inout used, inout counts, inout named) }
+        }
+      }
+      i = i + 1
+    }
+  }
+}
+
+fn eval_expr(
+  a: ast::AstArena, eid: u32, live: Buf<StrBuf>, has_sets: bool, sets_name: Slice<u8>,
+  mark: bool, owned: Buf<StrBuf>, off: Buf<StrBuf>, inout out: Moves,
+) -> Buf<StrBuf> with { Alloc } {
+  let mut used = Buf<StrBuf>::new()
+  let mut counts = Buf<IdCount>::new()
+  let mut named = Buf<NamedArg>::new()
+  collect_uses_and_args(a, eid, owned, off, mark, inout used, inout counts, inout named)
+  if mark {
+    let mut i: usize = 0
+    while i < named.len {
+      let nm = named[i].name.as_slice()
+      let mut once = false
+      let mut ci: usize = 0
+      while ci < counts.len {
+        if dg::slice_eq(counts[ci].name.as_slice(), nm) && counts[ci].n == 1 { once = true; break }
+        ci = ci + 1
+      }
+      let dead = !set_has(live, nm) || (has_sets && dg::slice_eq(sets_name, nm))
+      if set_has(owned, nm) && once && dead {
+        moves_add_moved(inout out, named[i].line, named[i].col)
+      } else if named[i].is_data {
+        let mut nsb = StrBuf::with_cap(nm.len); nsb.push_str(nm)
+        let mut csb = StrBuf::with_cap(named[i].callee.len()); csb.push_str(named[i].callee.as_slice())
+        let ca = CopiedArg { line: named[i].line, col: named[i].col, name: nsb, callee: csb, arg_idx: named[i].idx }
+        out.copied.push(move ca)
+      }
+      i = i + 1
+    }
+  }
+  counts.free(); named.free()
+  let mut before = set_clone(live)
+  if has_sets { set_remove(inout before, sets_name) }
+  set_extend(inout before, used)
+  used.free()
+  before
+}
+
+fn walk_block(
+  a: ast::AstArena, lr: ast::ListRef, live_in: Buf<StrBuf>, brk: Buf<StrBuf>, cont: Buf<StrBuf>,
+  mark: bool, owned: Buf<StrBuf>, off: Buf<StrBuf>, inout out: Moves,
+) -> Buf<StrBuf> with { Alloc } {
+  let mut live = set_clone(live_in)
+  let mut i = lr.len as usize
+  while i > 0 {
+    i = i - 1
+    let idx = (lr.off as usize) + i
+    if idx >= a.id_pool.len { continue }
+    let si = a.id_pool[idx] as usize
+    if si >= a.stmts.len { continue }
+    let st = a.stmts[si]
+    if st.kind == ast::ST_LET {
+      let next = eval_expr(a, st.expr1, live, true, ast::ast_slice(a, st.name), mark, owned, off, inout out)
+      set_replace(inout live, move next)
+    } else if st.kind == ast::ST_ASSIGN {
+      let ti = st.expr1 as usize
+      if ti < a.exprs.len && a.exprs[ti].kind == ast::EX_ID && dg::slice_eq(ast::ast_slice(a, st.name), "=") {
+        let next = eval_expr(a, st.expr2, live, true, ast::ast_slice(a, a.exprs[ti].text), mark, owned, off, inout out)
+        set_replace(inout live, move next)
+      } else {
+        let after = eval_expr(a, st.expr1, live, false, "", mark, owned, off, inout out)
+        let next = eval_expr(a, st.expr2, after, false, "", mark, owned, off, inout out)
+        after.free(); set_replace(inout live, move next)
+      }
+    } else if st.kind == ast::ST_EXPR {
+      let next = eval_expr(a, st.expr1, live, false, "", mark, owned, off, inout out)
+      set_replace(inout live, move next)
+    } else if st.kind == ast::ST_RETURN {
+      let empty = Buf<StrBuf>::new()
+      if st.expr1 != ast::NO_ID {
+        let next = eval_expr(a, st.expr1, empty, false, "", mark, owned, off, inout out)
+        set_replace(inout live, move next)
+      } else {
+        live.clear()
+      }
+      empty.free()
+    } else if st.kind == ast::ST_BREAK {
+      let next = set_clone(brk); set_replace(inout live, move next)
+    } else if st.kind == ast::ST_CONTINUE {
+      let next = set_clone(cont); set_replace(inout live, move next)
+    } else if st.kind == ast::ST_IF {
+      let mut after = walk_block(a, st.body1, live, brk, cont, mark, owned, off, inout out)
+      if st.has_else {
+        let b2 = walk_block(a, st.body2, live, brk, cont, mark, owned, off, inout out)
+        set_extend(inout after, b2); b2.free()
+      } else {
+        set_extend(inout after, live)
+      }
+      let next = eval_expr(a, st.expr1, after, false, "", mark, owned, off, inout out)
+      after.free(); set_replace(inout live, move next)
+    } else if st.kind == ast::ST_WHILE {
+      let next = walk_repeat(a, st.expr1, st.body1, live, mark, true, owned, off, inout out)
+      set_replace(inout live, move next)
+    } else if st.kind == ast::ST_FOR {
+      let next = walk_repeat(a, st.expr1, st.body1, live, mark, false, owned, off, inout out)
+      set_replace(inout live, move next)
+    } else if st.kind == ast::ST_ATOMIC {
+      let next = walk_block(a, st.body1, live, brk, cont, mark, owned, off, inout out)
+      set_replace(inout live, move next)
+    }
+  }
+  live
+}
+
+fn walk_repeat(
+  a: ast::AstArena, cond: u32, body: ast::ListRef, after: Buf<StrBuf>,
+  mark: bool, again: bool, owned: Buf<StrBuf>, off: Buf<StrBuf>, inout out: Moves,
+) -> Buf<StrBuf> with { Alloc } {
+  let mut head = set_clone(after)
+  while true {
+    let top = if again { eval_expr(a, cond, head, false, "", false, owned, off, inout out) } else { set_clone(head) }
+    let mut next = walk_block(a, body, top, after, top, false, owned, off, inout out)
+    top.free()
+    set_extend(inout next, after)
+    set_extend(inout next, head)
+    if set_eq(next, head) { next.free(); break }
+    set_replace(inout head, move next)
+  }
+  if again {
+    let top = eval_expr(a, cond, head, false, "", mark, owned, off, inout out)
+    let ign = walk_block(a, body, top, after, top, mark, owned, off, inout out)
+    ign.free(); head.free()
+    return top
+  }
+  let ign = walk_block(a, body, head, after, head, mark, owned, off, inout out)
+  ign.free()
+  let res = eval_expr(a, cond, head, false, "", mark, owned, off, inout out)
+  head.free()
+  res
+}
+
+fn scan_given(a: ast::AstArena, lr: ast::ListRef, inout yes: Buf<StrBuf>, inout no: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        if st.kind == ast::ST_LET {
+          if made_bytes(a, st.expr1) { set_add(inout yes, ast::ast_slice(a, st.name)) }
+          else { set_add(inout no, ast::ast_slice(a, st.name)) }
+        } else if st.kind == ast::ST_ASSIGN {
+          let ti = st.expr1 as usize
+          if ti < a.exprs.len && a.exprs[ti].kind == ast::EX_ID {
+            let nm = ast::ast_slice(a, a.exprs[ti].text)
+            if dg::slice_eq(ast::ast_slice(a, st.name), "=") && made_bytes(a, st.expr2) { set_add(inout yes, nm) }
+            else { set_add(inout no, nm) }
+          }
+        } else if st.kind == ast::ST_IF {
+          scan_given(a, st.body1, inout yes, inout no)
+          if st.has_else { scan_given(a, st.body2, inout yes, inout no) }
+        } else if st.kind == ast::ST_FOR {
+          set_add(inout no, ast::ast_slice(a, st.name))
+          scan_given(a, st.body1, inout yes, inout no)
+        } else if st.kind == ast::ST_WHILE || st.kind == ast::ST_ATOMIC {
+          scan_given(a, st.body1, inout yes, inout no)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn collect_lets(a: ast::AstArena, lr: ast::ListRef, inout names: Buf<StrBuf>) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let si = a.id_pool[idx] as usize
+      if si < a.stmts.len {
+        let st = a.stmts[si]
+        if st.kind == ast::ST_LET { set_add(inout names, ast::ast_slice(a, st.name)) }
+        else if st.kind == ast::ST_IF {
+          collect_lets(a, st.body1, inout names)
+          if st.has_else { collect_lets(a, st.body2, inout names) }
+        } else if st.kind == ast::ST_FOR || st.kind == ast::ST_WHILE || st.kind == ast::ST_ATOMIC {
+          collect_lets(a, st.body1, inout names)
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn analyze_stmts(a: ast::AstArena, ss: ast::ListRef, params: ast::ListRef, off: Buf<StrBuf>, inout out: Moves) with { Alloc } {
+  let mut yes = Buf<StrBuf>::new()
+  let mut no = Buf<StrBuf>::new()
+  scan_given(a, ss, inout yes, inout no)
+  let mut pi: usize = 0
+  while pi < (params.len as usize) {
+    let pidx = (params.off as usize) + pi
+    if pidx < a.params.len { set_add(inout no, ast::ast_slice(a, a.params[pidx].name)) }
+    pi = pi + 1
+  }
+  let mut bytes_set = Buf<StrBuf>::new()
+  let mut yi: usize = 0
+  while yi < yes.len {
+    let y = yes[yi].as_slice()
+    if !set_has(no, y) { set_add(inout bytes_set, y) }
+    yi = yi + 1
+  }
+  yes.free(); no.free()
+
+  let mut names = Buf<StrBuf>::new()
+  collect_lets(a, ss, inout names)
+  pi = 0
+  while pi < (params.len as usize) {
+    let pidx = (params.off as usize) + pi
+    if pidx < a.params.len { set_remove(inout names, ast::ast_slice(a, a.params[pidx].name)) }
+    pi = pi + 1
+  }
+  strike_stmts(a, ss, false, off, bytes_set, inout names)
+  let empty = Buf<StrBuf>::new()
+  let ign = walk_block(a, ss, empty, empty, empty, true, names, off, inout out)
+  ign.free(); empty.free(); names.free(); bytes_set.free()
+}
+
+fn analyze_nodes(a: ast::AstArena, lr: ast::ListRef, off: Buf<StrBuf>, inout out: Moves) with { Alloc } {
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ni = a.id_pool[idx] as usize
+      if ni < a.nodes.len {
+        let nd = a.nodes[ni]
+        if nd.kind == ast::ND_EL {
+          let ei = nd.expr1 as usize
+          if ei < a.els.len {
+            let el = a.els[ei]
+            let mut ai: usize = 0
+            while ai < (el.attrs.len as usize) {
+              let aidx = (el.attrs.off as usize) + ai
+              if aidx < a.attrs.len {
+                let vi = a.attrs[aidx].val as usize
+                if vi < a.exprs.len && a.exprs[vi].kind == ast::EX_BLOCK {
+                  analyze_stmts(a, a.exprs[vi].list, ast::list_empty(), off, inout out)
+                }
+              }
+              ai = ai + 1
+            }
+            analyze_nodes(a, el.children, off, inout out)
+          }
+        } else if nd.kind == ast::ND_TASK || nd.kind == ast::ND_TIMER || nd.kind == ast::ND_WATCH {
+          analyze_stmts(a, nd.list1, ast::list_empty(), off, inout out)
+        } else if nd.kind == ast::ND_ROUTE || nd.kind == ast::ND_FOR {
+          analyze_nodes(a, nd.list1, off, inout out)
+        } else if nd.kind == ast::ND_IF {
+          analyze_nodes(a, nd.list1, off, inout out)
+          analyze_nodes(a, nd.list2, off, inout out)
+        } else if nd.kind == ast::ND_SHORTCUT {
+          let vi = nd.expr1 as usize
+          if vi < a.exprs.len && a.exprs[vi].kind == ast::EX_BLOCK {
+            analyze_stmts(a, a.exprs[vi].list, ast::list_empty(), off, inout out)
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn find_moves(a: ast::AstArena, body_id: u32, off: Buf<StrBuf>, inout out: Moves) with { Alloc } {
+  let bi = body_id as usize
+  if bi >= a.bodies.len { return }
+  let lr = a.bodies[bi].items
+  let mut i: usize = 0
+  while i < (lr.len as usize) {
+    let idx = (lr.off as usize) + i
+    if idx < a.id_pool.len {
+      let ii = a.id_pool[idx] as usize
+      if ii < a.items.len {
+        let it = a.items[ii]
+        if it.kind == ast::IT_FUNC {
+          let fi = it.ref1 as usize
+          if fi < a.funcs.len { analyze_stmts(a, a.funcs[fi].body, a.funcs[fi].params, off, inout out) }
+        } else if it.kind == ast::IT_COMPONENT {
+          find_moves(a, it.ref1, off, inout out)
+        }
+      }
+    }
+    i = i + 1
+  }
+  analyze_nodes(a, a.bodies[bi].view, off, inout out)
+}

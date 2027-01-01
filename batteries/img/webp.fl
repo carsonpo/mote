@@ -1,0 +1,752 @@
+// Lossless WebP (VP8L) container parser and decoder (predictor, cross-colour,
+// subtract-green, colour indexing, colour cache, spatial prefix codes).
+
+use "./base.fl" as base
+use "./ops.fl" as ops
+use "./tiff_ifd.fl" as tifd
+
+pub fn is(d: Slice<u8>) -> bool {
+  d.len >= 16 && base::starts_with(d, "RIFF") && base::slice_eq(d[8..12], "WEBP")
+}
+
+pub struct WebpParts {
+  pub err: u32,
+  pub w: usize,
+  pub h: usize,
+  pub alpha: bool,
+  pub has_lossless: bool,
+  pub ll_off: usize,
+  pub ll_len: usize,
+  pub lossy: bool,
+  pub moving: bool,
+  pub has_icc: bool,
+  pub icc_off: usize,
+  pub icc_len: usize,
+  pub has_exif: bool,
+  pub exif_off: usize,
+  pub exif_len: usize,
+}
+
+fn rd_le24(d: Slice<u8>, at: usize) -> Option<usize> {
+  let i1 = at + 1
+  let i2 = at + 2
+  if at < d.len && i1 < d.len && i2 < d.len {
+    return Option::Some((d[at] as usize) | ((d[i1] as usize) << 8) | ((d[i2] as usize) << 16))
+  }
+  Option::None
+}
+
+pub fn parts(d: Slice<u8>) -> WebpParts {
+  let mut p = WebpParts {
+    err: base::ERR_OK,
+    w: 0, h: 0, alpha: false,
+    has_lossless: false, ll_off: 0, ll_len: 0,
+    lossy: false, moving: false,
+    has_icc: false, icc_off: 0, icc_len: 0,
+    has_exif: false, exif_off: 0, exif_len: 0,
+  }
+  let mut at: usize = 12
+  while at + 8 <= d.len {
+    let clen = match base::rd_u32_le(d, at + 4) {
+      Option::Some(v) => v,
+      Option::None => { p.err = base::ERR_SHORT; return p },
+    }
+    let b_off = at + 8
+    let b_end = b_off + clen
+    let n_end = at + 4
+    if n_end > d.len || b_off > d.len || b_end < b_off || b_end > d.len {
+      p.err = base::ERR_SHORT
+      return p
+    }
+    let name = d[at..n_end]
+    let body = d[b_off..b_end]
+    if base::slice_eq(name, "VP8X") {
+      if body.len < 10 { p.err = base::ERR_SHORT; return p }
+      let w0 = match rd_le24(body, 4) { Option::Some(v) => v, Option::None => { p.err = base::ERR_SHORT; return p } }
+      let h0 = match rd_le24(body, 7) { Option::Some(v) => v, Option::None => { p.err = base::ERR_SHORT; return p } }
+      p.w = w0 + 1
+      p.h = h0 + 1
+      p.alpha = (body[0] & 0x10) != 0
+      p.moving = (body[0] & 2) != 0
+    } else if base::slice_eq(name, "VP8L") && body.len >= 5 && body[0] == 0x2f {
+      p.has_lossless = true
+      p.ll_off = b_off
+      p.ll_len = clen
+      if p.w == 0 {
+        let v = match base::rd_u32_le(body, 1) { Option::Some(x) => x as u32, Option::None => 0 }
+        p.w = ((v & 0x3fff) as usize) + 1
+        p.h = (((v >> 14) & 0x3fff) as usize) + 1
+        p.alpha = (v & (1 << 28)) != 0
+      }
+    } else if base::slice_eq(name, "VP8 ") {
+      p.lossy = true
+      if p.w == 0 && body.len >= 10 && body[3] == 0x9d && body[4] == 0x01 && body[5] == 0x2a {
+        p.w = ((body[6] as usize) | ((body[7] as usize) << 8)) & 0x3fff
+        p.h = ((body[8] as usize) | ((body[9] as usize) << 8)) & 0x3fff
+      }
+    } else if base::slice_eq(name, "ICCP") && clen >= 128 {
+      p.has_icc = true
+      p.icc_off = b_off
+      p.icc_len = clen
+    } else if base::slice_eq(name, "EXIF") {
+      p.has_exif = true
+      if body.len >= 6 && base::starts_with(body, "Exif") && body[4] == 0 && body[5] == 0 {
+        p.exif_off = b_off + 6
+        p.exif_len = clen - 6
+      } else {
+        p.exif_off = b_off
+        p.exif_len = clen
+      }
+    }
+    at = at + 8 + clen + (clen & 1)
+  }
+  p
+}
+
+// -----------------------------------------------------------------------------
+// Bit reader (LSB-first)
+
+struct WBits {
+  at: usize,
+  acc: u64,
+  n: u32,
+}
+
+fn wbits_fill(d: Slice<u8>, inout b: WBits) {
+  while b.n <= 56 {
+    let byte: u64 = if b.at < d.len { d[b.at] as u64 } else { 0 }
+    b.acc = b.acc | (byte << (b.n as u64))
+    b.at = b.at + 1
+    b.n = b.n + 8
+  }
+}
+
+fn wbits_take(d: Slice<u8>, inout b: WBits, n: u32) -> u32 {
+  if n == 0 { return 0 }
+  if b.n < n { wbits_fill(d, inout b) }
+  let mask: u64 = (1 as u64 << (n as u64)) - 1
+  let v = (b.acc & mask) as u32
+  b.acc = b.acc >> (n as u64)
+  b.n = b.n - n
+  v
+}
+
+fn wbits_over(d: Slice<u8>, b: WBits) -> bool {
+  b.at > d.len + 8
+}
+
+// -----------------------------------------------------------------------------
+// Prefix codes stored flat in arena buffers (avoids Buf<LinearStruct>)
+
+struct CodeDesc {
+  has_only: bool,
+  only: u16,
+  quick_off: usize, // 256 entries in quick_sym / quick_len
+  sym_off: usize,
+  sym_len: usize,
+  cnt_off: usize,   // 16 entries in counts
+}
+
+linear struct CodeArena {
+  descs: Buf<CodeDesc>,
+  quick_sym: Buf<u16>,
+  quick_len: Buf<u8>,
+  symbols: Buf<u16>,
+  counts: Buf<u16>,
+}
+
+impl CodeArena {
+  fn drop(move self) with { Alloc } {
+    self.descs.free()
+    self.quick_sym.free()
+    self.quick_len.free()
+    self.symbols.free()
+    self.counts.free()
+  }
+}
+
+fn arena_new() -> CodeArena with { Alloc } {
+  CodeArena {
+    descs: Buf<CodeDesc>::new(),
+    quick_sym: Buf<u16>::new(),
+    quick_len: Buf<u8>::new(),
+    symbols: Buf<u16>::new(),
+    counts: Buf<u16>::new(),
+  }
+}
+
+fn arena_build_code(inout ar: CodeArena, lengths: Slice<u8>) -> u32 with { Alloc } {
+  let mut cnt: [16]u16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let mut i: usize = 0
+  while i < lengths.len {
+    let l = lengths[i] as usize
+    if l >= 16 { return base::ERR_DAMAGED }
+    cnt[l] = cnt[l] + 1
+    i = i + 1
+  }
+  let used = lengths.len - (cnt[0] as usize)
+  cnt[0] = 0
+  if used == 0 {
+    ar.descs.push(CodeDesc { has_only: true, only: 0, quick_off: 0, sym_off: 0, sym_len: 0, cnt_off: 0 })
+    return base::ERR_OK
+  }
+  if used == 1 {
+    let mut only_sym: u16 = 0
+    i = 0
+    while i < lengths.len {
+      if lengths[i] != 0 { only_sym = i as u16; break }
+      i = i + 1
+    }
+    ar.descs.push(CodeDesc { has_only: true, only: only_sym, quick_off: 0, sym_off: 0, sym_len: 0, cnt_off: 0 })
+    return base::ERR_OK
+  }
+  let mut left: i32 = 1
+  let mut l: usize = 1
+  while l < 16 {
+    left = (left << 1) - (cnt[l] as i32)
+    if left < 0 { return base::ERR_DAMAGED }
+    l = l + 1
+  }
+  if left != 0 { return base::ERR_DAMAGED }
+
+  let mut offs: [16]u16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  l = 1
+  while l < 15 {
+    offs[l + 1] = offs[l] + cnt[l]
+    l = l + 1
+  }
+  let sym_off = ar.symbols.len
+  i = 0
+  while i < used { ar.symbols.push(0); i = i + 1 }
+  i = 0
+  while i < lengths.len {
+    let li = lengths[i] as usize
+    if li != 0 && li < 16 {
+      let pos = sym_off + (offs[li] as usize)
+      if pos < ar.symbols.len { ar.symbols[pos] = i as u16 }
+      offs[li] = offs[li] + 1
+    }
+    i = i + 1
+  }
+  let cnt_off = ar.counts.len
+  l = 0
+  while l < 16 { ar.counts.push(cnt[l]); l = l + 1 }
+
+  let quick_off = ar.quick_sym.len
+  i = 0
+  while i < 256 {
+    ar.quick_sym.push(0)
+    ar.quick_len.push(0)
+    i = i + 1
+  }
+  let mut code: u32 = 0
+  let mut index: usize = 0
+  let mut blen: u32 = 1
+  while blen <= 8 {
+    let cnum = cnt[blen as usize] as usize
+    let mut ci: usize = 0
+    while ci < cnum {
+      let turned = (base::reverse_bits_u32(code) >> (32 - blen)) as usize
+      let step: usize = 1 << blen
+      let sym = if sym_off + index < ar.symbols.len { ar.symbols[sym_off + index] } else { 0 }
+      let mut k = turned
+      while k < 256 {
+        let qpos = quick_off + k
+        if qpos < ar.quick_sym.len && qpos < ar.quick_len.len {
+          ar.quick_sym[qpos] = sym
+          ar.quick_len[qpos] = blen as u8
+        }
+        k = k + step
+      }
+      code = code + 1
+      index = index + 1
+      ci = ci + 1
+    }
+    code = code << 1
+    blen = blen + 1
+  }
+  ar.descs.push(CodeDesc {
+    has_only: false,
+    only: 0,
+    quick_off: quick_off,
+    sym_off: sym_off,
+    sym_len: used,
+    cnt_off: cnt_off,
+  })
+  base::ERR_OK
+}
+
+fn code_read(ar: CodeArena, cid: usize, d: Slice<u8>, inout b: WBits) -> u16 {
+  if cid >= ar.descs.len { return 0 }
+  let cd = ar.descs[cid]
+  if cd.has_only { return cd.only }
+  if b.n < 16 { wbits_fill(d, inout b) }
+  let qpos = cd.quick_off + ((b.acc & 255) as usize)
+  if qpos < ar.quick_len.len && qpos < ar.quick_sym.len {
+    let ql = ar.quick_len[qpos]
+    if ql != 0 {
+      b.acc = b.acc >> (ql as u64)
+      b.n = b.n - (ql as u32)
+      return ar.quick_sym[qpos]
+    }
+  }
+  let mut code: i32 = 0
+  let mut first: i32 = 0
+  let mut index: i32 = 0
+  let mut len: usize = 1
+  while len < 16 {
+    code = code | ((b.acc & 1) as i32)
+    b.acc = b.acc >> 1
+    b.n = b.n - 1
+    let cpos = cd.cnt_off + len
+    let count = if cpos < ar.counts.len { ar.counts[cpos] as i32 } else { 0 }
+    if code - count < first {
+      let si = cd.sym_off + ((index + code - first) as usize)
+      return if si < ar.symbols.len { ar.symbols[si] } else { 0 }
+    }
+    index = index + count
+    first = (first + count) << 1
+    code = code << 1
+    len = len + 1
+  }
+  0
+}
+
+fn read_prefix_code(inout ar: CodeArena, d: Slice<u8>, inout b: WBits, alphabet: usize) -> u32 with { Alloc } {
+  let mut lengths = base::bytes_zero(alphabet)
+  defer { lengths.free() }
+  if wbits_take(d, inout b, 1) == 1 {
+    let two = wbits_take(d, inout b, 1) == 1
+    let wide = wbits_take(d, inout b, 1) == 1
+    let first = wbits_take(d, inout b, if wide { 8 } else { 1 }) as usize
+    if first >= lengths.len { return base::ERR_DAMAGED }
+    lengths[first] = 1
+    if two {
+      let second = wbits_take(d, inout b, 8) as usize
+      if second >= lengths.len { return base::ERR_DAMAGED }
+      lengths[second] = 1
+    }
+    return arena_build_code(inout ar, lengths.as_slice())
+  }
+  let order: [19]usize = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+  let mut meta_lens = base::bytes_zero(19)
+  defer { meta_lens.free() }
+  let num_meta = 4 + (wbits_take(d, inout b, 4) as usize)
+  let mut mi: usize = 0
+  while mi < num_meta && mi < 19 {
+    let oi = order[mi]
+    if oi < meta_lens.len { meta_lens[oi] = wbits_take(d, inout b, 3) as u8 }
+    mi = mi + 1
+  }
+  let mut meta_ar = arena_new()
+  let merr = arena_build_code(inout meta_ar, meta_lens.as_slice())
+  if merr != base::ERR_OK { return merr }
+  let mut left = if wbits_take(d, inout b, 1) == 1 {
+    let bits = 2 + 2 * wbits_take(d, inout b, 3)
+    2 + (wbits_take(d, inout b, bits) as usize)
+  } else {
+    alphabet
+  }
+  let mut at: usize = 0
+  let mut last: u8 = 8
+  while at < alphabet && left > 0 {
+    left = left - 1
+    let s = code_read(meta_ar, 0, d, inout b)
+    let mut n: usize = 1
+    let mut v: u8 = 0
+    if s <= 15 {
+      if s != 0 { last = s as u8 }
+      v = s as u8
+    } else if s == 16 {
+      n = 3 + (wbits_take(d, inout b, 2) as usize)
+      v = last
+    } else if s == 17 {
+      n = 3 + (wbits_take(d, inout b, 3) as usize)
+      v = 0
+    } else {
+      n = 11 + (wbits_take(d, inout b, 7) as usize)
+      v = 0
+    }
+    if at + n > alphabet || wbits_over(d, b) { return base::ERR_DAMAGED }
+    let mut k: usize = 0
+    while k < n {
+      if at + k < lengths.len { lengths[at + k] = v }
+      k = k + 1
+    }
+    at = at + n
+  }
+  arena_build_code(inout ar, lengths.as_slice())
+}
+
+fn spread(d: Slice<u8>, inout b: WBits, symbol: u32) -> usize {
+  if symbol < 4 { return (symbol as usize) + 1 }
+  let extra = (symbol - 2) >> 1
+  let offset = (2 + (symbol & 1)) << extra
+  ((offset + wbits_take(d, inout b, extra)) as usize) + 1
+}
+
+fn near_offset(far_idx: usize, w: usize) -> usize {
+  let dxs: [120]i32 = [
+    0, 1, 1, -1, 0, 2, 1, -1, 2, -2, 2, -2, 0, 3, 1, -1, 3, -3, 2, -2,
+    3, -3, 0, 4, 1, -1, 4, -4, 3, -3, 2, -2, 4, -4, 0, 3, -3, 4, -4, 5,
+    1, -1, 5, -5, 2, -2, 5, -5, 4, -4, 3, -3, 5, -5, 0, 6, 1, -1, 6, -6,
+    2, -2, 6, -6, 4, -4, 5, -5, 3, -3, 6, -6, 0, 7, 1, -1, 5, -5, 7, -7,
+    4, -4, 6, -6, 2, -2, 7, -7, 3, -3, 7, -7, 5, -5, 6, -6, 8, 4, -4, 7,
+    -7, 8, 8, 6, -6, 8, 5, -5, 7, -7, 8, 6, -6, 7, -7, 8, 7, -7, 8, 8,
+  ]
+  let dys: [120]i32 = [
+    1, 0, 1, 1, 2, 0, 2, 2, 1, 1, 2, 2, 3, 0, 3, 3, 1, 1, 3, 3,
+    2, 2, 4, 0, 4, 4, 1, 1, 3, 3, 4, 4, 2, 2, 5, 4, 4, 3, 3, 0,
+    5, 5, 1, 1, 5, 5, 2, 2, 4, 4, 5, 5, 3, 3, 6, 0, 6, 6, 1, 1,
+    6, 6, 2, 2, 5, 5, 4, 4, 6, 6, 3, 3, 7, 0, 7, 7, 5, 5, 1, 1,
+    6, 6, 4, 4, 7, 7, 2, 2, 7, 7, 3, 3, 6, 6, 5, 5, 0, 7, 7, 4,
+    4, 1, 2, 6, 6, 3, 7, 7, 5, 5, 4, 7, 7, 6, 6, 5, 7, 7, 6, 7,
+  ]
+  if far_idx >= 120 { return 1 }
+  let v = (dxs[far_idx] as i64) + (dys[far_idx] as i64) * (w as i64)
+  if v < 1 { 1 } else { v as usize }
+}
+
+fn px_ch(c: u32, k: u32) -> i32 {
+  ((c >> (8 * k)) & 0xff) as i32
+}
+
+fn px_add(a: u32, b: u32) -> u32 {
+  let low = (a & 0x00ff00ff) + (b & 0x00ff00ff)
+  let high: u64 = ((a & 0xff00ff00) as u64) + ((b & 0xff00ff00) as u64)
+  (low & 0x00ff00ff) | ((high as u32) & 0xff00ff00)
+}
+
+fn px_mean(a: u32, b: u32) -> u32 {
+  (((a ^ b) & 0xfefefefe) >> 1) + (a & b)
+}
+
+fn px_far(a: u32, b: u32) -> u32 {
+  let d0 = base::abs_diff_u8((a & 0xff) as u8, (b & 0xff) as u8) as u32
+  let d1 = base::abs_diff_u8(((a >> 8) & 0xff) as u8, ((b >> 8) & 0xff) as u8) as u32
+  let d2 = base::abs_diff_u8(((a >> 16) & 0xff) as u8, ((b >> 16) & 0xff) as u8) as u32
+  let d3 = base::abs_diff_u8(((a >> 24) & 0xff) as u8, ((b >> 24) & 0xff) as u8) as u32
+  d0 + d1 + d2 + d3
+}
+
+fn cross_delta(t: u32, c: u32) -> u32 {
+  let ti = base::i8_from_u8((t & 0xff) as u8)
+  let ci = base::i8_from_u8((c & 0xff) as u8)
+  ((ti * ci) >> 5) as u32
+}
+
+struct UndoStep {
+  kind: u8, // 0=Predict, 1=Cross, 2=Green, 3=Index
+  bits: u32,
+  width: usize,
+  sub_off: usize,
+  sub_len: usize,
+}
+
+fn decode_stream(d: Slice<u8>, inout b: WBits, w_in: usize, h: usize, main: bool, inout px: Buf<u32>) -> u32 with { Alloc } {
+  let mut undos = Buf<UndoStep>::new()
+  let mut sub_pool = Buf<u32>::new()
+  defer { undos.free(); sub_pool.free() }
+  let mut width = w_in
+  let mut seen: [4]bool = [false, false, false, false]
+  while main && wbits_take(d, inout b, 1) == 1 {
+    let kind = wbits_take(d, inout b, 2) as usize
+    if kind >= 4 || seen[kind] { return base::ERR_DAMAGED }
+    seen[kind] = true
+    if kind == 0 || kind == 1 {
+      let bits = wbits_take(d, inout b, 3) + 2
+      let sw = base::div_ceil(width, 1 << bits)
+      let sh = base::div_ceil(h, 1 << bits)
+      let sub_off = sub_pool.len
+      let mut sub = Buf<u32>::new()
+      let err = decode_stream(d, inout b, sw, sh, false, inout sub)
+      if err != base::ERR_OK { sub.free(); return err }
+      let mut si: usize = 0
+      while si < sub.len { sub_pool.push(sub[si]); si = si + 1 }
+      let sub_len = sub.len
+      sub.free()
+      undos.push(UndoStep { kind: kind as u8, bits: bits, width: width, sub_off: sub_off, sub_len: sub_len })
+    } else if kind == 2 {
+      undos.push(UndoStep { kind: 2, bits: 0, width: width, sub_off: 0, sub_len: 0 })
+    } else {
+      let n = (wbits_take(d, inout b, 8) as usize) + 1
+      let mut tbl = Buf<u32>::new()
+      let err = decode_stream(d, inout b, n, 1, false, inout tbl)
+      if err != base::ERR_OK { tbl.free(); return err }
+      let mut ti: usize = 1
+      while ti < n && ti < tbl.len {
+        let prev_ti = ti - 1
+        if prev_ti < tbl.len {
+          tbl[ti] = px_add(tbl[ti], tbl[prev_ti])
+        }
+        ti = ti + 1
+      }
+      let bits: u32 = if n <= 2 { 3 } else if n <= 4 { 2 } else if n <= 16 { 1 } else { 0 }
+      let sub_off = sub_pool.len
+      ti = 0
+      while ti < tbl.len { sub_pool.push(tbl[ti]); ti = ti + 1 }
+      let sub_len = tbl.len
+      tbl.free()
+      undos.push(UndoStep { kind: 3, bits: bits, width: width, sub_off: sub_off, sub_len: sub_len })
+      width = base::div_ceil(width, 1 << bits)
+    }
+  }
+  let w = width
+  let cache_bits = if wbits_take(d, inout b, 1) == 1 { wbits_take(d, inout b, 4) } else { 0 }
+  if cache_bits > 11 { return base::ERR_DAMAGED }
+  let cache_len: usize = if cache_bits > 0 { 1 << cache_bits } else { 0 }
+  let mut cache = Buf<u32>::with_cap(cache_len)
+  defer { cache.free() }
+  let mut ci: usize = 0
+  while ci < cache_len { cache.push(0); ci = ci + 1 }
+
+  let mut choose_bits: u32 = 0
+  let mut choose = Buf<u32>::new()
+  defer { choose.free() }
+  let mut groups: usize = 1
+  if main && wbits_take(d, inout b, 1) == 1 {
+    choose_bits = wbits_take(d, inout b, 3) + 2
+    let cw = base::div_ceil(w, 1 << choose_bits)
+    let ch = base::div_ceil(h, 1 << choose_bits)
+    let err = decode_stream(d, inout b, cw, ch, false, inout choose)
+    if err != base::ERR_OK { return err }
+    let mut i: usize = 0
+    while i < choose.len {
+      let g = (choose[i] >> 8) & 0xffff
+      choose[i] = g
+      if (g as usize) + 1 > groups { groups = (g as usize) + 1 }
+      i = i + 1
+    }
+  }
+
+  let mut ar = arena_new()
+  let mut gi: usize = 0
+  while gi < groups {
+    let e0 = read_prefix_code(inout ar, d, inout b, 256 + 24 + cache_len)
+    if e0 != base::ERR_OK { return e0 }
+    let e1 = read_prefix_code(inout ar, d, inout b, 256)
+    if e1 != base::ERR_OK { return e1 }
+    let e2 = read_prefix_code(inout ar, d, inout b, 256)
+    if e2 != base::ERR_OK { return e2 }
+    let e3 = read_prefix_code(inout ar, d, inout b, 256)
+    if e3 != base::ERR_OK { return e3 }
+    let e4 = read_prefix_code(inout ar, d, inout b, 40)
+    if e4 != base::ERR_OK { return e4 }
+    if wbits_over(d, b) { return base::ERR_SHORT }
+    gi = gi + 1
+  }
+
+  let total = w * h
+  let across = base::div_ceil(w, 1 << choose_bits)
+  if w == 0 { return base::ERR_DAMAGED }
+  while px.len < total {
+    let at = px.len
+    let mut g_idx: usize = 0
+    if choose.len > 0 {
+      let x = at % w
+      let y = at / w
+      let idx = (y >> choose_bits) * across + (x >> choose_bits)
+      if idx < choose.len { g_idx = choose[idx] as usize }
+    }
+    let cid0 = g_idx * 5
+    let s = code_read(ar, cid0, d, inout b) as usize
+    if s < 256 {
+      let r = code_read(ar, cid0 + 1, d, inout b) as u32
+      let bl = code_read(ar, cid0 + 2, d, inout b) as u32
+      let a = code_read(ar, cid0 + 3, d, inout b) as u32
+      let c = (a << 24) | (r << 16) | ((s as u32) << 8) | bl
+      px.push(c)
+      if cache_bits > 0 {
+        let hi = (((c as u64) * 0x1e35a7bd & 0xffffffff) >> ((32 - cache_bits) as u64)) as usize
+        if hi < cache.len { cache[hi] = c }
+      }
+    } else if s < 280 {
+      let len = spread(d, inout b, (s - 256) as u32)
+      let far_sym = code_read(ar, cid0 + 4, d, inout b) as u32
+      let far = spread(d, inout b, far_sym)
+      let back = if far > 120 { far - 120 } else { near_offset(far - 1, w) }
+      if back > at || at + len > total { return base::ERR_DAMAGED }
+      let mut i = at
+      while i < at + len {
+        let src_i = i - back
+        let c = if src_i < px.len { px[src_i] } else { 0 }
+        px.push(c)
+        if cache_bits > 0 {
+          let hi = (((c as u64) * 0x1e35a7bd & 0xffffffff) >> ((32 - cache_bits) as u64)) as usize
+          if hi < cache.len { cache[hi] = c }
+        }
+        i = i + 1
+      }
+    } else {
+      let ci_idx = s - 280
+      if ci_idx >= cache.len { return base::ERR_DAMAGED }
+      px.push(cache[ci_idx])
+    }
+    if wbits_over(d, b) { return base::ERR_SHORT }
+  }
+
+  let mut ui = undos.len
+  while ui > 0 {
+    ui = ui - 1
+    if ui >= undos.len { break }
+    let st = undos[ui]
+    let uw = st.width
+    if uw == 0 { continue }
+    if st.kind == 2 {
+      let mut i: usize = 0
+      while i < px.len {
+        let c = px[i]
+        let g = (c >> 8) & 0xff
+        px[i] = (c & 0xff00ff00) | (((c & 0x00ff00ff) + ((g << 16) | g)) & 0x00ff00ff)
+        i = i + 1
+      }
+    } else if st.kind == 1 {
+      let uacross = base::div_ceil(uw, 1 << st.bits)
+      let mut i: usize = 0
+      while i < px.len {
+        let c = px[i]
+        let sidx = st.sub_off + ((i / uw) >> st.bits) * uacross + ((i % uw) >> st.bits)
+        let e = if sidx < sub_pool.len { sub_pool[sidx] } else { 0 }
+        let g = c >> 8
+        let r = ((c >> 16) + cross_delta(e, g)) & 0xff
+        let bl = (c + cross_delta(e >> 8, g) + cross_delta(e >> 16, r)) & 0xff
+        px[i] = (c & 0xff00ff00) | (r << 16) | bl
+        i = i + 1
+      }
+    } else if st.kind == 0 {
+      let uacross = base::div_ceil(uw, 1 << st.bits)
+      let mut i: usize = 0
+      while i < px.len {
+        let x = i % uw
+        let y = i / uw
+        let mut guess: u32 = 0xff000000
+        if y == 0 {
+          if x > 0 && i - 1 < px.len { guess = px[i - 1] }
+        } else if x == 0 {
+          if i >= uw && i - uw < px.len { guess = px[i - uw] }
+        } else if i > uw && i - 1 < px.len && i - uw < px.len && i - uw - 1 < px.len && i - uw + 1 < px.len {
+          let l = px[i - 1]
+          let t = px[i - uw]
+          let tl = px[i - uw - 1]
+          let tr = px[i - uw + 1]
+          let sidx = st.sub_off + (y >> st.bits) * uacross + (x >> st.bits)
+          let mode = if sidx < sub_pool.len { (sub_pool[sidx] >> 8) & 15 } else { 0 }
+          if mode == 0 { guess = 0xff000000 }
+          else if mode == 1 { guess = l }
+          else if mode == 2 { guess = t }
+          else if mode == 3 { guess = tr }
+          else if mode == 4 { guess = tl }
+          else if mode == 5 { guess = px_mean(px_mean(l, tr), t) }
+          else if mode == 6 { guess = px_mean(l, tl) }
+          else if mode == 7 { guess = px_mean(l, t) }
+          else if mode == 8 { guess = px_mean(tl, t) }
+          else if mode == 9 { guess = px_mean(t, tr) }
+          else if mode == 10 { guess = px_mean(px_mean(l, tl), px_mean(t, tr)) }
+          else if mode == 11 {
+            guess = if px_far(t, tl) < px_far(l, tl) { l } else { t }
+          } else if mode == 12 {
+            let mut g_val: u32 = 0
+            let mut k: u32 = 0
+            while k < 4 {
+              let v = base::clamp_i32(px_ch(l, k) + px_ch(t, k) - px_ch(tl, k), 0, 255) as u32
+              g_val = g_val | (v << (8 * k))
+              k = k + 1
+            }
+            guess = g_val
+          } else if mode == 13 {
+            let mut g_val: u32 = 0
+            let mut k: u32 = 0
+            while k < 4 {
+              let m = (px_ch(l, k) + px_ch(t, k)) / 2
+              let v = base::clamp_i32(m + (m - px_ch(tl, k)) / 2, 0, 255) as u32
+              g_val = g_val | (v << (8 * k))
+              k = k + 1
+            }
+            guess = g_val
+          }
+        }
+        px[i] = px_add(px[i], guess)
+        i = i + 1
+      }
+    } else {
+      let stored = base::div_ceil(uw, 1 << st.bits)
+      let each_bits: u32 = 8 >> st.bits
+      let idx_mask: u32 = (1 << each_bits) - 1
+      let x_mask: usize = (1 << st.bits) - 1
+      let mut out = Buf<u32>::with_cap(uw * h)
+      let mut y: usize = 0
+      while y < h {
+        let mut x: usize = 0
+        while x < uw {
+          let pi = y * stored + (x >> st.bits)
+          let packed = if pi < px.len { (px[pi] >> 8) & 0xff } else { 0 }
+          let ti = ((packed >> (((x & x_mask) as u32) * each_bits)) & idx_mask) as usize
+          let val = if ti < st.sub_len && st.sub_off + ti < sub_pool.len {
+            sub_pool[st.sub_off + ti]
+          } else {
+            0
+          }
+          out.push(val)
+          x = x + 1
+        }
+        y = y + 1
+      }
+      px.clear()
+      let mut oi: usize = 0
+      while oi < out.len { px.push(out[oi]); oi = oi + 1 }
+      out.free()
+    }
+  }
+  base::ERR_OK
+}
+
+pub fn decode_as(d: Slice<u8>, how: base::How, inout meta: base::Meta) -> base::Image with { Alloc, Unsafe, Ffi } {
+  let p = parts(d)
+  if p.err != base::ERR_OK { return base::img_err(p.err) }
+  if !p.has_lossless || p.moving { return base::img_err(base::ERR_UNSUPPORTED) }
+  if p.has_icc && p.icc_off + p.icc_len <= d.len {
+    base::meta_set_icc(inout meta, d[p.icc_off..(p.icc_off + p.icc_len)])
+  }
+  if p.has_exif && p.exif_off + p.exif_len <= d.len {
+    meta.turn = tifd::orientation(d[p.exif_off..(p.exif_off + p.exif_len)])
+  }
+  if p.ll_off + 1 > d.len || p.ll_off + p.ll_len > d.len { return base::img_err(base::ERR_SHORT) }
+  let stream_d = d[(p.ll_off + 1)..(p.ll_off + p.ll_len)]
+  let mut b = WBits { at: 0, acc: 0, n: 0 }
+  let w = (wbits_take(stream_d, inout b, 14) as usize) + 1
+  let h = (wbits_take(stream_d, inout b, 14) as usize) + 1
+  let _ = wbits_take(stream_d, inout b, 1)
+  if wbits_take(stream_d, inout b, 3) != 0 { return base::img_err(base::ERR_DAMAGED) }
+  let serr = base::sized(w, h)
+  if serr != base::ERR_OK { return base::img_err(serr) }
+
+  let mut argb = Buf<u32>::new()
+  defer { argb.free() }
+  let err = decode_stream(stream_d, inout b, w, h, true, inout argb)
+  if err != base::ERR_OK { return base::img_err(err) }
+
+  let mut sink = ops::sink_new(w, h, false, how.fit, base::how_turn(how, meta.turn))
+  let mut im = ops::sink_image(sink)
+  let mut line = base::bytes_zero(w * 4)
+  let mut y: usize = 0
+  while y < h && im.err == base::ERR_OK {
+    let from = y * w
+    let to = from + w
+    if from <= to && to <= argb.len { rgba_row(argb.as_slice()[from..to], inout line) }
+    ops::sink_row(inout sink, inout im, line.as_slice())
+    y = y + 1
+  }
+  line.free()
+  sink.drop()
+  im
+}
+
+// 0xAARRGGBB to the bytes red, green, blue, alpha.
+fn rgba_row(row: Slice<u32>, inout line: Buf<u8>) {
+  let mut x: usize = 0
+  while x < row.len && x * 4 <= line.len && x * 4 + 4 <= line.len {
+    let c = row[x]
+    line.store_u32_le(x * 4, (c & 0xff00ff00) | ((c >> 16) & 0xff) | ((c & 0xff) << 16))
+    x = x + 1
+  }
+}

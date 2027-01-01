@@ -5,7 +5,7 @@
 #   bench/wasm/run.sh
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-mote="${MOTE_BIN:-$here/../../compiler/target/release/mote}"
+mote="${MOTE_BIN:-$here/../../build/mote}"
 out="${TMPDIR:-/tmp}/mote-bench-wasm"
 rm -rf "$out"
 "$mote" build "$here/app.mote" --single --out "$out/page" >/dev/null

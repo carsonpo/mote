@@ -38,8 +38,8 @@ An event is written like any attribute: `name=handler`. The handler is one of
 | a call | `press=remove(t.id)` | the action with your arguments, then what the event hands over |
 | a block | `press={n += 1; open = false}` | the statements, separated by `;` |
 
-Each becomes one DOM listener on the element (`view.rs`, `Dyn::Event`;
-`emit.rs`, `Gen::handler`). A handler is like an action's body: it may write
+Each becomes one DOM listener on the element (`view.fl`, `v_el`;
+`emit_expr.fl`, `g_handler`). A handler is like an action's body: it may write
 state, wait, and use `?`. A handler that waits runs on its own; what fails
 in it is logged to the console, and [`on failure`](back-end.md#when-something-fails)
 hears it if the page has one (a named action keeps `failure(action)`, a
@@ -696,7 +696,7 @@ column gap=8 padding=16
 `mod+k` on an outer element with `tabindex=-1`, to catch keys for a whole
 page, is no longer needed: write the `shortcut` line.
 
-Source: `compiler/src/parse.rs` (`Node::Shortcut`), `compiler/src/tables.rs`
+Source: `compiler-fl/parse_node.fl`, `compiler-fl/tables.fl`
 (`chord_error`), `runtime/page/events.mote`, part `KS`.
 
 ## The element itself
@@ -1064,18 +1064,18 @@ Source: `runtime/page/field.mote`, part `CAR`.
 
 | What | Where |
 |---|---|
-| The event table | `compiler/src/tables.rs`, `event` |
-| What each event hands over, and its type | `compiler/src/types.rs`: `Checker::payload`, `Checker::handler` |
-| Listeners | `compiler/src/view.rs`: `Dyn::Event` in `Gen::el` |
-| Handler bodies | `compiler/src/emit.rs`: `Gen::handler` |
+| The event table | `compiler-fl/tables.fl`, `event` |
+| What each event hands over, and its type | `compiler-fl/ty_events.fl`: `event_payload`, `check_handler` |
+| Listeners | `compiler-fl/view.fl`: `v_el` |
+| Handler bodies | `compiler-fl/emit_expr.fl`: `g_handler` |
 | Pointer, wheel, pinch, drop, paste, keys | `runtime/page/events.mote`: parts `PT`, `WH`, `WHW`, `PN`, `DR`, `FG`, `PST`, `KM` |
-| Which keys typed in a field are heard around it | `runtime/page/events.mote`: part `KF`; `compiler/src/view.rs`: `Gen::listen` |
-| `shortcut` lines | `compiler/src/parse.rs` (`Parser::node`), `tables.rs` (`chord_error`, `chords`), `build.rs` (`shortcuts_twice`); `runtime/page/events.mote`: part `KS` |
-| The innermost press | `runtime/page/dom.mote`: part `PR`; `compiler/src/view.rs`: `Gen::listen` (`Listen::plain`) |
-| A field's caret and selection | `runtime/page/field.mote`: part `CAR`; `compiler/src/types.rs` and `emit.rs` under `"el"` |
-| `it` in a block | `compiler/src/types.rs`: `Checker::handler_block`; `compiler/src/emit.rs`: `Gen::handler` |
-| Events through a component | `compiler/src/types.rs`: `Checker::handed` |
-| `drag=`, `dropped=`, `over=` | `runtime/page/drag.mote`: part `DD`; `compiler/src/view.rs` (`DDT`, `DDO`) |
-| `dragging`, `over` lines | `compiler/src/parse.rs` (the pseudo words); `compiler/src/emit.rs`: `Css` |
+| Which keys typed in a field are heard around it | `runtime/page/events.mote`: part `KF`; `compiler-fl/view_widgets.fl`: `v_listen` |
+| `shortcut` lines | `compiler-fl/parse_node.fl` (`parse_node`), `tables.fl` (`chord_error`, `chords`), `build_prep.fl` (`shortcuts_twice`); `runtime/page/events.mote`: part `KS` |
+| The innermost press | `runtime/page/dom.mote`: part `PR`; `compiler-fl/view_widgets.fl`: `v_listen` (`Listen::plain`) |
+| A field's caret and selection | `runtime/page/field.mote`: part `CAR`; `compiler-fl/types.fl` and `emit_expr.fl` under `"el"` |
+| `it` in a block | `compiler-fl/ty_events.fl`: `check_handler`; `compiler-fl/emit_expr.fl`: `g_handler` |
+| Events through a component | `compiler-fl/ty_events.fl`: `handed_payload` |
+| `drag=`, `dropped=`, `over=` | `runtime/page/drag.mote`: part `DD`; `compiler-fl/view_widgets.fl`: `v_drags` |
+| `dragging`, `over` lines | `compiler-fl/parse.fl` (the pseudo words); `compiler-fl/emit_css.fl`: `Css` |
 | A field's value | `runtime/page/dom.mote`: part `P` |
 | Recorded behaviour | `tests/shortcuts`, `tests/el`, `tests/keys`, `tests/events2`, `tests/input2`, `tests/drag`, `tests/desk`, `tests/pages/kitchen` |

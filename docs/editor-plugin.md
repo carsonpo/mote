@@ -88,7 +88,7 @@ it: a file's opening comment is not its first declaration's.
 | `extension.js` | Starts `mote lsp` and passes the editor's questions to it. Written by hand: no packages. |
 | `check.mjs` | Checks the grammar without an editor. |
 
-`tools/editors/` holds the files for Vim, Neovim and Emacs. In the compiler: `lsp.rs` (the server), `index.rs` (what is declared where, from a file's words), `toks.rs` (the words), `editor.rs` (`mote editor`).
+`tools/editors/` holds the files for Vim, Neovim and Emacs. In the compiler: `lsp.fl` (the server), `index.fl` (what is declared where, from a file's words), `toks.fl` (the words), `editor.fl` (`mote editor`).
 
 ## Checking it
 
@@ -120,6 +120,6 @@ Then run `check.mjs`.
 
 `tools/vscode-mote/` is the extension for VS Code and the editors made from
 it (its own `README.md` says the same in brief); `tools/editors/` holds
-Vim's, Neovim's and Emacs's files. In the compiler: `editor.rs` (`mote
-editor`), `lsp.rs` (the server), `index.rs` and `toks.rs` (what a file
+Vim's, Neovim's and Emacs's files. In the compiler: `editor.fl` (`mote
+editor`), `lsp.fl` (the server), `index.fl` and `toks.fl` (what a file
 declares, read from its words).

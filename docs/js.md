@@ -273,8 +273,8 @@ host's, and still there).
 
 | File | What |
 |---|---|
-| `compiler/src/js.rs` | The declarations' marks, the files checked and read for their exports, the types as the runtime checks them, what each side loads, what ships, `extern script`'s head. |
-| `compiler/src/parse/js.rs` | `extern js` and its block, `extern script`. |
+| `compiler-fl/js.fl` | The declarations' marks, the files checked and read for their exports, the types as the runtime checks them, what each side loads, what ships, `extern script`'s head. |
+| `compiler-fl/parse_items.fl` | `extern js` and its block, `extern script`. |
 | `runtime/shared/js.mote` | Part `XJ`: the file loaded once, the export called and waited for, what it gives checked, `mote:gone`. |
 | `runtime/page/js.mote` | Part `XJB`: where the page's files are found from. |
 | `tests/externjs/`, `tests/externjs.real.mjs` | The browser run. |

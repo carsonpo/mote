@@ -60,8 +60,8 @@ SOFTBENCH=/tmp/softbench bench/conduit/prepare.sh   # builds the five; npm's pac
 SOFTBENCH=/tmp/softbench bench/conduit/run.sh       # serves them, measures, writes out/results.{jsonl,json,md}
 ```
 
-`prepare.sh` needs Node 22 with npm, the Mote compiler built from this checkout (`cargo build
---release` in `compiler/`; or `MOTE_BIN`), and for Exact's web build rustup with the nightly it
+`prepare.sh` needs Node 22 with npm, the Mote compiler built from this checkout (`./build.sh
+compiler`; or `MOTE_BIN`), and for Exact's web build rustup with the nightly it
 names (`rustup toolchain install nightly-2026-08-21 --profile minimal --component rust-src
 --component llvm-tools --target wasm32-unknown-unknown`). The three npm apps are installed from the
 lock files kept here. Of Exact's app only two strings change: the API's address in `app.ts`, and

@@ -1,6 +1,6 @@
 // Search that grows, measured (bench/README.md, "Search that grows"):
 //
-//   MOTE_BIN=compiler/target/release/mote node bench/search/run.mjs
+//   MOTE_BIN=build/mote node bench/search/run.mjs
 //
 // 1. app.mote, built and opened: 500,000 documents made in workers, a searcher in the page's
 //    search worker, queries and new segments as a program makes them (steps.mjs).
@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "../..");
-const mote = process.env.MOTE_BIN || join(root, "compiler/target/debug/mote");
+const mote = process.env.MOTE_BIN || join(root, "build/mote");
 const out = join(here, "out");
 mkdirSync(out, { recursive: true });
 execFileSync(mote, ["build", join(here, "app.mote"), "--out", out, "--single"], { stdio: "ignore" });
