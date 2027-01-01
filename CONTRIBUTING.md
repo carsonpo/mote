@@ -12,8 +12,9 @@ a diagnostic; read it first.
 ```
 
 The compiler is written in [Flint](https://github.com/carsonpo/flint)
-(`compiler-fl/`), and so are the batteries. `build.sh` uses the `flint` on
-your PATH, or the one `FLINT_BIN` names. Everything the binary needs (the
+(`compiler-fl/`), and so are the batteries. `build.sh` uses the `flint`
+that `tools/get-flint.sh` downloads, one on your PATH, or the one `FLINT_BIN`
+names. Everything the binary needs (the
 runtime, the kit, the batteries' wasm, the icons) is embedded in it. On a Mac,
 `build.sh` also makes the compiler and the desktop shell for Linux (x86-64 and
 ARM64) and for Windows (x86-64), as far as the `flint` it uses has those

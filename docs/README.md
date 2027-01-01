@@ -12,9 +12,7 @@ and battery is live, with its source beside it, in the playground at
 
 ```sh
 # in a checkout of the repository
-git clone https://github.com/carsonpo/flint ../flint        # the language the compiler is written in
-(cd ../flint && cargo build --release)                      # (building Flint itself needs Rust)
-export FLINT_BIN=$PWD/../flint/target/release/flint
+tools/get-flint.sh                                          # Flint, the language the compiler is written in
 ./build.sh && ./build.sh compiler                           # the batteries, then build/mote
 export PATH="$PWD/build:$PATH"                              # `mote` on your PATH
 

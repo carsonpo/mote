@@ -17,12 +17,8 @@ find_flint() {
     printf '%s\n' "$FLINT_BIN"
     return 0
   fi
-  local os arch bundled
-  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  arch="$(uname -m)"
-  bundled="./tools/bin/flint-${os}-${arch}"
-  if [[ -x "$bundled" ]]; then
-    printf '%s\n' "$bundled"
+  if [[ -x build/flint/flint ]]; then # (what tools/get-flint.sh downloads)
+    printf '%s\n' build/flint/flint
     return 0
   fi
   if [[ -x "$HOME/flint/target/release/flint" ]]; then
@@ -33,7 +29,7 @@ find_flint() {
     command -v flint
     return 0
   fi
-  echo "error: flint compiler not found (set FLINT_BIN or build ~/flint)" >&2
+  echo "error: flint compiler not found (run tools/get-flint.sh, or set FLINT_BIN)" >&2
   return 1
 }
 

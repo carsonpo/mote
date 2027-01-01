@@ -735,8 +735,8 @@ that is not one of the three, or a package `[packages]` does not have, is
 ```
 
 It needs [Flint](https://github.com/carsonpo/flint), which the compiler and
-the batteries are written in (the `flint` that `FLINT_BIN` names, else one in
-`~/flint`, else the one on your PATH), and [Bun](https://bun.sh), which
+the batteries are written in (the `flint` that `FLINT_BIN` names, else the one
+`tools/get-flint.sh` downloads, else one in `~/flint`, else the one on your PATH), and [Bun](https://bun.sh), which
 writes the list of what is embedded. Nothing is downloaded. The binary is
 `build/mote`; on a Mac the ones for Linux and Windows are made beside it, as
 far as your `flint` has those targets.
